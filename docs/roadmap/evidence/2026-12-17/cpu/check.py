@@ -1,0 +1,81 @@
+"""从同一次软件编码的实际耗时和独立仿真时钟核对结果。"""
+import csv
+import gzip
+import hashlib
+import math
+import re
+from pathlib import Path
+from statistics import mean
+
+ROOT = Path(__file__).resolve().parent
+CLOCKS = re.compile(rb"\b(setup|first|retry|verify)_us=(\d+)")
+TABLES = "encoder frames pacing arrivals feedback measures opportunities features freshness".split()
+
+
+def rows(path):
+    with path.open(encoding="utf8", newline="") as source:
+        return list(csv.DictReader(source))
+
+
+def stats(values):
+    ordered = sorted(values)
+    return (round(mean(ordered)), *(ordered[math.ceil(len(ordered) * p) - 1]
+                                    for p in (.5, .95, .99, 1)))
+
+
+def cost(folder, record):
+    tag = record["test"]
+    raw = gzip.decompress((folder / f"{tag}-encode.log.gz").read_bytes())
+    assert hashlib.sha256(CLOCKS.sub(rb"\1_us=X", raw)).hexdigest() == record["encoder"]
+    values = []
+    for line in raw.splitlines():
+        assert line.startswith(f"frame_id={len(values)+1} ".encode())
+        timed = dict(CLOCKS.findall(line))
+        assert b"first" in timed
+        values.append(sum(map(int, timed.values())))
+    summary, = rows(folder / f"{tag}.csv")
+    assert summary["world_hash"] == record["world"]
+    elapsed = summary.pop("wall_ms")
+    print(tag, "编码次数、微秒均值及 P50/P95/P99/最大、累计微秒、会话运行毫秒",
+          len(values), stats(values), sum(values), elapsed)
+    return summary, values
+
+
+def session(folder, names, count):
+    ref, *others = rows(folder / "tables.csv")
+    assert [r["test"] for r in [ref, *others]] == names
+    baseline, old = cost(folder, ref)
+    assert len(old) == count
+    if folder == ROOT:
+        # 原来的成本估计实验中已经冻结的明细表摘要。
+        hashes = rows(ROOT.parent / "motion/next-tables.csv")
+        assert len(hashes) == 8
+        assert all(ref[h["table"]] == h["next"] for h in hashes)
+    for row in others:
+        assert all(row[k] == ref[k] for k in TABLES)
+        trial, new = cost(folder, row)
+        assert trial == baseline
+        assert len(new) == len(old)
+        print("耗时下降次数", sum(b < a for a, b in zip(old, new, strict=True)))
+        assert all(b < a for a, b in zip(stats(old), stats(new)))
+
+
+def colors():
+    for tag in ("ref3", "packed-z", "final"):
+        trials = rows(ROOT / f"{tag}-rgb.csv")
+        ids = [(int(r["frame"]), int(r["trial"])) for r in trials]
+        assert ids == [(i, j) for i in range(69, 115) for j in range(1, 5)]
+        assert all(((i+j) % 2 == 0) == (r["a_first"] == "true")
+                   for (i, j), r in zip(ids, trials, strict=True))
+        old, new = ([int(r[k]) for r in trials] for k in ("before_ns", "after_ns"))
+        print(tag, "颜色转换纳秒", stats(old), stats(new))
+        if tag == "final":
+            assert all(b < a for a, b in zip(old, new))
+            assert stats(new)[2] < 1_000_000_000 / 144
+        else:
+            assert stats(new)[2] > 1_000_000_000 / 144
+
+
+if __name__ == "__main__":
+    colors()
+    session(ROOT, ["base", "speed", "simd"], 713)
