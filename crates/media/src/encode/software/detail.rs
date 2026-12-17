@@ -35,14 +35,16 @@ impl Detail {
         }
     }
 
-    pub(super) fn partial_samples(
-        &self,
+    pub(super) fn commit_samples(
+        &mut self,
         kind: qp::Kind,
+        actual: u64,
     ) -> Option<impl Iterator<Item = Range<usize>> + '_> {
         let Self::Rows(r) = self else { return None };
         if kind != qp::Kind::Refine || r.next == r.order.len() {
             return None;
         }
+        r.paid = r.paid.saturating_add(actual.saturating_mul(8));
         let columns = r.width.div_ceil(SAMPLE_STEP);
         Some(r.order.get(r.begin..r.next)?.iter().map(move |row| {
             let start = row.index * columns;
@@ -88,6 +90,7 @@ pub(crate) struct Rows {
     total: u64,
     spent: u64,
     credit: u64,
+    paid: u64,
 }
 
 // 一个新参考最多创建一份准备任务，只在真正开始细化后才启动。
@@ -233,6 +236,7 @@ impl Rows {
             total,
             spent: 0,
             credit: 0,
+            paid: 0,
         })
     }
 
@@ -261,7 +265,11 @@ impl Rows {
     fn advance(&mut self, source: &Planes, target: u64) -> Option<u64> {
         self.step += 1;
         self.credit = self.credit.saturating_add(target.saturating_mul(8));
-        let available = self.allowance().min(self.credit);
+        // 失真只用于排次序和预测。已编码部分若比预估贵，下一批先还差额。
+        let limit = self
+            .credit
+            .saturating_sub(self.paid.saturating_sub(self.spent));
+        let available = self.allowance().min(limit);
         // 若本轮不再多做一行，剩下各拍即使用完额度也来不及，不能把欠账都堆到尾帧。
         let later = u64::from(STEPS - self.step)
             .saturating_mul(target)
@@ -276,7 +284,7 @@ impl Rows {
             if sum > available && self.next != self.begin && self.spent >= required {
                 break;
             }
-            if sum > self.credit {
+            if sum > limit {
                 return None;
             }
             let begin = row.index * stride;
@@ -475,9 +483,9 @@ mod tests {
         assert_eq!(rows.advance(&source, 288), Some(224));
         assert_eq!(rows.image.slices(), planes(&[11, 3, 10, 4]).slices());
         let mut detail = Detail::Rows(Box::new(rows));
-        assert!(detail.partial_samples(Kind::Key).is_none());
+        assert!(detail.commit_samples(Kind::Key, 100).is_none());
         assert!(!detail.done(Kind::Refine));
-        let spans = detail.partial_samples(Kind::Refine).unwrap();
+        let spans = detail.commit_samples(Kind::Refine, 224).unwrap();
         assert_eq!(spans.collect::<Vec<_>>(), vec![2..3]);
         detail.interrupt();
         assert_eq!(detail.input(&source).slices(), source.slices());
@@ -491,9 +499,9 @@ mod tests {
             assert_eq!(rows.advance(&source, 32), Some(32));
             assert_eq!(rows.next, step);
         }
-        let detail = Detail::Rows(Box::new(rows));
+        let mut detail = Detail::Rows(Box::new(rows));
         assert!(detail.done(Kind::Refine));
-        assert!(detail.partial_samples(Kind::Refine).is_none());
+        assert!(detail.commit_samples(Kind::Refine, 224).is_none());
         assert_eq!(detail.input(&source).slices(), source.slices());
         let mut short = Rows::start(planes(&[0; 10]), (16, 160), &source).unwrap();
         assert!(short.advance(&source, 31).is_none());
@@ -550,6 +558,138 @@ mod tests {
         assert!(matches!(encoder.detail, Detail::History(_)));
         encoder.detail.interrupt();
         assert!(matches!(encoder.detail, Detail::Idle));
+    }
+
+    #[test]
+    fn already_encoded_bytes_are_not_available_for_another_row() {
+        use super::super::{Picture, Retry};
+        let screen = Screen::from_pixels(16, 160, vec![0; 16 * 160]).unwrap();
+        let input = Input::Rgb(Rgb::Borrowed(&screen));
+        let picture = Picture {
+            size: (16, 160),
+            source: None,
+            area: None,
+            budget: 32,
+        };
+        for bytes in [32, 33] {
+            let mut enc = sender();
+            enc.planes = planes(&[1; 10]);
+            let mut rows = Rows::start(planes(&[0; 10]), picture.size, &enc.planes).unwrap();
+            assert_eq!(rows.advance(&enc.planes, 32), Some(32));
+            enc.detail = Detail::Rows(Box::new(rows));
+            let plan = enc.software_plan(&picture, Kind::Refine, false);
+            let result = Output {
+                data: vec![0; bytes],
+                key: false,
+                qp: DETAIL_QP,
+                asked: DETAIL_QP,
+                prime: false,
+                initial: Default::default(),
+                first_key: false,
+                first_bytes: u64::try_from(bytes).unwrap(),
+                whole: false,
+                retry: Retry::Ineligible,
+            };
+            enc.commit_software(&picture, &plan, &result, &refine::Quote(None));
+            enc.keep_reference(&plan, input, picture.size, result);
+            let Detail::Rows(mut rows) = enc.detail else {
+                panic!("需要继续细化")
+            };
+            assert_eq!(rows.advance(&enc.planes, 32), (bytes == 32).then_some(32));
+        }
+    }
+
+    #[test]
+    fn exact_wire_allowance_accepts_the_last_affordable_byte() {
+        let service = crate::tests::sampled_service(1000);
+        let available = service.available(REFINE_STEP_US);
+        let fit = (1..=usize::try_from(available).unwrap())
+            .rev()
+            .find(|&size| service.wire_bytes(size) == Some(available))
+            .unwrap();
+        let exact = u64::try_from(fit).unwrap();
+        assert_eq!(
+            price(Some(service), exact).unwrap().0.unwrap().wire_bytes,
+            available
+        );
+        assert!(price(Some(service), exact + 1).is_none());
+    }
+
+    #[test]
+    fn ordinary_motion_keeps_the_decision_source_until_a_limit_binds() {
+        let mut enc = sender();
+        let picture = super::super::Picture {
+            size: (320, 192),
+            source: None,
+            area: None,
+            budget: 2500,
+        };
+        let mut plan = enc.software_plan(&picture, Kind::Change, false);
+        plan.choice.qp = 14;
+        let initial = plan.choice.source;
+        enc.interrupted_quality(&mut plan, 14);
+        assert_eq!(plan.choice.source, initial);
+        enc.interrupted_quality(&mut plan, 15);
+        assert_eq!(
+            (plan.choice.qp, plan.choice.source),
+            (15, "motion_after_rows")
+        );
+        enc.detail = Detail::Motion(15);
+        enc.detail.interrupt();
+        assert!(matches!(enc.detail, Detail::Motion(15)));
+    }
+
+    #[test]
+    fn a_generous_budget_still_opens_with_one_row_and_completion_never_emits_empty_work() {
+        let source = planes(&[1; 80]);
+        let mut rows = Rows::start(planes(&[0; 80]), (16, 1280), &source).unwrap();
+        assert_eq!(rows.advance(&source, 2560), Some(32));
+        assert_eq!(rows.next, 1);
+        let single = planes(&[4]);
+        let mut row = Rows::start(planes(&[0]), (16, 16), &single).unwrap();
+        assert_eq!(row.advance(&single, 128), Some(128));
+        assert_eq!(row.advance(&single, 128), None);
+    }
+
+    #[test]
+    fn missing_or_insufficient_credit_drops_the_batch_and_keeps_the_original_quote() {
+        let screen = scene().unwrap();
+        let input = Input::Rgb(Rgb::Borrowed(&screen));
+        let picture = super::super::Picture {
+            size: (320, 192),
+            source: None,
+            area: None,
+            budget: 32,
+        };
+        let mut enc = sender();
+        let mut plan = enc.software_plan(&picture, Kind::Refine, false);
+        let previous = plan.choice.source;
+        let mut quote = refine::Quote(None);
+        enc.planes = planes(&[5; 240]);
+        for paced in [false, true] {
+            if paced {
+                enc.set_pace(Pace {
+                    at: Time(250_000),
+                    rate_bps: 1_200_000,
+                    link_bps: 1_200_000,
+                });
+            }
+            let rows = Rows::start(planes(&[0; 240]), picture.size, &enc.planes).unwrap();
+            enc.detail = Detail::Rows(Box::new(rows));
+            assert!(enc.rows_allowed(&plan, input));
+            enc.plan_rows(&mut plan, &mut quote, input, picture.size);
+            assert!(matches!(enc.detail, Detail::Idle));
+            assert!(quote.0.is_none());
+            assert_eq!(plan.choice.source, previous);
+        }
+        let mut history = Reference::new(vec![1; 50]);
+        history.count = WARM + 1;
+        let busy = crate::tests::busy_service();
+        assert!(!busy.idle());
+        enc.set_service_budget(Some(busy));
+        assert!(enc
+            .next_rows(Box::new(history), &plan, picture.size, 2500)
+            .is_none());
     }
 
     fn scene() -> Result<Screen, peerdesk_core::Error> {

@@ -421,7 +421,7 @@ impl H264Encoder {
             (qp::Kind::Refine, _) => qp::Coded::Unchanged,
             (qp::Kind::Change, None) => qp::Coded::Unknown,
         };
-        if let Some(samples) = self.detail.partial_samples(kind) {
+        if let Some(samples) = self.detail.commit_samples(kind, actual) {
             self.qp.commit_rows(samples, actual, output.qp, plan.budget);
         } else {
             self.qp.commit_frame(
