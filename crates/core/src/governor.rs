@@ -10,6 +10,9 @@
 //!
 //! 不做 IO，时间由调用方传入。
 
+mod cadence;
+
+use self::cadence::Cadence;
 use crate::cpu::{CpuOveruse, Verdict};
 use crate::policy::{ContentPolicy, Scene};
 use crate::time::Time;
@@ -62,7 +65,7 @@ pub struct FpsGovernor {
     strained: u32,
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
-    last_frame: Option<Time>,
+    cadence: Cadence,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -96,7 +99,7 @@ impl FpsGovernor {
             cpu: CpuOveruse::new(),
             strained: 0,
             calm_since: None,
-            last_frame: None,
+            cadence: Cadence::default(),
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -118,12 +121,10 @@ impl FpsGovernor {
         }
     }
 
-    /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
+    /// 查询下一次采集能否开编。重复查询不会扣减额度。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
-        let interval = 1_000_000 / u64::from(self.fps());
-        self.last_frame
-            .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
+        self.cadence.due(now, self.scene, self.fps())
     }
 
     /// 开始编一帧（帧间隔从这里算）。
@@ -164,7 +165,6 @@ impl FpsGovernor {
 
     pub(crate) fn on_publication(&mut self, now: Time, cost: FrameCost) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
-        self.last_frame = Some(start);
         let at_start = self.fps();
         self.on_cpu(now, start, cost.encode_us, cost.hardware);
         // 办公保留既有换档规则。新策略的两路限额从同一次发布前的帧率独立计算。
@@ -174,7 +174,10 @@ impl FpsGovernor {
             at_start
         };
         self.on_fit(now, quoted, cost);
-        self.fps()
+        let next = self.fps();
+        self.cadence
+            .published(start, self.scene, self.max_fps, at_start, next);
+        next
     }
 
     /// CPU 信号：5 秒检查一次（见 [`crate::cpu`]）。
@@ -760,5 +763,48 @@ mod tests {
         cpu.check(Time(5_100_000));
         cpu.on_frame(Time(5_200_000), 10_000, false);
         assert_eq!(cpu.software_fps(), Some(85));
+    }
+
+    #[test]
+    fn game_keeps_fractional_ticks_without_banking_silence() {
+        for (source, rate) in [(144, 121), (360, 240), (360, 144), (240, 144), (144, 60)] {
+            let mut g = FpsGovernor::with_policy(source, &ContentPolicy::GAME);
+            g.fit_fps = rate;
+            let mut accepted = 0;
+            for i in 0..source {
+                let at = Time(u64::from(i) * 1_000_000 / u64::from(source));
+                let first = g.due(at);
+                assert_eq!(g.due(at), first);
+                if first {
+                    g.on_frame(at, 100, false, 100, 100, Some(30));
+                    assert!(!g.due(at));
+                    accepted += 1;
+                }
+            }
+            assert_eq!(accepted, rate, "source={source}");
+            // 暂停后第一帧不能把积存的额度带给第二帧。
+            let idle = Time(1_250_000);
+            assert_eq!(g.fps(), rate);
+            g.on_frame(idle, 100, false, 100, 100, Some(30));
+            assert!(!g.due(idle.plus(1_000_000 / u64::from(source))));
+            assert!(g.due(idle.plus(1_000_000 / u64::from(rate))));
+        }
+    }
+
+    #[test]
+    fn changing_limits_discards_the_old_phase_and_never_advances_a_movie_tick() {
+        let mut game = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        game.fit_fps = 240;
+        for i in 0..3 {
+            game.on_frame(Time(i * 5_555), 100, false, 250, 100, None);
+        }
+        assert_eq!(game.fps(), 144);
+        assert!(!game.due(Time(16_666)));
+        assert!(game.due(Time(18_055)));
+        let mut film = FpsGovernor::with_policy(360, &ContentPolicy::VIDEO);
+        film.fit_fps = 30;
+        film.on_frame(Time::ZERO, 100, false, 100, 100, None);
+        assert!(!film.due(Time(11 * 1_000_000 / 360)));
+        assert!(film.due(Time(12 * 1_000_000 / 360)));
     }
 }
