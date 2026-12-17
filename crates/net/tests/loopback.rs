@@ -983,33 +983,65 @@ async fn gpu_frames_are_captured_at_the_encode_size() {
 /// 能完整读回，条数和被控端自己报告的次数对得上；写的过程中是 `.part`，结束后改成正式文件名。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_host_session_writes_a_recording_that_matches_its_report() {
+    recorded_picture(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_session_applies_the_picture_plan_to_the_record_and_the_decoder() {
+    use peerdesk_core::policy::presentation::{Devices, Presentation, Resolution};
+    use peerdesk_core::policy::{ContentPolicy, Scene};
+    use std::num::NonZeroU16;
+    recorded_picture(Some(host::PicturePreferences {
+        scene: Some(Scene::Game),
+        presentation: Presentation {
+            target_fps: NonZeroU16::new(24),
+            quality: Some(ContentPolicy {
+                max_bps: 2_000_000,
+                ..ContentPolicy::DESIGN
+            }),
+            resolution: Resolution::bounds(480, 270).unwrap(),
+        },
+        devices: Devices {
+            display: NonZeroU16::new(20),
+            ..Devices::default()
+        },
+    }))
+    .await;
+}
+
+async fn recorded_picture(preferences: Option<host::PicturePreferences>) {
     use peerdesk_core::record::{EndReason, FileState, Kind, Recording, Role};
     use peerdesk_core::record::{Previous, PreviousReason, ViewResult};
     use peerdesk_net::recorder::{RecordSetup, Retention, ViewRecordSetup};
     let policy = Policy::recommended();
     let p = pair(&policy, &policy);
     let (host_link, ctrl_link) = links(&p).await;
-    let dir = temp_dir("record");
+    let selected = preferences.is_some();
+    let tag = if selected { "record-plan" } else { "record" };
+    let dir = temp_dir(tag);
     let records = dir.join("records");
     let desktop = DemoDesktop::new(640, 360, 1).with_script(vec![(Workload::Typing, 1000)]);
-    let host_task = tokio::spawn(host::serve(
-        host_link,
-        HostOptions {
-            record: Some(RecordSetup {
-                dir: records.clone(),
-                retention: Retention::default(),
-                program_version: Some("0.0.0-test".into()),
-                commit: Some("abc1234".into()),
-            }),
-            ..HostOptions::new(
-                session_h264(&p.host_id, &policy),
-                30,
-                temp_dir("record-recv"),
-            )
-        },
-        Box::new(desktop),
-        Box::new(Recorder::default()),
-    ));
+    let opts = HostOptions {
+        record: Some(RecordSetup {
+            dir: records.clone(),
+            retention: Retention::default(),
+            program_version: Some("0.0.0-test".into()),
+            commit: Some("abc1234".into()),
+        }),
+        ..HostOptions::new(session_h264(&p.host_id, &policy), 30, dir.join("recv"))
+    };
+    let host_task = tokio::spawn(async move {
+        let source = Box::new(desktop);
+        let sink = Box::new(Recorder::default());
+        let Some(request) = preferences else {
+            return host::serve(host_link, opts, source, sink).await;
+        };
+        let admission = host::admit(host_link, opts, |_| std::future::ready(Ok(()))).await?;
+        let host::Admission::Accepted(session, ()) = admission else {
+            panic!("回环会话应通过认证");
+        };
+        session.serve_picture_with(source, sink, request).await
+    });
     let (_tx, rx) = mpsc::channel(1);
     let visit_id = [0x5a; 16];
     let ctrl_records = dir.join("ctrl-records");
@@ -1072,7 +1104,20 @@ async fn the_host_session_writes_a_recording_that_matches_its_report() {
     assert_eq!(rec.meta.role, Role::Host);
     assert_eq!(rec.meta.codec.as_deref(), Some("h264"));
     assert_eq!(rec.meta.commit.as_deref(), Some("abc1234"));
-    assert_eq!(rec.meta.fps, Some(30));
+    let full_size = if selected {
+        assert_eq!(rec.meta.fps, Some(20));
+        assert_eq!(rec.meta.max_bps, Some(2_000_000));
+        assert_eq!(
+            rec.meta.policy.as_deref(),
+            Some(peerdesk_core::policy::ContentPolicy::GAME.name)
+        );
+        (480, 270)
+    } else {
+        assert_eq!(rec.meta.fps, Some(30));
+        (640, 360)
+    };
+    let screen = creport.screen.as_ref().unwrap();
+    assert_eq!((screen.width(), screen.height()), full_size);
     assert!(rec.meta.caps.is_some() && rec.meta.os.is_some());
     let st = rec.stats;
     assert_eq!(
@@ -1099,14 +1144,14 @@ async fn the_host_session_writes_a_recording_that_matches_its_report() {
         .collect();
     assert_eq!(sent.len(), usize::try_from(report.frames_sent).unwrap());
     assert!(sent.len() > 10, "{}", sent.len());
-    // 第一帧是开始的半分辨率阶段（见上面的测试），之后按原尺寸
+    // 预览保持源尺寸的一半，之后才到会话选定的尺寸。
     assert_eq!(
         (sent[0].size, sent[0].scale_permille),
         (Some((320, 180)), Some(500))
     );
     assert!(sent[1..]
         .iter()
-        .all(|f| f.size == Some((640, 360)) && f.scale_permille == Some(1000)));
+        .all(|f| f.size == Some(full_size) && f.scale_permille == Some(1000)));
     assert!(sent
         .iter()
         .all(|f| f.budget_bytes.is_some() && f.timing.is_some()));
@@ -1232,7 +1277,7 @@ async fn the_host_session_writes_a_recording_that_matches_its_report() {
         .all(|(at, v)| v.first_packet_ago_us.is_some_and(|ago| ago <= at)));
     assert!(rec.count(Kind::Decision) > 0 || rec.count(Kind::Measure) > 0);
     // 同一台机器：两份记录的墙上时间差就是两端记录时间的差（见 pdsr_report 的对齐）
-    if let Some(keep) = std::env::var_os("PEERDESK_KEEP_RECORDS") {
+    if let Some(keep) = std::env::var_os("PEERDESK_KEEP_RECORDS").filter(|_| !selected) {
         let keep = PathBuf::from(keep);
         std::fs::create_dir_all(&keep).unwrap();
         std::fs::write(keep.join("loopback-host.pdsr"), &bytes).unwrap();
