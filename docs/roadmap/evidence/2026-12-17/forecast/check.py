@@ -151,8 +151,56 @@ def previous_sessions():
     print("历史控制记录离线估算", score(combined, 2), score(combined, 3))
 
 
+def wire(payload):
+    data = (payload + 1161) // 1162
+    repairs = min((data * 150 + 999) // 1000, data, 256 - data)
+    return payload + 32 * data + (38 + min(1162, payload)) * repairs
+
+
+def price_wire():
+    values = playback("base", True)
+    frames = {int(r["captured_us"]): r for r in rows(ARCHIVE / "base-frames.csv.gz")}
+    points = []
+    actual_over = set()
+    forecast_over = set()
+    sums = [0] * 5
+    for now, size, old, predicted, direct in values:
+        row = frames[now]
+        assert (row["base_fec_permille"], row["extra_fec_permille"]) == ("150", "0")
+        assert row["queued_bytes"] == "0" and row["retry_bytes"] == "0"
+        actual = int(row["media_bytes"]) + int(row["parity_bytes"])
+        us = int(row["interval_us"]) - int(row["queue_delay_us"])
+        available = int(row["link_bps"]) * max(us, 0) // 8_000_000
+        if row["frame_id"] == "92":
+            assert (now, predicted, wire(predicted), available) == (1016382, 20934, 25142, 21123)
+            assert row["encoded_us"] == "1023753"
+            prior = [r for r in frames.values() if 89 <= int(r["frame_id"]) <= 91]
+            assert len(prior) == 3 and all(r["settled_us"] == "1021003" for r in prior)
+            receipt = rows(ARCHIVE / "base-feedback.csv.gz")[50]
+            assert (receipt["processed_us"], receipt["floor"]) == ("1021003", "91")
+            assert int(receipt["delivered"]) & 7 == 7
+        costs = size, int(row["media_bytes"]) - size, int(row["parity_bytes"]), available, actual
+        sums = [a + b for a, b in zip(sums, costs)]
+        points.append((now, actual, wire(old), wire(predicted), direct))
+        if actual > available:
+            actual_over.add(now)
+        if wire(predicted) > available:
+            forecast_over.add(now)
+    before, after = score(points, 2), score(points, 3)
+    print("原片、原片头、校验、可用量、交网量", sums)
+    print("保护后误差", before, "→", after)
+    print("实际超支、预判超支、多报、漏报", len(actual_over), len(forecast_over),
+          len(forecast_over - actual_over), len(actual_over - forecast_over))
+    assert sums == [15273792, 429984, 2712576, 13054052, 18416352]
+    assert before[:2] == (2688, 6048) and after[:2] == (806, 2524)
+    assert len(actual_over) == 612 and len(forecast_over) == 618
+    assert actual_over <= forecast_over
+
+
 if __name__ == "__main__":
     base = inspect("base", (621, 612))
     inspect("train", (565, 542))
     validation(base)
     previous_sessions()
+
+    price_wire()
