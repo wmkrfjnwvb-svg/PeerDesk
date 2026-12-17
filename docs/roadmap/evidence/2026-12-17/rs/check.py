@@ -18,7 +18,7 @@ def session():
     original, = read(HERE.parent / "wake/original.csv")
     saved = read(HERE.parent / "cpu/tables.csv")[0]
     variants = read(HERE / "tables.csv")
-    assert [v["stage"] for v in variants] == ["first", "final", "checked"]
+    assert [v["stage"] for v in variants] == ["first", "final", "checked", "word-game"]
     for item in variants:
         assert all(item[k] == saved[k] for k in [*TABLES, "world"])
         result, = read(HERE / (item["stage"] + ".csv"))
@@ -90,7 +90,11 @@ if __name__ == "__main__":
     session()
     packets()
     cold("repeats", 64)
-    cold("idle", 128)
+    for mode in ("idle", "map", "word"):
+        cold(mode, 128)
     for name in ("red", "shared", "tables", "fixed", "paired",
                  "repeat-1", "repeat-2", "repeat-3", "idle-1", "idle-2", "idle-3"):
         trial(name)
+    for mode in ("map", "word"):
+        for i in range(1, 4):
+            trial(f"{mode}-{i}")
