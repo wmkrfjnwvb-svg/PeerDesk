@@ -364,6 +364,14 @@ pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
+    #[cfg(feature = "soft")]
+    pub(crate) fn cabac(annexb: &[u8]) -> Option<bool> {
+        let pps = nal_units(annexb)
+            .into_iter()
+            .find(|n| nal_type(n) == NAL_PPS)?;
+        parse_pps(pps).map(|p| p.cabac)
+    }
+
     /// 拼一帧假的码流给别的测试用（假的硬件编码器）：片 QP 是 `qp`，一共大约 `bytes` 字节，其中 `filler` 字节是填充数据。
     /// 关键帧带参数集。片数据是凑数的，解不出画面，只有片头是对的。
     pub(crate) fn frame(qp: u8, key: bool, bytes: usize, filler: usize) -> Vec<u8> {

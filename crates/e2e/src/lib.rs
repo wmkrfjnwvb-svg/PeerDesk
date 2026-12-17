@@ -310,14 +310,16 @@ impl CodecKind {
                 )
             }
             CodecKind::Tile => (Box::new(TileEncoder::new()), Box::new(TileDecoder::new())),
-            CodecKind::H264 => (
-                Box::new(
-                    H264Encoder::with_max_bps(fps, max_bps)
-                        .with_policy(policy)
-                        .with_hardware(software_only),
-                ),
-                Box::new(H264Decoder::new()?),
-            ),
+            CodecKind::H264 => {
+                let encoder = H264Encoder::with_max_bps(fps, max_bps)
+                    .with_policy(policy)
+                    .with_hardware(software_only);
+                #[cfg(feature = "h264-main-profile")]
+                let encoder = encoder.with_soft_backend(Box::new(
+                    peerdesk_media::soft::OpenH264Backend::main_profile(),
+                ));
+                (Box::new(encoder), Box::new(H264Decoder::new()?))
+            }
         })
     }
 }
