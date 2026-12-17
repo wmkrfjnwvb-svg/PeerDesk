@@ -315,23 +315,7 @@ fn spawn_decoder(
             let result = worker.decode(&job);
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let completed = clock.now();
-            use peerdesk_core::stage_feedback::{DecodeResult, Identity, Record};
-            let outcome = match &result {
-                Ok(Some(_)) => DecodeResult::Picture,
-                Ok(None) => DecodeResult::NoPicture,
-                Err(_) => DecodeResult::Failed,
-            };
-            let snapshot = Record::receive_done(
-                Identity {
-                    frame: job.frame_id,
-                    reference: job.ref_frame,
-                    header: job.header,
-                },
-                outcome,
-                Some(job.assembled_at.since(job.first_seen)),
-                Some(queued),
-                Some(took),
-            );
+            let snapshot = job.completion_record(&result, queued, took);
             // 解码器可能中途从硬件换成软件：每帧记下现在用的是哪个
             let name = worker.backend();
             if let Ok(mut b) = backend.lock() {

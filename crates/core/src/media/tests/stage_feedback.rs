@@ -384,3 +384,38 @@ fn last_decode_reports_only_explicit_outcomes_and_keeps_missing_time_unknown() -
     }
     Ok(())
 }
+
+#[test]
+fn decoder_completion_keeps_the_real_reference_and_disjoint_local_durations() {
+    let header = FrameHeader {
+        codec: Codec::H264,
+        key: false,
+        width: 320,
+        height: 240,
+    };
+    let job = DecodeJob {
+        frame_id: 7,
+        ref_frame: 5,
+        header,
+        hint: None,
+        first_seen: Time(1_042),
+        assembled_at: Time(1_338),
+        data: Vec::new(),
+    };
+    let identity = Identity {
+        frame: 7,
+        reference: 5,
+        header,
+    };
+    let picture = Picture::Rgb(Arc::new(Screen::new(320, 240, 0)));
+    for (result, state) in [
+        (Ok(Some(picture)), DecodeResult::Picture),
+        (Ok(None), DecodeResult::NoPicture),
+        (Err(Error::Inconsistent("bad frame")), DecodeResult::Failed),
+    ] {
+        assert_eq!(
+            job.completion_record(&result, 10_017, 50_013),
+            Record::receive_done(identity, state, Some(296), Some(10_017), Some(50_013))
+        );
+    }
+}

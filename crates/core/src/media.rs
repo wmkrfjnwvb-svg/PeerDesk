@@ -2383,47 +2383,77 @@ impl MediaSender {
         payload: &[u8],
         latest: &mut crate::stage_feedback::Latest,
     ) -> Result<ControlFeedback, Error> {
-        use crate::stage_feedback::{Envelope, CONTROL_FLAG};
-        if flags == 0 {
-            return Ok(ControlFeedback {
-                effect: FeedbackEffect::Network(self.on_feedback_datagram(now, payload)?),
-                stage: StageDisposition::Absent,
-            });
-        }
+        self.on_control_feedback_with(now, (flags, payload), latest, None, |_| {}, |_| {})
+    }
+
+    /// 观察与产品相同的控制通道。阶段记录没有送达位图，不能触发结算或重传。
+    pub fn on_control_feedback_with(
+        &mut self,
+        now: Time,
+        (flags, payload): (u8, &[u8]),
+        latest: &mut crate::stage_feedback::Latest,
+        history: Option<(&mut repair::HeadGap, u32)>,
+        observe: impl FnMut(repair::Decision),
+        settled: impl FnMut(Settlement),
+    ) -> Result<ControlFeedback, Error> {
         if flags == reports::DELIVERY_ONLY {
-            self.on_delivery_confirmation(now, payload)?;
+            self.on_delivery_confirmation_with(now, payload, settled)?;
             return Ok(ControlFeedback {
                 effect: FeedbackEffect::DeliveryOnly,
                 stage: StageDisposition::Absent,
             });
         }
+        let envelope = self.stage_envelope(flags, payload)?;
+        let network = match &envelope {
+            None => Some(payload),
+            Some(report) => report.feedback.as_deref(),
+        };
+        let effect = match network {
+            Some(body) => FeedbackEffect::Network(
+                self.on_numbered_feedback_with(now, body, history, observe, settled)?,
+            ),
+            None => FeedbackEffect::StageOnly,
+        };
+        let stage = envelope.map_or(StageDisposition::Absent, |report| {
+            self.accept_stage(now, latest, report)
+        });
+        Ok(ControlFeedback { effect, stage })
+    }
+
+    fn stage_envelope(
+        &self,
+        flags: u8,
+        payload: &[u8],
+    ) -> Result<Option<crate::stage_feedback::Envelope>, Error> {
+        use crate::stage_feedback::{Envelope, CONTROL_FLAG};
+        if flags == 0 {
+            return Ok(None);
+        }
         if flags != CONTROL_FLAG || self.stage_identities.is_none() {
             return Err(Error::Inconsistent("未协商或未知的阶段控制标志"));
         }
-        let envelope = Envelope::decode(payload)?;
-        let network = envelope
-            .feedback
-            .as_deref()
-            .map(|body| self.on_feedback_datagram(now, body))
-            .transpose()?;
-        let stage = if self.stage_identity(envelope.record.identity()).is_none() {
-            StageDisposition::Ignored
-        } else {
-            match latest.observe(now, envelope.record, envelope.report_age) {
-                Ok(true) => {
-                    if let Some(ring) = &mut self.stage_identities {
-                        ring.accepted(envelope.record, now);
-                    }
-                    StageDisposition::Accepted
+        Envelope::decode(payload).map(Some)
+    }
+
+    fn accept_stage(
+        &mut self,
+        now: Time,
+        latest: &mut crate::stage_feedback::Latest,
+        report: crate::stage_feedback::Envelope,
+    ) -> StageDisposition {
+        if self.stage_identity(report.record.identity()).is_none() {
+            return StageDisposition::Ignored;
+        }
+        match latest.observe(now, report.record, report.report_age) {
+            Ok(true) => {
+                if let Some(ring) = &mut self.stage_identities {
+                    ring.accepted(report.record, now);
                 }
-                Ok(false) => StageDisposition::Ignored,
-                Err(_) => StageDisposition::Rejected,
+                StageDisposition::Accepted
             }
-        };
-        Ok(ControlFeedback {
-            effect: network.map_or(FeedbackEffect::StageOnly, FeedbackEffect::Network),
-            stage,
-        })
+            Ok(false) => StageDisposition::Ignored,
+            Err(_) => StageDisposition::Rejected,
+        }
     }
 
     /// 收到一个反馈数据报。返回要重传的分片。
@@ -2817,6 +2847,35 @@ pub struct DecodeJob {
     pub data: Vec<u8>,
     /// 收到这一帧第一个分片的时间（量“操作到画面”各段用，见 [`crate::reaction`]）。
     pub first_seen: Time,
+}
+
+impl DecodeJob {
+    /// 队列等待从入队开始，服务时间只含解码。解码出图还不等于上屏。
+    #[must_use]
+    pub fn completion_record(
+        &self,
+        result: &Result<Option<Picture>, Error>,
+        queue_us: u64,
+        service_us: u64,
+    ) -> crate::stage_feedback::Record {
+        use crate::stage_feedback::{DecodeResult, Identity, Record};
+        let outcome = match result {
+            Ok(Some(_)) => DecodeResult::Picture,
+            Ok(None) => DecodeResult::NoPicture,
+            Err(_) => DecodeResult::Failed,
+        };
+        Record::receive_done(
+            Identity {
+                frame: self.frame_id,
+                reference: self.ref_frame,
+                header: self.header,
+            },
+            outcome,
+            Some(self.assembled_at.since(self.first_seen)),
+            Some(queue_us),
+            Some(service_us),
+        )
+    }
 }
 
 /// 解码线程上的解码器。自己也记着有没有失败过：失败之后、关键帧到来之前的帧都不解，
