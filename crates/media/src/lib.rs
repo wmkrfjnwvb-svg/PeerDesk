@@ -1415,7 +1415,8 @@ impl H264Encoder {
     #[must_use]
     pub fn from_plan(plan: SessionPlan) -> Self {
         let (config, resolution) = plan.output();
-        let mut encoder = Self::new(config.fps).with_policy(&config.policy);
+        let mut encoder =
+            Self::with_max_bps(config.fps, config.max_bps).with_policy(&config.policy);
         encoder.resolution = resolution;
         encoder
     }
@@ -3178,6 +3179,44 @@ mod tests {
         assert!(!e.stopped());
         e.frame_at = Some(Time(1_000_000 + REFINE_AFTER_US));
         assert!(e.stopped(), "给了时间：按停了多久，不管帧数");
+    }
+
+    #[test]
+    fn session_plan_bitrate_reaches_both_encoding_rate_paths() {
+        use peerdesk_core::policy::presentation::{Devices, Presentation};
+        for (host, quality, ceiling) in [
+            (30_000_000, 2_000_000, 2_000_000),
+            (3_000_000, 30_000_000, 3_000_000),
+            (80_000_000, 70_000_000, 70_000_000),
+        ] {
+            let plan = Presentation {
+                quality: Some(ContentPolicy {
+                    max_bps: quality,
+                    ..ContentPolicy::OFFICE
+                }),
+                ..Default::default()
+            }
+            .plan(
+                peerdesk_core::media::SenderConfig {
+                    max_bps: host,
+                    ..Default::default()
+                },
+                None,
+                Devices::default(),
+            )
+            .unwrap();
+            assert_eq!(plan.output().0.max_bps, ceiling);
+            let mut encoder = H264Encoder::from_plan(plan);
+            assert_eq!(encoder.encode_bps(usize::MAX), ceiling);
+            for (rate, expected) in [(ceiling * 2, ceiling), (ceiling / 2, ceiling / 2)] {
+                encoder.set_pace(Pace {
+                    at: Time::ZERO,
+                    rate_bps: rate,
+                    link_bps: rate,
+                });
+                assert_eq!(encoder.encode_bps(1), expected);
+            }
+        }
     }
 
     #[test]
