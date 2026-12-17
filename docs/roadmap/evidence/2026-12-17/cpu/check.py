@@ -51,6 +51,11 @@ def session(folder, names, count):
         hashes = rows(ROOT.parent / "motion/next-tables.csv")
         assert len(hashes) == 8
         assert all(ref[h["table"]] == h["next"] for h in hashes)
+    else:
+        original = ROOT.parent / f"motion/lan-fast-1440p{folder.name}-s1/confirmed.csv"
+        assert rows(original) == rows(folder / "base.csv")
+        binaries = {r["test"]: r["batch"] for r in rows(ROOT / "tables.csv")}
+        assert others[0]["batch"] == binaries["combined"]
     for row in others:
         assert all(row[k] == ref[k] for k in TABLES)
         trial, new = cost(folder, row)
@@ -110,4 +115,6 @@ def startup():
 if __name__ == "__main__":
     colors()
     session(ROOT, ["base", "speed", "simd", "combined", "assembled"], 713)
+    session(ROOT / "240", ["base", "combined"], 665)
+    session(ROOT / "144", ["base", "combined"], 563)
     startup()
