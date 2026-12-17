@@ -1130,7 +1130,9 @@ async fn recorded_picture(preferences: Option<host::PicturePreferences>) {
         (0, 0, 0, 0)
     );
     assert!(!st.truncated_tail && rec.count(Kind::Gap) == 0);
-    let end = rec.end().expect("正常收尾应当有结束记录");
+    let Some(end) = rec.end() else {
+        panic!("正常收尾应当有结束记录");
+    };
     assert!(
         matches!(end.reason, EndReason::Normal | EndReason::PeerQuit),
         "{:?}",
@@ -1181,7 +1183,7 @@ async fn recorded_picture(preferences: Option<host::PicturePreferences>) {
     assert_eq!(rec.count(Kind::Retransmit), rec.count(Kind::Transport));
     assert_eq!(rec.count(Kind::Retransmit), rec.count(Kind::Input));
     // 真实会话的记录大小（对照设计 1.6 节的估计）
-    eprintln!(
+    log::info!(
         "真实会话 {:.1} 秒：{} 字节，每秒 {:.0} 字节；反馈 {}、帧 {}、汇总各 {}",
         end.duration_us as f64 / 1e6,
         bytes.len(),
@@ -1230,7 +1232,9 @@ async fn recorded_picture(preferences: Option<host::PicturePreferences>) {
             reason: PreviousReason::Upgraded
         })
     );
-    let cend = crec.end().expect("控制端正常收尾应当有结束记录");
+    let Some(cend) = crec.end() else {
+        panic!("控制端正常收尾应当有结束记录");
+    };
     assert!(matches!(
         cend.reason,
         EndReason::Normal | EndReason::PeerQuit
@@ -1262,10 +1266,9 @@ async fn recorded_picture(preferences: Option<host::PicturePreferences>) {
     assert!(measured
         .iter()
         .all(|(at, m)| m.first_send_ago_us.is_some_and(|ago| ago <= *at)));
-    let base = crec
-        .meta
-        .clock_base_us
-        .expect("控制端的文件头有链路时钟基准");
+    let Some(base) = crec.meta.clock_base_us else {
+        panic!("控制端的文件头缺少链路时钟基准");
+    };
     // 到达时间是控制端的链路时钟：减去基准就是控制端的记录时间，落在会话里
     let cend_us = cend.duration_us;
     assert!(measured
