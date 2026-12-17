@@ -510,6 +510,43 @@ mod tests {
     }
 
     #[test]
+    fn motion_cost_belongs_to_the_end_of_the_interval_including_paid_frames() {
+        // 第 61 帧还在支付上一档 QP 的静止区。第 62 帧才有相同条件的起点。
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for (at, size) in [
+            (699804, 233368),
+            (741459, 30501),
+            (752567, 30619),
+            (766452, 26552),
+        ] {
+            g.capture_ready(Time(at), true);
+            publish_motion(&mut g, at, size, 32_000);
+        }
+        let supply = g.motion_supply(Time(772006)).unwrap();
+        assert_eq!(supply.payload_bytes, 87_672);
+        assert_eq!(supply.affordable_fps(16_790_400), Some(71));
+        assert_eq!(supply.affordable_fps(0), None);
+        assert_eq!(supply.affordable_fps(1), Some(0));
+        assert_eq!(MotionSupply::default().affordable_fps(100), None);
+        assert_eq!(supply.affordable_fps(87_672 * 8), Some(3));
+        assert_eq!(supply.affordable_fps(87_672 * 8 - 1), Some(2));
+        for (at, size) in [
+            (772006, 21990),
+            (783114, 27966),
+            (791445, 25219),
+            (802553, 28582),
+        ] {
+            g.capture_ready(Time(at), true);
+            publish_motion(&mut g, at, size, 24_000);
+        }
+        let all = g.motion_supply(Time(813661)).unwrap();
+        assert_eq!((all.cycles, all.payload_bytes), (7, 191_429));
+        assert_eq!(all.affordable_fps(16_790_400), Some(76));
+        assert_eq!(g.price().unwrap().affordable_fps, 77);
+        assert_eq!(g.fps(), 360);
+    }
+
+    #[test]
     fn forecast_distinguishes_capture_intervals_without_spending_the_quote() {
         let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
         publish_motion(&mut g, 0, 26_000, 16_000);

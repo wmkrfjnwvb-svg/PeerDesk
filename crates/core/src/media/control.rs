@@ -82,6 +82,15 @@ impl MediaSender {
 }
 
 impl FrameJob {
+    /// 以当前净速率和最近完整采集周期的原片成本估价。不叠加帧率限制。
+    #[must_use]
+    pub fn affordable_motion_fps(&self) -> Option<u64> {
+        if self.rate_stale {
+            return None;
+        }
+        self.control.supply?.affordable_fps(self.rate_bps)
+    }
+
     /// 只有实际触及画质上限的变化帧才能定价。尺寸来自码流，保护与排队证据来自开编快照。
     pub(super) fn motion_sample(
         &self,

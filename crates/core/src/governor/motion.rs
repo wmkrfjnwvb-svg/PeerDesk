@@ -127,7 +127,7 @@ impl Forecast {
     ) {
         self.observe(sample, cost, fps);
         if let Some((start, _)) = self.last {
-            self.clock.published(start, released);
+            self.clock.published(start, released, cost.size);
         }
     }
 

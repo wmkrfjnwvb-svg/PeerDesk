@@ -1392,7 +1392,17 @@ fn motion_supply_matches_the_source_wake_after_release_without_applying_a_second
     assert_eq!(supply.next_source_us, 23000 + 3 * 960);
     assert_eq!(supply.admission_us, 0);
     assert_eq!(preview.fps(), 360);
-    assert_eq!(tx.start_frame(start, 50_000).control, preview);
+    let mut job = tx.start_frame(start, 50_000);
+    assert_eq!(job.control, preview);
+    assert_eq!(supply.payload_bytes, 4 * 22123);
+    job.rate_bps = 16_790_400;
+    job.rate_stale = false;
+    assert_eq!(job.affordable_motion_fps(), Some(94));
+    job.rate_stale = true;
+    assert_eq!(job.affordable_motion_fps(), None);
+    job.rate_stale = false;
+    job.control.supply = None;
+    assert_eq!(job.affordable_motion_fps(), None);
     tx.delivery_path_changed(start.plus(1));
     tx.screen_changed(start.plus(2));
     assert!(tx.frame_control(start.plus(2)).supply.is_none());

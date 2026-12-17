@@ -1974,8 +1974,11 @@ impl MediaSender {
         if let Some(quote) = job.motion_quote() {
             diag::event("motion.quote", TraceKey::Frame(job.frame_id), || {
                 format!(
-                    "originals={} protected={} available={} oldest={oldest:?}",
-                    quote.originals, quote.protected, quote.available
+                    "originals={} protected={} available={} oldest={oldest:?} affordable_fps={:?}",
+                    quote.originals,
+                    quote.protected,
+                    quote.available,
+                    job.affordable_motion_fps()
                 )
             });
         }
