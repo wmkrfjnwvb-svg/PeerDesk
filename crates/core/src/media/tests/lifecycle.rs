@@ -1201,11 +1201,12 @@ fn local_and_separate_workers_use_the_same_session_ceiling() {
 }
 
 #[test]
-fn sustained_motion_quote_expires_on_a_usable_frame_or_missing_budget_evidence() {
+fn sustained_motion_keeps_a_one_byte_quote_but_expires_on_zero_or_invalid_evidence() {
     for (stale, rate, budget) in [
         (true, 16_790_400, 22_000),
         (false, 0, 22_000),
         (false, 16_790_400, 0),
+        (false, 16_790_400, 1),
         (false, 16_790_400, 24_776),
     ] {
         let mut tx = motion_with_reports(true, 0);
@@ -1235,6 +1236,8 @@ fn sustained_motion_quote_expires_on_a_usable_frame_or_missing_budget_evidence()
             packets.first().unwrap().body.len(),
             1162 + crate::proto::VIDEO_HEADER_LEN
         );
-        assert_eq!(tx.frame_control(at.plus(1000)).price, None);
+        // 一字节是有效的正数份额，仍可定价，但容不下单片补发，不能改变布局。
+        let expected = if budget == 1 { job.control.price } else { None };
+        assert_eq!(tx.frame_control(at.plus(1000)).price, expected);
     }
 }
