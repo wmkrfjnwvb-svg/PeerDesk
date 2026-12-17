@@ -1263,6 +1263,7 @@ pub struct H264Encoder {
 #[derive(Clone, Copy)]
 struct HardwareSubmission {
     key: bool,
+    key_reason: &'static str,
     plan: Option<(qp::Kind, u8)>,
     bps: u64,
     budget: usize,
@@ -1544,6 +1545,9 @@ impl H264Encoder {
         }
         self.timing.dropped = true;
         self.force_key |= request.key;
+        if self.key_reason.is_empty() {
+            self.key_reason = request.key_reason;
+        }
         let raised = request.bps.saturating_mul(2).min(self.max_bps);
         self.hw_floor = self.hw_floor.max(raised);
         log::info!(
@@ -1658,8 +1662,9 @@ impl H264Encoder {
                     self.force_key = request.key;
                 } else {
                     self.hw_sent.push_back(request);
-                    // 要求已经交给编码器了：不再对后面的帧重复要求
+                    // 接纳是关键帧请求的交接点。此后返回的旧输出不能清空新请求。
                     self.force_key = false;
+                    self.key_reason = "";
                 }
                 match got {
                     Some((data, key)) => self.hardware_output(data, key),
@@ -1686,6 +1691,7 @@ impl H264Encoder {
         let (bps, plan) = self.hw_plan(changed, key, bps, w, h).ok_or(Hw::Skipped)?;
         Ok(HardwareSubmission {
             key,
+            key_reason: self.key_reason,
             plan,
             bps,
             budget: self.last_budget,
@@ -2243,6 +2249,11 @@ impl H264Encoder {
             encode_log::Value(retry_us), data.len(),
             encode_log::Value(area.map(|a| a.by_points)), encode_log::Value(area.map(|a| a.by_detail))
         ));
+        self.force_key = false;
+        if key {
+            let reason = std::mem::take(&mut self.key_reason);
+            self.note_key(reason, fresh, size);
+        }
         Ok(Some(self.finish(
             &data,
             key,
@@ -2284,7 +2295,20 @@ impl H264Encoder {
         self.last_budget = request.budget;
         self.hw_last_bps = request.bps;
         self.timing.hardware = true;
+        if key {
+            self.note_key(request.key_reason, request.fresh, size);
+        }
         self.finish(data, key, size, request.changed, request.fresh, None)
+    }
+
+    fn note_key(&mut self, reason: &'static str, fresh: bool, size: (u16, u16)) {
+        self.timing.key_reason = if !reason.is_empty() {
+            reason
+        } else if fresh || self.encoded_size != Some(size) {
+            "第一帧或尺寸变了"
+        } else {
+            "编码器自己出的"
+        };
     }
 
     /// 编好一帧之后：更新补清晰的状态，加上帧头。
@@ -2297,17 +2321,6 @@ impl H264Encoder {
         fresh: bool,
         qp: Option<u8>,
     ) -> EncodedFrame {
-        if key {
-            // 为什么出了关键帧：要求的原因，或者第一帧 / 尺寸变了，或者编码器自己出的
-            self.timing.key_reason = if !self.key_reason.is_empty() {
-                std::mem::take(&mut self.key_reason)
-            } else if fresh || self.encoded_size != Some(size) {
-                "第一帧或尺寸变了"
-            } else {
-                "编码器自己出的"
-            };
-        }
-        self.force_key = false;
         self.encoded_size = Some(size);
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         // 硬件编码：QP 不是我们给的（或者要核对给的有没有照办），从码流里读
@@ -3914,6 +3927,7 @@ mod tests {
             .unwrap();
         assert!(f.key);
         assert_eq!(enc.backend_name(), "硬件 不收第一帧");
+        assert_eq!(enc.timing().key_reason, "第一帧或尺寸变了");
     }
 
     /// 画面停下后取攒着的帧时编码器出错：改用软件编码（说明原因），之后照常出画面。
@@ -3970,6 +3984,60 @@ mod tests {
         assert_eq!(e.drain(), Ok(()));
         assert_eq!(e.encode(&[], 0, true), Ok(Some((vec![1], true))));
         assert_eq!((e.name(), e.size()), ("同步", (2, 2)));
+    }
+
+    #[test]
+    fn hw_budget_old_output_cannot_cancel_a_rejected_recovery() {
+        // 第二帧留在后台。第三次提交要求修复，硬件不收输入，同时交回第二帧。
+        #[derive(Debug)]
+        struct Busy(u32, bool);
+        impl HardwareEncoder for Busy {
+            fn name(&self) -> &str {
+                "忙时返回上一帧"
+            }
+            fn size(&self) -> (u32, u32) {
+                (320, 192)
+            }
+            fn encode(
+                &mut self,
+                _: &[u8],
+                _: u64,
+                key: bool,
+            ) -> Result<Option<(Vec<u8>, bool)>, String> {
+                self.0 += 1;
+                match self.0 {
+                    2 => Ok(None),
+                    3 => Ok(Some((vec![1], self.1))),
+                    _ => Ok(Some((vec![1], key))),
+                }
+            }
+            fn last_rejected(&self) -> bool {
+                self.0 == 3
+            }
+        }
+        for old_key in [false, true] {
+            let image = picture(320, 192);
+            let mut enc = H264Encoder::new(30).with_hardware(if old_key {
+                |_, _, _, _| Ok(Box::new(Busy(0, true)))
+            } else {
+                |_, _, _, _| Ok(Box::new(Busy(0, false)))
+            });
+            assert!(enc.encode(1, &image, true, 10_000).unwrap().unwrap().key);
+            assert!(enc.encode(2, &image, true, 3_000).unwrap().is_none());
+            enc.on_lost(1);
+            let old = enc.encode(3, &image, true, 1_000).unwrap().unwrap();
+            assert_eq!(old.key, old_key);
+            assert_eq!(enc.timing().budget_bytes, 3_000);
+            assert_eq!(
+                enc.timing().key_reason,
+                if old_key { "编码器自己出的" } else { "" }
+            );
+            let repair = enc.encode(4, &image, true, 5_000).unwrap().unwrap();
+            assert!(repair.key, "丢帧后的关键帧请求必须重交");
+            assert_eq!(enc.timing().budget_bytes, 5_000);
+            assert!(enc.timing().key_reason.contains("丢了"));
+            assert!(!enc.encode(5, &image, true, 5_000).unwrap().unwrap().key);
+        }
     }
 
     #[test]
