@@ -1,0 +1,8 @@
+event 23364 813661 pacer.dispatch NA 813661 motion.quote 69
+[('phase', 'enter', 'decision'), ('call_id', '23364', '0'), ('function', 'pacer.dispatch', 'motion.quote'), ('frame_id', 'NA', '69'), ('detail', 'rate_bps=51720000 queued_bytes=0 target_bps=21000000', 'originals=30443 protected=35243 available=29268 oldest=Some(67)')]
+feedback scheduled common prefix equal
+pacing kind common prefix equal
+frames captured_us common prefix equal
+frames budget_bytes 97  14826 14827
+frames shown_us 92  1025344 1025341
+frames luma_psnr_db common prefix equal
