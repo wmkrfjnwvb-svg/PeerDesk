@@ -12,7 +12,8 @@ use peerdesk_core::file::FileMsg;
 use peerdesk_core::frame::Frame;
 use peerdesk_core::input::{InputEvent, InputReceiver, KeyState};
 use peerdesk_core::media::{encode_job, FrameJob, MediaSender, Outgoing, SenderConfig};
-use peerdesk_core::policy::ContentPolicy;
+use peerdesk_core::policy::presentation::{Devices, Presentation, SessionPlan};
+use peerdesk_core::policy::{ContentPolicy, Scene};
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose, RejectReason};
 use peerdesk_core::reaction::{Busy, HostStamper};
 use peerdesk_core::session::{Session, SessionConfig, State};
@@ -203,6 +204,14 @@ impl Default for Permissions {
     }
 }
 
+/// 本次 H.264 会话的本地请求。未指定时沿用被控端的设置，未知的设备能力留空。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PicturePreferences {
+    pub presentation: Presentation,
+    pub scene: Option<Scene>,
+    pub devices: Devices,
+}
+
 /// 被控端会话的参数。
 #[derive(Debug, Clone)]
 pub struct HostOptions {
@@ -263,6 +272,37 @@ impl HostOptions {
             record: None,
             power: None,
         }
+    }
+
+    fn picture_plan(
+        &self,
+        caps: Caps,
+        rtt_us: u64,
+        max_payload: usize,
+        preferences: PicturePreferences,
+    ) -> Result<SessionPlan, NetError> {
+        let host = SenderConfig {
+            fps: self.fps,
+            start_bps: self.start_bps,
+            min_bps: MIN_BPS,
+            max_bps: self.max_bps,
+            profile: Profile::select(rtt_us, false, false),
+            deadline_us: FRAME_DEADLINE_US,
+            max_payload,
+            estimator: EstimatorKind::PRODUCT,
+            policy: self.policy,
+        };
+        // 块编码没有 H.264 的几何和码控接口，两端未协商出 H.264 时保留原会话。
+        let request = if caps.has(Caps::H264) {
+            preferences
+        } else {
+            PicturePreferences::default()
+        };
+        request
+            .presentation
+            .plan(host, request.scene, request.devices)
+            .filter(|plan| plan.output().0.fps <= 1_000_000) // 节拍至少为一微秒
+            .ok_or(NetError::Protocol("画面设置与被控端能力不兼容"))
     }
 
     /// 只保留采集、显示和传输反馈。权限检查仍在接收路径执行，不依赖对端认出标记。
@@ -736,11 +776,22 @@ pub async fn serve(
 
 impl Accepted {
     /// 提供画面、收键鼠输入、收文件，直到任一方结束。
-    #[allow(clippy::too_many_lines)]
     pub async fn serve_picture(
         self,
         source: Box<dyn ScreenSource>,
         sink: Box<dyn InputSink>,
+    ) -> Result<HostReport, NetError> {
+        self.serve_picture_with(source, sink, PicturePreferences::default())
+            .await
+    }
+
+    /// 提供画面时应用本次会话的偏好。设备上限由调用方提供，握手格式保持不变。
+    #[allow(clippy::too_many_lines)]
+    pub async fn serve_picture_with(
+        self,
+        source: Box<dyn ScreenSource>,
+        sink: Box<dyn InputSink>,
+        preferences: PicturePreferences,
     ) -> Result<HostReport, NetError> {
         let Accepted {
             link,
@@ -754,12 +805,15 @@ impl Accepted {
             trace,
             purpose: _,
         } = self;
+        let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
+        let plan = opts.picture_plan(caps, rtt_us, link.max_payload(), preferences)?;
+        let (config, _) = plan.output();
         let mut source = PictureSource::new(source);
         // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
         let mut frame_log = crate::framelog::FrameLog::from_env();
 
         let mut ticker =
-            tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(opts.fps)));
+            tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(config.fps)));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
         // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
@@ -789,10 +843,9 @@ impl Accepted {
             .filter(|_| opts.permissions.audio && caps.has(Caps::AUDIO));
         let (mut input_events, mut bad_datagrams) = (0u64, 0u64);
         let mut input_denied = 0u64;
-        let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
         // 两端都支持 H.264 就用它，否则用块编码。
-        let encoder: Box<dyn VideoEncoder> = if caps.common(Caps::H264) == Caps::H264 {
-            Box::new(H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy))
+        let encoder: Box<dyn VideoEncoder> = if caps.has(Caps::H264) {
+            Box::new(H264Encoder::from_plan(plan))
         } else {
             Box::new(TileEncoder::new())
         };
@@ -805,21 +858,8 @@ impl Accepted {
         let router_task =
             send_stats.then(|| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
         let mut screen_size = (0u16, 0u16);
-        let mut media = MediaSender::detached(
-            SenderConfig {
-                fps: opts.fps,
-                start_bps: opts.start_bps,
-                min_bps: MIN_BPS,
-                max_bps: opts.max_bps,
-                profile: Profile::select(rtt_us, false, false),
-                deadline_us: FRAME_DEADLINE_US,
-                max_payload: link.max_payload(),
-                estimator: EstimatorKind::PRODUCT,
-                policy: opts.policy,
-            },
-            codec,
-        );
-        crate::note!(info, "内容策略：{}", opts.policy.name);
+        let mut media = MediaSender::detached_with_plan(plan, codec);
+        crate::note!(info, "内容策略：{}", config.policy.name);
         media.set_reports(true);
         let stage_on = caps.has(Caps::STAGE_TIMING);
         if stage_on {
@@ -878,10 +918,10 @@ impl Accepted {
                 caps: caps.0,
                 codec: if codec == Codec::H264 { "h264" } else { "tile" },
                 estimator: media.estimator(),
-                policy: opts.policy.name,
-                fps: opts.fps,
-                start_bps: opts.start_bps,
-                max_bps: opts.max_bps,
+                policy: config.policy.name,
+                fps: config.fps,
+                start_bps: config.start_bps,
+                max_bps: config.max_bps,
                 wall_start_us: wall_now_us(),
             };
             HostJournal::open(setup, &params, link.now(), last_quic)
@@ -1646,8 +1686,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn picture_only_keeps_negotiated_h264_proof_without_granting_audio() {
+    fn picture_options(fps: u32) -> HostOptions {
         let cfg = SessionConfig {
             device_id: 1,
             region: String::new(),
@@ -1656,7 +1695,73 @@ mod tests {
             auth: Auth::Open,
             binding: Vec::new(),
         };
-        let mut opts = HostOptions::new(cfg, 30, PathBuf::new());
+        HostOptions::new(cfg, fps, PathBuf::new())
+    }
+
+    #[test]
+    fn picture_plan_combines_limits_without_changing_old_or_tile_sessions() {
+        use peerdesk_core::policy::presentation::Resolution;
+        use std::num::NonZeroU16;
+        let mut opts = picture_options(240);
+        opts.max_bps = 6_000_000;
+        let cap = Resolution::bounds(1920, 1080).unwrap();
+        let preferences = PicturePreferences {
+            presentation: Presentation {
+                target_fps: NonZeroU16::new(144),
+                quality: Some(ContentPolicy {
+                    max_bps: 2_000_000,
+                    ..ContentPolicy::DESIGN
+                }),
+                resolution: cap,
+            },
+            scene: Some(Scene::Game),
+            devices: Devices {
+                display: NonZeroU16::new(120),
+                ..Devices::default()
+            },
+        };
+        let resolve = |caps, request| opts.picture_plan(caps, 20_000, 1_113, request).unwrap();
+        let original = resolve(Caps::H264, PicturePreferences::default());
+        let (host, resolution) = original.output();
+        assert_eq!(resolution, Resolution::Adaptive);
+        assert_eq!(
+            (host.fps, host.max_bps, host.max_payload),
+            (240, 6_000_000, 1_113)
+        );
+        assert_eq!(host.policy, opts.policy);
+        assert_eq!(resolve(Caps(0), preferences), original);
+        let plan = resolve(Caps::H264, preferences);
+        let (config, resolution) = plan.output();
+        assert_eq!(config.fps, 120);
+        assert_eq!(config.max_bps, 2_000_000);
+        assert!(config.start_bps <= config.max_bps);
+        assert_eq!(config.policy.scene, Scene::Game);
+        assert_eq!(resolution, cap);
+        assert_eq!(
+            plan.inputs(),
+            (preferences.presentation, preferences.devices)
+        );
+        let tx = MediaSender::detached_with_plan(plan, Codec::H264);
+        assert_eq!(tx.fps(), 120);
+        assert_eq!(tx.encode_size((3840, 2160)), (1920, 1080));
+    }
+
+    #[test]
+    fn picture_plan_rejects_an_empty_rate_range_before_opening_an_encoder() {
+        let mut opts = picture_options(30);
+        opts.max_bps = MIN_BPS - 1;
+        assert!(opts
+            .picture_plan(Caps::H264, 100, 1_113, PicturePreferences::default())
+            .is_err());
+        let excessive = picture_options(1_000_001);
+        assert!(excessive
+            .picture_plan(Caps::H264, 100, 1_113, PicturePreferences::default())
+            .is_err());
+    }
+
+    #[test]
+    fn picture_only_keeps_negotiated_h264_proof_without_granting_audio() {
+        let mut opts = picture_options(30);
         opts.restrict_to_picture();
         assert_eq!(
             opts.session.caps.h264_proof(),
@@ -1739,7 +1844,7 @@ mod tests {
 
     #[test]
     fn picture_plan_keeps_the_rgb_proof_at_a_smaller_requested_size() {
-        use peerdesk_core::policy::presentation::{Devices, Presentation, Resolution};
+        use peerdesk_core::policy::presentation::Resolution;
         use peerdesk_core::screen::Screen;
         let plan = Presentation {
             resolution: Resolution::bounds(160, 96).unwrap(),
