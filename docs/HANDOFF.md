@@ -2,7 +2,7 @@
 
 **主线 `v1-codex` · 2026-12-17 · P0.3 阶段测试版 [451261a8](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/451261a8db2f1a5ccb992c7c6c6000bac3e66220)**
 
-**最新进展**　[异步编码预算](roadmap/00-h264-hardware-budget.md) · [同画质成本和节奏核验](roadmap/00-h264-entropy.md) · [自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
+**最新进展**　[控制反馈](roadmap/00-h264-control-feedback.md) · [异步编码预算](roadmap/00-h264-hardware-budget.md) · [同画质成本和节奏核验](roadmap/00-h264-entropy.md) · [自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
 
 先确认用户运行的版本、两端系统和实际编码后端。沿同一次会话找第一处行为差异，最后核对画面、输入响应、流量和计算时间。
 
@@ -56,6 +56,8 @@ python3 -B scripts/network_contract.py
 - 首场重传 106 → 0，线上字节 981129 → 865156，画面变化到显示 P95 从 60.1 降到 51.1 ms。独立调研指标中相邻显示间隔 P50、P95 分别增加 0.488、0.153 ms。720p 和 4K 还剩 43、522 片。下方建议目标继续保留。
 - 固定 144 场开发配置和默认配置分别与改前同配置逐项对照，均同指纹。相对 `93aaefc` 的历史差距分别仍为 768 和 792 项。扩展 4840 场中，1 场有 7 项改善，其余 4839 场持平。该计数只覆盖严格脚本，暂未看到普遍提速。
 - Linux 全仓覆盖率本地复验 99.06%，大屏 Wi-Fi 长测通过。[云端 CI](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/49899662628) 行覆盖率 99.05%，真实 X11 回环和 NAT 打洞通过。CI 最终失败，默认 E2E 仍有[上版四项失败](roadmap/build-451261a.md#验收与复验)。默认 `desktop_metrics` 130 场两版文件一致，启动与办公有缺测，严格比较返回 2。没有完成真机硬编、物理刷新和整机首屏验收。
+
+**①③④⑥ 补确认出口**　开发分支 `6ee66ebd` 修复[控制端丢失送达标志](roadmap/00-h264-control-feedback.md)。同一份 20 B 补确认此前将末次网络丢包样本从 111‰ 覆盖为 0，修复后只结算送达。默认核心库 856 项通过，QUIC 回环 7 + 2 项通过。未启用客户端阶段回传，未测线上频率。
 
 **①⑤⑥ 游戏目标帧率**　[采集和输出时钟分开](roadmap/00-h264-hardware-budget.md#为什么-240-hz-采集选-144-帧只能发到-120)。开发分支 `4ab878d3`。复用约六秒的 240 Hz 采集记录，只重放时点。目标 144 fps，准许发布 720 → 864 次，最长间隔仍为 8,332 µs。固定 100 B 的测试帧，未测真实硬件显示和总流量收益。
 
