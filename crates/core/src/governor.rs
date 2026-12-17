@@ -194,6 +194,14 @@ impl FpsGovernor {
         self.cadence.due(now, self.scene, self.fps())
     }
 
+    /// 仅在节奏挡住新画面时预约，重复查询不改变时点。
+    pub(crate) fn retry_at(&self, now: Time) -> Option<Time> {
+        if self.due(now) {
+            return None;
+        }
+        self.cadence.next_slot(self.fps())
+    }
+
     /// 开始编一帧（帧间隔从这里算）。
     pub const fn on_start(&mut self, now: Time) {
         self.frame_start = Some(now);
@@ -752,6 +760,23 @@ mod tests {
         let (fps, why) = run(took);
         assert!(fps < 60 && why.is_some_and(|w| w.contains("CPU 跟不上")));
         assert_eq!(run(timing.busy_us(took)), (60, None));
+    }
+
+    #[test]
+    fn an_early_wake_gets_one_full_slot_without_spending_the_jitter_margin() {
+        let mut g = FpsGovernor::new(10);
+        assert_eq!(g.retry_at(Time::ZERO), None);
+        g.on_start(Time(1_020_000));
+        g.on_frame(Time(1_022_000), 2_000, false, 100, 1_000, None);
+        // 新画面与普通节拍都早到，不能每次都把下一次唤醒往后推。
+        for at in [1_060_000, 1_100_000, 1_109_999] {
+            assert_eq!(g.retry_at(Time(at)), Some(Time(1_120_000)));
+        }
+        // 外部机会若已经可用，不能再预约一次，也不能按 90% 周期主动提速。
+        for at in [1_110_000, 1_120_000, 1_200_000] {
+            assert!(g.due(Time(at)));
+            assert_eq!(g.retry_at(Time(at)), None);
+        }
     }
 
     #[test]

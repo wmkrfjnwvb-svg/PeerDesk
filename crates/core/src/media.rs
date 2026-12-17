@@ -1403,6 +1403,12 @@ impl MediaSender {
             && self.governor.due(now)
     }
 
+    /// 新画面早到时，建议主机何时再试。届时仍须重新检查网络、授权和编码器。
+    #[must_use]
+    pub fn frame_retry_at(&self, now: Time) -> Option<Time> {
+        self.governor.retry_at(now)
+    }
+
     /// 编码线程报告这一帧编了多久（微秒）、是不是硬件编码（流水线的，CPU 过载门限放宽），
     /// 在 [`Self::finish_frame`] 之前调用。只算在算的时间：等显卡读回、等锁的时间调用方要先扣掉
     /// （[`crate::video::EncodeTiming::wait_us`]），那不是 CPU 跟不上。
@@ -3551,6 +3557,23 @@ mod tests {
         let blocked = tx.request_frame(Time(100_000), true, false, true);
         assert_eq!(blocked.decision(), Decision::Network(Block::Reference));
         assert_eq!(tx.net_limited, Some((Time(100_000), NetCause::KeyPending)));
+    }
+
+    #[test]
+    fn a_scheduled_recheck_cannot_advance_the_clock_or_bypass_a_pending_key() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let first = Screen::new(64, 64, 1);
+        assert!(tx.frame_retry_at(Time::ZERO).is_none());
+        let _key = tx.on_frame(Time::ZERO, &first, true, 10_000).unwrap();
+        assert!(!tx.frame_gate(Time(1_000), true, false));
+        let before = (tx.clock, tx.net_limited, tx.stats());
+        let check = tx.frame_retry_at(Time(1_000)).unwrap();
+        assert_eq!(check, Time(33_334));
+        assert_eq!(tx.frame_retry_at(Time(20_000)), Some(check));
+        assert_eq!((tx.clock, tx.net_limited, tx.stats()), before);
+        assert!(!tx.frame_gate(check, true, false));
+        assert_eq!(tx.net_limited, Some((check, NetCause::KeyPending)));
+        assert_eq!(tx.frame_retry_at(check), None);
     }
 
     /// 发送量受谁限制按原因判：有任何网络受限的原因就不算应用受限，500 ms 都没有、发出的量也少才算。

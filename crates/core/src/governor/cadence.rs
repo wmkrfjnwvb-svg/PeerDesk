@@ -26,6 +26,12 @@ impl Cadence {
         }
     }
 
+    /// 主动重试用完整的一拍。旧的迟到补偿和抖动容差只接纳已经到来的画面。
+    pub(super) fn next_slot(&self, rate: u32) -> Option<Time> {
+        self.last
+            .map(|start| start.plus(SECOND_US.div_ceil(u64::from(rate))))
+    }
+
     pub(super) fn published(
         &mut self,
         start: Time,

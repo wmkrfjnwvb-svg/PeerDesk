@@ -50,8 +50,10 @@ const FILE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 
 mod capture;
+mod clock;
 use capture::Changes;
 pub use capture::{ScreenSample, ScreenSource};
+use clock::CaptureClock;
 
 /// 编码器、已排队的分片及补发缓存只属于同一屏幕和授权代。换代时一起结束。
 struct PictureSource {
@@ -77,15 +79,6 @@ impl PictureSource {
         }
         let sample = self.inner.sample();
         self.current().then_some(sample).ok_or(STOPPED_BY_HOST)
-    }
-}
-
-/// 等下一个节拍，或者来源说有新画面了，先到先算。两者都不会丢：节拍错过了按 `Skip` 补一次，
-/// `Notify::notify_one` 在没人等时留一张票，下次一等就到。
-async fn tick_or_wake(ticker: &mut tokio::time::Interval, wake: &tokio::sync::Notify) {
-    tokio::select! {
-        _ = ticker.tick() => {}
-        () = wake.notified() => {}
     }
 }
 
@@ -770,9 +763,7 @@ impl Accepted {
         // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
         let mut frame_log = crate::framelog::FrameLog::from_env();
 
-        let mut ticker =
-            tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(config.fps)));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut clock = CaptureClock::new(config.fps);
         // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
         // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
         let frame_wake = Arc::new(tokio::sync::Notify::new());
@@ -1189,7 +1180,7 @@ impl Accepted {
                     }
                     last_stats = now;
                 }
-                () = tick_or_wake(&mut ticker, &frame_wake) => {
+                notified = clock.next(&frame_wake) => {
                     let sample = match source.sample() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
@@ -1246,7 +1237,12 @@ impl Accepted {
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
-                    if !media.frame_gate(link.now(), demand.wanted(), pacer_busy) {
+                    let now = link.now();
+                    if !media.frame_gate(now, demand.wanted(), pacer_busy) {
+                        if notified && pending_change {
+                            let retry = media.frame_retry_at(now);
+                            clock.defer(retry.map(|at| Duration::from_micros(at.since(now))));
+                        }
                         // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
                         stamper.gated();
                         continue;
