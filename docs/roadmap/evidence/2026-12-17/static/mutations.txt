@@ -1,0 +1,22 @@
+KILLED    crates/media/src/encode/software/detail.rs:25 + -> -
+KILLED    crates/media/src/encode/software/detail.rs:25 1 -> 0
+KILLED    crates/media/src/encode/software/detail.rs:44 != -> ==
+KILLED    crates/media/src/encode/software/detail.rs:44 || -> &&
+KILLED    crates/media/src/encode/software/detail.rs:44 == -> !=
+KILLED    crates/media/src/encode/software/detail.rs:56 == -> !=
+KILLED    crates/media/src/encode/software/detail.rs:56 && -> ||
+KILLED    crates/media/src/encode/software/detail.rs:287 > -> >=
+KILLED    crates/media/src/encode/software/detail.rs:294 == -> !=
+KILLED    crates/media/src/encode/software/detail.rs:294 0 -> 1
+KILLED    crates/media/src/encode/software/detail.rs:298 == -> !=
+KILLED    crates/media/src/encode/software/detail.rs:298 || -> &&
+KILLED    crates/media/src/encode/software/detail.rs:340 == -> !=
+KILLED    crates/media/src/encode/software/detail.rs:341 && -> ||
+KILLED    crates/media/src/encode/software/detail.rs:342 && -> ||
+KILLED    crates/media/src/encode/software/detail.rs:343 && -> ||
+KILLED    crates/media/src/encode/software/detail.rs:343 delete !
+KILLED    crates/media/src/encode/software/detail.rs:344 && -> ||
+KILLED    crates/media/src/encode/software/detail.rs:347 && -> ||
+KILLED    crates/media/src/encode/software/detail.rs:347 delete !
+KILLED    crates/media/src/encode/software/detail.rs:426 > -> >=
+KILLED    crates/media/src/encode/software/detail.rs:439 <= -> <

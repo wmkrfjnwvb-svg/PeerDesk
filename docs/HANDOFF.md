@@ -2,7 +2,7 @@
 
 **主线 `v1-codex` · 2026-12-17 · P0.3 阶段测试版 [451261a8](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/451261a8db2f1a5ccb992c7c6c6000bac3e66220)**
 
-**最新进展**　[CPU 降档和恢复](roadmap/00-h264-cpu.md#cpu-轻载和真正升档) · [静止后首个变化](roadmap/00-h264-screen-sample.md) · [控制反馈](roadmap/00-h264-control-feedback.md) · [异步编码预算](roadmap/00-h264-hardware-budget.md) · [同画质成本和节奏核验](roadmap/00-h264-entropy.md) · [自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
+**最新进展**　[静止文字与中断](roadmap/evidence/2026-12-17/static/README.md) · [CPU 降档和恢复](roadmap/00-h264-cpu.md#cpu-轻载和真正升档) · [静止后首个变化](roadmap/00-h264-screen-sample.md) · [控制反馈](roadmap/00-h264-control-feedback.md) · [异步编码预算](roadmap/00-h264-hardware-budget.md) · [同画质成本和节奏核验](roadmap/00-h264-entropy.md) · [自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
 
 先确认用户运行的版本、两端系统和实际编码后端。沿同一次会话找第一处行为差异，最后核对画面、输入响应、流量和计算时间。
 
@@ -56,6 +56,10 @@ python3 -B scripts/network_contract.py
 - 首场重传 106 → 0，线上字节 981129 → 865156，画面变化到显示 P95 从 60.1 降到 51.1 ms。独立调研指标中相邻显示间隔 P50、P95 分别增加 0.488、0.153 ms。720p 和 4K 还剩 43、522 片。下方建议目标继续保留。
 - 固定 144 场开发配置和默认配置分别与改前同配置逐项对照，均同指纹。相对 `93aaefc` 的历史差距分别仍为 768 和 792 项。扩展 4840 场中，1 场有 7 项改善，其余 4839 场持平。该计数只覆盖严格脚本，暂未看到普遍提速。
 - Linux 全仓覆盖率本地复验 99.06%，大屏 Wi-Fi 长测通过。[云端 CI](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/49899662628) 行覆盖率 99.05%，真实 X11 回环和 NAT 打洞通过。CI 最终失败，默认 E2E 仍有[上版四项失败](roadmap/build-451261a.md#验收与复验)。默认 `desktop_metrics` 130 场两版文件一致，启动与办公有缺测，严格比较返回 2。没有完成真机硬编、物理刷新和整机首屏验收。
+
+**②⑤⑥ 静止文字与输入恢复**　开发分支 `h264/adaptive-policy` 的 `5c46e59b`、`985e8561` 已通过[三张软件桌面和首场 16 个打断时点](roadmap/evidence/2026-12-17/static/README.md)。原片 QP 到底仍会跳过文字，现按已交码流重建的误差分批细化，逐行记质量，下一批先抵扣实付超额。首场边缘误差 21.9197 → 1.6001，独立参考 1.0159。静止 15 幅、1 次 IDR 不变，最大补帧 55742 → 41098 B。九段运动总量和各段峰值下降，仍有 41 个视频帧增大。单执行单元沿用普通路径，旧文字门槛仍未过。96 对复核中，静态循环墙钟中位数 279.4 → 242.2 ms，进程 CPU 的 P95 却从 681.9 增到 715.7 ms，暂停扩场。只在多核软件、原尺寸 RGB、首帧 QP26 这组输入上复验，未做整机和全量验收。复核用 `python3 -I docs/roadmap/evidence/2026-12-17/static/check.py`。
+
+**下一次接手**　先查下文 144 场和静止单场各自的输入条件。前者在静止补丁之前完成，日志未出现匹配的新开 QP26 帧。按首个行为差异查忙机在第 16 拍是否仍在等参考、实际会话能否取得空闲回执，再决定是否扩场。高刷持续超额仍从[实际编码成本](roadmap/00-h264-forecast.md)和[质量下界](roadmap/00-h264-entropy.md)续接，360 档约 47% 的原片超支仍在。勿把单个默认 CI 失败的局部通过、历史 768 项和整版验收混在一起。
 
 **开发分支固定 144 场复核**　[原始表与复核方法](roadmap/evidence/2026-12-17/ms144/README.md)对应 `f4c8f784`，12 条微软轨迹各 12 个种子。与 12 月 15、16 日两份同配置开发基准逐场核对，144 场指纹和墙钟以外的所有结果列相同。相对早期冻结表仍有 108 场共 768 项退步。已核对这套开发配置，未全量重跑默认配置和扩展网络。
 
