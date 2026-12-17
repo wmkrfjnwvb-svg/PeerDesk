@@ -106,8 +106,11 @@ pub(super) fn motion_width(len: usize, max: usize, ratio: u16, share: usize) -> 
     if data < 2 || crate::transport::rs_count(data, ratio) == 0 {
         return max;
     }
-    let width = len.div_ceil(data);
-    if width.saturating_add(HEADER_LEN + VIDEO_HEADER_LEN) <= share {
+    // 均分会把所有空隙挤到末包。以一个原片的包头为单位，
+    // 填充能付清整份头部才调整一次，剩余空隙留给末包，不依赖带宽或仿真时钟。
+    let headers = HEADER_LEN + VIDEO_HEADER_LEN;
+    let width = max.saturating_sub(headers);
+    if width >= crate::video::FRAME_HEADER_LEN && len.div_ceil(data) <= width && share >= max {
         width
     } else {
         max
@@ -145,9 +148,17 @@ mod tests {
 
 #[test]
 fn pressure_can_shorten_parity_but_keeps_data_count_and_retry_room() {
-    // 第69帧，25 片原包不变，4 片校验各少发 35 字节。
-    assert_eq!(motion_width(28_168, 1162, 150, 23442), 1127);
+    // 第69帧，25 片原包不变，4 片校验各少发一份原片头。
+    assert_eq!(motion_width(28_168, 1162, 150, 23442), 1130);
     for (len, ratio, share) in [(1, 150, 23442), (28_168, 0, 23442), (28_168, 150, 50)] {
         assert_eq!(motion_width(len, 1162, ratio, share), 1162);
     }
+}
+
+#[test]
+fn a_partial_header_saving_does_not_justify_repacking_a_whole_frame() {
+    // 第73帧每列只有20 B，重排后原片末包反而晚到。
+    assert_eq!(motion_width(28_548, 1162, 150, 20_213), 1162);
+    // 第79帧能负担一整个外层包头和视频头。保留剩余的尾片空间。
+    assert_eq!(motion_width(24_776, 1162, 150, 22_000), 1130);
 }
