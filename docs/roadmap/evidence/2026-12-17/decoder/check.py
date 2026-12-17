@@ -83,3 +83,24 @@ if __name__ == "__main__":
     costly = [r for r in rows(ROOT / "slow", "decode") if int(r["charged_us"]) > 50_013]
     assert [(r["frame_id"], r["charged_us"]) for r in costly] == [("13", "150703")]
     assert (len(slow), len(waits)) == (173, 116)
+
+    slow_ops = rows(ROOT / "slow", "opportunities")
+    a, b = next((a, b) for a, b in zip(new, slow_ops) if a != b)
+    assert (a["at_us"], a["decision"], b["decision"]) == ("766659", "cadence", "start")
+    print("慢服务后第一次开编分歧", a["at_us"], a["decision"], "→", b["decision"])
+    for name, frames in (("pace", paced), ("slow", slow)):
+        reports = rows(ROOT / name, "decode_receipts")
+        eligible = []
+        for opportunity in rows(ROOT / name, "opportunities"):
+            t = int(opportunity["at_us"])
+            ids = [int(r["frame_id"]) for r in reports if int(r["received_us"]) <= t][-2:]
+            if len(ids) < 2:
+                continue
+            ages = [t - int(frames[i-1]["first_send_us"]) for i in ids]
+            if max(ages) <= 250_000:
+                eligible.append(t)
+            if t == 766_659:
+                print(name, "最近两个已接收帧号", ids, "首次发送距今", ages)
+        print(name, "两份同时满足 250ms 的最后一次机会", max(eligible))
+        if name == "slow":
+            assert max(eligible) == 733_326
