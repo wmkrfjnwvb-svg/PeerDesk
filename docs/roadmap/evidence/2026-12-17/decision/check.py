@@ -104,8 +104,8 @@ def neighbors():
     root = ROOT / "neighbors"
     with (root / "sha256.csv").open(encoding="utf-8") as source:
         hashes = list(csv.DictReader(source))
-    assert len(hashes) == 14
-    for group, count in (("scenes", 3), ("startup", 4)):
+    assert len(hashes) == 16
+    for group, count in (("scenes", 3), ("startup", 4), ("rome", 1)):
         runs = [RULES["load_strict"](root / f"{group}-{side}.csv")
                 for side in ("base", "candidate")]
         a, b = runs
@@ -119,7 +119,7 @@ def neighbors():
             assert set(proof) == {"base", "candidate"}
             first = proof["base"]
             assert all(first[t] == proof["candidate"][t] for t in first if t != "side")
-            if group == "scenes":
+            if group in ("scenes", "rome"):
                 assert (root / (result["name"] + ".world")).is_file()
         print(group, count, "场，结果与七组记录摘要相同")
 
@@ -178,6 +178,23 @@ def encoders():
     print("第 69–114 帧相同采集与 QP 下，摄像头预设更费原片，43 帧亮度误差增加。")
 
 
+def qp_prices():
+    with (ROOT / "qp.csv").open(encoding="utf-8") as source:
+        rows = list(csv.DictReader(source))
+    reference = table("game3")
+    assert len(rows) == 46
+    for r in rows:
+        frame = reference[int(r["frame"])-1]
+        assert frame["budget_bytes"] == r["share"]
+        assert frame["payload_bytes"] == r["bytes_30"]
+    budget = total(rows, "share")
+    assert budget == 835139 and total(rows, "bytes_31") == 844553
+    for q in (30, 31, 34):
+        size = total(rows, f"bytes_{q}")
+        delta = [10*math.log10(int(r["luma_sse_30"])/int(r[f"luma_sse_{q}"])) for r in rows]
+        print(f"QP {q}，{size} B，份额的 {size/budget:.4f} 倍，亮度下降 {sum(d < 0 for d in delta)} 帧，平均变化 {sum(delta)/len(delta):.4f} dB")
+
+
 if __name__ == "__main__":
     motion(table("game3"))
     assert packets("game3", 73) == 855558 and packets("compact", 73) == 855571
@@ -188,3 +205,4 @@ if __name__ == "__main__":
     neighbors()
     windows()
     encoders()
+    qp_prices()
