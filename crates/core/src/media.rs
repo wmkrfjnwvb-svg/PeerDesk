@@ -505,9 +505,9 @@ pub fn encode_job(
     frame: &Frame,
     changed: bool,
 ) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
-    prepare(encoder, job);
-    let encoded = encoder.encode_frame(job.frame_id, frame, changed, job.budget)?;
-    Ok((encoded, encoder.refine_status()))
+    run_job(encoder, job, |encoder, job| {
+        encoder.encode_frame(job.frame_id, frame, changed, job.budget)
+    })
 }
 
 /// 在编码器所在的地方执行内容描述任务；通知准备与像素任务使用同一处规则。
@@ -517,8 +517,19 @@ pub fn encode_described_job(
     content: &ContentDesc,
     changed: bool,
 ) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
+    run_job(encoder, job, |encoder, job| {
+        encoder.encode_described(job.frame_id, content, changed, job.budget)
+    })
+}
+
+/// 同步、异步、内容描述在同一个调用内提交参数并读回本次编码后的状态。
+fn run_job(
+    encoder: &mut dyn VideoEncoder,
+    job: &FrameJob,
+    encode: impl FnOnce(&mut dyn VideoEncoder, &FrameJob) -> Result<Option<EncodedFrame>, Error>,
+) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
     prepare(encoder, job);
-    let encoded = encoder.encode_described(job.frame_id, content, changed, job.budget)?;
+    let encoded = encode(encoder, job)?;
     Ok((encoded, encoder.refine_status()))
 }
 
@@ -661,7 +672,7 @@ pub struct MediaSender {
     codec: Codec,
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
-    refine: bool,
+    refine: RefineStatus,
     /// 上次因交网预算不足暂缓。只由下一次成功发布消费。
     deferred: bool,
     network: Network,
@@ -778,7 +789,7 @@ impl MediaSender {
             codec,
             notes: (Vec::new(), None),
             deferred: false,
-            refine: false,
+            refine: RefineStatus::Idle,
             flight: flight::Flight::default(),
             last_frame: 0,
             reference: reference::Reference::default(),
@@ -1751,23 +1762,50 @@ impl MediaSender {
         self.flight.contains(self.reference.anchor())
     }
 
-    /// 画面没变时还要不要按时交来（编码器在补清晰或要恢复）。
+    /// 同步和分离线程采用同一份编码器状态。等待静止仍是待办，不能判成完全空闲。
+    fn refinement(&self) -> RefineStatus {
+        self.encoder
+            .as_ref()
+            .map_or(self.refine, |e| e.refine_status())
+    }
+
+    /// 有没有未完成的画面工作，包括下一拍尚不能执行的细化。
     #[must_use]
     pub fn wants_frame(&self) -> bool {
         self.frame_demand(false).wanted()
     }
 
-    /// 只读快照。需求合并在这里完成，采集端和仿真不各自决定要不要出帧。
+    /// 只读快照。需求参与网络准入和恢复判定，不等于必须唤醒编码线程。
     #[must_use]
     pub fn frame_demand(&self, changed: bool) -> Demand {
         Demand {
             changed,
-            encoder: self
-                .encoder
-                .as_ref()
-                .map_or(self.refine, |e| e.wants_refine()),
+            encoder: self.refinement() != RefineStatus::Idle,
             loss_notice: !self.notes.0.is_empty(),
             refresh: self.refresh,
+        }
+    }
+
+    /// 已准入的静止细化若确定只能等，直接以空结果结算。必须先完成本拍的丢帧、换尺寸和预算判断。
+    #[must_use]
+    pub fn waiting_refinement(
+        &self,
+        job: &FrameJob,
+        changed: bool,
+        output_size: (u16, u16),
+    ) -> Option<RefineStatus> {
+        if changed || job.control.phase != control::Phase::Refinement {
+            return None;
+        }
+        let status = self.refinement();
+        match status {
+            RefineStatus::WaitingUntil { at, size } if job.started < at && size == output_size => {
+                Some(status)
+            }
+            RefineStatus::Idle
+            | RefineStatus::Pending
+            | RefineStatus::Deferred
+            | RefineStatus::WaitingUntil { .. } => None,
         }
     }
 
@@ -1893,9 +1931,7 @@ impl MediaSender {
         let mut encoder = self.encoder.take().ok_or(Error::InvalidArgument(
             "编码器不在这里：用 start_frame / finish_frame",
         ))?;
-        prepare(encoder.as_mut(), &job);
-        let result =
-            encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.refine_status()));
+        let result = run_job(encoder.as_mut(), &job, encode);
         let timing = encoder.timing();
         self.encoder = Some(encoder);
         let (encoded, refine) = result?;
@@ -2137,7 +2173,7 @@ impl MediaSender {
     ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
         let status = refine.into();
-        self.refine = status != RefineStatus::Idle;
+        self.refine = status;
         let encoding = std::mem::take(&mut self.encoding);
         let Some(encoded) = encoded else {
             self.governor.forget_motion();
@@ -3929,9 +3965,9 @@ mod tests {
     #[test]
     fn encoder_work_and_idle_restoration_are_independent_of_window_resize() {
         let mut tx = MediaSender::detached(cfg(), Codec::H264);
-        tx.refine = true;
+        tx.refine = RefineStatus::Pending;
         assert!(tx.frame_demand(false).encoder);
-        tx.refine = false;
+        tx.refine = RefineStatus::Idle;
         tx.refresh.restore = true;
         let demand = tx.frame_demand(false);
         assert!(demand.wanted() && demand.refresh.restore);

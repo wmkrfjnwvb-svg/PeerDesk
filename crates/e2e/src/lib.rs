@@ -1146,6 +1146,13 @@ enum CapturedInput {
 }
 
 impl CapturedInput {
+    fn native_size(&self) -> (u16, u16) {
+        match self {
+            Self::Pixels(screen) => (screen.width(), screen.height()),
+            Self::Described(content) => content.size,
+        }
+    }
+
     fn encode(
         &self,
         encoder: &mut dyn VideoEncoder,

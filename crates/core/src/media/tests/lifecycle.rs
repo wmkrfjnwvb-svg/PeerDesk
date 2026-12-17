@@ -799,7 +799,7 @@ mod startup_refinement {
             delivered: 1,
             ..Feedback::default()
         };
-        tx.refine = true;
+        tx.refine = RefineStatus::Pending;
         tx.scale = ScalePolicy::full();
         if overlap {
             activity::report(&mut tx, Time(190_000), &[(1, PROGRESS | 3)]);
@@ -1105,12 +1105,56 @@ fn sustained_motion_never_splices_a_running_job_across_paths() {
 }
 
 #[test]
+fn only_the_matching_quiet_job_before_the_deadline_can_finish_locally() {
+    let mut tx = motion_with_reports(true, 0);
+    let size = (640, 360);
+    let deadline = Time(200_000);
+    let waiting = RefineStatus::WaitingUntil { at: deadline, size };
+    tx.refine = waiting;
+    let job = tx.start_frame(Time(199_999), 50_000);
+    assert_eq!(job.control.phase, control::Phase::Refinement);
+    assert_eq!(tx.waiting_refinement(&job, false, size), Some(waiting));
+    assert!(tx.waiting_refinement(&job, true, size).is_none());
+    assert!(tx.waiting_refinement(&job, false, (320, 180)).is_none());
+    let before = tx.stats();
+    assert!(tx
+        .finish_frame(Time(199_999), &job, None, waiting)
+        .unwrap()
+        .is_empty());
+    assert!(tx.wants_frame());
+    assert_eq!(tx.stats(), before);
+    let next = tx.start_frame(deadline, 50_000);
+    assert_eq!(job.frame_id, next.frame_id);
+    assert!(tx.waiting_refinement(&next, false, size).is_none());
+
+    for cause in [
+        RefineStatus::Pending,
+        RefineStatus::Deferred,
+        RefineStatus::Idle,
+    ] {
+        tx.refine = cause;
+        assert!(tx.waiting_refinement(&job, false, size).is_none());
+    }
+    tx.refine = waiting;
+    for phase in [
+        control::Phase::Recovery,
+        control::Phase::Refresh,
+        control::Phase::FirstPicture,
+        control::Phase::Changed,
+    ] {
+        let mut urgent = job.clone();
+        urgent.control.phase = phase;
+        assert!(tx.waiting_refinement(&urgent, false, size).is_none());
+    }
+}
+
+#[test]
 fn phase_separates_key_confirmation_new_input_and_background_work() {
     use control::Phase;
     let mut tx = motion_with_reports(true, 0);
     let at = Time(160_000);
     assert_eq!(tx.frame_control(at).phase, Phase::Idle);
-    tx.refine = true;
+    tx.refine = RefineStatus::Pending;
     assert_eq!(tx.frame_control(at).phase, Phase::Refinement);
     tx.set_view(Some((1920, 1080)));
     assert_eq!(tx.frame_control(at).phase, Phase::Refresh);

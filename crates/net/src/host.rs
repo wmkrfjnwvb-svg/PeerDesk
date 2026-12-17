@@ -1249,6 +1249,17 @@ impl Accepted {
                     }
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
                     let job = media.start_frame(allocation.at(link.now()), rtt);
+                    let output_size = match &frame {
+                        Frame::Rgb(_) => media.encode_size(screen_size),
+                        Frame::Gpu(_) => screen_size,
+                    };
+                    if let Some(wait) = media.waiting_refinement(&job, pending_change, output_size) {
+                        if let Err(e) = media.finish_frame(link.now(), &job, None, wait) {
+                            failed = true;
+                            break e.to_string();
+                        }
+                        continue;
+                    }
                     frame_log.encoded(job.frame_id, captured);
                     stamper.dispatched(link.now(), job.frame_id);
                     encoding_changed = std::mem::take(&mut pending_change);

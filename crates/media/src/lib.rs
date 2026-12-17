@@ -2496,12 +2496,20 @@ impl H264Encoder {
         self.fps / 5
     }
 
+    fn refinement_at(&self) -> Option<Time> {
+        self.changed_at.map(|at| at.plus(REFINE_AFTER_US))
+    }
+
+    fn needs_callback(&self) -> bool {
+        self.force_key || self.resize_reason.is_some() || !self.hw_sent.is_empty()
+    }
+
     /// 画面停够了没有（够了才补清晰，再变时算“停过之后的第一帧变化”）。发送端给了时间（[`Pace::at`]）就按
     /// 停了多久算：发送端降帧率时帧来得稀，按帧数（编码器的帧率固定）会把 200 ms 算成 600 ms，补清晰晚开始。
     /// 没给时间（直接用编码器的测试、工具）按停了几帧。
     fn stopped(&self) -> bool {
-        match (self.frame_at, self.changed_at) {
-            (Some(now), Some(changed)) => now.since(changed) >= REFINE_AFTER_US,
+        match (self.frame_at, self.refinement_at()) {
+            (Some(now), Some(at)) => now >= at,
             (Some(_) | None, None) | (None, Some(_)) => self.still >= self.refine_after(),
         }
     }
@@ -2661,19 +2669,26 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn refine_status(&self) -> peerdesk_core::video::RefineStatus {
+        use peerdesk_core::video::RefineStatus;
         if self.deferred {
-            peerdesk_core::video::RefineStatus::Deferred
-        } else {
-            self.wants_refine().into()
+            return RefineStatus::Deferred;
+        }
+        if self.needs_callback() {
+            return RefineStatus::Pending;
+        }
+        if self.refine_left == 0 {
+            return RefineStatus::Idle;
+        }
+        match (self.frame_at, self.refinement_at(), self.encoded_size) {
+            (Some(now), Some(at), Some(size)) if now < at => {
+                RefineStatus::WaitingUntil { at, size }
+            }
+            _ => RefineStatus::Pending,
         }
     }
 
     fn wants_refine(&self) -> bool {
-        // 硬件编码器还攒着帧时也要接着调用，把它们取回来
-        self.force_key
-            || self.resize_reason.is_some()
-            || self.refine_left > 0
-            || !self.hw_sent.is_empty()
+        self.needs_callback() || self.refine_left > 0
     }
 
     fn backend(&self) -> String {
@@ -3191,6 +3206,45 @@ mod tests {
         // 仍然限在编码器的上下限里
         e.set_pace(pace(1, 1));
         assert_eq!(e.encode_bps(10_000), MIN_BPS);
+    }
+
+    #[test]
+    fn an_outstanding_refinement_can_wait_without_waking_the_worker() {
+        use peerdesk_core::video::RefineStatus;
+        let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        enc.coarse_next(40);
+        let screen = picture(320, 192);
+        enc.set_pace(Pace {
+            at: Time(20_000),
+            rate_bps: 1_000_000,
+            link_bps: 1_000_000,
+        });
+        assert!(enc.encode(1, &screen, true, 300).unwrap().is_some());
+        assert!(enc.wants_refine());
+        assert_eq!(
+            enc.refine_status(),
+            RefineStatus::WaitingUntil {
+                at: Time(220_000),
+                size: (320, 192)
+            }
+        );
+        enc.on_lost(1);
+        assert_eq!(enc.refine_status(), RefineStatus::Pending);
+        enc.set_pace(Pace {
+            at: Time(60_000),
+            rate_bps: 1_000_000,
+            link_bps: 1_000_000,
+        });
+        assert!(enc.encode(2, &screen, false, 300).unwrap().unwrap().key);
+        assert_eq!(
+            enc.refine_status(),
+            RefineStatus::WaitingUntil {
+                at: Time(260_000),
+                size: (320, 192)
+            }
+        );
+        enc.set_view(Some((160, 96)));
+        assert_eq!(enc.refine_status(), RefineStatus::Pending);
     }
 
     /// 停了多久：发送端给了时间就按时间（发送端降到 10 帧时 2 帧就是 200 ms），没给时按帧数。
@@ -4128,6 +4182,10 @@ mod tests {
             if id == 1 {
                 assert!(f.is_none(), "第一帧还攒在编码器里");
                 assert!(enc.wants_refine(), "有攒着的帧：要接着调用");
+                assert_eq!(
+                    enc.refine_status(),
+                    peerdesk_core::video::RefineStatus::Pending
+                );
             }
             got.extend(f);
         }

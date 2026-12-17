@@ -824,7 +824,14 @@ impl<'a> Pair<'a> {
             let input = self.stage.capture_input()?;
             let encoding = self.profile.start();
             let wall = video.map(|_| std::time::Instant::now());
-            let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
+            let size = self.tx.encode_size(input.native_size());
+            let (encoded, refine, timing) =
+                if let Some(wait) = self.tx.waiting_refinement(&job, changed, size) {
+                    (None, wait, peerdesk_core::video::EncodeTiming::default())
+                } else {
+                    let (frame, status) = input.encode(encoder.as_mut(), &job, changed)?;
+                    (frame, status, encoder.timing())
+                };
             if let (Some(start), Some(c)) = (wall, self.opportunities.last_mut()) {
                 c.wall_us = Some(start.elapsed().as_micros());
                 c.budget = Some(motion::Budget {
@@ -834,8 +841,6 @@ impl<'a> Pair<'a> {
                     has_output: encoded.is_some(),
                 });
             }
-            // 使用当前任务自己的元数据，不读取后续任务或编码器后端报告的值。
-            let timing = encoder.timing();
             self.profile.stop(Part::Encode, encoding);
             // 无输出也占用同一次模型耗时，和旧 held 空分片任务的语义一致。
             *pending = Some(Box::new(PendingEncode {

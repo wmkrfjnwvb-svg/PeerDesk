@@ -134,6 +134,12 @@ pub struct Pace {
 pub enum RefineStatus {
     Idle,
     Pending,
+    /// 只剩静止细化。到点前可在发送端结算同尺寸的静止任务。
+    /// 只有无需逐次处理确认、不依赖空转次数且没有待取输出的编码器可以返回此状态。
+    WaitingUntil {
+        at: Time,
+        size: (u16, u16),
+    },
     Deferred,
 }
 

@@ -1,0 +1,30 @@
+--- a/crates/net/src/host.rs
++++ b/crates/net/src/host.rs
+@@ -763,6 +763,7 @@
+         // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
+         let mut frame_log = crate::framelog::FrameLog::from_env();
+
++        let enabled = std::env::var_os("TEST_RETRY").unwrap() == "1";
+         let mut clock = CaptureClock::new(config.fps);
+         // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
+         // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
+@@ -1253,7 +1254,7 @@
+                         Frame::Rgb(_) => media.encode_size(screen_size),
+                         Frame::Gpu(_) => screen_size,
+                     };
+-                    if let Some(wait) = media.waiting_refinement(&job, pending_change, output_size) {
++                    if let Some(wait) = media.waiting_refinement(&job, pending_change, output_size).filter(|_| enabled) {
+                         if let Err(e) = media.finish_frame(link.now(), &job, None, wait) {
+                             failed = true;
+                             break e.to_string();
+--- a/crates/net/src/controller.rs
++++ b/crates/net/src/controller.rs
+@@ -407,7 +407,7 @@
+     let trace = TraceId(opts.session.device_id);
+     let mut tracer = Tracer::new(4096);
+     // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
+-    let mut frame_log = crate::framelog::FrameLog::from_env();
++    let mut frame_log = crate::framelog::FrameLog::open(&PathBuf::from(std::env::var_os("TEST_RECEIVER_LOG").unwrap()));
+     let mut config = opts.session.clone();
+     config.binding = link.channel_binding()?;
+     let mut session = Session::controller(config, trace);
