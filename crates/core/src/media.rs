@@ -1954,6 +1954,7 @@ impl MediaSender {
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.network.path_changed(now);
+        self.governor.forget_motion();
     }
 
     /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
@@ -2061,6 +2062,7 @@ impl MediaSender {
         let encode_us = std::mem::take(&mut self.encode_us);
         let qp_cap = self.encode_cap.take();
         let Some(encoded) = encoded else {
+            self.governor.forget_motion();
             if status == RefineStatus::Deferred {
                 self.deferred = true;
             }
@@ -2087,7 +2089,8 @@ impl MediaSender {
             qp_cap,
             key: encoded.key,
         };
-        self.governor.on_publication(now, frame_cost);
+        let priced = self.governor.price().is_some();
+        self.governor.publish(now, job, frame_cost, &encoded);
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
@@ -2173,6 +2176,16 @@ impl MediaSender {
             .map_or(max, |service| {
                 service.refine_width(encoded.payload.len(), max, job)
             });
+        // 上一组的结算只能用于同一条件下的下一帧。失效、补清晰和借用任务不参与。
+        let max = if priced
+            && self.governor.price().is_some()
+            && self.cfg.policy.scene.continuous()
+            && job.service.is_some_and(|s| s.motion_ready(job, now, max))
+        {
+            protection::motion_width(encoded.payload.len(), max, ratio, job.budget)
+        } else {
+            max
+        };
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {

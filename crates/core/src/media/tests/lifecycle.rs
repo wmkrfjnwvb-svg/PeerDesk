@@ -953,3 +953,44 @@ mod startup_refinement {
             .calibration_allowed());
     }
 }
+
+#[test]
+fn sustained_motion_reserves_the_price_of_real_frames_instead_of_waiting_for_double_cost() {
+    let mut tx = MediaSender::detached(
+        SenderConfig {
+            fps: 360,
+            policy: ContentPolicy::GAME,
+            ..SenderConfig::default()
+        },
+        Codec::H264,
+    );
+    // 同一组开编快照来自 1440p360 的第 66–68 帧。每一帧都没有超过两倍预算。
+    for (i, (bytes, allowance)) in [(27_966, 25_558), (25_219, 23_539), (28_582, 23_484)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = Time(u64::try_from(i).unwrap() * 10_000);
+        let mut job = tx.start_frame(at, 2_000);
+        job.budget = allowance;
+        job.rate_bps = 16_790_400;
+        tx.set_encode_timing(
+            7_000,
+            &crate::video::EncodeTiming {
+                qp_cap: Some(30),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tx.fps(), 360);
+        let mut frame = closed_service_payload(bytes, false, 30);
+        frame.payload.resize(bytes, 0);
+        tx.finish_frame(at.plus(7_000), &job, Some(frame), false)
+            .unwrap();
+    }
+    let price = tx.governor.price().unwrap();
+    assert_eq!(
+        (price.bytes, price.allowance, price.affordable_fps),
+        (81767, 72581, 77)
+    );
+    assert!(!price.backlogged);
+    assert_eq!(tx.fps(), 360, "没有排队依据时不能把估价当硬上限");
+}

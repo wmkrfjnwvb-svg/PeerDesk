@@ -99,6 +99,21 @@ pub(super) fn retry_width(len: usize, max: usize, ratio: u16, share: usize) -> u
     len.div_ceil(data).max(required).min(max)
 }
 
+/// 实际编码已经触及质量上限。原片数和校验数不变，最坏单包重传仍装得下。
+pub(super) fn motion_width(len: usize, max: usize, ratio: u16, share: usize) -> usize {
+    use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
+    let data = len.div_ceil(max.max(1));
+    if data < 2 || crate::transport::rs_count(data, ratio) == 0 {
+        return max;
+    }
+    let width = len.div_ceil(data);
+    if width.saturating_add(HEADER_LEN + VIDEO_HEADER_LEN) <= share {
+        width
+    } else {
+        max
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +140,14 @@ mod tests {
         assert_eq!(input_redundancy(600, 250, 150), 150);
         assert_eq!(parity(250, 500, 0), 6);
         assert_eq!(parity(9, 1000, 0), 9);
+    }
+}
+
+#[test]
+fn pressure_can_shorten_parity_but_keeps_data_count_and_retry_room() {
+    // 第69帧，25 片原包不变，4 片校验各少发 35 字节。
+    assert_eq!(motion_width(28_168, 1162, 150, 23442), 1127);
+    for (len, ratio, share) in [(1, 150, 23442), (28_168, 0, 23442), (28_168, 150, 50)] {
+        assert_eq!(motion_width(len, 1162, ratio, share), 1162);
     }
 }

@@ -207,6 +207,17 @@ impl ServiceBudget {
         })
     }
 
+    /// 鼓励持续变化时少发填充，不能扩大保护承诺、侵占重传或挪用旧的报价。
+    pub(super) fn motion_ready(self, job: &super::FrameJob, now: Time, max: usize) -> bool {
+        self.queue_sampled()
+            && self.reserved_bytes == 0
+            && !self.repair_pending
+            && !self.pending.has_earlier()
+            && job.protection.1 == 0
+            && self.queue_us.saturating_add(now.since(job.started)) < job.interval_us
+            && max == usize::from(self.width.get())
+    }
+
     fn can_trim_parity(self, cost: PacketCost) -> bool {
         let available = self.available(REFINE_STEP_US);
         match self.pending {

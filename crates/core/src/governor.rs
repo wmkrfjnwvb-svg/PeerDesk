@@ -11,6 +11,8 @@
 //! 不做 IO，时间由调用方传入。
 
 mod cadence;
+mod motion;
+pub use motion::Price;
 
 use self::cadence::Cadence;
 use crate::cpu::{CpuOveruse, Verdict};
@@ -113,6 +115,7 @@ pub struct FpsGovernor {
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
     cadence: Cadence,
+    motion: motion::History,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -148,6 +151,7 @@ impl FpsGovernor {
             strained: 0,
             calm_since: None,
             cadence: Cadence::default(),
+            motion: motion::History::default(),
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -212,7 +216,33 @@ impl FpsGovernor {
         )
     }
 
-    pub(crate) fn on_publication(&mut self, now: Time, cost: FrameCost) -> u32 {
+    pub(crate) fn publish(
+        &mut self,
+        now: Time,
+        job: &crate::media::FrameJob,
+        cost: FrameCost,
+        encoded: &crate::video::EncodedFrame,
+    ) {
+        let price = self.motion.observe(job, cost, encoded);
+        self.settle(now, cost, price);
+    }
+
+    pub(crate) fn forget_motion(&mut self) {
+        self.motion = motion::History::default();
+    }
+
+    /// 连续发布的成本只是估计。没有网络压力的证据时不改变节奏。
+    #[must_use]
+    pub const fn price(&self) -> Option<Price> {
+        self.motion.price
+    }
+
+    fn on_publication(&mut self, now: Time, cost: FrameCost) -> u32 {
+        self.forget_motion();
+        self.settle(now, cost, None)
+    }
+
+    fn settle(&mut self, now: Time, cost: FrameCost, price: Option<Price>) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
         let at_start = self.fps();
         self.on_cpu(now, start, cost.encode_us, cost.hardware);
@@ -222,7 +252,16 @@ impl FpsGovernor {
         } else {
             at_start
         };
-        self.on_fit(now, quoted, cost);
+        if self.scene.continuous()
+            && price.is_some_and(|p| p.backlogged && p.affordable_fps < quoted)
+        {
+            // 已有整组超支和排队证据。最多降一个档位，再按新间隔重新定价。
+            self.strained = DOWN_AFTER - 1;
+            self.over_budget(now, quoted, cost);
+            self.forget_motion();
+        } else {
+            self.on_fit(now, quoted, cost);
+        }
         let next = self.fps();
         self.cadence
             .published(start, self.scene, self.max_fps, at_start, next);
