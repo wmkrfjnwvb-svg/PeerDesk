@@ -104,7 +104,7 @@ impl FrameCost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
     max_fps: u32,
-    /// 已知采集上限只限制可保留的取整余量，不能提高会话帧率。
+    /// 已知采集时钟用于折算运动间隔和取整余量，不能提高会话帧率。
     capture_fps: u32,
     scene: Scene,
     quality_limit: u8,
@@ -232,10 +232,17 @@ impl FpsGovernor {
         )
     }
 
+    fn rates(&self) -> motion::Rates {
+        motion::Rates {
+            capture: self.capture_fps,
+            output: self.max_fps,
+        }
+    }
+
     pub(crate) fn publish(&mut self, now: Time, sample: Option<MotionSample>, cost: FrameCost) {
         let price = if self.same_path {
             if self.scene.continuous() {
-                self.forecast.published(now, sample, cost, self.max_fps);
+                self.forecast.published(now, sample, cost, self.rates());
             }
             self.motion.observe(sample, cost)
         } else {
@@ -272,7 +279,7 @@ impl FpsGovernor {
         let batch = self.recent_price(now)?;
         Some(
             self.forecast
-                .lookup(now, self.max_fps)
+                .lookup(now, self.rates())
                 .unwrap_or_else(|| batch.bytes.div_ceil(u64::from(DOWN_AFTER))),
         )
     }
@@ -471,6 +478,27 @@ mod tests {
             key: false,
         };
         g.publish(started.plus(4100), Some(sample), cost);
+    }
+
+    #[test]
+    fn motion_price_splits_capture_ticks_inside_a_single_output_period() {
+        let mut g = FpsGovernor::with_policy(144, &ContentPolicy::GAME);
+        g.set_capture_clock(std::num::NonZeroU16::new(240).unwrap());
+        for (at, size) in [(0, 24_000), (8_333, 22_000), (12_500, 18_000)] {
+            publish_motion(&mut g, at, size, 17_000);
+        }
+        // 输出时钟均取整为一拍，采集时钟分得出两种运动幅度。
+        assert_eq!(g.forecast(Time(16_667)), Some(18_000));
+        assert_eq!(g.forecast(Time(20_833)), Some(22_000));
+        assert_eq!(g.forecast(Time(25_000)), Some(21_334));
+        publish_motion(&mut g, 25_000, 28_000, 17_000);
+        // 未见过四个采集周期，先借两个输出周期的 28 KB，不能借两个采集周期的 22 KB。
+        assert_eq!(g.forecast(Time(41_666)), Some(28_000));
+        publish_motion(&mut g, 41_666, 32_000, 17_000);
+        assert_eq!(g.forecast(Time(54_166)), Some(28_000));
+        assert_eq!(g.forecast(Time(58_332)), Some(32_000));
+        g.forget_motion();
+        assert_eq!(g.forecast(Time(58_332)), None);
     }
 
     #[test]
