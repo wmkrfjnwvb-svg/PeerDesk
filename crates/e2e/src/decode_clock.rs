@@ -5,6 +5,7 @@ use peerdesk_core::{
     frame::Picture,
     media::{DecodeJob, DecodeWorker},
     screen::Screen,
+    stage_feedback::Record,
     video::{FrameHeader, VideoDecoder},
     Error, Time,
 };
@@ -28,16 +29,16 @@ struct Waiting {
     job: DecodeJob,
     enqueued: Time,
 }
-struct Pending {
-    frame_id: u32,
-    ready: Time,
-    result: Result<Option<Picture>, Error>,
+pub(crate) struct Completion {
+    pub record: Record,
+    pub ready: Time,
+    pub result: Result<Option<Picture>, Error>,
 }
 pub(crate) struct Decoder {
     worker: DecodeWorker,
     floor_us: std::num::NonZeroU64,
     waiting: VecDeque<Waiting>,
-    pending: Option<Pending>,
+    pending: Option<Completion>,
 }
 impl Decoder {
     pub(crate) fn new(decoder: Box<dyn VideoDecoder>, floor_us: std::num::NonZeroU64) -> Self {
@@ -62,8 +63,8 @@ impl Decoder {
         let wall_us = u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX);
         let charged_us = self.floor_us.get().max(wall_us);
         let ready = now.plus(charged_us);
-        self.pending = Some(Pending {
-            frame_id: job.frame_id,
+        self.pending = Some(Completion {
+            record: job.completion_record(&result, now.since(enqueued), charged_us),
             ready,
             result,
         });
@@ -81,17 +82,13 @@ impl Decoder {
     pub(crate) fn ready(&self) -> Option<Time> {
         self.pending.as_ref().map(|p| p.ready)
     }
-    pub(crate) fn complete(&mut self, now: Time) -> Option<(u32, Result<Option<Picture>, Error>)> {
-        if !self.pending.as_ref().is_some_and(|p| p.ready <= now) {
-            return None;
-        }
-        let pending = self.pending.take()?;
-        Some((pending.frame_id, pending.result))
+    pub(crate) fn complete(&mut self, now: Time) -> Option<Completion> {
+        self.pending.take_if(|p| p.ready <= now)
     }
     pub(crate) fn unfinished(&self) -> Vec<u32> {
         self.pending
             .iter()
-            .map(|p| p.frame_id)
+            .map(|p| p.record.identity().frame)
             .chain(self.waiting.iter().map(|w| w.job.frame_id))
             .collect()
     }

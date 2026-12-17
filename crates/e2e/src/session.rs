@@ -27,8 +27,9 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use peerdesk_core::media::FeedbackEffect;
+use peerdesk_core::media::{reports, FeedbackEffect, StageDisposition};
 use peerdesk_core::sim::Delivery;
+use peerdesk_core::stage_feedback::{Latest, Outbox};
 use peerdesk_core::trace::network::{self as diag, Key as TraceKey};
 
 /// 共享网络里的一个数据报：属于哪一对，内容。
@@ -354,7 +355,10 @@ struct Pair<'a> {
     quiet: peerdesk_core::media::repair::QuietWindow,
     #[cfg(feature = "h264-head-gap")]
     head_gap: peerdesk_core::media::repair::HeadGap,
-    feedback_schedule: peerdesk_core::media::reports::Schedule,
+    feedback_schedule: reports::Schedule,
+    stage_outbox: Outbox,
+    peer_stage: Latest,
+    feedback_limit: usize,
     next_tick: Time,
     pacer: peerdesk_core::pacer::Pacer,
     pacing: bool,
@@ -375,11 +379,7 @@ struct Pair<'a> {
 impl<'a> Pair<'a> {
     fn new(spec: &Spec<'a>, index: usize, record: bool) -> Result<Self, Error> {
         let s = spec.s;
-        if s.decode_time != decode_time::DecodeTime::Zero && s.codec != CodecKind::H264 {
-            return Err(Error::InvalidArgument(
-                "nonzero decode clock currently supports L1 H264 only",
-            ));
-        }
+        s.validate_decode_clock().map_err(Error::InvalidArgument)?;
         if s.fps == 0 || s.phases.is_empty() {
             return Err(Error::InvalidArgument("帧率和阶段都不能为空"));
         }
@@ -478,6 +478,9 @@ impl<'a> Pair<'a> {
         tx.set_fec(s.fec);
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
+        if s.stage_timing {
+            tx.enable_stage_timing();
+        }
         if s.trace && s.codec == CodecKind::H264 {
             tx.observe_delivery();
         }
@@ -554,7 +557,10 @@ impl<'a> Pair<'a> {
             } else {
                 Default::default()
             },
-            feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
+            feedback_schedule: reports::Schedule::new(Time::ZERO),
+            stage_outbox: Outbox::default(),
+            peer_stage: Latest::default(),
+            feedback_limit: cfg.max_payload,
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
             pacing: s.pacing,
@@ -1105,7 +1111,7 @@ impl<'a> Pair<'a> {
             self.next_feedback = now.plus(FEEDBACK_US);
             self.feedback_schedule.poll(&mut self.rx, now)
         });
-        if let Some(check) = &feedback {
+        if let Some(check) = feedback {
             diag::event("receiver.feedback_poll", TraceKey::None, || {
                 format!(
                     "expired={:?} reason={:?} next_us={}",
@@ -1114,52 +1120,83 @@ impl<'a> Pair<'a> {
                     self.next_feedback.micros()
                 )
             });
-        }
-        if let Some(report) = feedback.and_then(|check| check.report) {
-            let _feedback = diag::enter(
-                "receiver.feedback_send",
-                TraceKey::Feedback(self.fb_seq),
-                || format!("reason={:?} bytes={}", report.reason, report.body.len()),
-            );
 
-            let flags = report.control_flags();
-            let fb = report.body;
-            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
-                trace
-                    .receipts
-                    .generated(now, self.fb_seq, &fb, self.s.probe_ids, report.reason);
-            }
-            let header = Header {
-                channel: Channel::Control,
-                flags,
-                conn_id: 0,
-                seq: self.fb_seq,
-                send_time: now,
-            };
-            self.fb_seq = self.fb_seq.wrapping_add(1);
-            let datagram = encode_datagram(&header, &fb)?;
-            self.flow
-                .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
-            let before = net.stats();
-            net.send(
-                self.viewer,
-                self.host,
-                datagram.len(),
-                Packet {
-                    pair: self.index,
-                    bytes: datagram,
-                },
-            );
-            diag::event("link.reverse", TraceKey::None, || {
-                format!(
-                    "lost_delta={} queue_drop_delta={}",
-                    net.stats().lost - before.lost,
-                    net.stats().queue_dropped - before.queue_dropped
+            let _feedback = check.report.as_ref().map(|report| {
+                if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                    trace.receipts.generated(
+                        now,
+                        self.fb_seq,
+                        &report.body,
+                        self.s.probe_ids,
+                        report.reason,
+                    );
+                }
+                diag::enter(
+                    "receiver.feedback_send",
+                    TraceKey::Feedback(self.fb_seq),
+                    || format!("reason={:?} bytes={}", report.reason, report.body.len()),
                 )
             });
+            let added = reports::submit(
+                now,
+                check.report,
+                &mut self.stage_outbox,
+                || self.feedback_limit,
+                |flags, payload| {
+                    let header = Header {
+                        channel: Channel::Control,
+                        flags,
+                        conn_id: 0,
+                        seq: self.fb_seq,
+                        send_time: now,
+                    };
+                    self.fb_seq = self.fb_seq.wrapping_add(1);
+                    let datagram = encode_datagram(&header, payload)?;
+                    self.flow
+                        .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
+                    let before = net.stats();
+                    net.send(
+                        self.viewer,
+                        self.host,
+                        datagram.len(),
+                        Packet {
+                            pair: self.index,
+                            bytes: datagram,
+                        },
+                    );
+                    diag::event("link.reverse", TraceKey::None, || {
+                        format!(
+                            "lost_delta={} queue_drop_delta={}",
+                            net.stats().lost - before.lost,
+                            net.stats().queue_dropped - before.queue_dropped
+                        )
+                    });
+                    Ok::<(), Error>(())
+                },
+            )?;
+            self.decode_summary.stage_added_wire_bytes += added;
         }
         self.profile.stop(Part::Control, controlling);
         Ok(())
+    }
+
+    fn note_stage_receipt(&mut self, header: &Header) {
+        use peerdesk_core::stage_feedback::receipt::LastDecode;
+        if let Some(sample) = self.peer_stage.get() {
+            let identity = sample.record.identity();
+            self.decode_summary
+                .receipts
+                .push(decode_time::DecodeReceipt {
+                    frame: identity.frame,
+                    seq: header.seq,
+                    sent: header.send_time,
+                    received: sample.received_at,
+                    latest: matches!(
+                        self.tx.last_decode(self.now),
+                        LastDecode::Reported {identity: reported, ..} if reported == identity
+                    ),
+                });
+        }
     }
 
     /// 收到一个包（已经解出数据报头）。
@@ -1198,7 +1235,6 @@ impl<'a> Pair<'a> {
             }
             // 反馈；顺便按请求重传丢了的分片。
             let controlling = self.profile.start();
-            let confirmation = header.flags == peerdesk_core::media::reports::DELIVERY_ONLY;
             let before = self
                 .frame_path
                 .as_ref()
@@ -1210,39 +1246,44 @@ impl<'a> Pair<'a> {
                     )
                 });
             let mut decisions = Vec::new();
-            let mut settled = |event| {
-                if let Some(path) = &mut self.frame_path {
-                    path.settled(now, event);
-                }
-            };
-            let response = if confirmation {
-                let receipt = self
-                    .tx
-                    .on_delivery_confirmation_with(now, body, &mut settled);
-                #[cfg(feature = "h264-head-gap")]
-                if receipt.is_ok() {
-                    self.head_gap.reset();
-                }
-                receipt.map(|_| FeedbackEffect::DeliveryOnly)
-            } else {
-                #[cfg(feature = "h264-head-gap")]
-                let history = self.s.temporal.then_some((&mut self.head_gap, header.seq));
-                #[cfg(not(feature = "h264-head-gap"))]
-                let history = None;
-                self.tx
-                    .on_numbered_feedback_with(
-                        now,
-                        body,
-                        history,
-                        |decision| {
-                            if before.is_some() {
-                                decisions.push(decision);
-                            }
-                        },
-                        settled,
-                    )
-                    .map(FeedbackEffect::Network)
-            };
+            #[cfg(feature = "h264-head-gap")]
+            let history = self.s.temporal.then_some((&mut self.head_gap, header.seq));
+            #[cfg(not(feature = "h264-head-gap"))]
+            let history = None;
+            let response = self
+                .tx
+                .on_control_feedback_with(
+                    now,
+                    (header.flags, body),
+                    &mut self.peer_stage,
+                    history,
+                    |decision| {
+                        if before.is_some() {
+                            decisions.push(decision);
+                        }
+                    },
+                    |event| {
+                        if let Some(path) = &mut self.frame_path {
+                            path.settled(now, event);
+                        }
+                    },
+                )
+                .map(|control| {
+                    if control.stage == StageDisposition::Accepted {
+                        self.note_stage_receipt(header);
+                    }
+                    control.effect
+                });
+            // 纯阶段快照不产生新的网络样本、重传决策或发送机会。
+            if matches!(response, Ok(FeedbackEffect::StageOnly)) {
+                self.profile.stop(Part::Control, controlling);
+                return Ok(());
+            }
+            let confirmation = matches!(response, Ok(FeedbackEffect::DeliveryOnly));
+            #[cfg(feature = "h264-head-gap")]
+            if confirmation {
+                self.head_gap.reset();
+            }
             if let (Some(path), Ok(_)) = (&mut self.frame_path, &response) {
                 for frame in self.tx.pending_frames() {
                     path.feedback(frame);
@@ -1425,7 +1466,16 @@ impl<'a> Pair<'a> {
 
     fn release_decoded(&mut self) -> Result<(), Error> {
         let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
-        if let Some((frame_id, result)) = completion {
+        if let Some(decode_clock::Completion {
+            record,
+            ready,
+            result,
+        }) = completion
+        {
+            let frame_id = record.identity().frame;
+            if self.s.stage_timing {
+                self.stage_outbox.offer(record, ready);
+            }
             if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
                 log.debug.completed(
                     self.now,

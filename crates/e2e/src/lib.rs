@@ -424,9 +424,21 @@ pub struct Scenario {
     pub completion_wake: bool,
     /// 接收端服务时钟；Zero 保持原有 L1 同步解码路径。
     pub decode_time: decode_time::DecodeTime,
+    /// 模拟双方协商阶段反馈。必须指定实际的异步解码时钟。
+    pub stage_timing: bool,
 }
 
 impl Scenario {
+    fn validate_decode_clock(&self) -> Result<(), &'static str> {
+        if self.decode_time != decode_time::DecodeTime::Zero && self.codec != CodecKind::H264 {
+            return Err("nonzero decode clock currently supports L1 H264 only");
+        }
+        if self.stage_timing && self.decode_time == decode_time::DecodeTime::Zero {
+            return Err("stage_timing 需要非零的 decode_time");
+        }
+        Ok(())
+    }
+
     /// 一个默认的场景：720p、30 帧、H.264、局域网。编码种类、节奏器、纠错、起步探测、调试输出的默认值
     /// 看环境变量（测试和对照用）；要“结果不受环境变量影响”的场景用 [`Self::fixed`]，世界文件读出来的就是它。
     #[must_use]
@@ -475,6 +487,7 @@ impl Scenario {
             encode_time: encode_time::EncodeTime::Zero,
             completion_wake: false,
             decode_time: decode_time::DecodeTime::Zero,
+            stage_timing: false,
         }
     }
 }

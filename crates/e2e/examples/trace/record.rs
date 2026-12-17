@@ -72,6 +72,28 @@ pub(super) fn capture(
         }
         table(out, "frames.csv", |file| path.write(file))?;
     }
+    if w.scenario.decode_time != peerdesk_e2e::decode_time::DecodeTime::Zero {
+        table(out, "decode.csv", |file| o.decode.write(file))?;
+        table(out, "decode_totals.csv", |file| {
+            writeln!(
+                file,
+                "unfinished,feedback_bytes,stage_added_wire_bytes,accepted"
+            )?;
+            writeln!(
+                file,
+                "{},{},{},{}",
+                o.decode.unfinished.len(),
+                o.flow.feedback_bytes,
+                o.decode.stage_added_wire_bytes,
+                o.decode.receipts.len()
+            )
+        })?;
+        if w.scenario.stage_timing {
+            table(out, "decode_receipts.csv", |file| {
+                o.decode.write_receipts(file)
+            })?;
+        }
+    }
     write(&out.join("trace.txt"), &(o.trace.join("\n") + "\n"))?;
     let mut csv = String::from(FeatureRow::HEADER);
     csv.push('\n');

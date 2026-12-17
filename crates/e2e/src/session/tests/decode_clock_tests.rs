@@ -578,3 +578,182 @@ fn a_reordered_h264_request_cannot_requeue_a_confirmed_fragment() {
     assert_eq!(reordered_request(false), 1);
     assert_eq!(reordered_request(true), 0);
 }
+
+#[test]
+fn stage_timing_belongs_to_the_world_and_requires_an_actual_decode_clock() {
+    use crate::world;
+    let s = scenario(decode_time::DecodeTime::fixed(FLOOR_US).unwrap());
+    let plain = world::to_text(&s).unwrap();
+    assert!(!plain.contains("stage_timing"));
+    let input = format!("{plain}stage_timing 1\n");
+    let timed = world::from_text(&input).unwrap();
+    assert!(world::to_text(&timed).unwrap().contains("stage_timing 1\n"));
+    assert_ne!(
+        world::session_key(&s).unwrap(),
+        world::session_key(&timed).unwrap()
+    );
+    assert!(
+        world::from_text(&input.replace("decode_time fixed/50013", "decode_time zero")).is_err()
+    );
+    let mut no_clock = timed;
+    no_clock.decode_time = decode_time::DecodeTime::Zero;
+    assert!(world::to_text(&no_clock).is_err());
+    let spec = Spec {
+        motion: None,
+        s: &no_clock,
+        start: Time::ZERO,
+        reverse: false,
+        extra: 0,
+    };
+    assert!(Pair::new(&spec, 0, false).is_err());
+}
+
+#[test]
+fn stage_timing_reports_only_completed_work_without_replaying_network_feedback() {
+    use peerdesk_core::stage_feedback::{
+        receipt::LastDecode, DecodeResult, Envelope, Record, CONTROL_FLAG,
+    };
+    let mut s = scenario(decode_time::DecodeTime::fixed(FLOOR_US).unwrap());
+    s.stage_timing = true;
+    let (mut pair, mut net, mut encoder) = initialize(&s);
+    let input = source(&mut pair);
+    frame(
+        &mut pair,
+        &mut net,
+        &mut encoder,
+        input,
+        FrameDelivery {
+            captured: 1_000,
+            assembled: 10_000,
+            key: true,
+        },
+        &mut 0,
+    );
+    let task = pair.decode_summary.records[0].clone();
+    pump_to(&mut pair, &mut net, Time(task.ready.micros() - 1));
+    assert!(net.peek_time().is_none());
+    assert!(
+        matches!(
+            pair.tx.last_decode(pair.now),
+            LastDecode::NoReport { other: None, .. }
+        ),
+        "{:?}",
+        pair.tx.last_decode(pair.now)
+    );
+    let sent_at = Time(task.ready.micros().div_ceil(FEEDBACK_US) * FEEDBACK_US);
+    pump_to(&mut pair, &mut net, sent_at);
+    let delivery = net.pop().expect("decode result on next feedback tick");
+    let (h, body) = decode_datagram(&delivery.payload.bytes).unwrap();
+    assert_eq!(
+        (h.channel, h.flags, h.send_time),
+        (Channel::Control, CONTROL_FLAG, sent_at)
+    );
+    assert_eq!(
+        pair.decode_summary.stage_added_wire_bytes,
+        u64::try_from(delivery.payload.bytes.len()).unwrap()
+    );
+    assert_eq!(pair.decode_summary.receipts.len(), 0);
+    let msg = Envelope::decode(body).unwrap();
+    assert_eq!(msg.feedback, None);
+    assert_eq!(
+        msg.report_age.get().map(u64::from),
+        Some(sent_at.since(task.ready))
+    );
+    let Record::ReceiveDone {
+        identity,
+        result,
+        queue,
+        service,
+        assembly,
+    } = msg.record
+    else {
+        panic!()
+    };
+    assert_eq!((identity.frame, identity.reference), (1, 1));
+    assert_eq!(result, DecodeResult::Picture);
+    assert_eq!((assembly.get(), queue.get()), (Some(0), Some(0)));
+    assert_eq!(service.get().map(u64::from), Some(task.charged_us));
+    let network = |p: &Pair<'_>| {
+        (
+            p.tx.last_observation().map(|o| o.feedback),
+            p.tx.in_flight(),
+            p.tx.rate_bps(),
+            p.pacer.queued_bytes(),
+        )
+    };
+    let before = network(&pair);
+    let host = pair.host;
+    pair.deliver(&mut net, host, delivery.payload.bytes.len(), &h, body)
+        .unwrap();
+    assert!(
+        matches!(pair.tx.last_decode(pair.now), LastDecode::Reported {identity: i, result: DecodeResult::Picture, ..} if i == identity)
+    );
+    assert_eq!(network(&pair), before);
+    assert_eq!(
+        pair.decode_summary.receipts,
+        vec![decode_time::DecodeReceipt {
+            frame: 1,
+            seq: h.seq,
+            sent: sent_at,
+            received: sent_at,
+            latest: true,
+        }]
+    );
+    pump_to(&mut pair, &mut net, sent_at.plus(FEEDBACK_US));
+    assert!(net.peek_time().is_none());
+}
+
+#[test]
+fn stage_timing_combines_an_ordinary_report_and_accounts_only_the_extra_bytes() {
+    use peerdesk_core::stage_feedback::{
+        receipt::LastDecode, DecodeResult, Envelope, CONTROL_FLAG,
+    };
+    let mut s = scenario(decode_time::DecodeTime::fixed(FLOOR_US).unwrap());
+    s.stage_timing = true;
+    let (mut pair, mut net, mut encoder) = initialize(&s);
+    let input = source(&mut pair);
+    frame(
+        &mut pair,
+        &mut net,
+        &mut encoder,
+        input,
+        FrameDelivery {
+            captured: 1_000,
+            assembled: 10_000,
+            key: true,
+        },
+        &mut 0,
+    );
+    let ready = pair.decode_summary.records[0].ready;
+    pump_to(&mut pair, &mut net, Time(ready.micros() - 1));
+    pair.feedback_schedule.received();
+    let prior = pair.flow.feedback_bytes;
+    let at = Time(ready.micros().div_ceil(FEEDBACK_US) * FEEDBACK_US);
+    pump_to(&mut pair, &mut net, at);
+    let delivery = net.pop().unwrap();
+    assert!(net.peek_time().is_none());
+    let (h, body) = decode_datagram(&delivery.payload.bytes).unwrap();
+    assert_eq!(h.flags, CONTROL_FLAG);
+    let envelope = Envelope::decode(body).unwrap();
+    let original = envelope.feedback.as_deref().unwrap();
+    let (ack, _, _) = decode_feedback_v2(original).unwrap();
+    assert_eq!(ack.floor, 1);
+    let added = u64::try_from(body.len() - original.len()).unwrap();
+    assert_eq!(pair.decode_summary.stage_added_wire_bytes, added);
+    let len = delivery.payload.bytes.len();
+    assert_eq!(
+        pair.flow.feedback_bytes - prior,
+        u64::try_from(len).unwrap()
+    );
+    let host = pair.host;
+    pair.deliver(&mut net, host, len, &h, body).unwrap();
+    assert!(matches!(
+        pair.tx.last_decode(pair.now),
+        LastDecode::Reported {
+            result: DecodeResult::Picture,
+            ..
+        }
+    ));
+    assert_eq!(pair.decode_summary.receipts.len(), 1);
+    assert_eq!(pair.tx.last_observation().unwrap().feedback.floor, 1);
+}

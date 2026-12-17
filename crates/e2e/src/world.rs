@@ -243,6 +243,8 @@ fn parse_link(text: &str, ctx: &str) -> Result<(u64, Link), WorldError> {
 /// # Errors
 /// 场景里有写不进文件的东西：名字有换行或两端有空白、画像或内容策略不是命名的那几套、字节模型配了不用它的编码。
 pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
+    s.validate_decode_clock()
+        .map_err(|m| WorldError::Format(m.into()))?;
     // 解构 Scenario：以后加了字段，这里编译不过，逼着决定写不写进文件
     let Scenario {
         name,
@@ -271,6 +273,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         encode_time,
         completion_wake,
         decode_time,
+        stage_timing,
     } = s;
     if *withhold_confirmations {
         return Err(WorldError::Format(
@@ -307,6 +310,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     }
     if *decode_time != DecodeTime::Zero {
         w.put("decode_time", &decode_time.name())?;
+    }
+    if *stage_timing {
+        w.put_bool("stage_timing", true)?;
     }
     if *completion_wake {
         w.put_bool("completion_wake", true)?;
@@ -415,6 +421,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     } else {
         DecodeTime::Zero
     };
+    let stage_timing = kv.has("stage_timing") && kv.take_bool("stage_timing")?;
     let completion_wake = kv.has("completion_wake") && kv.take_bool("completion_wake")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
@@ -511,6 +518,9 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.encode_time = encode_time;
     s.completion_wake = completion_wake;
     s.decode_time = decode_time;
+    s.stage_timing = stage_timing;
+    s.validate_decode_clock()
+        .map_err(|m| WorldError::Format(m.into()))?;
     Ok(s)
 }
 
