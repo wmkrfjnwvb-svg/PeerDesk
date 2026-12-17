@@ -11,18 +11,18 @@ use peerdesk_core::estimator::EstimatorKind;
 use peerdesk_core::file::FileMsg;
 use peerdesk_core::frame::Frame;
 use peerdesk_core::input::{InputEvent, InputReceiver, KeyState};
-use peerdesk_core::media::{encode_job, FrameJob, MediaSender, Outgoing, SenderConfig};
+use peerdesk_core::media::{encode_sample_job, FrameJob, MediaSender, Outgoing, SenderConfig};
 use peerdesk_core::policy::presentation::{Devices, Presentation, SessionPlan};
 use peerdesk_core::policy::{ContentPolicy, Scene};
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose, RejectReason};
-use peerdesk_core::reaction::{Busy, HostStamper};
+use peerdesk_core::reaction::{Busy, FrameStamp, HostStamper};
 use peerdesk_core::session::{Session, SessionConfig, State};
 use peerdesk_core::temporal::{Hint, ProofFormat, Source};
 use peerdesk_core::time::Time;
 use peerdesk_core::trace::{Stage, TraceId, Tracer};
 use peerdesk_core::transport::Fec;
 use peerdesk_core::video::{
-    Codec, EncodeTiming, EncodedFrame, FrameHeader, TileEncoder, VideoEncoder,
+    Codec, EncodeTiming, EncodedFrame, FrameHeader, FrameSample, TileEncoder, VideoEncoder,
 };
 use peerdesk_media::H264Encoder;
 use tokio::sync::mpsc;
@@ -339,8 +339,8 @@ pub struct HostReport {
     pub trace: String,
 }
 
-/// 一帧任务、画面、是否变化、采集时间（会话的单调时钟）、画面所属采集代号。
-type EncodeJob = (FrameJob, Frame, bool, Time, u64);
+/// 一帧任务、画面、采集信息、画面所属采集代号。
+type EncodeJob = (FrameJob, Frame, FrameSample, u64);
 
 /// 证明和编码结果始终随原任务一起交回，不能拿已经更新的采集画面补算。
 struct EncodeDone {
@@ -350,9 +350,22 @@ struct EncodeDone {
     took: u64,
     convert: u64,
     timing: EncodeTiming,
-    changed: bool,
-    captured_at: Time,
+    sample: FrameSample,
     hint: Option<Hint>,
+}
+
+#[derive(Default)]
+struct Publication {
+    out: Vec<Outgoing>,
+    stamp: Option<FrameStamp>,
+}
+
+impl Publication {
+    fn announce(&self, link: &Link, enabled: bool) {
+        if let Some(stamp) = self.stamp.filter(|_| enabled) {
+            let _ = link.send(Channel::Control, &stamp.encode());
+        }
+    }
 }
 
 impl EncodeDone {
@@ -362,7 +375,9 @@ impl EncodeDone {
         media: &mut MediaSender,
         now: Time,
         journal: Option<&HostJournal>,
-    ) -> Result<Vec<Outgoing>, peerdesk_core::Error> {
+        stamper: &mut HostStamper,
+    ) -> Result<Publication, peerdesk_core::Error> {
+        let source = self.timing.output_sample.unwrap_or(self.sample);
         media.set_encode_timing(self.took, &self.timing);
         if self.timing.dropped {
             media.encoder_dropped(now);
@@ -375,13 +390,19 @@ impl EncodeDone {
                     self.took,
                     &self.timing,
                     encoded_info(&self.result),
-                    self.changed,
-                    now.since(self.captured_at),
+                    source.changed,
+                    now.since(source.captured_at),
                 ),
             );
         }
         let (encoded, refine) = self.result?;
-        media.finish_with_hint(now, &self.job, encoded, refine, self.hint)
+        let out = media.finish_with_hint(now, &self.job, encoded, refine, self.hint)?;
+        let stamp = if out.is_empty() {
+            None
+        } else {
+            stamper.published(now, self.job.frame_id, source.captured_at)
+        };
+        Ok(Publication { out, stamp })
     }
 }
 
@@ -459,12 +480,12 @@ fn spawn_encoder(
     std::thread::spawn(move || {
         let mut proof = None;
         let mut last_generation = None;
-        while let Ok((job, frame, changed, captured_at, generation)) = job_rx.recv() {
+        while let Ok((job, frame, sample, generation)) = job_rx.recv() {
             if last_generation.replace(generation) != Some(generation) {
                 proof = format.map(RgbProof::new);
             }
             let started = std::time::Instant::now();
-            let result = encode_job(encoder.as_mut(), &job, &frame, changed);
+            let result = encode_sample_job(encoder.as_mut(), &job, &frame, sample);
             let timing = encoder.timing();
             let hint = proof.as_mut().and_then(|history| {
                 let (encoded, _) = result.as_ref().ok()?;
@@ -486,8 +507,7 @@ fn spawn_encoder(
                     took,
                     convert,
                     timing,
-                    changed,
-                    captured_at,
+                    sample,
                     hint,
                 })
                 .is_err()
@@ -1051,7 +1071,7 @@ impl Accepted {
                     last_budget = done.timing.hardware_budget().unwrap_or(done.job.budget);
                     let frame_id = done.job.frame_id;
                     media.set_max_payload(link.max_payload());
-                    let out = match done.finish(&mut media, link.now(), journal.as_ref()) {
+                    let published = match done.finish(&mut media, link.now(), journal.as_ref(), &mut stamper) {
                         Ok(out) => out,
                         Err(e) => {
                             failed = true;
@@ -1059,13 +1079,12 @@ impl Accepted {
                         }
                     };
                     if frame_log.enabled() {
-                        let bytes = out.iter().map(|o| o.body.len()).sum::<usize>();
+                        let bytes = published.out.iter().map(|o| o.body.len()).sum::<usize>();
                         frame_log.compressed(frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
                     }
                     // 这一帧第一次带上新输入（或者是它后面重复的几帧）：戳先于画面的分片发出
-                    if let Some(stamp) = stamper.encoded(link.now(), frame_id).filter(|_| send_stamps) {
-                        let _ = link.send(Channel::Control, &stamp.encode());
-                    }
+                    published.announce(&link, send_stamps);
+                    let out=published.out;
                     if out.is_empty() {
                         continue;
                     }
@@ -1193,8 +1212,9 @@ impl Accepted {
                                 break STOPPED_BY_HOST.to_owned();
                             }
                             media.set_max_payload(link.max_payload());
-                            let out = done.finish(&mut media, link.now(), journal.as_ref()).unwrap_or_default();
-                            for o in out {
+                            let published = done.finish(&mut media, link.now(), journal.as_ref(), &mut stamper).unwrap_or_default();
+                            published.announce(&link,send_stamps);
+                            for o in published.out {
                                 if !source.current() {
                                     break;
                                 }
@@ -1263,7 +1283,8 @@ impl Accepted {
                     frame_log.encoded(job.frame_id, captured);
                     stamper.dispatched(link.now(), job.frame_id);
                     encoding_changed = std::mem::take(&mut pending_change);
-                    if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
+                    let sample = FrameSample {captured_at, changed: encoding_changed};
+                    if jobs.send((job, frame, sample, generation)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();
                     }
@@ -1617,6 +1638,7 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peerdesk_core::media::encode_job;
 
     #[test]
     fn capture_rejects_a_new_screen_or_revocation_even_at_end_of_input() {
@@ -1724,6 +1746,69 @@ mod tests {
         assert!(!opts.permissions.audio);
     }
 
+    #[test]
+    fn only_published_samples_spend_reactions() {
+        use peerdesk_core::video::RefineStatus;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let mut stamps = HostStamper::new();
+        let mut complete = |input, capture, returned: Option<u64>| {
+            let at = Time(capture);
+            if input {
+                stamps.injected(Time(capture - 10), 1);
+                stamps.changed(at, Busy::Idle);
+            }
+            let job = tx.start_frame(at.plus(20), 30_000);
+            stamps.dispatched(job.started, job.frame_id);
+            let done = EncodeDone {
+                job,
+                result: Ok((
+                    returned.map(|_| EncodedFrame {
+                        payload: vec![1; 50],
+                        key: true,
+                        qp: None,
+                    }),
+                    RefineStatus::Pending,
+                )),
+                took: 100,
+                convert: 0,
+                timing: EncodeTiming {
+                    hardware: true,
+                    output_sample: returned.map(|origin| FrameSample {
+                        captured_at: Time(origin),
+                        changed: true,
+                    }),
+                    ..EncodeTiming::default()
+                },
+                sample: FrameSample {
+                    changed: input,
+                    captured_at: at,
+                },
+                hint: None,
+            };
+            let publication = done
+                .finish(&mut tx, at.plus(120), None, &mut stamps)
+                .unwrap();
+            assert_eq!(publication.out.is_empty(), returned.is_none());
+            publication.stamp
+        };
+        assert_eq!(complete(false, 100, None), None);
+        assert_eq!(
+            complete(true, 1100, Some(100)),
+            None,
+            "上一幅不能提前算作响应"
+        );
+        assert_eq!(complete(false, 2100, None), None, "未出图不回戳");
+        let stamp = complete(false, 3100, Some(1100)).unwrap();
+        assert_eq!(
+            (stamp.frame_id, stamp.inputs, stamp.encode_us),
+            (2, 1, 2100)
+        );
+        assert_eq!(complete(false, 4100, None), None);
+        assert_eq!(complete(false, 5100, Some(4100)), Some(stamp));
+        assert_eq!(complete(false, 6100, Some(5100)), Some(stamp));
+        assert_eq!(complete(false, 7100, Some(6100)), None);
+    }
+
     fn software_encoder() -> Box<dyn VideoEncoder> {
         Box::new(H264Encoder::new(30).with_hardware(|_, _, _, _| Err("只用软件".into())))
     }
@@ -1741,10 +1826,22 @@ mod tests {
             );
             let frame = Frame::rgb(Screen::new(320, 192, 0x123456));
             let job = tx.start_frame(Time::ZERO, 1000);
-            jobs.send((job, frame, true, Time::ZERO, 0)).unwrap();
+            jobs.send((
+                job,
+                frame,
+                FrameSample {
+                    changed: true,
+                    captured_at: Time::ZERO,
+                },
+                0,
+            ))
+            .unwrap();
             drop(jobs);
             let output = done.blocking_recv().unwrap();
-            let packets = output.finish(&mut tx, Time::ZERO, None).unwrap();
+            let packets = output
+                .finish(&mut tx, Time::ZERO, None, &mut HostStamper::new())
+                .unwrap()
+                .out;
             let mut rx =
                 peerdesk_core::media::MediaReceiver::detached(Time::ZERO, FRAME_DEADLINE_US);
             if let Some(format) = caps.h264_proof() {
@@ -1780,8 +1877,16 @@ mod tests {
             if id > 1 {
                 job.lost.push(id - 1);
             }
-            jobs.send((job, Frame::Rgb(rgb.clone()), true, Time::ZERO, generation))
-                .unwrap();
+            jobs.send((
+                job,
+                Frame::Rgb(rgb.clone()),
+                FrameSample {
+                    changed: true,
+                    captured_at: Time::ZERO,
+                },
+                generation,
+            ))
+            .unwrap();
             let output = done.blocking_recv().unwrap();
             let encoded = output.result.unwrap().0.unwrap();
             let fresh = Source::with_format(format)

@@ -70,7 +70,7 @@ use peerdesk_core::time::Time;
 #[cfg(feature = "soft")]
 use peerdesk_core::video::VideoDecoder;
 use peerdesk_core::video::{
-    Codec, EncodeTiming, EncodedFrame, FrameHeader, InputPath, Pace, VideoEncoder,
+    Codec, EncodeTiming, EncodedFrame, FrameHeader, FrameSample, InputPath, Pace, VideoEncoder,
 };
 
 /// 硬件编码器按原来的规则补清晰时（没标 [`HardwareEncoder::own_rate_control_needs_help`] 的，例如 VideoToolbox、VA-API），
@@ -1260,17 +1260,36 @@ pub struct H264Encoder {
 /// 用户又改了画面时，直接提交最新内容。只有桌面没再动才是重交上一幅。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PictureUpdate {
-    Still,
-    Changed,
-    Retry,
+    Still(Time),
+    Changed(Time),
+    Retry(Time),
 }
 
 impl PictureUpdate {
-    const fn of(changed: bool, retry: bool) -> Self {
-        match (changed, retry) {
-            (true, _) => Self::Changed,
-            (false, true) => Self::Retry,
-            (false, false) => Self::Still,
+    const fn of(sample: FrameSample, retry: bool) -> Self {
+        let at = sample.captured_at;
+        match (sample.changed, retry) {
+            (true, _) => Self::Changed(at),
+            (false, true) => Self::Retry(at),
+            (false, false) => Self::Still(at),
+        }
+    }
+
+    const fn changed(self) -> bool {
+        !matches!(self, Self::Still(_))
+    }
+
+    const fn retry(self) -> bool {
+        matches!(self, Self::Retry(_))
+    }
+
+    const fn sample(self) -> FrameSample {
+        let captured_at = match self {
+            Self::Still(at) | Self::Changed(at) | Self::Retry(at) => at,
+        };
+        FrameSample {
+            captured_at,
+            changed: self.changed(),
         }
     }
 }
@@ -1555,13 +1574,13 @@ impl H264Encoder {
     /// 迟到的空输出只能对自己的码率提出下限，不能据此把后续请求的下限再翻倍。
     fn retry_dropped(&mut self, request: HardwareSubmission) -> bool {
         let last = self.hw_sent.is_empty();
-        let retry = request.update == PictureUpdate::Retry && last;
+        let retry = request.update.retry() && last;
         if (request.key || retry) && request.bps == self.max_bps && self.hw_floor == self.max_bps {
             self.hardware_failed("硬件编码已达到会话码率上限，仍无法送出画面");
             return false;
         }
         self.timing.dropped = true;
-        self.retry_change |= request.update != PictureUpdate::Still && last;
+        self.retry_change |= request.update.changed() && last;
         self.force_key |= request.key;
         if self.key_reason.is_empty() {
             self.key_reason = request.key_reason;
@@ -1678,11 +1697,11 @@ impl H264Encoder {
                 if self.hw.as_ref().is_some_and(|e| e.last_rejected()) {
                     // 编码器没收这一帧：不会有它的输出；关键帧要求留到下一帧
                     self.force_key = request.key;
-                    if request.update == PictureUpdate::Retry && self.hw_sent.is_empty() {
+                    if request.update.retry() && self.hw_sent.is_empty() {
                         self.hardware_failed("硬件无待取输出，重交最后的变化仍被拒收");
                         return Hw::Off;
                     }
-                    self.retry_change = request.update != PictureUpdate::Still;
+                    self.retry_change = request.update.changed();
                 } else {
                     self.hw_sent.push_back(request);
                     // 接纳是关键帧请求的交接点。此后返回的旧输出不能清空新请求。
@@ -1712,7 +1731,7 @@ impl H264Encoder {
         let (fresh, bps) = self.hardware_ready(w, h, bps).ok_or(Hw::Off)?;
         let key = self.force_key || fresh;
         let (bps, plan) = self
-            .hw_plan(update != PictureUpdate::Still, key, bps, w, h)
+            .hw_plan(update.changed(), key, bps, w, h)
             .ok_or(Hw::Skipped)?;
         Ok(HardwareSubmission {
             key,
@@ -1892,17 +1911,24 @@ impl H264Encoder {
         }
     }
 
+    fn current_sample(&self, changed: bool) -> FrameSample {
+        FrameSample {
+            captured_at: self.frame_at.unwrap_or_default(),
+            changed,
+        }
+    }
+
     /// 编一帧（CPU 画面或显卡画面）。
     fn encode_input(
         &mut self,
         input: Input<'_>,
-        changed: bool,
+        sample: FrameSample,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
-        let update = PictureUpdate::of(changed, std::mem::take(&mut self.retry_change));
-        let changed = update != PictureUpdate::Still;
+        let update = PictureUpdate::of(sample, std::mem::take(&mut self.retry_change));
+        let changed = update.changed();
         self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
@@ -2320,6 +2346,7 @@ impl H264Encoder {
         size: (u16, u16),
         request: HardwareSubmission,
     ) -> EncodedFrame {
+        self.timing.output_sample = Some(request.update.sample());
         self.last_budget = request.budget;
         self.hw_last_bps = request.bps;
         self.timing.hardware = true;
@@ -2361,7 +2388,7 @@ impl H264Encoder {
                 return Self::refinement_steps(converged);
             }
         }
-        if request.update != PictureUpdate::Still || request.fresh || key {
+        if request.update.changed() || request.fresh || key {
             self.hw_refine.reset();
             self.hw_boost.reset();
             return if self.hw_needs_help {
@@ -2655,7 +2682,11 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Rgb(Rgb::Borrowed(screen)), changed, budget)
+        self.encode_input(
+            Input::Rgb(Rgb::Borrowed(screen)),
+            self.current_sample(changed),
+            budget,
+        )
     }
 
     fn encode_frame(
@@ -2665,12 +2696,22 @@ impl VideoEncoder for H264Encoder {
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
+        self.encode_sample(frame_id, frame, self.current_sample(changed), budget)
+    }
+
+    fn encode_sample(
+        &mut self,
+        frame_id: u32,
+        frame: &Frame,
+        sample: FrameSample,
+        budget: usize,
+    ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
         match frame {
             Frame::Rgb(screen) => {
-                self.encode_input(Input::Rgb(Rgb::Shared(screen)), changed, budget)
+                self.encode_input(Input::Rgb(Rgb::Shared(screen)), sample, budget)
             }
-            Frame::Gpu(gpu) => self.encode_input(Input::Gpu(gpu.as_ref()), changed, budget),
+            Frame::Gpu(gpu) => self.encode_input(Input::Gpu(gpu.as_ref()), sample, budget),
         }
     }
 
@@ -2682,7 +2723,11 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Described(content), changed, budget)
+        self.encode_input(
+            Input::Described(content),
+            self.current_sample(changed),
+            budget,
+        )
     }
 
     fn on_feedback(&mut self, _floor: u32, _mask: u32) {}

@@ -211,14 +211,14 @@ struct HostWindow {
 /// 被控端：给帧盖“包含到第几个输入”的戳，并量自己这一段（注入 → 画面变了 → 交给编码器 → 编完）。
 ///
 /// 会话循环按发生的顺序调用：[`Self::injected`]（注入了输入）、[`Self::changed`]（这一轮取到的画面变了）、
-/// [`Self::gated`]（想编但被网络挡住）、[`Self::dispatched`]（一帧交给了编码器）、[`Self::encoded`]（一帧编完）。
+/// [`Self::gated`]（想编但被网络挡住）、[`Self::dispatched`]（一帧交给了编码器）、[`Self::published`]（交回有内容的画面）。
 #[derive(Debug, Default)]
 pub struct HostStamper {
     inputs: u32,
     /// 还没有被哪次画面变化带上的输入里，最早那个的注入时间。
     uncovered_since: Option<Time>,
     pending: Option<Pending>,
-    flying: Option<Flying>,
+    flying: VecDeque<Flying>,
     /// 最近一条戳和还要重复的次数。
     announce: Option<(FrameStamp, u8)>,
     window: HostWindow,
@@ -270,7 +270,11 @@ impl HostStamper {
     /// 第 `frame_id` 帧交给了编码器（编的是此刻最新的画面，所以等着的变化就在这一帧里）。
     pub fn dispatched(&mut self, now: Time, frame_id: u32) {
         if let Some(pending) = self.pending.take() {
-            self.flying = Some(Flying {
+            // 控制端只保留最近 MAX_INPUTS 次操作。更老的输入不提前记到别的画面上。
+            if self.flying.len() == MAX_INPUTS {
+                self.flying.pop_front();
+            }
+            self.flying.push_back(Flying {
                 frame_id,
                 pending,
                 wait_us: now.since(pending.changed_at),
@@ -279,9 +283,30 @@ impl HostStamper {
         }
     }
 
-    /// 第 `frame_id` 帧编完了。要随这一帧发戳时返回它（第一帧带上新输入的帧，以及之后重复的几帧）。
+    /// 同步编码交回本轮画面。异步或可能无输出的编码器使用 [`Self::published`]。
     pub fn encoded(&mut self, now: Time, frame_id: u32) -> Option<FrameStamp> {
-        let Some(f) = self.flying.take_if(|f| f.frame_id == frame_id) else {
+        let known = self.flying.front().is_some_and(|f| f.frame_id == frame_id);
+        let matched = if known { self.flying.pop_front() } else { None };
+        self.stamp(now, frame_id, matched)
+    }
+
+    /// 只在有画面可发时调用。异步编码会用同一帧号提交多次，还可能在本轮交回上轮的画面。
+    /// 能覆盖几次变化由实际取样时刻决定。合并等待时保留最早的起点、最新的输入序号。
+    pub fn published(&mut self, now: Time, frame_id: u32, captured_at: Time) -> Option<FrameStamp> {
+        let mut matched: Option<Flying> = None;
+        while self
+            .flying
+            .front()
+            .is_some_and(|f| f.pending.changed_at <= captured_at)
+        {
+            let next = self.flying.pop_front()?;
+            matched.get_or_insert(next).pending.inputs = next.pending.inputs;
+        }
+        self.stamp(now, frame_id, matched)
+    }
+
+    fn stamp(&mut self, now: Time, frame_id: u32, matched: Option<Flying>) -> Option<FrameStamp> {
+        let Some(f) = matched else {
             let (stamp, left) = self.announce.as_mut()?;
             *left = left.checked_sub(1)?;
             return Some(*stamp);
@@ -637,6 +662,66 @@ mod tests {
         assert!(!includes(u32::MAX, 2));
         assert!(not_before(7, 7) && not_before(8, 7) && !not_before(6, 7));
         assert!(not_before(1, u32::MAX) && !not_before(u32::MAX, 1));
+    }
+
+    #[test]
+    fn host_stamps_follow_the_submitted_picture_even_when_a_frame_number_is_reused() {
+        let mut h = HostStamper::new();
+        h.injected(t(1), 1);
+        h.changed(t(2), Busy::Idle);
+        h.dispatched(t(3), 7);
+        // 后台没有产出，下一次开编仍用 7。这次同时交回较老的一幅。
+        h.injected(t(10), 2);
+        h.changed(t(12), Busy::Changed);
+        h.dispatched(t(15), 7);
+        let old = h.published(t(20), 7, t(2)).unwrap();
+        assert_eq!((old.frame_id, old.inputs, old.encode_us), (7, 1, 17_000));
+        // 没有新变化，只取回先前交的第二幅。
+        h.dispatched(t(22), 8);
+        let new = h.published(t(29), 8, t(12)).unwrap();
+        assert_eq!((new.frame_id, new.inputs, new.encode_us), (8, 2, 14_000));
+        assert_eq!(new.busy, Busy::Changed);
+        assert_eq!(h.encoded(t(30), 9), Some(new));
+        assert_eq!(h.encoded(t(32), 10), Some(new));
+        assert_eq!(h.encoded(t(34), 11), None);
+        assert!(h.take_line().unwrap().contains("2 次"));
+    }
+
+    #[test]
+    fn host_stamps_hold_a_later_input_back_and_fold_a_lost_change_into_its_successor() {
+        let mut h = HostStamper::new();
+        h.dispatched(t(0), 1);
+        h.injected(t(1), 8);
+        h.changed(t(3), Busy::Idle);
+        h.gated();
+        h.dispatched(t(4), 1);
+        assert_eq!(h.published(t(5), 1, t(0)), None, "刚交回的还没有输入");
+        assert_eq!(h.take_line(), None);
+        h.injected(t(6), 9);
+        h.changed(t(8), Busy::Changed);
+        h.dispatched(t(10), 2);
+        let stamp = h.published(t(13), 2, t(8)).unwrap();
+        assert!(stamp.gated);
+        assert_eq!((stamp.frame_id, stamp.inputs), (2, 9));
+        assert_eq!(
+            (stamp.inject_to_change_us, stamp.wait_us, stamp.encode_us),
+            (2_000, 1_000, 9_000)
+        );
+    }
+
+    #[test]
+    fn host_stamps_cannot_get_ahead_of_a_full_input_window() {
+        let mut h = HostStamper::new();
+        let n = u32::try_from(MAX_INPUTS).unwrap() + 1;
+        for i in 1..=n {
+            let at = t(u64::from(i));
+            h.injected(at, i);
+            h.changed(at, Busy::Idle);
+            h.dispatched(at, 1);
+        }
+        assert_eq!(h.published(t(100), 1, t(1)), None);
+        assert_eq!(h.published(t(101), 2, t(2)).unwrap().inputs, 2);
+        assert_eq!(h.published(t(102), 3, t(100)).unwrap().inputs, n);
     }
 
     /// 被控端：画面没变的帧不带新输入；第一帧带上输入的帧编完时出戳，之后重复两帧。

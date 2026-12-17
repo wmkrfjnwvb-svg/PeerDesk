@@ -10,7 +10,7 @@
 pub mod admission;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
-use crate::video::RefineStatus;
+use crate::video::{FrameSample, RefineStatus};
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
@@ -505,8 +505,26 @@ pub fn encode_job(
     frame: &Frame,
     changed: bool,
 ) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
+    encode_sample_job(
+        encoder,
+        job,
+        frame,
+        FrameSample {
+            captured_at: job.started,
+            changed,
+        },
+    )
+}
+
+/// 交付的源画面与本次派工分别计时。无独立采集时刻的调用方用 [`encode_job`]。
+pub fn encode_sample_job(
+    encoder: &mut dyn VideoEncoder,
+    job: &FrameJob,
+    frame: &Frame,
+    sample: FrameSample,
+) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
     run_job(encoder, job, |encoder, job| {
-        encoder.encode_frame(job.frame_id, frame, changed, job.budget)
+        encoder.encode_sample(job.frame_id, frame, sample, job.budget)
     })
 }
 

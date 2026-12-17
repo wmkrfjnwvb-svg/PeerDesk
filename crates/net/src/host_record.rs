@@ -214,7 +214,7 @@ pub(crate) fn encoded_info(
     encoded.as_ref().map(|e| (e.payload.len(), e.key, e.qp))
 }
 
-/// 一个编码任务结束时的帧记录。`encoded` 见 [`encoded_info`]；`changed` 是交任务时画面变没变；
+/// 一个编码任务结束时的帧记录。`encoded` 见 [`encoded_info`]；有输出时 `changed` 和取样时间属于实际返回的画面；
 /// `captured_ago_us` 是采集时间在现在之前多少微秒。
 pub(crate) fn frame_record(
     job: &FrameJob,

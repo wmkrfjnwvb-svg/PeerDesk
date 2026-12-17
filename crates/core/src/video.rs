@@ -116,6 +116,13 @@ pub struct EncodedFrame {
     pub qp: Option<u8>,
 }
 
+/// 会话取到的画面。采集时刻可以早于取得开编预算的时刻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSample {
+    pub captured_at: Time,
+    pub changed: bool,
+}
+
 /// 发送端交来一帧之前告诉编码器的节奏（[`VideoEncoder::set_pace`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pace {
@@ -188,6 +195,17 @@ pub trait VideoEncoder: Send {
                 "这个编码器不能直接用显卡画面（对方版本太旧、不支持 H.264？）",
             )),
         }
+    }
+
+    /// 带采集信息的画面。异步编码器交回旧图时，通过 [`EncodeTiming::output_sample`] 指明实际来源。
+    fn encode_sample(
+        &mut self,
+        frame_id: u32,
+        frame: &Frame,
+        sample: FrameSample,
+        budget: usize,
+    ) -> Result<Option<EncodedFrame>, Error> {
+        self.encode_frame(frame_id, frame, sample.changed, budget)
     }
 
     /// 接收端的确认：帧号不大于 `floor` 的帧都有了定论，`mask` 的第 i 位表示第 `floor - i` 帧已送达。
@@ -292,6 +310,8 @@ impl InputPath {
 /// 一次编码各步骤的耗时和情况（诊断日志用：看时间花在缩放、准备画面还是编码器本身）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncodeTiming {
+    /// 延迟交回的帧对应的采集。空任务和同步后端默认不另报。
+    pub output_sample: Option<FrameSample>,
     /// 缩放（CPU 上把采集的画面缩到要编的尺寸）的微秒数；采集时已经缩好时为 0。
     pub scale_us: u64,
     /// 交给编码器之前准备画面的微秒数，是哪一步看 [`Self::input`]：CPU 上转颜色（RGB → YUV、打包 NV12）、

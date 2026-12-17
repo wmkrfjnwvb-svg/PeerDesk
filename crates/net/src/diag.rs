@@ -217,6 +217,7 @@ mod tests {
         let mut w = EncodeWindow::default();
         assert!(w.take_line().is_none(), "这一秒没有编码");
         let t = EncodeTiming {
+            output_sample: None,
             scale_us: 30_000,
             convert_us: 20_000,
             encode_us: 10_000,

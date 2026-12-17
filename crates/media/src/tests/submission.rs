@@ -217,3 +217,43 @@ fn hw_busy_new_picture_supersedes_the_unaccepted_change() {
         assert!(decode(&mut dec, &fallback).unwrap().row(8, 8, 1)[0] & 255 > 200);
     }
 }
+
+#[test]
+fn submitted_capture_survives_rejection_reuse_and_retrieval() {
+    use peerdesk_core::video::FrameSample;
+    let mut enc = delayed();
+    let white = Frame::rgb(Screen::new(320, 192, 0x00ff_ffff));
+    let black = Frame::rgb(Screen::new(320, 192, 0));
+    let changed = |us| FrameSample {
+        captured_at: Time(us),
+        changed: true,
+    };
+    let retry = FrameSample {
+        captured_at: Time(99_981),
+        changed: false,
+    };
+    assert!(enc
+        .encode_sample(1, &white, changed(1), 50_000)
+        .unwrap()
+        .is_some());
+    assert!(enc
+        .encode_sample(2, &black, changed(33_322), 8_000)
+        .unwrap()
+        .is_none());
+    assert_eq!(enc.timing().output_sample, None);
+    assert!(enc
+        .encode_sample(2, &white, changed(66_655), 4_000)
+        .unwrap()
+        .is_some());
+    assert_eq!(enc.timing().output_sample, Some(changed(33_322)));
+    assert!(enc
+        .encode_sample(3, &white, retry, 6_000)
+        .unwrap()
+        .is_some());
+    assert_eq!(enc.timing().output_sample, Some(changed(99_981)));
+    assert!(enc
+        .encode_sample(4, &white, retry, 6_000)
+        .unwrap()
+        .is_none());
+    assert_eq!(enc.timing().output_sample, None);
+}
