@@ -268,3 +268,22 @@ fn a_partial_header_saving_does_not_justify_repacking_a_whole_frame() {
     // 第79帧能负担一整个外层包头和视频头。保留剩余的尾片空间。
     assert_eq!(motion_width(24_776, 1162, 150, 22_000), 1130);
 }
+
+#[test]
+fn borrowed_input_keeps_the_layout_when_extra_protection_cannot_pay_for_itself() {
+    for (bytes, width, loss, floor) in [
+        // 没有丢失或没有第一份校验，不凭空增发。
+        (2_324, 1_162, 0, 150),
+        (2_324, 1_162, 1, 0),
+        // RS 域放不下两片、预期恢复概率不增加或无法多出一片。
+        (254 * 1_162, 1_162, 10, 150),
+        (2_324, 1_162, 400, 150),
+        (100, 1, 10, 150),
+        // 同时多发一个原片头和一份校验反而更贵。
+        (2_324, 1_162, 10, 150),
+    ] {
+        let count = usize::div_ceil(bytes, width);
+        let unchanged = (width, input_redundancy(count, loss, floor));
+        assert_eq!(input_layout(bytes, width, loss, floor), unchanged);
+    }
+}
