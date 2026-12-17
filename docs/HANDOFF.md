@@ -57,6 +57,8 @@ python3 -B scripts/network_contract.py
 - 固定 144 场开发配置和默认配置分别与改前同配置逐项对照，均同指纹。相对 `93aaefc` 的历史差距分别仍为 768 和 792 项。扩展 4840 场中，1 场有 7 项改善，其余 4839 场持平。该计数只覆盖严格脚本，暂未看到普遍提速。
 - Linux 全仓覆盖率本地复验 99.06%，大屏 Wi-Fi 长测通过。[云端 CI](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/49899662628) 行覆盖率 99.05%，真实 X11 回环和 NAT 打洞通过。CI 最终失败，默认 E2E 仍有[上版四项失败](roadmap/build-451261a.md#验收与复验)。默认 `desktop_metrics` 130 场两版文件一致，启动与办公有缺测，严格比较返回 2。没有完成真机硬编、物理刷新和整机首屏验收。
 
+**①②⑤⑥ 采集间隔与编码估价**　开发分支 `h264/adaptive-policy` 的 `054ac393`。先读[开编估价](roadmap/00-h264-forecast.md)，运行 `python3 -I docs/roadmap/evidence/2026-12-17/forecast/check.py`。1440p 游戏 621 次报价，平均绝对误差 2,169 → 667 B，低估超过 20% 的次数 13 → 0。实际开编值全部匹配，8 张明细表摘要相同，传输评分 0 进 0 退。历史 17 份资料只做预测回查。未进入主线，后半程超额和真机验收仍在。
+
 **③④ 办公网单场复核**　先读[第 2、26、73 帧的原因和失败结果](roadmap/00-h264-repair-window.md)，执行 `python3 -I docs/roadmap/evidence/2026-12-17/repair/check.py`。720p 和 4K 历史记录合计 565 个副本均在实显后抵达。只对 720p 做试验。只差一个符号时少发 1 片，严格 3 进 0 退，按帧采集到显示的中位数仍增加 41 µs。合并变化区与静止区预算后，第 26 帧少补 3 片，但整场流量和两项延迟上升。探测改序能让第 2 帧早显示约 51 ms，第 3 帧开编时却还没有探测结果。三类尝试均未进入默认路径，未扩场。
 
 **①②⑤⑥ 同画质成本试验**　开发分支 `h264/adaptive-policy`，代码 `643e45c0` 和 `01ec08dc`，对照 `30835c79`。先读[完整口径](roadmap/00-h264-entropy.md)，执行 `python3 -I docs/roadmap/evidence/2026-12-17/entropy/check.py`。默认客户端和主线未切换。
