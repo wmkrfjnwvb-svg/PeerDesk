@@ -120,8 +120,11 @@ def blocked(tag):
     return waits
 
 
-def decode_cost():
-    rows = table("decode")
+def decode_cost(tag):
+    rows = table(tag)
+    if tag == "decode-simd":
+        expected = {r["frame_id"]: r["baseline_yuv_digest"] for r in table("pair")}
+        assert all(r["hash"] == expected[r["id"]] for r in rows)
     assert len(rows) == 2820
     for codec in ("0", "1"):
         sample = [r for r in rows if r["codec"] == codec]
@@ -130,6 +133,36 @@ def decode_cost():
         wall = sorted(int(r["wall_us"]) for r in sample)
         print("Baseline" if codec == "0" else "Main", "解码中位、P95 µs",
               statistics.median(wall), wall[math.ceil(len(wall) * 0.95) - 1])
+
+
+def trains(tag):
+    groups = {}
+    padding = 0
+    for row in table(tag + "-pacing"):
+        if row["group"] == "NA":
+            continue
+        size = int(row["wire_bytes"])
+        assert 0 < size <= 1200
+        groups.setdefault(row["group"], []).append(row)
+        if row["kind"] == "probe":
+            padding += size
+    with (HERE / (tag + ".csv")).open(encoding="utf-8") as f:
+        session, = csv.DictReader(f)
+    assert int(session["probe_bytes"]) == padding
+    measures = table(tag + "-measures")
+    original = {r["id"] for r in measures if r["probe"] == "false"}
+    carried = set()
+    for group, parts in groups.items():
+        assert parts[0]["kind"] == parts[-1]["kind"] == "probe"
+        sample, = [r for r in measures if r["probe"] == "true" and r["id"] == group]
+        assert len(parts) == int(sample["sent"]) == int(sample["arrived"])
+        assert int(sample["bytes"]) == sum(int(p["wire_bytes"]) for p in parts)
+        assert int(sample["send_us"]) == int(parts[-1]["at_us"]) - int(parts[0]["at_us"])
+        assert all(p["kind"] in {"probe", "original", "parity"} for p in parts)
+        carried.update(p["frame"] for p in parts if p["kind"] == "original")
+    assert not carried.intersection(original)
+    print(tag, "组内图像", sorted(carried, key=int), "组数和实际填充", len(groups), padding)
+    return sorted(map(int, carried))
 
 
 if __name__ == "__main__":
@@ -143,4 +176,9 @@ if __name__ == "__main__":
     assert intervals("refresh") == [8116, 12605, 17313, 49197]
     assert picture("refresh") == (259, 0, 132)
     assert blocked("refresh") == {2: 29667, 5: 27522, 8: 28912, 14: 29046}
-    decode_cost()
+    decode_cost("decode")
+    decode_cost("decode-simd")
+    assert trial("base", "train") == (11, 0)
+    assert picture("train") == (252, 0, 131)
+    assert intervals("train") == [8118, 12532, 17164, 80110]
+    assert trains("train") == [2, 9, 15]

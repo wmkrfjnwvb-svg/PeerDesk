@@ -1,0 +1,3 @@
+first diff 238 31855 pacer.credit NA 31855 pacer.credit NA
+[('detail', 'credit=Credit { queued_packets: 4, before: 3933, ready: 4344, after: 4344 } packets=1 queued_bytes=3878', 'credit=Credit { queued_packets: 4, before: 3933, ready: 4344, after: 4344 } packets=1 queued_bytes=2704')]
+through 419119
