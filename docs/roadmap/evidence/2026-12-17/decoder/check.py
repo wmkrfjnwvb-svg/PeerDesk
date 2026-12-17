@@ -14,7 +14,7 @@ def quantile(values, pct):
     return sorted(values)[(len(values) * pct - 1) // 100]
 
 
-def inspect(folder):
+def inspect(folder, replay=False):
     frames = rows(folder, "frames")
     shown = [r for r in frames if r["shown_us"] != "NA"]
     lag = [int(r["shown_us"]) - int(r["captured_us"]) for r in shown]
@@ -24,13 +24,15 @@ def inspect(folder):
     result, = rows(folder, "result")
     work = rows(folder, "decode")
     reports = rows(folder, "decode_receipts")
-    assert result["world_hash"] == "abddf5ca2062f4de"
+    assert result["world_hash"] == ("5d8ede0378df0eda" if replay else "abddf5ca2062f4de")
     assert int(result["frames"]) == len(frames)
     assert len(reports) == int(totals["accepted"])
     assert len(shown) == sum(r["shown"] == "true" for r in work)
     jobs = {r["frame_id"]: r for r in work}
     assert all(int(jobs[r["frame_id"]]["ready_us"]) == int(r["shown_us"]) for r in shown)
-    assert all(int(r["charged_us"]) == max(50_013, int(r["wall_us"])) for r in work)
+    for job, r in enumerate(work, 1):
+        cost = (150_703 if job == 13 else 50_013) if replay else max(50_013, int(r["wall_us"]))
+        assert int(r["charged_us"]) == cost
     for r in reports:
         done = jobs[r["frame_id"]]
         assert done["completed"] == "true"
@@ -38,7 +40,7 @@ def inspect(folder):
     latest = sum(r["latest"] == "true" for r in reports)
     before = sum(int(r["received_us"]) <= int(frames[int(r["frame_id"])]["captured_us"])
                  for r in reports if int(r["frame_id"]) < len(frames))
-    print(folder.name, "发布", len(frames), "实显", len(shown), "未完成", totals["unfinished"],
+    print(folder.relative_to(ROOT), "发布", len(frames), "实显", len(shown), "未完成", totals["unfinished"],
           "接收报告", len(reports), "同末帧", latest, "下一帧开编前已收到", before)
     print("采集到显示 P50/P95/最大值（µs）", *(quantile(lag, p) for p in (50, 95, 100)),
           "显示间隔 P95/P99/最大值", *(quantile(gaps, p) for p in (95, 99, 100)))
@@ -104,3 +106,27 @@ if __name__ == "__main__":
         print(name, "两份同时满足 250ms 的最后一次机会", max(eligible))
         if name == "slow":
             assert max(eligible) == 733_326
+
+
+    # 相同的慢服务时序分别交给原版和独立核对设备信号时效的补丁。
+    jitter = ROOT / "jitter"
+    plain, waits, _, _ = inspect(jitter / "base", replay=True)
+    paced, latest, _, _ = inspect(jitter / "pace", replay=True)
+    assert (len(plain), len(paced), len(waits), len(latest)) == (178, 118, 116, 116)
+    assert all(a["shown_us"] == b["shown_us"] for a, b in zip(plain, paced))
+    assert all(a <= b for a, b in zip(latest, waits, strict=True))
+    assert sum(a < b for a, b in zip(latest, waits)) == 108
+    assert (quantile(waits, 95), quantile(latest, 95)) == (1_968_893, 150_163)
+    a, b = next((a, b) for a, b in zip(slow_ops, rows(jitter / "pace", "opportunities")) if a != b)
+    assert (a["at_us"], a["decision"], b["decision"]) == ("766659", "start", "cadence")
+    for side in ("base", "pace"):
+        frames = rows(jitter / side, "frames")
+        tasks = rows(jitter / side, "decode")
+        # 终点 180 次采集，每次间隔 33,333 微秒。以实际的首次入队和头三个任务的空闲为准。
+        elapsed = 180 * 33_333
+        idle = sum(int(task["started_us"]) - int(prev["ready_us"])
+                   for task, prev in zip(tasks[1:3], tasks[:2]))
+        capacity = (elapsed - int(tasks[0]["started_us"]) - idle - (150_703 - 50_013)) // 50_013
+        media = sum(int(r["media_bytes"]) for r in frames if r["shown_us"] == "NA")
+        assert capacity == 116
+        print(side, "保留起步空闲时最多完成", capacity, "终点尚未显示的原片 B", media)
