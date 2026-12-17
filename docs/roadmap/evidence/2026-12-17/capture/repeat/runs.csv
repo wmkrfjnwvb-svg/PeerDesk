@@ -1,0 +1,7 @@
+trial,run,mode,sent,shown,video_bytes,bad,expired
+abba,1,0,99,99,18936,0,0
+abba,2,1,99,99,18936,0,0
+abba,3,1,99,99,18936,0,0
+abba,4,0,99,99,18936,0,0
+crossed,0,paired,363,363,69946,0,0
+crossed,1,paired,363,363,69946,0,0
