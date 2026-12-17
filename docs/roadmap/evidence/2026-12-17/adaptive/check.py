@@ -174,9 +174,49 @@ def check_queue(base):
     assert raw["prior_age_us"] == "0"
 
 
+def check_pacing(base):
+    def load_table(label, trace, table):
+        with gzip.open(base / f"{label}-{trace}" / f"{table}.csv.gz", "rt", encoding="utf-8") as raw:
+            return list(csv.DictReader(raw))
+
+    def original_span(label, trace, fid):
+        sent = load_table(label, trace, "pacing")
+        received = {r["seq"]: int(r["arrived_us"]) for r in load_table(label, trace, "arrivals")}
+        frames = load_table(label, trace, "frames")
+        row, = (r for r in frames if int(r["frame_id"]) == fid)
+        packets = [r for r in sent if r["frame"] == str(fid)
+                   and r["kind"] == "original"]
+        first, last = (int(p["at_us"]) for p in (packets[0], packets[-1]))
+        arrivals = [received[p["seq"]] for p in packets]
+        between = [p for p in sent if first <= int(p["at_us"]) <= last and p["kind"] == "rtx"]
+        return (last - first, max(arrivals) - first, int(row["shown_us"]) - max(arrivals),
+                Counter(p["frame"] for p in between), sum(int(p["wire_bytes"]) for p in between))
+
+    def relative_schedule(label, trace, fid):
+        packets = [r for r in load_table(label, trace, "pacing") if r["frame"] == str(fid)
+                   and r["kind"] in ("original", "parity")]
+        start = int(packets[0]["at_us"])
+        return [(p["kind"], p["fragment"], p["wire_bytes"], int(p["at_us"]) - start)
+                for p in packets]
+
+    for trace in ("01214", "08519"):
+        for fid in (7, 8):
+            assert relative_schedule("baseline", trace, fid) == relative_schedule("drain", trace, fid)
+    empty = Counter()
+    assert original_span("baseline", "08519", 22) == (14740, 136196, 0, Counter({"20": 8}), 8517)
+    assert original_span("drain", "08519", 22) == (10292, 126992, 0, empty, 0)
+    assert original_span("baseline", "08519", 23) == (11271, 130046, 0, empty, 0)
+    assert original_span("drain", "08519", 23) == (10859, 129580, 0, empty, 0)
+    assert original_span("baseline", "01214", 7) == (2049, 112325, 0, empty, 0)
+    assert original_span("drain", "01214", 7) == (2049, 111587, 0, empty, 0)
+    assert original_span("baseline", "01214", 8) == (0, 99869, 0, empty, 0)
+    assert original_span("drain", "01214", 8) == (0, 99757, 0, empty, 0)
+
+
 def prices(tmp):
     base = ROOT / "price"
     check_queue(base)
+    check_pacing(base)
     original = {}
     shifts = {"08519": (3603, 0, -33333, 0, 0, 0), "01214": (626, 0, -33333, 1, 13, 0),
               "02266": (0,) * 6, "03242": (0,) * 6}
