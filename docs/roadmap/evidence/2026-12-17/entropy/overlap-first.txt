@@ -1,0 +1,8 @@
+event 17924 683142 admission NA 683142 admission NA
+[('detail', 'changed=true demand=Demand { changed: true, encoder: true, loss_notice: false, refresh: Refresh { view: false, restore: false } } slot=Opportunity { wanted: true, due: true, encoding: false, pacer_busy: false, admission: Admission { key_pending: false, follow_repair: false, input_slot_bu', 'changed=true demand=Demand { changed: true, encoder: true, loss_notice: false, refresh: Refresh { view: false, restore: false } } slot=Opportunity { wanted: true, due: true, encoding: false, pacer_busy: false, admission: Admission { key_pending: false, follow_repair: false, input_slot_bu')]
+feedback scheduled common prefix equal
+pacing kind 1046 1045 parity original
+frames captured_us 62  702581 683142
+frames budget_bytes 62  37641 27431
+frames shown_us 62  714472 695138
+frames luma_psnr_db 62  34.21997769556961 34.23334432881205

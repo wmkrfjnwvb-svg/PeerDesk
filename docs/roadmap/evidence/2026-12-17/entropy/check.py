@@ -165,6 +165,38 @@ def trains(tag):
     return sorted(map(int, carried))
 
 
+def window_end(tag):
+    frames = table(tag + "-frames")
+    phase, = table(tag + "-freshness")
+    seen = [r for r in frames if r["shown_us"] != "NA"]
+    last = seen[-1]
+    assert phase["frame_id"] == last["frame_id"]
+    ages = sorted(int(r["shown_us"]) - int(r["captured_us"]) for r in seen)
+    quantiles = tuple(ages[math.ceil(len(ages) * p / 100) - 1] for p in (50, 95, 99, 100))
+    print(tag, "发布与实显", len(frames), len(seen), "采集到实显", quantiles,
+          "末次未显示变化数", phase["pending_changes"], "对当时桌面", phase["shown_to_current_db"])
+    return len(frames), len(seen), quantiles, int(phase["pending_changes"])
+
+
+def prefix_cost():
+    feedback = table("overlap-feedback")[33]
+    assert feedback["seq"] == "33" and feedback["progress"] == "61:144"
+    assert feedback["processed_us"] == "681007" and not feedback["scheduled"]
+    seqs = {r.split(":")[0] for r in feedback["arrivals"].split("|") if r}
+    prefix = [r for r in table("overlap-pacing") if r["frame"] == "61" and r["seq"] in seqs]
+    assert [int(p["fragment"]) for p in prefix] == list(range(144))
+    assert all(p["kind"] == "original" for p in prefix)
+    credit = sum(int(p["wire_bytes"]) - 20 for p in prefix)
+    assert credit == 169056
+    calls = {r["at_us"]: r for r in table("overlap-opportunities")}
+    assert int(calls["683142"]["recent_bytes"]) + credit == 208653
+    assert calls["694250"]["recent_bytes"] == "243281"
+    assert table("overlap-frames")[60]["settled_us"] == "701003"
+    assert table("overlap-frames")[-1]["encoded_us"] == "5998270"
+    assert table("overlap-freshness")[0]["end_us"] == "5998320"
+    print("第 61 帧已确认的原片包体", credit)
+
+
 if __name__ == "__main__":
     same_source()
     pulse()
@@ -186,3 +218,10 @@ if __name__ == "__main__":
     assert intervals("reuse") == [8118, 12530, 22941, 69413]
     assert picture("reuse") == (253, 1, 132)
     assert trains("reuse") == [2, 7, 15]
+    assert trial("base", "overlap") == (11, 0)
+    assert intervals("overlap") == [8085, 12562, 17160, 80110]
+    assert trains("overlap") == [2, 9, 15]
+    assert picture("overlap") == (229, 0, 98)
+    assert window_end("base") == (712, 712, (8519, 12604, 16151, 91341), 3)
+    assert window_end("overlap") == (718, 717, (8417, 11985, 15600, 51476), 4)
+    prefix_cost()
