@@ -70,6 +70,37 @@ impl Screen {
             return Err(crate::Error::InvalidArgument("缩放后的尺寸不能为 0"));
         }
         let (dw, dh) = (width.min(self.width), height.min(self.height));
+        if dw > 0
+            && (usize::from(dw) * 2, usize::from(dh) * 2)
+                == (usize::from(self.width), usize::from(self.height))
+        {
+            return Ok(self.half(dw, dh));
+        }
+        self.area_average(dw, dh)
+    }
+
+    /// 首幅预览常按两个方向各缩一半。每个输出只读相邻的两行，不在内层做坐标除法。
+    fn half(&self, width: u16, height: u16) -> Screen {
+        let stride = usize::from(self.width);
+        let mut pixels = Vec::with_capacity(usize::from(width) * usize::from(height));
+        for rows in self.pixels.chunks_exact(stride * 2) {
+            let (top, bottom) = rows.split_at(stride);
+            for ([a, b], [c, d]) in top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0) {
+                // 每路和加上舍入偏置至多为 1022。红和蓝相隔 16 位，通道之间不会进位。
+                let sum = |mask| (a & mask) + (b & mask) + (c & mask) + (d & mask);
+                let rb: u32 = (sum(0x00ff_00ff) + 0x0002_0002) >> 2;
+                let g: u32 = (sum(0x0000_ff00) + 0x0000_0200) >> 2;
+                pixels.push((rb & 0x00ff_00ff) | (g & 0x0000_ff00));
+            }
+        }
+        Screen {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn area_average(&self, dw: u16, dh: u16) -> Result<Screen, crate::Error> {
         let (sw, sh) = (usize::from(self.width), usize::from(self.height));
         let (dwu, dhu) = (usize::from(dw), usize::from(dh));
         let mut out = Vec::with_capacity(dwu * dhu);
@@ -362,6 +393,33 @@ impl SyntheticDesktop {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn half_size_preserves_each_pixel_and_rounds_the_channels_independently() {
+        // 相邻通道独立变化，最高字节模拟平台填充值。
+        let mut screen = Screen::new(8, 4, 0xff_ff_ff);
+        for (i, pixel) in screen.pixels.iter_mut().enumerate() {
+            *pixel = (u32::try_from(i).unwrap().wrapping_mul(0xab53_f84d)) | 0xff00_0000;
+        }
+        let preview = screen.downscale(4, 2).unwrap();
+        assert_eq!((preview.width(), preview.height()), (4, 2));
+        for (i, &p) in preview.pixels().iter().enumerate() {
+            let start = i / 4 * 16 + i % 4 * 2;
+            let quad = [start, start + 1, start + 8, start + 9];
+            let average = |shift| {
+                let sum = quad.map(|j| (screen.pixels()[j] >> shift) & 255u32);
+                (sum.iter().sum::<u32>() + 2) / 4
+            };
+            assert_eq!(p, (average(16) << 16) | (average(8) << 8) | average(0));
+        }
+        for (w, h) in [(0, 0), (0, 2), (2, 0)] {
+            assert!(Screen::new(w, h, 0)
+                .downscale(1, 1)
+                .unwrap()
+                .pixels()
+                .is_empty());
+        }
+    }
 
     #[test]
     fn downscale_averages_and_upscale_restores_flat_areas() {
