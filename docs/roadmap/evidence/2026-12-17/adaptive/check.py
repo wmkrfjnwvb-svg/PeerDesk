@@ -132,10 +132,66 @@ def startup(temp):
     print("启动档案已核对，13 个候选均有退步。")
 
 
+def shown(rows):
+    return [r for r in rows if r["shown_us"] != "NA" and r["luma_psnr_db"] != "NA"]
+
+
+def display_deltas(before, after):
+    assert [f["frame_id"] for f in before] == [f["frame_id"] for f in after]
+    def gaps(rows):
+        times = [int(f["shown_us"]) for f in rows]
+        return [b - a for a, b in zip(times, times[1:])]
+    def count(key, predicate):
+        return sum(predicate(float(a[key]), float(b[key])) for a, b in zip(before, after))
+    shifts = [percentile(gaps(after), p) - percentile(gaps(before), p) for p in (50, 95, 100)]
+    return (*shifts, count("qp", float.__ne__), count("luma_psnr_db", float.__gt__),
+            count("shown_us", float.__lt__))
+
+
+def prices(tmp):
+    base = ROOT / "price"
+    original = {}
+    shifts = {"08519": (3603, 0, -33333, 0, 0, 0), "01214": (626, 0, -33333, 1, 13, 0),
+              "02266": (0,) * 6, "03242": (0,) * 6}
+    with (base / "results.csv").open(encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    cases = {(trial, t) for trial in ("baseline", "error", "scoped", "fresh") for t in shifts}
+    cases.add(("price", "08519"))
+    assert len(rows) == len(cases) and {(r["trial"], r["trace"]) for r in rows} == cases
+    for expected in rows:
+        label, trace = expected["trial"], expected["trace"]
+        d = base / f"{label}-{trace}"
+        path = tmp / "result.csv"
+        path.write_bytes(gzip.decompress((d / "result.csv.gz").read_bytes()))
+        values = RULES["load_strict"](path)
+        info, = values.values()
+        assert info["name"].startswith(f"ms24-{trace}-")
+        with gzip.open(d / "frames.csv.gz", "rt", encoding="utf-8") as stream:
+            frames = shown(csv.DictReader(stream))
+        if label == "baseline":
+            original[trace] = values, frames
+        before, previous = original[trace]
+        assert values.keys() == before.keys()
+        info = dict(info)
+        info["losses"] = len(list(RULES["regressions"](before, values)))
+        info["gains"] = len(list(RULES["regressions"](values, before)))
+        for target in (36, 38):
+            info[f"first{target}_us"] = next(r["shown_us"] for r in frames
+                                              if float(r["luma_psnr_db"]) >= target)
+        for k, v in expected.items():
+            if k not in ("trial", "trace"):
+                assert str(info[k]) == v, (label, trace, k, info[k], v)
+        if label == "fresh":
+            assert not info["losses"] and display_deltas(previous, frames) == shifts[trace]
+            print(f"{label} {trace}  改善 {info['gains']}  退步 {info['losses']}  "
+                  f"另查间隔 P50 变化 {shifts[trace][0]} µs，亮度 PSNR 下降 {shifts[trace][4]} 帧")
+
+
 def main():
     seen = {}
     with tempfile.TemporaryDirectory() as tmp, (ROOT / "high.csv").open() as table:
         startup(Path(tmp))
+        prices(Path(tmp))
         for expected in csv.DictReader(table):
             label = expected.pop("version")
             values, actual, frames = collect(label, Path(tmp))
