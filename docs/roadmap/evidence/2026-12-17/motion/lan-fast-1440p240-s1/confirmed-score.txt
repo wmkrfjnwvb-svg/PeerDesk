@@ -1,0 +1,2 @@
+6942dffb7fee7f3c lan-fast-1440p240-s1 seed=1，退 0，进 1
+sent_bytes 改善，可扩大验证。未启动其他仿真。

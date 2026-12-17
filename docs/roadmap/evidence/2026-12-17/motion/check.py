@@ -13,8 +13,8 @@ def read(folder, name):
         return list(csv.DictReader(src))
 
 
-def compare(tag, baseline):
-    a, b = baseline / "base.csv", HERE / (tag + ".csv")
+def compare(tag, baseline, candidate=HERE):
+    a, b = baseline / "base.csv", candidate / (tag + ".csv")
     first, second = map(RULE["load_strict"], (a, b))
     assert len(first) == 1 and first.keys() == second.keys()
     changes = RULE["regressions"]
@@ -24,13 +24,13 @@ def compare(tag, baseline):
     return gained
 
 
-def check(tag, baseline, previous):
-    before, after = read(baseline, previous + "-frames"), read(HERE, tag + "-frames")
-    quotes = read(HERE, tag + "-motion")
+def check(tag, baseline, previous, candidate=HERE):
+    before, after = read(baseline, previous + "-frames"), read(candidate, tag + "-frames")
+    quotes = read(candidate, tag + "-motion")
     invoices = {r["frame_id"]: r for r in quotes}
     assert len(quotes) == len(invoices)
     packets = read(baseline, previous + "-pacing")
-    published = read(HERE, tag + "-pacing")
+    published = read(candidate, tag + "-pacing")
     gains = {}
     advances = {}
     data_costs = {}
@@ -68,9 +68,22 @@ def check(tag, baseline, previous):
             assert r["publish_width"] == "1130" and r["publish_oldest"] == "None"
             at = int(r["publish_feedback_us"].removeprefix("Some(").removesuffix(")"))
             assert int(r["quote_us"]) < at <= int(r["publish_us"])
-    assert read(baseline, previous + "-freshness") == read(HERE, tag + "-freshness")
+    assert read(baseline, previous + "-freshness") == read(candidate, tag + "-freshness")
     print(tag, "总帧数、报价数、提前帧、节省字节", len(before), len(quotes), len(advances), sum(gains.values()))
     return gains, advances
+
+
+def timing(folder, tag, tick, feedback, packets, latency, intervals):
+    reports = read(folder, tag + "-feedback")
+    assert len(reports) == 299 and sum(int(r["wire_bytes"]) for r in reports) == feedback
+    assert len(read(folder, tag + "-pacing")) == packets
+    frames = read(folder, tag + "-frames")
+    delays = [int(r["shown_us"]) - int(r["captured_us"]) for r in frames]
+    gaps = [int(y["shown_us"]) - int(x["shown_us"]) for x, y in zip(frames, frames[1:])]
+    for sample, expected in ((delays, latency), (gaps, intervals)):
+        values = sorted(sample)
+        assert [values[(len(values) * p - 1) // 100] for p in (50, 95, 99, 100)] == expected
+    return {i for i, gap in enumerate(gaps, start=2) if gap < tick}
 
 
 if __name__ == "__main__":
@@ -93,14 +106,23 @@ if __name__ == "__main__":
         assert int(priced[now]["quote_protected"]) == forecast["wire"](predicted)
     assert int(incomplete["quote_protected"]) == forecast["wire"](25_329)
     for run, tag in ((base, "base"), (HERE, "confirmed")):
-        reports = read(run, tag + "-feedback")
-        assert len(reports) == 299 and sum(int(r["wire_bytes"]) for r in reports) == 36_722
-        assert len(read(run, tag + "-pacing")) == 17_618
-        frames = read(run, tag + "-frames")
-        delays = sorted(int(r["shown_us"]) - int(r["captured_us"]) for r in frames)
-        gaps = sorted(int(y["shown_us"]) - int(x["shown_us"]) for x, y in zip(frames, frames[1:]))
-        for values, expected in ((delays, [8519, 12604, 16151, 91341]), (gaps, [8102, 12583, 17200, 93748])):
-            assert [values[(len(values) * p - 1) // 100] for p in (50, 95, 99, 100)] == expected
+        assert not timing(run, tag, 2777, 36_722, 17_618,
+                          [8519, 12604, 16151, 91341], [8102, 12583, 17200, 93748])
     with (HERE / "equivalence.csv").open(encoding="utf8") as source:
         digests = list(csv.DictReader(source))
         assert len(digests) == 8 and all(r["initial"] == r["final"] for r in digests)
+
+    nearby = HERE / "lan-fast-1440p240-s1"
+    assert compare("confirmed", nearby, nearby) == 1
+    savings, earlier = check("confirmed", nearby, "base", nearby)
+    assert len(savings) == 38 and sum(savings.values()) == 4320
+    assert savings.keys() == earlier.keys() and set(earlier.values()) == {2, 3, 4}
+    assert savings["95"] == 96 and earlier["95"] == 2
+    quotes = read(nearby, "confirmed-motion")
+    assert len(quotes) == 557 and all(r["publish_us"] for r in quotes)
+    assert all(int(r["frame_id"]) <= 665 for r in quotes)
+    near = [timing(nearby, tag, 4166, 33_840, 15_226,
+                   [8474, 12610, 16105, 68897], [8455, 13860, 18647, 68342])
+            for tag in ("base", "confirmed")]
+    assert near[0] == near[1]
+    assert len(near[0]) == 20
