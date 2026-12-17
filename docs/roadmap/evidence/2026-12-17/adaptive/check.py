@@ -144,7 +144,7 @@ def main():
             assert label not in seen
             seen[label] = values
             quality_cost(label, frames)
-    assert set(seen) == {"reference", "office", "game", "game2"}
+    assert set(seen) == {"reference", "office", "game", "game2", "office3", "game3"}
     for new in sorted(seen.keys() - {"reference", "game"}):
         policy = "office" if new.startswith("office") else "game"
         old = "reference" if policy == "office" else "game"
