@@ -2119,7 +2119,8 @@ impl MediaSender {
             qp_cap,
             key: encoded.key,
         };
-        self.governor.publish(now, job, frame_cost, &encoded);
+        self.governor
+            .publish(now, job.motion_sample(frame_cost, &encoded), frame_cost);
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)

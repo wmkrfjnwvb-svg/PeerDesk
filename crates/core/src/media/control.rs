@@ -1,7 +1,8 @@
 //! 同一次开编使用的会话偏好、运行阶段和成本依据。读取不推进时钟或消费任何通知。
-use super::{MediaSender, Resolution, Time};
-use crate::governor::{FpsLimits, Price};
+use super::{FrameJob, MediaSender, Resolution, ServiceBudget, Time};
+use crate::governor::{FpsLimits, FrameCost, MotionSample, Price};
 use crate::policy::Scene;
+use crate::video::{Codec, EncodedFrame, FrameHeader};
 
 /// 本端正在处理的需求。发出、收到和真正展示有各自的回执，阶段不代表画面已清晰。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,5 +59,27 @@ impl MediaSender {
             resolution: self.resolution,
             price: self.governor.recent_price(now),
         }
+    }
+}
+
+impl FrameJob {
+    /// 只有实际触及画质上限的变化帧才能定价。尺寸来自码流，保护与排队证据来自开编快照。
+    pub(super) fn motion_sample(
+        &self,
+        cost: FrameCost,
+        encoded: &EncodedFrame,
+    ) -> Option<MotionSample> {
+        if self.rate_stale || self.rate_bps == 0 || cost.hardware || cost.key {
+            return None;
+        }
+        let cap = cost.qp_cap.filter(|&cap| cost.qp == Some(cap))?;
+        let (h, _) = FrameHeader::parse(&encoded.payload).ok()?;
+        (h.codec == Codec::H264 && !h.key).then_some(MotionSample {
+            started: self.started,
+            dimensions: (h.width, h.height),
+            cap,
+            rate_bps: self.rate_bps,
+            pressure_at: self.service.and_then(ServiceBudget::pressure_at),
+        })
     }
 }

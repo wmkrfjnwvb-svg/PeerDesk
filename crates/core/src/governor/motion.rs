@@ -1,29 +1,21 @@
 //! 只给相同编码条件下的连续变化帧估价。所有输入在该帧开编或实际发布时已知。
 use super::{FrameCost, DOWN_AFTER};
-use crate::media::FrameJob;
-use crate::video::{Codec, EncodedFrame, FrameHeader};
 use crate::Time;
+
+/// 同一帧的开编证据与实际输出条件。调节器不接触码流、反馈包或传输队列。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MotionSample {
+    pub started: Time,
+    pub dimensions: (u16, u16),
+    pub cap: u8,
+    pub rate_bps: u64,
+    pub pressure_at: Option<Time>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Basis {
-    width: u16,
-    height: u16,
+    dimensions: (u16, u16),
     cap: u8,
-}
-
-impl Basis {
-    fn from_output(cost: FrameCost, encoded: &EncodedFrame) -> Option<Self> {
-        if cost.hardware || cost.key || cost.size == 0 {
-            return None;
-        }
-        let cap = cost.qp_cap?;
-        let (h, _) = FrameHeader::parse(&encoded.payload).ok()?;
-        (h.codec == Codec::H264 && !h.key && cost.qp == Some(cap)).then_some(Self {
-            width: h.width,
-            height: h.height,
-            cap,
-        })
-    }
 }
 
 /// 上一组已发布画面的真实成本。路径给的是扣过保护、排队和余量的净速率。
@@ -86,28 +78,26 @@ impl History {
 
     pub(super) fn observe(
         &mut self,
-        job: &FrameJob,
+        sample: Option<MotionSample>,
         cost: FrameCost,
-        encoded: &EncodedFrame,
     ) -> Option<Price> {
-        let basis = Basis::from_output(cost, encoded);
-        if self.basis != basis || self.expired(job.started) {
-            *self = Self::default();
-        }
-        self.basis = basis;
-        self.last = Some(job.started);
-        basis?;
-        if job.rate_stale || job.rate_bps == 0 || cost.budget == 0 || cost.size <= cost.budget {
+        let Some(sample) = sample.filter(|_| cost.budget > 0 && cost.size > cost.budget) else {
             *self = Self::default();
             return None;
+        };
+        let basis = Basis {
+            dimensions: sample.dimensions,
+            cap: sample.cap,
+        };
+        if self.basis != Some(basis) || self.expired(sample.started) {
+            *self = Self::default();
         }
-        let reported = job
-            .service
-            .and_then(crate::media::ServiceBudget::pressure_at);
-        let renewed = reported.is_some_and(|at| {
+        self.basis = Some(basis);
+        self.last = Some(sample.started);
+        let renewed = sample.pressure_at.is_some_and(|at| {
             self.queued += 1;
             at > *self.first_report.get_or_insert(at)
         });
-        self.add(cost, job.rate_bps, renewed)
+        self.add(cost, sample.rate_bps, renewed)
     }
 }

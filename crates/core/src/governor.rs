@@ -12,6 +12,7 @@
 
 mod cadence;
 mod motion;
+pub(crate) use motion::MotionSample;
 pub use motion::Price;
 
 use self::cadence::Cadence;
@@ -219,15 +220,9 @@ impl FpsGovernor {
         )
     }
 
-    pub(crate) fn publish(
-        &mut self,
-        now: Time,
-        job: &crate::media::FrameJob,
-        cost: FrameCost,
-        encoded: &crate::video::EncodedFrame,
-    ) {
+    pub(crate) fn publish(&mut self, now: Time, sample: Option<MotionSample>, cost: FrameCost) {
         let price = if self.same_path {
-            self.motion.observe(job, cost, encoded)
+            self.motion.observe(sample, cost)
         } else {
             None
         };
