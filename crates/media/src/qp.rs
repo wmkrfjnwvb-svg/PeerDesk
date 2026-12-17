@@ -770,6 +770,51 @@ impl QpControl {
         }
     }
 
+    /// 变化帧第一次被迫越过静止区的可负担 QP 时，同一幅参考可能长期留着启动期的粗细节。
+    /// 先给变化区留本拍份额或上次实编折价，再用大帧额度核对静止区。最多多补一个量化级。
+    pub(crate) fn renew_reference(
+        &self,
+        choice: Choice,
+        budget: Budget,
+        pixels: u64,
+        changed: Option<&[bool]>,
+    ) -> Choice {
+        let Some(qp) = self.reference_step(choice, budget, pixels, changed) else {
+            return choice;
+        };
+        Choice {
+            qp,
+            source: "reference",
+            ..choice
+        }
+    }
+
+    fn reference_step(
+        &self,
+        choice: Choice,
+        budget: Budget,
+        pixels: u64,
+        changed: Option<&[bool]>,
+    ) -> Option<u8> {
+        let cap = self.cap?;
+        if budget.queue != Queue::Below || choice.qp != cap || choice.step?.floor <= cap {
+            return None;
+        }
+        let Previous::Change { bytes, qp, .. } = self.previous else {
+            return None;
+        };
+        if self.stopped || qp <= cap || cap <= MIN_QP {
+            return None;
+        }
+        let next = cap - 1;
+        let motion = budget.target.max(rescale(bytes, qp, next));
+        let still = self
+            .map
+            .statics(Some(changed?))?
+            .more(next, |q| self.key_bytes(pixels, q));
+        (motion.saturating_add(still) <= budget.key_allowed).then_some(next)
+    }
+
     /// 一帧整屏变化编出来 `bytes` 字节（用的 QP 是 `qp`），超过大帧时限 `allowed` 的 [`OVERSHOOT_TIMES`] 倍时，
     /// 按它的实际大小推算装得进时限的 QP（不低于关键帧的下限）；不用重编（没超，或者 QP 已经到顶）时为 `None`。
     /// 照 libvpx 屏幕内容实时模式（`vp9_encodedframe_overshoot`）：场景切换超出太多，用更高的 QP 重编这一帧。
@@ -834,6 +879,35 @@ mod tests {
     use super::*;
 
     const P720: u64 = 1280 * 720;
+
+    #[test]
+    fn reference_refresh_requires_room_for_the_moving_and_static_regions() {
+        let mut c = QpControl::default();
+        let detail = [1, 3, 4];
+        let moved = [true, false, false];
+        c.on_frame(Kind::Key, 92_160, 34, P720, Coded::Whole(&detail));
+        c.on_frame(
+            Kind::Change,
+            10_000,
+            34,
+            P720,
+            Coded::Changed(&moved, &detail),
+        );
+        c.set_cap(Some(30));
+        let plan = |queue, key_allowed| {
+            let budget = Budget {
+                queue,
+                key_allowed,
+                target: 12_000,
+            };
+            let choice = c.choose(Kind::Change, budget, P720, Some(125), Some(&moved));
+            assert_eq!(choice.qp, 30);
+            c.renew_reference(choice, budget, P720, Some(&moved)).qp
+        };
+        assert_eq!(plan(Queue::Unknown, 100_000), 30);
+        assert_eq!(plan(Queue::Below, 12_000), 30);
+        assert_eq!(plan(Queue::Below, 100_000), 29);
+    }
 
     #[test]
     fn keyframes_fit_the_time_limit() {

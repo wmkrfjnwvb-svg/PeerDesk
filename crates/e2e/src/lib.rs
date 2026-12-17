@@ -318,6 +318,8 @@ impl CodecKind {
                 let encoder = encoder.with_soft_backend(Box::new(
                     peerdesk_media::soft::OpenH264Backend::main_profile(),
                 ));
+                #[cfg(feature = "h264-reference-refresh")]
+                let encoder = encoder.with_reference_refresh();
                 (Box::new(encoder), Box::new(H264Decoder::new()?))
             }
         })

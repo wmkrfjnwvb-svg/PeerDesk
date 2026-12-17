@@ -1154,6 +1154,7 @@ pub struct H264Encoder {
     max_bps: u64,
     /// 软件编码后端（现在是 openh264；硬件编码器搬到同一个接口之后，硬件、软件走同一条路）。
     soft: Box<dyn EncoderBackend>,
+    renew_reference: bool,
     /// 交给软件后端的帧的编号（对号用）。
     soft_token: u64,
     bps: u64,
@@ -1312,6 +1313,7 @@ impl H264Encoder {
             fps: fps.max(1),
             max_bps: max_bps.clamp(MIN_BPS, u64::from(u32::MAX)),
             soft: Box::new(soft::OpenH264Backend::new()),
+            renew_reference: false,
             soft_token: 0,
             bps: 0,
             force_key: false,
@@ -1376,6 +1378,13 @@ impl H264Encoder {
     #[must_use]
     pub fn with_soft_backend(mut self, backend: Box<dyn EncoderBackend>) -> Self {
         self.soft = backend;
+        self
+    }
+
+    /// 在可控的软编试验中允许宽带画质限制生效的首个变化帧顺带修复旧参考。
+    #[must_use]
+    pub const fn with_reference_refresh(mut self) -> Self {
+        self.renew_reference = true;
         self
     }
 
@@ -2107,6 +2116,16 @@ impl H264Encoder {
             None => self
                 .qp
                 .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
+        };
+        let choice = if self.renew_reference
+            && kind == qp::Kind::Change
+            && !self.rate_stale
+            && self.burst_limit.is_none()
+            && self.big_frame_us > 0
+        {
+            self.qp.renew_reference(choice, qp_budget, pixels, moved)
+        } else {
+            choice
         };
         let choice = if kind == qp::Kind::Refine
             && self.service.is_some_and(|s| s.calibration_allowed())
