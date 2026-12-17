@@ -1,0 +1,53 @@
+step,at_us,function,frame_id,media_seq,feedback_seq,detail
+1,0,admission,NA,NA,NA,"changed=true demand=Demand { changed: true, encoder: false, loss_notice: false, refresh: Refresh { view: false, restore: false } } slot=Opportunity { wanted: true, due: true, encoding: false, pacer_busy: false, admission: Admission { key_pending: false, follow_repair: false, input_slot_busy: false, awaiting_input_receipt: false, recent_bytes: 0, reference_reserve: 0, rate_window_bytes: 4375, frame_floor_bytes: 388 } } queued_bytes=0 flight_bytes=0 fps=360"
+2,0,scale.evaluate,NA,NA,NA,input_bps=700000 key_pending=false held=false loss_during_key=false confirmed=false full_transfer_us=None up_within_us=650000 before_permille=500
+3,0,rate.budget,1,NA,NA,"receipt_us=None delivered_bps=None train=None change_bytes=None rate_age_us=None request_bps=700000 frame_bytes=194 control=FrameControl { scene: Game, resolution: Adaptive, phase: FirstPicture, ceiling_fps: 360, limits: FpsLimits { cpu_fps: 360, fit_fps: 360 }, price: None, predicted_bytes: None, supply: None }"
+4,0,encoder.budget,1,NA,NA,"rtt_us=3000 scale_before=500 scale_after=500 key_pending=false reference=0 fps=360 flight_bytes=0 plan=FrameBudget { inputs: Inputs { link_bps: 700000, fps: 360, profile: Profile { name: ""wireless"", low_delay_us: 8000, high_delay_us: 30000, loss_permille: 80, decrease_permille: 850, increase_permille: 50, safety_permille: 800, fec_permille: 150 }, feedback: None, prior_age_us: 0 }, interval_us: 2777, frame: Share { raw_bytes: 243, after_fec_bytes: 243, after_profile_bytes: 194, bytes: 194 }, refinement: None, burst_limit: None, encoder_interval_us: 2777, encoder: Share { raw_bytes: 243, after_fec_bytes: 243, after_profile_bytes: 194, bytes: 194 }, encoder_bps: 558720, rate_age_us: None, rate_stale_after_us: 2000000, big_frame_us: 100000 }"
+5,0,pacer.dispatch,NA,NA,NA,rate_bps=1750000 queued_bytes=0 target_bps=700000
+6,0,pacer.credit,NA,NA,NA,"credit=Credit { queued_packets: 0, before: 9223372036854775807, ready: 4800, after: 4800 } packets=0 queued_bytes=0"
+7,0,pacer.dispatch,NA,NA,NA,
+8,0,probe.check,NA,NA,NA,enabled=true due_us=None gap_us=4000000 active=false target_bps=700000
+9,0,pacer.dispatch,NA,NA,NA,rate_bps=1750000 queued_bytes=0 target_bps=700000
+10,0,pacer.credit,NA,NA,NA,"credit=Credit { queued_packets: 0, before: 4800, ready: 4800, after: 4800 } packets=0 queued_bytes=0"
+11,0,pacer.dispatch,NA,NA,NA,
+12,2777,admission,NA,NA,NA,"changed=true demand=Demand { changed: true, encoder: false, loss_notice: false, refresh: Refresh { view: false, restore: false } } slot=Opportunity { wanted: true, due: true, encoding: true, pacer_busy: false, admission: Admission { key_pending: false, follow_repair: false, input_slot_busy: false, awaiting_input_receipt: false, recent_bytes: 0, reference_reserve: 0, rate_window_bytes: 4637, frame_floor_bytes: 388 } } queued_bytes=0 flight_bytes=0 fps=360"
+13,5257,pacer.dispatch,NA,NA,NA,rate_bps=1750000 queued_bytes=12645 target_bps=700000
+14,5257,pacer.credit,NA,NA,NA,"credit=Credit { queued_packets: 11, before: 4800, ready: 4800, after: -1070 } packets=5 queued_bytes=6775"
+15,5257,pacer.submit,1,0,NA,kind=Media fragment=Some(0) flags=0 dispatch_bps=1750000
+16,5257,sim.link,1,0,NA,from=0 to=1 bytes=1194 up=true rate_bps=Some(300000000) loss_permille=0 max_queue_us=200000 delay_us=1000 jitter_us=0
+17,5257,sim.draw,1,0,NA,sample=465 threshold_permille=0 hit=false
+18,5257,sim.queue,1,0,NA,busy_until_us=5257 wait_us=0 max_us=200000 drop=false
+19,5257,sim.schedule,1,0,NA,depart_us=5288 jitter_us=0 arrival_us=6288
+20,5257,link.forward,1,0,NA,wire_bytes=1194 kind=Media fragment=Some(0) lost_delta=0 queue_drop_delta=0
+21,5257,framecc.first_release,1,0,NA,dispatch_bps=Some(1750000) trial_limit_Bps=218750 pace_permille=1750 estimate_bps=1000000
+22,5257,pacer.submit,1,0,NA,
+23,5257,pacer.submit,1,1,NA,kind=Media fragment=Some(1) flags=0 dispatch_bps=1750000
+24,5257,sim.link,1,1,NA,from=0 to=1 bytes=1194 up=true rate_bps=Some(300000000) loss_permille=0 max_queue_us=200000 delay_us=1000 jitter_us=0
+25,5257,sim.draw,1,1,NA,sample=590 threshold_permille=0 hit=false
+26,5257,sim.queue,1,1,NA,busy_until_us=5288 wait_us=31 max_us=200000 drop=false
+27,5257,sim.schedule,1,1,NA,depart_us=5319 jitter_us=0 arrival_us=6319
+28,5257,link.forward,1,1,NA,wire_bytes=1194 kind=Media fragment=Some(1) lost_delta=0 queue_drop_delta=0
+29,5257,pacer.submit,1,1,NA,
+30,5257,pacer.submit,1,2,NA,kind=Media fragment=Some(2) flags=0 dispatch_bps=1750000
+31,5257,sim.link,1,2,NA,from=0 to=1 bytes=1194 up=true rate_bps=Some(300000000) loss_permille=0 max_queue_us=200000 delay_us=1000 jitter_us=0
+32,5257,sim.draw,1,2,NA,sample=761 threshold_permille=0 hit=false
+33,5257,sim.queue,1,2,NA,busy_until_us=5319 wait_us=62 max_us=200000 drop=false
+34,5257,sim.schedule,1,2,NA,depart_us=5350 jitter_us=0 arrival_us=6350
+35,5257,link.forward,1,2,NA,wire_bytes=1194 kind=Media fragment=Some(2) lost_delta=0 queue_drop_delta=0
+36,5257,pacer.submit,1,2,NA,
+37,5257,pacer.submit,1,3,NA,kind=Media fragment=Some(3) flags=0 dispatch_bps=1750000
+38,5257,sim.link,1,3,NA,from=0 to=1 bytes=1194 up=true rate_bps=Some(300000000) loss_permille=0 max_queue_us=200000 delay_us=1000 jitter_us=0
+39,5257,sim.draw,1,3,NA,sample=45 threshold_permille=0 hit=false
+40,5257,sim.queue,1,3,NA,busy_until_us=5350 wait_us=93 max_us=200000 drop=false
+41,5257,sim.schedule,1,3,NA,depart_us=5381 jitter_us=0 arrival_us=6381
+42,5257,link.forward,1,3,NA,wire_bytes=1194 kind=Media fragment=Some(3) lost_delta=0 queue_drop_delta=0
+43,5257,pacer.submit,1,3,NA,
+44,5257,pacer.submit,1,4,NA,kind=Media fragment=Some(4) flags=0 dispatch_bps=1750000
+45,5257,sim.link,1,4,NA,from=0 to=1 bytes=1194 up=true rate_bps=Some(300000000) loss_permille=0 max_queue_us=200000 delay_us=1000 jitter_us=0
+46,5257,sim.draw,1,4,NA,sample=520 threshold_permille=0 hit=false
+47,5257,sim.queue,1,4,NA,busy_until_us=5381 wait_us=124 max_us=200000 drop=false
+48,5257,sim.schedule,1,4,NA,depart_us=5412 jitter_us=0 arrival_us=6412
+49,5257,link.forward,1,4,NA,wire_bytes=1194 kind=Media fragment=Some(4) lost_delta=0 queue_drop_delta=0
+50,5257,pacer.submit,1,4,NA,
+51,5257,pacer.dispatch,NA,NA,NA,
+52,5257,flight.expiry,1,NA,NA,published_us=5257 active_us=5257 age_us=0 bytes=12645 feedback_us=316000 drain_bps=700000 wait_us=460514

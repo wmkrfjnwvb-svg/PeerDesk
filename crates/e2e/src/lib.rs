@@ -419,6 +419,9 @@ pub struct Scenario {
     pub byte_noise: ByteNoise,
     /// 编码耗时（帧出发时刻）模型，默认按 0 算（见 [`encode_time`]）。
     pub encode_time: encode_time::EncodeTime,
+    /// 分离编码器释放且本地已有新变化时，模拟宿主的 frame_wake 通知。
+    /// 默认仅在源时钟采集，保持历史世界可复现。
+    pub completion_wake: bool,
     /// 接收端服务时钟；Zero 保持原有 L1 同步解码路径。
     pub decode_time: decode_time::DecodeTime,
 }
@@ -470,6 +473,7 @@ impl Scenario {
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
+            completion_wake: false,
             decode_time: decode_time::DecodeTime::Zero,
         }
     }

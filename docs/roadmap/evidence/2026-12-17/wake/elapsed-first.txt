@@ -1,0 +1,2 @@
+events 90752 90752 1996636 admission NA
+detail : 24602 } } queued_bytes=0 flight_bytes=80618 fps=240 : 24602 } } queued_bytes=0 flight_bytes=80618 fps=360

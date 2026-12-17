@@ -684,25 +684,40 @@ impl<'a> Pair<'a> {
         self.frames_left = self.frames_left.saturating_sub(1);
         // 被控端：这一帧。
         steps.apply_due(&mut net.inner, self.global(now));
+        let changed = self.render(phase.action, video)?;
+        self.capture(net, changed, video)
+    }
+
+    fn render(&mut self, action: Action, video: Option<u32>) -> Result<bool, Error> {
+        let now = self.now;
         // 第一帧总要发：控制端还什么都没有。
         let rendering = self.profile.start();
         let moved = match video {
             Some(frame) => self.stage.video_at(frame)?,
-            None => self.stage.step(phase.action)?,
+            None => self.stage.step(action)?,
         };
         self.profile.stop(Part::Render, rendering);
         if let Some(trace) = &mut self.quality {
             trace.step(now, moved);
         }
         let changed = moved || std::mem::take(&mut self.first);
-        if changed && self.waiting_since.is_none() {
-            self.waiting_since = Some(now);
-        }
-        self.pending |= changed;
-        // 和产品一样：画面变了就告诉发送端（编不编这一帧另说），判断画面是不是停下了
+        // 输入可以合并。等待从最早的一次变化算，停手从最后一次变化算。
         if changed {
+            self.waiting_since.get_or_insert(now);
+            self.pending = true;
             self.tx.screen_changed(now);
         }
+        Ok(changed)
+    }
+
+    /// 源时钟推进桌面，采集只取当前画面。宿主可能在同一拍内收到编码完成通知。
+    fn capture(
+        &mut self,
+        net: &mut Shared<impl Wire>,
+        changed: bool,
+        video: Option<u32>,
+    ) -> Result<(), Error> {
+        let now = self.now;
         // 在途数据超过上限，或上一帧还没发完（发送队列最多放一帧）：这一帧不编，
         // 变化攒着，等发完、确认之后编最新的画面。
         // 和产品一样每一轮都检查迟迟没有结论的帧（整个关键帧都被瓶颈丢掉时，接收端不知道有这一帧，
@@ -713,29 +728,87 @@ impl<'a> Pair<'a> {
         } else {
             self.tx.expire_unacked(now);
         }
-        use peerdesk_core::media::admission::{Block, Decision};
+        use peerdesk_core::media::admission::Decision;
         let demand = self.tx.frame_demand(self.pending);
         let allocation = self.tx.send_budget(&self.pacer);
         let pacer_busy = self.tx.pacer_busy(allocation, self.pacing);
         let slot = self
             .tx
             .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
+        self.record_opportunity(changed, video, demand, slot);
+        if slot.decision() != Decision::Start {
+            return Ok(());
+        }
+        let start = allocation.at(now);
+        let budget = self.frame_path.as_ref().map(|_| {
+            let plan = self.tx.frame_budget_at(now);
+            frame_path::BudgetTrace {
+                original: self.tx.original_delivery(now, plan.interval_us),
+                plan,
+                queued_bytes: self.pacer.queued_bytes(),
+            }
+        });
+        let rtt = net
+            .inner
+            .nominal_rtt_us()
+            .saturating_add(self.extra.saturating_mul(2));
+        if let Encoding::Delayed {
+            encoder,
+            clock,
+            pending,
+            ..
+        } = &mut self.encoding
+        {
+            let job = self.tx.start_frame(start, rtt);
+            let changed = std::mem::take(&mut self.pending);
+            let input = self.stage.capture_input()?;
+            let encoding = self.profile.start();
+            let wall = video.map(|_| std::time::Instant::now());
+            let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
+            if let (Some(start), Some(c)) = (wall, self.opportunities.last_mut()) {
+                c.wall_us = Some(start.elapsed().as_micros());
+                c.budget = Some(motion::Budget {
+                    interval_us: job.interval_us,
+                    link_bps: job.link_bps,
+                    stale: job.rate_stale,
+                    has_output: encoded.is_some(),
+                });
+            }
+            // 使用当前任务自己的元数据，不读取后续任务或编码器后端报告的值。
+            let timing = encoder.timing();
+            self.profile.stop(Part::Encode, encoding);
+            // 无输出也占用同一次模型耗时，和旧 held 空分片任务的语义一致。
+            *pending = Some(Box::new(PendingEncode {
+                budget,
+                ready: now.plus(clock.next_us()),
+                job,
+                input,
+                encoded,
+                refine,
+                changed,
+                timing,
+            }));
+        } else {
+            self.encode_inline(start, rtt, budget)?;
+        }
+        self.send(net)
+    }
+
+    fn record_opportunity(
+        &mut self,
+        changed: bool,
+        video: Option<u32>,
+        demand: peerdesk_core::media::admission::Demand,
+        slot: peerdesk_core::media::admission::Opportunity,
+    ) {
+        let now = self.now;
         diag::event("admission", TraceKey::None, || {
             format!("changed={changed} demand={demand:?} slot={slot:?} queued_bytes={} flight_bytes={} fps={}",self.pacer.queued_bytes(),self.tx.in_flight(),self.tx.fps())
         });
         if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
             log.opportunity(now, changed, demand, slot, self.pacer.queued_bytes());
         }
-        // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
-        if self.trace_events && slot.wanted && slot.due {
-            match slot.transport() {
-                Some(Block::Reference) => self.gate.0 += 1,
-                Some(Block::InFlight) => self.gate.1 += 1,
-                Some(Block::Pacer) => self.gate.2 += 1,
-                None => {}
-            }
-        }
-        let started = slot.decision() == Decision::Start;
+        self.count_gate(slot);
         if let Some(video_frame) = video {
             self.opportunities.push(motion::Capture {
                 at_us: now.micros(),
@@ -748,117 +821,91 @@ impl<'a> Pair<'a> {
                 budget: None,
             });
         }
-        if started {
-            let start = allocation.at(now);
-            let budget = self.frame_path.as_ref().map(|_| {
-                let plan = self.tx.frame_budget_at(now);
-                frame_path::BudgetTrace {
-                    original: self.tx.original_delivery(now, plan.interval_us),
-                    plan,
-                    queued_bytes: self.pacer.queued_bytes(),
-                }
-            });
-            let rtt = net
-                .inner
-                .nominal_rtt_us()
-                .saturating_add(self.extra.saturating_mul(2));
-            if let Encoding::Delayed {
-                encoder,
-                clock,
-                pending,
-                ..
-            } = &mut self.encoding
-            {
-                let job = self.tx.start_frame(start, rtt);
-                let changed = std::mem::take(&mut self.pending);
-                let input = self.stage.capture_input()?;
-                let encoding = self.profile.start();
-                let wall = video.map(|_| std::time::Instant::now());
-                let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
-                if let (Some(start), Some(c)) = (wall, self.opportunities.last_mut()) {
-                    c.wall_us = Some(start.elapsed().as_micros());
-                    c.budget = Some(motion::Budget {
-                        interval_us: job.interval_us,
-                        link_bps: job.link_bps,
-                        stale: job.rate_stale,
-                        has_output: encoded.is_some(),
-                    });
-                }
-                // 使用当前任务自己的元数据，不读取后续任务或编码器后端报告的值。
-                let timing = encoder.timing();
-                self.profile.stop(Part::Encode, encoding);
-                // 无输出也占用同一次模型耗时，和旧 held 空分片任务的语义一致。
-                *pending = Some(Box::new(PendingEncode {
-                    budget,
-                    ready: now.plus(clock.next_us()),
-                    job,
-                    input,
-                    encoded,
-                    refine,
-                    changed,
-                    timing,
-                }));
-            } else {
-                let before = self.tx.stats();
-                let changed = std::mem::take(&mut self.pending);
-                let encoding = self.profile.start();
-                let out = if let Some(history) = &mut self.source_history {
-                    let CapturedInput::Pixels(rgb) = self.stage.capture_input()? else {
-                        return Err(Error::Inconsistent("同源对照需要 RGB 采集"));
-                    };
-                    self.tx.on_rgb_frame(start, &rgb, changed, rtt, history)?
-                } else {
-                    self.stage.encode(&mut self.tx, start, changed, rtt)?
-                };
-                self.counter.after(self.tx.rate_bps(), self.tx.fps());
-                self.profile.stop(Part::Encode, encoding);
-                if let Some(j) = self.journal.as_mut() {
-                    j.frame(now, &self.tx, before, changed);
-                }
-                if let Some(path) = &mut self.frame_path {
-                    let after = self.tx.stats();
-                    if after.frames != before.frames {
-                        if let Some(log) = &mut path.departures {
-                            log.debug.publish(
-                                now,
-                                after.frames,
-                                &self.tx,
-                                &out,
-                                budget.as_ref().and_then(|b| b.plan.refinement),
-                            );
-                        }
-                        path.inline(
-                            after.frames,
-                            now,
-                            after.keyframes != before.keyframes,
-                            after.video_bytes.saturating_sub(before.video_bytes),
-                            budget,
-                        );
-                    }
-                }
-                let before = before.frames;
-                if self.tx.stats().frames != before {
-                    self.captured.push(now);
-                    let id =
-                        u32::try_from(self.captured.len().saturating_sub(1)).unwrap_or(u32::MAX);
-                    self.stage.remember_source(id);
-                    if self.trace_events {
-                        let bytes: usize = out.iter().map(|o| o.body.len()).sum();
-                        if bytes > 4_000 {
-                            self.trace.push(format!(
-                                "[{:>6} ms] 大帧 {bytes} B（关键帧累计 {}），码率 {} kbps",
-                                now.micros() / 1000,
-                                self.tx.stats().keyframes,
-                                self.tx.rate_bps() / 1000
-                            ));
-                        }
-                    }
-                }
-                self.pacer.push(out);
+    }
+
+    fn count_gate(&mut self, slot: peerdesk_core::media::admission::Opportunity) {
+        use peerdesk_core::media::admission::Block;
+        // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
+        if self.trace_events && slot.wanted && slot.due {
+            match slot.transport() {
+                Some(Block::Reference) => self.gate.0 += 1,
+                Some(Block::InFlight) => self.gate.1 += 1,
+                Some(Block::Pacer) => self.gate.2 += 1,
+                None => {}
             }
-            self.send(net)?;
         }
+    }
+
+    fn encode_inline(
+        &mut self,
+        start: peerdesk_core::media::FrameStart,
+        rtt: u64,
+        budget: Option<frame_path::BudgetTrace>,
+    ) -> Result<(), Error> {
+        let now = self.now;
+        let before = self.tx.stats();
+        let changed = std::mem::take(&mut self.pending);
+        let encoding = self.profile.start();
+        let out = if let Some(history) = &mut self.source_history {
+            let CapturedInput::Pixels(rgb) = self.stage.capture_input()? else {
+                return Err(Error::Inconsistent("同源对照需要 RGB 采集"));
+            };
+            self.tx.on_rgb_frame(start, &rgb, changed, rtt, history)?
+        } else {
+            self.stage.encode(&mut self.tx, start, changed, rtt)?
+        };
+        self.counter.after(self.tx.rate_bps(), self.tx.fps());
+        self.profile.stop(Part::Encode, encoding);
+        if let Some(j) = self.journal.as_mut() {
+            j.frame(now, &self.tx, before, changed);
+        }
+        if self.tx.stats().frames != before.frames {
+            self.record_inline(before, &out, budget);
+        }
+        self.pacer.push(out);
         Ok(())
+    }
+
+    fn record_inline(
+        &mut self,
+        before: SenderStats,
+        out: &[peerdesk_core::media::Outgoing],
+        budget: Option<frame_path::BudgetTrace>,
+    ) {
+        let now = self.now;
+        let after = self.tx.stats();
+        if let Some(path) = &mut self.frame_path {
+            if let Some(log) = &mut path.departures {
+                log.debug.publish(
+                    now,
+                    after.frames,
+                    &self.tx,
+                    out,
+                    budget.as_ref().and_then(|b| b.plan.refinement),
+                );
+            }
+            path.inline(
+                after.frames,
+                now,
+                after.keyframes != before.keyframes,
+                after.video_bytes.saturating_sub(before.video_bytes),
+                budget,
+            );
+        }
+        self.captured.push(now);
+        let id = u32::try_from(self.captured.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        self.stage.remember_source(id);
+        if self.trace_events {
+            let bytes: usize = out.iter().map(|o| o.body.len()).sum();
+            if bytes > 4_000 {
+                self.trace.push(format!(
+                    "[{:>6} ms] 大帧 {bytes} B（关键帧累计 {}），码率 {} kbps",
+                    now.micros() / 1000,
+                    after.keyframes,
+                    self.tx.rate_bps() / 1000
+                ));
+            }
+        }
     }
 
     /// 节奏器里到时间的包发出去，记进这个阶段的字节。
@@ -971,12 +1018,24 @@ impl<'a> Pair<'a> {
     }
 
     /// 醒来：网络控制器的定时任务、发出、该发反馈就发。
-    fn wake(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
+    fn wake(&mut self, net: &mut Shared<impl Wire>) -> Result<(), Error> {
         if !self.active() {
             return Ok(());
         }
-        self.release_encoded()?;
+        let released = self.release_encoded()?;
         self.release_decoded()?;
+        self.control_tick();
+        self.send(net)?;
+        // 和 host 收到编码线程结果一致。先发布并发出到期包，只有此前到过新内容才重读。
+        // 与源时钟同刻的完成已在 on_boundary 处理，不重复渲染、采样或推进阶段。
+        if released && self.s.completion_wake && self.pending {
+            let video = self.opportunities.last().map(|sample| sample.video_frame);
+            self.capture(net, false, video)?;
+        }
+        self.report(net)
+    }
+
+    fn control_tick(&mut self) {
         let now = self.now;
         let controlling = self.profile.start();
         if self.next_tick <= now {
@@ -1010,12 +1069,18 @@ impl<'a> Pair<'a> {
                 }
             }
             self.next_tick = now.plus(CC_TICK_US);
-            if self.trace_events && now.micros() % 1_000_000 < CC_TICK_US {
-                let line = self
-                    .tx
-                    .controller_line()
-                    .unwrap_or_else(|| format!("码率 {} kbps", self.tx.rate_bps() / 1000));
-                self.trace.push(format!(
+            self.record_controller(now);
+        }
+        self.profile.stop(Part::Control, controlling);
+    }
+
+    fn record_controller(&mut self, now: Time) {
+        if self.trace_events && now.micros() % 1_000_000 < CC_TICK_US {
+            let line = self
+                .tx
+                .controller_line()
+                .unwrap_or_else(|| format!("码率 {} kbps", self.tx.rate_bps() / 1000));
+            self.trace.push(format!(
                     "[{:>6} ms] {line}；节奏器排队 {} B，在途 {} B；这一秒不编：等关键帧 {}、在途满 {}、节奏器忙 {}",
                     now.micros() / 1000,
                     self.pacer.queued_bytes(),
@@ -1024,16 +1089,17 @@ impl<'a> Pair<'a> {
                     self.gate.1,
                     self.gate.2
                 ));
-                self.gate = (0, 0, 0);
-                let st = self.tx.stats();
-                self.trace.push(format!(
+            self.gate = (0, 0, 0);
+            let st = self.tx.stats();
+            self.trace.push(format!(
                     "           发送端累计：帧 {}，关键帧 {}，判丢 {}，重传 {}（重传请求 {}，没到时间跳过 {}，原包没发 {}，超额没发 {}）",
                     st.frames, st.keyframes, st.lost, st.retransmitted, st.nack_requests, st.resend_skipped, st.resend_unsent, st.resend_capped
                 ));
-            }
         }
-        self.profile.stop(Part::Control, controlling);
-        self.send(net)?;
+    }
+
+    fn report(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
+        let now = self.now;
         let controlling = self.profile.start();
         let feedback = (self.next_feedback <= now).then(|| {
             self.next_feedback = now.plus(FEEDBACK_US);

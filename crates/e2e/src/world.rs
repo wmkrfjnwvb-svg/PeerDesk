@@ -269,6 +269,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         byte_model,
         byte_noise,
         encode_time,
+        completion_wake,
         decode_time,
     } = s;
     if *withhold_confirmations {
@@ -306,6 +307,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     }
     if *decode_time != DecodeTime::Zero {
         w.put("decode_time", &decode_time.name())?;
+    }
+    if *completion_wake {
+        w.put_bool("completion_wake", true)?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -411,6 +415,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     } else {
         DecodeTime::Zero
     };
+    let completion_wake = kv.has("completion_wake") && kv.take_bool("completion_wake")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
         return bad(format!(
@@ -504,6 +509,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.byte_model = byte_model;
     s.byte_noise = byte_noise;
     s.encode_time = encode_time;
+    s.completion_wake = completion_wake;
     s.decode_time = decode_time;
     Ok(s)
 }

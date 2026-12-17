@@ -360,3 +360,94 @@ fn zero_inline_observations_and_native_input_remain_unchanged() {
     }
     println!("ZERO_FPS,{}", o.fps);
 }
+
+#[test]
+fn completion_wake_resamples_pending_changes_without_moving_the_source_clock() {
+    let mut original = input("completion-wake", false);
+    original.phases[0].frames = 42;
+    let before = world::to_text(&original).unwrap();
+    assert!(!before.contains("completion_wake"));
+    let explicit = before.replace("rng_layout ", "completion_wake 1\nrng_layout ");
+    assert!(world::from_text(&explicit.replace("wake 1", "wake 2")).is_err());
+    let mut enabled = world::from_text(&explicit).unwrap();
+    assert_eq!(world::to_text(&enabled).unwrap(), explicit);
+    assert_ne!(
+        world::session_key(&original).unwrap(),
+        world::session_key(&enabled).unwrap()
+    );
+    enabled.trace = true;
+    enabled.trace_departures = true;
+    let prior = observe(&original, Metadata::Software);
+    let fresh = observe(&enabled, Metadata::Software);
+    let interval = 1_000_000 / u64::from(original.fps);
+    assert!(prior
+        .tasks
+        .iter()
+        .all(|t| t.started.micros() % interval == 0));
+    assert!(
+        fresh.tasks.windows(2).any(|tasks| {
+            tasks[0].ready == tasks[1].started && tasks[1].started.micros() % interval != 0
+        }),
+        "编码期间的变化在发布后应立刻触发一次重新采集"
+    );
+    assert!(fresh.tasks.windows(2).all(|p| p[0].ready <= p[1].started));
+    assert!(fresh
+        .tasks
+        .iter()
+        .all(|t| t.started.micros() < 42 * interval));
+    assert_eq!(fresh.outcome.bad, 0);
+    let mut bytes = Vec::new();
+    let log = fresh.outcome.frame_path.unwrap().departures.unwrap();
+    log.write_opportunities(&mut bytes).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let mut retries = 0;
+    for row in text.lines().skip(1) {
+        let (time, flags) = row.split_once(',').unwrap();
+        if time.parse::<u64>().unwrap() % interval != 0 {
+            assert!(flags.starts_with("false,true,"), "{row}");
+            retries += 1;
+        }
+    }
+    assert!(retries > 0);
+}
+
+#[test]
+fn completion_wake_never_creates_changes_or_manufactures_inline_work() {
+    let mut idle = input("unchanged", false);
+    idle.phases[0] = Phase {
+        action: Action::Idle,
+        frames: 30,
+    };
+    for mut source in [idle, input("inline", true)] {
+        let before = run(&source).unwrap();
+        source.completion_wake = true;
+        let after = run(&source).unwrap();
+        assert_eq!(fingerprint(&before), fingerprint(&after));
+    }
+}
+
+#[test]
+fn completion_wake_uses_current_video_without_advancing_its_timeline() {
+    let mut s = input("completion-source", false);
+    s.phases[0] = Phase {
+        action: Action::Video,
+        frames: 30,
+    };
+    s.completion_wake = true;
+    let replay = motion::replay(&s, 30, motion::Mode::Uniform).unwrap();
+    assert_eq!(replay.duration_us, 1_000_000);
+    let mut current = 0;
+    let mut sources = 0;
+    let mut extra = 0;
+    for row in replay.captures {
+        if row.at_us == sources * 1_000_000 / 30 {
+            current = row.video_frame;
+            sources += 1;
+        } else {
+            assert_eq!(row.video_frame, current);
+            extra += 1;
+        }
+    }
+    assert_eq!(sources, 30);
+    assert!(extra > 0);
+}

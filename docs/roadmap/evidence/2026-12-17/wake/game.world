@@ -1,0 +1,24 @@
+world 1
+name lan-fast-1440p360-s1
+width 2560
+height 1440
+fps 360
+codec h264
+byte_model default
+encode_time openh264-office/7000
+completion_wake 1
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy game
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 1
+phase.0 action=video frames=2160
+links 1
+link.0 at=0 delay_us=1000 jitter_us=0 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=300000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
