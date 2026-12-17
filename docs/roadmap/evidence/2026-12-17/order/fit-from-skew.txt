@@ -1,0 +1,2 @@
+events 43030 43030 1923488 admission NA
+detail : 1488 } } queued_bytes=0 flight_bytes=35703 fps=120 : 1488 } } queued_bytes=0 flight_bytes=35703 fps=144

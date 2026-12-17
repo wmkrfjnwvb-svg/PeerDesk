@@ -1,0 +1,3 @@
+events 8858 8858 446519 descent.mode 21
+function descent.mode framecc.result
+detail current_bps=30000000 measured_bps=19618000 stretch_us=4000 samples=15  verdict=Unused(Jitter) sample_bps=19618000 stretch_us=4000 before_bps=

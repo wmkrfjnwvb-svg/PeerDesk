@@ -1,0 +1,9 @@
+wifi-fast-1080p144-s1 seed=1 sent_bytes 9223074 → 9401513
+wifi-fast-1080p144-s1 seed=1 retransmitted 53 → 56
+wifi-fast-1080p144-s1 seed=1 fps_changes 0 → 2
+wifi-fast-1080p144-s1 seed=1 picture_latency_p50_ms 22.5 → 26.1
+wifi-fast-1080p144-s1 seed=1 picture_latency_p95_ms 53.5 → 56.9
+wifi-fast-1080p144-s1 seed=1 rate_p5_kbps 3780 → 3625
+wifi-fast-1080p144-s1 seed=1 rate_time_p5_kbps 3780 → 3525
+wifi-fast-1080p144-s1 seed=1 frames 543 → 392
+6c12976a8d5f60f1 wifi-fast-1080p144-s1 seed=1，退 8，进 8

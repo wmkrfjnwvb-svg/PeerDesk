@@ -1,0 +1,2 @@
+events 4967 4967 328405 feedback.policy NA
+detail e_us=473 target_bps=14761600 fps=144 fec_permille=330 flight_bytes=47400 reference=4 scale_permille=1000 next_probe_us=S e_us=473 target_bps=14761600 fps=144 fec_permille=150 flight_bytes=47400 reference=4 scale_permille=1000 next_probe_us=S

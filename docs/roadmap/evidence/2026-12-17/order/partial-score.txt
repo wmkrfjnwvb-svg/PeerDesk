@@ -1,0 +1,7 @@
+wifi-fast-1080p144-s1 seed=1 rate_cuts 17 → 26
+wifi-fast-1080p144-s1 seed=1 picture_latency_p50_ms 22.5 → 22.9
+wifi-fast-1080p144-s1 seed=1 rate_p50_kbps 21000 → 20642
+wifi-fast-1080p144-s1 seed=1 rate_time_p50_kbps 21000 → 20353
+wifi-fast-1080p144-s1 seed=1 shown_psnr_p10_min 30.31 → 30.27
+wifi-fast-1080p144-s1 seed=1 shown_psnr_p10_mean 30.31 → 30.27
+6c12976a8d5f60f1 wifi-fast-1080p144-s1 seed=1，退 6，进 13
