@@ -112,9 +112,38 @@ def startup():
               [median(sum(r[:n]) for r in runs) for n in (1, 15, 27)])
 
 
+def preview():
+    folder = ROOT / "scale"
+    a, b = rows(folder / "tables.csv")
+    pair = rows(ROOT / "startup/tables.csv")[1]
+    assert all(a[k] == pair[k] for k in TABLES + ["world", "batch"])
+    assert all(a[k] == b[k] for k in TABLES + ["world"])
+    before, old = cost(folder, a)
+    after, new = cost(folder, b)
+    assert before == after and len(old) == len(new) == 27
+    records = rows(folder / "sessions.csv")
+    assert [r["build"] for r in records] == "base half half base half base base half".split()
+    for test in (a, b):
+        runs = [r for r in records if r["build"] == test["test"]]
+        assert [r["run"] for r in runs] == list("1234")
+        assert all(r["batch"] == test["batch"] and r["fingerprint"] == before["fingerprint"]
+                   for r in runs)
+        print(test["test"], "交错重放累计编码微秒、进程耗时毫秒",
+              [median(float(r[k]) for r in runs) for k in ("encode_us", "wall_ms")])
+    samples = rows(folder / "paired.csv")
+    order = "before after after before after before before after".split()
+    assert [(r["build"], int(r["run"]), int(r["trial"])) for r in samples] == [
+        (label, i, trial) for i, label in enumerate(order, 1) for trial in range(1, 33)]
+    earlier, later = ([int(r["ns"]) for r in samples if r["build"] == label]
+                      for label in ("before", "after"))
+    print("首幅预览缩小纳秒", stats(earlier), stats(later))
+    assert all(x > y for x, y in zip(earlier, later, strict=True))
+
+
 if __name__ == "__main__":
     colors()
     session(ROOT, ["base", "speed", "simd", "combined", "assembled"], 713)
     session(ROOT / "240", ["base", "combined"], 665)
     session(ROOT / "144", ["base", "combined"], 563)
     startup()
+    preview()
