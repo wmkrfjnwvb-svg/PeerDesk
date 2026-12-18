@@ -1,5 +1,7 @@
+use super::super::Copied;
 use super::*;
 use peerdesk_core::clipboard::Limits;
+use peerdesk_core::clipboard::{Clip, ClipKind};
 use std::sync::mpsc::Receiver;
 
 type Answer = Receiver<Result<Vec<PathBuf>, String>>;
@@ -29,9 +31,9 @@ impl SystemClipboard for Memory {
     fn file_paths(&self) -> Vec<PathBuf> {
         self.paths.clone()
     }
-    fn read_files(&self, paths: &[PathBuf]) -> Option<Copied> {
+    fn validate_files(&self, paths: &[PathBuf]) -> bool {
         assert_eq!(paths, self.paths);
-        self.read()
+        self.copied.is_some()
     }
 }
 
@@ -74,7 +76,7 @@ fn request(d: &mut Demand, expired: bool) -> (PathBuf, Answer) {
     (path, reply)
 }
 fn transfer() -> FileTransfer {
-    FileTransfer::inline(vec!["a".into()], 3)
+    FileTransfer::new(vec!["a".into()])
 }
 
 #[tokio::test]
@@ -118,24 +120,18 @@ fn staging_failure_and_oversized_lists_fail_without_publishing() {
 async fn stale_or_inconsistent_manifests_never_start_file_transfer() {
     let mut d = host();
     let (dir, answer) = request(&mut d, false);
-    let inline = |id| FileAction::Inline {
-        id,
-        names: vec!["a".into(), "b".into()],
-    };
     let download = |id| FileAction::Download {
         id,
         paths: vec![("/".into(), "a".into()); 2],
     };
-    for action in [inline(2), download(2), FileAction::Uploaded { id: 2 }] {
+    for action in [download(2), FileAction::Uploaded { id: 2 }] {
         control(&mut d, action).await.unwrap();
     }
     assert!(d.next_msg().is_none());
-    for action in [inline(3), download(3)] {
-        assert_eq!(
-            control(&mut d, action).await,
-            Err(NetError::Protocol("粘贴文件清单不一致"))
-        );
-    }
+    assert_eq!(
+        control(&mut d, download(3)).await,
+        Err(NetError::Protocol("粘贴文件清单不一致"))
+    );
     assert_eq!(
         control(
             &mut d,
@@ -167,28 +163,17 @@ fn a_symlink_is_not_a_staged_file() {
 }
 
 #[tokio::test]
-async fn inline_cancellation_prevents_materialization_and_returns_a_negative_receipt() {
+async fn an_inline_packet_is_rejected_and_never_staged() {
     let mut d = host();
-    d.materialize(files()).await.unwrap();
-    assert!(d.next_msg().is_none());
-    let (dir, answer) = request(&mut d, false);
-    control(
-        &mut d,
-        FileAction::Inline {
-            id: 3,
-            names: vec!["a".into()],
-        },
-    )
-    .await
-    .unwrap();
-    let task = transfer();
-    task.cancel();
-    d.inline = Some((false, task.clone()));
-    d.materialize(files()).await.unwrap();
-    assert_eq!(answer.try_recv().unwrap(), Err("已取消".into()));
-    assert_eq!(task.result(), Some(Err("已取消".into())));
-    assert_eq!(take(&mut d), FileAction::Receipt { id: 3, ok: false });
-    assert!(!dir.exists());
+    let (path, rx) = request(&mut d, false);
+    assert!(d
+        .control(&[3, 0, 0, 0, 3, 0, 1, 0, 1, b'a'], &mut sender(), &mut 7)
+        .await
+        .is_err());
+    assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    drop(d);
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -197,20 +182,18 @@ async fn interrupted_pulls_release_staging_and_notify_only_the_matching_peer() {
         let mut d = host();
         let (dir, answer) = request(&mut d, expired);
         let task = transfer();
-        if expired {
-            d.bulk = Some(Bulk {
-                id: 3,
-                upload: false,
-                task: task.clone(),
-                result: tokio::spawn(async { Ok(()) }),
-            });
-        } else {
+        if !expired {
             task.cancel();
-            d.inline = Some((false, task.clone()));
         }
-        d.tick(&mut sender()).await.unwrap();
+        d.bulk = Some(Bulk {
+            id: 3,
+            upload: false,
+            task: task.clone(),
+            result: tokio::spawn(std::future::pending()),
+        });
+        d.tick().await.unwrap();
         assert_eq!(take(&mut d), FileAction::Stop { id: 3 });
-        assert!(task.cancelled() && d.bulk.is_none() && d.inline.is_none());
+        assert!(task.cancelled() && d.bulk.is_none() && d.receipt.is_none());
         assert!(answer.try_recv().unwrap().is_err());
         assert!(!dir.exists());
     }
@@ -218,28 +201,12 @@ async fn interrupted_pulls_release_staging_and_notify_only_the_matching_peer() {
 
 #[tokio::test]
 async fn sender_withdraws_unavailable_or_unrepresentable_files() {
-    let big = Copied::TooLarge {
-        kind: ClipKind::Files,
-        size: 30_000_000,
-    };
-    let tiny = Copied::Clip(files());
-    let limits = Limits {
-        files: 0,
-        ..Limits::DEFAULT
-    };
-    let too_many = usize::try_from(limits.of(ClipKind::Files)).unwrap() + 1;
-    let over = Copied::Clip(Clip {
-        kind: ClipKind::Files,
-        data: vec![0; too_many],
-    });
     for (name, version, copy, dest) in [
-        ("a", 6, Some(tiny.clone()), ""),
+        ("a", 6, Some(Copied::Clip(files())), ""),
         ("a", 7, None, ""),
-        ("a", 7, Some(over), ""),
-        ("bad\nname", 7, Some(tiny), ""),
-        ("/", 7, Some(big.clone()), ""),
-        ("bad\nname", 7, Some(big.clone()), ""),
-        ("a", 7, Some(big), "unexpected"),
+        ("/", 7, Some(Copied::Clip(files())), ""),
+        ("bad\nname", 7, Some(Copied::Clip(files())), ""),
+        ("a", 7, Some(Copied::Clip(files())), "unexpected"),
     ] {
         let mut d = host();
         let paths = vec![PathBuf::from(name)];
@@ -247,10 +214,10 @@ async fn sender_withdraws_unavailable_or_unrepresentable_files() {
             paths: paths.clone(),
             copied: copy,
         });
-        let mut s = Sender::new(limits);
+        let mut s = sender();
         d.changed(version, paths, &mut s).unwrap();
         assert_eq!(take(&mut d), FileAction::List { id: 1, count: 1 });
-        d.serve(1, dest.to_owned(), &mut s).await.unwrap();
+        d.serve(1, dest.to_owned()).await.unwrap();
         assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
         assert!(s.next_msg().is_none());
     }
@@ -263,16 +230,16 @@ async fn stale_and_repeated_fetches_do_not_replace_active_transfers() {
     d.changed(7, vec!["a".into()], &mut s).unwrap();
     assert_eq!(take(&mut d), FileAction::List { id: 1, count: 1 });
     let task = transfer();
-    d.inline = Some((true, task.clone()));
-    d.serve(2, String::new(), &mut s).await.unwrap();
+    d.receipt = Some((1, task.clone()));
+    d.serve(2, String::new()).await.unwrap();
     assert_eq!(take(&mut d), FileAction::Withdraw { id: 2 });
-    d.serve(1, String::new(), &mut s).await.unwrap();
+    d.serve(1, String::new()).await.unwrap();
     control(&mut d, FileAction::Receipt { id: 2, ok: true })
         .await
         .unwrap();
     assert!(d.next_msg().is_none() && task.result().is_none());
     task.cancel();
-    d.tick(&mut s).await.unwrap();
+    d.tick().await.unwrap();
     assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
 }
 
@@ -296,7 +263,7 @@ async fn bulk_failures_propagate_to_the_correct_end_without_success() {
             task: task.clone(),
             result,
         });
-        d.tick(&mut sender()).await.unwrap();
+        d.tick().await.unwrap();
         let failure = task.result().unwrap().unwrap_err();
         if let Some((dir, answer)) = pending {
             assert_eq!(answer.try_recv().unwrap(), Err(failure));
@@ -313,39 +280,29 @@ async fn bulk_failures_propagate_to_the_correct_end_without_success() {
 async fn delayed_cancellation_cannot_discard_a_new_text_or_request() {
     let mut d = host();
     let mut s = sender();
-    let _ = s.offer(&Clip::text("later"));
-    let receive = transfer();
-    receive.cancel();
-    d.inline = Some((false, receive));
-    d.tick(&mut s).await.unwrap();
-    assert!(matches!(
-        s.next_msg(),
-        Some(ClipMsg::Offer {
-            kind: ClipKind::Text,
-            ..
-        })
-    ));
-    assert!(d.next_msg().is_none());
-    let send = transfer();
-    send.cancel();
-    d.inline = Some((true, send));
-    d.tick(&mut s).await.unwrap();
-    assert!(d.next_msg().is_none());
+    let _ = s.offer(&Clip::text("newer"));
+    let old = transfer();
+    old.cancel();
+    d.receipt = Some((1, old));
+    d.tick().await.unwrap();
+    assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
+    assert!(s.pending() > 0);
 }
 
 #[tokio::test]
 async fn matching_negative_receipt_finishes_only_the_outgoing_task() {
     let mut d = host();
     d.changed(7, vec!["a".into()], &mut sender()).unwrap();
-    let receive = transfer();
-    d.inline = Some((false, receive.clone()));
-    let receipt = FileAction::Receipt { id: 1, ok: false };
-    control(&mut d, receipt.clone()).await.unwrap();
-    assert!(d.inline.is_some() && receive.result().is_none());
-    let send = transfer();
-    d.inline = Some((true, send.clone()));
-    control(&mut d, receipt).await.unwrap();
-    assert!(send.result().unwrap().is_err() && d.inline.is_none());
+    let task = transfer();
+    d.receipt = Some((1, task.clone()));
+    control(&mut d, FileAction::Receipt { id: 2, ok: false })
+        .await
+        .unwrap();
+    assert!(d.receipt.is_some() && task.result().is_none());
+    control(&mut d, FileAction::Receipt { id: 1, ok: false })
+        .await
+        .unwrap();
+    assert!(task.result().unwrap().is_err() && d.receipt.is_none());
 }
 
 #[tokio::test]
@@ -355,7 +312,7 @@ async fn replacing_the_source_cancels_the_old_task_before_advertising_the_new_on
     d.changed(7, vec!["first".into()], &mut s).unwrap();
     assert_eq!(take(&mut d), FileAction::List { id: 1, count: 1 });
     let task = transfer();
-    d.inline = Some((true, task.clone()));
+    d.receipt = Some((1, task.clone()));
     let _ = s.offer(&files());
     assert!(s.pending() > 0);
     d.changed(8, vec!["next".into(), "other".into()], &mut s)
@@ -369,7 +326,7 @@ async fn replacing_the_source_cancels_the_old_task_before_advertising_the_new_on
 }
 
 #[tokio::test]
-async fn repeated_download_cannot_replace_a_transfer_waiting_for_a_file_link() {
+async fn repeated_download_cannot_replace_a_running_transfer() {
     let (peer, _remote, _control_node, _host_node) = crate::files::tests::loopback().await;
     let clip = Arc::new(crate::clipsync::MemClipboard::default());
     let mut d = Demand::new(Some(Side::Controller(Arc::new(peer))), clip.clone());

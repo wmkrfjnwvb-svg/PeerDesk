@@ -1,5 +1,9 @@
 # PeerDesk 开发交接
 
+**当前开发分支 `fix/clipboard-files-vault`**　从 `integration/v1-experience` 的 `9e73f3cf` 继续。双端更新到同一版后按[剪贴板连接与平台验收](clipboard.md)核对。旧端与新端不做剪贴板互通。压测与自适应仍暂停，另见 `h264/adaptive-policy` 的 `ad5ac5a3`。
+
+Linux 缺少会话总线或 Secret Service 时，首次保存使用设备私钥通过 HKDF-SHA256 按用途派生密钥，XChaCha20-Poly1305 加密后原子写入数据目录的 `passwords.vault` 和 `host-access/passwords.vault`，文件权限 0600。临时访问密码不落盘。钥匙串可用时新库优先用钥匙串，旧库按格式继续读取。锁定、拒绝访问、密钥丢失、文件损坏不触发改密或降级。设备私钥和本地密码库若同时泄露，攻击者可解密。用 `cargo test --locked -p peerdesk --lib gui::access` 和 `cargo test --locked -p peerdesk-net --lib identity` 验证。
+
 **体验候选分支 `integration/v1-experience`**　承接桌面候选的四项修复，合并界面、跨平台按需粘贴、守护与独立异常摘要。见[范围、诊断与验收入口](desktop-experience.md)。自适应实验暂停。候选构建与主线分开。
 
 **主线 `v1-codex` · 2026-12-17 · P0.3 阶段测试版 [451261a8](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/451261a8db2f1a5ccb992c7c6c6000bac3e66220)**

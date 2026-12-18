@@ -47,7 +47,7 @@ thread_local! {
 
 /// Publishes CF_HDROP as a delayed format. The worker remains alive while it
 /// owns the clipboard and is released when another owner replaces the data.
-pub(crate) fn publish(offer: FileOffer) -> Result<(), String> {
+pub(crate) fn publish(offer: FileOffer) -> Result<u64, String> {
     if offer.count() == 0 {
         return Err("文件剪贴板 offer 为空".to_owned());
     }
@@ -58,7 +58,7 @@ pub(crate) fn publish(offer: FileOffer) -> Result<(), String> {
             CURRENT_OFFER.with(|cell| *cell.borrow_mut() = Some(offer));
             match publish_on_worker() {
                 Ok(window) => {
-                    let _ = reply_tx.send(Ok(()));
+                    let _ = reply_tx.send(Ok(u64::MAX));
                     message_loop();
                     // Ownership is gone before the message loop exits. Tear down
                     // the HWND first so its class can be unregistered reliably.

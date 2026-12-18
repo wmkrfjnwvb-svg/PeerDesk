@@ -1752,6 +1752,9 @@ fn host_view_only_is_not_a_controller_pause_and_cannot_be_resumed() {
     v.stop();
 }
 
+#[path = "../../../../net/tests/support/clipboard.rs"]
+mod clipboard_fixture;
+
 /// 用回环协议取得真正的按需文件和进度对象，不打开系统剪贴板。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paused_view_rejects_late_file_offers_writes_and_progress() {
@@ -1791,16 +1794,11 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
             Err("虚拟文件不应直接写入剪贴板".into())
         }
 
-        fn publish(&self, offer: FileOffer) -> Result<(), String> {
+        fn publish(&self, offer: FileOffer) -> Result<u64, String> {
             *self.offer.lock().unwrap() = Some(offer);
-            self.version.fetch_add(1, Ordering::Release);
+            let version = self.version.fetch_add(1, Ordering::Release) + 1;
             self.published.notify_one();
-            Ok(())
-        }
-
-        fn materialize(&self, clip: &Clip, dir: &Path) -> Result<Vec<PathBuf>, String> {
-            self.writes.fetch_add(1, Ordering::Relaxed);
-            peerdesk_platform::clipboard::unpack_to(&clip.data, dir)
+            Ok(version)
         }
 
         fn note(&self, note: ClipNote) {
@@ -1815,17 +1813,19 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     let source = Arc::new(Board::default());
     let local = Arc::new(Board::default());
     let mode = ViewMode::default();
-    let guarded = view_clipboard::guarded(ClipboardHandle(local.clone()), mode.clone());
     let policy = Policy::recommended();
     let server_id = Identity::generate().unwrap();
     let client_id = Identity::generate().unwrap();
+    let files = clipboard_fixture::Files::new(&server_id, &client_id);
+    let guarded = view_clipboard::guarded(files.wrap(ClipboardHandle(local.clone())), mode.clone());
     let (_host, _viewer, server, client) = loopback_links(&server_id, &client_id, &policy).await;
     let config = |id: &Identity| {
         let mut cfg = session(id, &policy, Auth::Password("test-paste".into()));
         cfg.caps = Caps::TRANSPORT_CC
             .with(Caps::CLIPBOARD)
             .with(Caps::CLIPBOARD_FILES)
-            .with(Caps::CLIPBOARD_PULL);
+            .with(Caps::CLIPBOARD_PULL)
+            .with(Caps::FILE_BROWSE);
         cfg
     };
     let mut opts = HostOptions::new(config(&server_id), 30, dir.clone());
@@ -1875,14 +1875,12 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     })
     .await
     .unwrap();
-    viewer_task.abort();
-    host_task.abort();
-    let _ = tokio::join!(viewer_task, host_task);
+    assert!(offer.current());
     let [pasted] = paths.as_slice() else {
         panic!("应只收到一个文件")
     };
     assert_eq!(std::fs::read(pasted).unwrap(), bytes);
-    assert_eq!(local.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(local.writes.load(Ordering::Relaxed), 0);
     let note = local.notes.lock().unwrap().pop().unwrap();
     assert_eq!(
         ViewEvent::from(viewer::ViewEvent::Clipboard(note.clone())),
@@ -1896,18 +1894,26 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
 
     // 模拟已经排队的回调在暂停后才到达。既不可再落盘，也不可弹窗或登记文件。
     mode.toggle(|| {});
+    assert!(!offer.current());
+    assert!(offer.fetch().is_err(), "暂停期间连已缓存的路径也不能读取");
     let clip = &guarded.0;
     let paused = clip.change_count();
     local.version.fetch_add(1, Ordering::Release);
     assert_eq!(clip.change_count(), paused);
     assert!(clip.publish(offer.clone()).is_err());
-    assert!(clip.materialize(&Clip::text("late"), &dir).is_err());
+    assert!(clip.write(&Clip::text("late")).is_err());
+    assert_eq!((files.requests(), files.connections()), (1, 1));
+    assert!(files.link().is_some());
     clip.note(ClipNote::Transfer(task.clone()));
     assert!(task.cancelled());
     assert!(local.notes.lock().unwrap().is_empty());
-    assert_eq!(local.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(local.writes.load(Ordering::Relaxed), 0);
     mode.toggle(|| {});
+    assert!(!offer.current(), "重新控制不能复活旧的文件清单");
     assert!(clip.publish(offer).is_err());
+    viewer_task.abort();
+    host_task.abort();
+    let _ = tokio::join!(viewer_task, host_task);
     assert!(local.offer.lock().unwrap().is_none());
     assert_ne!(clip.change_count(), paused);
     std::fs::remove_file(pasted).unwrap();

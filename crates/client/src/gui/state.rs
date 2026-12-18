@@ -268,7 +268,7 @@ pub fn clip_message(note: &peerdesk_net::clipsync::ClipNote, s: &Strings) -> Opt
     use peerdesk_net::clipsync::ClipNote;
     let mb = |size: u64| format!("{:.1}", size as f64 / 1_048_576.0);
     match note {
-        // 旧端仍会在复制文件时报告上限。用户可能只在该机器内粘贴。
+        // 文件不受图文大小上限约束。
         ClipNote::LocalTooLarge {
             kind: peerdesk_core::clipboard::ClipKind::Files,
             ..
@@ -283,8 +283,9 @@ pub fn clip_message(note: &peerdesk_net::clipsync::ClipNote, s: &Strings) -> Opt
         ClipNote::RemoteTooLarge { size, .. } => {
             Some(s.clip_remote_too_large.replace("{mb}", &mb(*size)))
         }
+        ClipNote::ChannelFailed => Some(s.clip_channel_failed.to_owned()),
         ClipNote::FilesUnsupported => Some(s.clip_files_unsupported.to_owned()),
-        ClipNote::Received { .. } | ClipNote::Transfer(_) => None,
+        ClipNote::Received { .. } | ClipNote::Transfer(_) | ClipNote::Channel(_) => None,
     }
 }
 
@@ -761,7 +762,10 @@ mod tests {
         assert!(clip_message(&remote, s).unwrap().contains("对方"));
         assert!(clip_message(&ClipNote::FilesUnsupported, s)
             .unwrap()
-            .contains("升级"));
+            .contains("权限"));
+        assert!(clip_message(&ClipNote::ChannelFailed, s)
+            .unwrap()
+            .contains("重新复制"));
         let ok = ClipNote::Received {
             kind: ClipKind::Text,
             size: 1,

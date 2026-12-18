@@ -5,9 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use peerdesk_core::clipboard::{Clip, ClipKind};
+use peerdesk_core::clipboard::Clip;
 use peerdesk_core::input::InputEvent;
-use peerdesk_net::clipsync::Copied;
+use peerdesk_net::clipsync::{Copied, Sample};
 use peerdesk_platform::{open_clipboard, open_input};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, EventMask, WindowClass};
@@ -30,12 +30,10 @@ fn empty_files_then_text() {
     let empty = board.change_count();
     assert_eq!(board.read(), None);
     let path = std::env::current_dir().unwrap().join("Cargo.toml");
-    writer.set().file_list(&[path]).unwrap();
+    writer.set().file_list(std::slice::from_ref(&path)).unwrap();
     let files = board.change_count();
     assert_ne!(empty, files);
-    assert!(
-        matches!(board.read(), Some(Copied::Clip(Clip {kind: ClipKind::Files, data})) if !data.is_empty())
-    );
+    assert_eq!(board.sample(), Sample::Paths(vec![path]));
     writer.set_text("Linux → Windows").unwrap();
     assert_ne!(files, board.change_count());
     assert_eq!(

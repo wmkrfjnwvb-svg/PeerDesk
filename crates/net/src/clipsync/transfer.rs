@@ -1,18 +1,12 @@
-//! 大文件直接复用文件管理的连接和传输引擎。这里只在控制端执行，方向由复制来源决定。
+//! 所有大小的文件直接复用文件管理的连接和传输引擎。这里只在控制端执行，方向由复制来源决定。
 use super::{Arc, Mutex, PoisonError};
 use crate::{browse, files::Progress, Link};
 use peerdesk_core::file::Outcome;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
-use tokio::sync::watch;
-
 #[derive(Debug)]
 struct Active {
     names: Vec<String>,
-    channel: bool,
     progress: Progress,
-    link: watch::Sender<Option<Arc<Link>>>,
     result: Mutex<Option<Result<(), String>>>,
 }
 
@@ -28,36 +22,16 @@ impl PartialEq for FileTransfer {
 impl Eq for FileTransfer {}
 
 impl FileTransfer {
-    /// 记录走已有剪贴板流的文件进度，无须另开文件管理连接。
+    /// 新建一份文件管理任务对应的进度。
     #[must_use]
-    pub fn inline(names: Vec<String>, size: u64) -> Self {
-        Self::new(names, false, size)
-    }
-
-    pub(super) fn new(names: Vec<String>, channel: bool, size: u64) -> Self {
-        let progress = Progress::default();
-        progress.total.store(size, Ordering::Relaxed);
+    pub fn new(names: Vec<String>) -> Self {
         Self(Arc::new(Active {
             names,
-            channel,
-            progress,
-            link: watch::channel(None).0,
+            progress: Progress::default(),
             result: Mutex::new(None),
         }))
     }
 
-    /// 只有超过剪贴板限制才会发起文件管理会话。
-    #[must_use]
-    pub fn needs_link(&self) -> bool {
-        self.0.channel
-            && self.0.link.borrow().is_none()
-            && self.result().is_none()
-            && !self.cancelled()
-    }
-    /// 由同一设备的文件会话提供已认证的连接。
-    pub fn attach(&self, link: Arc<Link>) {
-        self.0.link.send_replace(Some(link));
-    }
     /// 顶层文件和目录名。
     #[must_use]
     pub fn names(&self) -> &[String] {
@@ -94,29 +68,7 @@ impl FileTransfer {
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert(result);
     }
-    pub(super) fn advance(&self, n: u64) {
-        self.0.progress.done.fetch_add(n, Ordering::Relaxed);
-    }
-    async fn wait_link(&self) -> Result<Arc<Link>, String> {
-        let mut rx = self.0.link.subscribe();
-        let mut interval = tokio::time::interval(Duration::from_millis(80));
-        for _ in 0..375 {
-            if self.cancelled() {
-                return Err("已取消".into());
-            }
-            if let Some(link) = rx.borrow_and_update().clone() {
-                return Ok(link);
-            }
-            interval.tick().await;
-        }
-        Err("连接文件通道超时".into())
-    }
-
-    pub(super) async fn run(&self, peer: &Link, direction: Direction) -> Result<(), String> {
-        let link = self.wait_link().await?;
-        if link.peer_fingerprint() != peer.peer_fingerprint() {
-            return Err("文件连接和画面来自不同的设备".into());
-        }
+    pub(super) async fn run(&self, link: &Link, direction: Direction) -> Result<(), String> {
         for group in direction.groups() {
             if self.cancelled() {
                 return Err("已取消".into());
@@ -124,7 +76,7 @@ impl FileTransfer {
             let files = match &direction {
                 Direction::Send(_, remote) => {
                     browse::upload(
-                        &link,
+                        link,
                         &PathBuf::from(group.0),
                         &group.1,
                         remote,
@@ -133,7 +85,7 @@ impl FileTransfer {
                     .await
                 }
                 Direction::Receive(_, local) => {
-                    browse::download(&link, &group.0, &group.1, local, &self.0.progress).await
+                    browse::download(link, &group.0, &group.1, local, &self.0.progress).await
                 }
             }
             .map_err(|e| e.to_string())?;
@@ -183,26 +135,18 @@ mod tests {
 
     #[test]
     fn one_progress_handle_per_paste_even_with_identical_names() {
-        let a = FileTransfer::inline(vec!["x".into()], 10);
-        let b = FileTransfer::inline(vec!["x".into()], 10);
+        let a = FileTransfer::new(vec!["x".into()]);
+        let b = FileTransfer::new(vec!["x".into()]);
         let same = a.clone();
         assert_eq!(a, same);
         assert_ne!(a, b);
-        same.advance(4);
+        same.0
+            .progress
+            .done
+            .store(4, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(a.names(), ["x"]);
-        assert_eq!(a.bytes(), (4, 10));
-        assert_eq!(b.bytes(), (0, 10));
-        assert!(!a.needs_link());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unconnected_transfer_observes_timeout_and_early_cancel() {
-        let task = FileTransfer::new(vec!["a".into()], true, 0);
-        assert!(task.needs_link());
-        assert_eq!(task.wait_link().await.unwrap_err(), "连接文件通道超时");
-        task.cancel();
-        assert_eq!(task.wait_link().await.unwrap_err(), "已取消");
-        assert!(!task.needs_link());
+        assert_eq!(a.bytes(), (4, 0));
+        assert_eq!(b.bytes(), (0, 0));
     }
 
     #[test]
@@ -226,7 +170,7 @@ mod tests {
 
     #[test]
     fn cancellation_and_failed_files_override_apparent_batch_completion() {
-        let task = FileTransfer::new(vec!["a".into(), "b".into()], true, 0);
+        let task = FileTransfer::new(vec!["a".into(), "b".into()]);
         let mut batch = vec![FileResult::new("a", Some(Outcome::Done))];
         assert_eq!(task.check_batch(&batch), Ok(()));
         let mut bad = FileResult::new("b", None);
@@ -236,19 +180,5 @@ mod tests {
         assert_eq!(task.check_batch(&[bad]), Err("disk full".into()));
         task.cancel();
         assert_eq!(task.check_batch(&batch), Err("已取消".into()));
-    }
-
-    #[tokio::test]
-    async fn file_link_from_another_peer_is_rejected_before_transfer() {
-        let (picture, other, _c, _h) = crate::files::tests::loopback().await;
-        let task = FileTransfer::new(vec!["one".into()], true, 0);
-        // 同一回环的两端分别认证了不同身份。文件连接与画面必须认证同一端。
-        task.attach(Arc::new(other));
-        let direction = Direction::Receive(Vec::new(), PathBuf::new());
-        assert_eq!(
-            task.run(&picture, direction).await,
-            Err("文件连接和画面来自不同的设备".into())
-        );
-        assert_eq!(task.bytes(), (0, 0));
     }
 }

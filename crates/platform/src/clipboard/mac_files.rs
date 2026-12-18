@@ -1,34 +1,194 @@
-//! macOS 的每批文件只响应登记完成后、且属于本次剪贴板的索取。
+//! Finder 查询 URL 时只能拿到一次性随机标记。仅当该标记真的在用户目录中落地，
+//! 才允许当前会话的提供器取数。这里不依赖 AppKit，便于在隔离目录回放。
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-#[derive(Default)]
-pub(super) struct MacFiles {
-    change: OnceLock<isize>,
-    fetched: OnceLock<Result<Vec<PathBuf>, String>>,
+pub(super) struct Marker {
+    pub home: PathBuf,
+    pub source: PathBuf,
+    body: String,
 }
 
-impl MacFiles {
-    pub(super) fn published(&self, change: isize) -> Result<(), String> {
-        self.change
-            .set(change)
-            .map_err(|_| "不能重复登记同一份文件剪贴板".to_owned())
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes).map_err(|_| io::Error::other("无法生成粘贴凭据"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+impl Marker {
+    pub fn create(home: &Path, temp: &Path) -> io::Result<Self> {
+        let home = home.canonicalize()?;
+        if home.parent().is_none() || !home.is_dir() {
+            return Err(io::Error::other("没有可用的用户文件夹"));
+        }
+        let source = temp.join(format!("PeerDesk-{}.txt", nonce()?));
+        let body = format!("PeerDesk 文件粘贴中。请保持连接。若此文件未自动消失，请用文件管理传输。\nPeerDesk file paste in progress. If this file remains, use File Manager.\n{}\n",nonce()?);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&source)?;
+        let marker = Self { home, source, body };
+        file.write_all(marker.body.as_bytes())?;
+        Ok(marker)
     }
 
-    pub(super) fn path(
-        &self,
-        index: usize,
-        current: impl Fn() -> isize,
-        fetch: impl FnOnce() -> Result<Vec<PathBuf>, String>,
-    ) -> Option<&Path> {
-        // 登记期间同步索取时不能反查系统或向等待登记结果的同一条流取数。
-        let published = *self.change.get()?;
-        if published != current() {
+    // 文件名只用于过滤事件。还要校验目录、文件类型、内容及副本身份，避免跟随链接或误删同名文件。
+    fn verify(&self, path: &Path) -> Option<(u64, u64)> {
+        if path.file_name() != self.source.file_name() || path == self.source {
             return None;
         }
-        let path = self.fetched.get_or_init(fetch).as_ref().ok()?.get(index)?;
-        // 传输可能耗时很长。下载期间换过剪贴板，就不能再交出上一批路径。
-        (published == current()).then_some(path.as_path())
+        let dir = path.parent()?;
+        let relative = dir.strip_prefix(&self.home).ok()?;
+        if relative
+            .iter()
+            .any(|p| p.as_encoded_bytes().starts_with(b"."))
+            || relative.starts_with("Library")
+            || dir.canonicalize().ok()? != dir
+        {
+            return None;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() != self.body.len() as u64 {
+            return None;
+        }
+        let mut read = vec![0; self.body.len()];
+        file.read_exact(&mut read).ok()?;
+        (read == self.body.as_bytes()).then_some((meta.dev(), meta.ino()))
+    }
+
+    pub fn paste(
+        &self,
+        path: &Path,
+        current: impl Fn() -> bool,
+        fetch: impl FnOnce() -> Result<Vec<PathBuf>, String>,
+    ) -> io::Result<bool> {
+        let Some(identity) = self.verify(path) else {
+            return Ok(false);
+        };
+        let Some(dir) = path.parent() else {
+            return Ok(false);
+        };
+        let ready = || current() && self.verify(path) == Some(identity);
+        if !ready() {
+            return Ok(false);
+        }
+        let sources = fetch().map_err(|_| io::Error::other("远端文件未到达"))?;
+        if sources.is_empty() || !ready() {
+            return Ok(false);
+        }
+        let scratch = dir.join(format!(".PeerDesk-{}", nonce()?));
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let result = (|| {
+            for source in sources {
+                if !ready() {
+                    return Ok(false);
+                }
+                let staged = scratch.join("item");
+                copy_tree(&source, &staged)?;
+                if !ready() {
+                    return Ok(false);
+                }
+                install(&staged, dir, &source)?;
+            }
+            if self.verify(path) == Some(identity) {
+                fs::remove_file(path)?;
+            }
+            Ok(true)
+        })();
+        // 只清理本次创建的私有临时目录，绝不清理目标文件夹。
+        let _ = fs::remove_dir_all(scratch);
+        result
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.source);
+    }
+}
+
+fn copy_tree(source: &Path, dest: &Path) -> io::Result<()> {
+    let mut pending = vec![(source.to_owned(), dest.to_owned())];
+    while let Some((src, to)) = pending.pop() {
+        let ty = src.symlink_metadata()?.file_type();
+        if ty.is_dir() {
+            fs::create_dir(&to)?;
+            for entry in fs::read_dir(src)? {
+                let item = entry?;
+                pending.push((item.path(), to.join(item.file_name())));
+            }
+        } else if ty.is_file() {
+            let mut input = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(src)?;
+            let mut output = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(to)?;
+            io::copy(&mut input, &mut output)?;
+        } else {
+            return Err(io::Error::other("粘贴只接受普通文件和目录"));
+        }
+    }
+    Ok(())
+}
+
+fn install(staged: &Path, dir: &Path, source: &Path) -> io::Result<()> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| io::Error::other("文件名无效"))?;
+    for count in 0..1000 {
+        let mut dest = dir.join(name);
+        if count != 0 {
+            let mut next = source.file_stem().unwrap_or(name).to_owned();
+            next.push(format!(" ({count})"));
+            if let Some(ext) = source.extension() {
+                next.push(".");
+                next.push(ext);
+            }
+            dest = dir.join(next);
+        }
+        match exclusive(staged, &dest) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+    }
+    Err(io::Error::other("重名文件过多"))
+}
+
+#[allow(unsafe_code)]
+fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: 两个以 NUL 结尾的路径在同步调用结束前有效。内核原子地拒绝覆盖已有目标。
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -36,104 +196,65 @@ impl MacFiles {
 mod tests {
     use super::*;
     use std::cell::Cell;
-
+    use std::os::unix::fs::symlink;
     #[test]
-    fn registration_and_replacement_never_fetch_but_immediate_paste_does() {
-        let files = MacFiles::default();
-        let versions = Cell::new(0);
-        let current = || {
-            versions.set(versions.get() + 1);
-            7
-        };
+    fn finder_preview_then_paste_repeat_and_revoke() -> io::Result<()> {
+        let root = std::env::temp_dir().canonicalize()?.join(nonce()?);
+        fs::create_dir(&root)?;
+        let home = root.join("home");
+        let target = home.join("Desktop");
+        fs::create_dir_all(&target)?;
+        let marker = Marker::create(&home, &root)?;
+        let file = root.join("a.txt");
+        let folder = root.join("folder");
+        fs::create_dir_all(folder.join("empty"))?;
+        fs::write(&file, b"new")?;
+        let dest = target.join(marker.source.file_name().unwrap());
         let reads = Cell::new(0);
         let fetch = || {
             reads.set(reads.get() + 1);
-            Ok(vec![PathBuf::from("/one"), PathBuf::from("/two")])
+            Ok(vec![file.clone(), folder.clone()])
         };
-        // writeObjects 内回调不能等待还没完成的登记，也不能把失败缓存给稍后的粘贴。
-        assert_eq!(files.path(0, current, fetch), None);
-        assert_eq!(versions.get(), 0);
+        assert!(!marker.paste(&marker.source, || true, fetch)?);
+        fs::write(&dest, "unrelated")?;
+        assert!(!marker.paste(&dest, || true, fetch)?);
+        fs::remove_file(&dest)?;
+        symlink(&marker.source, &dest)?;
+        assert!(!marker.paste(&dest, || true, fetch)?);
+        fs::remove_file(&dest)?;
+        for dir in [
+            root.join("Other"),
+            home.join(".Trash"),
+            home.join("Library"),
+        ] {
+            fs::create_dir(&dir)?;
+            let p = dir.join(dest.file_name().unwrap());
+            fs::copy(&marker.source, &p)?;
+            assert!(!marker.paste(&p, || true, fetch)?);
+        }
+        fs::copy(&marker.source, &dest)?;
+        assert!(!marker.paste(&dest, || false, fetch)?);
         assert_eq!(reads.get(), 0);
-        assert!(files.published(7).is_ok());
-        assert_eq!(files.path(1, current, fetch), Some(Path::new("/two")));
-        assert_eq!(files.path(0, current, fetch), Some(Path::new("/one")));
-        assert_eq!(files.path(2, current, fetch), None);
-        assert!(files.published(8).is_err());
-        assert_eq!(files.path(0, || 8, fetch), None);
+        fs::write(target.join("a.txt"), b"old")?;
+        assert!(marker.paste(&dest, || true, fetch)?);
         assert_eq!(reads.get(), 1);
-    }
-
-    #[test]
-    fn a_late_request_for_an_old_item_does_not_start_the_transfer() {
-        let files = MacFiles::default();
-        assert!(files.published(7).is_ok());
-        let reads = Cell::new(0);
-        let fetch = || {
-            reads.set(reads.get() + 1);
-            Ok(vec!["/same-file".into()])
-        };
-        assert_eq!(files.path(0, || 8, fetch), None);
-        assert_eq!(reads.get(), 0);
-        // 用户随后复制了相同文件，新一代仍能独立粘贴。
-        let next = MacFiles::default();
-        assert!(next.published(8).is_ok());
-        assert_eq!(next.path(0, || 8, fetch), Some(Path::new("/same-file")));
-        assert_eq!(reads.get(), 1);
-    }
-
-    #[test]
-    fn replacing_the_clipboard_during_a_download_never_publishes_the_old_url() {
-        let files = MacFiles::default();
-        let change = Cell::new(7);
-        assert!(files.published(7).is_ok());
-        let value = files.path(
-            0,
-            || change.get(),
+        assert!(!dest.exists());
+        assert!(!marker.paste(&dest, || true, fetch)?);
+        assert_eq!(fs::read(target.join("a.txt"))?, b"old");
+        assert_eq!(fs::read(target.join("a (1).txt"))?, b"new");
+        assert!(target.join("folder/empty").is_dir());
+        fs::copy(&marker.source, &dest)?;
+        assert!(!marker.paste(
+            &dest,
+            || true,
             || {
-                change.set(8);
-                Ok(vec!["/old".into()])
-            },
-        );
-        assert_eq!(value, None);
-    }
-
-    #[test]
-    fn concurrent_item_requests_share_one_download() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Barrier;
-
-        let files = MacFiles::default();
-        assert!(files.published(1).is_ok());
-        let start = Barrier::new(2);
-        let reads = AtomicUsize::new(0);
-        let paste = |index| {
-            start.wait();
-            let path = files.path(
-                index,
-                || 1,
-                || {
-                    reads.fetch_add(1, Ordering::Relaxed);
-                    Ok(vec!["/a".into(), "/b".into()])
-                },
-            );
-            assert_eq!(path, Some(Path::new(if index == 0 { "/a" } else { "/b" })));
-        };
-        std::thread::scope(|scope| {
-            scope.spawn(|| paste(0));
-            paste(1);
-        });
-        assert_eq!(reads.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn cancelling_one_file_does_not_restart_the_batch_for_the_next_item() {
-        let files = MacFiles::default();
-        assert!(files.published(3).is_ok());
-        assert_eq!(files.path(0, || 3, || Err("取消".to_owned())), None);
-        let retry = || Ok(vec!["/a".into(), "/b".into()]);
-        assert_eq!(files.path(1, || 3, retry), None);
-        let next = MacFiles::default();
-        assert!(next.published(4).is_ok());
-        assert_eq!(next.path(1, || 4, retry), Some(Path::new("/b")));
+                fs::write(&dest, "replaced").unwrap();
+                fetch()
+            }
+        )?);
+        assert_eq!(fs::read(dest)?, b"replaced");
+        assert!(!target.join("a (2).txt").exists());
+        drop(marker);
+        fs::remove_dir_all(root)
     }
 }

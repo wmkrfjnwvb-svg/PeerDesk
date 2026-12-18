@@ -26,6 +26,7 @@ libc = "0.2"
 zbus = "5"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+getrandom = "0.2"
 # 实机测试（tests/live.rs）在 X 服务器上画一个已知颜色的窗口
 x11rb = "0.13"
 
@@ -62,6 +63,8 @@ windows = { version = "0.62", features = [
 
 # macOS：ScreenCaptureKit 采集，CGEvent 注入。框架绑定的默认 feature 会编译整个框架，只打开用到的部分。
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+getrandom = "0.2"
 objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"

@@ -230,7 +230,6 @@ pub struct FilesWindow {
     jobs: Vec<Job>,
     /// 展开了详情的传输任务。
     expanded: BTreeSet<u64>,
-    next_job: u64,
     /// 向对方要“放哪里”的请求（任务编号，回答）。
     job_asks: Vec<(u64, Receiver<Result<Reply, String>>)>,
     /// 文件连接还连着的设备（会话标题），每帧更新：传输列表据此说“等待连接恢复”。
@@ -319,7 +318,6 @@ impl FilesWindow {
             runner: Runner::new().map_err(|e| format!("起不了传输线程：{e}")),
             jobs: Vec::new(),
             expanded: BTreeSet::new(),
-            next_job: 0,
             job_asks: Vec::new(),
             up: Vec::new(),
             names: Vec::new(),
@@ -375,7 +373,6 @@ impl FilesWindow {
             5,
             now,
         );
-        self.next_job = 1;
         if mode == "connecting" {
             self.jobs.push(job);
             return;
@@ -1456,35 +1453,6 @@ impl FilesWindow {
 
     // ───────────────────────── 粘贴文件、传输列表 ─────────────────────────
 
-    /// 在远程画面里粘贴了文件（`files` 个，含文件夹里的）：开一次粘贴，传到 `device`（会话标题）
-    /// 对方的下载文件夹。文件通道还没连好时先等（见 [`paste::Job::step`]）。
-    pub fn paste_files(&mut self, device: &str, name: &str, paths: Vec<PathBuf>, files: usize) {
-        // 连按两次粘贴键：上一次还没传完就不再开一次
-        let queue = &self.queue;
-        if self.jobs.iter().any(|j| {
-            j.same_as(device, &paths)
-                && (j.preparing()
-                    || j.tasks
-                        .iter()
-                        .any(|id| queue.get(*id).is_some_and(|t| !t.state.finished())))
-        }) {
-            return;
-        }
-        self.next_job += 1;
-        if !name.is_empty() && !self.names.iter().any(|(d, _)| d == device) {
-            self.names.push((device.to_owned(), name.to_owned()));
-        }
-        self.jobs.push(Job::new(
-            self.next_job,
-            device,
-            name,
-            paths,
-            files,
-            Instant::now(),
-        ));
-    }
-
-    /// 每次粘贴往前走一步：问对方放哪里、收回答、入队。
     fn step_jobs(&mut self, sessions: &[Session]) {
         // 截图台：摆好的粘贴不走真连接
         if self.demo.is_some() {

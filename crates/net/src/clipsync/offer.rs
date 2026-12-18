@@ -65,7 +65,7 @@ impl Activity {
     }
 }
 
-// 文件管理与剪贴板是独立会话。按本地随机暂存目录关联，不传额外的网络心跳。
+// 文件管理与剪贴板复用文件连接，分别使用不同的流。按本地随机暂存目录关联，不传额外的网络心跳。
 // 仅注册和打开文件流时查表。写盘时使用自己的计时器，不拿全局锁。
 static ACTIVE: Mutex<BTreeMap<PathBuf, Arc<Activity>>> = Mutex::new(BTreeMap::new());
 
@@ -156,6 +156,8 @@ pub struct FileOffer {
     requests: mpsc::Sender<Pull>,
     generation: Arc<Generation>,
     cache: Arc<OnceLock<Files>>,
+    // 平台会缓存 FileOffer。反向只保留弱引用，避免延长系统句柄、会话及凭据的生存期。
+    access: Option<(std::sync::Weak<dyn super::SystemClipboard>, Option<u64>)>,
 }
 
 impl FileOffer {
@@ -166,7 +168,13 @@ impl FileOffer {
             requests,
             generation: Arc::default(),
             cache: Arc::default(),
+            access: None,
         }
+    }
+
+    pub(super) fn bind(mut self, board: &Arc<dyn super::SystemClipboard>) -> Self {
+        self.access = Some((Arc::downgrade(board), board.access_epoch()));
+        self
     }
 
     /// 顶层条目数，文件夹也算一项。
@@ -200,6 +208,11 @@ impl FileOffer {
     /// 系统提供器仍属于本会话、本代清单，并且不处于登记的同步回调内。
     #[must_use]
     pub fn current(&self) -> bool {
+        if let Some((board, epoch)) = &self.access {
+            if epoch.is_none() || board.upgrade().and_then(|c| c.access_epoch()) != *epoch {
+                return false;
+            }
+        }
         if self.requests.is_closed() {
             return false;
         }

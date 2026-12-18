@@ -289,7 +289,7 @@ impl Caps {
     /// 用第 15 位：第 16–23 位用完了，24–26 是被控端的系统，27–31 在这个分支和其他分支上都占了（见 `PROBE_ID`）；
     /// 第 4–15 位原本留给编码格式，一直没用过，协商同样是取交集，老版本没有这一位。
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
-    /// 复制时注册文件格式，系统读取时才传输。旧端不声明这个位。
+    /// 复制时注册文件格式，通过单独的文件会话按需粘贴。
     pub const CLIPBOARD_PULL: Caps = Caps(1 << 8);
     /// Hello 的密码类型提示。仅被控端允许两种口令时使用，旧控制端默认尝试临时密码。
     /// 不携带口令、摘要或派生密钥，必须通过原有的 SPAKE2 双向证明。
@@ -328,7 +328,7 @@ impl Caps {
     pub const CLIPBOARD: Caps = Caps(1 << 16);
     /// 声音。
     pub const AUDIO: Caps = Caps(1 << 17);
-    /// 剪贴板里复制粘贴文件（20 MB 以内）。
+    /// 剪贴板里复制粘贴文件，正文只走文件会话。
     pub const CLIPBOARD_FILES: Caps = Caps(1 << 18);
     /// 视频纠错用 RS 码（老版本只认异或纠错）。
     pub const FEC_RS: Caps = Caps(1 << 19);

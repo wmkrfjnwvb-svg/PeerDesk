@@ -13,8 +13,6 @@ pub enum FileAction {
     List { id: u32, count: u16 },
     /// 收到系统读取请求。只有被控端需要提供上传暂存位置。
     Fetch { id: u32, destination: String },
-    /// 紧随其后的是原有 Offer / Chunk / Done，按旧协议做哈希校验。
-    Inline { id: u32, names: Vec<String> },
     /// 被控端同意从文件通道下载。每项是被控端目录与单层名称。
     Download {
         id: u32,
@@ -47,20 +45,6 @@ impl FileAction {
             }
             Self::Fetch { id, destination } => {
                 w.u8(2).u32(*id).string16(destination, MAX_PATH)?;
-            }
-            Self::Inline { id, names } => {
-                let count = count_ok(u16::try_from(names.len()).unwrap_or(u16::MAX))?;
-                w.u8(3).u32(*id).u16(count);
-                for name in names {
-                    check_name(name)?;
-                    w.string16(name, MAX_NAME)?;
-                    if w.len() > CHUNK {
-                        return Err(Error::PayloadTooLarge {
-                            len: w.len(),
-                            max: CHUNK,
-                        });
-                    }
-                }
             }
             Self::Download { id, paths } => {
                 let n = count_ok(u16::try_from(paths.len()).unwrap_or(u16::MAX))?;
@@ -112,15 +96,6 @@ impl FileAction {
                 id,
                 destination: r.string16(MAX_PATH)?,
             },
-            3 => {
-                let mut names = Vec::new();
-                for _ in 0..count_ok(r.u16()?)? {
-                    let name = r.string16(MAX_NAME)?;
-                    check_name(&name)?;
-                    names.push(name);
-                }
-                Self::Inline { id, names }
-            }
             4 => {
                 let n = count_ok(r.u16()?)?;
                 let mut paths = Vec::new();
@@ -166,10 +141,6 @@ mod tests {
             FileAction::Fetch {
                 id: 7,
                 destination: "/temp".into(),
-            },
-            FileAction::Inline {
-                id: 7,
-                names: vec!["a".into(), "b".into()],
             },
             FileAction::Download {
                 id: 7,
@@ -223,29 +194,8 @@ mod tests {
     }
 
     #[test]
-    fn inline_list_respects_the_wire_limit_in_both_directions() {
-        // 控制消息头含种类、代号和条目数，每个名字前还有两字节长度。
-        let available = CHUNK - 7;
-        let entries = available / (MAX_NAME + 2);
-        let mut names = vec!["a".repeat(MAX_NAME); entries];
-        names.push("z".repeat(available % (MAX_NAME + 2) - 2));
-        let at_limit = FileAction::Inline {
-            id: 7,
-            names: names.clone(),
-        };
-        let ClipMsg::Files(mut bytes) = at_limit.message().unwrap() else {
-            panic!("文件清单应是单独的控制消息")
-        };
-        assert_eq!(bytes.len(), CHUNK);
-        assert_eq!(FileAction::decode(&bytes), Ok(at_limit));
-        let reason = Error::PayloadTooLarge {
-            len: CHUNK + 1,
-            max: CHUNK,
-        };
-        bytes.push(b'x');
-        assert_eq!(FileAction::decode(&bytes), Err(reason.clone()));
-        names.last_mut().unwrap().push('x');
-        assert_eq!(FileAction::Inline { id: 7, names }.message(), Err(reason));
+    fn a_retired_inline_command_cannot_inject_files() {
+        assert!(FileAction::decode(&[3, 0, 0, 0, 1, 0, 1, 0, 1, b'a']).is_err());
     }
 
     #[test]

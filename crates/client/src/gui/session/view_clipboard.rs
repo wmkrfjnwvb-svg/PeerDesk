@@ -1,6 +1,6 @@
 //! 仅控制端包装系统剪贴板。协议和被控端不变，拦截两个方向的读写及按需文件。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use peerdesk_core::clipboard::Clip;
@@ -49,6 +49,11 @@ impl ViewClipboard {
 }
 
 impl SystemClipboard for ViewClipboard {
+    fn access_epoch(&self) -> Option<u64> {
+        let epoch = self.mode.epoch();
+        (epoch & 1 == 0).then_some(epoch)
+    }
+
     fn change_count(&self) -> u64 {
         let epoch = self.mode.epoch();
         // Linux 判断版本也会读内容，仅观看期间不碰系统剪贴板。
@@ -69,23 +74,25 @@ impl SystemClipboard for ViewClipboard {
             .unwrap_or_default()
     }
 
-    fn sample(&self, defer_files: bool) -> Sample {
-        self.outgoing(|| self.inner.sample(defer_files))
+    fn sample(&self) -> Sample {
+        self.outgoing(|| self.inner.sample())
             .unwrap_or(Sample::Read(None))
     }
 
-    fn read_files(&self, paths: &[PathBuf]) -> Option<Copied> {
-        self.outgoing(|| self.inner.read_files(paths)).flatten()
+    fn validate_files(&self, paths: &[PathBuf]) -> bool {
+        self.outgoing(|| self.inner.validate_files(paths))
+            .unwrap_or(false)
     }
 
-    fn publish(&self, offer: FileOffer) -> Result<(), String> {
+    fn publish(&self, offer: FileOffer) -> Result<u64, String> {
+        let epoch = self.mode.epoch();
         self.incoming()?;
-        self.inner.publish(offer)
-    }
-
-    fn materialize(&self, clip: &Clip, dir: &Path) -> Result<Vec<PathBuf>, String> {
+        let version = self.inner.publish(offer)?;
+        if self.mode.epoch() != epoch {
+            return Err("文件剪贴板权限已变更".into());
+        }
         self.incoming()?;
-        self.inner.materialize(clip, dir)
+        Ok(self.clock().observe(epoch, version))
     }
 
     fn write(&self, clip: &Clip) -> Result<u64, String> {
@@ -98,8 +105,11 @@ impl SystemClipboard for ViewClipboard {
 
     fn note(&self, note: ClipNote) {
         if self.mode.view_only() {
-            if let ClipNote::Transfer(task) = note {
+            if let ClipNote::Transfer(task) = &note {
                 task.cancel();
+            }
+            if let ClipNote::Channel(request) = note {
+                request.cancel();
             }
         } else {
             self.inner.note(note);
@@ -134,20 +144,21 @@ mod tests {
         let mode = ViewMode::default();
         let guarded = guarded(ClipboardHandle(local.clone()), mode.clone());
         let clip = guarded.0;
-        let materialize = || clip.materialize(&Clip::text("local"), Path::new(""));
-        let control_error = materialize().unwrap_err();
+        let apply = || clip.write(&Clip::text("local"));
+        assert!(apply().is_ok());
         clip.note(ClipNote::FilesUnsupported);
         assert_eq!(local.notes(), vec![ClipNote::FilesUnsupported]);
         mode.toggle(|| {});
         let paused = clip.change_count();
         local.copy(Clip::text("private"));
         assert_eq!(clip.change_count(), paused);
-        assert!(materialize().unwrap_err().contains("仅观看"));
+        assert!(apply().unwrap_err().contains("仅观看"));
         mode.toggle(|| {});
-        assert!(materialize().unwrap_err().contains("仅观看"));
+        assert!(apply().unwrap_err().contains("仅观看"));
         assert_ne!(clip.change_count(), paused);
-        assert_eq!(materialize().unwrap_err(), control_error);
-        assert!(clip.read().is_none());
+        assert!(clip.read().is_none(), "首次轮询不回放仅观看期间的内容");
+        assert!(apply().is_ok());
+        assert_eq!(clip.read(), Some(Copied::Clip(Clip::text("local"))));
     }
 
     #[test]
@@ -160,7 +171,7 @@ mod tests {
         local.copy(Clip::text("hello"));
         let first = clip.change_count();
         assert_eq!(
-            clip.sample(false),
+            clip.sample(),
             Sample::Read(Some(Copied::Clip(Clip::text("hello"))))
         );
         assert!(clip.write(&Clip::text("before")).is_ok());
@@ -169,15 +180,15 @@ mod tests {
         clip.note(ClipNote::FilesUnsupported);
         assert!(local.notes().is_empty());
         assert_eq!(clip.read(), None);
-        assert_eq!(clip.sample(true), Sample::Read(None));
+        assert_eq!(clip.sample(), Sample::Read(None));
         assert!(clip.file_paths().is_empty());
-        assert_eq!(clip.read_files(&[]), None);
+        assert!(!clip.validate_files(&[]));
         assert!(clip.write(&Clip::text("remote")).is_err());
         assert_eq!(local.get(), Some(Clip::text("private")));
         mode.toggle(|| {});
         assert!(clip.write(&Clip::text("stale retry")).is_err());
         assert_ne!(first, clip.change_count());
-        assert_eq!(clip.sample(false), Sample::Read(None));
+        assert_eq!(clip.sample(), Sample::Read(None));
         local.copy(Clip::text("after"));
         clip.change_count();
         assert_eq!(clip.read(), Some(Copied::Clip(Clip::text("after"))));

@@ -197,7 +197,10 @@ fn only_paste_requests_read_files_and_each_request_gets_one_reply() {
         Ok(vec!["/a b".into(), "/c".into()])
     };
     serve(&conn, 0, &owner, &fetch, &tx).unwrap();
-    assert_eq!(rx.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Ok(u64::MAX - u64::from(conn.stream().0.borrow().window))
+    );
     assert_eq!(reads.get(), 3);
     assert_eq!(owner.load(Ordering::Acquire), NONE);
     let s = conn.stream().0.borrow();
@@ -252,10 +255,10 @@ fn registration_errors_reach_the_caller_without_releasing_a_new_owner() {
     }
     assert_eq!(
         publish_with(|ready| {
-            ready.send(Ok(()))?;
+            ready.send(Ok(9))?;
             Ok(())
         }),
-        Ok(())
+        Ok(9)
     );
     assert_eq!(owner(), NONE);
 }
@@ -280,7 +283,10 @@ fn oversized_file_lists_fail_cleanly_without_suppressing_notifications() {
             .collect())
     };
     serve(&conn, 0, &owner, &fetch, &tx).unwrap();
-    assert_eq!(rx.try_recv(), Ok(Ok(())));
+    assert_eq!(
+        rx.try_recv(),
+        Ok(Ok(u64::MAX - u64::from(conn.stream().0.borrow().window)))
+    );
     let state = conn.stream().0.borrow();
     assert_eq!(state.writes.len(), 2);
     assert_eq!(
@@ -304,7 +310,10 @@ fn broken_notification_releases_the_owner_and_a_missing_ready_is_an_error() {
     let (tx, rx) = mpsc::sync_channel(1);
     let fetch = || panic!("格式查询不应读取内容");
     assert!(serve(&conn, 0, &owner, &fetch, &tx).is_err());
-    assert_eq!(rx.try_recv(), Ok(Ok(())));
+    assert_eq!(
+        rx.try_recv(),
+        Ok(Ok(u64::MAX - u64::from(conn.stream().0.borrow().window)))
+    );
     assert_eq!(owner.load(Ordering::Acquire), NONE);
     assert!(publish_with(|_| Ok(())).is_err());
 }

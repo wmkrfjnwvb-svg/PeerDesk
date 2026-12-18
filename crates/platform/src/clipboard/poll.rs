@@ -4,10 +4,10 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use peerdesk_core::clipboard::{Clip, ClipKind, FILES_LIMIT};
+use peerdesk_core::clipboard::{Clip, ClipKind};
 use peerdesk_net::clipsync::{Copied, Sample};
 
-use super::{pack_paths, rgba_to_png};
+use super::rgba_to_png;
 
 /// 系统格式读取的最小边界；不打开剪贴板，也不包含写入动作。
 pub(crate) trait ClipboardReader {
@@ -37,7 +37,7 @@ impl<B> PollClipboard<B> {
     }
 }
 
-/// 一次读取选中的格式；文件优先级只在这里决定，检测与打包使用同一规则。
+/// 一次读取选中的格式；检测和读取都优先选择文件清单，不回退到附带文字。
 #[derive(Debug)]
 pub(crate) enum Content {
     Files(Vec<PathBuf>),
@@ -46,15 +46,15 @@ pub(crate) enum Content {
 }
 
 impl Content {
-    /// 按系统格式构造要写的内容，文件只记本次实际发布的本地路径。
-    pub(crate) fn decode(clip: &Clip, dir: impl FnOnce() -> PathBuf) -> Result<Self, String> {
+    /// 普通写入只接收文字和图片。文件只能登记到系统按需提供器。
+    pub(crate) fn decode(clip: &Clip) -> Result<Self, String> {
         match clip.kind {
             ClipKind::Text => Ok(Self::Text(
                 std::str::from_utf8(&clip.data)
                     .map_err(|e| e.to_string())?
                     .to_owned(),
             )),
-            ClipKind::Files => super::unpack_to(&clip.data, &dir()).map(Self::Files),
+            ClipKind::Files => Err("文件只能通过按需粘贴提供".into()),
             ClipKind::Png => {
                 let (width, height, rgba) = super::png_to_rgba(&clip.data)?;
                 Ok(Self::Image(arboard::ImageData {
@@ -149,27 +149,19 @@ impl<B: ClipboardReader> PollClipboard<B> {
         Self::encode(content)
     }
 
-    pub(crate) fn sample(&self, defer_files: bool) -> Sample {
+    pub(crate) fn sample(&self) -> Sample {
         let content = Self::content(&mut self.board());
         match content {
             Err(Occupied) => Sample::Occupied,
-            Ok(Some(Content::Files(paths))) if defer_files => Sample::Paths(paths),
+            Ok(Some(Content::Files(paths))) => Sample::Paths(paths),
             Ok(content) => Sample::Read(content.and_then(Self::encode)),
         }
     }
 
     fn encode(content: Content) -> Option<Copied> {
         match content {
-            Content::Files(paths) => Some(match pack_paths(&paths, FILES_LIMIT) {
-                Ok(data) => Copied::Clip(Clip {
-                    kind: ClipKind::Files,
-                    data,
-                }),
-                Err(size) => Copied::TooLarge {
-                    kind: ClipKind::Files,
-                    size,
-                },
-            }),
+            // read 也用于普通内容去重，不能因此扫描目录或读取文件。
+            Content::Files(_) => None,
             Content::Text(text) => Some(Copied::Clip(Clip::text(&text))),
             Content::Image(img) => {
                 let width = u32::try_from(img.width).ok()?;

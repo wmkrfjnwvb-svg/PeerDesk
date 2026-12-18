@@ -24,20 +24,20 @@ x11rb::atom_manager! {
     }
 }
 
-pub(crate) fn publish(offer: FileOffer) -> Result<(), String> {
+pub(crate) fn publish(offer: FileOffer) -> Result<u64, String> {
     publish_with(move |ready| {
         let (conn, screen) = x11rb::connect(None)?;
         serve(&conn, screen, &OWNER, &|| offer.fetch(), ready)
     })
 }
 
-type Ready = std::sync::mpsc::SyncSender<Result<(), String>>;
+type Ready = std::sync::mpsc::SyncSender<Result<u64, String>>;
 type Fetch<'a> = dyn Fn() -> Result<Vec<PathBuf>, String> + 'a;
 type Failure = Box<dyn std::error::Error>;
 
 fn publish_with(
     run: impl FnOnce(&Ready) -> Result<(), Failure> + Send + 'static,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let (ready, status) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("peerdesk-file-selection".into())
@@ -90,7 +90,7 @@ fn serve(
     }
     let _owner = Owner(owner, window);
     owner.store(window, Ordering::Release);
-    ready.send(Ok(()))?;
+    ready.send(Ok(u64::MAX - u64::from(window)))?;
     loop {
         let event = conn.wait_for_event()?;
         if matches!(event, Event::SelectionClear(_)) {

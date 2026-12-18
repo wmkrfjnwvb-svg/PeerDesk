@@ -1,38 +1,43 @@
-# 桌面剪贴板同步
+# 桌面剪贴板与文件连接
 
-## 复制和粘贴的边界
+本说明适用于 `fix/clipboard-files-vault`。两端都要更新。剪贴板使用 PDC2 握手，拒绝旧的整包文件和内联指令。没有向旧端发送文件的回退路径。此改动只涉及桌面客户端。
 
-旧版本把复制当作传输开始。文件还在路上时，接收端没有可供系统查询的文件格式。即使只在被控端本机粘贴，复制大文件也会先报超限。12 月 12 日的日志中，13:00 有复制时的超限提示，13:48 有文件开始发送、会话结束前没有完成的记录。日志没有记录系统菜单状态。
+## 为什么改
 
-新版桌面端对文件采用格式公布、按需取数的方式。参考 [RDP 剪贴板协议](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/)、[FreeRDP 的 cliprdr](https://github.com/FreeRDP/FreeRDP/blob/master/channels/cliprdr/client/cliprdr_main.c) 和 [RustDesk 的剪贴板](https://github.com/rustdesk/rustdesk/blob/master/libs/clipboard/src/lib.rs)。PeerDesk 沿用自己的 QUIC 帧格式、分块校验和文件管理引擎。
+`9e73f3cf` 在画面连接上开一条独立 QUIC 流。图文和不超过 20 MiB 的普通文件共用这条流，较大文件或空目录才走文件管理。取文件连接还依赖进度窗口。Mac 的系统提供器一旦被索取文件 URL 就会取正文，剪贴板历史、同步或预览组件也能发起这种索取。日志能证实提前开始，无法据此确定具体读取进程。
 
-1. 双方协商 CLIPBOARD、CLIPBOARD_FILES 和 CLIPBOARD_PULL。文件权限关闭时不公布文件。只有前两个能力的旧端继续按原协议传文件。
-2. 复制时仅发 List（世代号、顶层条目数）。此时不读文件内容，不建立文件连接，不向对方发文件名或本机绝对路径。新复制撤回旧清单。
-3. 接收端向系统登记虚拟文件。系统索取数据后发送 Fetch，源端再次核对剪贴板版本和路径。快捷键、菜单、触摸粘贴共用此流程。有些剪贴板管理器也会主动取数据，系统请求不能等同于用户点击。
-4. 先扫描清单。可由旧格式完整表达的普通文件合计不超过 20 MiB 且至多 1000 个时，走原剪贴板可靠流，按块发送并验证哈希。更大或含空目录的选择复用文件管理通道。控制端按需建连，检查与画面会话的设备身份一致，并在画面存续期间保留通道。
-5. 接收端先写入随机暂存目录，确认顶层项数后交给系统。重复读取使用同一批成功结果。写入失败、取消或会话消失不会冒充成功。回执确认暂存完成，最终粘贴位置和应用自身的复制结果由本机系统决定。
-6. 控制端对 2 MiB 起的小文件包和所有走文件管理的请求显示进度、速度、预计时间、可展开的文件列表和取消。文本和 PNG 仍走原来的主动同步，限额分别为 4 和 16 MiB。
+[MS-RDPECLIP](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/) 和 [FreeRDP 的 cliprdr 调度](https://github.com/FreeRDP/FreeRDP/blob/master/channels/cliprdr/client/cliprdr_main.c)把可用格式、数据请求、文件内容请求分开。RDP 定义的是虚拟通道。PeerDesk 选择复用同设备的独立文件连接，沿用本项目的认证、权限、流量控制、目录和冲突处理。协议不与 RDP 互通，也不提供按字节范围随机读取。
 
-## 跨平台的职责边界
+## 谁负责做什么
 
-- 参照 [MS-RDPECLIP](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/) 的格式公布和数据请求分离方式。协议层处理协商、权限、版本和撤回，文件层处理校验、进度、取消和暂存。系统适配器只公布格式并在需要数据时索取本地路径。没有引入全局按键拦截，也不要求两端使用同一操作系统。
-- 每一代清单由 `FileOffer` 管理。同代的并发请求、多个文件和重复读取共用一次结果，失败或取消后需要重新复制。撤回、断开、下载中换剪贴板均不能再交出旧路径。系统已经交给其他应用的副本无法撤回。
-- 登记中的同步查询不能阻塞登记本身。其他线程收到系统通知后可以立即排队，只有登记成功才会取文件。原生调用返回时须先提交结果再释放工作线程，否则线程池复用该线程执行第一次粘贴时会被误认为重入。跨平台回归见 `clipsync::offer` 和 `paused_view_rejects_late_file_offers_writes_and_progress`。
-- [Windows 虚拟文件](https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cfstr_filecontents) 和 [Apple 文件承诺](https://developer.apple.com/documentation/appkit/nsfilepromiseprovider) 适合支持逐文件取流的目标。本版保留可直接交给 Explorer、Finder 和文件管理器的本地路径，整批取数后一次交付。普通系统 provider 不能鉴别消费者是否源自用户操作。
+1. 画面会话完成认证并获准同步后，双方只记录剪贴板初始版本。已有的剪贴板内容不回放。`clipsync/channel.rs` 在画面连接上使用一条短消息控制流，承载协议标记、一次性随机凭据与被控端首次变化通知。剪贴板正文、文件数量、名称和路径都不经过画面连接。
+2. 任一端首次复制时，控制端请求同一设备的 `Purpose::FILES` 连接。文件管理先打开就复用，否则后台建立。反过来打开文件管理也复用这条连接。文件窗口与进度窗口都不持有传输决策权。独立连接仍共享物理网络带宽。
+3. 被控端在 FILES 会话校验对端指纹、画面签发的 256 位凭据和剪贴板权限。凭据仅能领取一次，画面关闭即撤销。文件还要同时满足两个会话的文件权限和双方能力。单独连接文件管理无法凭此启动剪贴板。仅观看会撤销旧代的请求与缓存，恢复控制后重新建立同步基线。
+4. 文本、PNG 和文件控制消息使用 FILES 上的剪贴板流。文件复制只公告代次和顶层数量，系统登记格式后返回本次实际写入的版本。对方取数时才核对本地版本、路径和目录，所有大小的文件都由文件管理引擎另开流传输。复制后重选、取消或断线使旧提供器失效，同一代多个并发请求共用一次下载。断线后下一次复制重新请求连接。
+5. `FileTransfer` 只在控制端实际启动文件任务时创建。进度表示传到接收端暂存目录。系统随后完成粘贴，目标目录权限、空间或应用限制仍可能使最后一步失败。没有截获粘贴键，也不会替用户向其他窗口注入按键。
 
-## 平台约束
+## 操作系统边界
 
-- Windows 使用 [WM_RENDERFORMAT 延迟渲染](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-operations#delayed-rendering) 和 CF_HDROP。远端清单附带 ExcludeClipboardContentFromMonitorProcessing，历史排除标记本身可直接读取。登记后 [剪贴板序号](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber) 可能直到实际渲染才递增，用所有者窗口识别本进程。
-- macOS 用 [NSPasteboardItemDataProvider](https://developer.apple.com/documentation/appkit/nspasteboarditemdataprovider) 提供每个顶层项目的文件 URL。远端清单用 [CurrentHostOnly](https://developer.apple.com/documentation/appkit/nspasteboard/contentsoptions/currenthostonly) 限制在当前 Mac，每项带 [ConcealedType](https://nspasteboard.org/) 供本机剪贴板历史和其他会话跳过。系统登记返回前的索取不启动下载。读取前和下载后都核对剪贴板版本。
-- Mac 收到清单时只登记格式。历史工具若无视隐私标记、主动索取文件 URL，系统提供器仍会收到与 Finder 粘贴相同的回调，可能提前启动传输。快捷键和菜单粘贴都保留，无需监听全局键盘。
-- Linux [X11 selection](https://www.x.org/releases/current/doc/xorg-docs/icccm/icccm.html#Selections) 取数前后复核所有者，提供 text/uri-list 和 x-special/gnome-copied-files。这里没有覆盖纯 Wayland。
-- 系统提供器有同步等待窗口，特别慢的传输可能超过应用等待时间。成功暂存的文件必须在系统继续引用时可用。不要在回执时删除。
-- 系统标记为敏感的剪贴板不对外同步。诊断不记录剪贴板内容。
+- **macOS Finder**　[Apple 提供器回调](https://developer.apple.com/documentation/appkit/nspasteboarditemdataprovider)只表示索取数据。参考 [RustDesk 本地标记](https://github.com/rustdesk/rustdesk/blob/master/libs/clipboard/src/platform/unix/macos/item_data_provider.rs)与[目标检测](https://github.com/rustdesk/rustdesk/blob/master/libs/clipboard/src/platform/unix/macos/paste_observer.rs)的思路，PeerDesk 给这一批文件公布一个随机临时文件 URL，限制在本机并标记为私密。预读 URL 或打开原标记都不下载。仅在这次复制有效期间用 FSEvents 监听用户目录，其他名字的事件立即丢弃，不记录或上传。目标必须是本代随机标记的真实副本，路径与内容都要匹配。每项先写到目标目录的私有暂存区，再以排他重命名落地，重名自动编号。目标被替换时不能删掉用户的新文件。
+- Mac 当前支持用户主目录中的普通 Finder 目录，排除隐藏目录、Library、链接绕转和主目录以外的位置。外接盘、网络盘、部分云目录和直接向聊天软件粘贴附件请用文件管理。系统未授权写入或事件未送达时可能只留下说明文件，可手动删除。第三方程序若真的把完整标记复制到允许的目录，也可能触发下载。已落地的独立文件不会因后续取消被删除。
+- **Windows**　使用 [延迟渲染](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-operations#delayed-rendering)的 CF_HDROP。提供路径前取齐这一批文件。未实现 [Shell 的逐项 IStream](https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cfstr_filecontents)。实际索取该格式的第三方程序也可能触发传输。
+- **Linux X11**　TARGETS 查询只枚举格式，实际读取 URI 列表才取数。剪贴板管理器也可能请求 URI。测试使用隔离 Xvfb。没有原生 Wayland 验收。
 
 ## 回归入口
 
-- 核心单元测试覆盖格式边界、旧端兼容、截断、分块和哈希。
-- 网络集成测试 clipboard 覆盖双向文本、图片、旧版文件和权限。
-- 平台集成测试 virtual_paste 使用真实 QUIC、文件管理和临时文件系统，覆盖尚未粘贴、失效清单、重复读取、双向大小文件、空目录、取消、写入失败及下一次复制恢复。
-- `cargo test --locked -p peerdesk-platform --lib clipboard::mac_files` 检查登记期索取、过期请求、立即粘贴、多项共用、取消和下载期间换剪贴板。Win → Mac 实机另用超过 2 MiB 的文件和空目录，开启通用剪贴板和遵守隐私标记的历史工具。分别验证复制后不粘贴时无进度窗口、无文件通道和传输，立即在 Finder 用快捷键或菜单粘贴时仅发起一次，换内容后不交出旧路径。
-- X11 的忽略用例仅在隔离 Xvfb 中启用。Windows Explorer、macOS Finder 和第三方剪贴板管理器还需分别验证，尤其是慢链路和多文件。
+```sh
+cargo test --locked -p peerdesk-core --lib clipboard
+cargo test --locked -p peerdesk-net --lib clipsync
+cargo test --locked -p peerdesk-net --test clipboard --test quiet
+cargo test --locked -p peerdesk-platform --lib clipboard
+cargo test --locked -p peerdesk-platform --test virtual_paste
+cargo test --locked -p peerdesk --lib paused_view_rejects_late_file_offers_writes_and_progress
+xvfb-run -a -s '-noreset -screen 0 1440x900x24 -nolisten tcp' env PEERDESK_TEST_XVFB=1 cargo test --locked -p peerdesk-platform --test virtual_paste --test x11_regression -- --ignored --test-threads 1
+```
+
+在 Mac 上还要验证临时目录中的真实 FSEvents 用例 `file_url_preview_does_not_transfer_until_a_marker_copy_lands`。它不会修改系统剪贴板。随后用两台运行同版客户端的机器做以下验收。
+
+- Win 复制小文件、多文件、超过 20 MiB 的文件和含空子目录的文件夹。Mac 打开历史工具，查询格式和 URL，不粘贴。应无正文流、无进度窗口。
+- 在 Finder 桌面和下载目录分别用快捷键和菜单粘贴，重复粘贴，核对文件哈希、同名自动编号、目录结构与标记清理。再交换方向。
+- 分别先打开文件管理、先复制文本。验证只有一条文件连接，关闭文件管理后仍可粘贴。传输中断开文件连接，画面应继续。旧清单失效，下次新复制可重建。
+- 再测仅观看、关闭文件权限、链接、磁盘空间不足和取消。平台用例通过不能代替这些人工验收。

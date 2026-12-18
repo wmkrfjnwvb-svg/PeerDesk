@@ -1,19 +1,14 @@
-//! 把远端文件限在当前 Mac，文件 URL 由本地读取方按需索取。
+//! URL 始终指向本地的小型标记。粘贴板枚举、历史预读及其他应用读取 URL 都不触发 Fetch。
 #![allow(unsafe_code)]
-
-use super::mac_files::MacFiles;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Arc;
-
-use objc2::rc::Retained;
+use super::{mac_files::Marker, mac_watch};
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardItemDataProvider,
-    NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardWriting,
+    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardType,
+    NSPasteboardTypeFileURL, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSString};
 use peerdesk_net::clipsync::FileOffer;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 pub(crate) const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
 
@@ -27,119 +22,33 @@ pub(crate) fn owns_clipboard() -> bool {
     NSPasteboard::generalPasteboard().changeCount() == CHANGE.load(Ordering::Acquire)
 }
 
-struct OfferState {
-    offer: FileOffer,
-    files: MacFiles,
-}
-
-struct ProviderIvars {
-    state: Arc<OfferState>,
-    index: usize,
-}
-
-define_class!(
-    // SAFETY: NSObject 没有额外子类化要求；实例变量在对象释放时随对象一并释放。
-    #[unsafe(super(NSObject))]
-    #[name = "PeerDeskFileOfferProvider"]
-    #[ivars = ProviderIvars]
-    struct FileProvider;
-
-    unsafe impl NSObjectProtocol for FileProvider {}
-
-    unsafe impl NSPasteboardItemDataProvider for FileProvider {
-        #[unsafe(method(pasteboard:item:provideDataForType:))]
-        fn provide_data(
-            &self,
-            pasteboard: Option<&NSPasteboard>,
-            item: &NSPasteboardItem,
-            data_type: &NSPasteboardType,
-        ) {
-            if data_type != file_url_type() {
-                return;
-            }
-            let ivars = self.ivars();
-            if !ivars.state.offer.current() {
-                return;
-            }
-            let current = || {
-                pasteboard.map_or_else(
-                    || NSPasteboard::generalPasteboard().changeCount(),
-                    NSPasteboard::changeCount,
-                )
-            };
-            let Some(path) = ivars
-                .state
-                .files
-                .path(ivars.index, current, || ivars.state.offer.fetch())
-            else {
-                return;
-            };
-            if !ivars.state.offer.current() {
-                return;
-            }
-            let Some(url) = file_url_string(path) else {
-                return;
-            };
-            let value = NSString::from_str(&url);
-            let _ = item.setString_forType(&value, data_type);
-        }
-    }
-);
-
-impl FileProvider {
-    fn new(state: Arc<OfferState>, index: usize) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(ProviderIvars { state, index });
-        // SAFETY: 调用 NSObject 的 init 初始化新建的 Objective-C 对象。
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
-/// 发布惰性文件项；路径只在系统实际读取 public.file-url 时通过 offer.fetch() 获取。
-pub(crate) fn publish(offer: FileOffer) -> Result<(), String> {
-    let count = offer.count();
-    if count == 0 {
+pub(crate) fn publish(offer: FileOffer) -> Result<u64, String> {
+    if offer.count() == 0 {
         return Err("文件剪贴板为空".to_owned());
     }
-    let state = Arc::new(OfferState {
-        offer,
-        files: MacFiles::default(),
-    });
-    let type_list = NSArray::from_slice(&[file_url_type()]);
-    let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
-    items
-        .try_reserve_exact(count)
-        .map_err(|error| format!("无法为文件剪贴板分配项目：{error}"))?;
-    // 本机的剪贴板历史和其他 PeerDesk 会话仅查格式就能跳过这些临时远端项。
-    let hidden = NSString::from_str(CONCEALED_TYPE);
-    let empty = NSString::from_str("");
-    for index in 0..count {
-        let item = NSPasteboardItem::new();
-        let provider = FileProvider::new(Arc::clone(&state), index);
-        let provider = ProtocolObject::from_ref(&*provider);
-        if !item.setDataProvider_forTypes(provider, &type_list) {
-            return Err("无法注册 Finder 文件剪贴板数据提供器".to_owned());
-        }
-        if !item.setString_forType(&empty, &hidden) {
-            return Err("无法标记文件剪贴板为私密内容".to_owned());
-        }
-        items.push(item);
+    let home = std::env::home_dir().ok_or_else(|| "找不到用户文件夹".to_owned())?;
+    let marker = Marker::create(&home, &std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let url = file_url_string(&marker.source).ok_or_else(|| "无法转换粘贴路径".to_owned())?;
+    let item = NSPasteboardItem::new();
+    if !item.setString_forType(&NSString::from_str(&url), file_url_type())
+        || !item.setString_forType(&NSString::from_str(""), &NSString::from_str(CONCEALED_TYPE))
+    {
+        return Err("无法登记 Finder 粘贴格式".to_owned());
     }
-
-    let writable: Vec<&ProtocolObject<dyn NSPasteboardWriting>> = items
-        .iter()
-        .map(|item| ProtocolObject::from_ref(&**item))
-        .collect();
-    let object_list = NSArray::from_slice(&writable);
+    let published = mac_watch::start(marker, offer)?;
+    let writable: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*item);
+    let object_list = NSArray::from_slice(&[writable]);
     let pasteboard = NSPasteboard::generalPasteboard();
-    // 否则通用剪贴板可能为另一台设备预取 public.file-url，触发跨端传输。
     pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
     if !pasteboard.writeObjects(&object_list) {
         return Err("无法发布文件到系统剪贴板".to_owned());
     }
     let change = pasteboard.changeCount();
-    state.files.published(change)?;
     CHANGE.store(change, Ordering::Release);
-    Ok(())
+    published
+        .send(())
+        .map_err(|_| "Finder 监听已关闭".to_owned())?;
+    Ok(u64::try_from(change).unwrap_or(0))
 }
 
 /// 生成 Finder 接受的 file URL。按文件系统原始字节转义，避免空格、`#`、`?`、`%` 和非 ASCII

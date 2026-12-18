@@ -12,7 +12,6 @@ use peerdesk_net::clipsync::{
 };
 
 use crate::clipboard::poll::{ClipboardReader, Content, PollClipboard};
-use crate::clipboard::unpack_to;
 
 /// 剪贴板事件的回调（界面提示用）。
 pub type OnNote = Box<dyn Fn(ClipNote) + Send + Sync>;
@@ -192,14 +191,14 @@ impl SystemClipboard for SystemClip {
         self.clipboard().files().unwrap_or_default()
     }
 
-    fn sample(&self, defer_files: bool) -> Sample {
+    fn sample(&self) -> Sample {
         if is_virtual_file_list() || concealed() {
             return Sample::Read(None);
         }
-        self.inner.sample(defer_files)
+        self.inner.sample()
     }
 
-    fn publish(&self, offer: FileOffer) -> Result<(), String> {
+    fn publish(&self, offer: FileOffer) -> Result<u64, String> {
         #[cfg(target_os = "macos")]
         use crate::clipboard::mac_offer as provider;
         #[cfg(windows)]
@@ -217,30 +216,13 @@ impl SystemClipboard for SystemClip {
         }
     }
 
-    fn materialize(
-        &self,
-        clip: &Clip,
-        dir: &std::path::Path,
-    ) -> Result<Vec<std::path::PathBuf>, String> {
-        unpack_to(&clip.data, dir)
-    }
-
     fn write(&self, clip: &Clip) -> Result<u64, String> {
-        let prepare = || {
-            Content::decode(clip, || {
-                std::env::temp_dir().join("PeerDesk-clipboard").join(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
-                        .to_string(),
-                )
-            })
-        };
+        let prepare = || Content::decode(clip);
         let apply = |board: &mut arboard::Clipboard, value| {
             match value {
                 Content::Text(text) => board.set_text(text),
                 Content::Image(image) => board.set_image(image),
-                Content::Files(paths) => board.set().file_list(&paths),
+                Content::Files(_) => return Err("文件只能通过按需粘贴提供".into()),
             }
             .map_err(|e| e.to_string())
         };

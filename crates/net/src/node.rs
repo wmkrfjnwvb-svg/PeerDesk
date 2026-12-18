@@ -761,6 +761,12 @@ impl Link {
         }
     }
 
+    /// 正常退出和网络异常都会使会话不可再用于新流。
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
     /// 连接是不是因为网络原因断了（超时、被重置、传输层出错），是的话返回原因。
     /// 对端或本端正常关闭、连接还开着时为 `None`。
     #[must_use]

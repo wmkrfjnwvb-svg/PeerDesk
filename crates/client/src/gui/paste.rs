@@ -1,13 +1,4 @@
-//! 在远程画面里粘贴文件：什么时候走文件通道、怎么连、传去哪里、传输窗口显示什么、关窗口要不要问
-//! （不画界面，可测试；窗口在 `paste_window.rs`）。
-//!
-//! 为什么要有这条路：剪贴板同步只推 20 MB 以内的文件（`FILES_LIMIT`），更大的以前只提示
-//! “请用文件传输”，用户得自己去开文件管理。现在粘贴时直接走这台设备的文件通道（和文件管理共用
-//! 同一条连接、同一个传输列表），第一次粘贴时才连，之后复用。
-//!
-//! 连接过程是一个显式状态机，每个状态都有出口和时限（见 [`Job::step`]）：
-//! 连接中 → 取对方位置 → 已入队；任何一步出错、断开、超时都落到“失败”，原因写给用户看。
-
+//! 文件传输进度、目标目录和关闭确认。剪贴板由系统提供器驱动，粘贴键只负责输入。
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,59 +11,10 @@ use super::launch::banner;
 use super::state::ViewPhase;
 use super::transfers::{State, Task};
 
-/// 粘贴大文件走文件通道的总开关（1.0 暂时关闭）。
-///
-/// 关闭时粘贴键照常转发给远程，小文件靠剪贴板同步，大文件仍提示“请用文件传输”。
-/// 原因：粘贴大文件要做到“按一次 Ctrl+V 就粘进用户所在的窗口”，需要拦截粘贴键、被控端自动粘贴、
-/// 判断最近一次复制在哪边，这些还没做完，先做文件以外的部分。
-/// 进度和做到哪、还差什么，见分支 `claude/paste-wip`（最后一次提交的说明）；以后在那个分支接着做，
-/// 做完把这里改成 `true`。
-pub const FILE_CHANNEL_PASTE: bool = false;
-
 /// 等文件通道连上的最长时间。
 pub const CONNECT_LIMIT: Duration = Duration::from_secs(60);
 /// 等对方回答“放哪里”的最长时间。
 pub const PLACES_LIMIT: Duration = Duration::from_secs(15);
-
-/// 复制的这些文件有多大。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Scan {
-    /// 文件个数（文件夹里的算进去，符号链接不算）。
-    pub files: usize,
-    /// 总字节数。
-    pub bytes: u64,
-}
-
-/// 数一数 `paths` 里有多少文件、多少字节。文件夹往里走；读不了的跳过；符号链接不跟随。
-/// 数到 `max_files` 个文件或 `limit` 字节以上就停（只要知道“超没超”，不必把大目录走完）。
-#[must_use]
-pub fn scan(paths: &[PathBuf], limit: u64, max_files: usize) -> Scan {
-    let mut out = Scan::default();
-    let mut stack: Vec<PathBuf> = paths.to_vec();
-    while let Some(path) = stack.pop() {
-        if out.bytes > limit || out.files > max_files {
-            break;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&path) {
-                stack.extend(entries.flatten().map(|e| e.path()));
-            }
-        } else if meta.is_file() {
-            out.files += 1;
-            out.bytes = out.bytes.saturating_add(meta.len());
-        }
-    }
-    out
-}
-
-/// 剪贴板同步带得动吗：带得动就由它推到对方剪贴板（对方自己粘贴），带不动才走文件通道。
-#[must_use]
-pub const fn needs_channel(scan: Scan, limit: u64, max_files: usize) -> bool {
-    scan.bytes > limit || scan.files > max_files
-}
 
 /// 复制的路径按所在文件夹分组：（文件夹，里面的名字）。文件传输按“文件夹 + 名字”下任务。
 #[must_use]
@@ -574,14 +516,6 @@ mod tests {
     use crate::gui::i18n::{EN, ZH};
     use crate::gui::transfers::{Direction, Queue, TransferFailure};
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("peerdesk-paste-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn place(label: &str, path: &str) -> Place {
         Place {
             label: label.into(),
@@ -602,48 +536,6 @@ mod tests {
             3,
             now,
         )
-    }
-
-    #[test]
-    fn scan_counts_files_and_stops_early() {
-        let dir = scratch("scan");
-        let sub = dir.join("d");
-        std::fs::create_dir(&sub).unwrap();
-        std::fs::write(sub.join("a"), vec![0u8; 100]).unwrap();
-        std::fs::write(sub.join("b"), vec![0u8; 50]).unwrap();
-        std::fs::write(dir.join("c"), vec![0u8; 10]).unwrap();
-        let all = scan(&[sub.clone(), dir.join("c"), dir.join("none")], 1000, 10);
-        assert_eq!(
-            all,
-            Scan {
-                files: 3,
-                bytes: 160
-            }
-        );
-        // 超了就停，不用走完
-        let few = scan(std::slice::from_ref(&dir), 120, 10);
-        assert!(few.bytes >= 120 && few.files <= 3);
-        let many = scan(std::slice::from_ref(&dir), 1000, 1);
-        assert!(many.files <= 3 && many.files >= 2);
-        assert_eq!(scan(&[], 10, 10), Scan::default());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn scan_does_not_follow_symlinks() {
-        let dir = scratch("link");
-        std::fs::write(dir.join("real"), vec![0u8; 10]).unwrap();
-        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
-        assert_eq!(scan(&[dir.join("link")], 100, 10), Scan::default());
-    }
-
-    #[test]
-    fn channel_is_needed_only_beyond_the_clipboard_limit() {
-        let s = |files, bytes| Scan { files, bytes };
-        assert!(!needs_channel(s(3, 20), 20, 1000));
-        assert!(needs_channel(s(3, 21), 20, 1000));
-        assert!(needs_channel(s(1001, 1), 20, 1000));
-        assert!(!needs_channel(s(1000, 1), 20, 1000));
     }
 
     #[test]

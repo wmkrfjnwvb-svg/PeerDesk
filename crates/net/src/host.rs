@@ -27,7 +27,6 @@ use peerdesk_media::H264Encoder;
 use tokio::sync::mpsc;
 
 use crate::clipsync::ClipboardHandle;
-use peerdesk_core::clipboard::Limits;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -903,7 +902,7 @@ impl Accepted {
             HostJournal::open(setup, &params, link.now(), last_quic)
         });
         let mut failed = false;
-        // 画面的状态给同一条连接上的旁路流量（剪贴板）看：画面在发时它让路（见 crate::side）
+        // 文件连接仍可能与画面共用物理出口，图片同步保留让路机制。
         let video_share = Arc::new(crate::side::VideoShare::default());
 
         let end = loop {
@@ -970,7 +969,6 @@ impl Accepted {
                         let tools = ToolContext::new(&opts, &link, caps);
                         let view_only = opts.view_only;
                         let clipboard = clipboard.clone();
-                        let files = caps.has(Caps::CLIPBOARD_FILES);
                         let file_permission=opts.permissions.files;
                         let audio = audio.clone();
                         let view = Arc::clone(&view);
@@ -991,14 +989,8 @@ impl Accepted {
                                         return Err(NetError::Protocol("没有协商剪贴板，或者本机不允许"));
                                     };
                                     tokio::select! {
-                                        r = crate::clipsync::negotiated(
-                                            send,
-                                            recv,
-                                            clipboard.0,
-                                            Limits::DEFAULT,
-                                            files,
-                                            crate::side::SideGate::new(link, Some(video_share)),
-                                            (files && caps.has(Caps::CLIPBOARD_PULL)).then_some(crate::clipsync::Side::Host { files:file_permission }),
+                                        r = crate::clipsync::channel::host(
+                                            send, recv, clipboard.0, link, caps, file_permission, video_share,
                                         ) => r?,
                                         _ = clip_stopped.wait_for(|stop| *stop) => {}
                                     }
@@ -1552,8 +1544,16 @@ impl Accepted {
                 stream = link.accept_stream() => match stream {
                     Ok((send, mut recv)) => {
                         let tools = Arc::clone(&tools);
+                        let data_link = Arc::clone(&link);
+                        let allow_clip = purpose.has(Purpose::FILES) && opts.permissions.clipboard
+                            && !opts.view_only && caps.has(Caps::CLIPBOARD);
+                        let allow_files = opts.permissions.files && caps.has(Caps::FILE_BROWSE);
                         file_tasks.push(tokio::spawn(async move {
                             let kind = read_kind(&mut recv).await?;
+                            if kind == StreamKind::Clipboard && allow_clip {
+                                crate::clipsync::channel::accept_data(data_link,send,recv,allow_files).await?;
+                                return Ok(Vec::new());
+                            }
                             let wanted = match kind {
                                 StreamKind::File | StreamKind::Browse => Some(Purpose::FILES),
                                 StreamKind::Terminal => Some(Purpose::TERMINAL),

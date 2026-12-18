@@ -1,6 +1,10 @@
 //! 剪贴板同步：真实 QUIC 会话，两端用内存里的剪贴板（测试不碰开发者电脑的剪贴板）。
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+#[path = "support/clipboard.rs"]
+mod clipboard_fixture;
+
+use clipboard_fixture::Files;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +29,7 @@ fn session(id: &Identity, caps: Caps) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: caps.with(Caps::TRANSPORT_CC),
+        caps: caps.with(Caps::TRANSPORT_CC).with(Caps::FILE_BROWSE),
         policy: Policy::recommended(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
@@ -52,7 +56,7 @@ async fn session_with<F, Fut>(
     host_has_clipboard: bool,
     script: F,
 ) where
-    F: FnOnce(Arc<MemClipboard>, Arc<MemClipboard>) -> Fut,
+    F: FnOnce(Arc<MemClipboard>, Arc<MemClipboard>, Files) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let any: SocketAddr = ([127, 0, 0, 1], 0).into();
@@ -65,6 +69,7 @@ async fn session_with<F, Fut>(
     let (c, h) = tokio::join!(ctrl_node.connect(addr, Some(&pin)), host_node.accept());
     let (host_link, ctrl_link) = (h.unwrap().unwrap(), c.unwrap());
 
+    let files = Files::new(&host_id, &ctrl_id);
     let (host_clip, ctrl_clip) = (
         Arc::new(MemClipboard::default()),
         Arc::new(MemClipboard::default()),
@@ -89,10 +94,15 @@ async fn session_with<F, Fut>(
         ControllerOptions {
             decoder: None,
             record: None,
-            session: session(&ctrl_id, Caps::CLIPBOARD.with(Caps::CLIPBOARD_FILES)),
+            session: session(
+                &ctrl_id,
+                Caps::CLIPBOARD
+                    .with(Caps::CLIPBOARD_FILES)
+                    .with(Caps::CLIPBOARD_PULL),
+            ),
             deadline_us: 200_000,
             duration: None,
-            clipboard: Some(ClipboardHandle(ctrl_clip.clone())),
+            clipboard: Some(files.wrap(ClipboardHandle(ctrl_clip.clone()))),
             on_established: Some(controller::EstablishedHook(Arc::new(
                 move |caps: Caps, name: &str| {
                     *seen_os.lock().unwrap() = Some((caps.os(), name.to_owned()));
@@ -107,7 +117,7 @@ async fn session_with<F, Fut>(
         rx,
         None,
     ));
-    // 等会话建立、剪贴板流打开
+    // 只建立画面会话和剪贴板基线。没有复制就不能预先建立文件连接。
     tokio::time::sleep(Duration::from_millis(300)).await;
     // 握手完成时控制端得知了被控端的系统和电脑名（新版本被控端在 Accept 里带上）
     assert_eq!(
@@ -117,7 +127,9 @@ async fn session_with<F, Fut>(
             "测试电脑 01".into()
         ))
     );
-    script(host_clip, ctrl_clip).await;
+    assert_eq!((files.requests(), files.connections()), (0, 0));
+    assert!(files.link().is_none());
+    script(host_clip, ctrl_clip, files).await;
     drop(tx);
     ctrl.abort();
     let _ = ctrl.await;
@@ -126,69 +138,82 @@ async fn session_with<F, Fut>(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn text_and_images_sync_both_ways() {
-    session_with(Caps::CLIPBOARD, true, true, |host, ctrl| async move {
-        // 控制端 → 被控端：文本。门槛：300 ms 内可以粘贴
-        let text = Clip::text("从控制端复制的文字 copied text");
-        ctrl.copy(text.clone());
-        let took = arrives(&host, &text).await;
-        assert!(took < Duration::from_millis(300), "文本同步用了 {took:?}");
+    session_with(
+        Caps::CLIPBOARD,
+        true,
+        true,
+        |host, ctrl, files| async move {
+            // 控制端 → 被控端：文本。门槛：300 ms 内可以粘贴
+            let text = Clip::text("从控制端复制的文字 copied text");
+            ctrl.copy(text.clone());
+            let took = arrives(&host, &text).await;
+            assert!(took < Duration::from_millis(300), "文本同步用了 {took:?}");
 
-        // 被控端 → 控制端：一张 2 MB 的“截图”（多块）
-        let png = Clip {
-            kind: ClipKind::Png,
-            data: (0..2_000_000u32)
-                .map(|i| u8::try_from(i % 249).unwrap())
-                .collect(),
-        };
-        host.copy(png.clone());
-        let took = arrives(&ctrl, &png).await;
-        assert!(took < Duration::from_secs(1), "2 MB 图片同步用了 {took:?}");
+            // 文本同步、文件浏览和后续图片都得走这同一条已认证的文件连接。
+            let first = files.link().unwrap();
+            let listed =
+                peerdesk_net::browse::request(&first, &peerdesk_core::browse::Request::Places)
+                    .await
+                    .unwrap();
+            assert!(matches!(listed, peerdesk_core::browse::Reply::Places(_)));
+            // 被控端 → 控制端：一张 2 MB 的“截图”（多块）
+            let png = Clip {
+                kind: ClipKind::Png,
+                data: (0..2_000_000u32)
+                    .map(|i| u8::try_from(i % 249).unwrap())
+                    .collect(),
+            };
+            host.copy(png.clone());
+            let took = arrives(&ctrl, &png).await;
+            assert!(took < Duration::from_secs(1), "2 MB 图片同步用了 {took:?}");
 
-        // 写进控制端的内容不会被发回去（防回声）：被控端的剪贴板保持不变
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(host.get(), Some(png));
+            // 写进控制端的内容不会被发回去（防回声）：被控端的剪贴板保持不变
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(host.get(), Some(png));
 
-        // 太大的内容不同步，两端都得到提示
-        let huge = Clip {
-            kind: ClipKind::Text,
-            data: vec![b'a'; usize::try_from(Limits::DEFAULT.text).unwrap() + 1],
-        };
-        ctrl.copy(huge);
-        let start = Instant::now();
-        while !host
-            .notes()
-            .iter()
-            .any(|n| matches!(n, ClipNote::RemoteTooLarge { .. }))
-        {
-            assert!(start.elapsed() < Duration::from_secs(5), "没有收到超限提示");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(ctrl
-            .notes()
-            .iter()
-            .any(|n| matches!(n, ClipNote::LocalTooLarge { .. })));
-        assert!(host
-            .notes()
-            .iter()
-            .any(|n| matches!(n, ClipNote::Received { .. })));
-    })
+            // 太大的内容不同步，两端都得到提示
+            let huge = Clip {
+                kind: ClipKind::Text,
+                data: vec![b'a'; usize::try_from(Limits::DEFAULT.text).unwrap() + 1],
+            };
+            ctrl.copy(huge);
+            let start = Instant::now();
+            while !host
+                .notes()
+                .iter()
+                .any(|n| matches!(n, ClipNote::RemoteTooLarge { .. }))
+            {
+                assert!(start.elapsed() < Duration::from_secs(5), "没有收到超限提示");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(ctrl
+                .notes()
+                .iter()
+                .any(|n| matches!(n, ClipNote::LocalTooLarge { .. })));
+            assert!(host
+                .notes()
+                .iter()
+                .any(|n| matches!(n, ClipNote::Received { .. })));
+            assert_eq!((files.requests(), files.connections()), (1, 1));
+            assert!(Arc::ptr_eq(&first, &files.link().unwrap()));
+        },
+    )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn old_peer_or_disabled_permission_means_no_sync() {
-    // 被控端是不支持剪贴板的老版本（能力位里没有剪贴板），或者被控端关掉了剪贴板权限：
-    // 会话照常进行，剪贴板不同步。
-    // 第三种：双方都声明了能力，但被控端打不开系统剪贴板：拒绝剪贴板流，会话照常。
+async fn unavailable_or_unauthorized_clipboard_cannot_open_a_channel() {
+    // 未协商、权限关闭或系统不可用时，画面仍然可用，剪贴板不能触发文件连接。
     for (caps, allows, has) in [
         (Caps(0), true, true),
         (Caps::CLIPBOARD, false, true),
         (Caps::CLIPBOARD, true, false),
     ] {
-        session_with(caps, allows, has, |host, ctrl| async move {
+        session_with(caps, allows, has, |host, ctrl, files| async move {
             ctrl.copy(Clip::text("secret"));
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert_eq!(host.get(), None);
+            assert_eq!((files.requests(), files.connections()), (0, 0));
         })
         .await;
     }
@@ -196,7 +221,7 @@ async fn old_peer_or_disabled_permission_means_no_sync() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_write_does_not_stop_syncing() {
-    session_with(Caps::CLIPBOARD, true, true, |host, ctrl| async move {
+    session_with(Caps::CLIPBOARD, true, true, |host, ctrl, _| async move {
         // 被控端的剪贴板被别的程序占着：第一份内容重试后仍写不进去
         host.fail_next_writes(5);
         ctrl.copy(Clip::text("first"));
@@ -226,63 +251,53 @@ fn packed(files: &[(&str, usize)]) -> Clip {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn files_up_to_20_mb_are_copied_and_larger_ones_explained() {
-    session_with(
-        Caps::CLIPBOARD.with(Caps::CLIPBOARD_FILES),
-        true,
-        true,
-        |host, ctrl| async move {
-            // 一个文件夹（两个文件）加一个 5 MB 的文件
-            let files = packed(&[
-                ("报告/a.txt", 10),
-                ("报告/b.bin", 1000),
-                ("视频.mp4", 5 << 20),
-            ]);
-            ctrl.copy(files.clone());
-            let took = arrives(&host, &files).await;
-            assert!(took < Duration::from_secs(2), "5 MB 文件用了 {took:?}");
-            // 超过 20 MB：不发，两端都有提示
-            ctrl.copy_too_large(ClipKind::Files, 25 << 20);
-            let start = Instant::now();
-            while !host.notes().iter().any(|n| {
-                matches!(
-                    n,
-                    ClipNote::RemoteTooLarge {
-                        kind: ClipKind::Files,
-                        ..
-                    }
-                )
-            }) {
-                assert!(start.elapsed() < Duration::from_secs(5), "没有收到超限提示");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(ctrl.notes().iter().any(|n| matches!(
+async fn packed_files_cannot_bypass_demand_or_files_permission() {
+    // 即使系统适配器直接返回了一个内容完整的小文件包，也不能代替有效的路径清单及粘贴请求。
+    for caps in [
+        Caps::CLIPBOARD,
+        Caps::CLIPBOARD
+            .with(Caps::CLIPBOARD_FILES)
+            .with(Caps::CLIPBOARD_PULL),
+    ] {
+        session_with(caps, true, true, |host, ctrl, files| async move {
+            let before = Clip::text("normal");
+            ctrl.copy(before.clone());
+            arrives(&host, &before).await;
+            ctrl.copy(packed(&[("报告/a.txt", 10), ("报告/b.bin", 1000)]));
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(host.get(), Some(before));
+            assert!(!host.notes().iter().any(|n| matches!(
                 n,
-                ClipNote::LocalTooLarge {
+                ClipNote::Received {
                     kind: ClipKind::Files,
                     ..
-                }
+                } | ClipNote::Transfer(_)
             )));
-        },
-    )
-    .await;
+            let after = Clip::text("still works");
+            ctrl.copy(after.clone());
+            arrives(&host, &after).await;
+            assert_eq!((files.requests(), files.connections()), (1, 1));
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn files_are_not_sent_to_an_old_peer() {
-    // 被控端支持剪贴板但不支持文件（老版本）：不发文件，提示对方版本不支持；文字照常同步
-    session_with(Caps::CLIPBOARD, true, true, |host, ctrl| async move {
-        ctrl.copy(packed(&[("a.txt", 3)]));
-        let start = Instant::now();
-        while !ctrl.notes().contains(&ClipNote::FilesUnsupported) {
-            assert!(start.elapsed() < Duration::from_secs(5), "没有提示");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(host.get(), None);
-        let text = Clip::text("still works");
-        ctrl.copy(text.clone());
-        arrives(&host, &text).await;
-    })
+async fn host_can_wake_the_channel_on_first_copy() {
+    session_with(
+        Caps::CLIPBOARD,
+        true,
+        true,
+        |host, ctrl, files| async move {
+            let first = Clip::text("host first");
+            host.copy(first.clone());
+            arrives(&ctrl, &first).await;
+            let response = Clip::text("reply");
+            ctrl.copy(response.clone());
+            arrives(&host, &response).await;
+            assert_eq!((files.requests(), files.connections()), (1, 1));
+        },
+    )
     .await;
 }
 
@@ -290,7 +305,7 @@ async fn files_are_not_sent_to_an_old_peer() {
 async fn identical_content_on_both_sides_is_not_rewritten() {
     // 另一个远程软件（例如 ToDesk）也在同步剪贴板：两边几乎同时有了同样的内容。
     // 各自收到对方发来的同一份内容时不再写一遍（原来会来回覆盖）。
-    session_with(Caps::CLIPBOARD, true, true, |host, ctrl| async move {
+    session_with(Caps::CLIPBOARD, true, true, |host, ctrl, _| async move {
         let same = Clip::text("同一段文字");
         host.copy(same.clone());
         ctrl.copy(same.clone());
@@ -312,7 +327,7 @@ async fn identical_content_on_both_sides_is_not_rewritten() {
 async fn a_large_copy_survives_writes_that_take_longer_than_a_poll() {
     // 15 MB 的图片：写一块要等对方读走（流量控制），比 100 ms 的轮询间隔长。
     // 原来写到一半被轮询打断后整块重写，流里的数据错位，剪贴板同步断掉（CI 上复现）。
-    session_with(Caps::CLIPBOARD, true, true, |host, ctrl| async move {
+    session_with(Caps::CLIPBOARD, true, true, |host, ctrl, _| async move {
         let big = Clip {
             kind: ClipKind::Png,
             data: (0..15u32 << 20)
@@ -335,8 +350,14 @@ async fn alternating_owners_can_copy_the_first_value_again() {
         Caps::CLIPBOARD.with(Caps::CLIPBOARD_FILES),
         true,
         true,
-        |host, ctrl| async move {
-            for value in [Clip::text("再次复制"), packed(&[("a.txt", 37)])] {
+        |host, ctrl, _| async move {
+            for value in [
+                Clip::text("再次复制"),
+                Clip {
+                    kind: ClipKind::Png,
+                    data: vec![2; 4096],
+                },
+            ] {
                 let other = Clip::text("中间内容");
                 host.copy(value.clone());
                 arrives(&ctrl, &value).await;
@@ -352,7 +373,7 @@ async fn alternating_owners_can_copy_the_first_value_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_remote_write_does_not_mark_a_later_local_copy_as_echo() {
-    session_with(Caps::CLIPBOARD, true, true, |host, ctrl| async move {
+    session_with(Caps::CLIPBOARD, true, true, |host, ctrl, _| async move {
         let value = Clip::text("可重试");
         host.fail_next_writes(5);
         ctrl.copy(value.clone());

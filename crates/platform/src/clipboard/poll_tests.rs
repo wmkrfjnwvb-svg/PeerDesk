@@ -5,9 +5,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use peerdesk_core::clipboard::unpack_files;
+use peerdesk_core::clipboard::{pack_files, PackedFile};
 use peerdesk_core::crypto::Policy;
-use peerdesk_net::clipsync::{self, SystemClipboard};
+use peerdesk_net::clipsync::{self, ClipNote, SystemClipboard};
 use peerdesk_net::side::SideGate;
 use peerdesk_net::stream::{read_kind, write_kind, StreamKind};
 use peerdesk_net::{Identity, Node};
@@ -146,24 +146,20 @@ fn reader_prioritizes_files_over_text_and_image() {
     let clip = PollClipboard::new(Board {
         text: Some("附带文件名".into()),
         image: Some((1, 1, vec![0; 4])),
-        files: vec![file],
+        files: vec![file.clone()],
     });
-    let Some(Copied::Clip(content)) = clip.read() else {
-        panic!("应读出文件")
-    };
-    assert_eq!(content.kind, ClipKind::Files);
-    let files = unpack_files(&content.data).unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files.first().unwrap().data, b"file payload");
+    assert_eq!(clip.read(), None, "普通读取不能隐式读取文件或附带文字");
+    assert_eq!(clip.sample(), Sample::Paths(vec![file]));
 }
 
-/// 模拟系统端：格式读取、变化检测、真实临时文件打包/解包均走生产逻辑。
+/// 模拟系统端的格式选择、变化检测和文字图片读写。独立文件会话另见 virtual_paste。
 #[derive(Debug)]
 struct SimClipboard {
     poll: PollClipboard<Board>,
     received: Mutex<Option<Clip>>,
     occupied: std::sync::atomic::AtomicBool,
     sampled: std::sync::atomic::AtomicBool,
+    unsupported: tokio::sync::Notify,
     dir: TempDir,
 }
 
@@ -174,6 +170,7 @@ impl SimClipboard {
             received: Mutex::new(None),
             occupied: std::sync::atomic::AtomicBool::new(false),
             sampled: std::sync::atomic::AtomicBool::new(false),
+            unsupported: tokio::sync::Notify::new(),
             dir: TempDir::new(tag),
         }
     }
@@ -205,18 +202,24 @@ impl SystemClipboard for SimClipboard {
         self.poll.read()
     }
 
-    fn sample(&self, defer_files: bool) -> Sample {
+    fn sample(&self) -> Sample {
         if self
             .occupied
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             return Sample::Occupied;
         }
-        self.poll.sample(defer_files)
+        self.poll.sample()
+    }
+
+    fn note(&self, note: ClipNote) {
+        if note == ClipNote::FilesUnsupported {
+            self.unsupported.notify_one();
+        }
     }
 
     fn write(&self, content: &Clip) -> Result<u64, String> {
-        let prepare = || Content::decode(content, || self.dir.0.clone());
+        let prepare = || Content::decode(content);
         let version = self.poll.write(prepare, |board, value| {
             *board = Board::default();
             match value {
@@ -224,13 +227,32 @@ impl SystemClipboard for SimClipboard {
                 Content::Image(image) => {
                     board.image = Some((image.width, image.height, image.bytes.into_owned()))
                 }
-                Content::Files(paths) => board.files = paths,
+                Content::Files(_) => panic!("不应写入整包文件"),
             }
             Ok(())
         })?;
         *self.received.lock().unwrap() = Some(content.clone());
         Ok(version)
     }
+}
+
+#[test]
+fn even_a_well_formed_file_package_cannot_be_written_as_clipboard_content() {
+    let board = SimClipboard::new("reject-files");
+    board.copy_text("保留本地文字");
+    let before = board.change_count();
+    let package = Clip {
+        kind: ClipKind::Files,
+        data: pack_files(&[PackedFile {
+            path: "folder/report.txt".into(),
+            data: b"file payload".to_vec(),
+        }])
+        .unwrap(),
+    };
+    assert!(board.write(&package).is_err());
+    assert_eq!(board.change_count(), before);
+    assert_eq!(board.read(), Some(Copied::Clip(Clip::text("保留本地文字"))));
+    assert!(board.received.lock().unwrap().is_none());
 }
 
 #[test]
@@ -310,7 +332,7 @@ async fn receives(clip: &SimClipboard, want: &Clip, limit: Duration) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn simulated_systems_sync_text_and_files_both_ways_over_quic() {
+async fn text_and_images_sync_both_ways_without_allowing_file_push_over_quic() {
     let any: SocketAddr = ([127, 0, 0, 1], 0).into();
     let policy = Policy::recommended();
     let (host_id, ctrl_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
@@ -333,13 +355,13 @@ async fn simulated_systems_sync_text_and_files_both_ways_over_quic() {
     let ctrl = Arc::new(SimClipboard::new("desktop"));
     assert_eq!(host.read(), None, "Linux 端以空剪贴板启动");
     assert_eq!(ctrl.read(), None, "控制端以空剪贴板启动");
-    let linux_empty_count = host.change_count();
+    let linux_empty_count = host.poll.change_count();
     let host_task = tokio::spawn(clipsync::run(
         host_send,
         host_recv,
         host.clone(),
         peerdesk_core::clipboard::Limits::DEFAULT,
-        true,
+        false,
         SideGate::new(host_link.clone(), None),
     ));
     let ctrl_task = tokio::spawn(clipsync::run(
@@ -347,7 +369,7 @@ async fn simulated_systems_sync_text_and_files_both_ways_over_quic() {
         ctrl_recv,
         ctrl.clone(),
         peerdesk_core::clipboard::Limits::DEFAULT,
-        true,
+        false,
         SideGate::new(ctrl_link.clone(), None),
     ));
     let setup = Instant::now();
@@ -406,23 +428,27 @@ async fn simulated_systems_sync_text_and_files_both_ways_over_quic() {
         assert_eq!(target.poll.board().image.as_ref().unwrap().2, rgba);
     }
 
-    // 仅文件格式没有附带文字或图片，变化检测与文件打包都走生产读取端。
-    ctrl.copy_file(ctrl.dir.file("来源A.txt", b"desktop file bytes"));
-    let Some(Copied::Clip(to_host)) = ctrl.read() else {
-        panic!("应读出控制端文件")
-    };
-    receives(&host, &to_host, Duration::from_secs(2)).await;
-    host.copy_file(host.dir.file("来源B.txt", b"linux file bytes"));
-    let Some(Copied::Clip(to_ctrl)) = host.read() else {
-        panic!("应读出被控端文件")
-    };
-    receives(&ctrl, &to_ctrl, Duration::from_secs(2)).await;
-    // 再复制一个不同文件，没有文字变化可帮助检测。
-    host.copy_file(host.dir.file("来源C.txt", b"changed file selection"));
-    let Some(Copied::Clip(latest)) = host.read() else {
-        panic!("应读出新文件")
-    };
-    receives(&ctrl, &latest, Duration::from_secs(2)).await;
+    // 本条流只允许文字和图片。两端必须识别文件格式，不能为了降级而打包文件或同步附带文字。
+    for (source, target, name) in [
+        (&ctrl, &host, "来源A.txt"),
+        (&host, &ctrl, "来源B.txt"),
+        (&host, &ctrl, "来源C.txt"),
+    ] {
+        let previous = target.change_count();
+        source.copy_file(source.dir.file(name, b"file payload"));
+        tokio::time::timeout(Duration::from_secs(2), source.unsupported.notified())
+            .await
+            .unwrap();
+        assert_eq!(source.read(), None);
+        assert_eq!(target.change_count(), previous);
+    }
+    host.copy_text("文件被拒绝后仍可继续复制");
+    receives(
+        &ctrl,
+        &Clip::text("文件被拒绝后仍可继续复制"),
+        Duration::from_millis(300),
+    )
+    .await;
 
     host_task.abort();
     ctrl_task.abort();
@@ -482,22 +508,27 @@ fn image_reader_rejects_dimensions_outside_the_wire_format() {
 }
 
 #[test]
-fn file_reader_reports_the_size_limit_without_reading_the_whole_file() {
-    let dir = TempDir::new("limit");
+fn large_missing_and_nested_files_are_only_sampled_as_paths() {
+    let dir = TempDir::new("metadata");
     let path = dir.file("大文件.bin", b"");
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(FILES_LIMIT + 1).unwrap();
+    file.set_len(20 * 1024 * 1024 + 1).unwrap();
+    let folder = dir.0.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("nested.txt"), b"nested").unwrap();
+    let paths = vec![path, folder, dir.0.join("missing.txt")];
     let clip = PollClipboard::new(Board {
-        files: vec![path],
+        files: paths.clone(),
         ..Board::default()
     });
-    assert_eq!(
-        clip.read(),
-        Some(Copied::TooLarge {
-            kind: ClipKind::Files,
-            size: FILES_LIMIT + 1,
-        })
-    );
+    let version = clip.change_count();
+    assert_eq!(clip.read(), None);
+    assert_eq!(clip.sample(), Sample::Paths(paths.clone()));
+    file.set_len(0).unwrap();
+    std::fs::remove_file(dir.0.join("folder/nested.txt")).unwrap();
+    assert_eq!(clip.change_count(), version);
+    assert_eq!(clip.read(), None);
+    assert_eq!(clip.sample(), Sample::Paths(paths));
 }
 
 #[test]
@@ -554,11 +585,11 @@ fn busy_is_not_empty_and_file_selection_never_opens_the_file() {
         }
     }
     let busy = PollClipboard::new(Busy);
-    assert_eq!(busy.sample(true), Sample::Occupied);
+    assert_eq!(busy.sample(), Sample::Occupied);
     assert_eq!(busy.change_count(), 0);
     let empty = PollClipboard::new(Board::default());
-    assert_eq!(empty.sample(true), Sample::Read(None));
+    assert_eq!(empty.sample(), Sample::Read(None));
     let paths = vec![PathBuf::from("not-on-disk")];
     empty.board().files = paths.clone();
-    assert_eq!(empty.sample(true), Sample::Paths(paths));
+    assert_eq!(empty.sample(), Sample::Paths(paths));
 }

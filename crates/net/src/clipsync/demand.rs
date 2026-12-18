@@ -1,15 +1,13 @@
 //! 文件复制与粘贴是两个动作。只有系统提供器发来的 Pull 才能建立接收目录、消费内容。
 use super::offer::{Destination, Pull};
 use super::transfer::{Direction, Paths};
-use super::{blocking, ClipNote, Copied, FileOffer, FileTransfer, SystemClipboard};
+use super::{blocking, ClipNote, FileOffer, FileTransfer, SystemClipboard};
 use crate::{Link, NetError};
-use peerdesk_core::clipboard::{Clip, ClipKind, ClipMsg, FileAction, Sender};
+use peerdesk_core::clipboard::{ClipMsg, FileAction, Sender};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-
-const SHOW_PROGRESS: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum Side {
@@ -26,7 +24,6 @@ struct Waiting {
     pull: Pull,
     _destination: Destination,
     dir: PathBuf,
-    names: Vec<String>,
 }
 struct Bulk {
     id: u32,
@@ -47,7 +44,7 @@ pub(super) struct Demand {
     pub pulls: mpsc::Receiver<Pull>,
     queue: VecDeque<ClipMsg>,
     bulk: Option<Bulk>,
-    inline: Option<(bool, FileTransfer)>,
+    receipt: Option<(u32, FileTransfer)>,
 }
 
 impl Demand {
@@ -65,7 +62,7 @@ impl Demand {
             pulls,
             queue: VecDeque::new(),
             bulk: None,
-            inline: None,
+            receipt: None,
         }
     }
     pub const fn enabled(&self) -> bool {
@@ -95,8 +92,9 @@ impl Demand {
         self.remote = None;
         if let Some(bulk) = self.bulk.take() {
             bulk.task.cancel();
+            bulk.result.abort();
         }
-        if let Some((_, task)) = self.inline.take() {
+        if let Some((_, task)) = self.receipt.take() {
             task.cancel();
         }
     }
@@ -156,7 +154,6 @@ impl Demand {
             _destination: Destination::register(&dir, &pull.activity),
             pull,
             dir,
-            names: Vec::new(),
         });
         self.send(FileAction::Fetch { id, destination })
     }
@@ -176,10 +173,10 @@ impl Demand {
                     return self.send(FileAction::Stop { id });
                 }
                 self.changed(*seen, Vec::new(), sender)?;
-                let offer = FileOffer::new(id, count, self.requests.clone());
+                let offer = FileOffer::new(id, count, self.requests.clone()).bind(&self.clipboard);
                 let native = offer.clone();
                 match blocking(&self.clipboard, move |c| {
-                    native.publish(|item| c.publish(item).map(|()| c.change_count()))
+                    native.publish(|item| c.publish(item))
                 })
                 .await?
                 {
@@ -194,10 +191,10 @@ impl Demand {
                     }
                 }
             }
-            FileAction::Fetch { id, destination } => self.serve(id, destination, sender).await?,
+            FileAction::Fetch { id, destination } => self.serve(id, destination).await?,
             FileAction::Receipt { id, ok } => {
                 if self.source.as_ref().is_some_and(|s| s.id == id) {
-                    if let Some((_, t)) = self.inline.take_if(|(sending, _)| *sending) {
+                    if let Some((_, t)) = self.receipt.take_if(|(expected, _)| *expected == id) {
                         t.finish(if ok {
                             Ok(())
                         } else {
@@ -215,14 +212,6 @@ impl Demand {
             FileAction::Withdraw { id } => {
                 if self.remote.is_some_and(|p| p.0 == id) {
                     self.expire();
-                }
-            }
-            FileAction::Inline { id, names } => {
-                if let Some(wait) = self.pending.as_mut().filter(|p| p.pull.id == id) {
-                    if self.remote.map(|r| usize::from(r.1)) != Some(names.len()) {
-                        return Err(NetError::Protocol("粘贴文件清单不一致"));
-                    }
-                    wait.names = names;
                 }
             }
             FileAction::Download { id, paths } => {
@@ -262,73 +251,35 @@ impl Demand {
             Err("文件未全部送达".into())
         }
     }
-    async fn serve(
-        &mut self,
-        id: u32,
-        destination: String,
-        sender: &mut Sender,
-    ) -> Result<(), NetError> {
+    async fn serve(&mut self, id: u32, destination: String) -> Result<(), NetError> {
         let Some(local) = self.source.as_ref().filter(|s| s.id == id) else {
             return self.send(FileAction::Withdraw { id });
         };
-        if self.bulk.is_some() || self.inline.is_some() {
+        if self.bulk.is_some() || self.receipt.is_some() {
             return Ok(());
         }
         let version = local.version;
         let paths = local.paths.clone();
-        let names: Vec<String> = paths
-            .iter()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .collect();
-        let read = blocking(&self.clipboard, move |c| {
-            if c.change_count() != version || c.file_paths() != paths {
-                return None;
-            }
-            let result = c.read_files(&paths);
-            (c.change_count() == version).then_some(result).flatten()
+        // 发布时没有路径或内容。只有同一代的 Fetch 能触发本地扫描。
+        let verified = blocking(&self.clipboard, move |c| {
+            c.change_count() == version
+                && c.file_paths() == paths
+                && c.validate_files(&paths)
+                && c.change_count() == version
         })
         .await?;
-        match read {
-            Some(Copied::Clip(clip)) if clip.kind == ClipKind::Files => {
-                let size = u64::try_from(clip.data.len()).unwrap_or(u64::MAX);
-                sender.discard();
-                if sender.offer(&clip) != peerdesk_core::clipboard::Offered::Sending {
-                    sender.discard();
-                    return self.send(FileAction::Withdraw { id });
+        let Some(paths) = split_paths(&local.paths).filter(|_| verified) else {
+            return self.send(FileAction::Withdraw { id });
+        };
+        match self.side {
+            Some(Side::Host { files: true }) if destination.is_empty() => {
+                if self.send(FileAction::Download { id, paths }).is_err() {
+                    self.send(FileAction::Withdraw { id })?;
                 }
-                if self
-                    .send(FileAction::Inline {
-                        id,
-                        names: names.clone(),
-                    })
-                    .is_err()
-                {
-                    sender.discard();
-                    return self.send(FileAction::Withdraw { id });
-                }
-                self.show_inline(true, names, size);
                 Ok(())
             }
-            Some(Copied::TooLarge {
-                kind: ClipKind::Files,
-                ..
-            }) => {
-                let Some(paths) = split_paths(&local.paths) else {
-                    return self.send(FileAction::Withdraw { id });
-                };
-                match self.side {
-                    Some(Side::Host { .. }) if destination.is_empty() => {
-                        let action = FileAction::Download { id, paths };
-                        if self.send(action).is_err() {
-                            self.send(FileAction::Withdraw { id })?;
-                        }
-                        Ok(())
-                    }
-                    Some(Side::Controller(_)) if !destination.is_empty() => {
-                        self.start_bulk(id, Direction::Send(paths, destination))
-                    }
-                    _ => self.send(FileAction::Withdraw { id }),
-                }
+            Some(Side::Controller(_)) if !destination.is_empty() => {
+                self.start_bulk(id, Direction::Send(paths, destination))
             }
             _ => self.send(FileAction::Withdraw { id }),
         }
@@ -342,7 +293,7 @@ impl Demand {
         }
         let upload = matches!(direction, Direction::Send(..));
         let (Direction::Receive(paths, _) | Direction::Send(paths, _)) = &direction;
-        let task = FileTransfer::new(paths.iter().map(|p| p.1.clone()).collect(), true, 0);
+        let task = FileTransfer::new(paths.iter().map(|p| p.1.clone()).collect());
         self.clipboard.note(ClipNote::Transfer(task.clone()));
         let worker = task.clone();
         let peer = Arc::clone(peer);
@@ -356,26 +307,27 @@ impl Demand {
         Ok(())
     }
 
-    pub async fn tick(&mut self, sender: &mut Sender) -> Result<(), NetError> {
+    pub async fn tick(&mut self) -> Result<(), NetError> {
         if let Some(wait) = self.pending.as_ref().filter(|w| w.pull.activity.expired()) {
             self.send(FileAction::Stop { id: wait.pull.id })?;
             self.expire();
         }
-        if let Some((sending, _)) = self.inline.take_if(|(_, t)| t.cancelled()) {
-            if sending {
-                sender.discard();
-                if let Some(s) = &self.source {
-                    self.send(FileAction::Withdraw { id: s.id })?;
-                }
-            } else if let Some(wait) = &self.pending {
-                self.send(FileAction::Stop { id: wait.pull.id })?;
+        if let Some((id, _)) = self.receipt.take_if(|(_, t)| t.cancelled()) {
+            self.send(FileAction::Withdraw { id })?;
+        }
+        if let Some(b) = self.bulk.take_if(|b| b.task.cancelled()) {
+            b.result.abort();
+            if b.upload {
+                self.send(FileAction::Withdraw { id: b.id })?;
+            } else {
+                self.send(FileAction::Stop { id: b.id })?;
                 self.finish(Err("已取消".into()));
             }
         }
         if let Some(mut b) = self.bulk.take_if(|b| b.result.is_finished()) {
             let result = (&mut b.result).await.unwrap_or_else(|e| Err(e.to_string()));
             if b.upload && result.is_ok() {
-                self.inline = Some((true, b.task.clone()));
+                self.receipt = Some((b.id, b.task.clone()));
             } else if b.upload || result.is_err() {
                 b.task.finish(result.clone());
             }
@@ -394,63 +346,6 @@ impl Demand {
                     Err("文件未全部送达".into())
                 });
             }
-        }
-        Ok(())
-    }
-    fn show_inline(&mut self, sending: bool, names: Vec<String>, size: u64) {
-        if size >= SHOW_PROGRESS && matches!(self.side, Some(Side::Controller(_))) {
-            let task = FileTransfer::inline(names, size);
-            self.clipboard.note(ClipNote::Transfer(task.clone()));
-            self.inline = Some((sending, task));
-        }
-    }
-    pub fn observe(&mut self, msg: &ClipMsg, sending: bool) {
-        if !sending && self.pending.as_ref().is_some_and(|w| !w.names.is_empty()) {
-            if matches!(msg, ClipMsg::Chunk { data, .. } if !data.is_empty()) {
-                if let Some(wait) = &self.pending {
-                    wait.pull.activity.progress(std::time::Instant::now());
-                }
-            }
-            if let ClipMsg::Offer {
-                kind: ClipKind::Files,
-                size,
-                ..
-            } = msg
-            {
-                if let Some(wait) = &self.pending {
-                    self.show_inline(false, wait.names.clone(), *size);
-                }
-            }
-        }
-        if let Some((_, t)) = self.inline.as_ref().filter(|(s, _)| *s == sending) {
-            if let ClipMsg::Chunk { data, .. } = msg {
-                t.advance(u64::try_from(data.len()).unwrap_or(0));
-            }
-        }
-    }
-    pub async fn materialize(&mut self, clip: Clip) -> Result<(), NetError> {
-        if let Some(wait) = self.pending.as_ref().filter(|w| !w.names.is_empty()) {
-            let id = wait.pull.id;
-            let dir = wait.dir.clone();
-            let result = if self
-                .inline
-                .as_ref()
-                .is_some_and(|(_, task)| task.cancelled())
-            {
-                Err("已取消".into())
-            } else {
-                blocking(&self.clipboard, move |c| c.materialize(&clip, &dir))
-                    .await?
-                    .and_then(|paths| self.verify_count(paths))
-            };
-            self.send(FileAction::Receipt {
-                id,
-                ok: result.is_ok(),
-            })?;
-            if let Some((_, task)) = self.inline.take() {
-                task.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
-            }
-            self.finish(result);
         }
         Ok(())
     }

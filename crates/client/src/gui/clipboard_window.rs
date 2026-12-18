@@ -56,11 +56,7 @@ impl PasteWindow {
     /// 返回是否保留窗口。完成后自动收起，失败时让用户读完原因再关。
     pub fn show(&mut self, ctx: &Context, s: &Strings, peer: &str) -> bool {
         let result = self.task.result();
-        let state = Phase::resolve(
-            self.task.cancelled(),
-            result.as_ref(),
-            self.task.needs_link(),
-        );
+        let state = Phase::resolve(self.task.cancelled(), result.as_ref());
         if state.auto_closes()
             && self.finished.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(900)
         {
@@ -85,7 +81,6 @@ impl PasteWindow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase<'a> {
-    Connecting,
     Running,
     Failed(&'a str),
     Done,
@@ -93,20 +88,19 @@ enum Phase<'a> {
 }
 
 impl<'a> Phase<'a> {
-    fn resolve(cancelled: bool, result: Option<&'a Result<(), String>>, waiting: bool) -> Self {
+    fn resolve(cancelled: bool, result: Option<&'a Result<(), String>>) -> Self {
         if cancelled {
             return Self::Cancelled;
         }
         match result {
             Some(Err(message)) => Self::Failed(message),
             Some(Ok(())) => Self::Done,
-            None if waiting => Self::Connecting,
             None => Self::Running,
         }
     }
 
     fn active(self) -> bool {
-        matches!(self, Self::Connecting | Self::Running)
+        matches!(self, Self::Running)
     }
     fn auto_closes(self) -> bool {
         matches!(self, Self::Done | Self::Cancelled)
@@ -117,7 +111,6 @@ impl<'a> Phase<'a> {
             Self::Done => (p.direct, icon::CHECK_CIRCLE, s.xfer_done),
             Self::Failed(_) => (p.problem, icon::WARNING, s.xfer_state_failed),
             Self::Cancelled => (p.idle, icon::X_CIRCLE, s.xfer_cancelled),
-            Self::Connecting => (p.accent, icon::PLUG, s.xfer_state_waiting),
             Self::Running => (p.accent, icon::ARROWS_LEFT_RIGHT, s.xfer_state_running),
         }
     }
@@ -239,16 +232,12 @@ impl TransferView<'_> {
     fn details(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
         let title = transfer_title(self.names, s);
         ui.add(egui::Label::new(text(&title, font::BODY, Weight::Medium)).truncate())
-            .on_hover_text(title);
+            .on_hover_text(format!("{} · {title}", self.peer));
         if let Phase::Failed(message) = self.state {
             let _ = ui.add(
                 egui::Label::new(text(message, font::SMALL, Weight::Regular).color(p.problem.text))
                     .wrap(),
             );
-            return;
-        }
-        if self.state == Phase::Connecting {
-            let _ = theme::muted(ui, p, &s.xfer_connecting.replace("{name}", self.peer));
             return;
         }
         let (done, total) = self.bytes;
@@ -298,17 +287,13 @@ mod tests {
     #[test]
     fn paste_stays_visible_until_acknowledged_and_failures_stay_open() {
         let failure = Err("write failed".to_owned());
-        assert_eq!(Phase::resolve(false, None, true), Phase::Connecting);
-        assert_eq!(Phase::resolve(false, None, false), Phase::Running);
+        assert_eq!(Phase::resolve(false, None), Phase::Running);
         assert_eq!(
-            Phase::resolve(false, Some(&failure), false),
+            Phase::resolve(false, Some(&failure)),
             Phase::Failed("write failed")
         );
-        assert_eq!(
-            Phase::resolve(true, Some(&failure), false),
-            Phase::Cancelled
-        );
-        assert_eq!(Phase::resolve(false, Some(&Ok(())), false), Phase::Done);
+        assert_eq!(Phase::resolve(true, Some(&failure)), Phase::Cancelled);
+        assert_eq!(Phase::resolve(false, Some(&Ok(()))), Phase::Done);
         assert!(!Phase::Failed("disk").auto_closes());
         assert!(!Phase::Running.auto_closes());
         assert!(Phase::Done.auto_closes());
@@ -321,7 +306,6 @@ mod tests {
         let _ = theme::install(&ctx);
         let names = vec!["file".repeat(80); 1500];
         for state in [
-            Phase::Connecting,
             Phase::Running,
             Phase::Failed("disk"),
             Phase::Cancelled,
@@ -412,7 +396,7 @@ mod tests {
         for s in [&ZH, &crate::gui::i18n::EN] {
             let ctx = Context::default();
             let _ = theme::install(&ctx);
-            let task = FileTransfer::inline(vec!["a".into(), "b".into()], 1024);
+            let task = FileTransfer::new(vec!["a".into(), "b".into()]);
             let mut window = PasteWindow::new(task.clone());
             assert!(!window.expanded);
             assert!(click(&mut window, &ctx, s, s.xfer_expand));
@@ -431,7 +415,7 @@ mod tests {
     fn cancelled_single_file_closes_after_the_confirmation_interval() {
         let ctx = Context::default();
         let _ = theme::install(&ctx);
-        let task = FileTransfer::inline(vec!["only".into()], 22);
+        let task = FileTransfer::new(vec!["only".into()]);
         let mut window = PasteWindow::new(task.clone());
         assert!(draw(&mut window, &ctx, &ZH, vec![]).1);
         assert!(window.finished.is_none());

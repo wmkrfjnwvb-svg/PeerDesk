@@ -1,16 +1,15 @@
-//! 在会话里同步剪贴板：一条专用的可靠流，双向复用（协议见 `peerdesk_core::clipboard`）。
-//!
-//! 只有握手协商出 [`peerdesk_core::proto::Caps::CLIPBOARD`] 才开启：控制端打开这条流，被控端接受。
-
+//! 剪贴板绑定到已认证的画面，内容只在该设备的文件会话上交换。
+pub(crate) mod channel;
+pub use channel::ClipboardChannel;
 mod demand;
 mod offer;
 mod selection;
-pub use selection::requested_files;
+pub use selection::validate_files;
 mod transfer;
 pub(crate) use demand::Side;
 pub(crate) use offer::destination_activity;
 pub use offer::FileOffer;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 pub use transfer::FileTransfer;
@@ -29,7 +28,9 @@ pub const POLL: Duration = Duration::from_millis(100);
 /// 给界面看的剪贴板事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipNote {
-    /// 已收到实际文件粘贴请求，显示进度并在需要时取得文件连接。
+    /// 请求可复用的文件会话。仅处理连接，不启动文件操作。
+    Channel(ClipboardChannel),
+    /// 实际粘贴任务，显示进度或取消。
     Transfer(FileTransfer),
     /// 本机复制的内容太大，没有同步过去。
     LocalTooLarge {
@@ -45,7 +46,9 @@ pub enum ClipNote {
         /// 大小（字节）。
         size: u64,
     },
-    /// 本机复制了文件，但对方的版本不支持复制文件。
+    /// 首次复制时文件连接不可用。不得改走画面连接重发。
+    ChannelFailed,
+    /// 此会话未授权或不能提供文件粘贴。
     FilesUnsupported,
     /// 收到对方的内容，已写进本机剪贴板。
     Received {
@@ -61,7 +64,7 @@ pub enum ClipNote {
 pub enum Copied {
     /// 内容。
     Clip(Clip),
-    /// 太大（例如复制了超过 20 MB 的文件），没有读出内容，只有大小。
+    /// 太大，没有读出内容，只有大小。
     TooLarge {
         /// 种类。
         kind: ClipKind,
@@ -83,35 +86,33 @@ pub enum Sample {
 
 /// 本机剪贴板。真实实现在平台层；测试用 [`MemClipboard`]（测试不碰开发者电脑的剪贴板）。
 pub trait SystemClipboard: Send + Sync {
+    /// 会话权限代次。仅观看期间返回 None，恢复后也不能使用旧代提供器或已缓存的文件。
+    fn access_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
     /// 剪贴板的变化计数：内容一变就不同。
     fn change_count(&self) -> u64;
-    /// 读当前内容（文件、文本或图片）；空的、读不了或是别的格式时为 `None`。
+    /// 读当前文本或图片；空的、读不了或是别的格式时为 `None`。
     fn read(&self) -> Option<Copied>;
     /// 只读本机复制的路径，不扫描目录或读取文件。
     fn file_paths(&self) -> Vec<PathBuf> {
         Vec::new()
     }
     /// 读取一次变化。系统实现可以在同一次采样中区分占用、文件路径和普通数据。
-    fn sample(&self, defer_files: bool) -> Sample {
-        if defer_files {
-            let paths = self.file_paths();
-            if !paths.is_empty() {
-                return Sample::Paths(paths);
-            }
+    fn sample(&self) -> Sample {
+        let paths = self.file_paths();
+        if !paths.is_empty() {
+            return Sample::Paths(paths);
         }
         Sample::Read(self.read())
     }
-    /// 实际粘贴时只读取已经核对过的文件清单。
-    fn read_files(&self, paths: &[PathBuf]) -> Option<Copied> {
-        requested_files(paths)
+    /// 真正取数前再次核对清单，不读取文件正文。
+    fn validate_files(&self, paths: &[PathBuf]) -> bool {
+        validate_files(paths)
     }
-    /// 把文件格式注册给系统。系统不会在这里读取内容。
-    fn publish(&self, _offer: FileOffer) -> Result<(), String> {
+    /// 返回本次登记时取得的版本。不得重新查询后来的本地复制。
+    fn publish(&self, _offer: FileOffer) -> Result<u64, String> {
         Err("没有文件提供器".into())
-    }
-    /// 小文件写进私有暂存目录，不能再次写入系统剪贴板。
-    fn materialize(&self, _clip: &Clip, _dir: &Path) -> Result<Vec<PathBuf>, String> {
-        Err("无法暂存文件".into())
     }
     /// 成功时返回这次写入对应的变化计数。返回前用户就可能再次复制，
     /// 同步线程不能再另读一次计数，把用户的新内容误认为已经处理。
@@ -155,7 +156,7 @@ impl MemClipboard {
         s.0
     }
 
-    /// 模拟用户复制了太大的内容（例如超过 20 MB 的文件）。
+    /// 模拟用户复制了太大的内容。
     pub fn copy_too_large(&self, kind: ClipKind, size: u64) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.0 = s.0.wrapping_add(1);
@@ -230,7 +231,9 @@ pub async fn run(
     files: bool,
     gate: SideGate,
 ) -> Result<(), NetError> {
-    negotiated(send, recv, clipboard, limits, files, gate, None).await
+    let baseline = blocking(&clipboard, |c| c.change_count()).await?;
+    let side = files.then_some(Side::Host { files });
+    negotiated(send, recv, clipboard, limits, gate, side, baseline).await
 }
 
 pub(crate) async fn negotiated(
@@ -238,15 +241,14 @@ pub(crate) async fn negotiated(
     mut recv: RecvStream,
     clipboard: Arc<dyn SystemClipboard>,
     limits: Limits,
-    files: bool,
     mut gate: SideGate,
     side: Option<Side>,
+    mut seen: u64,
 ) -> Result<(), NetError> {
     let mut demand = demand::Demand::new(side, Arc::clone(&clipboard));
     let mut sender = Sender::new(limits);
     let mut receiver = Receiver::new(limits);
     let mut deframer = Deframer::default();
-    let mut seen = blocking(&clipboard, |c| c.change_count()).await?;
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buf = vec![0u8; 64 * 1024];
@@ -257,9 +259,8 @@ pub(crate) async fn negotiated(
     let mut transfer: Option<(std::time::Instant, u64)> = None;
     loop {
         if outgoing.is_none() {
-            demand.tick(&mut sender).await?;
+            demand.tick().await?;
             outgoing = demand.next_msg().or_else(||sender.next_msg()).map(|msg| {
-                demand.observe(&msg,true);
                 match &msg {
                     ClipMsg::Offer { size, .. } => transfer = Some((std::time::Instant::now(), *size)),
                     ClipMsg::Done { .. } => {
@@ -290,11 +291,10 @@ pub(crate) async fn negotiated(
                         demand.control(bytes, &mut sender, &mut seen).await?;
                         continue;
                     }
-                    demand.observe(&msg,false);
+                    if matches!(msg, ClipMsg::Offer {kind: ClipKind::Files,..} | ClipMsg::TooLarge {kind: ClipKind::Files,..}) {
+                        return Err(NetError::Protocol("剪贴板不接受推送文件包"));
+                    }
                     match receiver.on_msg(msg)? {
-                        Some(Received::Clip(clip)) if demand.enabled() && clip.kind == ClipKind::Files => {
-                            demand.materialize(clip).await?;
-                        }
                         Some(Received::Clip(clip)) => {
                             let (kind, size) = (clip.kind, len64(&clip));
                             // 和本机剪贴板现在的内容比一下（对方的内容可能比本机这边的轮询先到）
@@ -304,7 +304,10 @@ pub(crate) async fn negotiated(
                                 demand.changed(seen, Vec::new(), &mut sender)?;
                                 None
                             } else {
-                                blocking(&clipboard, |c| c.read()).await?
+                                blocking(&clipboard, |c| match c.sample() {
+                                    Sample::Read(clip) => clip,
+                                    Sample::Occupied | Sample::Paths(_) => None,
+                                }).await?
                             };
                             let same_now = matches!(&current, Some(Copied::Clip(c)) if c.hash() == hash);
                             if same_now {
@@ -345,11 +348,15 @@ pub(crate) async fn negotiated(
                 if count != seen {
                     let started = std::time::Instant::now();
                     let deferred = demand.enabled();
-                    let sample = blocking(&clipboard, move |c| c.sample(deferred)).await?;
+                    let sample = blocking(&clipboard, |c| c.sample()).await?;
                     let copied = match sample {
                         Sample::Occupied => continue,
                         Sample::Paths(paths) => {
-                            demand.changed(count, paths, &mut sender)?;
+                            if deferred {
+                                demand.changed(count, paths, &mut sender)?;
+                            } else {
+                                clipboard.note(ClipNote::FilesUnsupported);
+                            }
                             seen = count;
                             continue;
                         }
@@ -361,18 +368,14 @@ pub(crate) async fn negotiated(
                     }
                     match copied {
                         None => {}
-                        Some(Copied::TooLarge { kind:ClipKind::Files,.. } | Copied::Clip(Clip {kind:ClipKind::Files,..})) if demand.enabled() => {
-                            // 格式查询与读取之间剪贴板变成文件，下一次轮询重新取这一代。
-                            seen=count.wrapping_sub(1);
+                        Some(Copied::TooLarge {kind:ClipKind::Files,..} | Copied::Clip(Clip {kind:ClipKind::Files,..})) => {
+                            // 无论大小，文件都只能由系统适配器返回路径清单，不能作为普通数据发送。
+                            clipboard.note(ClipNote::FilesUnsupported);
                         }
                         Some(Copied::TooLarge { kind, size }) => {
                             crate::note!(info, "剪贴板：本机复制的 {kind:?} {size} 字节超过上限，没有同步");
                             sender.announce_too_large(kind, size);
                             clipboard.note(ClipNote::LocalTooLarge { kind, size });
-                        }
-                        Some(Copied::Clip(clip)) if clip.kind == ClipKind::Files && !files => {
-                            crate::note!(info, "剪贴板：本机复制了文件，对方版本不支持复制文件");
-                            clipboard.note(ClipNote::FilesUnsupported);
                         }
                         Some(Copied::Clip(clip)) => {
                         let took = started.elapsed().as_millis();
@@ -484,18 +487,13 @@ mod tests {
     fn plain_clipboard_does_not_claim_support_for_virtual_files() {
         let (requests, mut pulls) = tokio::sync::mpsc::channel(1);
         let offer = FileOffer::new(2, 1, requests);
-        assert_eq!(Plain.sample(true), Sample::Read(None));
-        assert_eq!(Plain.read_files(&[]), None);
+        assert_eq!(Plain.sample(), Sample::Read(None));
         assert!(Plain.publish(offer).is_err());
         assert!(pulls.try_recv().is_err());
         let copied = Clip::text("unchanged");
-        assert!(Plain.materialize(&copied, Path::new("unused")).is_err());
         let memory = MemClipboard::default();
         memory.copy(copied.clone());
-        assert_eq!(
-            memory.sample(true),
-            Sample::Read(Some(Copied::Clip(copied)))
-        );
+        assert_eq!(memory.sample(), Sample::Read(Some(Copied::Clip(copied))));
     }
 
     #[derive(Default)]
@@ -510,7 +508,7 @@ mod tests {
             if self.clipboard.change_count() == 0 {
                 return 0;
             }
-            // 第一代由远端写入。第二代空白。第三代查询格式时正好切换到文件，
+            // 第一代由远端写入。第二代空白。第三代查询格式时剪贴板被占用，
             // 必须反复采样同一代，最后读到的文本与远端刚写入的内容一致。
             match self.samples.load(Ordering::Relaxed) {
                 0 => 2,
@@ -525,21 +523,13 @@ mod tests {
         fn write(&self, clip: &Clip) -> Result<u64, String> {
             self.clipboard.write(clip)
         }
-        fn sample(&self, defer: bool) -> Sample {
-            assert!(defer);
-            Sample::Read(match self.samples.fetch_add(1, Ordering::Relaxed) {
-                0 => None,
-                1 => Some(Copied::Clip(Clip {
-                    kind: ClipKind::Files,
-                    data: vec![1],
-                })),
-                2 => Some(Copied::TooLarge {
-                    kind: ClipKind::Files,
-                    size: 30_000_000,
-                }),
-                3 => self.clipboard.read(),
-                _ => Some(Copied::Clip(Clip::text("after"))),
-            })
+        fn sample(&self) -> Sample {
+            match self.samples.fetch_add(1, Ordering::Relaxed) {
+                0 => Sample::Read(None),
+                1 | 2 => Sample::Occupied,
+                3 => Sample::Read(self.clipboard.read()),
+                _ => Sample::Read(Some(Copied::Clip(Clip::text("after")))),
+            }
         }
     }
 
@@ -560,9 +550,9 @@ mod tests {
             incoming,
             clipboard.clone(),
             Limits::DEFAULT,
-            true,
             gate,
             Some(Side::Host { files: true }),
+            0,
         );
         let peer = async {
             let mut wire = Deframer::default();

@@ -450,29 +450,21 @@ pub async fn run(
         (hook.0)(Some(Arc::clone(&link)));
     }
 
-    // 剪贴板同步：由控制端打开专用的流。对方是不支持剪贴板的老版本时不开。
-    let clip_task = match opts
+    // 这里只建唤醒流。首次复制时再按需绑定同一设备的 FILES 会话。
+    // 画面任务被取消（切路、重连、窗口关闭）时同步撤销绑定，不能留下后台轮询器。
+    let mut clip_tasks = tokio::task::JoinSet::new();
+    if let Some(clipboard) = opts
         .clipboard
         .clone()
         .filter(|_| !view_only && caps.has(Caps::CLIPBOARD))
     {
-        Some(clipboard) => {
-            let (mut send, recv) = link.open_stream().await?;
-            write_kind(&mut send, StreamKind::Clipboard).await?;
-            Some(tokio::spawn(crate::clipsync::negotiated(
-                send,
-                recv,
-                clipboard.0,
-                peerdesk_core::clipboard::Limits::DEFAULT,
-                caps.has(Caps::CLIPBOARD_FILES),
-                // 控制端没有画面的估计器（画面方向相反），只靠延迟控制，免得把输入和反馈挤在后面
-                crate::side::SideGate::new(Arc::<Link>::clone(&link), None),
-                (caps.has(Caps::CLIPBOARD_PULL) && caps.has(Caps::CLIPBOARD_FILES))
-                    .then(|| crate::clipsync::Side::Controller(Arc::clone(&link))),
-            )))
-        }
-        None => None,
-    };
+        let picture = Arc::clone(&link);
+        clip_tasks.spawn(async move {
+            if let Err(e) = crate::clipsync::channel::controller(picture, clipboard.0, caps).await {
+                crate::note!(warn, "剪贴板通道已结束：{e}");
+            }
+        });
+    }
 
     // 画面区域：变了就写给被控端（第一次写时开流）。一开始就发一次当前值。
     let mut view_rx = opts.view.clone().filter(|_| caps.has(Caps::VIEW_SIZE));
@@ -1007,9 +999,7 @@ pub async fn run(
     if let Some(task) = upload_task {
         task.abort();
     }
-    if let Some(task) = clip_task {
-        task.abort();
-    }
+    clip_tasks.shutdown().await;
     let rtt = link.rtt();
     let wire_bytes = link.wire_bytes();
     // 给对端一点时间读到 Bye，再关闭连接。

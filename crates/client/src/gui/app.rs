@@ -1930,31 +1930,6 @@ impl App {
         }
     }
 
-    /// 在远程画面里按了粘贴：剪贴板里是文件、而且超过剪贴板同步能带的大小（20 MB / 1000 个）时，
-    /// 走这台设备的文件通道（没有就连，不弹文件管理窗口），弹传输窗口显示进度。
-    /// 带得动的由剪贴板同步推到对方剪贴板，对方自己粘贴，这里不管（不传两遍）。
-    fn on_paste(&mut self, title: &str, origin: Option<super::launch::Origin>, name: &str) {
-        use peerdesk_core::clipboard::{FILES_LIMIT, MAX_FILES};
-        let paths = match peerdesk_platform::read_clipboard_files() {
-            Ok(paths) => paths,
-            Err(e) => {
-                log::warn!("粘贴：{e}");
-                return;
-            }
-        };
-        if paths.is_empty() {
-            return;
-        }
-        let scan = super::paste::scan(&paths, FILES_LIMIT, MAX_FILES);
-        if !super::paste::needs_channel(scan, FILES_LIMIT, MAX_FILES) {
-            return;
-        }
-        // 没有连接时连（不弹文件管理窗口）；连不了的原因由粘贴窗口自己说
-        let _ = self.ensure_beside(title, origin, Intent::Files, false);
-        let count = paths.len();
-        self.files.paste_files(title, name, paths, count);
-    }
-
     /// 打开 `intent` 对应的窗口（远程控制是观看窗口，自己会开，这里什么都不做）。
     fn open_tool(&mut self, intent: Intent, title: &str) {
         match intent.tool() {
@@ -3977,7 +3952,6 @@ impl eframe::App for App {
         let mut remembered = Vec::new();
         let mut open_files = None;
         let mut open_terminal = None;
-        let mut pasted = None;
         let mut file_requests = Vec::new();
         let mut stopped: Vec<String> = Vec::new();
         let mut relay_auto = false;
@@ -4006,13 +3980,6 @@ impl eframe::App for App {
             if outcome.need_files {
                 file_requests.push((viewer.title().to_owned(), viewer.origin().cloned()));
             }
-            if outcome.pasted {
-                pasted = Some((
-                    viewer.title().to_owned(),
-                    viewer.origin().cloned(),
-                    outcome.peer.1.clone(),
-                ));
-            }
             if outcome.stop_transfers {
                 stopped.push(viewer.title().to_owned());
             }
@@ -4038,9 +4005,6 @@ impl eframe::App for App {
         }
         for (title, origin) in file_requests {
             let _ = self.ensure_beside(&title, origin, Intent::Files, false);
-        }
-        if let Some((title, origin, name)) = pasted {
-            self.on_paste(&title, origin, &name);
         }
         // 文件管理：走这台设备自己的文件连接（不用画面、终端那条）
         if let Some((title, origin)) = open_files {

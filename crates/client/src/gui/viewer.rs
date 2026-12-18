@@ -46,9 +46,7 @@ pub struct Outcome {
     pub open_files: bool,
     /// 点了工具条上的“终端”：打开这台设备的终端。
     pub open_terminal: bool,
-    /// 这一帧里按了粘贴（Ctrl/Cmd+V）：剪贴板里是文件时，由主程序决定要不要走文件通道。
-    pub pasted: bool,
-    /// 来自系统文件提供器的实际粘贴，需要文件管理连接。
+    /// 首次使用剪贴板时，按需建立或复用该设备的文件连接。
     pub need_files: bool,
     /// 关窗口时选了“结束传输并关闭”：主程序结束这台设备上还没传完的任务。
     pub stop_transfers: bool,
@@ -83,6 +81,7 @@ pub struct Viewer {
     clip_toast: Option<(String, Instant)>,
     paste_window: Option<super::clipboard_window::PasteWindow>,
     keep_files: bool,
+    clipboard_channel: Option<peerdesk_net::clipsync::ClipboardChannel>,
     /// 这台设备上还没传完的文件数（主程序每帧告诉它）：关窗口时要问“继续在后台传吗”。
     busy_transfers: usize,
     /// 正在问“继续在后台传吗”。
@@ -313,6 +312,7 @@ impl Viewer {
             clip_toast: None,
             paste_window: None,
             keep_files: false,
+            clipboard_channel: None,
             busy_transfers: 0,
             closing: false,
             peer_os: PeerOs::Unknown,
@@ -637,18 +637,20 @@ impl Viewer {
 
     /// 只接受与画面同设备的文件连接，网络层会再次核对认证指纹。
     pub fn supply_file_link(&self, sessions: &[super::files_window::Session]) {
-        let Some(window) = &self.paste_window else {
+        let Some(request) = &self.clipboard_channel else {
             return;
         };
-        if !window.task.needs_link() {
+        if !request.waiting() || self.handle.view_only() {
             return;
         }
-        if let Some(link) = sessions
+        for link in sessions
             .iter()
             .filter(|s| s.title == self.title)
-            .find_map(|s| s.link.clone())
+            .filter_map(|s| s.link.clone())
         {
-            window.task.attach(link);
+            if request.attach(link) {
+                break;
+            }
         }
     }
 
@@ -683,21 +685,28 @@ impl Viewer {
             peer_id: self.peer_id.clone(),
             open_files: false,
             open_terminal: false,
-            pasted: false,
             need_files: false,
             stop_transfers: false,
             relay_auto: false,
         };
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
-                if let peerdesk_net::clipsync::ClipNote::Transfer(task) = note {
+                use peerdesk_net::clipsync::ClipNote;
+                if let ClipNote::Channel(request) = note {
+                    if self.handle.view_only() {
+                        request.cancel();
+                        continue;
+                    }
+                    if request.waiting() {
+                        self.clipboard_channel = Some(request.clone());
+                        self.keep_files = true;
+                        outcome.need_files = true;
+                    }
+                }
+                if let ClipNote::Transfer(task) = note {
                     if self.handle.view_only() {
                         task.cancel();
                         continue;
-                    }
-                    if task.needs_link() {
-                        outcome.need_files = true;
-                        self.keep_files = true;
                     }
                     self.paste_window =
                         Some(super::clipboard_window::PasteWindow::new(task.clone()));
@@ -905,10 +914,11 @@ impl Viewer {
                                     control = false;
                                     if self.handle.view_only() {
                                         outcome.need_files = false;
+                                        if let Some(request) = self.clipboard_channel.take() {
+                                            request.cancel();
+                                        }
                                         if let Some(window) = &self.paste_window {
-                                            if window.task.needs_link() {
-                                                window.task.cancel();
-                                            }
+                                            window.task.cancel();
                                         }
                                     }
                                     ctx.request_repaint();
@@ -1299,6 +1309,7 @@ impl Viewer {
                                 )
                                 .clicked()
                                 {
+                                    self.keep_files = true;
                                     outcome.open_files = true;
                                 }
                                 // 终端（走同一条连接；对方没打开终端权限时，终端窗口里说原因和办法）
@@ -1604,9 +1615,6 @@ impl Viewer {
         }
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
         control &= matches!(self.phase, ViewPhase::Connected { .. });
-        outcome.pasted = super::paste::FILE_CHANNEL_PASTE
-            && control
-            && ctx.input(|i| i.events.iter().any(super::input::is_paste));
         self.forward_input(ctx, picture, control);
         if ctx.input(|i| i.viewport().close_requested()) {
             if super::paste::ask_on_close(self.busy_transfers) {
