@@ -1466,6 +1466,10 @@ mod tests;
 
 #[cfg(test)]
 impl ViewHandle {
+    pub(super) fn offline_sound(&self) -> watch::Receiver<bool> {
+        self.sound.subscribe()
+    }
+
     /// Render the real viewer in UI tests with no socket, clipboard or OS input handler.
     pub(super) fn offline_ui() -> Self {
         Self {

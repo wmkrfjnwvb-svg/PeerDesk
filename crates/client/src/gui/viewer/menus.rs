@@ -1,0 +1,242 @@
+//! Remote assistant popovers. Actions stay on the viewer, including permission checks.
+use super::*;
+use crate::gui::theme::{font_id, radius, size};
+use egui::{Response, Ui, WidgetInfo, WidgetType};
+
+pub(super) fn frame(ctx: &egui::Context, p: &Palette) -> Frame {
+    Frame::popup(&ctx.style())
+        .fill(p.surface)
+        .inner_margin(8)
+        .corner_radius(radius::PANEL)
+        .stroke(egui::Stroke::new(1.0_f32, p.line))
+}
+
+fn panel(anchor: &Response, p: &Palette, width: f32, body: impl FnOnce(&mut Ui)) {
+    let screen = anchor.ctx.screen_rect();
+    let width = width.min((screen.width() - 36.0).max(100.0));
+    let _ = egui::Popup::menu(anchor)
+        .gap(space::S6)
+        .frame(frame(&anchor.ctx, p))
+        .width(width)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            if !anchor.enabled() {
+                ui.close();
+                return;
+            }
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = space::S2;
+            body(ui);
+        });
+}
+
+pub(super) fn heading(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, context: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), size::CONTROL_SMALL),
+        egui::Sense::hover(),
+    );
+    let paint = ui.painter();
+    paint.text(
+        rect.left_center() + vec2(17., 0.),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(font::ICON),
+        p.accent.text,
+    );
+    paint.text(
+        rect.left_center() + vec2(36., 0.),
+        Align2::LEFT_CENTER,
+        title,
+        font_id(font::BODY, Weight::Semibold),
+        p.ink,
+    );
+    if !context.is_empty() {
+        paint.text(
+            rect.right_center() - vec2(10., 0.),
+            Align2::RIGHT_CENTER,
+            context,
+            font_id(font::SMALL, Weight::Medium),
+            p.muted,
+        );
+    }
+    ui.separator();
+}
+
+enum Action<'a> {
+    Shortcut(&'a str),
+    Display {
+        glyph: &'a str,
+        key: &'a str,
+        checked: bool,
+    },
+    Power(PowerAction),
+}
+
+/// One hit target for the whole row, including its key cap or check mark.
+fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
+    let (glyph, key, checked, danger) = match action {
+        Action::Shortcut(key) => (None, key, None, false),
+        Action::Display {
+            glyph,
+            key,
+            checked,
+        } => (Some(glyph), key, Some(checked), false),
+        Action::Power(PowerAction::Restart) => (Some(icon::ARROWS_CLOCKWISE), "", None, false),
+        Action::Power(PowerAction::Shutdown) => (Some(icon::PLUG), "", None, true),
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), space::S36), egui::Sense::click());
+    response.widget_info(|| match checked {
+        Some(on) => WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), on, label),
+        None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label),
+    });
+    let hot = response.hovered() || response.has_focus();
+    let selected = checked == Some(true);
+    let paint = ui.painter();
+    let signal = if danger { p.problem } else { p.accent };
+    if hot || selected {
+        paint.rect_filled(rect, radius::CONTROL, signal.soft);
+    }
+    if response.has_focus() {
+        paint.rect_stroke(
+            rect,
+            radius::CONTROL,
+            egui::Stroke::new(1.5_f32, signal.solid),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let ink = if hot || selected || danger {
+        signal.text
+    } else {
+        p.ink
+    };
+    let left = rect.left_center();
+    if let Some(glyph) = glyph {
+        paint.text(
+            left + vec2(17., 0.),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(font::ICON),
+            ink,
+        );
+    }
+    paint.text(
+        left + vec2(if glyph.is_some() { 36. } else { 10. }, 0.),
+        Align2::LEFT_CENTER,
+        label,
+        font_id(font::BODY, Weight::Regular),
+        ink,
+    );
+    let end = rect.right_center();
+    if selected || matches!(action, Action::Power(_)) {
+        let mark = if selected {
+            icon::CHECK
+        } else {
+            icon::CARET_RIGHT
+        };
+        paint.text(
+            end - vec2(18., 0.),
+            Align2::CENTER_CENTER,
+            mark,
+            FontId::proportional(font::ICON),
+            ink,
+        );
+    }
+    if !key.is_empty() && key != label {
+        let cap = paint.layout_no_wrap(key.into(), font_id(font::CAPTION, Weight::Medium), p.muted);
+        let pos = end
+            - vec2(if checked.is_some() { 40. } else { 16. }, 0.)
+            - vec2(cap.size().x, cap.size().y / 2.);
+        let bounds = Rect::from_min_size(pos, cap.size()).expand2(vec2(5., 2.));
+        paint.rect_filled(bounds, 5., p.bg);
+        paint.rect_stroke(
+            bounds,
+            5.,
+            egui::Stroke::new(1.0_f32, p.line),
+            egui::StrokeKind::Inside,
+        );
+        paint.galley(pos, cap, p.muted);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(super) fn shortcuts(
+    anchor: &Response,
+    p: &Palette,
+    s: &Strings,
+    os: PeerOs,
+) -> Option<Shortcut> {
+    let mut choice = None;
+    panel(anchor, p, 286., |ui| {
+        // The toolbar is draggable. Keep all shortcuts reachable above or below it.
+        let screen = ui.ctx().screen_rect();
+        let space = (screen.bottom() - anchor.rect.bottom()).max(anchor.rect.top() - screen.top());
+        let height = (space - 36.).max(96.);
+        ui.set_max_height(height);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .show(ui, |ui| {
+                heading(ui, p, icon::KEYBOARD, s.shortcuts, os_label(os, s));
+                for sc in Shortcut::available(os) {
+                    if sc == Shortcut::Copy {
+                        ui.separator();
+                    }
+                    let combo = sc.combo(os).unwrap_or_default();
+                    if row(ui, p, sc.label_on(os, s), Action::Shortcut(&combo)).clicked() {
+                        choice = Some(sc);
+                        ui.close();
+                    }
+                }
+            });
+    });
+    choice
+}
+
+pub(super) fn power(anchor: &Response, p: &Palette, s: &Strings) -> Option<PowerAction> {
+    let mut choice = None;
+    panel(anchor, p, 272., |ui| {
+        heading(ui, p, icon::PLUG, s.power_menu, "");
+        for (action, label) in [
+            (PowerAction::Restart, s.power_restart),
+            (PowerAction::Shutdown, s.power_shutdown),
+        ] {
+            if row(ui, p, label, Action::Power(action)).clicked() {
+                choice = Some(action);
+                ui.close();
+            }
+        }
+    });
+    choice
+}
+
+pub(super) fn display(
+    anchor: &Response,
+    p: &Palette,
+    s: &Strings,
+    original: &mut bool,
+    overlay: &mut bool,
+) {
+    panel(anchor, p, 232., |ui| {
+        heading(ui, p, icon::MONITOR, s.d_picture, "");
+        for (glyph, label, key, value) in [
+            (icon::NUMBER_SQUARE_ONE, s.original_size, "1:1", original),
+            (icon::CHART_BAR, s.details, "F12", overlay),
+        ] {
+            if row(
+                ui,
+                p,
+                label,
+                Action::Display {
+                    glyph,
+                    key,
+                    checked: *value,
+                },
+            )
+            .clicked()
+            {
+                *value = !*value;
+                ui.ctx().request_repaint();
+            }
+        }
+    });
+}

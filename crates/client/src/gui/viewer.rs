@@ -4,7 +4,9 @@
 use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Picture;
-use peerdesk_core::proto::{PeerOs, PowerAction, Purpose};
+use peerdesk_core::proto::{Caps, PeerOs, PowerAction, Purpose};
+
+mod menus;
 
 use super::assistant::{os_label, Shortcut};
 use super::relay::{self, Extra, Mover, ServerKind, Shown, Suggestion, Width};
@@ -476,13 +478,10 @@ impl Viewer {
                 ui.add_space(space::S10);
                 ui.horizontal(|ui| {
                     // 危险操作用红色按钮，“取消”在旁边；按钮写明做什么，不用“确定/取消”
-                    let danger = egui::Button::new(RichText::new(go).color(Color32::WHITE))
-                        .fill(p.danger_fill)
-                        .corner_radius(12);
-                    if ui.add(danger).clicked() {
+                    if super::theme::danger_button(ui, p, go, ControlSize::Small).clicked() {
                         choice = Some(true);
                     }
-                    if ui.button(s.power_cancel).clicked() {
+                    if secondary_button(ui, p, s.power_cancel, ControlSize::Small, true).clicked() {
                         choice = Some(false);
                     }
                 });
@@ -746,7 +745,19 @@ impl Viewer {
     }
 
     fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
-        let mut outcome = self.pump(s);
+        let outcome = self.pump(s);
+        // 本帧里电源、文件、终端都取同一次连接的能力。
+        let caps = self.handle.files_link().map(|link| link.peer_caps());
+        self.render(ctx, s, outcome, caps)
+    }
+
+    fn render(
+        &mut self,
+        ctx: &egui::Context,
+        s: &'static Strings,
+        mut outcome: Outcome,
+        caps: Option<Caps>,
+    ) -> Outcome {
         let latest = self.handle.frames().take();
         let new_frame = latest.is_some();
         // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。
@@ -830,8 +841,8 @@ impl Viewer {
                 let frame = Frame::new()
                     .fill(p.surface.gamma_multiply(0.96))
                     .stroke(egui::Stroke::new(1.0_f32, p.line))
-                    .corner_radius(18)
-                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
                     .shadow(egui::epaint::Shadow {
                         offset: [0, 4],
                         blur: 16,
@@ -1089,6 +1100,7 @@ impl Viewer {
                                 if live {
                                     if let Some(route) = route {
                                         let _ = egui::Popup::from_toggle_button_response(&badge)
+                                            .frame(menus::frame(ctx, &p))
                                             .close_behavior(
                                                 egui::PopupCloseBehavior::CloseOnClickOutside,
                                             )
@@ -1139,6 +1151,7 @@ impl Viewer {
                                             Some(RelayDemo::Suggest | RelayDemo::Back)
                                         );
                                         let _ = egui::Popup::from_toggle_button_response(&chip)
+                                            .frame(menus::frame(ctx, &p))
                                             .open_memory(
                                                 demo_open
                                                     .then_some(egui::SetOpenCommand::Bool(true)),
@@ -1180,42 +1193,13 @@ impl Viewer {
                                 // 快捷键菜单（按被控端系统选键）
                                 let keys =
                                     toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, control);
-                                let _ = egui::Popup::menu(&keys).show(|ui| {
-                                    if !control {
-                                        ui.close();
-                                        return;
+                                if let Some(sc) = menus::shortcuts(&keys, &p, s, self.peer_os) {
+                                    for event in sc.events(self.peer_os) {
+                                        let _ = self.handle.send(event);
                                     }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}：{}",
-                                            s.remote_os,
-                                            os_label(self.peer_os, s)
-                                        ))
-                                        .size(font::CAPTION)
-                                        .color(p.muted),
-                                    );
-                                    ui.separator();
-                                    // 只列对方系统有的快捷键，用对方系统的叫法，右边写组合键
-                                    for sc in Shortcut::available(self.peer_os) {
-                                        let events = sc.events(self.peer_os);
-                                        let combo = sc.combo(self.peer_os).unwrap_or_default();
-                                        let item = ui.add(
-                                            egui::Button::new(sc.label_on(self.peer_os, s))
-                                                .shortcut_text(combo)
-                                                .frame(false),
-                                        );
-                                        if item.clicked() {
-                                            for event in events {
-                                                let _ = self.handle.send(event);
-                                            }
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                                }
                                 // 电源：重启、关闭对方电脑（对方版本支持才能点；只在连着时）
-                                let power_ok = self.handle.files_link().is_some_and(|l| {
-                                    l.peer_caps().has(peerdesk_core::proto::Caps::POWER)
-                                });
+                                let power_ok = caps.is_some_and(|c| c.has(Caps::POWER));
                                 let idle = self.power.can_ask();
                                 let tip = if live && !power_ok {
                                     s.power_unsupported
@@ -1229,25 +1213,14 @@ impl Viewer {
                                     tip,
                                     control && power_ok && idle,
                                 );
-                                let _ = egui::Popup::menu(&power).show(|ui| {
-                                    if !control {
-                                        ui.close();
-                                        return;
-                                    }
-                                    if ui.button(s.power_restart).clicked() {
-                                        self.power.ask(PowerAction::Restart);
-                                        ui.close();
-                                    }
-                                    if ui.button(s.power_shutdown).clicked() {
-                                        self.power.ask(PowerAction::Shutdown);
-                                        ui.close();
-                                    }
-                                });
+                                if let Some(action) = menus::power(&power, &p, s) {
+                                    self.power.ask(action);
+                                }
                                 ui.separator();
                                 // 声音：默认关
                                 let sound = self.handle.sound() && !restricted;
                                 let (glyph, tip) = if sound {
-                                    (icon::SPEAKER_HIGH, s.sound)
+                                    (icon::SPEAKER_HIGH, s.mute_sound)
                                 } else {
                                     (icon::SPEAKER_SLASH, s.sound)
                                 };
@@ -1265,7 +1238,11 @@ impl Viewer {
                                     ui,
                                     &p,
                                     glyph,
-                                    s.fullscreen,
+                                    if self.fullscreen {
+                                        s.exit_fullscreen
+                                    } else {
+                                        s.fullscreen
+                                    },
                                     self.fullscreen,
                                     true,
                                 )
@@ -1285,20 +1262,10 @@ impl Viewer {
                                     false,
                                     true,
                                 );
-                                let _ = egui::Popup::menu(&more).show(|ui| {
-                                    super::theme::menu_spacing(ui);
-                                    ui.set_min_width(190.0);
-                                    let original_changed =
-                                        ui.checkbox(&mut self.original, s.original_size).changed();
-                                    let stats_changed =
-                                        ui.checkbox(&mut self.overlay, s.stats).changed();
-                                    if original_changed || stats_changed {
-                                        ctx.request_repaint();
-                                    }
-                                });
+                                menus::display(&more, &p, s, &mut self.original, &mut self.overlay);
                                 ui.separator();
                                 // 文件管理（对方支持时可点）
-                                let files_ok = control && self.handle.files_link().is_some();
+                                let files_ok = control && caps.is_some();
                                 if toolbar_toggle(
                                     ui,
                                     &p,
@@ -1587,17 +1554,20 @@ impl Viewer {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::RIGHT_TOP, vec2(-12.0, 64.0))
+                .max_height((screen.height() - 112.).max(76.))
+                .max_width((screen.width() - 56.).max(180.))
+                .vscroll(true)
                 .show(ctx, |ui| {
                     for (section, items) in rows {
-                        ui.label(RichText::new(section).strong());
+                        ui.label(text(section, font::SMALL, Weight::Semibold).color(p.accent.text));
                         egui::Grid::new(section)
                             .num_columns(2)
-                            .spacing(vec2(18.0, 4.0))
-                            .striped(true)
+                            .spacing(vec2(16.0, 6.0))
+                            .striped(false)
                             .show(ui, |ui| {
                                 for (name, value) in items {
                                     ui.label(RichText::new(name).color(p.muted));
-                                    ui.label(value);
+                                    ui.label(text(value, font::SMALL, Weight::Medium).color(p.ink));
                                     ui.end_row();
                                 }
                             });
@@ -1661,18 +1631,20 @@ impl Viewer {
         route: Route,
         suggestion: Option<Suggestion>,
     ) -> Option<Route> {
-        ui.set_max_width(PATH_PANEL_WIDTH);
+        ui.set_width(PATH_PANEL_WIDTH.min((ui.ctx().screen_rect().width() - 44.).max(160.)));
         ui.spacing_mut().item_spacing.y = space::S4;
         match suggestion {
             Some(g) => {
                 ui.add(egui::Label::new(text(g.headline(s), font::BODY, Weight::Semibold)).wrap());
             }
             None => {
-                ui.label(text(
-                    relay::badge(route, counts.rtt, s),
-                    font::BODY,
-                    Weight::Semibold,
-                ));
+                menus::heading(
+                    ui,
+                    p,
+                    icon::WIFI_HIGH,
+                    &relay::badge(route, counts.rtt, s),
+                    "",
+                );
                 if !self.phase.detail().is_empty() && self.demo.is_none() {
                     let _ = muted(ui, p, self.phase.detail());
                 }
@@ -1686,13 +1658,7 @@ impl Viewer {
         }
         let to = relay::switch_to(route, kind, self.handle.relay_setting())?;
         let enabled = self.mover.moving(Instant::now()).is_none();
-        ui.add_space(space::S6);
-        let label = relay::switch_label(to, s);
-        let button = if suggestion.is_some() {
-            primary_button(ui, p, label, ControlSize::Small, enabled)
-        } else {
-            secondary_button(ui, p, label, ControlSize::Small, enabled)
-        };
+        ui.add_space(space::S4);
         ui.add(
             egui::Label::new(
                 text(
@@ -1704,6 +1670,12 @@ impl Viewer {
             )
             .wrap(),
         );
+        let label = relay::switch_label(to, s);
+        let button = if suggestion.is_some() {
+            primary_button(ui, p, label, ControlSize::Small, enabled)
+        } else {
+            secondary_button(ui, p, label, ControlSize::Small, enabled)
+        };
         if button.clicked() {
             ui.close();
             return Some(to);
@@ -1937,19 +1909,48 @@ fn toolbar_toggle(
     on: bool,
     enabled: bool,
 ) -> egui::Response {
-    let fill = if on { p.hover } else { Color32::TRANSPARENT };
-    let color = p.ink;
-    let button = egui::Button::new(RichText::new(glyph).size(font::ICON).color(color))
-        .fill(fill)
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(8)
-        .min_size(vec2(30.0, 28.0));
-    // 图标按钮的内边距收小：宽度由 min_size 定（30），一排图标不会被默认内边距撑宽
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(4.0, 4.0);
-        ui.add_enabled(enabled, button).on_hover_text(tip)
-    })
-    .inner
+    let (rect, response) = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.allocate_exact_size(vec2(32., 32.), egui::Sense::click())
+        })
+        .inner;
+    let selected =
+        on || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let active = enabled && (response.hovered() || response.has_focus());
+    if selected || active {
+        ui.painter()
+            .rect_filled(rect, 8., if selected { p.accent.soft } else { p.row_hover });
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            8.,
+            egui::Stroke::new(1.5_f32, p.accent.solid),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if !enabled {
+        p.disabled
+    } else if selected || active {
+        p.accent.text
+    } else {
+        p.ink
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(font::ICON),
+        color,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+    } else {
+        response.on_disabled_hover_text(tip)
+    }
 }
 
 #[cfg(test)]
@@ -1972,6 +1973,8 @@ mod control_flow_tests {
 
     struct Screen {
         ctx: egui::Context,
+        caps: Option<Caps>,
+        last: Option<Outcome>,
         viewer: Viewer,
         size: egui::Vec2,
         s: &'static Strings,
@@ -1989,6 +1992,8 @@ mod control_flow_tests {
             viewer.demo = Some(RelayDemo::Direct);
             Self {
                 ctx,
+                caps: None,
+                last: None,
                 viewer,
                 size: vec2(width, height),
                 s,
@@ -2002,17 +2007,19 @@ mod control_flow_tests {
             };
             let mut remember = false;
             let output = self.ctx.run(input, |ctx| {
-                remember |= self.viewer.ui(ctx, self.s).relay_auto;
+                let outcome = self.viewer.pump(self.s);
+                let outcome = self.viewer.render(ctx, self.s, outcome, self.caps);
+                remember |= outcome.relay_auto;
+                self.last = Some(outcome);
             });
             (output, remember)
         }
-        fn click(&mut self, text: &str) -> bool {
+        fn position(&mut self, text: &str) -> Pos2 {
             self.draw(vec![]);
             self.draw(vec![]);
             let (out, _) = self.draw(vec![]);
             let screen = Rect::from_min_size(Pos2::ZERO, self.size);
-            let pos = out
-                .shapes
+            out.shapes
                 .iter()
                 .rev()
                 .find_map(|item| {
@@ -2024,9 +2031,10 @@ mod control_flow_tests {
                     (t.galley.text().contains(text) && visible.contains_rect(area))
                         .then_some(area.center())
                 })
-                .unwrap_or_else(|| {
-                    panic!("cannot click fully visible {text:?} in {:?}", self.size)
-                });
+                .unwrap_or_else(|| panic!("cannot click fully visible {text:?} in {:?}", self.size))
+        }
+        fn click(&mut self, text: &str) -> bool {
+            let pos = self.position(text);
             let pointer = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -2039,6 +2047,167 @@ mod control_flow_tests {
                 pointer(false),
             ])
             .1
+        }
+    }
+
+    impl Screen {
+        fn connected(s: &'static Strings, os: PeerOs) -> Self {
+            let mut screen = Self::new(s, 1080., 620.);
+            screen.caps = Some(Caps::POWER);
+            screen.viewer.peer_os = os;
+            screen.viewer.phase = ViewPhase::Connected {
+                remote: ([127, 0, 0, 1], 1).into(),
+                route: Route::Direct,
+                peer: String::new(),
+                detail: String::new(),
+            };
+            screen
+        }
+        fn labels(&mut self) -> Vec<String> {
+            self.draw(vec![]);
+            self.draw(vec![])
+                .0
+                .shapes
+                .into_iter()
+                .filter_map(|item| {
+                    let egui::Shape::Text(t) = item.shape else {
+                        return None;
+                    };
+                    let visible = item
+                        .clip_rect
+                        .intersect(Rect::from_min_size(Pos2::ZERO, self.size));
+                    visible
+                        .contains_rect(t.visual_bounding_rect())
+                        .then(|| t.galley.text().to_owned())
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn assistant_display_options_stay_open_and_show_the_current_choice() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.click(icon::DOTS_THREE);
+            assert!(screen.labels().iter().any(|v| v == "1:1"));
+            screen.click(s.original_size);
+            assert!(screen.viewer.original);
+            assert!(screen.labels().iter().any(|v| v == icon::CHECK));
+            screen.click(s.details);
+            assert!(screen.viewer.overlay);
+            screen.click(s.original_size);
+            assert!(!screen.viewer.original);
+        }
+    }
+
+    #[test]
+    fn assistant_shortcuts_identify_the_target_and_dismiss_after_sending() {
+        for s in [&ZH, &EN] {
+            for os in [PeerOs::Windows, PeerOs::Mac, PeerOs::Linux] {
+                let mut screen = Screen::connected(s, os);
+                screen.click(icon::KEYBOARD);
+                let labels = screen.labels();
+                assert!(labels.iter().any(|v| v == s.shortcuts), "{labels:?}");
+                assert!(labels.iter().any(|v| v == os_label(os, s)));
+                for sc in Shortcut::available(os) {
+                    assert!(labels.iter().any(|v| v == sc.label_on(os, s)), "{labels:?}");
+                }
+                screen.click(s.sc_copy);
+                assert!(!screen.labels().iter().any(|v| v == s.sc_copy));
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_buttons_route_only_the_intended_actions() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            let sound = screen.viewer.handle.offline_sound();
+            screen.click(icon::SPEAKER_SLASH);
+            assert!(*sound.borrow());
+            screen.click(icon::SPEAKER_HIGH);
+            assert!(!*sound.borrow());
+            screen.click(icon::CORNERS_OUT);
+            assert!(screen.viewer.fullscreen);
+            screen.click(icon::CORNERS_IN);
+            assert!(!screen.viewer.fullscreen);
+            screen.click(icon::FOLDER_OPEN);
+            assert!(screen
+                .last
+                .as_ref()
+                .is_some_and(|o| o.open_files && !o.open_terminal));
+            screen.click(icon::TERMINAL_WINDOW);
+            assert!(screen
+                .last
+                .as_ref()
+                .is_some_and(|o| o.open_terminal && !o.open_files));
+            screen.click(s.view_only);
+            assert!(screen.viewer.handle.view_only());
+            for glyph in [
+                icon::FOLDER_OPEN,
+                icon::TERMINAL_WINDOW,
+                icon::KEYBOARD,
+                icon::ARROWS_CLOCKWISE,
+            ] {
+                screen.click(glyph);
+                assert!(screen
+                    .last
+                    .as_ref()
+                    .is_some_and(|o| !o.open_files && !o.open_terminal));
+                assert!(!egui::Popup::is_any_open(&screen.ctx));
+            }
+            screen.click(s.view_only);
+            assert!(!screen.viewer.handle.view_only());
+            screen.click(icon::PHONE_DISCONNECT);
+            assert!(screen.last.as_ref().is_some_and(|o| !o.open));
+        }
+    }
+
+    #[test]
+    fn assistant_power_actions_require_confirmation_and_allow_cancel() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            for (label, action) in [
+                (s.power_restart, PowerAction::Restart),
+                (s.power_shutdown, PowerAction::Shutdown),
+            ] {
+                screen.click(icon::ARROWS_CLOCKWISE);
+                screen.click(label);
+                assert_eq!(screen.viewer.power.confirming(), Some(action));
+                screen.click(s.power_cancel);
+                assert!(screen.viewer.power.can_ask());
+            }
+            screen.caps = None;
+            screen.click(icon::ARROWS_CLOCKWISE);
+            assert!(!egui::Popup::is_any_open(&screen.ctx));
+        }
+    }
+
+    #[test]
+    fn assistant_route_and_scrolled_shortcuts_are_reachable() {
+        for s in [&ZH, &EN] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            crate::gui::theme::Appearance::Dark.apply(&screen.ctx);
+            screen.click(s.badge_direct);
+            screen.click(s.switch_to_relay);
+            assert!(screen.viewer.mover.moving(Instant::now()).is_some());
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.size = vec2(820., 300.);
+            screen.click(icon::KEYBOARD);
+            let pos = screen.position(s.sc_start);
+            screen.draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -600.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..24 {
+                screen.draw(vec![]);
+            }
+            screen.click(s.sc_undo);
+            assert!(!egui::Popup::is_any_open(&screen.ctx));
         }
     }
 
