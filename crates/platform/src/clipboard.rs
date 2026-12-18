@@ -2,6 +2,8 @@
 //!
 //! 系统剪贴板的读写和变化检测在 `clipboard_sys.rs`（系统胶水，测试构建不碰开发者电脑的剪贴板）。
 
+#[cfg(any(target_os = "macos", test))]
+mod mac_files;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_offer;
 pub(crate) mod poll;

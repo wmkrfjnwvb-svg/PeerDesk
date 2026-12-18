@@ -16,7 +16,8 @@
 ## 平台约束
 
 - Windows 使用 [WM_RENDERFORMAT 延迟渲染](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-operations#delayed-rendering) 和 CF_HDROP。登记后 [剪贴板序号](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber) 可能直到实际渲染才递增，用所有者窗口识别本进程。
-- macOS 用 [NSPasteboardItemDataProvider](https://developer.apple.com/documentation/appkit/nspasteboarditemdataprovider) 提供每个顶层项目的文件 URL。
+- macOS 用 [NSPasteboardItemDataProvider](https://developer.apple.com/documentation/appkit/nspasteboarditemdataprovider) 提供每个顶层项目的文件 URL。远端清单用 [CurrentHostOnly](https://developer.apple.com/documentation/appkit/nspasteboard/contentsoptions/currenthostonly) 限制在当前 Mac，每项带 [ConcealedType](https://nspasteboard.org/) 供本机剪贴板历史和其他会话跳过。系统登记返回前的索取不启动下载。读取前和下载后都核对剪贴板版本。
+- Mac 收到清单时只登记格式。历史工具若无视隐私标记、主动索取文件 URL，系统提供器仍会收到与 Finder 粘贴相同的回调，可能提前启动传输。快捷键和菜单粘贴都保留，无需监听全局键盘。
 - Linux X11 提供 text/uri-list 和 x-special/gnome-copied-files。这里没有覆盖纯 Wayland。
 - 系统提供器有同步等待窗口，特别慢的传输可能超过应用等待时间。成功暂存的文件必须在系统继续引用时可用。不要在回执时删除。
 - 系统标记为敏感的剪贴板不对外同步。诊断不记录剪贴板内容。
@@ -26,4 +27,5 @@
 - 核心单元测试覆盖格式边界、旧端兼容、截断、分块和哈希。
 - 网络集成测试 clipboard 覆盖双向文本、图片、旧版文件和权限。
 - 平台集成测试 virtual_paste 使用真实 QUIC、文件管理和临时文件系统，覆盖尚未粘贴、失效清单、重复读取、双向大小文件、空目录、取消、写入失败及下一次复制恢复。
+- `cargo test --locked -p peerdesk-platform --lib clipboard::mac_files` 检查登记期索取、过期请求、立即粘贴、多项共用、取消和下载期间换剪贴板。Win → Mac 实机另用超过 2 MiB 的文件和空目录，开启通用剪贴板和遵守隐私标记的历史工具。分别验证复制后不粘贴时无进度窗口、无文件通道和传输，立即在 Finder 用快捷键或菜单粘贴时仅发起一次，换内容后不交出旧路径。
 - X11 的忽略用例仅在隔离 Xvfb 中启用。Windows Explorer、macOS Finder 和第三方剪贴板管理器还需分别验证，尤其是慢链路和多文件。

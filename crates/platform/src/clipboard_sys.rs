@@ -113,7 +113,7 @@ fn concealed() -> bool {
     board.types().is_some_and(|types| {
         types
             .iter()
-            .any(|t| t.to_string() == "org.nspasteboard.ConcealedType")
+            .any(|t| t.to_string() == crate::clipboard::mac_offer::CONCEALED_TYPE)
     })
 }
 
