@@ -292,6 +292,7 @@ mod tests {
         assert_eq!(StreamKind::from_id(0), None);
         assert_eq!(StreamKind::from_id(11), Some(StreamKind::SessionLog));
         assert_eq!(StreamKind::Update.id(), 12);
-        assert_eq!(StreamKind::from_id(13), None);
+        assert_eq!(StreamKind::from_id(13), Some(StreamKind::QualityLog));
+        assert_eq!(StreamKind::from_id(14), None);
     }
 }
