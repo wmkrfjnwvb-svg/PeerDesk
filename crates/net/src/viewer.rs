@@ -258,6 +258,11 @@ pub trait ViewEnv: Send + Sync {
     fn purpose(&self) -> Purpose {
         Purpose::PICTURE
     }
+    /// 是否允许在已连接的中继上自动改走直连。调用方无法接续正在使用的流时可关闭。
+    /// 仅影响会话中的自动切换，不改变初次拨号策略或用户明确选择的路径。
+    fn allow_direct_upgrade(&self) -> bool {
+        true
+    }
 }
 
 /// 会话结束的原因是不是网络断了（应当换通道重连），而不是对方或自己结束的（见 [`crate::reason`]）。
@@ -729,7 +734,11 @@ async fn one_session(
                 }
             };
             remember_consent(&state.consent, dialed.path);
-            if dialed.shim.is_some() && policy.upgrades() && !relay_chosen {
+            if dialed.shim.is_some()
+                && policy.upgrades()
+                && !relay_chosen
+                && env.allow_direct_upgrade()
+            {
                 direct_search = Some((servers.clone(), *device, *policy, account.clone()));
             }
             via = Some(Via {

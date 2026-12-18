@@ -68,6 +68,8 @@ pub mod sidechannel;
 pub mod stream;
 #[cfg(feature = "terminal")]
 pub mod term;
+#[cfg(feature = "terminal-client")]
+pub mod term_client;
 mod tls;
 mod tls_verifier;
 pub mod updates;

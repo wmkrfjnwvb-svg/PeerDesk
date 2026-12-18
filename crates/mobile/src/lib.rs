@@ -6,16 +6,22 @@
 //! - 事件用队列交给界面：界面在后台线程调 [`Session::next_event`] 取（状态、质量、错误），
 //!   不从 Rust 的线程回调界面，生命周期简单。
 //! - [`gesture`]：触控到鼠标的状态机。
-//! - 解码器由平台层提供（Android 的 MediaCodec），这里不带 OpenH264。
+//! - 解码器由平台层提供（Android 的 MediaCodec），Android 受助模式另启用 OpenH264。
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(test, target_os = "android"))]
+#[path = "android/assistance.rs"]
+mod assistance;
 pub mod decoder_setup;
 pub mod gesture;
 #[cfg(any(test, target_os = "ios"))]
 mod ios;
 pub mod keymap;
 mod permission;
+#[cfg(any(target_os = "android", test))]
+mod share;
+pub mod tools;
 use permission::Permission;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
@@ -238,14 +244,18 @@ fn json_string(s: &str) -> String {
 /// 设备码不是 9 位数字、服务器地址解析不了（原因写成白话）。
 pub fn device_target(server: &str, code: &str) -> Result<ViewTarget, String> {
     let code = parse_code(code).ok_or_else(|| "设备码应为 9 位数字".to_owned())?;
+    Ok(ViewTarget::Device {
+        server: resolve_server(server)?,
+        device: Lookup::Code(code),
+        policy: PathPolicy::Auto,
+        account: String::new(),
+    })
+}
+
+fn resolve_server(server: &str) -> Result<Server, String> {
     let server = server.trim();
     if server.is_empty() {
-        return Ok(ViewTarget::Device {
-            server: OFFICIAL_SERVER,
-            device: Lookup::Code(code),
-            policy: PathPolicy::Auto,
-            account: String::new(),
-        });
+        return Ok(OFFICIAL_SERVER);
     }
     let with_port = if server.parse::<SocketAddr>().is_ok()
         || server
@@ -265,12 +275,7 @@ pub fn device_target(server: &str, code: &str) -> Result<ViewTarget, String> {
         .map_err(|e| format!("找不到服务器 {server}：{e}"))?
         .next()
         .ok_or_else(|| format!("找不到服务器 {server}"))?;
-    Ok(ViewTarget::Device {
-        server: Server { addr, pin: None },
-        device: Lookup::Code(code),
-        policy: PathPolicy::Auto,
-        account: String::new(),
-    })
+    Ok(Server { addr, pin: None })
 }
 
 /// 手机端给访问驱动的东西。

@@ -495,3 +495,31 @@ SOFTWARE.
 
 `crates/e2e/traces/measurements/` 收录 7 个来源的实测摘录。[来源、作者、原始链接及变更说明](crates/e2e/traces/measurements/README.md#署名与许可)和[逐表许可](crates/e2e/traces/measurements/catalog.csv)须随数据保留。
 其中 [LENS 派生数据](crates/e2e/traces/measurements/data/by-sa/NOTICE.md) 按 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 单独分发。另六组按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 提供。项目 Apache-2.0 许可不替代原数据许可。
+
+## vt100（手机端远程终端）
+
+移动端使用 [vt100 0.16.2](https://github.com/doy/vt100-rust) 解析终端输出，并向界面提供字符网格与光标位置。
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2016 Jesse Luehrs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

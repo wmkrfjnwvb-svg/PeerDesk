@@ -12,20 +12,26 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 log = "0.4"
+vt100 = "=0.16.2"
+getrandom = "0.2"
 peerdesk-core.workspace = true
-# 不带软件 H.264（OpenH264）：手机端用系统的解码器
-peerdesk-net = { workspace = true, features = ["media"] }
+# 访问端由系统解码，终端只带协议与终端显示，不运行手机本地 shell。
+peerdesk-net = { workspace = true, features = ["media", "terminal-client"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
-# 只用它的 Annex B 工具（取 SPS、PPS），不带 OpenH264
+# 访问端解析 Annex B（取 SPS、PPS）
 peerdesk-media.workspace = true
 
 # Android：JNI 绑定和系统解码器（MediaCodec 解到 Surface）。都是 MIT 或 Apache-2.0。
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+# Android 被控端经系统许可抓取 RGBA，复用现有 H.264 发送器。
+peerdesk-net = { workspace = true, features = ["soft"] }
 # api-level-28：取解码器名字（AMediaCodec_getName）；最低 Android 10（API 29）
 ndk = { version = "0.9", default-features = false, features = ["media", "api-level-28"] }
 
 [dev-dependencies]
+# 在非 Android CI 上也检查 JNI 入口的类型和生命周期。
+jni = "0.21"
 # 桌面上的闭环测试：被控端要软件编码，控制端在测试里用 OpenH264 代替手机的系统解码器
 peerdesk-net = { workspace = true, features = ["media", "soft"] }
 

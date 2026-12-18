@@ -196,3 +196,57 @@ fn invalid_strings_and_failed_identity_creation_release_the_renderer_once_per_st
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn tools_validate_arguments_and_release_the_failure_message_and_session_once() {
+    let path =
+        std::env::temp_dir().join(format!("pd-ios-tools-no-directory-{}", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let dir = CString::new(path.to_str().unwrap()).unwrap();
+    let server = c"127.0.0.1:0";
+    let code = c"123456789";
+    let password = c"local-test";
+    // SAFETY: Swift may send a null handle or invalid UTF-8. Every live handle and event here
+    // stays on this test thread, with exactly one matching deallocation.
+    unsafe {
+        let null = ptr::null_mut();
+        let empty = c"".as_ptr();
+        let start = |code, password, terminal| {
+            pd_tool_start(dir.as_ptr(), server.as_ptr(), code, password, terminal)
+        };
+        assert!(start(ptr::null(), password.as_ptr(), false).is_null());
+        assert!(start(empty, password.as_ptr(), false).is_null());
+        assert!(start(code.as_ptr(), empty, true).is_null());
+        assert!(pd_tool_poll(null).is_null());
+        assert!(!pd_tool_send(null, empty, empty, empty, empty));
+        pd_tool_stop(null);
+        for terminal in [false, true] {
+            let h = start(code.as_ptr(), password.as_ptr(), terminal);
+            assert!(!h.is_null());
+            assert!(!pd_tool_send(h, ptr::null(), empty, empty, empty));
+            assert!(!pd_tool_send(
+                h,
+                c"bad-command".as_ptr(),
+                empty,
+                empty,
+                empty
+            ));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let event = pd_tool_poll(h);
+                if !event.is_null() {
+                    let json = CStr::from_ptr(event).to_str().unwrap();
+                    assert!(json.contains(r#""type":"ended""#));
+                    assert!(!json.contains("local-test"));
+                    pd_free_string(event);
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pd_tool_stop(h);
+        }
+    }
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+}

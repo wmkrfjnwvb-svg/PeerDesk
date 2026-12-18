@@ -28,6 +28,13 @@ fi
 JNI_DIR="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$JNI_DIR"
 cp "$SO_SRC" "$JNI_DIR/libpeerdesk_mobile.so"
+# Android 被控端的软件 H.264 编码器包含 C++。Android 系统不提供 NDK 的 libc++_shared。
+# 按已链接的产物决定是否随包带上运行时，不能只验证 Rust 编译通过。
+LLVM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+NEEDED="$("$LLVM/bin/llvm-readelf" -d "$SO_SRC")"
+if grep -Fq '[libc++_shared.so]' <<< "$NEEDED"; then
+  cp "$LLVM/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JNI_DIR/libc++_shared.so"
+fi
 echo "已拷贝 .so（$(du -h "$JNI_DIR/libpeerdesk_mobile.so" | cut -f1)）到 $JNI_DIR"
 
 # local.properties 不进仓库，sdk.dir 每次由这里写
@@ -48,4 +55,7 @@ fi
   || fail "Gradle 构建失败（见上面的输出）。首次构建要联网下载依赖；离线时会失败。"
 
 [ -f "$APK" ] || fail "Gradle 说成功了，但没有找到 $APK。"
+if grep -Fq '[libc++_shared.so]' <<< "$NEEDED"; then
+  unzip -tqq "$APK" 'lib/arm64-v8a/libc++_shared.so' || fail "APK 缺少 Android C++ 运行时。"
+fi
 echo "APK：$APK（$(du -h "$APK" | cut -f1)）"

@@ -237,3 +237,71 @@ unsafe extern "C" fn pd_view_only(h: *mut Handle, enabled: bool) -> bool {
     let _ = h.gestures.get_mut().reset();
     true
 }
+
+use crate::tools::ToolSession;
+
+// 工具句柄与画面没有共享所有权。Swift 在主线程串行调用并在 stop 后清空指针。
+#[no_mangle]
+unsafe extern "C" fn pd_tool_start(
+    directory: *const c_char,
+    server: *const c_char,
+    code: *const c_char,
+    password: *const c_char,
+    terminal: bool,
+) -> *mut ToolSession {
+    // SAFETY: 调用者保证四个字符串在本次调用期间有效。工作线程只接收其副本。
+    let (Some(dir), Some(server), Some(code), Some(password)) = (unsafe {
+        (
+            copy_string(directory),
+            copy_string(server),
+            copy_string(code),
+            copy_string(password),
+        )
+    }) else {
+        return ptr::null_mut();
+    };
+    if dir.is_empty() || password.is_empty() || peerdesk_core::signal::parse_code(&code).is_none() {
+        return ptr::null_mut();
+    }
+    Box::into_raw(Box::new(ToolSession::start(
+        dir.into(),
+        server,
+        code,
+        password,
+        terminal,
+    )))
+}
+#[no_mangle]
+unsafe extern "C" fn pd_tool_send(
+    h: *mut ToolSession,
+    op: *const c_char,
+    a: *const c_char,
+    b: *const c_char,
+    c: *const c_char,
+) -> bool {
+    // SAFETY: 句柄只使用到 pd_tool_stop 为止。字符串在函数返回前转换为自有值。
+    let (Some(session), Some(op), Some(a), Some(b), Some(c)) = (unsafe {
+        (
+            h.as_ref(),
+            copy_string(op),
+            copy_string(a),
+            copy_string(b),
+            copy_string(c),
+        )
+    }) else {
+        return false;
+    };
+    session.send(&op, &a, &b, &c)
+}
+#[no_mangle]
+unsafe extern "C" fn pd_tool_poll(h: *mut ToolSession) -> *mut c_char {
+    // SAFETY: 由 Swift 主线程在 stop 之前使用。返回值复用 pd_free_string。
+    response(unsafe { h.as_ref() }.and_then(ToolSession::poll))
+}
+#[no_mangle]
+unsafe extern "C" fn pd_tool_stop(h: *mut ToolSession) {
+    if !h.is_null() {
+        // SAFETY: 与 pd_tool_start 的 Box::into_raw 配对，调用者只释放一次。
+        drop(unsafe { Box::from_raw(h) });
+    }
+}
