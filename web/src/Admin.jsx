@@ -1,129 +1,163 @@
-import { useState } from "react";
-import { postAdmin } from "./api.jsx";
+import { useRef, useState } from "react";
+import { MOCK, postAdmin, problem, TokenError } from "./api.jsx";
+import { Icon, PageTitle } from "./ui.jsx";
 
 const KEY = "peerdesk.adminToken";
 
 function readToken() {
-  try {
-    return sessionStorage.getItem(KEY) || "";
-  } catch {
-    return "";
-  }
-}
-function writeToken(v) {
-  try {
-    sessionStorage.setItem(KEY, v);
-  } catch {
-    /* 存储不可用时只在内存里保留 */
-  }
+  if (MOCK) return "";
+  try { return sessionStorage.getItem(KEY) || ""; } catch { return ""; }
 }
 
-export default function Admin() {
-  const [token, setToken] = useState(readToken());
-  const [addr, setAddr] = useState("");
-  const [quota, setQuota] = useState("0");
-  const [peerMsg, setPeerMsg] = useState(null);
-  const [issued, setIssued] = useState(null);
-  const [issueErr, setIssueErr] = useState(null);
+function writeToken(value) {
+  if (MOCK) return;
+  try {
+    if (value) sessionStorage.setItem(KEY, value);
+    else sessionStorage.removeItem(KEY);
+  } catch { /* 受限浏览器只在内存中保留。 */ }
+}
+
+function validAddress(value) {
+  const parts = /^(\[[0-9a-f:.%]+\]|[\d.]+):(\d+)$/i.exec(value);
+  if (!parts || Number(parts[2]) > 65535) return false;
+  if (parts[1].startsWith("[")) return parts[1].includes(":");
+  const octets = parts[1].split(".");
+  return octets.length === 4 && octets.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256);
+}
+
+function Issued({ value, dismiss }) {
   const [copied, setCopied] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  const changeToken = (v) => {
-    setToken(v);
-    writeToken(v);
-  };
-
-  const addPeer = async (e) => {
-    e.preventDefault();
-    if (!token) return setPeerMsg({ error: "请先填写管理令牌" });
-    if (!addr.trim()) return setPeerMsg({ error: "请填写节点地址，例如 10.0.0.2:7946" });
-    setBusy(true);
-    const r = await postAdmin("/api/peers", token, { addr: addr.trim() });
-    setBusy(false);
-    setPeerMsg(r.ok ? { ok: `已加入节点 ${addr.trim()}` } : { error: r.error });
-    if (r.ok) setAddr("");
-  };
-
-  const issue = async (e) => {
-    e.preventDefault();
-    setIssued(null);
-    setCopied(false);
-    if (!token) return setIssueErr("请先填写管理令牌");
-    const gb = Number(quota);
-    if (!Number.isFinite(gb) || gb < 0) return setIssueErr("流量额度必须是不小于 0 的数字");
-    setBusy(true);
-    const r = await postAdmin("/api/accounts", token, { quota_gb: gb });
-    setBusy(false);
-    if (r.ok && r.body?.token) {
-      setIssueErr(null);
-      setIssued(r.body);
-    } else {
-      setIssueErr(r.ok ? "服务器返回的数据不完整" : r.error);
-    }
-  };
-
-  const copy = async () => {
+  const [error, setError] = useState(false);
+  async function copy() {
     try {
-      await navigator.clipboard.writeText(issued.token);
+      await navigator.clipboard.writeText(value.token);
       setCopied(true);
+      setError(false);
     } catch {
       setCopied(false);
-      setIssueErr("复制失败，请手动选中令牌复制");
+      setError(true);
     }
-  };
+  }
+  return (
+    <div className="issued">
+      <p role="status" className="success">已签发会员令牌</p>
+      <p>账户 <span className="mono">{value.account}</span></p>
+      <p className="notice warning">令牌只显示这一次。切换页面或刷新后无法找回，请立即保存。</p>
+      <code className="token">{value.token}</code>
+      <div className="row">
+        <button onClick={copy} type="button"><Icon name="copy" />{copied ? "已复制" : "复制"}</button>
+        <button onClick={dismiss} type="button">我已保存</button>
+      </div>
+      {error && <p className="feedback error" role="alert">复制失败，请手动选中令牌复制。</p>}
+    </div>
+  );
+}
+
+function Feedback({ error, id }) {
+  return error && <p id={id} role="alert" className="feedback error">{error}</p>;
+}
+
+export default function Admin({ busy, setBusy }) {
+  const [token, setToken] = useState(readToken);
+  const [addr, setAddr] = useState("");
+  const [quota, setQuota] = useState("");
+  const [error, setError] = useState({});
+  const [joined, setJoined] = useState("");
+  const [issued, setIssued] = useState(null);
+  const tokenInput = useRef(null);
+  const addressInput = useRef(null);
+  const quotaInput = useRef(null);
+
+  function changeToken(value) {
+    setToken(value);
+    writeToken(value);
+    setError({});
+    setJoined("");
+  }
+
+  function reject(field, message) {
+    setError({ [field]: message });
+    const input = { token: tokenInput, addr: addressInput, quota: quotaInput }[field];
+    input.current.focus();
+  }
+
+  async function submit(event, field) {
+    event.preventDefault();
+    if (busy) return;
+    const peer = field === "addr";
+    if (peer) setJoined("");
+    if (!token.trim()) return reject("token", "请先填写管理令牌。");
+    if (peer && !validAddress(addr.trim())) return reject(field, "请填写 IP 地址和端口，例如 192.0.2.8:7946。");
+    if (!peer && (!/^\d+$/.test(quota) || !Number.isSafeInteger(Number(quota)))) {
+      return reject(field, "请输入非负整数。数值过大时，请减小额度。");
+    }
+    setError({});
+    setBusy(field);
+    try {
+      if (peer) {
+        await postAdmin("/api/peers", token.trim(), { addr: addr.trim() });
+        setJoined(addr.trim());
+        setAddr("");
+      } else {
+        const value = await postAdmin("/api/accounts", token.trim(), { quota_gb: Number(quota) });
+        setIssued(value);
+      }
+    } catch (err) {
+      reject(err instanceof TokenError ? "token" : field, problem(err));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   return (
-    <section>
-      <h2>管理操作</h2>
-      <div className="field">
+    <>
+      <PageTitle title="管理操作" />
+      <section className="panel">
         <label htmlFor="admin-token">管理令牌</label>
-        <input
-          id="admin-token"
-          type="password"
-          autoComplete="off"
-          value={token}
-          onChange={(e) => changeToken(e.target.value)}
-          placeholder="只保存在本标签页，关闭即清除"
-        />
-      </div>
-
-      <form className="action" onSubmit={addPeer}>
-        <h3>加入节点</h3>
         <div className="row">
-          <input value={addr} onChange={(e) => setAddr(e.target.value)} placeholder="host:port，如 10.0.0.2:7946" />
-          <button type="submit" disabled={busy}>
-            加入
-          </button>
+          <input id="admin-token" ref={tokenInput} type="password" autoComplete="off" value={token}
+            readOnly={!!busy} onChange={e => changeToken(e.target.value)} aria-invalid={!!error.token}
+            aria-describedby={error.token ? "token-error" : "token-help"} />
+          <button type="button" disabled={!!busy || !token} onClick={() => changeToken("")}>清除令牌</button>
         </div>
-        {peerMsg?.ok && <p className="okmsg">{peerMsg.ok}</p>}
-        {peerMsg?.error && <p className="error">{peerMsg.error}</p>}
-      </form>
-
-      <form className="action" onSubmit={issue}>
-        <h3>签发会员令牌</h3>
-        <div className="row">
-          <label htmlFor="quota">流量额度（GB，0 = 不限）</label>
-          <input id="quota" type="number" min="0" step="any" value={quota} onChange={(e) => setQuota(e.target.value)} />
-          <button type="submit" disabled={busy}>
-            签发
-          </button>
-        </div>
-        {issueErr && <p className="error">{issueErr}</p>}
-        {issued && (
-          <div className="issued">
-            <p>
-              账户：<span className="mono">{issued.account}</span>
-            </p>
+        <Feedback error={error.token} id="token-error" />
+        <p className="hint" id="token-help">
+          {MOCK ? "演示时请使用任意测试值，请勿输入真实令牌。" : "使用此节点配置的 admin_token。仅在当前标签页保存，可随时清除。"}
+        </p>
+      </section>
+      <div className="pair">
+        <section className="panel">
+          <h3>加入节点</h3>
+          <form onSubmit={e => submit(e, "addr")}>
+            <label htmlFor="address">节点地址</label>
             <div className="row">
-              <code className="token">{issued.token}</code>
-              <button type="button" onClick={copy}>
-                {copied ? "已复制" : "复制"}
-              </button>
+              <input id="address" ref={addressInput} value={addr} readOnly={!!busy} spellCheck="false"
+                placeholder="192.0.2.8:7946" aria-describedby={error.addr ? "address-error" : "address-help"}
+                aria-invalid={!!error.addr} onChange={e => { setAddr(e.target.value); setJoined(""); setError({}); }} />
+              <button className="primary" disabled={!!busy}>{busy === "addr" ? "加入中…" : "加入"}</button>
             </div>
-            <p className="error">令牌只显示这一次，离开或刷新页面后无法找回，请立即保存。</p>
-          </div>
-        )}
-      </form>
-    </section>
+            <Feedback error={error.addr} id="address-error" />
+            <p className="hint" id="address-help">使用集群通信端口。IPv6 地址请加方括号，如 [2001:db8::2]:7946。</p>
+            {joined && <p role="status" className="feedback success">已加入节点 {joined}</p>}
+          </form>
+        </section>
+        <section className="panel">
+          <h3>签发会员令牌</h3>
+          {issued ? <Issued value={issued} dismiss={() => { setIssued(null); setQuota(""); }} /> : (
+            <form onSubmit={e => submit(e, "quota")}>
+              <label htmlFor="quota">每月流量额度（GB）</label>
+              <div className="row">
+                <input id="quota" ref={quotaInput} inputMode="numeric" value={quota} readOnly={!!busy}
+                  aria-invalid={!!error.quota} aria-describedby={error.quota ? "quota-error" : "quota-help"}
+                  onChange={e => { setQuota(e.target.value); setError({}); }} />
+                <button disabled={!!busy}>{busy === "quota" ? "签发中…" : "签发"}</button>
+              </div>
+              <Feedback error={error.quota} id="quota-error" />
+              <p className="hint" id="quota-help">填写 0 表示不限制中继流量。签发后请立即保存令牌。</p>
+            </form>
+          )}
+        </section>
+      </div>
+    </>
   );
 }

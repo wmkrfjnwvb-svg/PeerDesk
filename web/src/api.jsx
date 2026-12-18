@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 
 export const REFRESH_MS = 5000;
 
@@ -16,8 +16,10 @@ const MOCK_DATA = {
   "/api/status": {
     version: "0.1.0",
     uptime_ms: 86400000,
-    alive: 3,
+    alive: 2,
     cluster_auth: true,
+    signal: { enabled: true, online: 22 },
+    relay: { enabled: true, sessions: 3, bytes: 120000000, dropped: 0 },
     plaintext_allowed: false,
     crypto: ["aes-256-gcm", "chacha20-poly1305"],
     node: { id: 1, region: "cn-east", addr: "10.0.0.1:7946", load_permille: 120, sessions: 3 },
@@ -50,70 +52,6 @@ const MOCK_DATA = {
   },
 };
 
-export async function getJson(path) {
-  if (MOCK) {
-    const key = path.split("?")[0];
-    if (key === "/api/route") return { node: { id: 1, region: "cn-east" } };
-    return MOCK_DATA[key];
-  }
-  const res = await fetch(path);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
-
-// 管理操作；返回 {ok, body} 或 {ok:false, error}，错误信息翻译成中文。
-export async function postAdmin(path, token, payload) {
-  if (MOCK) {
-    return path === "/api/accounts"
-      ? { ok: true, body: { account: "abcdef0123456789", token: "pdk1-MOCK-TOKEN-示例" } }
-      : { ok: true, body: { ok: true } };
-  }
-  let res;
-  try {
-    res = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    return { ok: false, error: `无法连接服务器：${err}` };
-  }
-  let body = null;
-  try {
-    body = await res.json();
-  } catch {
-    /* 非 JSON 响应 */
-  }
-  if (res.ok) return { ok: true, body };
-  if (res.status === 401) return { ok: false, error: "管理令牌不对" };
-  const detail = body && body.error ? `：${body.error}` : "";
-  return { ok: false, error: `请求失败（HTTP ${res.status}）${detail}` };
-}
-
-// 每 5 秒刷新一次；失败时保留上一次数据并带上错误，不会白屏。
-export function usePolled(path) {
-  const [state, setState] = useState({ data: null, error: null, loading: true });
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const data = await getJson(path);
-        if (!cancelled) setState({ data, error: null, loading: false });
-      } catch (err) {
-        if (!cancelled) setState((p) => ({ data: p.data, error: String(err), loading: false }));
-      }
-    };
-    setState((p) => ({ ...p, loading: true }));
-    load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [path]);
-  return state;
-}
-
 export function formatBytes(n) {
   if (!Number.isFinite(n)) return "–";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -127,13 +65,110 @@ export function formatBytes(n) {
 }
 
 export function formatYuan(cents) {
+  if (!Number.isFinite(cents)) return "–";
   return `¥${(cents / 100).toFixed(2)}`;
 }
 
-export function ErrorLine({ error, what }) {
-  return error ? (
-    <p className="error">
-      {what}获取失败：{error}（每 5 秒自动重试）
-    </p>
-  ) : null;
+export class TokenError extends Error {}
+
+// 只访问同源 API。管理请求不跟随重定向，也不自动重试。
+async function request(path, options) {
+  const timeout = AbortSignal.timeout?.(15000);
+  const signal = options.signal && timeout && AbortSignal.any
+    ? AbortSignal.any([options.signal, timeout]) : options.signal ?? timeout;
+  const res = await fetch(path, { ...options, signal, redirect: "error", cache: "no-store" });
+  if (!res.ok) {
+    if (res.status === 401) throw new TokenError("管理令牌不对，请核对后重试。");
+    if (res.status === 403) throw new Error("此节点不允许管理操作，请检查 admin_token 配置。");
+    if (res.status === 404 && path.startsWith("/api/route?")) throw new Error("该区域没有可用节点，请检查节点状态。");
+    const body = await res.json().catch(() => null);
+    const detail = typeof body?.error === "string" ? " · " + body.error : "";
+    throw new Error("请求失败（HTTP " + res.status + "）" + detail);
+  }
+  return res.json().catch(() => null);
+}
+
+export function problem(err) {
+  if (err.name === "TimeoutError") return "请求超时，请检查网络连接。";
+  if (err instanceof TypeError) return "无法连接服务器，请检查网络和管理端口。";
+  return err.message;
+}
+
+export async function getJson(path, signal) {
+  const [key, query] = path.split("?");
+  if (MOCK && key === "/api/route") return { node: { id: 1, region: "cn-east" } };
+  const data = MOCK ? MOCK_DATA[key] : await request(path, { signal });
+  const month = Number(new URLSearchParams(query).get("month"));
+  const result = MOCK && month ? { ...data, month } : data;
+  if (!validReply(key, result, month)) throw new Error("服务器返回的数据不完整或与查询不符，请核对服务端版本。");
+  return result;
+}
+
+function validNode(node) {
+  return Number.isFinite(node?.id) && typeof node.region === "string" && typeof node.addr === "string"
+    && Number.isFinite(node.load_permille) && Number.isFinite(node.sessions);
+}
+
+function validAccount(row) {
+  return typeof row?.account === "string" &&
+    [row.bytes, row.cluster_bytes, row.sessions, row.cents].every(Number.isFinite);
+}
+
+function validReply(path, data, month) {
+  if (path === "/api/cluster") return Array.isArray(data?.nodes) && data.nodes.every(validNode);
+  if (path === "/api/usage") {
+    return Array.isArray(data?.accounts) && data.accounts.every(validAccount) && (!month || data.month === month);
+  }
+  if (path === "/api/status") {
+    return validNode(data?.node) && Array.isArray(data.members) && data.members.every(validNode)
+      && Array.isArray(data.crypto) && Number.isFinite(data.uptime_ms) && Number.isFinite(data.alive);
+  }
+  return Number.isFinite(data?.node?.id) && typeof data.node.region === "string";
+}
+
+export async function postAdmin(path, token, payload) {
+  const issue = path === "/api/accounts";
+  if (MOCK) return issue ? { account: "abcdef0123456789", token: "pdk1-MOCK-TOKEN-示例" } : { ok: true };
+  const body = await request(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    body: JSON.stringify(payload),
+  });
+  const accepted = issue
+    ? typeof body?.token === "string" && body.token && typeof body.account === "string" && body.account
+    : body?.ok === true;
+  if (!accepted) throw new Error("服务器返回的数据不完整，请先核对操作结果。");
+  return body;
+}
+
+// 同一查询失败时保留上次成功值。切换月份时旧数据立即失效，卸载或重试时中止旧请求。
+export function usePolled(path) {
+  const [state, setState] = useState(null);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer;
+    const load = async () => {
+      try {
+        const data = await getJson(path, controller.signal);
+        if (!controller.signal.aborted) setState({ path, data, revision, updated: new Date() });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setState(prev => ({
+          ...(prev?.path === path ? prev : {}), path, revision, error: problem(err),
+        }));
+      }
+      if (!controller.signal.aborted && !MOCK) timer = setTimeout(load, REFRESH_MS);
+    };
+    load();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [path, revision]);
+  const current = state?.path === path ? state : null;
+  return {
+    ...current, loading: current?.revision !== revision,
+    refresh: () => setRevision(n => n + 1),
+  };
 }

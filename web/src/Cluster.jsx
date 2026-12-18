@@ -1,116 +1,67 @@
-import { ErrorLine, usePolled } from "./api.jsx";
+import { usePolled } from "./api.jsx";
+import { DataTable, Metrics, PageTitle } from "./ui.jsx";
 
-const STATES = [
-  ["alive", "存活"],
-  ["suspect", "可疑"],
-  ["dead", "离线"],
+const STATES = { alive: "在线", suspect: "心跳异常", dead: "离线" };
+const ROLES = [["paid", "付费集群"], ["free", "免费集群"]];
+const columns = [
+  ["节点", "id"], ["区域"], ["状态", "health"], ["集群地址", "address"],
+  ["信令", "address"], ["中继", "address"], ["负载", "load"], ["会话", "num"],
 ];
-const ROLES = [
-  ["paid", "付费集群"],
-  ["free", "免费集群"],
-];
+
+export function Health({ state }) {
+  const known = Object.hasOwn(STATES, state);
+  return <span className={"health-label " + (known ? state : "")}>{known ? STATES[state] : "状态未知"}</span>;
+}
+
+export function NodeId({ node }) {
+  return <>{node.id}{node.self && <span className="tag">本节点</span>}</>;
+}
 
 export function Load({ permille }) {
+  if (!Number.isFinite(permille)) return "–";
   const pct = Math.round(permille / 10);
-  const level = permille >= 900 ? "bad" : permille >= 700 ? "warn" : "ok";
+  const level = permille >= 900 ? "dead" : permille >= 700 ? "suspect" : "alive";
   return (
-    <span className="load">
-      <span className="bar">
-        <span className={`fill ${level}`} style={{ width: `${Math.min(pct, 100)}%` }} />
-      </span>
+    <span className={"meter " + level}>
+      <span className="track" aria-hidden="true"><span style={{ width: Math.min(pct, 100) + "%" }} /></span>
       {pct}%
     </span>
   );
 }
 
-function Counts({ nodes }) {
+function Group({ title, nodes }) {
+  const rows = nodes.map(n => [n.id, [
+    <NodeId node={n} />, n.region, <Health state={n.state} />, n.addr || "–", n.signal || "未启用",
+    n.relay || "未启用", <Load permille={n.load_permille} />, n.sessions,
+  ]]);
   return (
-    <span className="counts">
-      共 {nodes.length} 台
-      {STATES.map(([k, label]) => {
-        const n = nodes.filter((x) => x.state === k).length;
-        return n > 0 || k === "alive" ? (
-          <span key={k} className={`state ${k}`}>
-            {label} {n}
-          </span>
-        ) : null;
-      })}
-    </span>
-  );
-}
-
-function RoleTable({ title, nodes }) {
-  return (
-    <div className="group">
-      <h3>
-        {title} <Counts nodes={nodes} />
-      </h3>
-      {nodes.length === 0 ? (
-        <p className="muted">暂无节点</p>
-      ) : (
-        <div className="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>节点</th>
-                <th>区域</th>
-                <th>状态</th>
-                <th>集群地址</th>
-                <th>信令</th>
-                <th>中继</th>
-                <th>负载</th>
-                <th className="num">会话</th>
-              </tr>
-            </thead>
-            <tbody>
-              {nodes.map((n) => (
-                <tr key={n.id} className={`row-${n.state}`}>
-                  <td>
-                    {n.id}
-                    {n.self && <span className="tag">本页所在节点</span>}
-                  </td>
-                  <td>{n.region}</td>
-                  <td>
-                    <span className={`state ${n.state}`}>{STATES.find(([k]) => k === n.state)?.[1] ?? n.state}</span>
-                  </td>
-                  <td className="mono">{n.addr}</td>
-                  <td className="mono">{n.signal}</td>
-                  <td className="mono">{n.relay}</td>
-                  <td>
-                    <Load permille={n.load_permille} />
-                  </td>
-                  <td className="num">{n.sessions}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
+    <section className="panel">
+      <h3>{title} <span className="muted small">{nodes.length} 台</span></h3>
+      {nodes.length ? <DataTable label={title} kind="cluster" columns={columns} rows={rows} />
+        : <p className="empty">暂无节点。请检查节点角色或在管理操作中加入节点。</p>}
+    </section>
   );
 }
 
 export default function Cluster() {
-  const { data, error, loading } = usePolled("/api/cluster");
-  const nodes = data?.nodes ?? [];
-  const known = ROLES.map(([k]) => k);
-  const other = nodes.filter((n) => !known.includes(n.role));
+  const poll = usePolled("/api/cluster");
+  const nodes = poll.data?.nodes ?? [];
+  const other = nodes.filter(n => !ROLES.some(([key]) => n.role === key));
+  const counts = Object.entries(STATES).map(([key, label]) =>
+    [label, nodes.filter(n => n.state === key).length, key]
+  );
   return (
-    <section>
-      <h2>集群总览</h2>
-      <ErrorLine error={error} what="集群信息" />
-      {!data && loading && <p className="muted">加载中…</p>}
-      {data && (
+    <>
+      <PageTitle title="集群总览" poll={poll} />
+      {poll.data && (
         <>
-          <p className="summary">
-            <Counts nodes={nodes} />
-          </p>
-          {ROLES.map(([k, label]) => (
-            <RoleTable key={k} title={label} nodes={nodes.filter((n) => n.role === k)} />
-          ))}
-          {other.length > 0 && <RoleTable title="未分类" nodes={other} />}
+          <Metrics items={[["全部节点", nodes.length, "nodes"], ...counts]} />
+          {ROLES.map(([key, label]) =>
+            <Group key={key} title={label} nodes={nodes.filter(n => n.role === key)} />
+          )}
+          {other.length > 0 && <Group title="未分类" nodes={other} />}
         </>
       )}
-    </section>
+    </>
   );
 }

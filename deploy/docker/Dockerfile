@@ -10,6 +10,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
+COPY crates/client/assets/window-icon.png /src/crates/client/assets/window-icon.png
 RUN npm run build
 
 # ---------- 2. 服务端（musl 静态链接） ----------
