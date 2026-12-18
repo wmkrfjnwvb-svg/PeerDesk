@@ -669,10 +669,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev nasm
       - uses: Swatinem/rust-cache@v2
         with:
-          key: package-linux
+          key: package-linux-simd
       - name: Package
         run: |
           echo "SHORT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"

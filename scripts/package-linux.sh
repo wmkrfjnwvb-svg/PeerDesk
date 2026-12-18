@@ -3,14 +3,16 @@
 # 图标由 scripts/make-icons.py 生成（packaging/icons/）。
 # 用法：scripts/package-linux.sh [输出目录，默认 dist]
 # 在尽量老的发行版上构建（CI 用 Ubuntu 22.04），新的发行版都能运行（glibc 向后兼容）。
-# 前置：sudo apt install libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev（libva、libgbm 只在构建时要；运行时可选）
+# 前置：sudo apt install libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev nasm（libva、libgbm 只在构建时要；运行时可选）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$(mkdir -p "${1:-dist}" && cd "${1:-dist}" && pwd)
 short=$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
 name="peerdesk-$short-linux-x64"
 
-cargo build --release -p peerdesk
+# NASM 缺失时上游会静默退回通用代码；只看程序能否编过会漏掉旧缓存。
+cargo build --locked --release -p peerdesk --message-format=json-render-diagnostics |
+  python3 -I scripts/check-linux-openh264.py
 stage="target/package/$name"
 rm -rf "$stage" && mkdir -p "$stage"
 cp target/release/peerdesk "$stage/"
