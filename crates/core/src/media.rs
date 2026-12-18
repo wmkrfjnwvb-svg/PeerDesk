@@ -325,6 +325,8 @@ enum FollowingCapture {
 /// 留着重传的一帧数据分片。
 #[derive(Debug, Clone)]
 struct Kept {
+    /// 只标记同一幅画面的软件细化。不能把关键帧或恢复后的首张输入当成尾部。
+    refinement: bool,
     frame: u32,
     resume: service::Resume,
     following: FollowingCapture,
@@ -2262,6 +2264,10 @@ impl MediaSender {
         let reserved = actual.wire_bytes().saturating_add(cost.reference);
         let resume = self.publication(job, layout.background, frame_cost, reserved);
         self.recent.push_back(Kept {
+            refinement: !encoded.key
+                && !frame_cost.hardware
+                && job.control.phase == control::Phase::Refinement
+                && hint.is_none_or(Hint::same_as_previous),
             frame: frame_id,
             resume,
             input: resume.frame_input(job.frame_input(encoded.key, hint)),
@@ -2619,6 +2625,9 @@ impl MediaSender {
             .stats
             .nack_requests
             .saturating_add(u32::try_from(requests.missing.len()).unwrap_or(u32::MAX));
+        if let Some(frame) = plan.deferred_tail {
+            self.network.deferred_tail = Some(frame);
+        }
         let selected = plan.commit(&mut self.network.attempts, &mut self.stats);
         // 只有确实被额度挡住才退出应用受限，收到 NACK 本身不能证明拥塞。
         if selected.capped {

@@ -136,6 +136,39 @@ impl Attempts {
         Some(high.saturating_add(high - low))
     }
 
+    /// 只为本轮仍然连续推进的原片算一次。需要全部交网、没有重传、没有已知缺口。
+    /// 不能用一批到达的首个回报推断持续推进。末尾尚未被覆盖，等到同一帧已观察到的最大回报间隔再加一次实测波动。
+    pub fn advancing_tail(&self, frame: u32, now: Time) -> Option<u64> {
+        let mut low = u64::MAX;
+        let mut high = 0;
+        let mut previous = false;
+        let mut fresh = false;
+        let mut tail = false;
+        for slot in self.frames.get(&frame)? {
+            let packet = slot.latest?;
+            if slot.retry().is_some() {
+                return None;
+            }
+            if self.after_frontier(packet.seq) {
+                tail = true;
+                continue;
+            }
+            let (when, true) = packet.report? else {
+                return None;
+            };
+            if tail {
+                return None;
+            }
+            previous |= when < now;
+            fresh |= when == now;
+            let elapsed = when.since(packet.at);
+            low = low.min(elapsed);
+            high = high.max(elapsed);
+        }
+        // retry_after 比较严格小于，右端的微秒也属于本次回报的覆盖范围。
+        (previous && fresh && tail).then(|| high.saturating_add(high - low).saturating_add(1))
+    }
+
     pub fn after_frontier(&self, seq: u32) -> bool {
         self.high.is_none_or(|old| newer(seq, old))
     }

@@ -64,22 +64,53 @@ impl MediaSender {
             && self.fec == Fec::Rs
             && feedback.is_some_and(|f| f.loss_permille == 0)
             && self.network.advancing_at(now);
+        let rate_bps = self.network.encoding_bps_at(now);
         let prior_age_us = if confirmed && self.network.prior_parity(self.sent_start) {
             self.network.observation_age(now)
         } else if self.continues_slow_refinement() {
             self.network
                 .split_queue_age(now, self.rtt_us, self.last_frame.saturating_sub(1))
         } else {
-            0
+            self.retry_age(now, feedback, rate_bps)
         };
         Path {
-            rate_bps: self.network.encoding_bps_at(now),
+            rate_bps,
             rtt_us: self.rtt_us,
             deadline_us: self.cfg.deadline_us,
             feedback,
             confirmed,
             prior_age_us,
         }
+    }
+
+    /// 末帧已交付，最近一份回报只覆盖前一段补片。把新输入的在途占线时间
+    /// 从经过的时间里先扣掉，不把空闲和新工作同时计为旧排队的消化时间。
+    fn retry_age(&self, now: Time, feedback: Option<Feedback>, rate_bps: u64) -> u64 {
+        let Some(report) = feedback else { return 0 };
+        let age = self.network.observation_age(now);
+        if self.network.deferred_tail != Some(report.floor)
+            || age >= self.rtt_us
+            || report.loss_permille != 0
+            || !report.confirms(report.floor)
+            || rate_bps == 0
+        {
+            return 0;
+        }
+        let Some(oldest) = self.flight.frames().next() else {
+            return 0;
+        };
+        if report.floor.checked_add(1) != Some(oldest.id)
+            || !self.network.prior_retry(oldest.published)
+        {
+            return 0;
+        }
+        let work = self.flight.recent_bytes(now, self.rtt_us);
+        let charge = work
+            .body
+            .saturating_add(work.reference)
+            .saturating_mul(8_000_000)
+            .div_ceil(rate_bps);
+        age.saturating_sub(charge)
     }
 
     pub(super) fn budget_inputs(&self, now: Time) -> budget::Inputs {

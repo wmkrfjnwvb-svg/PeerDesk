@@ -67,6 +67,7 @@ pub struct Decision {
 
 /// 缓存仅提供内容，能否再发送由在途状态决定。不得从缓存寿命推算帧寿命。
 pub(super) struct Inventory<'a> {
+    idle: Option<u32>,
     pub flight: &'a Flight,
     pub kept: &'a VecDeque<Kept>,
     pub attempts: &'a Attempts,
@@ -116,6 +117,7 @@ pub(super) struct Round {
     allowance_bytes: u64,
     used_bytes: u64,
     tail: Option<TailWait>,
+    advancing: Option<(u32, u64)>,
 }
 
 /// 按交网包龄计时，同时给参考帧剩余的服务期限留下一个往返。
@@ -156,6 +158,7 @@ impl Round {
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
+            advancing: None,
             tail: None,
         }
     }
@@ -218,7 +221,7 @@ impl Round {
         &self,
         id: Fragment,
         inventory: &Inventory<'a>,
-        planned: &BTreeSet<Fragment>,
+        plan: &mut Plan,
     ) -> (Decision, Option<&'a Outgoing>) {
         let k = match inventory.current(id.0) {
             Ok(k) => k,
@@ -232,7 +235,7 @@ impl Round {
         if inventory.attempts.received(id) {
             return (self.decide(id, sent, Reason::Received), None);
         }
-        if planned.contains(&id) || inventory.attempts.retry(id) == Some(Retry::Queued) {
+        if plan.reserved.contains(&id) || inventory.attempts.retry(id) == Some(Retry::Queued) {
             return (self.decide(id, None, Reason::RetryQueued), None);
         }
         let Some(at) = sent else {
@@ -242,6 +245,13 @@ impl Round {
         d.wait_us = self.retry_after(inventory, k, id, at);
         if self.now.since(at) < d.wait_us {
             return (d, None);
+        }
+        if let Some((_, wait)) = self.advancing.filter(|&(frame, _)| frame == id.0) {
+            if self.now.since(at) < wait {
+                plan.deferred_tail = Some(id.0);
+                d.wait_us = wait;
+                return (d, None);
+            }
         }
         d.reason = Reason::Schedule;
         (d, Some(packet))
@@ -254,6 +264,27 @@ impl Round {
         inventory: &Inventory<'_>,
         mut observe: impl FnMut(Decision),
     ) -> Plan {
+        if let Some(frame) = inventory
+            .idle
+            .filter(|&frame| requests.iter().any(|id| id.0 == frame))
+        {
+            let progress = inventory
+                .flight
+                .frames()
+                .any(|p| p.id == frame && p.progress.is_some_and(|(at, _)| at == self.now));
+            if progress
+                && inventory.flight.protected_progress(frame)
+                && inventory
+                    .kept
+                    .back()
+                    .is_some_and(|k| k.frame == frame && k.refinement)
+            {
+                self.advancing = inventory
+                    .attempts
+                    .advancing_tail(frame, self.now)
+                    .map(|us| (frame, us.min(inventory.return_limit_us)));
+            }
+        }
         let mut plan = Plan {
             approved: self.now,
             ..Plan::default()
@@ -264,7 +295,7 @@ impl Round {
                 observe(self.decide(id, None, Reason::Capped(plan.capped)));
                 break;
             }
-            let (decision, packet) = self.check(id, inventory, &plan.reserved);
+            let (decision, packet) = self.check(id, inventory, &mut plan);
             #[cfg(feature = "network-trace")]
             inventory.trace_evidence(decision);
             observe(decision);
@@ -289,6 +320,7 @@ impl Round {
 /// 消费一次计划，登记排队及旧口径计数。实际发送时刻只能由 on_packet_sent 记录。
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) deferred_tail: Option<u32>,
     approved: Time,
     packets: Vec<Outgoing>,
     reserved: BTreeSet<Fragment>,
@@ -361,6 +393,13 @@ impl QuietWindow {
 impl super::MediaSender {
     pub(super) fn repair_inventory(&self) -> Inventory<'_> {
         Inventory {
+            idle: (self.codec == super::Codec::H264
+                && self.reports
+                && self.fec == super::Fec::Rs
+                && self.refinement() == super::RefineStatus::Idle
+                && self.input_since.is_none()
+                && self.network.queued_without_gap(self.last_frame))
+            .then_some(self.last_frame),
             flight: &self.flight,
             kept: &self.recent,
             attempts: &self.network.attempts,

@@ -74,6 +74,7 @@ impl LinkState {
 enum Arrivals {
     Empty,
     Parity(Time),
+    Retry(Time),
     Original(u32),
     Other,
 }
@@ -83,6 +84,15 @@ impl Arrivals {
         let Some(first) = packets.iter().find(|p| p.recv_time.is_some()) else {
             return Self::Empty;
         };
+        if packets.iter().all(|p| {
+            p.recv_time.is_some() && p.sent.kind == crate::cc::report::PacketKind::Retransmit
+        }) {
+            return Self::Retry(
+                packets
+                    .iter()
+                    .fold(first.sent.send_time, |at, p| at.max(p.sent.send_time)),
+            );
+        }
         // 只有全部原片都已匹配且属于同一帧，才可把本次排队单独归给这帧。
         let frame = first.sent.frame;
         if !packets.iter().all(|p| {
@@ -111,6 +121,8 @@ pub(super) struct Network {
     delivery: Option<delivery::Window>,
     last: Option<(Time, Observation)>,
     arrivals: Arrivals,
+    /// 暂缓过尾片的最后一帧。只有确认恰好推进到这一帧时才可折算旧补片排队。
+    pub(super) deferred_tail: Option<u32>,
     /// 本份反馈中确认收到的最新原片实际交网时刻。补发、校验和探测不证明新档位已送达。
     pub(super) original_sent: Option<Time>,
     /// 当前报告中明确跳过的原片。不能证明送达，也不能用于恢复。
@@ -148,6 +160,7 @@ impl Network {
             delivery: None,
             last: None,
             arrivals: Arrivals::Empty,
+            deferred_tail: None,
             original_sent: None,
             original_gap: None,
             advancing: false,
@@ -183,6 +196,24 @@ impl Network {
 
     pub fn unreported_retry(&self, frame: u32, start: Option<Time>) -> bool {
         start.is_some_and(|at| self.history.unreported_retries(at).any(|id| id == frame))
+    }
+
+    /// 只有同一份观测确认之前的帧已结算、排队达到目标并且近期没有原片缺口时，
+    /// 才考虑等候末帧后续的进度。丢包、乱序路径仍按原补发时限恢复。
+    pub(super) fn queued_without_gap(&self, frame: u32) -> bool {
+        self.last.is_some_and(|(at, o)| {
+            o.feedback.loss_permille == 0
+                && u64::from(o.feedback.queue_delay_us) >= super::budget::QUEUE_TARGET_US
+                && o.feedback.floor.checked_add(1) == Some(frame)
+                && !self.history.recent_original_gap(at)
+        })
+    }
+
+    /// 本次只确认旧重传，且没有更晚尚未对账的补片。
+    pub fn prior_retry(&self, boundary: Time) -> bool {
+        self.advancing
+            && matches!(self.arrivals, Arrivals::Retry(sent) if sent < boundary
+                && self.history.unreported_retries(sent).next().is_none())
     }
 
     /// 旧校验不能说明新输入引起拥塞。但开编后另有未对账的补发时，
@@ -398,6 +429,7 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        self.deferred_tail = None;
         self.original_sent = None;
         self.original_gap = None;
         self.advancing = false;

@@ -292,6 +292,12 @@ impl SendHistory {
         self.latest_original_gap
     }
 
+    /// 一次反馈的丢包率归零不代表发送历史内没有出现原片缺口。
+    pub(crate) fn recent_original_gap(&self, now: Time) -> bool {
+        self.latest_original_gap
+            .is_some_and(|(sent, _)| now.since(sent) <= HISTORY_US)
+    }
+
     /// 对账一份报告：报告里每个能在历史里找到的包，按序号顺序交出。报告过的包从历史里去掉。
     pub fn resolve(&mut self, report: &ArrivalReport) -> Vec<PacketResult> {
         self.resolve_with(report, |_, _| {})
@@ -629,6 +635,7 @@ mod tests {
             });
         }
         assert_eq!(history.latest_original_gap(), None);
+        assert!(!history.recent_original_gap(Time(30)));
         for (base_seq, arrival) in [
             (2, None),
             (1, None),
@@ -642,6 +649,8 @@ mod tests {
             };
             history.resolve(&report);
             assert_eq!(history.latest_original_gap(), Some((Time(20), 11)));
+            assert!(history.recent_original_gap(Time(20 + HISTORY_US)));
+            assert!(!history.recent_original_gap(Time(21 + HISTORY_US)));
         }
     }
 }

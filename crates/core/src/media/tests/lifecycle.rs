@@ -1694,3 +1694,129 @@ fn unaccepted_change_reclaims_input_budget_even_when_an_older_frame_was_sent() {
         );
     }
 }
+
+fn busy_tail_report(seq: u32, arrived: bool, missing: &[(u32, u16)]) -> Vec<u8> {
+    encode_feedback_v2(
+        &Feedback {
+            queue_delay_us: 50_000,
+            ..Feedback::default()
+        },
+        missing,
+        Some(&ArrivalReport {
+            base_seq: seq,
+            arrivals: vec![arrived.then_some(Time(1_000))],
+        }),
+    )
+}
+
+fn idle_tail() -> MediaSender {
+    let mut tx = awaiting_receipt();
+    // 保留同一份发包历史，只改变末帧的来源。
+    tx.recent.back_mut().unwrap().refinement = true;
+    tx.refine = RefineStatus::Idle;
+    tx.on_feedback_datagram(
+        Time(40_000),
+        &busy_tail_report(1, true, &[(1, PROGRESS | 1)]),
+    )
+    .unwrap();
+    tx
+}
+
+#[test]
+fn advancing_idle_tail_only_waits_for_the_current_contiguous_report() {
+    let mut tx = idle_tail();
+    let next = busy_tail_report(2, true, &[(1, PROGRESS | 2), (1, 2)]);
+    assert!(tx
+        .on_feedback_datagram(Time(150_000), &next)
+        .unwrap()
+        .is_empty());
+    assert_eq!(tx.network.deferred_tail, Some(1));
+    assert_eq!(
+        tx.network.attempts.advancing_tail(1, Time(150_000)),
+        Some(260_000)
+    );
+    // 同一回报或者只重复请求不能再延长。
+    let copied = tx.on_feedback_datagram(Time(151_000), &next).unwrap();
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].fragment, Some((1, 2)));
+    assert_eq!(tx.network.attempts.advancing_tail(1, Time(150_000)), None);
+    tx.delivery_path_changed(Time(152_000));
+    assert_eq!(tx.network.deferred_tail, None);
+}
+
+#[test]
+fn initial_reports_holes_and_new_input_keep_the_normal_repair_deadline() {
+    for kind in 0..7 {
+        let mut tx = idle_tail();
+        let mut next = busy_tail_report(2, true, &[(1, PROGRESS | 2), (1, 2)]);
+        match kind {
+            0 => {
+                tx = awaiting_receipt();
+                tx.recent.back_mut().unwrap().refinement = true;
+                next = busy_tail_report(1, true, &[(1, PROGRESS | 1), (1, 2)]);
+            }
+            1 => next = busy_tail_report(2, false, &[(1, PROGRESS | 2), (1, 2)]),
+            2 => tx.screen_changed(Time(70_000)),
+            3 => tx.refine = RefineStatus::Pending,
+            4 => tx.recent.back_mut().unwrap().refinement = false,
+            5 => next = packet_report(2, true, &[(1, PROGRESS | 2), (1, 2)]),
+            _ => next = busy_tail_report(2, true, &[(1, PROGRESS | 1), (1, 2)]),
+        }
+        let batch = tx.on_feedback_datagram(Time(150_000), &next).unwrap();
+        assert_eq!(batch.len(), 1, "case {kind}");
+        assert_eq!(tx.network.deferred_tail, None);
+    }
+}
+
+#[test]
+fn a_matching_delivery_boundary_can_age_only_old_retry_work() {
+    let mut tx = awaiting_receipt();
+    // 一次补片额度只够前三片，分两轮交网。
+    for pair in 0..2u16 {
+        let ask = encode_feedback_v2(
+            &Feedback::default(),
+            &[(1, pair * 2), (1, pair * 2 + 1)],
+            None,
+        );
+        let time = 70_000 + u64::from(pair) * 2_000;
+        let copies = tx.on_feedback_datagram(Time(time), &ask).unwrap();
+        assert_eq!(copies.len(), 2);
+        for (seq, copy) in (6 + u32::from(pair) * 2..).zip(&copies) {
+            tx.on_packet_sent(Time(time + 1000), seq, copy);
+        }
+    }
+    let job = tx.start_frame(Time(80_000), 50_000);
+    tx.finish_frame(
+        Time(80_000),
+        &job,
+        Some(ownership_key_payload(256, (640, 360))),
+        false,
+    )
+    .unwrap();
+    let feedback = encode_feedback_v2(
+        &Feedback {
+            floor: 1,
+            delivered: 1,
+            queue_delay_us: 30_000,
+            ..Feedback::default()
+        },
+        &[],
+        Some(&ArrivalReport {
+            base_seq: 6,
+            arrivals: (0..4).map(|i| Some(Time(76_000 + 100 * i))).collect(),
+        }),
+    );
+    tx.on_feedback_datagram(Time(95_000), &feedback).unwrap();
+    assert!(tx.network.prior_retry(Time(80_000)));
+    assert!(!tx.network.prior_retry(Time(73_000)));
+    let now = Time(110_000);
+    assert_eq!(tx.budget_inputs(now).prior_age_us, 0);
+    tx.network.deferred_tail = Some(1);
+    assert_eq!(tx.budget_inputs(Time(95_000)).prior_age_us, 0);
+    let age = tx.budget_inputs(now).prior_age_us;
+    assert!(age > 0 && age < 15_000, "{age}");
+    let stale = Time(95_000).plus(tx.rtt_us);
+    assert_eq!(tx.budget_inputs(stale).prior_age_us, 0);
+    tx.delivery_path_changed(now);
+    assert_eq!(tx.budget_inputs(now).prior_age_us, 0);
+}
