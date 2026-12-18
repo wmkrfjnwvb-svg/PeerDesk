@@ -31,3 +31,12 @@ bool pd_text(const PDHandle *, const char *text);
 bool pd_key(const PDHandle *, uint16_t code, bool down);
 void pd_free_string(char *text);
 void pd_stop(PDHandle *);
+
+// Independent authenticated tools. All calls are issued on the main thread.
+// pd_tool_poll returns owned UTF-8 JSON or NULL, released via pd_free_string.
+typedef struct PDTool PDTool;
+PDTool *pd_tool_start(const char *directory, const char *server, const char *code, const char *password,
+                      bool terminal);
+bool pd_tool_send(PDTool *, const char *op, const char *a, const char *b, const char *c);
+char *pd_tool_poll(PDTool *);
+void pd_tool_stop(PDTool *);

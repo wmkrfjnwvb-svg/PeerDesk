@@ -6,40 +6,173 @@ struct GestureChange: Decodable {
     let factor, cx, cy, dx, dy: CGFloat?
 }
 
+enum DeviceAction: String, CaseIterable, Identifiable {
+    case desktop, terminal, files
+    var id: String { rawValue }
+    var title: LocalizedStringKey {
+        switch self {
+        case .desktop: return "Remote control"
+        case .terminal: return "Terminal"
+        case .files: return "Files"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .desktop: return "desktopcomputer"
+        case .terminal: return "terminal"
+        case .files: return "folder"
+        }
+    }
+}
+
 @MainActor
 final class Session: ObservableObject {
     @Published var form = ConnectionForm()
     @Published private(set) var video: PDVideo?
+    @Published private(set) var tool: ToolSession?
+    @Published private(set) var remember = false
+    @Published private(set) var action = DeviceAction.desktop
+    @Published private(set) var passwordNotice = ""
+    private let passwords: any DevicePasswords
+    private let defaults: UserDefaults
+    private var owner: String?
+    // An app switch can also be a trip to the website or the document picker.
+    // Keep this draft in process memory only, and only for exactly the same target.
+    private var pausedDraft: (target: PasswordTarget, text: String)?
+    var idle: Bool { handle == nil && tool == nil }
+    private var target: PasswordTarget? { PasswordTarget(owner: owner, form: form) }
     @Published private(set) var name = "PeerDesk"
     @Published private(set) var metrics = ""
     @Published private(set) var notice = ""
     @Published private(set) var controls = SessionControls()
     var connected: Bool { controls.authenticated }
     @Published private(set) var mac = false
-    @Published private(set) var history = DeviceHistory(data: UserDefaults.standard.data(forKey: "recent"))
+    @Published private(set) var history = DeviceHistory()
     private var handle: OpaquePointer?
     private var timer: Timer?
     private var route = ""
     private let decoder = JSONDecoder()
 
-    init() {
-        form.server = UserDefaults.standard.string(forKey: "server") ?? ""
-        form.code = UserDefaults.standard.string(forKey: "code") ?? ""
+    init(defaults: UserDefaults = .standard, passwords: any DevicePasswords = LocalPasswords()) {
+        self.defaults = defaults
+        self.passwords = passwords
+        history = DeviceHistory(data: defaults.data(forKey: "recent"))
+        form.server = defaults.string(forKey: "server") ?? ""
+        form.code = defaults.string(forKey: "code") ?? ""
+        restorePassword()
+    }
+
+    func setOwner(_ value: String?) {
+        guard owner != value else { return }
+        stop()
+        owner = value
+        pausedDraft = nil
+        form.password = ""
+        action = .desktop
+        restorePassword()
+    }
+
+    func edit(code: String? = nil, server: String? = nil) {
+        guard idle else { return }
+        let previous = target
+        if let server { form.server = server }
+        if let code { form.code = code }
+        notice = ""
+        if previous != target {
+            pausedDraft = nil
+            action = .desktop
+            restorePassword()
+        }
+    }
+
+    func saveServer(_ server: String) {
+        guard idle else { return }
+        edit(server: server.trimmingCharacters(in: .whitespacesAndNewlines))
+        defaults.set(form.endpoint, forKey: "server")
     }
 
     func select(_ device: RecentDevice) {
-        guard handle == nil else { return }
-        form.server = device.server
-        form.code = device.code
-        notice = ""
+        edit(code: device.code, server: device.server)
+        action = .desktop
+    }
+
+    func choose(_ mode: DeviceAction, code: String, server: String? = nil) {
+        guard idle else { return }
+        edit(code: code, server: server)
+        action = mode
+        if form.ready { start() }
+    }
+
+    private func keychainFailed() {
+        passwordNotice = String(localized: "Keychain unavailable. Unlock this device and retry.")
+    }
+
+    private func restorePassword() {
+        remember = false
+        passwordNotice = ""
+        guard let target else { return }
+        do {
+            if let saved = try passwords.read(target) {
+                form.password = saved
+                remember = true
+            }
+        } catch { keychainFailed() }
+    }
+
+    func setRemember(_ enabled: Bool) {
+        guard idle else { return }
+        if !enabled, let target {
+            do { try passwords.write(nil, for: target) }
+            catch { keychainFailed(); return }
+        }
+        remember = enabled
+        passwordNotice = ""
+    }
+
+    func forgetPasswords() {
+        guard idle else { return }
+        do {
+            try passwords.clear(owner: owner)
+            pausedDraft = nil
+            form.password = ""
+            remember = false
+            passwordNotice = ""
+        } catch { keychainFailed() }
+    }
+
+    func background() {
+        stop(String(localized: "Session ended in the background."))
+        if let target, !form.password.isEmpty { pausedDraft = (target, form.password) }
+        form.password = ""
+    }
+
+    func deviceLocked() {
+        pausedDraft = nil
+        form.password = ""
+        stop(String(localized: "Session ended in the background."))
+    }
+
+    func foreground() {
+        defer { pausedDraft = nil }
+        guard idle, form.password.isEmpty else { return }
+        if let draft = pausedDraft, draft.target == target { form.password = draft.text }
+        else if remember { restorePassword() }
+    }
+
+    // Only a successful authentication can replace a known-good keychain password.
+    func rememberAuthenticatedPassword() {
+        guard remember, form.ready, let target else { return }
+        do {
+            try passwords.write(form.password, for: target)
+            passwordNotice = ""
+        } catch { keychainFailed() }
     }
 
     func remove(_ device: RecentDevice) {
-        guard handle == nil else { return }
+        guard idle else { return }
         history.remove(device)
-        let defaults = UserDefaults.standard
         defaults.set(history.data, forKey: "recent")
-        if form.code == device.code && form.endpoint == device.server { form.code = "" }
+        if form.code == device.code && form.endpoint == device.server { edit(code: "") }
         if defaults.string(forKey: "code") == device.code && defaults.string(forKey: "server") == device.server {
             defaults.removeObject(forKey: "code")
             defaults.removeObject(forKey: "server")
@@ -47,25 +180,36 @@ final class Session: ObservableObject {
     }
 
     private func authenticated(name peer: String?, os: String?) {
+        rememberAuthenticatedPassword()
         mac = os == "Mac" || os == "MacOs"
         metrics = route
-        let target = RecentDevice(form: form, name: peer, os: os)
+        let old = history.devices.first { $0.code == form.code && $0.server == form.endpoint }
+        let target = RecentDevice(form: form, name: peer ?? old?.name, os: os ?? old?.os)
         name = target.name.isEmpty ? target.formattedCode : target.name
         history.record(target)
-        let defaults = UserDefaults.standard
         defaults.set(history.data, forKey: "recent")
         defaults.set(target.server, forKey: "server")
         defaults.set(target.code, forKey: "code")
     }
 
     func start() {
-        guard form.ready, handle == nil else { return }
+        guard form.ready, idle else { return }
         let storage: URL
         do {
             storage = try FileManager.default.url(for: .applicationSupportDirectory,
                 in: .userDomainMask, appropriateFor: nil, create: true)
         } catch {
             notice = error.localizedDescription
+            return
+        }
+        if action != .desktop {
+            guard let client = ToolSession(storage: storage, form: form, action: action) else {
+                notice = String(localized: "Check the device code and password.")
+                return
+            }
+            client.onReady = { [weak self] in self?.authenticated(name: nil, os: nil) }
+            tool = client
+            notice = ""
             return
         }
         let output = PDVideo()
@@ -87,6 +231,12 @@ final class Session: ObservableObject {
     }
 
     func stop(_ message: String = "") {
+        if let tool {
+            tool.close()
+            self.tool = nil
+            action = .desktop
+            notice = message
+        }
         guard let old = handle else { return }
         handle = nil
         timer?.invalidate()

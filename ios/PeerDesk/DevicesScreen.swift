@@ -7,39 +7,63 @@ private struct Selection: Identifiable {
 }
 
 struct DevicesScreen: View {
+    @ObservedObject var session: Session
+    let select: (String, DeviceAction) -> Void
     @EnvironmentObject private var account: Account
     @AppStorage("localBook") private var data = Data()
     @State private var search = ""
+    @State private var favorites = false
     @State private var editor: Selection?
     @State private var deletion: Selection?
-    let select: (String) -> Void
 
     private var local: DeviceBook {
         (try? JSONDecoder().decode(DeviceBook.self, from: data)) ?? DeviceBook()
     }
 
     var body: some View {
-        List {
-            section(local, owner: nil)
-            if let user = account.profile {
-                section(account.book, owner: user.session)
-                if let message = account.message { Text(message) }
-                Button("Reload account devices") { account.reload() }.disabled(account.busy)
-            } else {
-                NavigationLink { AccountScreen() } label: {
-                    Label("Account", systemImage: "person.crop.circle")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                filters
+                group(local, owner: nil)
+                if let user = account.profile {
+                    group(account.book, owner: user.session)
+                } else {
+                    NavigationLink { AccountScreen() } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle").font(.title2)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Account devices").font(.headline).foregroundStyle(.primary)
+                                Text("Sign in to sync your devices.").font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote)
+                        }.frame(minHeight: 44)
+                    }.card()
                 }
-                if let message = account.message { Text(message) }
+                if let message = account.message {
+                    Label(message, systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
+                }
             }
-            if account.busy { ProgressView() }
+            .frame(maxWidth: 960)
+            .padding(.horizontal, 18).padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("Devices")
-        .searchable(text: $search, prompt: "Name or device code")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    editor = Selection(owner: nil, entry: nil)
+                } label: { Label("Add device", systemImage: "plus") }
+            }
+        }
         .sheet(item: $editor) { target in
             let book = target.owner == nil ? local : account.book
             EntryEditor(target: target, book: book) { entry in
                 change(entry, owner: target.owner)
                 search = ""
+                if !entry.favorite { favorites = false }
             }
         }
         .alert("Remove device?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
@@ -54,50 +78,138 @@ struct DevicesScreen: View {
         }
     }
 
-    private func section(_ book: DeviceBook, owner: String?) -> some View {
-        Section {
-            ForEach(book.matching(search)) { entry in
-                HStack {
-                    Button { select(entry.code) } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: entry.favorite ? "star.fill" : "desktopcomputer")
-                                .foregroundStyle(entry.favorite ? Color.orange : Color.accentColor)
-                            VStack(alignment: .leading) {
-                                Text(verbatim: entry.name).font(.headline)
-                                Text(verbatim: entry.code).font(.subheadline.monospaced()).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }.contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Fill device code")
-                    Menu {
-                        Button("Edit") { editor = Selection(owner: owner, entry: entry) }
-                        Button {
-                            var copy = entry
-                            copy.favorite.toggle()
-                            change(copy, owner: owner)
-                        } label: {
-                            if entry.favorite { Text("Unfavorite") } else { Text("Favorite") }
-                        }
-                        Button("Remove", role: .destructive) { deletion = Selection(owner: owner, entry: entry) }
-                    } label: {
-                        Image(systemName: "ellipsis").frame(width: 44, height: 44)
-                    }.accessibilityLabel("More actions")
+    private var filters: some View {
+        HStack(spacing: 10) {
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Name or device code", text: $search)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .foregroundStyle(.secondary).accessibilityLabel("Clear search")
                 }
             }
-            if owner == nil || book.devices.count < 200 {
-                Button { editor = Selection(owner: owner, entry: nil) } label: {
-                    Label("Add device", systemImage: "plus.circle")
-                }
+            .padding(.horizontal, 13).frame(minHeight: 46)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.2)))
+            Button { favorites.toggle() } label: {
+                Image(systemName: favorites ? "star.fill" : "star").font(.title3)
+                    .foregroundStyle(favorites ? Color.orange : Color.secondary)
+                    .frame(width: 46, height: 46)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.2)))
             }
-        } header: {
-            if owner == nil { Text("On this device") } else { Text("Account devices") }
-        } footer: {
-            if owner == nil { Text("Local entries stay here. Select a device to fill its code on the current server.") }
-            else { Text("Account changes apply across devices. Only names, codes and favorites are shared.") }
+            .accessibilityLabel("Favorites only")
+            .accessibilityAddTraits(favorites ? .isSelected : [])
         }
-        .disabled(owner != nil && (account.busy || !account.loaded))
+    }
+
+    private func group(_ book: DeviceBook, owner: String?) -> some View {
+        let entries = book.matching(search).filter { !favorites || $0.favorite }
+        let suspended = owner != nil && (account.busy || !account.loaded)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if owner == nil { Text("On this device").font(.headline) }
+                else { Text("Account devices").font(.headline) }
+                Text(verbatim: "\(entries.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if owner != nil {
+                    if account.busy { ProgressView().frame(width: 44, height: 44) }
+                    else {
+                        Button { account.reload() } label: {
+                            Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Reload account devices")
+                    }
+                    if book.devices.count < 200 {
+                        Button { editor = Selection(owner: owner, entry: nil) } label: {
+                            Image(systemName: "plus").frame(width: 44, height: 44)
+                        }.disabled(suspended).accessibilityLabel("Add account device")
+                    }
+                }
+            }.frame(minHeight: 36)
+            if entries.isEmpty && !suspended {
+                VStack(spacing: 12) {
+                    Image(systemName: book.devices.isEmpty ? "desktopcomputer" : "magnifyingglass")
+                        .font(.title2).foregroundStyle(.secondary).accessibilityHidden(true)
+                    if book.devices.isEmpty {
+                        Text("No devices yet").font(.subheadline).foregroundStyle(.secondary)
+                        Button { editor = Selection(owner: owner, entry: nil) } label: {
+                            Label("Add device", systemImage: "plus")
+                        }.buttonStyle(.bordered)
+                    } else {
+                        Text("No matching devices").font(.subheadline).foregroundStyle(.secondary)
+                        Button("Reset filters") { search = ""; favorites = false }
+                    }
+                }.frame(maxWidth: .infinity).padding(.vertical, 8).card()
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 14)], spacing: 12) {
+                    ForEach(entries) { entry in
+                        deviceCard(entry, owner: owner)
+                    }
+                }.disabled(suspended)
+            }
+        }
+    }
+
+    private func deviceCard(_ entry: BookEntry, owner: String?) -> some View {
+        let recent = session.history.devices.first { $0.code == entry.code && $0.server == session.form.endpoint }
+        let code = [entry.code.prefix(3), entry.code.dropFirst(3).prefix(3), entry.code.suffix(3)].joined(separator: " ")
+        let icon = recent?.os == "macOS" ? "apple.logo" : recent?.os == "Android" ? "smartphone" : "desktopcomputer"
+        return VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Button { select(entry.code, .desktop) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: icon).font(.title3.weight(.medium)).foregroundStyle(.tint)
+                            .frame(width: 44, height: 44)
+                            .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(verbatim: entry.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                                if entry.favorite { Image(systemName: "star.fill").font(.caption).foregroundStyle(.orange) }
+                            }
+                            Text(verbatim: code).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityHint("Remote control")
+                Menu {
+                    ForEach(DeviceAction.allCases) { action in
+                        Button { select(entry.code, action) } label: { Label(action.title, systemImage: action.icon) }
+                    }
+                    Divider()
+                    Button { editor = Selection(owner: owner, entry: entry) } label: { Label("Edit", systemImage: "pencil") }
+                    Button {
+                        var copy = entry
+                        copy.favorite.toggle()
+                        change(copy, owner: owner)
+                    } label: {
+                        if entry.favorite { Label("Unfavorite", systemImage: "star.slash") }
+                        else { Label("Favorite", systemImage: "star") }
+                    }
+                    Button(role: .destructive) { deletion = Selection(owner: owner, entry: entry) } label: {
+                        Label("Remove", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("More actions")
+            }
+            Divider()
+            HStack(spacing: 10) {
+                Button { select(entry.code, .desktop) } label: {
+                    Text("Remote control").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                }
+                Spacer(minLength: 0)
+                ForEach([DeviceAction.terminal, .files]) { action in
+                    Button { select(entry.code, action) } label: {
+                        Image(systemName: action.icon).font(.body.weight(.medium))
+                            .frame(width: 44, height: 44)
+                            .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 11))
+                    }.accessibilityLabel(Text(action.title))
+                }
+            }
+        }.card()
     }
 
     private func change(_ entry: BookEntry, owner: String?, remove: Bool = false) {

@@ -22,3 +22,18 @@ Run the unit tests in the scheme. Use a real Mac or Windows host to verify the f
 ## App Store updates
 
 The release client checks for an update only while the connection page is active. StoreKit must verify a production AppTransaction that matches the installed bundle. The product ID comes from that transaction. The Apple lookup response must match both the ID and bundle identifier, and contain a newer numeric version. The button opens the matching App Store listing. Local debug builds, TestFlight and unsigned builds do not issue these prompts. The query uses the device region when available. Store availability and the installation itself are controlled by Apple.
+
+## Device actions and credentials
+
+The connection form, recent devices and saved-device menus can open remote control, a terminal or remote files. A missing password returns to the form with the requested action selected. The terminal and file browser each authenticate through their own tool connection. Neither requests video or system-wide input access.
+
+Remembering a password is opt-in. The client updates the Keychain only after the desktop or tool connection authenticates. Each item is scoped to the account, server and device code, uses device-only accessibility while unlocked and disables synchronization. Removing a recent entry and explicitly forgetting saved passwords are separate actions.
+
+The **About** panel can check the current App Store version and open the official website. The same production transaction and product checks apply to manual and automatic lookups. A local or TestFlight build must use its original distribution channel.
+
+## On-device verification
+
+1. Switch between tabs, choose the same device from several entry points and reconnect. Verify that a password typed for one server cannot carry over to another server using the same code. A failed sign-in must leave the previously saved credential intact.
+2. Open a terminal on an authorized host. Check UTF-8 input, Tab, arrows, Ctrl+C, private input, rotation and disconnect. Verify that a host with terminal access disabled rejects the request.
+3. On the files screen, browse to a remote folder before uploading. Pick one regular file in the system document picker and confirm the target. Repeat with a same-name file and verify the actual saved name. Download a file and select its local destination with the system export picker. Test cancellation and insufficient storage. The app does not request broad storage access at launch.
+4. Verify dark and light themes, larger text and small screens in both languages. iOS can initiate control of an authorized remote device. This target does not provide cross-application input injection into an iPhone or iPad.

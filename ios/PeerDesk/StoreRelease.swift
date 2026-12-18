@@ -1,5 +1,12 @@
 import Foundation
 
+enum UpdateCheck: Equatable {
+    case available(StoreRelease)
+    case current
+    case notFromStore
+    case unavailable
+}
+
 /// Only the verified App Store product ID can become the update destination.
 struct StoreRelease: Decodable, Equatable {
     let trackId: UInt64
@@ -11,13 +18,20 @@ struct StoreRelease: Decodable, Equatable {
     var url: URL? { URL(string: "https://apps.apple.com/app/id\(trackId)") }
 
     static func available(_ data: Data, appID: UInt64, bundle: String, installed: String) -> Self? {
+        if case .available(let release) = check(data, appID: appID, bundle: bundle, installed: installed) {
+            return release
+        }
+        return nil
+    }
+
+    static func check(_ data: Data, appID: UInt64, bundle: String, installed: String) -> UpdateCheck {
         guard appID > 0, !bundle.isEmpty,
               let current = components(installed),
               let lookup = try? JSONDecoder().decode(Lookup.self, from: data),
               let release = lookup.results.first(where: { $0.trackId == appID && $0.bundleId == bundle }),
-              let next = components(release.version), current.lexicographicallyPrecedes(next)
-        else { return nil }
-        return release
+              let next = components(release.version)
+        else { return .unavailable }
+        return current.lexicographicallyPrecedes(next) ? .available(release) : .current
     }
 
     private static func components(_ version: String) -> [Int]? {

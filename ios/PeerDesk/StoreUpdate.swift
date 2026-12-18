@@ -12,10 +12,10 @@ struct StoreUpdate: ViewModifier {
         content
             .task(id: idle) {
                 guard idle, !checked else { return }
-                let release = await Self.latest()
+                let result = await Self.check()
                 guard !Task.isCancelled else { return }
                 checked = true
-                offer = release
+                if case .available(let release) = result { offer = release }
             }
             .alert("PeerDesk update available", isPresented: Binding(
                 get: { idle && offer != nil },
@@ -30,30 +30,30 @@ struct StoreUpdate: ViewModifier {
             }
     }
 
-    private static func latest() async -> StoreRelease? {
+    static func check() async -> UpdateCheck {
         #if DEBUG
-        return nil
+        return .notFromStore
         #else
         guard let transaction = try? await AppTransaction.shared,
-              case .verified(let purchase) = transaction,
-              purchase.environment == .production,
-              let id = purchase.appID, id > 0,
+              case .verified(let purchase) = transaction else { return .unavailable }
+        guard purchase.environment == .production else { return .notFromStore }
+        guard let id = purchase.appID, id > 0,
               let bundle = Bundle.main.bundleIdentifier, bundle == purchase.bundleID,
               let installed = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
               var lookup = URLComponents(string: "https://itunes.apple.com/lookup")
-        else { return nil }
+        else { return .unavailable }
         var query = [URLQueryItem(name: "id", value: String(id))]
         if let region = Locale.current.region?.identifier, region.count == 2 {
             query.append(URLQueryItem(name: "country", value: region))
         }
         lookup.queryItems = query
-        guard let url = lookup.url, !Task.isCancelled else { return nil }
+        guard let url = lookup.url, !Task.isCancelled else { return .unavailable }
         let request = URLRequest(url: url, timeoutInterval: 8)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               response.url?.host == "itunes.apple.com", response.url?.scheme == "https"
-        else { return nil }
-        return StoreRelease.available(data, appID: id, bundle: bundle, installed: installed)
+        else { return .unavailable }
+        return StoreRelease.check(data, appID: id, bundle: bundle, installed: installed)
         #endif
     }
 }

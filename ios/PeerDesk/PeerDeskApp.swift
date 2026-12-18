@@ -1,10 +1,16 @@
 import SwiftUI
+import UIKit
 
 @main
 struct PeerDeskApp: App {
     @StateObject private var session = Session()
     @StateObject private var account = Account()
+    @AppStorage("appearance") private var appearance = "system"
     @Environment(\.scenePhase) private var scene
+
+    init() {
+        ToolFiles.discardStaleTransfers(in: FileManager.default.temporaryDirectory)
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -12,25 +18,36 @@ struct PeerDeskApp: App {
                 if let video = session.video {
                     RemoteScreen(session: session, video: video)
                         .id(ObjectIdentifier(video))
+                } else if let tool = session.tool {
+                    ToolScreen(tool: tool) { session.stop() }
+                        .id(ObjectIdentifier(tool))
                 } else {
                     Home(session: session)
                 }
             }
+            .overlay {
+                if scene != .active {
+                    Color(uiColor: .systemBackground).ignoresSafeArea().overlay { Brand() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                session.deviceLocked()
+            }
             .environmentObject(account)
             .task { account.restore() }
+            .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+            .onChange(of: account.profile?.id) { _, id in session.setOwner(id) }
             .tint(Color(red: 0.09, green: 0.40, blue: 0.91))
-            .modifier(StoreUpdate(idle: session.video == nil && scene == .active))
+            .modifier(StoreUpdate(idle: session.idle && scene == .active))
             .onChange(of: scene) { _, phase in
-                if phase == .background {
-                    session.stop(String(localized: "Session ended in the background."))
-                    session.form.password = ""
-                }
+                if phase == .background { session.background() }
+                if phase == .active { session.foreground() }
             }
         }
     }
 }
 
-private struct Brand: View {
+struct Brand: View {
     var body: some View {
         HStack(spacing: 10) {
             Image("PeerDeskMark").resizable().scaledToFit()
@@ -101,6 +118,9 @@ private struct ConnectScreen: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .scrollDismissesKeyboard(.interactively)
+        .onAppear {
+            if session.form.code.count == 9 && !session.form.ready { field = .password }
+        }
         .onChange(of: session.form.code) { _, value in
             reveal = false
             if value.count == 9 && field == .code { field = .password }
@@ -114,11 +134,11 @@ private struct ConnectScreen: View {
     private var credentials: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Connect to a computer").font(.title3.bold())
+                Text("Connect to a device").font(.title3.bold())
                 Spacer(minLength: 0)
                 DevicePair().scaleEffect(0.72).frame(width: 82, height: 60)
             }
-            TextField("Device code", text: $session.form.code)
+            TextField("Device code", text: Binding(get: { session.form.code }, set: { session.edit(code: $0) }))
                 .keyboardType(.numberPad).textContentType(.none)
                 .font(.body.monospacedDigit()).tracking(1.4)
                 .focused($field, equals: .code).fieldStyle(field == .code)
@@ -131,6 +151,7 @@ private struct ConnectScreen: View {
                     }
                 }
                 .textContentType(.password)
+                .privacySensitive()
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($field, equals: .password)
@@ -144,15 +165,35 @@ private struct ConnectScreen: View {
                 .accessibilityLabel(reveal ? Text("Hide password") : Text("Show password"))
             }
             .fieldStyle(field == .password)
-            Text("Use a temporary or security password.").font(.footnote).foregroundStyle(.secondary)
-            Button(action: session.start) {
-                Label("Connect", systemImage: "desktopcomputer").font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 34)
+            Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
+                .font(.subheadline)
+                .disabled(session.form.code.count != 9)
+            if session.passwordNotice.isEmpty {
+                Text("Use a temporary or security password.").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
+                    .font(.footnote).foregroundStyle(.orange)
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.roundedRectangle(radius: 12))
+            HStack(spacing: 10) {
+                Button(action: session.start) {
+                    Label(session.action.title, systemImage: session.action.icon)
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .accessibilityIdentifier("connect")
+                ForEach(DeviceAction.allCases.filter { $0 != session.action }) { action in
+                    Button {
+                        session.choose(action, code: session.form.code)
+                    } label: {
+                        Image(systemName: action.icon).font(.title3)
+                            .frame(width: 48, height: 48)
+                            .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                    }.accessibilityLabel(Text(action.title))
+                }
+            }
             .disabled(!session.form.ready)
-            .accessibilityIdentifier("connect")
         }
         .card()
     }
@@ -182,6 +223,13 @@ private struct ConnectScreen: View {
                         }
                         .buttonStyle(.plain)
                         Menu {
+                            ForEach(DeviceAction.allCases) { action in
+                                Button {
+                                    session.choose(action, code: device.code, server: device.server)
+                                    if !session.form.ready { field = .password }
+                                } label: { Label(action.title, systemImage: action.icon) }
+                            }
+                            Divider()
                             Button("Remove from recent devices", role: .destructive) { session.remove(device) }
                         } label: {
                             Image(systemName: "ellipsis").frame(width: 44, height: 44)
@@ -219,7 +267,7 @@ private struct ConnectScreen: View {
     private var options: some View {
         VStack(alignment: .leading, spacing: 14) {
             DisclosureGroup(isExpanded: $serverOpen) {
-                TextField("Server address", text: $session.form.server)
+                TextField("Server address", text: Binding(get: { session.form.server }, set: { session.edit(server: $0) }))
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .keyboardType(.URL).focused($field, equals: .server)
                     .fieldStyle(field == .server).padding(.top, 12)
@@ -242,7 +290,7 @@ private struct ConnectScreen: View {
     }
 }
 
-private extension View {
+extension View {
     func fieldStyle(_ focused: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return self.padding(.horizontal, 14).frame(minHeight: 54)
@@ -258,63 +306,26 @@ private extension View {
 
 private struct Home: View {
     @ObservedObject var session: Session
-    @EnvironmentObject private var account: Account
     @Environment(\.colorScheme) private var appearance
     @State private var tab = 0
-    @State private var confirm = false
 
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack { ConnectScreen(session: session) }
                 .tabItem { Label("Connect", systemImage: "desktopcomputer") }.tag(0)
             NavigationStack {
-                DevicesScreen { code in
-                    session.form.password = ""
-                    session.form.code = code
+                DevicesScreen(session: session) { code, action in
+                    session.choose(action, code: code)
                     tab = 0
                 }
             }.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag(1)
-            NavigationStack {
-                Form {
-                    Section {
-                        NavigationLink { AccountScreen() } label: {
-                            LabeledContent {
-                                if let profile = account.profile { Text(verbatim: profile.name) }
-                                else { Text("Signed out") }
-                            } label: { Label("Account", systemImage: "person.crop.circle") }
-                        }
-                    }
-                    Section("PeerDesk server") {
-                        TextField("Server address", text: $session.form.server)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                        Text("Leave blank to use the PeerDesk server.")
-                        Text("The server is saved after connecting. Account services always use peerdesk.cn.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Section("Recent devices") {
-                        Button("Clear recent devices", role: .destructive) { confirm = true }
-                            .disabled(session.history.devices.isEmpty)
-                            .confirmationDialog("Clear recent devices?", isPresented: $confirm) {
-                                Button("Clear recent devices", role: .destructive) {
-                                    for device in session.history.devices { session.remove(device) }
-                                }
-                            }
-                    }
-                    Section("Touch gestures") { Text("Touch instructions") }
-                }.navigationTitle("Settings")
-            }.tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
+            NavigationStack { SettingsScreen(session: session) }
+                .tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
         }
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarBackground(Color(uiColor: .systemBackground), for: .tabBar)
         .tint(appearance == .dark
               ? Color(red: 128 / 255.0, green: 179 / 255.0, blue: 1)
               : Color(red: 25 / 255.0, green: 104 / 255.0, blue: 232 / 255.0))
-        .onChange(of: account.profile?.session) { old, _ in
-            if old != nil {
-                session.form.code = ""
-                session.form.password = ""
-            }
-        }
-        .onChange(of: tab) { _, _ in session.form.password = "" }
     }
 }

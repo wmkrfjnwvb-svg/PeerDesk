@@ -115,7 +115,7 @@ struct RecentDevice: Codable, Equatable, Identifiable {
         code = form.code
         let cleaned = (name ?? "").components(separatedBy: .controlCharacters).joined()
         self.name = String(cleaned.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
-        self.os = (os == "Mac" || os == "MacOs") ? "macOS" : (os == "Windows" || os == "Linux" ? os ?? "" : "")
+        self.os = (os == "Mac" || os == "MacOs" || os == "macOS") ? "macOS" : (os == "Windows" || os == "Linux" || os == "Android" ? os ?? "" : "")
     }
 }
 
