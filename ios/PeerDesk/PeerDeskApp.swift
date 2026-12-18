@@ -33,21 +33,9 @@ struct PeerDeskApp: App {
 private struct Brand: View {
     var body: some View {
         HStack(spacing: 10) {
-            Canvas { context, size in
-                context.scaleBy(x: size.width / 20, y: size.height / 20)
-                for point in [CGPoint(x: 2.4, y: 7), CGPoint(x: 12.6, y: 8)] {
-                    let circle = CGRect(origin: point, size: CGSize(width: 5, height: 5))
-                    context.stroke(Path(ellipseIn: circle), with: .color(.blue), lineWidth: 2.4)
-                }
-                for point in [CGPoint(x: 1.2, y: 9.2), CGPoint(x: 16.4, y: 1.2)] {
-                    let stem = CGRect(origin: point, size: CGSize(width: 2.4, height: 9.6))
-                    context.fill(Path(roundedRect: stem, cornerRadius: 1.2), with: .color(.blue))
-                }
-                let dot = CGRect(x: 8.8, y: 8.8, width: 2.4, height: 2.4)
-                context.fill(Path(ellipseIn: dot), with: .color(.teal))
-            }
-            .frame(width: 28, height: 28)
-            .accessibilityHidden(true)
+            Image("PeerDeskMark").resizable().scaledToFit()
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
             Text(verbatim: "PeerDesk").font(.title2.bold())
         }
     }
@@ -271,6 +259,7 @@ private extension View {
 private struct Home: View {
     @ObservedObject var session: Session
     @EnvironmentObject private var account: Account
+    @Environment(\.colorScheme) private var appearance
     @State private var tab = 0
     @State private var confirm = false
 
@@ -284,7 +273,7 @@ private struct Home: View {
                     session.form.code = code
                     tab = 0
                 }
-            }.tabItem { Label("Devices", systemImage: "rectangle.stack") }.tag(1)
+            }.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag(1)
             NavigationStack {
                 Form {
                     Section {
@@ -315,6 +304,11 @@ private struct Home: View {
                 }.navigationTitle("Settings")
             }.tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
         }
+        .toolbarBackground(.visible, for: .tabBar)
+        .toolbarBackground(Color(uiColor: .systemBackground), for: .tabBar)
+        .tint(appearance == .dark
+              ? Color(red: 128 / 255.0, green: 179 / 255.0, blue: 1)
+              : Color(red: 25 / 255.0, green: 104 / 255.0, blue: 232 / 255.0))
         .onChange(of: account.profile?.session) { old, _ in
             if old != nil {
                 session.form.code = ""

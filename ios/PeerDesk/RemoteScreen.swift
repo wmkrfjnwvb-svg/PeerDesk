@@ -79,30 +79,36 @@ struct RemoteScreen: View {
         let inputID = session.controls.inputID
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
-                Text(verbatim: session.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 4)
-                if session.controls.access == .control || session.controls.access == .viewOnly {
-                    let paused = session.controls.access == .viewOnly
-                    Button {
-                        failedSwitch = !session.setViewOnly(!paused)
-                    } label: {
-                        Image(systemName: paused ? "eye.fill" : "eye").frame(width: 44, height: 44)
-                            .background(paused ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        Text(verbatim: session.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                            .frame(minWidth: 52, maxWidth: 104, alignment: .leading)
+                        if session.controls.access == .control || session.controls.access == .viewOnly {
+                            let paused = session.controls.access == .viewOnly
+                            Button {
+                                failedSwitch = !session.setViewOnly(!paused)
+                            } label: {
+                                Image(systemName: paused ? "eye.fill" : "eye").frame(width: 44, height: 44)
+                                    .background(paused ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .accessibilityLabel(paused ? Text("Resume control") : Text("View only"))
+                        }
+                        if session.controls.access == .control {
+                            Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
+                                Image(systemName: "keyboard").frame(width: 44, height: 44)
+                                    .background(session.controls.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .accessibilityLabel("Keyboard")
+                        }
+                        Button { collapsed = true } label: {
+                            Image(systemName: "chevron.up").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("Hide toolbar")
                     }
-                    .accessibilityLabel(paused ? Text("Resume control") : Text("View only"))
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                if session.controls.access == .control {
-                    Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
-                        Image(systemName: "keyboard").frame(width: 44, height: 44)
-                            .background(session.controls.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .accessibilityLabel("Keyboard")
-                }
-                Button { collapsed = true } label: {
-                    Image(systemName: "chevron.up").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Hide toolbar")
                 Button("Disconnect") { confirm = true }
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(.pink).buttonStyle(.bordered).tint(.red)
             }
             connectionStatus

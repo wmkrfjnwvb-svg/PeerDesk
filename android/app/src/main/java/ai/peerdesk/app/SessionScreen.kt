@@ -15,6 +15,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -357,33 +359,39 @@ private val ToolbarBackground = Color(0xF2121E31)
 @Composable
 private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onKeyboard: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
-        Text(
-            name,
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
-            color = Color.White,
-            style = MaterialTheme.typography.titleSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (ui.verified) WatchControl(ui, vm::changeViewOnly)
-        if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
-            Box(
-                Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
-                    .padding(7.dp),
-            ) {
-                Icon(painterResource(R.drawable.ic_keys), stringResource(R.string.toolbar_keyboard), tint = Color.White)
+        // Keep disconnect reachable even with large fonts or a narrow split window.
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val nameWidth = (maxWidth - 48.dp * 3).coerceIn(48.dp, 240.dp)
+            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
+                Text(
+                    name,
+                    modifier = Modifier.width(nameWidth).padding(end = 8.dp),
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (ui.verified) WatchControl(ui, vm::changeViewOnly)
+                if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
+                    Box(
+                        Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
+                            .padding(7.dp),
+                    ) {
+                        Icon(painterResource(R.drawable.ic_keys), stringResource(R.string.toolbar_keyboard), tint = Color.White)
+                    }
+                }
+                IconButton(onClick = vm::toggleToolbar) {
+                    Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
+                }
             }
-        }
-        IconButton(onClick = vm::toggleToolbar) {
-            Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
         }
         TextButton(
             onClick = vm::disconnect,
             shape = RoundedCornerShape(10.dp),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF4B2736), contentColor = Color(0xFFFFC2C6)),
-        ) { Text(stringResource(R.string.toolbar_disconnect)) }
+        ) { Text(stringResource(R.string.toolbar_disconnect), maxLines = 1, overflow = TextOverflow.Ellipsis) }
     }
 }
 

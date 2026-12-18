@@ -17,11 +17,13 @@
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "packaging" / "icons"
 ASSETS = ROOT / "crates" / "client" / "assets"
+ANDROID_RES = ROOT / "android" / "app" / "src" / "main" / "res"
+IOS_APPICON = ROOT / "ios" / "PeerDesk" / "Assets.xcassets" / "AppIcon.appiconset"
 
 # 颜色和界面的“信号”方向一致：墨色底、白色标志，颜色只用来说连接（直连青绿，深色底上的那一档）。
 INK = (0x15, 0x18, 0x1D)
@@ -36,6 +38,7 @@ REGULAR = {"stroke": 2.4, "radius": 3.4, "bowl": (1.2, 5.8, 8.6, 13.2), "ext": 5
 SMALL = {"stroke": 2.8, "radius": 3.4, "bowl": (0.8, 5.6, 8.7, 13.4), "ext": 5.4, "dot": 1.35, "cap": 1.4, "scale": 0.74}
 # 方块圆角占边长的比例（接近苹果图标的圆角）。
 CORNER = 0.2237
+MOBILE_INSET = 0.10
 
 
 def variant(size):
@@ -122,6 +125,29 @@ def render_mark(size, color, dot):
     return img.resize((size, size), Image.LANCZOS)
 
 
+def render_android_foreground(size, dot=LINK):
+    """Adaptive launcher foreground; artwork stays within Android's 66/108 safe zone."""
+    ss = 4
+    n = size * ss
+    canvas = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    artwork = render_mark(int(size * 0.60), WHITE, dot).resize((int(size * 0.60 * ss),) * 2, Image.LANCZOS)
+    offset = (n - artwork.width) // 2
+    canvas.alpha_composite(artwork, (offset, offset))
+    return canvas.resize((size, size), Image.LANCZOS)
+
+
+def render_ios_app_icon(size=1024):
+    """Opaque full-bleed icon; iOS supplies the rounded mask at install time."""
+    ss = 4
+    n = size * ss
+    canvas = Image.new("RGBA", (n, n), INK + (255,))
+    mpx = int(n * REGULAR["scale"])
+    offset = (n - mpx) // 2
+    canvas.paste(Image.new("RGBA", (mpx, mpx), WHITE + (255,)), (offset, offset), mark_mask(mpx, REGULAR))
+    ImageDraw.Draw(canvas).ellipse(dot_box(n / 2, mpx, REGULAR), fill=LINK + (255,))
+    return canvas.resize((size, size), Image.LANCZOS).convert("RGB")
+
+
 # ---------- 矢量 ----------
 
 
@@ -180,6 +206,21 @@ def mark_svg():
 # ---------- 输出 ----------
 
 
+def mobile_brand():
+    """Reuse the window glyph instead of redrawing it in SwiftUI or Compose."""
+    brand = (ASSETS / "window-icon.png").read_bytes()
+    ios = IOS_APPICON.parent / "PeerDeskMark.imageset"
+    ios.mkdir(parents=True, exist_ok=True)
+    (ios / "PeerDeskMark.png").write_bytes(brand)
+    (ios / "Contents.json").write_text(
+        '{"images":[{"filename":"PeerDeskMark.png","idiom":"universal","scale":"1x"}],'
+        '"info":{"author":"xcode","version":1}}\n', encoding="utf-8"
+    )
+    dest = ANDROID_RES / "drawable-nodpi"
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "peerdesk_mark.png").write_bytes(brand)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     ASSETS.mkdir(parents=True, exist_ok=True)
@@ -211,6 +252,33 @@ def main():
     # 窗口图标：编进客户端
     flat(256).save(ASSETS / "window-icon.png")
 
+    # 手机图标复用同一方块母版。Android launcher 会按系统图标遮罩裁切；
+    # iOS 使用 1024 方形源图，由系统按设备密度缩放。safe inset 让标志在圆形
+    # 与 squircle 遮罩下仍完整，桌面版的原图和导出参数保持不变。
+    for density, size in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
+        android = ANDROID_RES / f"mipmap-{density}"
+        android.mkdir(parents=True, exist_ok=True)
+        render_tile(size, inset=MOBILE_INSET).save(android / "ic_launcher.png")
+    mobile_brand()
+    foreground = ANDROID_RES / "drawable-nodpi"
+    foreground.mkdir(parents=True, exist_ok=True)
+    render_android_foreground(432).save(foreground / "ic_launcher_foreground.png")
+    render_android_foreground(432, WHITE).save(foreground / "ic_launcher_monochrome.png")
+    adaptive = ANDROID_RES / "mipmap-anydpi-v26"
+    adaptive.mkdir(parents=True, exist_ok=True)
+    (adaptive / "ic_launcher.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/ic_launcher_background" />\n    <foreground android:drawable="@drawable/ic_launcher_foreground" />\n    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />\n</adaptive-icon>\n',
+        encoding="utf-8",
+    )
+    colors = ANDROID_RES / "values" / "launcher.xml"
+    colors.write_text('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#15181D</color>\n</resources>\n', encoding="utf-8")
+    IOS_APPICON.mkdir(parents=True, exist_ok=True)
+    render_ios_app_icon().save(IOS_APPICON / "AppIcon.png")
+    (IOS_APPICON / "Contents.json").write_text(
+        '{\n  "images" : [\n    { "filename" : "AppIcon.png", "idiom" : "universal", "platform" : "ios", "size" : "1024x1024" }\n  ],\n  "info" : { "author" : "xcode", "version" : 1 }\n}\n',
+        encoding="utf-8",
+    )
+
     if len(sys.argv) > 1:
         preview(Path(sys.argv[1]))
 
@@ -241,5 +309,39 @@ def preview(path):
     sheet.save(path)
 
 
+def check_mobile():
+    """Repeatable check for generated mobile launcher assets; never rewrites files."""
+    brand = (ASSETS / "window-icon.png").read_bytes()
+    assert (ANDROID_RES / "drawable-nodpi" / "peerdesk_mark.png").read_bytes() == brand
+    assert (IOS_APPICON.parent / "PeerDeskMark.imageset" / "PeerDeskMark.png").read_bytes() == brand
+    import json
+
+    for density, size in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
+        icon = Image.open(ANDROID_RES / f"mipmap-{density}" / "ic_launcher.png")
+        assert icon.mode == "RGBA" and icon.size == (size, size), (density, icon.mode, icon.size)
+        assert ImageChops.difference(icon, render_tile(size, inset=MOBILE_INSET)).getbbox() is None
+    fg = Image.open(ANDROID_RES / "drawable-nodpi" / "ic_launcher_foreground.png")
+    assert fg.mode == "RGBA" and fg.size == (432, 432)
+    bounds = fg.getchannel("A").getbbox()
+    safe = 432 * 0.66 / 1.08
+    assert bounds and min(bounds[:2]) >= (432-safe)/2 and max(bounds[2:]) <= (432+safe)/2
+    assert fg.getpixel((216, 216))[:3] == LINK
+    assert fg.tobytes() == render_android_foreground(432).tobytes()
+    adaptive = (ANDROID_RES / "mipmap-anydpi-v26" / "ic_launcher.xml").read_text(encoding="utf-8")
+    assert "ic_launcher_foreground" in adaptive and "ic_launcher_monochrome" in adaptive
+    assert "#15181D" in (ANDROID_RES / "values" / "launcher.xml").read_text(encoding="utf-8")
+    catalog = IOS_APPICON
+    metadata = json.loads((catalog / "Contents.json").read_text(encoding="utf-8"))
+    assert metadata["images"][0]["filename"] == "AppIcon.png"
+    ios = Image.open(catalog / "AppIcon.png")
+    assert ios.mode == "RGB" and ios.size == (1024, 1024)
+    assert all(ios.getpixel(point) == INK for point in ((0, 0), (0, 512), (512, 0), (1023, 1023)))
+    assert ImageChops.difference(ios, render_ios_app_icon()).getbbox() is None
+    print("mobile icon assets are valid and match the shared brand generator")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--check-mobile"]:
+        check_mobile()
+    else:
+        main()

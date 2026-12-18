@@ -8,15 +8,17 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -57,15 +59,32 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
                 }
             }
         }
-        NavigationBar {
+        val divider = MaterialTheme.colorScheme.outlineVariant
+        val selectedNavColor = if (isSystemInDarkTheme()) Color(0xFF80B3FF) else Color(0xFF1968E8)
+        NavigationBar(
+            containerColor = MaterialTheme.colorScheme.surface,
+            tonalElevation = 0.dp,
+            modifier = Modifier.drawWithContent {
+                drawContent()
+                drawLine(divider, start = androidx.compose.ui.geometry.Offset(0f, 0f), end = androidx.compose.ui.geometry.Offset(size.width, 0f), strokeWidth = 1.dp.toPx())
+            },
+        ) {
             Page.entries.forEach { item ->
                 NavigationBarItem(page == item, { page = item }, icon = {
                     when (item) {
-                        Page.Connect -> Icon(painterResource(R.drawable.ic_desktop), null, Modifier.size(24.dp))
-                        Page.Devices -> Icon(Icons.AutoMirrored.Filled.List, null)
-                        Page.Settings -> Icon(Icons.Default.Settings, null)
+                        Page.Connect -> Icon(painterResource(R.drawable.ic_desktop), null, Modifier.size(22.dp))
+                        Page.Devices -> Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.size(22.dp))
+                        Page.Settings -> Icon(painterResource(R.drawable.ic_settings_outline), null, Modifier.size(22.dp))
                     }
-                }, label = { Text(stringResource(item.title)) })
+                }, label = { Text(stringResource(item.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = selectedNavColor,
+                        selectedTextColor = selectedNavColor,
+                        indicatorColor = selectedNavColor.copy(alpha = 0.16f),
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                    modifier = Modifier.heightIn(min = 64.dp))
             }
         }
     }

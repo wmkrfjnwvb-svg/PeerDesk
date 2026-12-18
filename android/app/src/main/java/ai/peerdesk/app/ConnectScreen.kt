@@ -121,7 +121,7 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel, onAccount: (() -> Unit)? =
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Image(painterResource(R.drawable.ic_peerdesk), contentDescription = null)
+                Image(painterResource(R.drawable.peerdesk_mark), contentDescription = null, modifier = Modifier.size(28.dp))
                 Text(
                     stringResource(R.string.app_name),
                     style = MaterialTheme.typography.titleLarge,
