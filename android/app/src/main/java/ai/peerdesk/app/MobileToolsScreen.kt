@@ -44,9 +44,8 @@ import java.util.Date
 @Composable
 internal fun MobileToolsScreen(
     server: String, code: String, password: String, terminal: Boolean,
-    onAuthenticated: () -> Unit = {}, onClose: () -> Unit,
+    onAuthenticated: () -> Unit = {}, model: MobileToolModel = viewModel(), onClose: () -> Unit,
 ) {
-    val model: MobileToolModel = viewModel()
     val context = LocalContext.current
     val auth by rememberUpdatedState(onAuthenticated)
     LaunchedEffect(model, server, code, terminal) { model.open(server, code, password, terminal) }
@@ -134,8 +133,16 @@ private fun ColumnScope.FilePanel(model: MobileToolModel) {
         if (model.path.isNotEmpty()) IconButton(onClick = model::back, enabled = model.canGoBack) {
             Icon(Icons.Default.KeyboardArrowUp, stringResource(R.string.mt_up))
         } else Spacer(Modifier.width(10.dp))
-        Text(model.path.ifBlank { stringResource(R.string.mt_locations) }, Modifier.weight(1f), maxLines = 2,
-            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
+        val path = model.path
+        val leaf = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+        Column(Modifier.weight(1f)) {
+            Text(leaf.ifEmpty { path.ifBlank { stringResource(R.string.mt_locations) } }, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
+            if (leaf.isNotEmpty() && path != leaf) {
+                Text(path, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         IconButton(onClick = model::refresh, enabled = model.idle) {
             Icon(Icons.Default.Refresh, stringResource(R.string.mt_refresh))
         }
@@ -145,6 +152,12 @@ private fun ColumnScope.FilePanel(model: MobileToolModel) {
     key(model.path) {
         LazyColumn(Modifier.weight(1f).padding(horizontal = 12.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
             if (model.path.isBlank()) {
+                if (model.places.isEmpty() && model.idle && model.notice == null) item {
+                    Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(stringResource(R.string.mt_no_locations), style = MaterialTheme.typography.bodyMedium)
+                        TextButton(onClick = model::refresh) { Text(stringResource(R.string.mt_refresh)) }
+                    }
+                }
                 items(model.places) { place ->
                     FileRow(R.drawable.ic_folder_outline, place.label, place.path, true, model.idle) { model.select(place.path) }
                 }
@@ -250,13 +263,21 @@ private fun ColumnScope.TerminalPanel(model: MobileToolModel) {
                 .size(glyph.dp, 2.dp).background(Color(0xFF6AE3BF)))
         }
     }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         terminalKeys.forEach { (label, key) ->
             OutlinedButton(onClick = {
-                if (model.send("input", command + key)) command = ""
+                // A local draft belongs to the editor. Interrupt and cursor keys must never
+                // transmit it. Tab completion is the only shortcut that needs a visible prefix.
+                when {
+                    key == "\u007f" && command.isNotEmpty() ->
+                        command = command.substring(0, command.offsetByCodePoints(command.length, -1))
+                    key == "\t" && !hidden -> { if (model.send("input", command + key)) command = "" }
+                    key == "\u0003" -> { if (model.send("input", key)) command = "" }
+                    else -> model.send("input", key)
+                }
             }, enabled = model.ready, contentPadding = PaddingValues(horizontal = 10.dp),
-                shape = RoundedCornerShape(8.dp), modifier = Modifier.defaultMinSize(minWidth = 44.dp)) { Text(label) }
+                shape = RoundedCornerShape(8.dp), modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) { Text(label) }
         }
     }
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -270,8 +291,8 @@ private fun ColumnScope.TerminalPanel(model: MobileToolModel) {
                 Icon(painterResource(if (hidden) R.drawable.ic_eye else R.drawable.ic_eye_off),
                     stringResource(if (hidden) R.string.mt_unhide else R.string.mt_hide))
             } })
-        IconButton(onClick = { submit() }, enabled = model.ready) {
-            Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.mt_send), tint = MaterialTheme.colorScheme.primary)
+        FilledIconButton(onClick = { submit() }, enabled = model.ready) {
+            Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.mt_send))
         }
     }
 }

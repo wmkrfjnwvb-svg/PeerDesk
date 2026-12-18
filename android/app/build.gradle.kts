@@ -55,7 +55,10 @@ android {
     // 本地库不压缩、按页对齐，系统直接从 APK 里映射（Android 6+ 的常规做法）
     packaging { jniLibs { useLegacyPackaging = false } }
 
-    testOptions { unitTests.isReturnDefaultValues = true }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 if (screenshots) {
@@ -78,6 +81,10 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
 
     testImplementation(libs.junit)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.16.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     // android.jar 里的 org.json 在 JVM 测试里是空桩；用 Apache-2.0 的真实现（只进测试）
     testImplementation("com.vaadin.external.google:android-json:0.0.20131108.vaadin1")
 }

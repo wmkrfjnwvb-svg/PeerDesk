@@ -12,12 +12,19 @@ import java.io.File
 import java.util.UUID
 
 /** Tools never run a local shell. Only the authenticated connection carries commands. */
-internal object ToolNative {
+internal interface ToolConnection {
+    fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long
+    fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
+    fun poll(handle: Long): String?
+    fun stop(handle: Long)
+}
+
+internal object ToolNative : ToolConnection {
     init { System.loadLibrary("peerdesk_mobile") }
-    external fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long
-    external fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
-    external fun poll(handle: Long): String?
-    external fun stop(handle: Long)
+    external override fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long
+    external override fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
+    external override fun poll(handle: Long): String?
+    external override fun stop(handle: Long)
 }
 
 internal data class MobileEntry(val name: String, val folder: Boolean, val size: Long, val modified: Long)
@@ -44,7 +51,11 @@ internal fun verifiedDownload(directory: File, path: String, name: String): File
 }
 
 /** The Activity-scoped state survives rotation and the document picker, never process death. */
-internal class MobileToolModel(private val application: Application) : AndroidViewModel(application) {
+internal class MobileToolModel(
+    private val application: Application, private val connection: ToolConnection,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, ToolNative)
+
     private var handle = 0L
     private var session = 0L
     private var polling: Job? = null
@@ -71,7 +82,7 @@ internal class MobileToolModel(private val application: Application) : AndroidVi
 
     fun open(server: String, code: String, password: String, terminal: Boolean) {
         if (handle != 0L || ended) return
-        val h = ToolNative.start(application.filesDir.absolutePath, server, code, password, terminal)
+        val h = connection.start(application.filesDir.absolutePath, server, code, password, terminal)
         if (h == 0L) {
             ended = true
             notice = ToolNotice(message(R.string.mt_start_failed), true)
@@ -82,7 +93,7 @@ internal class MobileToolModel(private val application: Application) : AndroidVi
             while (isActive && handle == h && !ended) {
                 var n = 0
                 while (n++ < 16 && !ended) {
-                    val raw = ToolNative.poll(h) ?: break
+                    val raw = connection.poll(h) ?: break
                     try { receive(JSONObject(raw)) } catch (_: Exception) {
                         notice = ToolNotice(message(R.string.mt_failed), true)
                         ready = false
@@ -145,7 +156,7 @@ internal class MobileToolModel(private val application: Application) : AndroidVi
     }
 
     fun send(op: String, a: String = "", b: String = "", c: String = ""): Boolean {
-        if (ready && handle != 0L && ToolNative.send(handle, op, a, b, c)) return true
+        if (ready && handle != 0L && connection.send(handle, op, a, b, c)) return true
         notice = ToolNotice(message(R.string.mt_failed), true)
         return false
     }
@@ -263,7 +274,7 @@ internal class MobileToolModel(private val application: Application) : AndroidVi
         session++
         polling?.cancel()
         localCopy?.cancel()
-        if (handle != 0L) ToolNative.stop(handle)
+        if (handle != 0L) connection.stop(handle)
         handle = 0
         discard()
         ready = false; ended = false; loading = false; localBusy = false
