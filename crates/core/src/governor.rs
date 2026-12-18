@@ -5,7 +5,8 @@
 //! `OveruseFrameDetector`、`QualityScaler`）：
 //! - **CPU 跟不上**（[`crate::cpu`]）：5 秒平均的编码占用连续两次 ≥ 85% 降一档，< 42% 且等够了升一档。
 //!   不按单帧判断：一个关键帧、一次新开编码器慢一点，不该让帧率掉档。
-//! - **内容装不进预算**：编出来的帧连续 3 帧超过预算 2 倍降一档（反应要快：带宽突发），
+//! - **内容装不进预算**：编出来的帧连续 3 帧超过预算 2 倍降一档。游戏和电影遇到持续满队列时，
+//!   要看扣排队前是否仍超支、画质上限和原片交付进展。
 //!   连续 1.5 秒都装得下升一档。帧率到底了还一直装不进，由发送端降分辨率（最后手段）。
 //!
 //! 不做 IO，时间由调用方传入。
@@ -55,10 +56,27 @@ pub(crate) struct FrameCost {
     pub key: bool,
 }
 
+/// 同一帧开编时的排队证据。排队可以收紧编码预算，不能同时冒充新内容的成本。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QueueCost {
+    pub original_sent: Option<Time>,
+    pub full: bool,
+    pub before_queue: usize,
+}
+
+impl QueueCost {
+    pub(crate) fn pressure_at(self, size: usize) -> Option<Time> {
+        self.original_sent
+            .filter(|_| self.full && size > self.before_queue)
+    }
+}
+
 /// 只区分能影响换档的证据。没有报价与普通轻微超额都不能累计恢复时间。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fit {
     Strained,
+    /// 已在最低档，等待下一组新原片的结算。
+    Checking,
     Hold,
     Calm,
 }
@@ -119,6 +137,8 @@ pub struct FpsGovernor {
     strained: u32,
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
+    /// 切路或持续满载降档后，只计之后实际交网并已证实到达的原片。
+    recheck_after: Option<Time>,
     cadence: Cadence,
     motion: motion::History,
     forecast: motion::Forecast,
@@ -158,6 +178,7 @@ impl FpsGovernor {
             cpu: CpuOveruse::new(),
             strained: 0,
             calm_since: None,
+            recheck_after: None,
             cadence: Cadence::default(),
             motion: motion::History::default(),
             forecast: motion::Forecast::default(),
@@ -247,7 +268,46 @@ impl FpsGovernor {
         }
     }
 
-    pub(crate) fn publish(&mut self, now: Time, sample: Option<MotionSample>, cost: FrameCost) {
+    fn fresh_original(&self, at: Time) -> bool {
+        self.recheck_after.is_none_or(|since| at > since)
+    }
+
+    fn fit_evidence(&self, cost: FrameCost, queue: Option<QueueCost>, now: Time) -> (Fit, Time) {
+        let fit = cost.fit(self.scene, self.quality_limit);
+        if !self.scene.continuous() || cost.hardware {
+            return (fit, now);
+        }
+        // 满载时由连续定价独占降档决策。旧路径上已在编的任务只计本机负载。
+        if !self.same_path || queue.is_some_and(|q| q.full) {
+            return (Fit::Hold, now);
+        }
+        // 自己已经扣过的排队不能再触发两倍超支的快速路径。
+        if fit == Fit::Strained
+            && queue.is_some_and(|q| cost.size <= q.before_queue.saturating_mul(OVER_BUDGET_TIMES))
+        {
+            return (Fit::Hold, now);
+        }
+        if fit == Fit::Calm && self.recheck_after.is_some() && self.fit_limited() && queue.is_some()
+        {
+            let sent = queue
+                .and_then(|q| q.original_sent)
+                .filter(|&at| self.fresh_original(at));
+            return sent.map_or((Fit::Hold, now), |at| (Fit::Calm, at));
+        }
+        (fit, now)
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        now: Time,
+        mut sample: Option<MotionSample>,
+        cost: FrameCost,
+        queue: Option<QueueCost>,
+    ) {
+        let (fit, evidence_at) = self.fit_evidence(cost, queue, now);
+        if let Some(s) = &mut sample {
+            s.pressure_at = s.pressure_at.filter(|&at| self.fresh_original(at));
+        }
         let price = if self.same_path {
             if self.scene.continuous() {
                 self.forecast.published(now, sample, cost, self.rates());
@@ -256,7 +316,23 @@ impl FpsGovernor {
         } else {
             None
         };
-        self.settle(now, cost, price);
+        // 最低档已证实仍超支。下一组的前两张仍在提供新证据时，
+        // 不要每帧重置降分辨率计时。整组未获确认时仍要清零。
+        let pending = self.overflow_since.is_some()
+            && price.is_none()
+            && sample.is_some_and(|s| s.pressure_at.is_some())
+            && self.scene.continuous()
+            && self.same_path;
+        let fit = if pending { Fit::Checking } else { fit };
+        self.settle(now, cost, price, fit, evidence_at);
+    }
+
+    pub(crate) fn path_changed(&mut self, now: Time) {
+        self.forget_motion();
+        self.strained = 0;
+        self.overflow_since = None;
+        self.calm_since = None;
+        self.recheck_after = Some(now);
     }
 
     pub(crate) fn capture_ready(&mut self, now: Time, changed: bool) {
@@ -294,10 +370,23 @@ impl FpsGovernor {
 
     fn on_publication(&mut self, now: Time, cost: FrameCost) -> u32 {
         self.forget_motion();
-        self.settle(now, cost, None)
+        self.settle(
+            now,
+            cost,
+            None,
+            cost.fit(self.scene, self.quality_limit),
+            now,
+        )
     }
 
-    fn settle(&mut self, now: Time, cost: FrameCost, price: Option<Price>) -> u32 {
+    fn settle(
+        &mut self,
+        now: Time,
+        cost: FrameCost,
+        price: Option<Price>,
+        fit: Fit,
+        evidence_at: Time,
+    ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
         let at_start = self.fps();
         let cpu_before = self.cpu_fps;
@@ -308,15 +397,15 @@ impl FpsGovernor {
         } else {
             at_start
         };
-        let fit = cost.fit(self.scene, self.quality_limit);
         if self.scene.continuous()
             && price.is_some_and(|p| p.backlogged && p.affordable_fps < quoted)
         {
             // 已有整组超支和排队证据。最多降一个档位，再按新间隔重新定价。
             self.over_budget(now, quoted, cost, true);
+            self.recheck_after = Some(now);
             self.forget_motion();
         } else {
-            self.on_fit(now, quoted, cost, fit);
+            self.on_fit(evidence_at, quoted, cost, fit);
         }
         let next = self.fps();
         // 轻载检查只建议升档。最终许可超过旧 CPU 上限，才开始计算升档后的观察期。
@@ -383,6 +472,10 @@ impl FpsGovernor {
             return;
         }
         self.strained = 0;
+        if fit == Fit::Checking {
+            self.calm_since = None;
+            return;
+        }
         self.overflow_since = None;
         if fit == Fit::Hold {
             self.calm_since = None;
@@ -393,6 +486,9 @@ impl FpsGovernor {
         if now.since(since) >= UP_AFTER_US && self.fit_fps < self.max_fps {
             self.calm_since = Some(now);
             self.fit_fps = self.step_from(self.fit_fps, true);
+            if self.fit_fps == self.max_fps {
+                self.recheck_after = None;
+            }
             if self.fps() != from {
                 self.change = Some(format!(
                     "帧率 {from} → {}：装得下预算 {} 秒了",
@@ -490,7 +586,148 @@ mod tests {
             qp_cap: Some(30),
             key: false,
         };
-        g.publish(started.plus(4100), Some(sample), cost);
+        g.publish(started.plus(4100), Some(sample), cost, None);
+    }
+
+    /// 按真实发布顺序推进，输入为同尺寸、达到上限的变化帧。
+    fn pressure_frame(
+        g: &mut FpsGovernor,
+        us: u64,
+        queue: QueueCost,
+        bytes: usize,
+        moved: bool,
+    ) -> u32 {
+        let started = Time(us);
+        g.on_start(started);
+        if moved {
+            g.path_changed(started);
+        }
+        let sample = MotionSample {
+            started,
+            dimensions: (2560, 1440),
+            cap: 30,
+            rate_bps: 16_790_400,
+            pressure_at: queue.pressure_at(bytes),
+        };
+        let cost = FrameCost {
+            encode_us: 1000,
+            hardware: false,
+            size: bytes,
+            budget: if queue.full { 5000 } else { 20000 },
+            qp: Some(30),
+            qp_cap: Some(30),
+            key: false,
+        };
+        g.publish(started.plus(1000), Some(sample), cost, Some(queue));
+        g.fps()
+    }
+
+    fn report(at: u64, full: bool) -> QueueCost {
+        QueueCost {
+            original_sent: Some(Time(at)),
+            full,
+            before_queue: 20_000,
+        }
+    }
+
+    #[test]
+    fn pressure_steps_once_per_group_and_requires_new_receipts_to_recover() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for (i, expected) in [360, 360, 240, 240, 240, 144].into_iter().enumerate() {
+            let us = 10_000 * (1 + u64::try_from(i).unwrap());
+            assert_eq!(
+                pressure_frame(&mut g, us, report(us - 1, true), 25_000, false),
+                expected
+            );
+        }
+        // 付得起下一张也不能在队列仍满时升档。
+        for us in [70_000, 1_600_000] {
+            assert_eq!(
+                pressure_frame(&mut g, us, report(us - 1, true), 4000, false),
+                144
+            );
+        }
+        let start = 1_700_000;
+        let clear = report(start, false);
+        for us in [start, start + UP_AFTER_US] {
+            assert_eq!(
+                pressure_frame(&mut g, us, clear, 4000, false),
+                144,
+                "旧回报不能续期"
+            );
+        }
+        let next = start + UP_AFTER_US + 10_000;
+        assert_eq!(
+            pressure_frame(&mut g, next, report(next, false), 4000, false),
+            240
+        );
+        let end = next + UP_AFTER_US;
+        assert_eq!(
+            pressure_frame(&mut g, end, report(end, false), 4000, false),
+            360
+        );
+    }
+
+    #[test]
+    fn queue_discount_and_a_short_spike_are_not_sustained_overload() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for us in [10_000, 20_000, 30_000] {
+            assert_eq!(
+                pressure_frame(&mut g, us, report(us, true), 19_999, false),
+                360
+            );
+        }
+        for (us, full) in [(40_000, true), (50_000, true), (60_000, false)] {
+            assert_eq!(
+                pressure_frame(&mut g, us, report(us, full), 25_000, false),
+                360
+            );
+        }
+    }
+
+    #[test]
+    fn path_change_discards_both_the_fast_counter_and_the_unfinished_job() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for us in [10_000, 20_000, 30_000, 40_000, 50_000] {
+            assert_eq!(
+                pressure_frame(&mut g, us, report(us, false), 41_000, us == 30_000),
+                360
+            );
+        }
+        assert_eq!(
+            pressure_frame(&mut g, 60_000, report(60_000, false), 41_000, false),
+            240
+        );
+    }
+
+    #[test]
+    fn continuous_pressure_at_the_floor_can_still_reach_the_scale_timer() {
+        let mut g = FpsGovernor::with_policy(5, &ContentPolicy::GAME);
+        for us in (200_000..=3_000_000).step_by(200_000) {
+            assert_eq!(
+                pressure_frame(&mut g, us, report(us - 1, true), 450_000, false),
+                5
+            );
+        }
+        assert_eq!(g.overflowing_for(Time(3_001_000)), 2_400_000);
+        pressure_frame(&mut g, 3_200_000, report(3_199_999, false), 4000, false);
+        assert_eq!(g.overflowing_for(Time(3_201_000)), 0);
+    }
+
+    #[test]
+    fn renewed_pressure_must_measure_the_new_cadence_before_the_next_drop() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for us in [10_000, 20_000, 30_000] {
+            pressure_frame(&mut g, us, report(us, true), 25_000, false);
+        }
+        assert_eq!(g.fps(), 240);
+        // 前两帧沿用旧档反馈，第三帧只见到一份新档反馈。
+        for (us, feedback) in [(40_000, 30_000), (50_000, 30_000), (60_000, 59_000)] {
+            assert_eq!(
+                pressure_frame(&mut g, us, report(feedback, true), 25_000, false),
+                240
+            );
+        }
     }
 
     #[test]

@@ -70,6 +70,9 @@ enum AnchorOverlap {
 pub struct ServiceBudget {
     pub(super) link_bps: u64,
     pub(super) queue_us: u64,
+    /// 同一帧扣完保护和画像余量、尚未扣排队时的原片份额。
+    before_queue: u64,
+    original_sent: Option<Time>,
     pub(super) reserved_bytes: u64,
     pub(super) encoder_interval_us: u64,
     width: std::num::NonZeroU16,
@@ -214,9 +217,12 @@ impl ServiceBudget {
         self.sample.is_some()
     }
 
-    pub(crate) fn pressure_at(self) -> Option<Time> {
-        let (at, _) = self.sample?;
-        self.queue_full().then_some(at)
+    pub(super) fn queue_cost(self) -> crate::governor::QueueCost {
+        crate::governor::QueueCost {
+            original_sent: self.original_sent,
+            full: self.queue_full(),
+            before_queue: usize::try_from(self.before_queue).unwrap_or(usize::MAX),
+        }
     }
 
     /// 排队证据早于上一帧开编，或只覆盖那之前交网的校验。仍照常计入发送预算。
@@ -469,6 +475,8 @@ impl MediaSender {
         Some(ServiceBudget {
             link_bps: plan.inputs.link_bps,
             queue_us: plan.inputs.queue_delay_us(),
+            before_queue: plan.frame.after_profile_bytes,
+            original_sent: self.network.original_sent,
             reserved_bytes: start.reserved_bytes,
             encoder_interval_us: plan.encoder_interval_us,
             width,

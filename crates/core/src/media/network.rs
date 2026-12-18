@@ -111,6 +111,8 @@ pub(super) struct Network {
     delivery: Option<delivery::Window>,
     last: Option<(Time, Observation)>,
     arrivals: Arrivals,
+    /// 本份反馈中确认收到的最新原片实际交网时刻。补发、校验和探测不证明新档位已送达。
+    pub(super) original_sent: Option<Time>,
     advancing: bool,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
@@ -144,6 +146,7 @@ impl Network {
             delivery: None,
             last: None,
             arrivals: Arrivals::Empty,
+            original_sent: None,
             advancing: false,
             rate_seen: None,
             #[cfg(feature = "network-trace")]
@@ -201,6 +204,7 @@ impl Network {
         rtt_us: u64,
     ) -> FeedbackUpdate {
         self.arrivals = Arrivals::Empty;
+        self.original_sent = None;
         self.advancing = false;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
@@ -230,6 +234,15 @@ impl Network {
                 && u64::try_from(packets.len()).is_ok_and(|n| n >= crate::pacer::MIN_BURST_PACKETS)
                 && packets.iter().all(|p| p.recv_time.is_some());
             self.arrivals = Arrivals::from_results(&packets);
+            self.original_sent = packets
+                .iter()
+                .filter(|p| {
+                    p.recv_time.is_some()
+                        && p.sent.frame.is_some()
+                        && p.sent.kind == crate::cc::report::PacketKind::Media
+                })
+                .map(|p| p.sent.send_time)
+                .max();
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
@@ -510,6 +523,38 @@ mod tests {
         assert!(first.effects.probes.is_empty());
         assert_eq!(first.probe_candidate_bps, Some(450_000));
         assert_eq!(link.feedback(Time(22), None, 10).probe_candidate_bps, None);
+    }
+
+    #[test]
+    fn only_delivered_originals_advance_motion_pressure() {
+        let mut link = Network::new(Box::<Meter>::default());
+        let mut arrivals = Vec::new();
+        for (seq, frame, kind, received) in [
+            (1, Some(1), PacketKind::Media, true),
+            (2, Some(1), PacketKind::Media, true),
+            (3, None, PacketKind::Media, true),
+            (4, None, PacketKind::Retransmit, true),
+            (5, None, PacketKind::Probe(1), true),
+            (6, Some(2), PacketKind::Media, false),
+        ] {
+            let packet = SentPacket {
+                seq,
+                frame,
+                kind,
+                size: 1200,
+                send_time: Time(u64::from(seq) * 10),
+            };
+            link.sent(packet, None, NonZeroU32::new(2), None);
+            arrivals.push(received.then_some(packet.send_time.plus(400)));
+        }
+        let report = ArrivalReport {
+            base_seq: 1,
+            arrivals,
+        };
+        link.feedback(Time(600), Some(&report), 500);
+        assert_eq!(link.original_sent, Some(Time(20)));
+        link.feedback(Time(700), Some(&report), 500);
+        assert_eq!(link.original_sent, None);
     }
 
     #[test]

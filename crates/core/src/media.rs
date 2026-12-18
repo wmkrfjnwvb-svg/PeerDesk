@@ -2085,10 +2085,10 @@ impl MediaSender {
         }
     }
 
-    /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
+    /// 切路隔离旧路径的开销和排队证据，保留已生效的限额、CPU 计时和在途参考。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.network.path_changed(now);
-        self.governor.forget_motion();
+        self.governor.path_changed(now);
     }
 
     /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
@@ -2282,8 +2282,12 @@ impl MediaSender {
         encoded: &EncodedFrame,
         frame_cost: FrameCost,
     ) {
-        self.governor
-            .publish(now, job.motion_sample(frame_cost, encoded), frame_cost);
+        self.governor.publish(
+            now,
+            job.motion_sample(frame_cost, encoded),
+            frame_cost,
+            job.service.map(ServiceBudget::queue_cost),
+        );
         // 网络受限按当前交网额度判断。迟到的硬件输出不能给本轮借用旧预算。
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)

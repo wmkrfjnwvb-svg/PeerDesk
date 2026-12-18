@@ -996,6 +996,20 @@ fn sustained_motion_reserves_the_price_of_real_frames_instead_of_waiting_for_dou
 }
 
 fn motion_with_reports(fresh: bool, pressure: u32) -> MediaSender {
+    motion_with_size(fresh, pressure, 28_582)
+}
+
+fn motion_with_size(fresh: bool, pressure: u32, bytes: usize) -> MediaSender {
+    motion_with_limit(fresh, pressure, bytes, 30, Some(30))
+}
+
+fn motion_with_limit(
+    fresh: bool,
+    pressure: u32,
+    bytes: usize,
+    qp: u8,
+    qp_cap: Option<u8>,
+) -> MediaSender {
     let mut tx = MediaSender::detached(
         SenderConfig {
             fps: 360,
@@ -1026,12 +1040,12 @@ fn motion_with_reports(fresh: bool, pressure: u32) -> MediaSender {
             tx.set_encode_timing(
                 7000,
                 &crate::video::EncodeTiming {
-                    qp_cap: Some(30),
+                    qp_cap,
                     ..Default::default()
                 },
             );
         }
-        let frame = closed_service_payload(if key { 512 } else { 28582 }, key, 30);
+        let frame = closed_service_payload(if key { 512 } else { bytes }, key, qp);
         let at = job.started.plus(7000);
         let packets = tx.finish_frame(at, &job, Some(frame), false).unwrap();
         tx.on_packet_sent(at.plus(1), id, packets.first().unwrap());
@@ -1053,6 +1067,23 @@ fn motion_with_reports(fresh: bool, pressure: u32) -> MediaSender {
         }
     }
     tx
+}
+
+#[test]
+fn format_limit_requires_real_shortfall_and_fresh_originals() {
+    for (fresh, qp, expected) in [(false, 51, 360), (true, 50, 360), (true, 51, 240)] {
+        let tx = motion_with_limit(fresh, 50_000, 28_582, qp, None);
+        assert_eq!(tx.fps(), expected);
+    }
+}
+
+#[test]
+fn severe_motion_must_not_count_one_queue_report_as_three() {
+    // 超过两倍时，旧的逐帧兜底也不能绕过整组反馈检查。
+    let repeated = motion_with_size(false, 50_000, 47_000);
+    assert_eq!(repeated.fps(), 360);
+    let renewed = motion_with_size(true, 50_000, 47_000);
+    assert_eq!(renewed.fps(), 240);
 }
 
 #[test]
