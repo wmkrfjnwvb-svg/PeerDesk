@@ -647,9 +647,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build console
-        run: npm ci --no-audit --no-fund && npm run build
-        working-directory: web
+      - name: Build console and exercise the packaged UI
+        run: scripts/ui-e2e.sh web
       - name: Package
         run: |
           echo "SHORT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
@@ -681,6 +680,34 @@ jobs:
         with:
           name: peerdesk-${{ env.SHORT }}-linux-x64
           path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # [pkg][ios] 构建同一提交的模拟器包。单独 [ios] 仍由 ios.yml 验证。
+  ios-bundle:
+    if: contains(github.event.head_commit.message, '[pkg]') && contains(github.event.head_commit.message, '[ios]')
+    uses: ./.github/workflows/ios.yml
+    with:
+      for_bundle: true
+
+  bundle:
+    name: Combined desktop, mobile and server packages
+    needs: [package, package-server-linux, package-linux, android, ios-bundle]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "SHORT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: peerdesk-*${{ env.SHORT }}-*
+          path: artifacts
+      - name: Verify package inventory and generate checksums
+        run: scripts/bundle-packages.sh artifacts bundle "$GITHUB_SHA" "$SHORT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PeerDesk-${{ env.SHORT }}-all
+          path: bundle/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 

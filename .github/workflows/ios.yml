@@ -1,13 +1,19 @@
 name: iOS simulator
-on: push
+on:
+  push:
+  workflow_call:
+    inputs:
+      for_bundle:
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: ios-${{ github.ref }}
+  group: ios-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   simulator:
-    if: contains(github.event.head_commit.message, '[ios]')
+    if: inputs.for_bundle || (contains(github.event.head_commit.message, '[ios]') && !contains(github.event.head_commit.message, '[pkg]'))
     runs-on: macos-latest
     timeout-minutes: 35
     steps:
@@ -15,16 +21,21 @@ jobs:
       - run: rustup target add aarch64-apple-ios-sim x86_64-apple-ios
       - run: command -v xcodegen || brew install xcodegen
       - name: Build iOS and run XCTest
-        working-directory: ios
         run: |
-          xcodegen generate
-          device=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devices = json.load(sys.stdin)["devices"]
-          print(next(d["udid"] for runtime, items in reversed(list(devices.items()))
-                     if ".iOS-" in runtime for d in items if d["name"].startswith("iPhone")))')
-          xcodebuild test -project PeerDesk.xcodeproj -scheme PeerDesk \
-            -destination "platform=iOS Simulator,id=$device" \
-            -only-testing:PeerDeskTests -only-testing:PeerDeskUITests \
-            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/PeerDesk.xcresult" \
-            CODE_SIGNING_ALLOWED=NO
+          scripts/ui-e2e.sh ios -derivedDataPath "$RUNNER_TEMP/build" \
+            -resultBundlePath "$RUNNER_TEMP/PeerDesk.xcresult"
+      - name: Package simulator app
+        if: inputs.for_bundle
+        run: |
+          short=$(git rev-parse --short=7 HEAD)
+          echo "SHORT=$short" >> "$GITHUB_ENV"
+          app="$RUNNER_TEMP/build/Build/Products/Debug-iphonesimulator/PeerDesk.app"
+          test -x "$app/PeerDesk"
+          ditto -c -k --keepParent "$app" "peerdesk-$short-ios-simulator.zip"
+      - uses: actions/upload-artifact@v4
+        if: inputs.for_bundle
+        with:
+          name: peerdesk-${{ env.SHORT }}-ios-simulator
+          path: peerdesk-${{ env.SHORT }}-ios-simulator.zip
+          if-no-files-found: error
+          retention-days: 7
