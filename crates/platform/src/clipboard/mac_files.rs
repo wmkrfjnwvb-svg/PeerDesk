@@ -40,18 +40,24 @@ mod tests {
     #[test]
     fn registration_and_replacement_never_fetch_but_immediate_paste_does() {
         let files = MacFiles::default();
+        let versions = Cell::new(0);
+        let current = || {
+            versions.set(versions.get() + 1);
+            7
+        };
         let reads = Cell::new(0);
         let fetch = || {
             reads.set(reads.get() + 1);
             Ok(vec![PathBuf::from("/one"), PathBuf::from("/two")])
         };
         // writeObjects 内回调不能等待还没完成的登记，也不能把失败缓存给稍后的粘贴。
-        assert_eq!(files.path(0, || 7, fetch), None);
+        assert_eq!(files.path(0, current, fetch), None);
+        assert_eq!(versions.get(), 0);
         assert_eq!(reads.get(), 0);
         assert!(files.published(7).is_ok());
-        assert_eq!(files.path(1, || 7, fetch), Some(Path::new("/two")));
-        assert_eq!(files.path(0, || 7, fetch), Some(Path::new("/one")));
-        assert_eq!(files.path(2, || 7, fetch), None);
+        assert_eq!(files.path(1, current, fetch), Some(Path::new("/two")));
+        assert_eq!(files.path(0, current, fetch), Some(Path::new("/one")));
+        assert_eq!(files.path(2, current, fetch), None);
         assert!(files.published(8).is_err());
         assert_eq!(files.path(0, || 8, fetch), None);
         assert_eq!(reads.get(), 1);
@@ -62,16 +68,17 @@ mod tests {
         let files = MacFiles::default();
         assert!(files.published(7).is_ok());
         let reads = Cell::new(0);
-        let value = files.path(
-            0,
-            || 8,
-            || {
-                reads.set(reads.get() + 1);
-                Ok(vec!["/old".into()])
-            },
-        );
-        assert_eq!(value, None);
+        let fetch = || {
+            reads.set(reads.get() + 1);
+            Ok(vec!["/same-file".into()])
+        };
+        assert_eq!(files.path(0, || 8, fetch), None);
         assert_eq!(reads.get(), 0);
+        // 用户随后复制了相同文件，新一代仍能独立粘贴。
+        let next = MacFiles::default();
+        assert!(next.published(8).is_ok());
+        assert_eq!(next.path(0, || 8, fetch), Some(Path::new("/same-file")));
+        assert_eq!(reads.get(), 1);
     }
 
     #[test]
@@ -91,13 +98,42 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_item_requests_share_one_download() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let files = MacFiles::default();
+        assert!(files.published(1).is_ok());
+        let start = Barrier::new(2);
+        let reads = AtomicUsize::new(0);
+        let paste = |index| {
+            start.wait();
+            let path = files.path(
+                index,
+                || 1,
+                || {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec!["/a".into(), "/b".into()])
+                },
+            );
+            assert_eq!(path, Some(Path::new(if index == 0 { "/a" } else { "/b" })));
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| paste(0));
+            paste(1);
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn cancelling_one_file_does_not_restart_the_batch_for_the_next_item() {
         let files = MacFiles::default();
         assert!(files.published(3).is_ok());
         assert_eq!(files.path(0, || 3, || Err("取消".to_owned())), None);
-        assert_eq!(
-            files.path(1, || 3, || Ok(vec!["/a".into(), "/b".into()])),
-            None
-        );
+        let retry = || Ok(vec!["/a".into(), "/b".into()]);
+        assert_eq!(files.path(1, || 3, retry), None);
+        let next = MacFiles::default();
+        assert!(next.published(4).is_ok());
+        assert_eq!(next.path(1, || 4, retry), Some(Path::new("/b")));
     }
 }
