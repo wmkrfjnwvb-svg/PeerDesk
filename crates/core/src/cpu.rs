@@ -1,7 +1,7 @@
 //! CPU 过载检测：编码占用（编码时间 ÷ 帧间隔）一直太高就让帧率降一档，很低且等够了才升回去。
 //!
 //! 照 WebRTC `video/adaptation/overuse_frame_detector.cc`（`OveruseFrameDetector`）：
-//! - 占用 = 一段时间里编码时间之和 ÷ 帧间隔之和（帧间隔最多按 1 秒算：画面不动时不把占用算低）；
+//! - 占用 = 一段时间里编码时间之和 ÷ 帧间隔之和（长时间静止后按 1 秒或本帧软件忙时算，取较长者）；
 //! - 第一次 100 ms 后检查，之后每 5 秒；连续两次 ≥ 85% 算过载；
 //! - < 42% 而且离上次升档过了“升档等待”才算轻松：等待从 10 秒起，升上去之后很快又过载就加倍，最多 240 秒
 //!   （WebRTC `kQuickRampUpDelayMs`、`kStandardRampUpDelayMs`、`kMaxRampUpDelayMs`）；
@@ -19,7 +19,7 @@ const FIRST_CHECK_US: u64 = 100_000;
 const CHECK_US: u64 = 5_000_000;
 /// 连续几次超过门限才算过载。
 const OVERUSE_CHECKS: u32 = 2;
-/// 帧间隔最多按多长算（微秒）。
+/// 截断长时间静止造成的空闲间隔（微秒）。
 const MAX_INTERVAL_US: u64 = 1_000_000;
 /// 升档等待：开始、标准、最长（微秒）。
 const QUICK_RAMP_UP_US: u64 = 10_000_000;
@@ -40,6 +40,7 @@ pub enum Verdict {
 pub struct CpuOveruse {
     started: Option<Time>,
     next_check: Option<Time>,
+    /// 软件用完成时刻，硬件用提交时刻。
     last_frame: Option<Time>,
     /// 这一段的编码时间之和、帧间隔之和（微秒）。
     encode_sum: u64,
@@ -97,17 +98,26 @@ impl CpuOveruse {
             };
         }
         self.started.get_or_insert(start);
+        // 软件串行编码：本帧忙时属于上次完成到本次完成之间。用开编间隔会把
+        // 慢帧的分子和分母算到不同窗口。限制空闲时也必须容纳完整的本帧忙时。
+        // 硬件提交可重叠，保持按提交间隔估计流水线占用。
+        let busy = if hardware { 0 } else { encode_us };
+        let at = start.plus(busy);
         if let Some(last) = self.last_frame {
-            self.interval_sum = self
-                .interval_sum
-                .saturating_add(start.since(last).min(MAX_INTERVAL_US));
+            let elapsed = at.since(last);
+            let interval = if start.since(last) >= MAX_INTERVAL_US {
+                MAX_INTERVAL_US.max(busy)
+            } else {
+                elapsed
+            };
+            self.interval_sum = self.interval_sum.saturating_add(interval);
             self.encode_sum = self.encode_sum.saturating_add(encode_us);
             self.software_frames = self
                 .software_frames
                 .filter(|_| !hardware && encode_us > 0)
                 .map(|n| n.saturating_add(1));
         }
-        self.last_frame = Some(start);
+        self.last_frame = Some(at);
     }
 
     /// 按本轮软件编码的平均忙时给过载后的帧率报价。先取值再结算窗口。
@@ -204,6 +214,30 @@ mod tests {
             t += interval;
         }
         out
+    }
+
+    #[test]
+    fn software_charges_the_work_that_finished_in_this_window() {
+        let mut cpu = CpuOveruse::new();
+        // 先连续忙 100 ms，下一张在 20 ms 空隙后编码 4.77 s。
+        cpu.on_frame(Time::ZERO, 50_000, false);
+        cpu.on_frame(Time(50_000), 50_000, false);
+        assert_eq!(cpu.check(Time(100_000)), None);
+        cpu.on_frame(Time(120_000), 4_770_000, false);
+        cpu.on_frame(Time(4_890_000), 210_000, false);
+        assert_eq!(
+            cpu.assess(Time(5_100_000)),
+            Some((Verdict::Overuse(99), Some(1)))
+        );
+    }
+
+    #[test]
+    fn a_slow_previous_encode_does_not_fake_an_idle_window() {
+        let mut cpu = CpuOveruse::new();
+        cpu.on_frame(Time::ZERO, 4_770_000, false);
+        cpu.on_frame(Time(4_780_000), 200_000, false);
+        assert_eq!(cpu.check(Time(4_980_000)), None);
+        assert_eq!(cpu.above, 1);
     }
 
     #[test]
