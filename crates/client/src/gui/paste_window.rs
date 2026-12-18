@@ -60,10 +60,8 @@ pub struct View<'a> {
 const ROW_HEIGHT: f32 = 40.0;
 /// 右侧（状态标签、操作按钮）预留的宽度。
 const RIGHT_WIDTH: f32 = 220.0;
-/// 窄窗口（粘贴窗口 560 宽）里右侧预留的宽度：状态标签和按钮之外尽量留给文件名和去向。
-const RIGHT_WIDTH_NARROW: f32 = 200.0;
-/// 行宽小于这个值按窄窗口算。
-const NARROW_ROW: f32 = 640.0;
+/// 窄窗口把操作放在下一行，确保文件名和取消按钮都有空间。
+const NARROW_ROW: f32 = 540.0;
 
 /// 状态标签的颜色：正在传用主色，其余用连接状态的颜色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,15 +139,115 @@ fn route_of(t: &Task, v: &View<'_>) -> String {
     .replace("{dir}", &t.remote_dir)
 }
 
+fn row_controls(
+    ui: &mut egui::Ui,
+    v: &View<'_>,
+    t: &Task,
+    state: &RowState,
+    can_move: bool,
+) -> Vec<Action> {
+    let (p, s) = (v.p, v.s);
+    let mut acts = Vec::new();
+    let (label, tone) = badge_of(state, s);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if state.active() {
+            if icon_button(ui, p, icon::X, s.xfer_cancel, ControlSize::Small).clicked() {
+                acts.push(Action::Cancel(t.id));
+            }
+            if can_move {
+                if icon_button(ui, p, icon::CARET_UP, s.xfer_move_up, ControlSize::Small).clicked()
+                {
+                    acts.push(Action::MoveUp(t.id));
+                }
+                if icon_button(
+                    ui,
+                    p,
+                    icon::ARROW_LINE_UP,
+                    s.xfer_to_top,
+                    ControlSize::Small,
+                )
+                .clicked()
+                {
+                    acts.push(Action::ToTop(t.id));
+                }
+            }
+        } else if let RowState::Done(_) = state {
+            if link_button(ui, p, s.xfer_open_folder).clicked() {
+                acts.push(Action::OpenFolder(t.folder().to_path_buf()));
+            }
+        } else if link_button(
+            ui,
+            p,
+            if matches!(state, RowState::Cancelled) {
+                s.undo
+            } else {
+                s.xfer_retry
+            },
+        )
+        .clicked()
+        {
+            acts.push(Action::Retry(t.id));
+        }
+        badge(ui, p, label, tone);
+    });
+    acts
+}
+
+/// 数字与进度条都按实际可用宽度排版。没有总量时不显示虚假的百分比。
+fn progress(ui: &mut egui::Ui, v: &View<'_>, state: &RowState) {
+    let RowState::Running {
+        speed,
+        eta,
+        bytes: (_, total),
+    } = state
+    else {
+        return;
+    };
+    let fraction = state.fraction().unwrap_or_default();
+    let speed = paste::speed_eta_text(*speed, *eta, v.s);
+    let label = if *total == 0 {
+        speed
+    } else if speed.is_empty() {
+        format!("{:.0}%", fraction * 100.)
+    } else {
+        format!("{:.0}% · {speed}", fraction * 100.)
+    };
+    let font = egui::FontId::monospace(font::SMALL);
+    let info = ui
+        .painter()
+        .layout_no_wrap(label.clone(), font.clone(), v.p.muted);
+    let width = ui.available_width();
+    let spare = width - info.size().x - space::S10;
+    let bar = |width| {
+        egui::ProgressBar::new(fraction)
+            .desired_height(6.)
+            .desired_width(width)
+            .fill(v.p.accent.solid)
+    };
+    ui.add_space(space::S4);
+    if label.is_empty() {
+        ui.add(bar(width));
+    } else if spare >= 60. {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S10;
+            ui.add(bar(spare));
+            ui.label(RichText::new(label).font(font).color(v.p.muted));
+        });
+    } else {
+        ui.add(bar(width));
+        ui.label(RichText::new(label).font(font).color(v.p.muted));
+    }
+}
+
 /// 一行任务：左边文件名（强）和去向、大小（弱），右边状态标签和操作。
-fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
+fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task, can_move: bool) -> Vec<Action> {
     let (p, s) = (v.p, v.s);
     let mut acts = Vec::new();
     let state = RowState::of(t, v.now, (v.up)(&t.device), |t| match &t.state {
         State::Failed(f) => transfer_failed(f, s),
         State::Queued | State::Running | State::Done(_) | State::Cancelled => String::new(),
     });
-    let (label, tone) = badge_of(&state, s);
+    let compact = ui.available_width() < NARROW_ROW;
     egui::Frame::new()
         .inner_margin(pad(space::S12, space::S10))
         .show(ui, |ui| {
@@ -170,19 +268,24 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
                     acts.push(Action::Toggle(t.id));
                 }
                 ui.label(text(arrow, font::ICON, Weight::Regular).color(p.muted));
-                let right = if ui.available_width() < NARROW_ROW {
-                    RIGHT_WIDTH_NARROW
+                let left = if compact {
+                    ui.available_width()
                 } else {
-                    RIGHT_WIDTH
+                    ui.available_width() - RIGHT_WIDTH
                 };
-                let left = (ui.available_width() - right).max(120.0);
                 ui.vertical(|ui| {
                     ui.set_width(left);
                     ui.spacing_mut().item_spacing.y = space::S2;
                     // 文件名最强：正文字号、半粗、墨色
                     let title = title_of(t, s);
+                    let shown = super::files_window::display_name(
+                        ui,
+                        &title,
+                        left,
+                        theme::font_id(font::BODY, Weight::Semibold),
+                    );
                     ui.add(
-                        egui::Label::new(text(&title, font::BODY, Weight::Semibold).color(p.ink))
+                        egui::Label::new(text(shown, font::BODY, Weight::Semibold).color(p.ink))
                             .truncate(),
                     )
                     .on_hover_text(&title);
@@ -227,93 +330,16 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
                             .wrap(),
                         );
                     }
-                    if let Some(fraction) = state.fraction() {
-                        ui.add_space(space::S4);
-                        // 进度条和速度、剩余时间同一行：速度靠右，条用剩下的宽度
-                        let speed = match &state {
-                            RowState::Running { speed, eta, .. } => {
-                                paste::speed_eta_text(*speed, *eta, s)
-                            }
-                            RowState::Queued
-                            | RowState::WaitingLink
-                            | RowState::Done(_)
-                            | RowState::Failed(_)
-                            | RowState::Cancelled => String::new(),
-                        };
-                        let speed = text(&speed, font::SMALL, Weight::Regular)
-                            .color(p.muted)
-                            .monospace();
-                        let speed_w = ui
-                            .painter()
-                            .layout_no_wrap(
-                                speed.text().to_owned(),
-                                theme::font_id(font::SMALL, Weight::Regular),
-                                p.muted,
-                            )
-                            .size()
-                            .x;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = space::S10;
-                            ui.add(
-                                egui::ProgressBar::new(fraction)
-                                    .desired_height(6.0)
-                                    .desired_width((left - speed_w - space::S10).max(60.0))
-                                    .fill(p.accent.solid),
-                            );
-                            ui.label(speed);
-                        });
-                    }
+                    progress(ui, v, &state);
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if state.active() {
-                        if icon_button(ui, p, icon::X, s.xfer_cancel, ControlSize::Small).clicked()
-                        {
-                            acts.push(Action::Cancel(t.id));
-                        }
-                        if matches!(t.state, State::Queued) {
-                            if icon_button(
-                                ui,
-                                p,
-                                icon::CARET_UP,
-                                s.xfer_move_up,
-                                ControlSize::Small,
-                            )
-                            .clicked()
-                            {
-                                acts.push(Action::MoveUp(t.id));
-                            }
-                            if icon_button(
-                                ui,
-                                p,
-                                icon::ARROW_LINE_UP,
-                                s.xfer_to_top,
-                                ControlSize::Small,
-                            )
-                            .clicked()
-                            {
-                                acts.push(Action::ToTop(t.id));
-                            }
-                        }
-                    } else if let RowState::Done(_) = state {
-                        if link_button(ui, p, s.xfer_open_folder).clicked() {
-                            acts.push(Action::OpenFolder(t.folder().to_path_buf()));
-                        }
-                    } else if link_button(
-                        ui,
-                        p,
-                        if matches!(state, RowState::Cancelled) {
-                            s.undo
-                        } else {
-                            s.xfer_retry
-                        },
-                    )
-                    .clicked()
-                    {
-                        acts.push(Action::Retry(t.id));
-                    }
-                    badge(ui, p, label, tone);
-                });
+                if !compact {
+                    acts.extend(row_controls(ui, v, t, &state, can_move));
+                }
             });
+            if compact {
+                ui.add_space(space::S4);
+                acts.extend(row_controls(ui, v, t, &state, can_move));
+            }
             if v.expanded.contains(&t.id) {
                 ui.indent(("xfer-names", t.id), |ui| {
                     let dim = |t: String| text(t, font::SMALL, Weight::Regular).color(p.muted);
@@ -355,6 +381,7 @@ fn section(ui: &mut egui::Ui, v: &View<'_>, tasks: &[&Task]) -> Vec<Action> {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
+            let mut queued_before = false;
             for (i, t) in tasks.iter().enumerate() {
                 if i > 0 {
                     let r = ui.available_rect_before_wrap();
@@ -364,88 +391,142 @@ fn section(ui: &mut egui::Ui, v: &View<'_>, tasks: &[&Task]) -> Vec<Action> {
                         egui::Stroke::new(theme::size::LINE, p.line_soft),
                     );
                 }
-                acts.extend(row(ui, v, t));
+                let queued = matches!(t.state, State::Queued);
+                acts.extend(row(ui, v, t, queued && queued_before));
+                queued_before |= queued;
             }
         });
     acts
 }
 
-/// 头部：合计、全部取消、清除已完成。“全部取消”要确认（点一下变成确认条）。
-fn toolbar(ui: &mut egui::Ui, v: &View<'_>, summary: &Summary, tasks: &[&Task]) -> Vec<Action> {
+/// 确认只作用于按下按钮当时、当前窗口中尚未结束的任务。新到的任务另行确认。
+fn toolbar(
+    ui: &mut egui::Ui,
+    v: &View<'_>,
+    summary: &Summary,
+    tasks: &[&Task],
+    history: bool,
+) -> Vec<Action> {
     let (p, s) = (v.p, v.s);
     let mut acts = Vec::new();
-    let ask = egui::Id::new("xfer-confirm-all");
-    let asking = ui.data(|d| d.get_temp::<bool>(ask)).unwrap_or(false) && summary.active > 0;
-    if asking {
-        notice(ui, p, Signal::Relay, |ui, colors| {
-            ui.label(
-                text(
-                    s.xfer_cancel_all_ask
-                        .replace("{n}", &summary.active.to_string()),
-                    font::BODY,
-                    Weight::Regular,
-                )
-                .color(colors.text),
-            );
-            ui.add_space(space::S6);
-            ui.horizontal(|ui| {
-                if danger_button(ui, p, s.xfer_cancel_all, ControlSize::Small).clicked() {
-                    let ids = tasks
-                        .iter()
-                        .filter(|t| !t.state.finished())
-                        .map(|t| t.id)
-                        .collect();
-                    acts.push(Action::CancelAll(ids));
-                    ui.data_mut(|d| d.insert_temp(ask, false));
-                }
-                if secondary_button(ui, p, s.xfer_confirm_keep, ControlSize::Small, true).clicked()
-                {
-                    ui.data_mut(|d| d.insert_temp(ask, false));
-                }
+    let ask = ui.make_persistent_id(("xfer-confirm-all", ui.ctx().viewport_id()));
+    let pending = ui.data_mut(|d| d.remove_temp::<Vec<u64>>(ask));
+    if let Some(mut ids) = pending {
+        let active: std::collections::BTreeSet<_> = tasks
+            .iter()
+            .filter(|t| !t.state.finished())
+            .map(|t| t.id)
+            .collect();
+        ids.retain(|id| active.contains(id));
+        if !ids.is_empty()
+            && !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            let mut cancel = false;
+            let mut keep = false;
+            notice(ui, p, Signal::Relay, |ui, colors| {
+                ui.label(
+                    text(
+                        s.xfer_cancel_all_ask.replace("{n}", &ids.len().to_string()),
+                        font::BODY,
+                        Weight::Regular,
+                    )
+                    .color(colors.text),
+                );
+                ui.horizontal(|ui| {
+                    let back =
+                        secondary_button(ui, p, s.xfer_confirm_keep, ControlSize::Small, true);
+                    if ui.memory(|m| m.focused().is_none()) {
+                        back.request_focus();
+                    }
+                    keep = back.clicked();
+                    cancel = danger_button(ui, p, s.xfer_cancel_all, ControlSize::Small).clicked();
+                });
             });
-        });
-        ui.add_space(space::S8);
+            if cancel {
+                acts.push(Action::CancelAll(ids));
+            } else if !keep {
+                ui.data_mut(|d| d.insert_temp(ask, ids));
+            }
+            return acts;
+        }
+    }
+    if tasks.is_empty() {
         return acts;
     }
+    let clear = history && tasks.len() > summary.active;
+    let heading = if summary.active > 0 {
+        summary.line(s)
+    } else {
+        format!("{}  {}", s.xfer_section_finished, tasks.len())
+    };
+    let width = |label: &str, size, weight| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), theme::font_id(size, weight), p.ink)
+            .size()
+            .x
+    };
+    let small = ControlSize::Small;
+    let mut needed = width(&heading, font::SUBTITLE, Weight::Semibold);
+    for (visible, label) in [
+        (clear, s.xfer_clear_done),
+        (summary.active > 0, s.xfer_cancel_all),
+    ] {
+        if visible {
+            needed +=
+                width(label, small.font(), Weight::Regular) + 2. * small.padding() + space::S12;
+        }
+    }
+    let stacked = needed > ui.available_width();
+    let heading = text(heading, font::SUBTITLE, Weight::Semibold).color(p.ink);
+    if stacked {
+        ui.label(heading.clone());
+    }
     ui.horizontal(|ui| {
-        if summary.active > 0 {
-            ui.label(text(summary.line(s), font::BODY, Weight::Medium));
-        } else if !tasks.is_empty() {
-            ui.label(text(
-                s.xfer_section_finished,
-                font::SUBTITLE,
-                Weight::Semibold,
-            ));
-            ui.label(text(tasks.len().to_string(), font::SMALL, Weight::Regular).color(p.muted));
+        if !stacked {
+            ui.label(heading);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let finished = tasks.iter().any(|t| t.state.finished());
-            if secondary_button(ui, p, s.xfer_clear_done, ControlSize::Small, finished).clicked() {
+            if clear && secondary_button(ui, p, s.xfer_clear_done, small, true).clicked() {
                 acts.push(Action::ClearDone);
             }
             if summary.active > 0
-                && secondary_button(ui, p, s.xfer_cancel_all, ControlSize::Small, true).clicked()
+                && secondary_button(ui, p, s.xfer_cancel_all, small, true).clicked()
             {
-                ui.data_mut(|d| d.insert_temp(ask, true));
+                let ids: Vec<u64> = tasks
+                    .iter()
+                    .filter(|t| !t.state.finished())
+                    .map(|t| t.id)
+                    .collect();
+                ui.data_mut(|d| d.insert_temp(ask, ids));
             }
         });
     });
     acts
 }
 
-/// 一组任务的列表（主窗口“传输”页、粘贴窗口里用）。空时说怎么开始。
+/// 共用传输记录在主窗口和文件管理中可清空。粘贴窗口只显示本次任务，不清除别的传输。
 pub fn list(ui: &mut egui::Ui, v: &View<'_>, tasks: &[&Task]) -> Vec<Action> {
+    task_list(ui, v, tasks, true)
+}
+
+fn task_list(ui: &mut egui::Ui, v: &View<'_>, tasks: &[&Task], history: bool) -> Vec<Action> {
     let summary = Summary::of(tasks.iter().copied(), v.now);
-    let mut acts = toolbar(ui, v, &summary, tasks);
-    ui.add_space(space::S6);
+    let mut acts = toolbar(ui, v, &summary, tasks, history);
     if tasks.is_empty() {
         theme::empty_state(ui, v.p, icon::ARROWS_LEFT_RIGHT, v.s.xfer_empty);
         return acts;
     }
     let (active, finished) = split_sections(tasks);
+    let reserve_close = !history && summary.finished();
+    let reserve = if reserve_close {
+        theme::size::CONTROL + 2. * space::S8
+    } else {
+        0.
+    };
     egui::ScrollArea::vertical()
         .id_salt("xfer-list")
-        .auto_shrink([false, false])
+        .max_height((ui.available_height() - reserve).max(0.))
+        .auto_shrink([false, reserve_close])
         .show(ui, |ui| {
             let mut first = true;
             for (title, group) in [
@@ -531,7 +612,7 @@ pub fn job_window(ctx: &egui::Context, v: &View<'_>, job: &Job, tasks: &[&Task])
                             });
                         }
                         Stage::Queued => {
-                            acts.extend(list(ui, v, tasks));
+                            acts.extend(task_list(ui, v, tasks, false));
                             if summary.finished() {
                                 ui.add_space(space::S8);
                                 if secondary_button(ui, p, s.xfer_close, ControlSize::Medium, true)
@@ -588,7 +669,9 @@ pub fn close_dialog(
                     ui.horizontal(|ui| {
                         let keep =
                             primary_button(ui, p, s.close_xfer_keep, ControlSize::Medium, true);
-                        keep.request_focus();
+                        if ui.memory(|m| m.focused().is_none()) {
+                            keep.request_focus();
+                        }
                         if keep.clicked() {
                             choice = Some(CloseChoice::Keep);
                         }

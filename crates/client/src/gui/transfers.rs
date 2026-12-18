@@ -454,10 +454,9 @@ impl Queue {
     }
 
     /// 失败或取消的任务重新排队（文件协议会从断点续传）。
-    pub fn retry(&mut self, id: u64) {
-        let Some(task) = self.tasks.iter().find(|t| t.id == id) else {
-            return;
-        };
+    /// 返回新任务编号，窗口和展开项必须跟随它，原编号已经失效。
+    pub fn retry(&mut self, id: u64) -> Option<u64> {
+        let task = self.tasks.iter().find(|t| t.id == id)?;
         if matches!(task.state, State::Failed(_) | State::Cancelled) {
             let (d, l, r, n, device) = (
                 task.direction,
@@ -469,6 +468,9 @@ impl Queue {
             self.tasks.retain(|t| t.id != id);
             let new = self.add(d, l, r, n);
             self.set_device(new, &device);
+            Some(new)
+        } else {
+            None
         }
     }
 
@@ -906,12 +908,14 @@ mod tests {
             a,
             State::Failed(TransferFailure::new("a", "connection lost")),
         );
-        q.retry(a);
+        let retried = q.retry(a).unwrap();
+        assert_ne!(retried, a);
+        assert_eq!(q.get(retried).unwrap().state, State::Queued);
         assert!(q
             .tasks()
             .iter()
             .any(|t| t.state == State::Queued && t.names == ["a"]));
-        q.retry(c); // 成功的不重试
+        assert_eq!(q.retry(c), None); // 成功的不重试
         assert!(!q.cancel(c));
         // 清空记录：只剩排队的
         q.clear_finished();
@@ -920,7 +924,7 @@ mod tests {
         q.move_up(999);
         q.to_top(999);
         q.finish(999, State::Cancelled);
-        q.retry(999);
+        assert_eq!(q.retry(999), None);
         assert!(q.start(999, t0).is_none());
     }
 
@@ -969,7 +973,7 @@ mod tests {
         assert_eq!(q.devices_in_use(), Vec::<String>::new());
         assert_eq!(q.active_on("A"), 0);
         // 重试保留设备
-        q.retry(b);
+        assert!(q.retry(b).is_some());
         let again = q
             .tasks()
             .iter()

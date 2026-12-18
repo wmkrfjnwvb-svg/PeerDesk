@@ -860,7 +860,8 @@ impl MenuCtx {
             Act::SendToOther | Act::Copy => {
                 if self.count == 0 {
                     no(none)
-                } else if !self.connected {
+                } else if !self.connected && (act == Act::SendToOther || self.side == Side::Remote)
+                {
                     no(offline)
                 } else {
                     (true, None)
@@ -917,9 +918,9 @@ pub fn menu(ctx: &MenuCtx, s: &'static Strings) -> Vec<MenuEntry> {
         &[
             &[Act::Open, Act::SendToOther],
             &[Act::Copy, Act::Paste],
-            &[Act::Rename, Act::Delete],
-            &[Act::NewFolder, Act::Refresh, Act::CopyPath],
-            &[Act::Properties],
+            &[Act::Rename, Act::NewFolder, Act::Refresh],
+            &[Act::CopyPath, Act::Properties],
+            &[Act::Delete],
         ]
     } else {
         &[

@@ -36,12 +36,48 @@ use super::theme::{font, icon, pad, radius, size, space, Palette};
 use super::transfers::{Direction, Queue, Runner, State};
 
 /// 一行的高度。
-const ROW_H: f32 = 24.0;
+const ROW_H: f32 = 32.0;
 /// 大小、修改时间两列的宽度。
 const SIZE_W: f32 = 84.0;
 const TIME_W: f32 = 148.0;
 /// 每一层缩进。
 const INDENT: f32 = 16.0;
+
+/// 文件名中间省略，保留区分相似文件所需的结尾。完整名称通过悬停和详情提供。
+pub(super) fn display_name(ui: &egui::Ui, name: &str, width: f32, font: egui::FontId) -> String {
+    let layout = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), ui.visuals().text_color())
+    };
+    let full = layout(name);
+    if full.size().x <= width {
+        return name.to_owned();
+    }
+    let Some(row) = full.rows.first() else {
+        return String::new();
+    };
+    let available = (width - layout("…").size().x - 2.).max(0.);
+    let tail_x = full.size().x - (available * 0.5).min(104.);
+    let suffix = row
+        .glyphs
+        .iter()
+        .position(|g| g.pos.x >= tail_x)
+        .unwrap_or(row.glyphs.len());
+    let tail_width = row
+        .glyphs
+        .get(suffix)
+        .map_or(0., |g| full.size().x - g.pos.x);
+    let mut result: String = row
+        .glyphs
+        .iter()
+        .take(suffix)
+        .take_while(|g| g.pos.x + g.advance_width <= available - tail_width)
+        .map(|g| g.chr)
+        .collect();
+    result.push('…');
+    result.extend(row.glyphs.iter().skip(suffix).map(|g| g.chr));
+    result
+}
 
 /// 图标、动作和键位在同一个命中区域，禁用时保留原因提示。
 fn file_action_row(ui: &mut egui::Ui, p: &Palette, act: Act, name: &str) -> egui::Response {
@@ -65,14 +101,14 @@ fn file_action_row(ui: &mut egui::Ui, p: &Palette, act: Act, name: &str) -> egui
             },
         );
     }
-    let primary = if active && danger {
+    let primary = if danger {
         p.problem.text
     } else if active {
         p.accent.text
     } else {
         p.ink
     };
-    let secondary = if active { primary } else { p.muted };
+    let secondary = if active || danger { primary } else { p.muted };
     let icon = match act {
         Act::Open => icon::FOLDER_OPEN,
         Act::SendToOther => icon::ARROWS_LEFT_RIGHT,
@@ -174,6 +210,47 @@ struct MenuState {
     target: Option<String>,
     /// 刚打开的那一帧：不因为同一次点击关掉。
     fresh: bool,
+    cursor: Option<Act>,
+}
+
+impl MenuState {
+    fn keyboard(&mut self, ctx: &egui::Context, entries: &[MenuEntry]) -> Option<Act> {
+        let enabled: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item {
+                    act, enabled: true, ..
+                } => Some(*act),
+                MenuEntry::Item { enabled: false, .. } | MenuEntry::Separator => None,
+            })
+            .collect();
+        let count = enabled.len();
+        if count == 0 {
+            return None;
+        }
+        let current = enabled.iter().position(|act| Some(*act) == self.cursor);
+        ctx.input_mut(|i| {
+            let next = if i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                || i.consume_key(Modifiers::SHIFT, Key::Tab)
+            {
+                Some((current.unwrap_or(0) + count - 1) % count)
+            } else if i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                || i.consume_key(Modifiers::NONE, Key::Tab)
+            {
+                Some(current.map_or(0, |n| (n + 1) % count))
+            } else {
+                current
+            };
+            self.cursor = next.and_then(|index| enabled.get(index)).copied();
+            if i.consume_key(Modifiers::NONE, Key::Enter)
+                || i.consume_key(Modifiers::NONE, Key::Space)
+            {
+                self.cursor
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// 一次传输的落点：任务传完后，在 `side` 栏的 `dir` 里选中 `names`。
@@ -490,6 +567,7 @@ impl FilesWindow {
                             pos: egui::pos2(220.0, 150.0),
                             target: Some(path),
                             fresh: true,
+                            cursor: None,
                         });
                     }
                     "rename" => self.start_rename(Side::Local),
@@ -1160,7 +1238,12 @@ impl FilesWindow {
 
     /// 键盘：对最后点过的那一栏。文本框有焦点（重命名、地址栏）时不处理。
     fn keys(&mut self, ctx: &egui::Context, link: Option<&Arc<Link>>) {
-        if ctx.wants_keyboard_input() || self.delete.is_some() || self.props.is_some() {
+        if ctx.wants_keyboard_input()
+            || self.menu.is_some()
+            || self.delete.is_some()
+            || self.props.is_some()
+            || self.closing
+        {
             return;
         }
         enum Cmd {
@@ -1554,10 +1637,12 @@ impl FilesWindow {
         };
         let mut acts = Vec::new();
         for job in self.jobs.iter().filter(|j| !j.dismissed) {
-            let tasks: Vec<&super::transfers::Task> = job
-                .tasks
+            // 视图顺序跟随队列，置顶和移动后不再显示最初的粘贴顺序。
+            let tasks: Vec<_> = self
+                .queue
+                .tasks()
                 .iter()
-                .filter_map(|id| self.queue.get(*id))
+                .filter(|t| job.tasks.contains(&t.id))
                 .collect();
             acts.extend(paste_window::job_window(ctx, &view, job, &tasks));
         }
@@ -1611,9 +1696,28 @@ impl FilesWindow {
                         }
                     }
                 }
-                Action::Retry(id) => self.queue.retry(id),
+                Action::Retry(id) => {
+                    if let Some(new) = self.queue.retry(id) {
+                        for task in self.jobs.iter_mut().flat_map(|job| &mut job.tasks) {
+                            if *task == id {
+                                *task = new;
+                            }
+                        }
+                        for landing in self.landing.iter_mut().filter(|item| item.task == id) {
+                            landing.task = new;
+                        }
+                        if self.expanded.remove(&id) {
+                            self.expanded.insert(new);
+                        }
+                    }
+                }
                 Action::ClearDone => {
                     self.queue.clear_finished();
+                    self.expanded.retain(|id| self.queue.get(*id).is_some());
+                    self.jobs.retain(|job| {
+                        !matches!(job.stage, paste::Stage::Queued)
+                            || job.tasks.iter().any(|id| self.queue.get(*id).is_some())
+                    });
                     if let Err(e) = self.queue.save(&self.data_dir) {
                         log::warn!("保存传输记录失败：{e}");
                     }
@@ -1710,17 +1814,20 @@ impl FilesWindow {
             }
         }
 
-        egui::TopBottomPanel::bottom("files-transfers")
-            .resizable(true)
-            .default_height(200.0)
-            // 传输列表是一层独立的面（面色、上沿一条重线），和上面灰底上的两张白卡分得开
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(size::LINE, p.line_strong))
-                    .inner_margin(pad(space::S16, space::S10)),
-            )
-            .show(ctx, |ui| self.transfers_ui(ui, &p));
+        if !self.queue.tasks().is_empty() || self.runner.is_err() {
+            egui::TopBottomPanel::bottom("files-transfers")
+                .resizable(true)
+                .default_height(200.0)
+                .height_range(100.0..=(ctx.screen_rect().height() - 245.0).max(100.0))
+                // 传输列表是一层独立的面（面色、上沿一条重线），和上面灰底上的两张白卡分得开
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(size::LINE, p.line_strong))
+                        .inner_margin(pad(space::S16, space::S10)),
+                )
+                .show(ctx, |ui| self.transfers_ui(ui, &p));
+        }
 
         self.drop_why = None;
         // 底色是灰的，两栏各是一张带边框的面（拿着键盘焦点的那栏边框是主色），栏与栏、栏与传输列表之间有空隙
@@ -1826,6 +1933,11 @@ impl FilesWindow {
             Side::Remote => self.s.fm_remote,
         };
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = if ui.available_width() < 340. {
+                space::S2
+            } else {
+                space::S6
+            };
             let focused = self.focus == side;
             let heading = RichText::new(title)
                 .strong()
@@ -1840,6 +1952,7 @@ impl FilesWindow {
             // 预置位置
             let places = self.pane(side).places.clone();
             egui::ComboBox::from_id_salt(("places", title))
+                .width(72.)
                 .selected_text(self.s.fm_places)
                 .show_ui(ui, |ui| {
                     for place in &places {
@@ -1851,34 +1964,23 @@ impl FilesWindow {
                         }
                     }
                 });
-            if ui
-                .button(icon::ARROW_UP)
-                .on_hover_text(self.s.fm_up_tip)
-                .clicked()
-            {
-                self.go_parent(side, link);
-            }
-            if ui
-                .button(icon::ARROWS_CLOCKWISE)
-                .on_hover_text(self.s.fm_refresh_tip)
-                .clicked()
-            {
-                self.refresh(side, link);
-            }
-            if ui
-                .button(icon::FOLDER_PLUS)
-                .on_hover_text(self.s.fm_new_folder)
-                .clicked()
-            {
-                self.new_item(side, true, None, link);
-            }
-            if ui
-                .button(icon::FILE_PLUS)
-                .on_hover_text(self.s.fm_new_file)
-                .clicked()
-            {
-                self.new_item(side, false, None, link);
-            }
+            ui.add_enabled_ui(side == Side::Local || link.is_some(), |ui| {
+                let button = |ui: &mut egui::Ui, icon, tip| {
+                    super::theme::quiet_icon(ui, p, icon, tip).clicked()
+                };
+                if button(ui, icon::ARROW_UP, self.s.fm_up_tip) {
+                    self.go_parent(side, link);
+                }
+                if button(ui, icon::ARROWS_CLOCKWISE, self.s.fm_refresh_tip) {
+                    self.refresh(side, link);
+                }
+                if button(ui, icon::FOLDER_PLUS, self.s.fm_new_folder) {
+                    self.new_item(side, true, None, link);
+                }
+                if button(ui, icon::FILE_PLUS, self.s.fm_new_file) {
+                    self.new_item(side, false, None, link);
+                }
+            });
         });
         // 位置栏：可以手输。回车跳过去；路径不存在就在下面报错、输入留着让用户改；Esc 放弃，回到当前路径
         let mut typed = self.pane(side).addr_text().to_owned();
@@ -1966,10 +2068,12 @@ impl FilesWindow {
             None
         };
         if let Some((message, color)) = notice {
-            ui.add(egui::Label::new(RichText::new(message).color(color)).truncate());
+            ui.add(egui::Label::new(RichText::new(message).color(color)).truncate())
+                .on_hover_text(message);
         }
         if let Some(note) = &self.note {
-            ui.add(egui::Label::new(RichText::new(note).color(p.relay.text)).truncate());
+            ui.add(egui::Label::new(RichText::new(note).color(p.relay.text)).truncate())
+                .on_hover_text(note);
         }
     }
 
@@ -1998,6 +2102,7 @@ impl FilesWindow {
             .unwrap_or_default();
         let mut chosen = None;
         egui::ComboBox::from_id_salt("files-session")
+            .width(74.)
             .selected_text(heading)
             .show_ui(ui, |ui| {
                 for seat in &self.roster {
@@ -2038,7 +2143,7 @@ impl FilesWindow {
         let width = ui.available_width();
         let compact_time = width < 420.0;
         let (size_w, time_w) = if compact_time {
-            (72.0, 112.0)
+            (72.0, 96.0)
         } else {
             (SIZE_W, TIME_W)
         };
@@ -2132,8 +2237,10 @@ impl FilesWindow {
         let band_state = self.pane_ui_state(side).band.clone();
         let mut new_band: Option<Option<Band>> = None;
         let mut band_hits: Option<Vec<usize>> = None;
+        // show_rows 在进入闭包前就用父级行距计算可见范围。键盘滚动、框选和绘制共用 ROW_H。
+        let old_spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.;
         let out = area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             let row_w = ui.available_width();
             content_top = ui.cursor().top() - range.start.to_f32().unwrap_or(0.0) * ROW_H;
             for index in range.clone() {
@@ -2167,7 +2274,9 @@ impl FilesWindow {
                     ui.allocate_exact_size(egui::vec2(row_w, ROW_H), egui::Sense::click_and_drag());
                 let selected = sel.contains(&item.path);
                 let cy = rect.center().y;
-                let mut x = rect.left() + 6.0 + item.depth.to_f32().unwrap_or(0.0) * INDENT;
+                let name_right = rect.right() - time_w - size_w - space::S8;
+                let indent = item.depth.to_f32().unwrap_or(0.0) * INDENT;
+                let mut x = rect.left() + space::S6 + indent.min((name_w - 102.).max(0.));
                 // 底色：选中、悬停、可以放的文件夹
                 let mut stroke = None;
                 if let Some(d) = dragged
@@ -2189,7 +2298,7 @@ impl FilesWindow {
                     ui.painter().rect_filled(
                         rect,
                         0.0,
-                        if focused { p.direct.soft } else { p.hover },
+                        if focused { p.accent.soft } else { p.hover },
                     );
                 } else if r.hovered() && dragged.is_none() {
                     ui.painter().rect_filled(rect, 0.0, p.row_hover);
@@ -2248,7 +2357,6 @@ impl FilesWindow {
                     },
                 );
                 x += 22.0;
-                let name_right = rect.left() + name_w - 8.0;
                 let renaming = rename
                     .as_mut()
                     .filter(|e| e.dir == item.dir && e.from == item.entry.name);
@@ -2310,16 +2418,29 @@ impl FilesWindow {
                     egui::pos2(x, rect.top()),
                     egui::pos2(name_right.max(x), rect.bottom()),
                 );
+                let font = egui::FontId::proportional(font::BODY);
+                let name = display_name(ui, &item.entry.name, clip.width(), font.clone());
+                if name != item.entry.name && ui.rect_contains_pointer(clip) {
+                    let _ = r.clone().on_hover_text(&item.entry.name);
+                }
+                r.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        selected,
+                        &item.entry.name,
+                    )
+                });
                 ui.painter().with_clip_rect(clip).text(
                     egui::pos2(x, cy),
                     Align2::LEFT_CENTER,
-                    &item.entry.name,
-                    egui::FontId::proportional(font::BODY),
+                    name,
+                    font,
                     p.ink,
                 );
                 if !item.entry.dir {
                     ui.painter().text(
-                        egui::pos2(rect.left() + name_w + size_w - 10.0, cy),
+                        egui::pos2(rect.right() - time_w - 10.0, cy),
                         Align2::RIGHT_CENTER,
                         size_text(item.entry.size),
                         egui::FontId::proportional(font::SMALL),
@@ -2333,7 +2454,7 @@ impl FilesWindow {
                     &full_time
                 };
                 let stamp = ui.painter().text(
-                    egui::pos2(rect.left() + name_w + size_w + 6.0, cy),
+                    egui::pos2(rect.right() - time_w + 6.0, cy),
                     Align2::LEFT_CENTER,
                     time,
                     egui::FontId::proportional(font::SMALL),
@@ -2418,6 +2539,7 @@ impl FilesWindow {
                 }
             }
         });
+        ui.spacing_mut().item_spacing.y = old_spacing;
         let list_rect = out.inner_rect;
         {
             let st = self.pane_ui_state(side);
@@ -2583,13 +2705,14 @@ impl FilesWindow {
                 pos,
                 target,
                 fresh: true,
+                cursor: None,
             });
         }
     }
 
     /// 右键菜单（自己画：能灰掉不能用的项并说原因）。
     fn menu_ui(&mut self, ctx: &egui::Context, p: &Palette, link: Option<&Arc<Link>>) {
-        let Some(state) = self.menu.clone() else {
+        let Some(mut state) = self.menu.take() else {
             return;
         };
         let side = state.side;
@@ -2601,12 +2724,13 @@ impl FilesWindow {
             count: if on_item { picked.len() } else { 0 },
             single_dir: on_item && matches!(picked.as_slice(), [one] if one.is_dir),
             single_file: on_item && matches!(picked.as_slice(), [one] if !one.is_dir),
-            connected: side == Side::Local || link.is_some(),
+            connected: link.is_some() && !self.remote.path.is_empty(),
             ops: Self::ops(side, link),
             clip: self.clip_state(side),
         };
         let os = Self::os(side, link);
-        let mut chosen = None;
+        let entries = menu(&mctx, self.s);
+        let mut chosen = state.keyboard(ctx, &entries);
         let area = egui::Area::new(egui::Id::new("files-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(state.pos)
@@ -2614,7 +2738,6 @@ impl FilesWindow {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     // 固定宽度：Area 给内容的可用宽度是整个屏幕剩下的部分，按钮撑满它菜单就几百像素宽
-                    let entries = menu(&mctx, self.s);
                     let mut width = explorer::MENU_WIDTH;
                     for item in &entries {
                         if let MenuEntry::Item { act, .. } = item {
@@ -2653,20 +2776,27 @@ impl FilesWindow {
                                 if r.clicked() {
                                     chosen = Some(act);
                                 }
+                                if state.cursor == Some(act) {
+                                    r.request_focus();
+                                }
                             }
                         }
                     }
                 });
             });
-        let outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
+        // Area 在贴近窗口边缘时会移动。点击是否在菜单内必须根据修正后的最终矩形判断。
+        let outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| !area.response.rect.contains(pos))
+        });
         let escape = ctx.input(|i| i.key_pressed(Key::Escape));
         if let Some(act) = chosen {
-            self.menu = None;
             self.act(ctx, side, act, state.target.as_deref(), link);
-        } else if (outside && !state.fresh) || escape {
-            self.menu = None;
-        } else if let Some(m) = &mut self.menu {
-            m.fresh = false;
+        } else if !escape && (state.fresh || !outside) {
+            state.fresh = false;
+            self.menu = Some(state);
         }
     }
 
@@ -2725,7 +2855,11 @@ impl FilesWindow {
                     {
                         confirm = true;
                     }
-                    if ui.button(self.s.cancel).clicked() {
+                    let back = ui.button(self.s.cancel);
+                    if ui.memory(|m| m.focused().is_none()) {
+                        back.request_focus();
+                    }
+                    if back.clicked() {
                         cancel = true;
                     }
                     if prompt.stage == DeleteStage::Trash {
@@ -2746,10 +2880,7 @@ impl FilesWindow {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             cancel = true;
         }
-        // 回车只确认“移到回收站”；永久删除必须点按钮
-        if prompt.stage == DeleteStage::Trash && ctx.input(|i| i.key_pressed(Key::Enter)) {
-            confirm = true;
-        }
+        // 只接受确认按钮本身的激活，不能把打开菜单项的回车再次当作确认删除。
         if confirm {
             self.do_delete(&prompt, link);
         } else if escalate {
@@ -2841,3 +2972,6 @@ mod menu_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod interaction_tests;

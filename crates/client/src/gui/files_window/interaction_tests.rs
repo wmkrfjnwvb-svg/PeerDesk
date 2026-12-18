@@ -1,0 +1,332 @@
+//! 真正提交 egui 输入帧。只使用临时目录，复制只检查输出命令，不接系统剪贴板。
+use super::*;
+use crate::gui::{
+    i18n::{EN, ZH},
+    theme,
+};
+use egui::{Event, FullOutput, OutputCommand, PointerButton, Pos2};
+
+struct Page {
+    ctx: egui::Context,
+    window: FilesWindow,
+    dir: PathBuf,
+    transfers: bool,
+    size: egui::Vec2,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Page {
+    fn new(tag: &str, s: &'static Strings, transfers: bool) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("peerdesk-files-ui-{tag}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let local = dir.join("files");
+        std::fs::create_dir(&local).unwrap();
+        for file in ["alpha.txt", "bravo.txt"] {
+            std::fs::write(local.join(file), b"sandbox").unwrap();
+        }
+        let mut paths = FilePaths::default();
+        paths.set_local(local.to_str().unwrap());
+        paths.save(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        ctx.set_theme(if s.fm_local == ZH.fm_local {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        });
+        let window = FilesWindow::new(dir.clone(), s);
+        assert_eq!(PathBuf::from(&window.local.path), local);
+        Self {
+            ctx,
+            window,
+            dir,
+            transfers,
+            size: egui::vec2(1000., 700.),
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            ..Default::default()
+        };
+        self.ctx.run(input, |ctx| {
+            if self.transfers {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    self.window.transfers_list(ui, &Palette::of(ctx));
+                });
+            } else {
+                self.window.ui(ctx, &[], None);
+            }
+        })
+    }
+
+    fn render(&mut self) -> FullOutput {
+        self.frame(vec![]);
+        self.frame(vec![])
+    }
+
+    fn click(&mut self, label: &str, button: PointerButton) -> FullOutput {
+        let view = self.render();
+        let pos = hit(&view, label).unwrap_or_else(|| panic!("missing {label}"));
+        let event = |pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(pos), event(true)]);
+        self.frame(vec![event(false)])
+    }
+
+    fn key(&mut self, key: Key) {
+        self.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        self.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    fn add(&mut self, name: &str) -> u64 {
+        self.window.queue.add(
+            Direction::Upload,
+            self.dir.join("files"),
+            "/remote".into(),
+            vec![name.into()],
+        )
+    }
+}
+
+fn hit(view: &FullOutput, label: &str) -> Option<Pos2> {
+    view.shapes.iter().rev().find_map(|shape| {
+        let egui::Shape::Text(t) = &shape.shape else {
+            return None;
+        };
+        let visible = t.visual_bounding_rect().intersect(shape.clip_rect);
+        (t.galley.text() == label && visible.is_positive()).then(|| visible.center())
+    })
+}
+
+#[test]
+fn right_click_copy_path_keeps_target_when_menu_receives_arrows() {
+    for s in [&ZH, &EN] {
+        let mut page = Page::new("copy", s, false);
+        page.click("alpha.txt", PointerButton::Primary);
+        page.click("bravo.txt", PointerButton::Secondary);
+        assert!(hit(&page.render(), s.fm_copy_path).is_some());
+        page.key(Key::ArrowUp);
+        let output = page.click(s.fm_copy_path, PointerButton::Primary);
+        let expected = page.dir.join("files/bravo.txt");
+        assert!(
+            output.platform_output.commands.iter().any(|cmd| {
+                matches!(cmd, OutputCommand::CopyText(t) if std::path::Path::new(t) == expected)
+            }),
+            "{:?}",
+            output.platform_output.commands
+        );
+        assert!(hit(&page.render(), s.fm_copy_path).is_none());
+    }
+}
+
+#[test]
+fn right_click_create_and_rename_folder_updates_disk_and_listing() {
+    for s in [&ZH, &EN] {
+        let mut page = Page::new("create", s, false);
+        page.click("alpha.txt", PointerButton::Secondary);
+        page.click(s.fm_new_folder, PointerButton::Primary);
+        let folder = page.dir.join("files").join(s.fm_new_folder);
+        assert!(folder.is_dir());
+        page.render();
+        page.frame(vec![Event::Text("Work items".into())]);
+        page.key(Key::Enter);
+        assert!(page.dir.join("files/Work items").is_dir());
+        assert!(!folder.exists());
+        assert!(hit(&page.render(), "Work items").is_some());
+    }
+}
+
+#[test]
+fn cancel_confirmation_does_not_apply_to_transfers_started_after_it_opened() {
+    for s in [&ZH, &EN] {
+        let mut page = Page::new("cancel", s, true);
+        let first = page.add("alpha.txt");
+        page.click(s.xfer_cancel_all, PointerButton::Primary);
+        page.render();
+        let second = page.add("bravo.txt");
+        page.click(s.xfer_cancel_all, PointerButton::Primary);
+        assert_eq!(
+            page.window.queue.get(first).unwrap().state,
+            State::Cancelled
+        );
+        assert_eq!(page.window.queue.get(second).unwrap().state, State::Queued);
+        let visible = page.render();
+        assert!(hit(&visible, s.xfer_cancelled).is_some());
+        assert!(hit(&visible, s.xfer_queued).is_some());
+    }
+}
+
+#[test]
+fn retry_keeps_paste_job_bound_to_its_own_transfer() {
+    let mut page = Page::new("retry", &EN, true);
+    let id = page.add("alpha.txt");
+    let mut job = Job::new(
+        1,
+        "test",
+        "peer",
+        vec![page.dir.join("files/alpha.txt")],
+        1,
+        Instant::now(),
+    );
+    job.stage = paste::Stage::Queued;
+    job.tasks = vec![id];
+    page.window.jobs.push(job);
+    page.click(icon::X, PointerButton::Primary);
+    assert_eq!(page.window.queue.get(id).unwrap().state, State::Cancelled);
+    page.click(EN.undo, PointerButton::Primary);
+    let current = page.window.jobs[0].tasks[0];
+    assert_eq!(
+        page.window.queue.get(current).map(|t| &t.state),
+        Some(&State::Queued)
+    );
+    assert!(hit(&page.render(), EN.xfer_queued).is_some());
+}
+
+#[test]
+fn empty_queue_has_no_clear_action_and_escape_keeps_transfer() {
+    let mut page = Page::new("empty", &EN, true);
+    assert!(hit(&page.render(), EN.xfer_clear_done).is_none());
+    page.add("alpha.txt");
+    page.click(EN.xfer_cancel_all, PointerButton::Primary);
+    assert!(hit(&page.render(), EN.xfer_confirm_keep).is_some());
+    page.key(Key::Escape);
+    assert!(hit(&page.render(), EN.xfer_confirm_keep).is_none());
+    assert_eq!(page.window.queue.active_count(), 1);
+}
+
+#[test]
+fn end_key_scrolls_the_actual_last_row_into_view() {
+    let mut page = Page::new("scroll", &ZH, false);
+    page.size = egui::vec2(680., 440.);
+    for i in 0..96 {
+        std::fs::write(page.dir.join(format!("files/row-{i:02}.txt")), b"").unwrap();
+    }
+    page.render();
+    page.key(Key::F5);
+    page.key(Key::End);
+    let view = page.render();
+    assert!(hit(&view, "row-95.txt").is_some());
+    page.click("row-95.txt", PointerButton::Secondary);
+    let target = page.window.menu.as_ref().and_then(|m| m.target.clone());
+    assert!(
+        target.as_ref().is_some_and(|p| p.ends_with("row-95.txt")),
+        "{target:?}"
+    );
+    let menu_position = hit(&page.render(), ZH.fm_copy_path);
+    let result = page.click(ZH.fm_copy_path, PointerButton::Primary);
+    assert!(
+        result.platform_output.commands.iter().any(|command| {
+            matches!(command, OutputCommand::CopyText(value) if value.ends_with("row-95.txt"))
+        }),
+        "menu_position {menu_position:?}, menu {:?}, commands {:?}",
+        page.window.menu,
+        result.platform_output.commands
+    );
+}
+
+#[test]
+fn narrow_paste_progress_keeps_cancel_visible_and_clickable() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for s in [&EN, &ZH] {
+        let mut page = Page::new("progress", s, true);
+        // 粘贴窗口最小宽度 420，去掉窗口两侧的留白。
+        page.size = egui::vec2(396., 390.);
+        let id = page.add("very-long-archive-file-of-working-documents.zip");
+        let task = page
+            .window
+            .queue
+            .start(id, Instant::now() - Duration::from_secs(4))
+            .unwrap();
+        task.progress.done.store(1 << 28, Relaxed);
+        task.progress.total.store(1 << 29, Relaxed);
+        let view = page.render();
+        for text in [s.xfer_cancel_all, s.xfer_state_running, icon::X] {
+            let pos = hit(&view, text).unwrap_or_else(|| panic!("missing {text}"));
+            assert!(
+                pos.x < page.size.x && pos.y < page.size.y,
+                "outside {text} at {pos:?}"
+            );
+        }
+        assert!(view.shapes.iter().any(|shape| {
+            matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text().contains("50%"))
+        }));
+        page.click(icon::X, PointerButton::Primary);
+        assert_eq!(page.window.queue.get(id).unwrap().state, State::Cancelled);
+    }
+}
+
+#[test]
+fn arrow_keys_in_menu_open_properties_then_escape_back_to_selected_folder() {
+    let mut page = Page::new("keys", &EN, false);
+    std::fs::create_dir(page.dir.join("files/subfolder")).unwrap();
+    page.render();
+    page.key(Key::F5);
+    page.click("subfolder", PointerButton::Secondary);
+    page.render();
+    page.key(Key::ArrowUp);
+    page.key(Key::ArrowUp);
+    page.key(Key::Enter);
+    page.render();
+    assert!(page.window.menu.is_none());
+    assert!(page.window.props.is_some());
+    page.key(Key::Escape);
+    assert!(page.window.props.is_none());
+    assert!(page
+        .window
+        .local
+        .selection
+        .cursor()
+        .unwrap()
+        .ends_with("subfolder"));
+}
+
+#[test]
+fn offline_upload_menu_is_disabled_without_disabling_local_actions() {
+    let mut page = Page::new("offline", &EN, false);
+    page.click("alpha.txt", PointerButton::Secondary);
+    page.click(EN.fm_upload, PointerButton::Primary);
+    assert!(page.window.menu.is_some());
+    let copied = page.click(EN.fm_copy_path, PointerButton::Primary);
+    assert!(copied.platform_output.commands.iter().any(|command| {
+        matches!(command, OutputCommand::CopyText(value) if value.ends_with("alpha.txt"))
+    }));
+}
+
+#[test]
+fn compact_name_retains_extension_and_numeric_suffix() {
+    let mut page = Page::new("names", &ZH, false);
+    page.size = egui::vec2(730., 520.);
+    let name = "a-long-versioned-release-2026-12-18-26.zip";
+    std::fs::write(page.dir.join("files").join(name), b"").unwrap();
+    page.render();
+    page.key(Key::F5);
+    let view = page.render();
+    assert!(view.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains('…') && t.galley.text().ends_with("26.zip"))
+    }));
+}

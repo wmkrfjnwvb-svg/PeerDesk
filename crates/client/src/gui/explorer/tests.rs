@@ -546,13 +546,13 @@ fn menu_layout_for_items_and_blank_space() {
             Some(Act::Paste),
             None,
             Some(Act::Rename),
-            Some(Act::Delete),
-            None,
             Some(Act::NewFolder),
             Some(Act::Refresh),
-            Some(Act::CopyPath),
             None,
+            Some(Act::CopyPath),
             Some(Act::Properties),
+            None,
+            Some(Act::Delete),
         ]
     );
     let blank = menu(
@@ -653,6 +653,13 @@ fn menu_enabled_by_selection_and_capability() {
         connected: false,
         ..ctx(Side::Remote)
     };
+    let local_off = MenuCtx {
+        side: Side::Local,
+        ..off
+    };
+    let local_items = menu(&local_off, &ZH);
+    assert!(!state(&local_items, Act::SendToOther).0);
+    assert!(state(&local_items, Act::Copy).0);
     let m = menu(&off, &ZH);
     for act in [
         Act::Delete,
