@@ -1,0 +1,30 @@
+world 1
+name long-office-12m-6m-loss10
+width 2240
+height 1400
+fps 60
+codec h264
+byte_model default
+encode_time openh264-office/16680
+rng_layout 1
+seed 1
+estimator frame-v1
+profile long-haul
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 7
+phase.0 action=idle frames=360
+phase.1 action=dragging frames=48
+phase.2 action=idle frames=48
+phase.3 action=dragging frames=48
+phase.4 action=idle frames=48
+phase.5 action=dragging frames=48
+phase.6 action=idle frames=156
+links 2
+link.0 at=0 delay_us=90000 jitter_us=0 fifo_jitter=0 batch_us=0 loss_permille=10 rate_bps=12000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.1 at=7000000 delay_us=90000 jitter_us=0 fifo_jitter=0 batch_us=0 loss_permille=10 rate_bps=6000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

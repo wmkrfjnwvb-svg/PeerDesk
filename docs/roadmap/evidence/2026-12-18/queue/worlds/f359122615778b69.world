@@ -1,0 +1,25 @@
+world 1
+name rdp-office-720p30-s1
+width 1280
+height 720
+fps 30
+codec h264
+byte_model default
+encode_time openh264-office/7000
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 3
+phase.0 action=typing frames=60
+phase.1 action=scrolling frames=60
+phase.2 action=dragging frames=60
+links 1
+link.0 at=0 delay_us=15000 jitter_us=1000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=3000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
