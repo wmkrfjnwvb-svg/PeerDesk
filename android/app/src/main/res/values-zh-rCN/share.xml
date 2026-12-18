@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="share_title">允许他人协助这台手机</string>
+    <string name="share_intro">电脑或另一台手机可通过一次性密码连接。</string>
+    <string name="share_start">发起协助</string>
+    <string name="share_stop">停止共享</string>
+    <string name="share_cancel">取消</string>
+    <string name="share_confirm">共享这台手机的屏幕？</string>
+    <string name="share_disclosure">只和信任的人共享。对方可以看到整个屏幕和通知，请先关闭涉及隐私的应用。手机锁屏或连接断开后，共享会自动结束。</string>
+    <string name="share_allow">允许对方操作手机，仅本次有效</string>
+    <string name="share_access_notice">PeerDesk 使用无障碍服务执行点按、滑动、返回和编辑当前输入框。为避免操作受保护的控件，服务会检查当前窗口和输入框，不保存无障碍事件。只在愿意让对方操作手机时开启。</string>
+    <string name="share_access_settings">打开无障碍设置</string>
+    <string name="share_access_needed">开启“PeerDesk 远程输入”后，回到这里确认屏幕共享。</string>
+    <string name="share_input_service">PeerDesk 远程输入</string>
+    <string name="share_input_description">仅在你主动发起并允许控制的协助期间，允许对方点按、滑动、返回和输入文字。服务会检查当前窗口和输入框以避开受保护的控件，不保存无障碍事件。可随时在这里关闭。</string>
+    <string name="share_notify_needed">请允许 PeerDesk 发送通知，便于随时停止共享。</string>
+    <string name="share_notify_settings">打开通知设置</string>
+    <string name="share_continue">继续</string>
+    <string name="share_screen_declined">已取消屏幕共享，未向对方共享画面。</string>
+    <string name="share_starting">正在准备共享屏幕…</string>
+    <string name="share_waiting">等待对方连接</string>
+    <string name="share_credentials">查看连接信息</string>
+    <string name="share_id">设备码</string>
+    <string name="share_password">一次性密码</string>
+    <string name="share_hint">请私下把连接信息告诉协助你的人。共享期间请保持手机方向不变。</string>
+    <string name="share_hide">隐藏连接信息</string>
+    <string name="share_connected">对方正在观看屏幕</string>
+    <string name="share_control_hint">请打开需要协助的应用。权限确认和密码输入需你自己操作。锁屏可立即结束共享。</string>
+    <string name="share_controlled">对方可以操作这台手机</string>
+    <string name="share_notifications">屏幕共享</string>
+    <string name="share_notice">随时点“停止共享”即可断开连接。</string>
+    <string name="share_ended">共享已结束，下次连接需重新授权。</string>
+    <string name="share_error">无法共享屏幕，请检查网络和权限后重试。</string>
+    <string name="share_resized">屏幕方向或共享范围已改变，请重新发起协助。</string>
+    <string name="share_permission_lost">共享所需权限已撤销，已停止共享。</string>
+</resources>

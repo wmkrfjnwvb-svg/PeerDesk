@@ -1,0 +1,34 @@
+<resources>
+    <string name="mt_files">文件管理</string>
+    <string name="mt_terminal">远程终端</string>
+    <string name="mt_close">关闭</string>
+    <string name="mt_ready">已连接</string>
+    <string name="mt_wait">连接中</string>
+    <string name="mt_ended">连接已结束</string>
+    <string name="mt_start_failed">无法启动连接，请检查设备码和密码。</string>
+    <string name="mt_failed">操作未完成，请检查连接后重试。</string>
+    <string name="mt_name">文件名不支持，请先重命名。</string>
+    <string name="mt_storage">文件读写失败，请检查权限和可用空间。</string>
+    <string name="mt_uploaded">已上传 %1$s</string>
+    <string name="mt_saved">已保存 %1$s</string>
+    <string name="mt_preparing">准备文件</string>
+    <string name="mt_stop_title">结束文件传输？</string>
+    <string name="mt_stop_body">当前传输将停止，尚未保存到本机的临时文件将被移除。</string>
+    <string name="mt_continue">继续传输</string>
+    <string name="mt_stop">结束</string>
+    <string name="mt_locations">对方的位置</string>
+    <string name="mt_location_hint">先选择对方的文件夹，再上传本机文件。点文件可下载到本机。</string>
+    <string name="mt_up">上一级</string>
+    <string name="mt_refresh">刷新</string>
+    <string name="mt_empty">此文件夹为空</string>
+    <string name="mt_truncated">目录较大，只显示了部分项目。</string>
+    <string name="mt_cancel">取消</string>
+    <string name="mt_discard">放弃保存</string>
+    <string name="mt_save">保存到本机</string>
+    <string name="mt_upload">上传本机文件到此处</string>
+    <string name="mt_download">下载</string>
+    <string name="mt_input">输入命令</string>
+    <string name="mt_send">发送</string>
+    <string name="mt_hide">隐藏输入</string>
+    <string name="mt_unhide">显示输入</string>
+</resources>

@@ -33,6 +33,10 @@ sealed interface EndNotice {
 
 data class UiState(
     val phase: Phase = Phase.Connect,
+    val profile: String = profileKey(null),
+    val appearance: Appearance = Appearance.System,
+    val tool: ToolSession? = null,
+    val saveFailed: Boolean = false,
     /** 自己的服务器；空着用官方服务器（核心里的 OFFICIAL_SERVER）。 */
     val server: String = "",
     val code: String = "",
@@ -125,14 +129,11 @@ data class UiState(
  */
 class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("peerdesk", Context.MODE_PRIVATE)
+    private var credentials = DeviceCredentials(prefs, profileKey(null))
+    private var browserReturn: BrowserReturn? = null
     private val _ui = MutableStateFlow(
-        UiState(
-            server = prefs.getString(KEY_SERVER, "") ?: "",
-            code = prefs.getString(KEY_CODE, "") ?: "",
-            // 记住的密码是加密存的（见 SecretStore），解不开就当没记住
-            password = prefs.getString(KEY_PASSWORD, null)?.let(SecretStore::decrypt) ?: "",
-            rememberPassword = prefs.contains(KEY_PASSWORD),
-            recent = RecentDevices.decode(prefs.getString(KEY_RECENT, null).orEmpty()),
+        UiState(profile = "",
+            appearance = Appearance.entries.find { it.name == prefs.getString(KEY_THEME, null) } ?: Appearance.System,
             mouseExpanded = prefs.getBoolean(KEY_MOUSE_EXPANDED, false),
             mouseFx = prefs.getFloat(KEY_MOUSE_FX, MOUSE_DEFAULT_FX),
             mouseFy = prefs.getFloat(KEY_MOUSE_FY, MOUSE_DEFAULT_FY),
@@ -158,33 +159,88 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     @Volatile private var userDisconnect = false
     @Volatile private var backgroundEnd = false
+    @Volatile private var surfaceLost = false
     @Volatile private var stopRequestedAt = 0L
 
     // —— 连接页 ——
 
-    fun setServer(v: String) = _ui.update { it.editTarget(server = v) }
-    fun toggleAdvanced() = _ui.update { it.copy(advancedOpen = !it.advancedOpen) }
+    internal fun bindProfile(profile: String) {
+        val current = _ui.value
+        if (current.phase != Phase.Connect || current.tool != null || current.profile == profile) return
+        browserReturn = null
+        val store = if (profile == profileKey(null)) prefs else getApplication<Application>()
+            .getSharedPreferences("peerdesk-profile-$profile", Context.MODE_PRIVATE)
+        credentials = DeviceCredentials(store, profile)
+        _ui.value = credentials.restore(current.copy(
+            profile = profile, password = "", rememberPassword = false,
+            saveFailed = false, notice = null, advancedOpen = false,
+            server = store.getString(KEY_SERVER, "").orEmpty(),
+            code = store.getString(KEY_CODE, "").orEmpty(),
+            recent = RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
+        ))
+    }
 
-    /** 失败提示里的“服务器设置”：展开高级设置，让用户核对自己的服务器地址。 */
+    fun theme(mode: Appearance) {
+        prefs.edit().putString(KEY_THEME, mode.name).apply()
+        _ui.update { it.copy(appearance = mode) }
+    }
+
+    fun setServer(v: String) = _ui.update { it.selectTarget(server = v, load = credentials::read).copy(saveFailed = false) }
+    fun toggleAdvanced() = _ui.update { it.copy(advancedOpen = !it.advancedOpen) }
     fun openAdvanced() = _ui.update { it.copy(advancedOpen = true) }
-    fun setCode(v: String) = _ui.update { it.editTarget(code = v) }
+    fun setCode(v: String) = _ui.update { it.selectTarget(code = v, load = credentials::read).copy(saveFailed = false) }
     fun rememberPassword(enabled: Boolean) {
-        if (!enabled) prefs.edit().remove(KEY_PASSWORD).apply()
-        _ui.update { it.copy(rememberPassword = enabled) }
+        val current = _ui.value
+        if (!enabled) credentials.forget(current.server, current.code)
+        _ui.update { it.copy(rememberPassword = enabled, saveFailed = false) }
     }
 
     fun chooseBookDevice(code: String) = _ui.update {
-        it.editTarget(code = code).copy(password = "", rememberPassword = false, notice = null)
+        it.selectTarget(code = code, load = credentials::read).copy(notice = null, saveFailed = false)
     }
 
     fun chooseRecent(device: RecentDevice) = _ui.update {
-        it.editTarget(device.code, device.server).copy(notice = null, advancedOpen = false)
+        it.selectTarget(device.code, device.server, credentials::read)
+            .copy(notice = null, advancedOpen = false, saveFailed = false)
     }
 
+    fun savedCount(): Int = credentials.count()
+
+    fun clearSavedPasswords() {
+        credentials.clear()
+        _ui.update { it.copy(password = "", rememberPassword = false, saveFailed = false) }
+    }
+
+    fun launchAction(action: DeviceAction) {
+        if (action == DeviceAction.Control) {
+            connect()
+            return
+        }
+        _ui.update { s ->
+            if (s.phase == Phase.Connect && s.tool == null && canStartConnection(s.code, s.password)) {
+                s.copy(tool = ToolSession(action), notice = null)
+            } else s
+        }
+    }
+
+    fun toolReady(tool: ToolSession) {
+        val state = _ui.value
+        if (state.tool !== tool) return
+        val prior = state.recent.find { it.matches(state.server, state.code) }
+        val peer = CoreEvent.Peer(prior?.os ?: PeerOs.Unknown, prior?.name.orEmpty())
+        val updated = state.copy(recent = RecentDevices.record(state.recent, state, peer))
+        _ui.value = updated
+        rememberVerified(updated)
+    }
+
+    fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null) else it }
+
     fun removeRecent(device: RecentDevice) {
-        val editor = prefs.edit()
-        if (device.matches(prefs.getString(KEY_SERVER, "").orEmpty(), prefs.getString(KEY_CODE, "").orEmpty())) {
-            editor.remove(KEY_CODE).remove(KEY_SERVER).remove(KEY_PASSWORD)
+        credentials.forget(device.server, device.code)
+        val store = credentials.prefs
+        val editor = store.edit()
+        if (device.matches(store.getString(KEY_SERVER, "").orEmpty(), store.getString(KEY_CODE, "").orEmpty())) {
+            editor.remove(KEY_CODE).remove(KEY_SERVER)
         }
         _ui.update {
             val kept = it.recent - device
@@ -200,12 +256,15 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         inputBoundary { it.acceptPeer(peer, SystemClock.uptimeMillis()) }
         // 中继升级到直连、断线重连时也会再次收到 Peer。
         if (established) return
-        val state = _ui.value
-        val sealed = state.password.takeIf { state.rememberPassword && it.isNotEmpty() }?.let(SecretStore::encrypt)
-        prefs.edit().putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
+        rememberVerified(_ui.value)
+    }
+
+    private fun rememberVerified(state: UiState) {
+        val editor = credentials.prefs.edit().putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
             .putString(KEY_RECENT, RecentDevices.encode(state.recent))
-            .apply { if (sealed == null) remove(KEY_PASSWORD) else putString(KEY_PASSWORD, sealed) }
-            .apply()
+        val saved = credentials.save(editor, state)
+        editor.apply()
+        _ui.update { it.copy(saveFailed = !saved) }
     }
 
     fun setPassword(v: String) = _ui.update { it.copy(password = v) }
@@ -214,7 +273,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
      *  服务器空着就用官方服务器；以前存过自己的服务器的用户照常用自己的。 */
     fun connect() {
         val s = _ui.value
-        if (s.phase != Phase.Connect || !canStartConnection(s.code, s.password)) return
+        if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.password)) return
         _ui.update {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown,
@@ -232,6 +291,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val s = _ui.value
         userDisconnect = false
         backgroundEnd = false
+        surfaceLost = false
         stopRequestedAt = 0L
         backTracker.reset()
         val dataDir = getApplication<Application>().filesDir.absolutePath
@@ -269,17 +329,19 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val notice: EndNotice? = when {
             backgroundEnd -> EndNotice.Background
             userDisconnect -> null
+            surfaceLost -> EndNotice.NoSurface
             end == null -> _ui.value.failure(Reason.Other, "")
             end.text.isBlank() && end.ok -> null
             else -> _ui.value.failure(end.reason, end.text)
         }
-        _ui.update {
-            it.copy(
-                phase = Phase.Connect, notice = notice, quality = null,
-                password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
-                peer = null, reconnecting = null, coreNotice = null,
-            ).endInput()
-        }
+        _ui.update { it.returnToForm(notice, backgroundEnd) }
+    }
+
+    /** 移除会话页同样会触发 surfaceDestroyed。与应用退入后台分开处理。 */
+    fun onSurfaceDestroyed() {
+        if (session == null || _ui.value.phase != Phase.Session) return
+        surfaceLost = true
+        stopSession()
     }
 
     private fun handleEvent(ev: CoreEvent) {
@@ -343,9 +405,28 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         stopSession()
     }
 
+    /** 只为主动打开的官网或正式发布页保留一次原表单，不复制密码到 Intent 或保存状态。 */
+    internal fun openPublicPage(start: () -> Unit): Boolean {
+        browserReturn = _ui.value.browserContext()
+        return try {
+            start()
+            true
+        } catch (_: Exception) {
+            browserReturn = null
+            false
+        }
+    }
+
+    internal fun onForeground() {
+        browserReturn = null
+    }
+
     /** Activity 进入后台（onStop）：释放按住的键和手指，断开。第一版回到前台需要重新连。 */
     fun onBackground() {
-        if (_ui.value.phase == Phase.Connect) _ui.update { if (it.rememberPassword) it else it.copy(password = "") }
+        // 文件选择器与系统授权会短暂切到后台，不能破坏进行中的工具连接。
+        val returning = browserReturn
+        browserReturn = null
+        _ui.update { it.backgroundForm(returning) }
         if (session != null) backgroundEnd = true
         stopSession()
     }
@@ -664,7 +745,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_MOUSE_EXPANDED = "mouse_expanded"
         private const val KEY_CODE = "code"
         private const val KEY_RECENT = "recent-devices"
-        private const val KEY_PASSWORD = "password-sealed"
+        private const val KEY_THEME = "appearance"
         private const val STOP_GRACE_MS = 3000L
         /** 编码尺寸提示在最后一次变化后等这么久才更新。 */
         const val HINT_DELAY_MS = 300L

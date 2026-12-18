@@ -53,8 +53,17 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     var issue by mutableStateOf<Int?>(null)
         private set
 
+    var restoring by mutableStateOf(true)
+        private set
+
     init {
-        runRequest(R.string.account_expired) { owner = withContext(Dispatchers.IO) { client.restore() } }
+        runRequest(R.string.account_expired) {
+            try {
+                owner = withContext(Dispatchers.IO) { client.restore() }
+            } finally {
+                restoring = false
+            }
+        }
     }
 
     // 每次只允许一个账号操作。退出及切换账号时不能有旧账号请求在途。

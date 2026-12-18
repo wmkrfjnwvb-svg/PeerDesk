@@ -1,0 +1,285 @@
+package ai.peerdesk.app
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.runtime.*
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/** Tools never run a local shell. Only the authenticated connection carries commands. */
+internal object ToolNative {
+    init { System.loadLibrary("peerdesk_mobile") }
+    external fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long
+    external fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
+    external fun poll(handle: Long): String?
+    external fun stop(handle: Long)
+}
+
+internal data class MobileEntry(val name: String, val folder: Boolean, val size: Long, val modified: Long)
+internal data class MobilePlace(val label: String, val path: String)
+internal data class TerminalPage(val text: String, val row: Int, val col: Int, val cursor: Boolean)
+internal data class TransferStatus(val name: String, val done: Long = 0L, val total: Long = 0L)
+internal data class ToolNotice(val text: String, val error: Boolean = false)
+
+internal fun safeMobileName(name: String): Boolean = name.isNotBlank() && name != "." && name != ".." &&
+    name.toByteArray().size <= 255 && name.none { it == '/' || it == '\\' || it.isISOControl() }
+
+internal fun remoteChild(parent: String, name: String): String {
+    require(safeMobileName(name) && parent.isNotEmpty())
+    val sep = if ('\\' in parent && '/' !in parent) '\\' else '/'
+    return parent.trimEnd(sep) + sep + name
+}
+
+internal fun verifiedDownload(directory: File, path: String, name: String): File {
+    require(safeMobileName(name))
+    val item = File(directory, name)
+    require(directory.isDirectory && !java.nio.file.Files.isSymbolicLink(directory.toPath()))
+    require(item.absolutePath == path && item.canonicalFile == File(directory.canonicalFile, name) && item.isFile)
+    return item
+}
+
+/** The Activity-scoped state survives rotation and the document picker, never process death. */
+internal class MobileToolModel(private val application: Application) : AndroidViewModel(application) {
+    private var handle = 0L
+    private var session = 0L
+    private var polling: Job? = null
+    private var localCopy: Job? = null
+    private var staging: File? = null
+    private var stack = listOf<String>()
+    private var nextStack = listOf<String>()
+    var ready by mutableStateOf(false); private set
+    var ended by mutableStateOf(false); private set
+    var notice by mutableStateOf<ToolNotice?>(null); private set
+    var page by mutableStateOf(TerminalPage("", 0, 0, false)); private set
+    var places by mutableStateOf(emptyList<MobilePlace>()); private set
+    var entries by mutableStateOf(emptyList<MobileEntry>()); private set
+    var path by mutableStateOf(""); private set
+    var loading by mutableStateOf(false); private set
+    var truncated by mutableStateOf(false); private set
+    var transfer by mutableStateOf<TransferStatus?>(null); private set
+    var toSave by mutableStateOf<File?>(null); private set
+    var promptSave by mutableStateOf(false); private set
+    private var localBusy by mutableStateOf(false)
+    val idle get() = ready && !loading && transfer == null && !localBusy && toSave == null
+    val canGoBack get() = path.isNotEmpty() && idle
+    private fun message(id: Int, vararg args: Any) = application.getString(id, *args)
+
+    fun open(server: String, code: String, password: String, terminal: Boolean) {
+        if (handle != 0L || ended) return
+        val h = ToolNative.start(application.filesDir.absolutePath, server, code, password, terminal)
+        if (h == 0L) {
+            ended = true
+            notice = ToolNotice(message(R.string.mt_start_failed), true)
+            return
+        }
+        handle = h
+        polling = viewModelScope.launch {
+            while (isActive && handle == h && !ended) {
+                var n = 0
+                while (n++ < 16 && !ended) {
+                    val raw = ToolNative.poll(h) ?: break
+                    try { receive(JSONObject(raw)) } catch (_: Exception) {
+                        notice = ToolNotice(message(R.string.mt_failed), true)
+                        ready = false
+                        ended = true
+                    }
+                }
+                delay(if (terminal) 24L else 65L)
+            }
+        }
+    }
+
+    private fun receive(event: JSONObject) {
+        when (event.getString("type")) {
+            "ready" -> { ready = true; notice = null }
+            "places" -> {
+                val items = event.getJSONArray("items")
+                places = List(items.length()) {
+                    val p = items.getJSONObject(it)
+                    MobilePlace(p.getString("label"), p.getString("path"))
+                }
+                loading = false
+            }
+            "list" -> {
+                val items = event.getJSONArray("items")
+                val rows = List(items.length()) {
+                    val e = items.getJSONObject(it)
+                    MobileEntry(e.getString("name"), e.getBoolean("dir"), e.getLong("size"), e.getLong("modified"))
+                }
+                path = event.getString("path")
+                stack = nextStack
+                entries = rows
+                truncated = event.optBoolean("truncated")
+                loading = false
+            }
+            "progress" -> transfer = transfer?.copy(done = event.optLong("done"), total = event.optLong("total"))
+            "uploaded" -> {
+                transfer = null
+                cleanStage()
+                notice = ToolNotice(message(R.string.mt_uploaded, event.getString("name")))
+                list(path, stack)
+            }
+            "downloaded" -> {
+                val file = verifiedDownload(requireNotNull(staging), event.getString("path"), event.getString("name"))
+                transfer = null
+                toSave = file
+                promptSave = true
+            }
+            "screen" -> page = TerminalPage(event.getString("text"), event.optInt("cursorRow"),
+                event.optInt("cursorCol"), event.optBoolean("cursorVisible"))
+            "error", "ended" -> {
+                ended = event.getString("type") == "ended"
+                if (ended) ready = false
+                loading = false
+                transfer = null
+                if (toSave == null) cleanStage()
+                val reason = event.optString("message").ifBlank { message(if (ended) R.string.mt_ended else R.string.mt_failed) }
+                notice = ToolNotice(reason, true)
+            }
+        }
+    }
+
+    fun send(op: String, a: String = "", b: String = "", c: String = ""): Boolean {
+        if (ready && handle != 0L && ToolNative.send(handle, op, a, b, c)) return true
+        notice = ToolNotice(message(R.string.mt_failed), true)
+        return false
+    }
+    fun dismiss() { if (!ended) notice = null }
+    private fun list(target: String, trail: List<String>) {
+        if (!idle || target.isEmpty()) return
+        nextStack = trail
+        loading = send("list", target)
+    }
+    fun select(target: String) { notice = null; list(target, emptyList()) }
+    fun refresh() {
+        if (!idle) return
+        notice = null
+        if (path.isEmpty()) loading = send("places") else list(path, stack)
+    }
+    fun back() {
+        if (!canGoBack) return
+        if (stack.isNotEmpty()) list(stack.last(), stack.dropLast(1))
+        else { path = ""; entries = emptyList(); truncated = false }
+    }
+    private fun newStage(): File {
+        val dir = File(application.cacheDir, "tool-" + UUID.randomUUID())
+        check(dir.mkdir())
+        staging = dir
+        return dir
+    }
+    private fun cleanStage() {
+        val dir = staging ?: return
+        staging = null
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) { dir.deleteRecursively() }
+    }
+    fun pick(entry: MobileEntry) {
+        if (!idle) return
+        if (!safeMobileName(entry.name)) {
+            notice = ToolNotice(message(R.string.mt_name), true)
+            return
+        }
+        notice = null
+        if (entry.folder) { list(remoteChild(path, entry.name), stack + path); return }
+        val stage = runCatching { newStage() }.getOrNull()
+        if (stage == null) { notice = ToolNotice(message(R.string.mt_storage), true); return }
+        if (send("download", path, entry.name, stage.absolutePath)) transfer = TransferStatus(entry.name, total = entry.size)
+        else cleanStage()
+    }
+
+    /** Only copy the URI explicitly returned by the system picker. Never request global storage access. */
+    fun upload(uri: Uri?) {
+        if (uri == null || !idle || path.isEmpty()) return
+        val selected = path
+        val resolver = application.contentResolver
+        val stamp = session
+        localBusy = true
+        transfer = TransferStatus(message(R.string.mt_preparing))
+        localCopy = viewModelScope.launch {
+            try {
+                val dir = newStage()
+                val file = withContext(Dispatchers.IO) {
+                    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }.orEmpty()
+                    require(safeMobileName(name))
+                    val file = File(dir, name)
+                    val input = requireNotNull(resolver.openInputStream(uri))
+                    input.use { source -> file.outputStream().use { output -> copyDocument(source, output) } }
+                    file
+                }
+                ensureActive()
+                if (session == stamp && send("upload", file.absolutePath, selected, file.name)) {
+                    transfer = TransferStatus(file.name, total = file.length())
+                } else if (session == stamp) { transfer = null; cleanStage() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (session == stamp) {
+                    notice = ToolNotice(message(R.string.mt_storage), true)
+                    transfer = null
+                    cleanStage()
+                }
+            } finally { if (stamp == session) localBusy = false }
+        }
+    }
+    fun cancel() {
+        if (localBusy) {
+            session++
+            localCopy?.cancel()
+            localBusy = false
+            transfer = null
+            if (toSave == null) cleanStage()
+        } else if (transfer != null) send("cancel")
+    }
+    fun didPrompt() { promptSave = false }
+    fun discard() { toSave = null; promptSave = false; cleanStage() }
+    fun save(uri: Uri?) {
+        val source = toSave ?: return
+        if (uri == null || localBusy) return
+        val stamp = session
+        localBusy = true
+        transfer = TransferStatus(source.name)
+        localCopy = viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val output = requireNotNull(application.contentResolver.openOutputStream(uri, "wt"))
+                    output.use { out -> source.inputStream().use { input -> copyDocument(input, out) } }
+                }
+                if (stamp == session) {
+                    notice = ToolNotice(message(R.string.mt_saved, source.name))
+                    discard()
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { if (stamp == session) notice = ToolNotice(message(R.string.mt_storage), true) }
+            finally { if (stamp == session) { transfer = null; localBusy = false } }
+        }
+    }
+    fun close() {
+        session++
+        polling?.cancel()
+        localCopy?.cancel()
+        if (handle != 0L) ToolNative.stop(handle)
+        handle = 0
+        discard()
+        ready = false; ended = false; loading = false; localBusy = false
+        page = TerminalPage("", 0, 0, false)
+        notice = null; path = ""; places = emptyList(); entries = emptyList()
+        transfer = null; stack = emptyList(); nextStack = emptyList(); truncated = false
+    }
+    override fun onCleared() { close() }
+}
+
+private suspend fun copyDocument(input: java.io.InputStream, output: java.io.OutputStream) {
+    val buffer = ByteArray(128 * 1024)
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val size = input.read(buffer)
+        if (size < 0) return
+        if (size > 0) output.write(buffer, 0, size)
+    }
+}

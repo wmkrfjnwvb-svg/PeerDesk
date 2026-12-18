@@ -1,6 +1,15 @@
 package ai.peerdesk.app
 
 import android.os.Bundle
+import android.os.Build
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.Image
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -20,18 +29,31 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
+    private var covered by mutableStateOf(false)
+    private var addedSecureFlag = false
     private val account: AccountModel by viewModels()
     private val vm: PeerDeskViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         enableEdgeToEdge()
         setContent {
-            val dark = isSystemInDarkTheme()
+            val ui by vm.ui.collectAsStateWithLifecycle()
+            val dark = when (ui.appearance) {
+                Appearance.System -> isSystemInDarkTheme()
+                Appearance.Light -> false
+                Appearance.Dark -> true
+            }
+            DisposableEffect(dark) {
+                val bars = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                bars.isAppearanceLightStatusBars = !dark
+                bars.isAppearanceLightNavigationBars = !dark
+                onDispose { }
+            }
             val scheme = if (dark) PeerDeskDarkColors else PeerDeskLightColors
             MaterialTheme(colorScheme = scheme) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    val ui by vm.ui.collectAsStateWithLifecycle()
                     // 会话期间保持亮屏
                     DisposableEffect(ui.phase) {
                         if (ui.phase == Phase.Session) {
@@ -43,14 +65,38 @@ class MainActivity : ComponentActivity() {
                         Phase.Connect -> HomeScreen(ui, vm, account)
                         Phase.Session -> SessionScreen(ui, vm)
                     }
+                    if (covered) {
+                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(60.dp))
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
+    // 遮挡最近任务中的设备信息和远程画面，不销毁表单或工具选择器的状态。
+    override fun onPause() {
+        covered = true
+        addedSecureFlag = window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0
+        if (addedSecureFlag) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.onForeground()
+        // 文件选择器返回时，工具页的安全标志仍然有效。
+        if (addedSecureFlag) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        addedSecureFlag = false
+        covered = false
+    }
+
     /** 第一版：离开应用就断开，回来重新连（连接页会写明）。 */
     override fun onStop() {
-        vm.onBackground()
+        if (!isChangingConfigurations) vm.onBackground()
         super.onStop()
     }
 

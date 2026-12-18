@@ -4,9 +4,6 @@ import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Checkbox
-import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,7 +25,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,7 +49,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -71,9 +66,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** 设备码输入框的显示：纯数字显示成 3-3-3。 */
 private val CodeTransformation = VisualTransformation { text ->
@@ -87,24 +80,18 @@ private val CodeTransformation = VisualTransformation { text ->
 }
 
 @Composable
-fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel, onAccount: (() -> Unit)? = null) {
+fun ConnectScreen(
+    ui: UiState,
+    vm: PeerDeskViewModel,
+    onAccount: (() -> Unit)? = null,
+    onNetwork: () -> Unit = vm::openAdvanced,
+    onAction: (DeviceAction) -> Unit = vm::launchAction,
+    host: (@Composable () -> Unit)? = null,
+) {
     val canConnect = canStartConnection(ui.code, ui.password)
     val scroll = rememberScrollState()
     val passwordFocus = remember { FocusRequester() }
-    // 诊断记录（核心日志加手势记录）在会话结束后导出：会话中弹出系统分享会把应用切到后台，会话就断了
-    val ctx = LocalContext.current
-    val hasTrace = vm.hasTrace()
-    val available = remember(ui.phase, ui.notice, hasTrace) { diagAvailable(logNames(ctx), hasTrace) }
     val scope = rememberCoroutineScope()
-    val shareTitle = stringResource(R.string.diag_share_title)
-    val exportDiag: () -> Unit = {
-        val text = if (hasTrace) vm.traceText() else null
-        scope.launch {
-            // 打 zip 在后台线程做
-            val uri = withContext(Dispatchers.IO) { writeDiagZipFile(ctx, text) }
-            ctx.startActivity(shareDiagIntent(uri, shareTitle))
-        }
-    }
     Box(
         modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
         contentAlignment = Alignment.TopCenter,
@@ -138,14 +125,13 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel, onAccount: (() -> Unit)? =
                 NoticeBlock(
                     n,
                     canRetry = canConnect,
-                    canExport = ui.phase == Phase.Connect && available,
                     onRetry = vm::connect,
-                    onServerSettings = vm::openAdvanced,
-                    onExport = exportDiag,
+                    onServerSettings = onNetwork,
                 )
             }
 
-            CredentialsCard(ui, vm, canConnect, passwordFocus)
+            CredentialsCard(ui, vm, canConnect, passwordFocus, onAction)
+            host?.invoke()
             if (ui.recent.isNotEmpty()) {
                 val focus = LocalFocusManager.current
                 RecentDevicesView(ui.recent, { device ->
@@ -155,9 +141,12 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel, onAccount: (() -> Unit)? =
                         scroll.animateScrollTo(0)
                         if (vm.ui.value.password.isEmpty()) passwordFocus.requestFocus()
                     }
-                }, vm::removeRecent)
+                }, vm::removeRecent, onAction = { device, action ->
+                    vm.chooseRecent(device)
+                    onAction(action)
+                })
             }
-            ConnectionOptions(ui, vm)
+            if (onAccount == null) ConnectionOptions(ui, vm)
             Text(
                 stringResource(R.string.connect_background_note),
                 style = MaterialTheme.typography.bodySmall,
@@ -165,12 +154,6 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel, onAccount: (() -> Unit)? =
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
 
-            // 失败提示里已经有“导出诊断记录”时不再重复
-            val inNotice = (ui.notice as? EndNotice.ConnectFailed)?.reason?.actions?.contains(ReasonAction.Diagnostics) == true ||
-                (ui.notice as? EndNotice.Ended)?.reason?.actions?.contains(ReasonAction.Diagnostics) == true
-            if (ui.phase == Phase.Connect && available && !inNotice) {
-                TextButton(onClick = exportDiag) { Text(stringResource(R.string.export_diagnostics)) }
-            }
         }
     }
 }
@@ -179,7 +162,7 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel, onAccount: (() -> Unit)? =
 internal fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
 
 @Composable
-private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean, passwordFocus: FocusRequester) {
+private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean, passwordFocus: FocusRequester, onAction: (DeviceAction) -> Unit) {
     val focusManager = LocalFocusManager.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -219,7 +202,10 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
                 } else null,
                 modifier = Modifier.fillMaxWidth().onFocusChanged { editingCode = it.isFocused },
             )
-            var showPassword by remember(ui.code, ui.server) { mutableStateOf(false) }
+            var showPassword by remember(ui.profile, ui.code, ui.server) { mutableStateOf(false) }
+            androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                showPassword = false
+            }
             OutlinedTextField(
                 value = ui.password,
                 shape = RoundedCornerShape(12.dp),
@@ -247,25 +233,8 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
                 supportingText = { Text(stringResource(R.string.connect_password_note)) },
                 modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
             )
-            Row(
-                Modifier.toggleable(value = ui.rememberPassword, role = Role.Checkbox, onValueChange = vm::rememberPassword)
-                    .heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Checkbox(checked = ui.rememberPassword, onCheckedChange = null)
-                Text(stringResource(R.string.remember_password), style = MaterialTheme.typography.bodyMedium)
-            }
-            Button(
-                onClick = vm::connect,
-                enabled = canConnect,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-            ) {
-                Icon(painterResource(R.drawable.ic_desktop), null, Modifier.size(20.dp))
-                Text(stringResource(R.string.connect_button), Modifier.padding(start = 8.dp),
-                    style = MaterialTheme.typography.titleMedium)
-            }
+            RememberChoice(ui, vm)
+            DeviceActions(onAction, canConnect = canConnect, canUseTools = ui.code.length == 9, primary = true)
         }
     }
 }
@@ -347,10 +316,8 @@ private fun OptionRow(icon: Int, title: String, expanded: Boolean, onToggle: () 
 private fun NoticeBlock(
     n: EndNotice,
     canRetry: Boolean,
-    canExport: Boolean,
     onRetry: () -> Unit,
     onServerSettings: () -> Unit,
-    onExport: () -> Unit,
 ) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
@@ -377,24 +344,18 @@ private fun NoticeBlock(
             when (it) {
                 ReasonAction.Retry -> canRetry
                 ReasonAction.ServerSettings -> true
-                ReasonAction.Diagnostics -> canExport
+                ReasonAction.Diagnostics -> false
             }
         }
         var open by rememberSaveable(n) { mutableStateOf(false) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
             actions.forEachIndexed { i, a ->
-                val label = stringResource(
-                    when (a) {
-                        ReasonAction.Retry -> R.string.action_retry
-                        ReasonAction.ServerSettings -> R.string.action_server_settings
-                        ReasonAction.Diagnostics -> R.string.export_diagnostics
-                    },
-                )
-                val click = when (a) {
-                    ReasonAction.Retry -> onRetry
-                    ReasonAction.ServerSettings -> onServerSettings
-                    ReasonAction.Diagnostics -> onExport
+                val (labelRes, click) = when (a) {
+                    ReasonAction.Retry -> R.string.action_retry to onRetry
+                    ReasonAction.ServerSettings -> R.string.action_server_settings to onServerSettings
+                    ReasonAction.Diagnostics -> return@forEachIndexed
                 }
+                val label = stringResource(labelRes)
                 // 第一个是主要的
                 if (i == 0) OutlinedButton(onClick = click) { Text(label) } else TextButton(onClick = click) { Text(label) }
             }

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="share_title">Share this phone</string>
+    <string name="share_intro">Get one-time help from a computer or another phone.</string>
+    <string name="share_start">Get help</string>
+    <string name="share_stop">Stop sharing</string>
+    <string name="share_cancel">Cancel</string>
+    <string name="share_confirm">Share your screen?</string>
+    <string name="share_disclosure">Only share with someone you trust. They will see your entire screen and notifications. Close private apps first. Sharing ends when the phone locks or the connection closes.</string>
+    <string name="share_allow">Allow remote control for this session</string>
+    <string name="share_access_notice">PeerDesk uses Accessibility to perform taps, swipes and Back, and to edit the focused text field. It checks the active window to block protected controls. It does not store accessibility events. Enable it only if you want this person to control your phone.</string>
+    <string name="share_access_settings">Open Accessibility</string>
+    <string name="share_access_needed">Turn on PeerDesk remote input, return here, then confirm screen sharing.</string>
+    <string name="share_input_service">PeerDesk remote input</string>
+    <string name="share_input_description">Lets a person you authorize tap, swipe, go back and enter text during a one-time PeerDesk screen-sharing session. Checks the active window and editable field for protected controls. Does not record accessibility events. You can turn this service off here at any time.</string>
+    <string name="share_notify_needed">Enable notifications for PeerDesk so you can always stop sharing.</string>
+    <string name="share_notify_settings">Open notifications</string>
+    <string name="share_continue">Continue</string>
+    <string name="share_screen_declined">Screen sharing was cancelled. Nothing was shared.</string>
+    <string name="share_starting">Preparing screen sharing…</string>
+    <string name="share_waiting">Waiting for a connection</string>
+    <string name="share_credentials">Show access details</string>
+    <string name="share_id">Device ID</string>
+    <string name="share_password">One-time password</string>
+    <string name="share_hint">Share these details privately with the person helping you. Do not turn your phone during this session.</string>
+    <string name="share_hide">Hide details</string>
+    <string name="share_connected">Your screen is being shared</string>
+    <string name="share_control_hint">Open the app you need help with. You must handle permissions and passwords yourself. Lock your phone to end the session.</string>
+    <string name="share_controlled">Remote control is active</string>
+    <string name="share_notifications">Screen sharing</string>
+    <string name="share_notice">Tap Stop sharing to disconnect immediately.</string>
+    <string name="share_ended">Sharing ended. A new session requires your permission.</string>
+    <string name="share_error">Could not start screen sharing. Check your connection and permissions.</string>
+    <string name="share_resized">The screen or capture area changed. Please start sharing again.</string>
+    <string name="share_permission_lost">Sharing stopped because a required permission is no longer available.</string>
+</resources>

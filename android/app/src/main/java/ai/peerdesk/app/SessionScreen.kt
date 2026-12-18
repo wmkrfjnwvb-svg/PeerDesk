@@ -197,7 +197,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                         c,
                         onCreated = { vm.startSession(it, slopPx, notchPx) },
                         // Surface 没了（例如被系统回收）就不能继续显示，结束会话
-                        onDestroyed = { vm.onBackground() },
+                        onDestroyed = vm::onSurfaceDestroyed,
                     )
                 },
                 update = {

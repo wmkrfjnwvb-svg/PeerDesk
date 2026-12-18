@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">PeerDesk</string>
 
-    <string name="connect_title">连接到电脑</string>
+    <string name="connect_title">连接远程设备</string>
     <string name="connect_server_hint">主机:端口</string>
     <string name="connect_code">设备码</string>
     <string name="connect_password">密码</string>

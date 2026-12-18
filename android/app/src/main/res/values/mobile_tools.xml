@@ -1,0 +1,34 @@
+<resources>
+    <string name="mt_files">File manager</string>
+    <string name="mt_terminal">Remote terminal</string>
+    <string name="mt_close">Close</string>
+    <string name="mt_ready">Connected</string>
+    <string name="mt_wait">Connecting</string>
+    <string name="mt_ended">Disconnected</string>
+    <string name="mt_start_failed">Could not start the session. Check the device code and password.</string>
+    <string name="mt_failed">Could not complete the operation. Check the connection and retry.</string>
+    <string name="mt_name">Rename this file before transferring.</string>
+    <string name="mt_storage">Cannot read or write this file. Check permissions and free space.</string>
+    <string name="mt_uploaded">Uploaded %1$s</string>
+    <string name="mt_saved">Saved %1$s</string>
+    <string name="mt_preparing">Preparing file</string>
+    <string name="mt_stop_title">End the file transfer?</string>
+    <string name="mt_stop_body">This stops the transfer and removes any temporary copy you have not saved.</string>
+    <string name="mt_continue">Keep transferring</string>
+    <string name="mt_stop">End</string>
+    <string name="mt_locations">Remote locations</string>
+    <string name="mt_location_hint">Select a remote folder to upload a file. Tap a file to save it on this device.</string>
+    <string name="mt_up">Up one level</string>
+    <string name="mt_refresh">Refresh</string>
+    <string name="mt_empty">This folder is empty</string>
+    <string name="mt_truncated">Only part of this large folder is shown.</string>
+    <string name="mt_cancel">Cancel</string>
+    <string name="mt_discard">Discard</string>
+    <string name="mt_save">Save to device</string>
+    <string name="mt_upload">Upload a file here</string>
+    <string name="mt_download">Download</string>
+    <string name="mt_input">Enter a command</string>
+    <string name="mt_send">Send</string>
+    <string name="mt_hide">Hide input</string>
+    <string name="mt_unhide">Show input</string>
+</resources>
