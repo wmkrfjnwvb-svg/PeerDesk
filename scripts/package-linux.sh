@@ -11,11 +11,13 @@ short=$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
 name="peerdesk-$short-linux-x64"
 
 # NASM 缺失时上游会静默退回通用代码；只看程序能否编过会漏掉旧缓存。
-cargo build --locked --release -p peerdesk --message-format=json-render-diagnostics |
-  python3 -I scripts/check-linux-openh264.py
+# fat LTO 采用最终目标的优化级别，只调媒体依赖仍可能按体积优化颜色转换。
+binary=$(cargo --config 'profile.release.package.peerdesk.opt-level=3' build \
+  --locked --release -p peerdesk --bin peerdesk --message-format=json-render-diagnostics |
+  python3 -I scripts/check-linux-openh264.py)
 stage="target/package/$name"
 rm -rf "$stage" && mkdir -p "$stage"
-cp target/release/peerdesk "$stage/"
+cp "$binary" "$stage/peerdesk"
 strip "$stage/peerdesk" || true
 # 防回退：libva、libgbm 必须是运行时加载（crates/media/src/vadl.rs），不能出现在 DT_NEEDED 里，
 # 否则没装这几个库的机器上程序在 main 之前就被系统加载器拒绝，连软件编码的退路都走不到

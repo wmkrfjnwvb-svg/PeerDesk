@@ -20,18 +20,27 @@ def check(directory):
         objects = subprocess.check_output(["ar", "t", archive], text=True).splitlines()
         if member not in objects:
             raise SystemExit(f"{archive.name} 缺少 {member}，检查 NASM、OPENH264_NO_ASM 和构建缓存")
-    print("已核实 Linux x64 的四个 OpenH264 静态库均包含汇编对象。")
+    print("已核实 Linux x64 的四个 OpenH264 静态库均包含汇编对象。", file=sys.stderr)
 
 
 def main(messages):
     paths = set()
+    client = None
     for line in messages:
         event = json.loads(line)
         if event["reason"] == "build-script-executed" and "#openh264-sys2@" in event["package_id"]:
             paths.add(Path(event["out_dir"]))
+        if event["reason"] == "compiler-artifact" and event["target"]["name"] == "peerdesk" and event["executable"]:
+            if event["profile"]["opt_level"] != "3":
+                raise SystemExit("Linux 客户端最终链接没有启用速度优化")
+            client = Path(event["executable"])
     if len(paths) != 1:
         raise SystemExit(f"预期本次构建包含一份 OpenH264，实际为 {len(paths)} 份")
     check(paths.pop())
+    if client is None or not client.is_file():
+        raise SystemExit("找不到本次编译生成的 peerdesk 客户端")
+    # 只将 Cargo 记录的产物路径交给打包脚本，不能检查一个目录却复制另一个目录。
+    print(client)
 
 
 if __name__ == "__main__":
