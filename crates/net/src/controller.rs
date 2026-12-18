@@ -1,6 +1,7 @@
 //! 控制端的一次会话：握手，接收并重组画面，发送输入，发送文件。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use peerdesk_core::record::ViewResult;
 use peerdesk_core::screen::Screen;
 use peerdesk_core::session::{Session, SessionConfig, State};
 use peerdesk_core::trace::{Stage, TraceId, Tracer};
-use peerdesk_core::video::{TileDecoder, VideoDecoder};
+use peerdesk_core::video::{Codec, TileDecoder, VideoDecoder};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -292,21 +293,59 @@ struct DecodeTask {
     enqueued: std::time::Instant,
 }
 
+/// 允许一次重组窗口的突发（补齐参考帧时会连续交出多帧），不让慢解码积压整场会话。
+const DECODE_QUEUE_CAPACITY: usize = 16;
+
+struct DecodeQueue {
+    jobs: mpsc::Sender<DecodeTask>,
+    recovering: bool,
+    resume_at: Arc<AtomicU32>,
+}
+
+impl DecodeQueue {
+    // 会话循环是唯一生产者，读取容量到入队期间可用槽只会增加。不能在此等解码，键鼠也走本循环。
+    fn submit(&mut self, jobs: Vec<DecodeJob>, overflow: bool) -> Result<(), ()> {
+        for job in jobs {
+            let resume = self.recovering && job.header.codec == Codec::H264 && job.header.key;
+            let frame = job.frame_id;
+            self.jobs
+                .try_send(DecodeTask {
+                    job,
+                    enqueued: std::time::Instant::now(),
+                })
+                .map_err(|_| ())?;
+            if resume {
+                // 直到独立帧确实入队才允许跳过旧链。普通补片、首屏切尺寸均不触发。
+                self.resume_at.store(frame, Ordering::Relaxed);
+                self.recovering = false;
+            }
+        }
+        self.recovering |= overflow;
+        Ok(())
+    }
+}
+
 /// 启动解码线程。解码一帧要好几毫秒到几十毫秒，放在会话循环里会让本地的键鼠输入排队等它。
 /// 任务通道关闭（会话结束）时线程退出。
 fn spawn_decoder(
     decoder: Box<dyn VideoDecoder>,
     backend: Arc<std::sync::Mutex<String>>,
     clock: Arc<Link>,
-) -> (
-    std::sync::mpsc::Sender<DecodeTask>,
-    mpsc::UnboundedReceiver<Decoded>,
-) {
-    let (jobs, job_rx) = std::sync::mpsc::channel::<DecodeTask>();
+) -> (DecodeQueue, mpsc::UnboundedReceiver<Decoded>) {
+    let (jobs, mut job_rx) = mpsc::channel::<DecodeTask>(DECODE_QUEUE_CAPACITY);
+    let resume_at = Arc::new(AtomicU32::new(0));
+    let queue = DecodeQueue {
+        jobs,
+        recovering: false,
+        resume_at: Arc::clone(&resume_at),
+    };
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         let mut worker = DecodeWorker::new(decoder);
-        while let Ok(task) = job_rx.recv() {
+        while let Some(task) = job_rx.blocking_recv() {
+            if task.job.frame_id < resume_at.load(Ordering::Relaxed) {
+                continue;
+            }
             let dequeued = std::time::Instant::now();
             let queued = u64::try_from(dequeued.duration_since(task.enqueued).as_micros())
                 .unwrap_or(u64::MAX);
@@ -354,7 +393,7 @@ fn spawn_decoder(
             }
         }
     });
-    (jobs, done_rx)
+    (queue, done_rx)
 }
 
 /// 控制端的握手：开控制流、发 Hello、（密码交换）、等 Accept 或 Reject。
@@ -521,7 +560,7 @@ pub async fn run(
     // （被控端是 Mac 时是 0）。被控端只在自己也支持 PROBE_TRAIN 时才用新格式，见 host.rs
     media.set_probe_ids(caps.has(Caps::PROBE_ID));
     // 详情面板：本机到路由器的往返在后台测；被控端的状态和画面尺寸随时更新
-    let router_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+    let router_ms = Arc::new(AtomicU32::new(u32::MAX));
     let router_task = opts
         .on_quality
         .as_ref()
@@ -535,7 +574,7 @@ pub async fn run(
     } else {
         peerdesk_core::transport::Fec::Xor
     });
-    let (decode_jobs, mut decoded_rx) =
+    let (mut decode_jobs, mut decoded_rx) =
         spawn_decoder(decoder, Arc::clone(&decoder_name), Arc::clone(&link));
     let stage_on = caps.has(Caps::STAGE_TIMING);
     let mut stage_outbox = peerdesk_core::stage_feedback::Outbox::default();
@@ -736,9 +775,11 @@ pub async fn run(
                     Channel::Video => {
                         let now = link.now();
                         feedback_schedule.received();
-                        match media.on_datagram_deferred(now, header.send_time, header.seq, header.flags, &payload) {
-                            Ok(jobs) => {
-                                if jobs.into_iter().any(|job| decode_jobs.send(DecodeTask{job,enqueued:std::time::Instant::now()}).is_err()) {
+                        match media.on_datagram_deferred_bounded(
+                            now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
+                        ) {
+                            Ok((jobs, overflow)) => {
+                                if decode_jobs.submit(jobs, overflow).is_err() {
                                     failed = true;
                                     break "解码线程结束".to_owned();
                                 }
@@ -869,7 +910,7 @@ pub async fn run(
                         decode_ms: u32::try_from(window.decode_us / 1000).unwrap_or(u32::MAX),
                         width: shown_size.0,
                         height: shown_size.1,
-                        router_ms: Some(router_ms.load(std::sync::atomic::Ordering::Relaxed)).filter(|v| *v != u32::MAX),
+                        router_ms: Some(router_ms.load(Ordering::Relaxed)).filter(|v| *v != u32::MAX),
                         decoder: decoder_name.lock().map(|n| n.clone()).unwrap_or_default(),
                         fec: fec_name,
                         host: host_stats.clone(),

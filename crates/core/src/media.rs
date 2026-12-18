@@ -2977,12 +2977,34 @@ impl MediaReceiver {
         flags: u8,
         body: &[u8],
     ) -> Result<Vec<DecodeJob>, Error> {
-        let jobs = self.assemble(now, send_time, seq, flags, body)?;
-        for job in &jobs {
-            self.decoded = Some(job.frame_id);
-            self.log.delivered(job.frame_id);
+        self.on_datagram_deferred_bounded(now, send_time, seq, flags, body, usize::MAX)
+            .map(|(jobs, _)| jobs)
+    }
+
+    /// 解码队列仅有一个生产者。传入当前可用槽数，一个补片可能一次放行多帧。
+    /// 返回能按序入队的任务，以及本次是否有帧因队列已满被拒绝。
+    pub fn on_datagram_deferred_bounded(
+        &mut self,
+        now: Time,
+        send_time: Time,
+        seq: u32,
+        flags: u8,
+        body: &[u8],
+        available: usize,
+    ) -> Result<(Vec<DecodeJob>, bool), Error> {
+        let mut jobs = self.assemble(now, send_time, seq, flags, body)?;
+        for (index, job) in jobs.iter().enumerate() {
+            if index < available {
+                self.decoded = Some(job.frame_id);
+                self.log.delivered(job.frame_id);
+            } else {
+                // 未入队的帧不能确认送达，也不能再作为下一帧的参考。
+                self.skip_missing_reference(job.frame_id);
+            }
         }
-        Ok(jobs)
+        let overflow = jobs.len() > available;
+        jobs.truncate(available);
+        Ok((jobs, overflow))
     }
 
     /// 解码线程解出了一帧。
@@ -6648,6 +6670,67 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!remote.wants_frame());
+    }
+
+    #[test]
+    fn full_decoder_queue_does_not_confirm_or_decode_a_broken_chain() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut rx = MediaReceiver::detached(Time::ZERO, FRAME_DEADLINE_US);
+        rx.set_keyframe_grace(true);
+        let mut worker = DecodeWorker::new(Box::new(FakeDecoder::default()));
+        let frame = |tx: &mut MediaSender, id: u32| {
+            tx.on_frame(Time(u64::from(id)), &Screen::new(8, 8, id), true, 0)
+                .unwrap()
+        };
+        let mut seq = 0;
+        let mut receive = |rx: &mut MediaReceiver, packets: &[Outgoing], slots: usize| {
+            let mut jobs = Vec::new();
+            for p in packets {
+                seq += 1;
+                jobs.extend(
+                    rx.on_datagram_deferred_bounded(
+                        Time(10),
+                        Time::ZERO,
+                        seq,
+                        p.flags,
+                        &p.body,
+                        slots.saturating_sub(jobs.len()),
+                    )
+                    .unwrap()
+                    .0,
+                );
+            }
+            jobs
+        };
+        let first = receive(&mut rx, &frame(&mut tx, 1), 1);
+        worker.decode(&first[0]).unwrap();
+        // 参考帧晚到，2 和 3 一起就绪，但解码线程只空出一个位置。
+        let second = frame(&mut tx, 2);
+        let third = frame(&mut tx, 3);
+        assert!(receive(&mut rx, &third, 1).is_empty());
+        let jobs = receive(&mut rx, &second, 1);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].frame_id, 2);
+        worker.decode(&jobs[0]).unwrap();
+        // 即使已经有空位，也不能把依赖 3 的帧交给解码器。
+        assert!(receive(&mut rx, &frame(&mut tx, 4), 1).is_empty());
+        let fb = rx.feedback(Time(11));
+        assert!(fb.confirms(2));
+        assert!(!fb.confirms(3) && !fb.confirms(4));
+        assert_eq!((rx.stats().skipped, rx.stats().bad), (2, 0));
+        tx.on_feedback(Time(11), &fb);
+        let recovered = receive(&mut rx, &frame(&mut tx, 5), 1);
+        assert!(recovered[0].header.key);
+        assert_eq!(
+            worker
+                .decode(&recovered[0])
+                .unwrap()
+                .unwrap()
+                .to_screen()
+                .unwrap()
+                .pixels()[0],
+            5
+        );
     }
 
     #[test]

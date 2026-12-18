@@ -25,7 +25,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Source {
     ticks: u32,
-    burst: bool,
+    burst: u32,
 }
 impl ScreenSource for Source {
     fn frame(&mut self) -> Option<Frame> {
@@ -33,8 +33,13 @@ impl ScreenSource for Source {
         for x in (0..320).step_by(16) {
             s.fill(x, 16, 7, 200, 0x0010_2030);
         }
-        if self.burst {
-            s.fill(20, 40, 50, 50, self.ticks.min(12) * 0x000d_0703);
+        if self.burst > 0 {
+            let step = if self.burst > 12 {
+                0x0003_0201
+            } else {
+                0x000d_0703
+            };
+            s.fill(20, 40, 50, 50, self.ticks.min(self.burst) * step);
             self.ticks = self.ticks.saturating_add(1);
         }
         Some(Frame::rgb(s))
@@ -150,9 +155,10 @@ async fn with_proof_support(
     let c1 = Arc::clone(&calls);
     let p1 = Arc::clone(&pictures);
     let l1 = Arc::clone(&last);
+    let overload = mode == 3;
     let mut options = HostOptions::new(
         config(&hid, &policy, advertised(host_new)),
-        30,
+        if overload { 60 } else { 30 },
         std::env::temp_dir().join("peer-stage-feedback-test"),
     );
     options.start_bps = 20_000_000;
@@ -162,15 +168,20 @@ async fn with_proof_support(
         options,
         Box::new(Source {
             ticks: 0,
-            burst: mode == 0,
+            burst: match mode {
+                0 => 12,
+                3 => 60,
+                _ => 0,
+            },
         }),
         Box::new(Input),
     ));
     let (_input_tx, input_rx) = tokio::sync::mpsc::channel(8);
+    let duration = Duration::from_millis(if overload { 3500 } else { 1800 });
     let options = ControllerOptions {
         session: config(&cid, &policy, advertised(viewer_new)),
         deadline_us: 250_000,
-        duration: Some(Duration::from_millis(1800)),
+        duration: Some(duration),
         clipboard: None,
         on_established: Some(controller::EstablishedHook(Arc::new(move |common, _| {
             assert_eq!(common.h264_proof().is_some(), host_new && viewer_new);
@@ -190,7 +201,7 @@ async fn with_proof_support(
             }))
         }))),
     };
-    let earliest_end = Instant::now() + Duration::from_millis(1800);
+    let earliest_end = Instant::now() + duration;
     let cr = controller::run(
         cl,
         options,
@@ -260,7 +271,15 @@ async fn with_proof_support(
     if mode != 2 {
         assert!(service.get().is_some_and(|v| v >= 40_000));
     }
-    if mode == 0 {
+    if overload {
+        assert!(
+            cr.frames_delivered < u64::from(hr.frames_sent),
+            "慢解码应触发队列保护"
+        );
+        assert_eq!(cr.bad_frames, 0);
+        assert_eq!(identity.frame, hr.frames_sent, "停手后必须追上最后一帧");
+        assert!(cr.screen.is_some());
+    } else if mode == 0 {
         assert_eq!(
             u64::from(identity.frame),
             cr.frames_delivered,
@@ -294,6 +313,11 @@ async fn with_proof_support(
     );
     Ok(())
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_decoder_catches_up_after_scrolling_stops() -> TestResult {
+    actual_session(3, true).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_stage_actual_h264_idle_completion() -> TestResult {
     actual_session(0, true).await
