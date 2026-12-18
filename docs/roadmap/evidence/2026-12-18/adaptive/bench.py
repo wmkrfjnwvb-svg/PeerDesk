@@ -13,9 +13,9 @@ CASES = ("baseline", "development", "simd", "speed")
 
 
 def build(out, case):
-    assert case in (*CASES, "complexity", "source")
+    assert case in (*CASES, "complexity", "source", "grain")
     env = os.environ.copy()
-    asm = case in ("simd", "speed", "complexity", "source")
+    asm = case in ("simd", "speed", "complexity", "source", "grain")
     if asm:
         env.pop("OPENH264_NO_ASM", None)
     else:
@@ -40,11 +40,13 @@ def build(out, case):
                 archive = directory / f"libopenh264_{group}.a"
                 flags.append(member in subprocess.check_output(["ar", "t", archive], text=True).splitlines())
     assert flags == [asm] * 4, flags
-    opt = "3" if case in ("speed", "source") else "z"
+    opt = "3" if case in ("speed", "source", "grain") else "z"
     args = ["rustc", "--edition", "2021", f"-Copt-level={opt}", "-Cpanic=abort",
             "-Ccodegen-units=1", "-Clto=fat", "-L", f"dependency={libs['peerdesk_core'].parent}"]
     deps = ["peerdesk_core", "peerdesk_e2e", "peerdesk_media"]
     source = HERE / ("source.rs" if case == "source" else "drag.rs")
+    if case == "grain":
+        source = HERE.parent / "grain" / "grain.rs"
     if case == "complexity":
         deps += ["openh264", "openh264_sys2"]
         source = out / "compare.rs"
