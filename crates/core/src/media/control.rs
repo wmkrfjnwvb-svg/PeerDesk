@@ -103,7 +103,9 @@ impl FrameJob {
         let queue = self.service.map(ServiceBudget::queue_cost);
         // 队列折扣可能让宽带画质上限退出。只有新内容本身也超支时，
         // 才把 8 位 H.264 的格式上限作为没有显式上限时的最后证据。
-        let pressure_at = queue.and_then(|q| q.pressure_at(cost.size));
+        let pressure_at = queue
+            .filter(|_| self.control.phase == Phase::Changed)
+            .and_then(|q| q.pressure_at(cost.size));
         let cap = cost.qp_cap.or_else(|| {
             pressure_at
                 .filter(|_| self.control.scene.continuous())

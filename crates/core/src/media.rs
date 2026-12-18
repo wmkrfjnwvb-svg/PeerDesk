@@ -1618,12 +1618,24 @@ impl MediaSender {
         self.rtt_us.saturating_add(queue).max(1)
     }
 
+    // 退档后，新档位的回报要经过队尾才能回来。此前不能因为等满了普通
+    // 往返窗口就把仍在排队的旧帧当成已交付。只延长记账，不增加字节额度。
+    fn flight_age(&self, now: Time) -> u64 {
+        let base = Admission::recent_us(self.rtt_us);
+        if !self.governor.draining() || self.network.observation_age(now) >= base {
+            return base;
+        }
+        let delay = self.budget_inputs(now).queue_delay_us();
+        if delay < budget::QUEUE_TARGET_US {
+            return base;
+        }
+        base.saturating_add(delay.min(self.cfg.deadline_us.saturating_sub(base)))
+    }
+
     /// 只读在途快照。下限取上个发布间隔的预算，不预支本次额度。
     #[must_use]
     pub fn admission(&self, now: Time) -> Admission {
-        let recent = self
-            .flight
-            .recent_bytes(now, Admission::recent_us(self.rtt_us));
+        let recent = self.flight.recent_bytes(now, self.flight_age(now));
         let mut state = Admission::new(
             self.rtt_us,
             self.rate_bps(),
@@ -3443,6 +3455,7 @@ mod tests {
 
     mod activity;
     mod coordinator;
+    mod flow;
     mod idle_restore;
     mod lifecycle;
     mod quiet_retry;

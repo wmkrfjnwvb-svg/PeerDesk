@@ -139,6 +139,8 @@ pub struct FpsGovernor {
     calm_since: Option<Time>,
     /// 切路或持续满载降档后，只计之后实际交网并已证实到达的原片。
     recheck_after: Option<Time>,
+    /// 只在满载触发退档后延长在途记账。切路和确认排空后解除。
+    draining: bool,
     cadence: Cadence,
     motion: motion::History,
     forecast: motion::Forecast,
@@ -179,6 +181,7 @@ impl FpsGovernor {
             strained: 0,
             calm_since: None,
             recheck_after: None,
+            draining: false,
             cadence: Cadence::default(),
             motion: motion::History::default(),
             forecast: motion::Forecast::default(),
@@ -305,6 +308,13 @@ impl FpsGovernor {
         queue: Option<QueueCost>,
     ) {
         let (fit, evidence_at) = self.fit_evidence(cost, queue, now);
+        if self.same_path
+            && queue.is_some_and(|q| {
+                !q.full && q.original_sent.is_some_and(|at| self.fresh_original(at))
+            })
+        {
+            self.draining = false;
+        }
         if let Some(s) = &mut sample {
             s.pressure_at = s.pressure_at.filter(|&at| self.fresh_original(at));
         }
@@ -333,6 +343,11 @@ impl FpsGovernor {
         self.overflow_since = None;
         self.calm_since = None;
         self.recheck_after = Some(now);
+        self.draining = false;
+    }
+
+    pub(crate) const fn draining(&self) -> bool {
+        self.draining
     }
 
     pub(crate) fn capture_ready(&mut self, now: Time, changed: bool) {
@@ -403,6 +418,7 @@ impl FpsGovernor {
             // 已有整组超支和排队证据。最多降一个档位，再按新间隔重新定价。
             self.over_budget(now, quoted, cost, true);
             self.recheck_after = Some(now);
+            self.draining = true;
             self.forget_motion();
         } else {
             self.on_fit(evidence_at, quoted, cost, fit);
