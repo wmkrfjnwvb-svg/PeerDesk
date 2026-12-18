@@ -84,7 +84,7 @@ impl App {
                     if self.reason_of == Some(id) {
                         self.reason_of = None;
                     }
-                    match self.remove_saved_password(&addr) {
+                    match self.saved_passwords.set(&addr, None) {
                         Ok(()) => Some(s.device_removed),
                         Err(e) => {
                             log::warn!("Removing saved password failed: {e}");
@@ -102,19 +102,6 @@ impl App {
             }
             Err(e) => self.book_error = Some(book_error(&e, s)),
         }
-    }
-
-    fn remove_saved_password(&mut self, addr: &str) -> Result<(), crate::vault::VaultError> {
-        // 从未保存密码时，移除设备不应访问系统钥匙串或创建密钥。已打开的缓存也要清理。
-        if !matches!(self.vault, Some(Ok(_)))
-            && matches!(
-                self.data_dir.join(crate::vault::FILE).try_exists(),
-                Ok(false)
-            )
-        {
-            return Ok(());
-        }
-        self.vault()?.remove(addr)
     }
 }
 

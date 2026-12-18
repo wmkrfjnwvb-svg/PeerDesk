@@ -80,14 +80,12 @@ impl Vault {
     /// # Errors
     /// 钥匙串用不了、文件读不了或解不开。
     pub fn open(dir: &Path, keys: &dyn KeyStore) -> Result<Self, VaultError> {
-        let path = dir.join(FILE);
+        if let Some(opened) = Self::open_existing(dir, keys)? {
+            return Ok(opened);
+        }
         let key = match keys.load().map_err(VaultError::NoKeychain)? {
             Some(key) => key,
             None => {
-                // 没有密钥但有文件：文件是用别的密钥加密的（例如钥匙串被清过），不能用新密钥覆盖它
-                if path.exists() {
-                    return Err(VaultError::Corrupt);
-                }
                 let mut key = [0u8; 32];
                 getrandom::getrandom(&mut key)
                     .map_err(|e| VaultError::NoKeychain(e.to_string()))?;
@@ -95,17 +93,36 @@ impl Vault {
                 key
             }
         };
-        let cipher = XChaCha20Poly1305::new(&key.into());
-        let entries = match std::fs::read(&path) {
-            Ok(bytes) => decrypt(&cipher, &bytes).ok_or(VaultError::Corrupt)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Ok(Self {
+            path: dir.join(FILE),
+            cipher: XChaCha20Poly1305::new(&key.into()),
+            entries: BTreeMap::new(),
+        })
+    }
+
+    /// 读取、删除和默认临时访问只查已有凭据。没有文件时不唤起钥匙串，也不生成密钥。
+    pub(crate) fn open_existing(
+        dir: &Path,
+        keys: &dyn KeyStore,
+    ) -> Result<Option<Self>, VaultError> {
+        let path = dir.join(FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(VaultError::Io(e.to_string())),
         };
-        Ok(Self {
+        // 原文件存在但密钥丢失时，保留密文，不能生成新密钥覆盖。
+        let key = keys
+            .load()
+            .map_err(VaultError::NoKeychain)?
+            .ok_or(VaultError::Corrupt)?;
+        let cipher = XChaCha20Poly1305::new(&key.into());
+        let entries = decrypt(&cipher, &bytes).ok_or(VaultError::Corrupt)?;
+        Ok(Some(Self {
             path,
             cipher,
             entries,
-        })
+        }))
     }
 
     /// `addr` 保存的密码。

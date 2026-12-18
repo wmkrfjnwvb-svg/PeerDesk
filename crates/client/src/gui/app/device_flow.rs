@@ -202,7 +202,16 @@ fn failed_removals(page: &mut Page) {
     assert!(page.app.book_error.is_some());
     std::fs::remove_dir(tmp).unwrap();
     // 只模拟锁定的凭据，不打开测试机的钥匙串。
-    page.app.vault = Some(Err(crate::vault::VaultError::NoKeychain("locked".into())));
+    struct Locked;
+    impl crate::vault::KeyStore for Locked {
+        fn load(&self) -> Result<Option<[u8; 32]>, String> {
+            Err("locked".into())
+        }
+        fn store(&self, _: &[u8; 32]) -> Result<(), String> {
+            panic!("移除设备不应创建密钥")
+        }
+    }
+    page.app.saved_passwords = SavedPasswords::new(&page.app.data_dir, &Locked);
     std::fs::write(page.app.data_dir.join(crate::vault::FILE), "test").unwrap();
     page.menu("Build", ZH.forget_device);
     page.choose(ZH.forget_device);
