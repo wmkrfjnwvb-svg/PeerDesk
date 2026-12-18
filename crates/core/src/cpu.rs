@@ -1,7 +1,8 @@
 //! CPU 过载检测：编码占用（编码时间 ÷ 帧间隔）一直太高就让帧率降一档，很低且等够了才升回去。
 //!
 //! 照 WebRTC `video/adaptation/overuse_frame_detector.cc`（`OveruseFrameDetector`）：
-//! - 占用 = 一段时间里编码时间之和 ÷ 帧间隔之和（长时间静止后按 1 秒或本帧软件忙时算，取较长者）；
+//! - 占用 = 一段时间里编码时间之和 ÷ 帧间隔之和；
+//! - 长空闲后，降档需计入 1 秒空闲和本帧软件忙时，升档仍取两者中较长者，避免仅凭停手升档；
 //! - 第一次 100 ms 后检查，之后每 5 秒；连续两次 ≥ 85% 算过载；
 //! - < 42% 而且离上次升档过了“升档等待”才算轻松：等待从 10 秒起，升上去之后很快又过载就加倍，最多 240 秒
 //!   （WebRTC `kQuickRampUpDelayMs`、`kStandardRampUpDelayMs`、`kMaxRampUpDelayMs`）；
@@ -47,6 +48,8 @@ pub struct CpuOveruse {
     /// 窗口内纳入平均忙时的软件帧。缺少计时或当前使用硬件时不报价。
     software_frames: Option<u64>,
     interval_sum: u64,
+    /// 长空闲与本次忙时分开计量时，相比升档窗口多出的已知空闲。
+    idle_overlap_us: u64,
     /// 是不是硬件编码（门限放宽）。
     hardware: bool,
     above: u32,
@@ -71,6 +74,7 @@ impl CpuOveruse {
             encode_sum: 0,
             software_frames: Some(0),
             interval_sum: 0,
+            idle_overlap_us: 0,
             hardware: false,
             above: 0,
             last_ramp_up: None,
@@ -106,9 +110,14 @@ impl CpuOveruse {
         if let Some(last) = self.last_frame {
             let elapsed = at.since(last);
             let interval = if start.since(last) >= MAX_INTERVAL_US {
+                // 升档沿用原有的保守间隔。降档则要求确实持续繁忙，
+                // max(空闲, 忙时) + min(空闲, 忙时) 恰好是两段时间之和。
+                self.idle_overlap_us = self
+                    .idle_overlap_us
+                    .saturating_add(MAX_INTERVAL_US.min(busy));
                 MAX_INTERVAL_US.max(busy)
             } else {
-                elapsed
+                elapsed.max(busy)
             };
             self.interval_sum = self.interval_sum.saturating_add(interval);
             self.encode_sum = self.encode_sum.saturating_add(encode_us);
@@ -155,17 +164,21 @@ impl CpuOveruse {
             return None;
         }
         self.next_check = Some(now.plus(CHECK_US));
-        let usage = self.encode_sum.saturating_mul(100) / self.interval_sum;
+        let work = self.encode_sum.saturating_mul(100);
+        let high_estimate = work / self.interval_sum;
+        let low_estimate = work / self.interval_sum.saturating_add(self.idle_overlap_us);
+        self.idle_overlap_us = 0;
         let supply = self.software_fps();
         self.encode_sum = 0;
         self.software_frames = Some(0);
         self.interval_sum = 0;
-        self.verdict(now, usage).map(|v| (v, supply))
+        self.verdict(now, low_estimate, high_estimate)
+            .map(|v| (v, supply))
     }
 
-    fn verdict(&mut self, now: Time, usage: u64) -> Option<Verdict> {
+    fn verdict(&mut self, now: Time, low_estimate: u64, high_estimate: u64) -> Option<Verdict> {
         let (high, low) = self.thresholds();
-        if usage >= high {
+        if low_estimate >= high {
             self.above = self.above.saturating_add(1);
             if self.above >= OVERUSE_CHECKS {
                 self.above = 0;
@@ -176,7 +189,7 @@ impl CpuOveruse {
                 {
                     self.ramp_up_us = self.ramp_up_us.saturating_mul(2).min(MAX_RAMP_UP_US);
                 }
-                return Some(Verdict::Overuse(usage));
+                return Some(Verdict::Overuse(low_estimate));
             }
             return None;
         }
@@ -184,8 +197,8 @@ impl CpuOveruse {
         let waited = self
             .last_ramp_up
             .is_none_or(|t| now.since(t) >= self.ramp_up_us);
-        if usage < low && waited {
-            return Some(Verdict::Underuse(usage));
+        if high_estimate < low && waited {
+            return Some(Verdict::Underuse(high_estimate));
         }
         None
     }
@@ -214,6 +227,34 @@ mod tests {
             t += interval;
         }
         out
+    }
+
+    #[test]
+    fn two_isolated_slow_frames_do_not_prove_sustained_overload() {
+        let mut cpu = CpuOveruse::new();
+        cpu.on_frame(Time::ZERO, 20_000, false);
+        // 每次真正空闲 3 秒，随后编码 2 秒。不能把空闲和正在编码的时间算成同一秒。
+        for start in [3_020_000, 8_020_000] {
+            cpu.on_frame(Time(start), 2_000_000, false);
+            assert_eq!(cpu.assess(Time(start + 2_000_000)), None);
+        }
+        // 两个完整繁忙窗口后才能降档。软件帧率仍由实编忙时算。
+        for start in [10_020_000, 15_020_000] {
+            for n in 0..100 {
+                cpu.on_frame(Time(start + n * 50_000), 45_000, false);
+            }
+            let expected = (start == 15_020_000).then_some((Verdict::Overuse(90), Some(18)));
+            assert_eq!(cpu.assess(Time(start + 5_000_000)), expected);
+        }
+    }
+
+    #[test]
+    fn long_silence_alone_cannot_authorize_a_ramp_up() {
+        let mut cpu = CpuOveruse::new();
+        cpu.on_frame(Time::ZERO, 20_000, false);
+        cpu.on_frame(Time(9_020_000), 500_000, false);
+        // 无输出期间无法验证新的持续吞吐量。只凭空闲把 50% 降成 33% 会过早升档。
+        assert_eq!(cpu.check(Time(9_520_000)), None);
     }
 
     #[test]
