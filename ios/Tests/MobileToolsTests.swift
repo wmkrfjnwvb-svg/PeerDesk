@@ -156,7 +156,7 @@ final class MobileToolsTests: XCTestCase {
             try parser.decode(ToolEvent.self, from: Data(text.utf8))
         }
         guard case .listing(let path, let items, let truncated) = try read(
-            #"{"type":"list","path":"C:\Files","items":[{"name":"报告.txt","dir":false,"size":51,"modified":1}],"truncated":true}"#
+            #"{"type":"list","path":"C:\\Files","items":[{"name":"报告.txt","dir":false,"size":51,"modified":1}],"truncated":true}"#
         ) else { return XCTFail("expected list") }
         XCTAssertTrue(truncated)
         XCTAssertEqual(items.first?.size, 51)

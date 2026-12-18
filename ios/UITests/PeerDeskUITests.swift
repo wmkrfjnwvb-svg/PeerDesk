@@ -96,7 +96,7 @@ final class PeerDeskUITests: XCTestCase {
         let command = app.textFields["terminal.input"]
         tap(command)
         command.typeText("echo mobile")
-        tap(app.buttons["Send"])
+        tap(app.buttons["terminal.send"])
         XCTAssertTrue(app.staticTexts["mobile"].waitForExistence(timeout: 5))
         capture(app, "Terminal")
         tap(app.buttons["Hide input"])

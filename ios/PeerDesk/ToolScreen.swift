@@ -313,7 +313,7 @@ private struct TerminalScreen: View {
                 Button { submit() } label: {
                     Image(systemName: "arrow.turn.down.left").frame(width: 44, height: 44)
                         .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
-                }.accessibilityLabel("Send")
+                }.accessibilityLabel("Send").accessibilityIdentifier("terminal.send")
             }.padding(.horizontal, 10).padding(.vertical, 8)
         }.privacySensitive().onDisappear { draft = "" }
     }
