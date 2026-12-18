@@ -53,10 +53,19 @@ fn wait_until(
 }
 
 /// 测试里启动的进程：失败时也要收拾掉，不留下界面进程。
-struct Guard(Child);
+struct Guard(Child, PathBuf);
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = peerdesk(&self.1).args(["window", "quit"]).status();
+            for _ in 0..100 {
+                if self.0.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -90,6 +99,18 @@ mod windows_tests {
         "cmd.exe",
         "conhost.exe",
     ];
+
+    /// 启动时同时检查守护和它启动的图形进程。
+    fn gui_child(parent: u32, seen: &mut Vec<String>) -> Option<u32> {
+        let mut gui = None;
+        for (pid, name) in winshell::child_processes(parent) {
+            if name.eq_ignore_ascii_case("peerdesk.exe") {
+                assert!(gui.replace(pid).is_none(), "守护只应启动一个界面");
+            }
+            seen.push(name);
+        }
+        gui
+    }
 
     /// 主窗口：进程自己的、有标题的顶层窗口里最大的一个（托盘、winit 的隐藏辅助窗口没有标题）。
     fn main_window(pid: u32) -> Option<WindowInfo> {
@@ -129,15 +150,17 @@ mod windows_tests {
         let data = temp_dir("win-startup");
         mark_hint_seen(&data);
         let child = peerdesk(&data).spawn().unwrap();
-        let pid = child.id();
-        let _guard = Guard(child);
+        let parent = child.id();
+        let _guard = Guard(child, data.clone());
         let mut seen: Vec<String> = Vec::new();
         let begin = Instant::now();
         let mut shown_at = None;
         while begin.elapsed() < Duration::from_secs(40) {
-            seen.extend(winshell::child_process_names(pid));
-            if shown_at.is_none() && visible_on_taskbar(pid) {
-                shown_at = Some(Instant::now());
+            if let Some(pid) = gui_child(parent, &mut seen) {
+                seen.extend(winshell::child_process_names(pid));
+                if shown_at.is_none() && visible_on_taskbar(pid) {
+                    shown_at = Some(Instant::now());
+                }
             }
             if shown_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
                 break;
@@ -172,11 +195,19 @@ mod windows_tests {
         let data = temp_dir("win-lifecycle");
         mark_hint_seen(&data);
         let child = peerdesk(&data).spawn().unwrap();
-        let pid = child.id();
-        let mut guard = Guard(child);
-        wait_until("主窗口出现", &data, Duration::from_secs(40), || {
-            visible_on_taskbar(pid)
-        });
+        let parent = child.id();
+        let mut guard = Guard(child, data.clone());
+        let mut gui = None;
+        wait_until(
+            "守护启动的主窗口出现",
+            &data,
+            Duration::from_secs(40),
+            || {
+                gui = gui_child(parent, &mut Vec::new());
+                gui.is_some_and(visible_on_taskbar)
+            },
+        );
+        let pid = gui.unwrap();
         wait_until(
             "后台常驻就绪（托盘已建立）",
             &data,

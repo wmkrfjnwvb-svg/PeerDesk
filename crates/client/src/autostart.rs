@@ -219,6 +219,7 @@ pub fn systemd_unit(exe: &Path) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
+         Environment=PEERDESK_GUARDED=1\n\
          ExecStart={exe}\n\
          # 退出码 0（从托盘退出）不重启；非 0、崩溃、被杀都重启。\n\
          Restart=on-failure\n\

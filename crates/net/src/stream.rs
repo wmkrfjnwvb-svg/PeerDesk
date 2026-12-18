@@ -52,6 +52,8 @@ pub enum StreamKind {
     Update,
     /// 客户端 → 服务器：会话结束后上传日志（见 [`peerdesk_core::sessionlog`]）。老服务器不认识这个类型，会直接关连接。
     SessionLog,
+    /// 客户端 → 服务器：匿名质量日志。
+    QualityLog,
 }
 
 impl StreamKind {
@@ -69,6 +71,7 @@ impl StreamKind {
             StreamKind::Power => 10,
             StreamKind::Update => 12,
             StreamKind::SessionLog => 11,
+            StreamKind::QualityLog => 13,
         }
     }
 
@@ -86,6 +89,7 @@ impl StreamKind {
             10 => Some(StreamKind::Power),
             12 => Some(StreamKind::Update),
             11 => Some(StreamKind::SessionLog),
+            13 => Some(StreamKind::QualityLog),
             _ => None,
         }
     }
@@ -246,6 +250,22 @@ pub async fn read_session_log(
     peerdesk_core::sessionlog::Upload::decode(&bytes).map_err(NetError::Core)
 }
 
+/// Read and validate the intentionally tiny, anonymous quality report.
+pub async fn read_quality_log(
+    recv: &mut RecvStream,
+) -> Result<peerdesk_core::sessionlog::Upload, NetError> {
+    let bytes = recv.read_to_end(4096).await.map_err(closed)?;
+    let upload = peerdesk_core::sessionlog::Upload::decode(&bytes).map_err(NetError::Core)?;
+    if !upload.id.starts_with("blur-") && !upload.id.starts_with("lag-") {
+        return Err(NetError::Protocol("质量日志编号无效"));
+    }
+    if !matches!(upload.parts.as_slice(), [p] if p.kind == peerdesk_core::sessionlog::PartKind::Log)
+    {
+        return Err(NetError::Protocol("质量日志只能包含单个日志"));
+    }
+    Ok(upload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +285,7 @@ mod tests {
             StreamKind::Power,
             StreamKind::Update,
             StreamKind::SessionLog,
+            StreamKind::QualityLog,
         ] {
             assert_eq!(StreamKind::from_id(kind.id()), Some(kind));
         }

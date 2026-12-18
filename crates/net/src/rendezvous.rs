@@ -404,19 +404,44 @@ pub async fn upload_session_log(
     server: &Server,
     upload: &peerdesk_core::sessionlog::Upload,
 ) -> Result<LogUpload, NetError> {
-    use peerdesk_core::sessionlog::{status_text, STATUS_OK};
+    let quality = upload.id.starts_with("blur-") || upload.id.starts_with("lag-");
     let body = upload.encode().map_err(NetError::Core)?;
+    let result = log_attempt(
+        node,
+        server,
+        &body,
+        if quality {
+            StreamKind::QualityLog
+        } else {
+            StreamKind::SessionLog
+        },
+    )
+    .await?;
+    if quality && result == LogUpload::Unsupported {
+        log_attempt(node, server, &body, StreamKind::SessionLog).await
+    } else {
+        Ok(result)
+    }
+}
+
+async fn log_attempt(
+    node: &Node,
+    server: &Server,
+    body: &[u8],
+    kind: StreamKind,
+) -> Result<LogUpload, NetError> {
+    use peerdesk_core::sessionlog::{status_text, STATUS_OK};
     let link = node.connect(server.addr, server.pin.as_ref()).await?;
     let result = async {
         let (mut send, mut recv) = link.open_stream().await?;
-        write_kind(&mut send, StreamKind::SessionLog).await?;
+        write_kind(&mut send, kind).await?;
         match crate::stream::read_status(&mut recv).await {
             Ok(STATUS_OK) => {}
             Ok(status) => return Ok(LogUpload::Refused(status_text(status))),
             // 读状态字节只会因为连接关了而失败：老服务器不认识这种流
             Err(_) => return Ok(LogUpload::Unsupported),
         }
-        send.write_all(&body)
+        send.write_all(body)
             .await
             .map_err(|e| NetError::Closed(e.to_string()))?;
         send.finish().map_err(|e| NetError::Closed(e.to_string()))?;

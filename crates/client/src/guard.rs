@@ -1,8 +1,7 @@
 //! 进程守护：`peerdesk guard` 运行图形界面，被杀或崩溃就重启，用户主动退出就不重启。
 //!
-//! 谁用它：Windows（没有“退出码非 0 才重启”的现成机制：计划任务的失败重启是否覆盖进程崩溃没有核实，
-//! 服务又不能有桌面窗口）和没有 systemd 用户实例的 Linux。macOS 用 launchd 的 `KeepAlive`，
-//! Linux 有 systemd 时用 `Restart=on-failure`，都不经过这里，见 `crate::autostart`。
+//! Windows 和未由专用用户服务管理的 Linux 图形进程使用这里的守护。
+//! macOS 登录项和 Linux 用户服务分别由 launchd 和 systemd 负责，见 `crate::autostart`。
 //! 同一个二进制的子命令，不新增第三个二进制。
 //!
 //! 规则：
@@ -24,6 +23,32 @@ pub const HEALTHY: Duration = Duration::from_secs(60);
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
 /// 告诉被守护的进程“你在守护下运行”的环境变量（日志里区分用）。
 pub const GUARDED_ENV: &str = "PEERDESK_GUARDED";
+
+// 普通桌面应用也可能从终端或桌面会话继承 INVOCATION_ID。只有 PeerDesk 自己的
+// systemd 单元才保证异常退出后重启。旧的单元没有显式标记，按进程所属组识别。
+fn service_group(groups: &str) -> bool {
+    groups
+        .lines()
+        .any(|line| line.split('/').any(|part| part == crate::autostart::UNIT))
+}
+
+/// 当前进程是否已经由 PeerDesk 用户服务管理。
+#[must_use]
+pub fn in_user_service() -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|groups| service_group(&groups))
+}
+
+/// 无参启动只接管未被系统或其他守护进程管理的桌面。
+#[must_use]
+pub fn should_guard_gui(
+    has_guard_marker: bool,
+    launchd_login: bool,
+    systemd_invocation: bool,
+    supported: bool,
+) -> bool {
+    !has_guard_marker && !launchd_login && !systemd_invocation && supported
+}
 
 /// 守护的决定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,13 +115,25 @@ pub fn cmd_guard(out: &mut dyn Write) -> u8 {
     guard_self(std::env::current_exe(), out, &mut std::thread::sleep)
 }
 
+/// 双击启动时沿用显式守护入口，不打开控制台。
+pub fn cmd_gui_guard() -> u8 {
+    cmd_guard(&mut std::io::sink())
+}
+
 fn guard_self(
     exe: std::io::Result<std::path::PathBuf>,
     out: &mut dyn Write,
     sleep: &mut dyn FnMut(Duration),
 ) -> u8 {
     match exe {
-        Ok(exe) => guard_program(&exe, &[], sleep),
+        Ok(exe) => supervise_child(&exe, &[], sleep, &mut |code| {
+            let dir = crate::data_dir();
+            crate::crashreport::record_exit(&dir.join("logs"), code);
+            let server = crate::gui::settings::ServerSettings::try_load(&dir)
+                .ok()
+                .and_then(|s| s.server(&crate::gui::i18n::ZH).ok());
+            crate::crashreport::upload_in_background(&dir, server);
+        }),
         Err(e) => {
             let _ = writeln!(out, "错误：找不到自己的路径：{e}");
             EXIT_FAILED
@@ -105,7 +142,12 @@ fn guard_self(
 }
 
 /// 守护 `exe args`：真的启动子进程并等它结束。
-fn guard_program(exe: &std::path::Path, args: &[&str], sleep: &mut dyn FnMut(Duration)) -> u8 {
+fn supervise_child(
+    exe: &std::path::Path,
+    args: &[&str],
+    sleep: &mut dyn FnMut(Duration),
+    abnormal: &mut dyn FnMut(Option<i32>),
+) -> u8 {
     supervise(
         &mut || {
             let start = Instant::now();
@@ -116,6 +158,9 @@ fn guard_program(exe: &std::path::Path, args: &[&str], sleep: &mut dyn FnMut(Dur
             )
             .status()
             .map_err(|e| format!("{}：{e}", exe.display()))?;
+            if !status.success() && status.code() != Some(i32::from(EXIT_NO_RETRY)) {
+                abnormal(status.code());
+            }
             Ok((status.code(), start.elapsed()))
         },
         sleep,
@@ -136,6 +181,18 @@ mod tests {
             b.on_exit(Some(i32::from(EXIT_NO_RETRY)), SHORT),
             Decision::Stop(EXIT_NO_RETRY)
         );
+    }
+
+    #[test]
+    fn gui_guard_selection_respects_platform_supervisors_and_guard_marker() {
+        assert!(service_group("0::/user.slice/app.slice/peerdesk.service\n"));
+        assert!(!service_group("0::/user.slice/app.slice/terminal.service"));
+        assert!(!service_group("0::/user.slice/app-launch-peerdesk.scope"));
+        assert!(should_guard_gui(false, false, false, true));
+        assert!(!should_guard_gui(true, false, false, true));
+        assert!(!should_guard_gui(false, true, false, true));
+        assert!(!should_guard_gui(false, false, true, true));
+        assert!(!should_guard_gui(false, false, false, false));
     }
 
     #[test]
@@ -210,13 +267,17 @@ mod tests {
             flag.display()
         );
         let mut slept = Vec::new();
-        let code = guard_program(sh, &["-c", &script], &mut |d| slept.push(d));
+        let mut exits = Vec::new();
+        let code = supervise_child(sh, &["-c", &script], &mut |d| slept.push(d), &mut |code| {
+            exits.push(code)
+        });
+        assert_eq!(exits, [Some(3)]);
         assert_eq!(code, 0);
         assert_eq!(slept, [Duration::from_secs(1)], "崩溃后重启了一次");
         let _ = std::fs::remove_file(&flag);
         // 被信号杀掉也算崩溃
         let mut n = 0;
-        let code = guard_program(
+        let code = supervise_child(
             sh,
             &[
                 "-c",
@@ -226,11 +287,15 @@ mod tests {
                 ),
             ],
             &mut |_| n += 1,
+            &mut |code| exits.push(code),
         );
+        assert_eq!(exits, [Some(3), None]);
         assert_eq!((code, n), (0, 1));
         let _ = std::fs::remove_file(&flag);
         assert_eq!(
-            guard_program(sh, &["-c", "exit 78"], &mut |_| {}),
+            supervise_child(sh, &["-c", "exit 78"], &mut |_| {}, &mut |_| panic!(
+                "不应报告配置错误"
+            )),
             EXIT_NO_RETRY
         );
     }

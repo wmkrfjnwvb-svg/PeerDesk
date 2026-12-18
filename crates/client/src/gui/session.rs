@@ -688,6 +688,9 @@ impl Serving<'_> {
             .clone();
         let mut opts = HostOptions {
             record: crate::diag_record::setup(&self.data_dir),
+            on_picture: Some(crate::sessionlog::quality::picture_hook(
+                self.data_dir.clone(),
+            )),
             limiter: Arc::clone(&self.limiter),
             view_only: self.shared.view_only,
             name: crate::local::device_name(),
@@ -1328,9 +1331,9 @@ fn upload_logs(
     role: peerdesk_core::sessionlog::Role,
     start: std::time::SystemTime,
 ) {
-    let server = super::settings::ServerSettings::load(data_dir)
-        .server(&super::i18n::ZH)
-        .ok();
+    let server = super::settings::ServerSettings::try_load(data_dir)
+        .ok()
+        .and_then(|s| s.server(&super::i18n::ZH).ok());
     crate::sessionlog::upload_in_background(data_dir, server, role, start);
 }
 
@@ -1354,6 +1357,7 @@ async fn view_main(
     let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
     let upload_dir = data_dir.clone();
     let env: Arc<dyn ViewEnv> = Arc::new(GuiEnv {
+        lag: Mutex::default(),
         purpose,
         sink,
         ev,
@@ -1399,6 +1403,7 @@ async fn view_main(
 
 /// 桌面界面给访问驱动（[`viewer::drive`]）的东西：画面进界面的槽，事件进界面的通道。
 struct GuiEnv {
+    lag: Mutex<crate::sessionlog::quality::Detector>,
     purpose: Purpose,
     sink: GuiSink,
     ev: Emitter<ViewEvent>,
@@ -1411,6 +1416,7 @@ impl ViewEnv for GuiEnv {
     }
 
     fn event(&self, event: viewer::ViewEvent) {
+        crate::sessionlog::quality::observe_view(&self.lag, &self.data_dir, &event);
         self.ev.send(ViewEvent::from(event));
     }
 

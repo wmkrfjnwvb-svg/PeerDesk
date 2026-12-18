@@ -203,6 +203,21 @@ impl Default for Permissions {
     }
 }
 
+fn visible_scale(view: (u16, u16), encoded: (u16, u16)) -> u16 {
+    let ratio = |(w, h): (u16, u16)| u32::from(w.max(h));
+    u16::try_from((ratio(encoded) * 1000 / ratio(view).max(1)).min(1000)).unwrap_or(1000)
+}
+
+/// 每秒观察实际发出的编码比例。由桌面端选择是否接收，独立于会话录制。
+#[derive(Clone)]
+pub struct PictureHook(pub Arc<dyn Fn(u16, u32, u32, u32) + Send + Sync>);
+
+impl std::fmt::Debug for PictureHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PictureHook")
+    }
+}
+
 /// 被控端会话的参数。
 #[derive(Debug, Clone)]
 pub struct HostOptions {
@@ -236,6 +251,8 @@ pub struct HostOptions {
     pub policy: ContentPolicy,
     /// 会话记录（见 [`crate::recorder`]）：`None` 表示不记录。打不开时写日志说明原因，会话照常进行。
     pub record: Option<RecordSetup>,
+    /// 可见分辨率比例、这一秒的新帧数、往返毫秒和码率 kbps。
+    pub on_picture: Option<PictureHook>,
     /// 远程重启、关机（见 [`crate::power`]）：`None` 表示这个被控端做不了（命令行被控、测试），
     /// 握手时不声明 `Caps::POWER`。默认 `None`：只有随发布的客户端启动被控端的代码才会放进真的执行器。
     pub power: Option<PowerSetup>,
@@ -261,6 +278,7 @@ impl HostOptions {
             pacing: peerdesk_core::pacer::enabled(),
             policy: ContentPolicy::OFFICE,
             record: None,
+            on_picture: None,
             power: None,
         }
     }
@@ -865,6 +883,7 @@ impl Accepted {
         let mut last_encode_us = 0u64;
         let mut encode_window = crate::diag::EncodeWindow::default();
         let mut last_budget = 0usize;
+        let mut picture_scale = None;
         let mut last_quic = link.quic_stats();
         // 这一秒里编码和准备画面的总耗时、帧数（统计行用平均值，单帧的值跳得厉害）
         let mut window = (0u64, 0u64, 0u64);
@@ -1012,7 +1031,7 @@ impl Accepted {
                                 StreamKind::Control
                                 | StreamKind::Signal
                                 | StreamKind::Crash
-                                | StreamKind::SessionLog
+                                | StreamKind::SessionLog | StreamKind::QualityLog
                                 | StreamKind::Update => {
                                     Err(NetError::Protocol("会话里不该出现这种流"))
                                 }
@@ -1059,6 +1078,8 @@ impl Accepted {
                     encode_window.add(done.took, &done.timing, encoded_info(&done.result).map(|info| info.0));
                     last_budget = done.job.budget;
                     let frame_id = done.job.frame_id;
+                    let scale = done.job.scale_permille;
+                    let view = done.job.view;
                     media.set_max_payload(link.max_payload());
                     let out = match done.finish(&mut media, link.now(), journal.as_ref()) {
                         Ok(out) => out,
@@ -1077,6 +1098,12 @@ impl Accepted {
                     }
                     if out.is_empty() {
                         continue;
+                    }
+                    if opts.on_picture.is_some() {
+                        // 小窗口本来就看不到的像素不作为低清凭据。
+                        let visible = peerdesk_core::scale::fit(screen_size, view);
+                        let actual = peerdesk_core::scale::encode_size(screen_size, scale, view);
+                        picture_scale = Some(visible_scale(visible, actual));
                     }
                     pacer.push(out);
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
@@ -1168,6 +1195,12 @@ impl Accepted {
                     }
                     for (_, event) in events {
                         crate::note!(info, target: "peerdesk::stats", "决定 {event}");
+                    }
+                    if let (Some(hook), Some(scale)) = (&opts.on_picture, picture_scale) {
+                        (hook.0)(scale,
+                            now.frames.saturating_sub(last_stats.frames),
+                            u32::try_from(link.rtt().as_millis()).unwrap_or(u32::MAX),
+                            u32::try_from(media.rate_bps() / 1_000).unwrap_or(u32::MAX));
                     }
                     if send_stats {
                         let stats = peerdesk_core::stats::HostStats {
@@ -1437,6 +1470,7 @@ async fn serve_tool_stream(
         | StreamKind::Crash
         | StreamKind::Update
         | StreamKind::SessionLog
+        | StreamKind::QualityLog
         | StreamKind::Clipboard
         | StreamKind::Audio
         | StreamKind::View => Err(NetError::Protocol("这条流不是文件或终端")),
@@ -1527,7 +1561,7 @@ impl Accepted {
                                 | StreamKind::Signal
                                 | StreamKind::Crash
                                 | StreamKind::Update
-                                | StreamKind::SessionLog
+                                | StreamKind::SessionLog | StreamKind::QualityLog
                                 | StreamKind::Clipboard
                                 | StreamKind::Audio
                                 | StreamKind::View
@@ -1621,6 +1655,16 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_diagnostics_measure_the_visible_size_including_portrait_and_small_windows() {
+        use peerdesk_core::scale::fit;
+        let fit_size = fit((2560, 1440), Some((1280, 720)));
+        assert_eq!(visible_scale(fit_size, (1280, 720)), 1000);
+        assert_eq!(visible_scale(fit_size, (640, 360)), 500);
+        assert_eq!(visible_scale((900, 1600), (450, 800)), 500);
+        assert_eq!(visible_scale((640, 360), (1280, 720)), 1000);
+    }
 
     #[test]
     fn capture_rejects_a_new_screen_or_revocation_even_at_end_of_input() {

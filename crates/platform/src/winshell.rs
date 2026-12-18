@@ -328,6 +328,15 @@ pub fn post_close(hwnd: isize) -> bool {
 /// 某个进程的直接子进程的程序名（实机测试用，查有没有 reg.exe、powershell.exe 这样的外部程序被启动）。
 #[must_use]
 pub fn child_process_names(parent: u32) -> Vec<String> {
+    child_processes(parent)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// 仅枚举直接子进程，供桌面回归检查守护和界面各自启动的程序。
+#[must_use]
+pub fn child_processes(parent: u32) -> Vec<(u32, String)> {
     let mut names = Vec::new();
     // SAFETY: 进程快照句柄用完关闭；结构体按接口要求先填好 dwSize。
     unsafe {
@@ -346,8 +355,9 @@ pub fn child_process_names(parent: u32) -> Vec<String> {
                     .iter()
                     .position(|c| *c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                names.push(String::from_utf16_lossy(
-                    entry.szExeFile.get(..len).unwrap_or(&[]),
+                names.push((
+                    entry.th32ProcessID,
+                    String::from_utf16_lossy(entry.szExeFile.get(..len).unwrap_or(&[])),
                 ));
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();

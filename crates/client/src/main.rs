@@ -36,6 +36,15 @@ fn main() -> ExitCode {
         return ExitCode::from(login.run(peerdesk::gui::run));
     }
     if args.is_empty() {
+        let should_guard = peerdesk::guard::should_guard_gui(
+            std::env::var_os(peerdesk::guard::GUARDED_ENV).is_some(),
+            cfg!(target_os = "macos"),
+            peerdesk::guard::in_user_service(),
+            cfg!(windows) || cfg!(target_os = "linux"),
+        );
+        if should_guard && std::env::var_os("PEERDESK_GUI_SELFTEST").is_none() {
+            return ExitCode::from(peerdesk::guard::cmd_gui_guard());
+        }
         return ExitCode::from(peerdesk::gui::run());
     }
     #[cfg(windows)]

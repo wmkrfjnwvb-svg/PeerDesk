@@ -309,7 +309,7 @@ pub struct Strings {
     pub diag_records: &'static str,
     /// 连接记录开关的说明：记什么、不记什么、放在哪、存几份。
     pub diag_records_hint: &'static str,
-    /// 设置里“上传诊断日志和崩溃摘要”开关的名字。
+    /// 设置里“上传普通会话日志”开关的名字。
     pub log_upload: &'static str,
     /// 上传诊断日志的说明：上传什么、为什么、传到哪、去掉了什么、可以关。
     pub log_upload_hint: &'static str,
@@ -1498,8 +1498,8 @@ pub const ZH: Strings = Strings {
     open_logs: "打开日志文件夹",
     diag_records: "连接记录",
     diag_records_hint: "每次连接在本机记下一份小记录（延迟、码率、帧率、丢包等数字），用来改进连接质量。不记画面、键盘鼠标内容、地址、设备码和电脑名。只存在本机的 records 文件夹里，最近 20 次或 200 MB。",
-    log_upload: "上传诊断日志和崩溃摘要",
-    log_upload_hint: "会话结束后，日志和连接记录会上传到你设置的服务器（默认使用官方服务器），用于排查卡顿和连接问题。上传前会移除 IP 地址、MAC 地址和 Wi-Fi 名称。日志不含画面、键盘鼠标内容和密码。崩溃后再次启动时，只上报版本、系统、架构和源码行列号。关闭后不再上传。",
+    log_upload: "上传普通会话日志",
+    log_upload_hint: "开启后，会话日志和连接记录会移除 IP、MAC 地址和 Wi-Fi 名称，再发到所选服务器。关闭后，崩溃、持续低清和操作卡顿仍会单独发送摘要，只包含版本、系统、崩溃位置或退出码、相关性能数值，不含 IP 地址、画面、输入内容和密码。",
     font_fallback_missing: "系统里没找到中文字体，文件名里的生僻字会显示成方框。装上思源黑体（Linux 上是 fonts-noto-cjk 包）再重新打开程序。",
     this_pc: "这台电脑",
     allow_incoming: "允许别人连接",
@@ -1829,7 +1829,7 @@ pub const ZH: Strings = Strings {
     access_remove: "保存后将移除安全密码，并生成新的临时密码。",
     access_locked: "无法读取访问密码，已暂停被控。请解锁系统钥匙串后重试。",
     access_retry: "重新读取",
-    secret_service_help: "无法读写密码。请解锁系统钥匙串后重试。Debian 若缺少 Secret Service，可安装 gnome-keyring 后重新登录。",
+    secret_service_help: "无法读写密码。请解锁系统钥匙串后重试。Debian 缺少 Secret Service 时，可安装 gnome-keyring 后重新登录。",
     security_description: "仅使用安全密码。密码加密保存在本机，重启后仍可使用。",
     either_description: "临时密码或安全密码均可连接。旧版控制端请使用临时密码。",
     security_keep: "留空保留原安全密码",
@@ -2165,8 +2165,8 @@ pub const EN: Strings = Strings {
     open_logs: "Open log folder",
     diag_records: "Diagnostic records",
     diag_records_hint: "Keeps a small record of each connection on this computer (latency, bitrate, frame rate, packet loss and similar numbers) to help improve connection quality. It never contains the screen, keyboard or mouse content, addresses, device codes or the computer name. Stored only in the records folder here: the last 20 sessions or 200 MB.",
-    log_upload: "Upload diagnostic logs and crash summaries",
-    log_upload_hint: "After each session, PeerDesk sends logs and connection records to your chosen server (the official server by default) to diagnose lag and connection issues. It removes IP and MAC addresses and Wi-Fi names first. Logs exclude screen content, keystrokes, mouse input and passwords. On restart after a crash, it sends only the build, OS, architecture and source line and column. Turn this off to stop uploads.",
+    log_upload: "Upload regular session logs",
+    log_upload_hint: "When enabled, redacted logs and session records go to your selected server. Even when off, abnormal exits, sustained low resolution or severe lag send separate summaries with the build, OS, crash location or exit code, and relevant performance metrics. Summaries exclude IP addresses, screen content, input and passwords.",
     font_fallback_missing: "No system CJK font was found, so rare characters in file names show as boxes. Install Noto Sans CJK (fonts-noto-cjk on Linux), then reopen the app.",
     this_pc: "This computer",
     allow_incoming: "Allow access",

@@ -323,6 +323,8 @@ struct SignalState {
     updates: Mutex<Option<Arc<crate::updates::UpdateStore>>>,
     /// 每台设备上一次传会话日志的时间（限频）。
     log_seen: Mutex<BTreeMap<[u8; 32], Instant>>,
+    /// Independent quota bucket for anonymous quality diagnostics.
+    quality_seen: Mutex<BTreeMap<[u8; 32], Instant>>,
 }
 
 /// 同一条连接上，两次订阅在线状态至少隔这么久；更频繁的订阅被忽略（不回应）。
@@ -422,6 +424,7 @@ fn admit_log(
 
 /// 收一份会话日志：先回状态，收下就存到 `logs/<日期>/` 里、清理旧的，再回存下的编号。
 async fn serve_session_log(
+    quality: bool,
     state: &SignalState,
     link: &Link,
     mut send: quinn::SendStream,
@@ -429,7 +432,11 @@ async fn serve_session_log(
 ) -> Result<(), NetError> {
     use peerdesk_core::sessionlog::{status_text, STATUS_OK};
     let device = *link.peer_fingerprint();
-    let short: String = to_hex(&device).chars().take(16).collect();
+    let short: String = if quality {
+        "quality".to_owned()
+    } else {
+        to_hex(&device).chars().take(16).collect()
+    };
     let root = state
         .codes
         .as_ref()
@@ -437,7 +444,11 @@ async fn serve_session_log(
         .map(|d| d.join("logs"));
     let limits = crate::logstore::Limits::default();
     let status = admit_log(
-        &state.log_seen,
+        if quality {
+            &state.quality_seen
+        } else {
+            &state.log_seen
+        },
         &device,
         Instant::now(),
         root.as_deref(),
@@ -447,15 +458,27 @@ async fn serve_session_log(
     let (Some(root), STATUS_OK) = (root, status) else {
         crate::note!(
             warn,
-            "拒绝会话日志上传：设备 {short}（{}）：{}",
-            link.remote_addr(),
+            "拒绝会话日志上传：设备 {short}：{}",
             status_text(status)
         );
         let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
         return Ok(());
     };
-    let upload = crate::stream::read_session_log(&mut recv).await?;
+    let upload = if quality {
+        let mut u = crate::stream::read_quality_log(&mut recv).await?;
+        // 只保留两种固定标签，用服务端生成的编号，不把客户端提供的文件名或设备指纹落盘。
+        let tag = if u.id.starts_with("blur-") {
+            "blur"
+        } else {
+            "lag"
+        };
+        let nonce = crate::recorder::new_visit_id().map_err(|e| NetError::Io(e.to_string()))?;
+        u.id = format!("{tag}-{:032x}", u128::from_be_bytes(nonce));
+        u
+    } else {
+        crate::stream::read_session_log(&mut recv).await?
+    };
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -820,7 +843,8 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
             let store = lock(&state.updates).clone();
             return crate::updates::serve(store, link.remote_addr(), send, recv).await;
         }
-        StreamKind::SessionLog => return serve_session_log(&state, &link, send, recv).await,
+        StreamKind::SessionLog => return serve_session_log(false, &state, &link, send, recv).await,
+        StreamKind::QualityLog => return serve_session_log(true, &state, &link, send, recv).await,
         StreamKind::Control
         | StreamKind::File
         | StreamKind::Clipboard
@@ -1010,6 +1034,7 @@ impl SignalService {
             crash_seen: Mutex::new(BTreeMap::new()),
             updates: Mutex::new(None),
             log_seen: Mutex::new(BTreeMap::new()),
+            quality_seen: Mutex::new(BTreeMap::new()),
         });
         let accept_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -1196,6 +1221,7 @@ mod tests {
             crash_seen: Mutex::new(BTreeMap::new()),
             updates: Mutex::new(None),
             log_seen: Mutex::new(BTreeMap::new()),
+            quality_seen: Mutex::new(BTreeMap::new()),
         });
         let device = [7; 32];
         let addr = SocketAddr::from(([1, 2, 3, 4], 5));

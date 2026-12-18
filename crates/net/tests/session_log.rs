@@ -31,6 +31,17 @@ fn sample(id: &str) -> Upload {
     }
 }
 
+fn quality(id: &str) -> Upload {
+    Upload {
+        id: id.into(),
+        role: Role::Controller,
+        parts: vec![Part {
+            kind: PartKind::Log,
+            data: b"anonymous-quality".to_vec(),
+        }],
+    }
+}
+
 fn start(data: Option<&std::path::Path>) -> (Server, SignalService) {
     let policy = Policy::recommended();
     let id = Identity::generate().unwrap();
@@ -101,6 +112,41 @@ async fn session_logs_are_stored_and_rate_limited() {
             .unwrap(),
         LogUpload::Stored(_)
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quality_logs_are_anonymous_and_have_an_independent_quota() {
+    let dir = std::env::temp_dir().join(format!("peerdesk-quality-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (server, _signal) = start(Some(&dir));
+    let node = client();
+    let first = upload_session_log(&node, &server, &quality("blur-device-sensitive"))
+        .await
+        .unwrap();
+    assert!(matches!(first, LogUpload::Stored(_)));
+    assert!(matches!(
+        upload_session_log(&node, &server, &sample("ordinary"))
+            .await
+            .unwrap(),
+        LogUpload::Stored(_)
+    ));
+    assert!(matches!(
+        upload_session_log(&node, &server, &quality("lag-second"))
+            .await
+            .unwrap(),
+        LogUpload::Refused(_)
+    ));
+    let files: Vec<_> = std::fs::read_dir(dir.join("logs"))
+        .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap().flatten())
+        .collect();
+    assert!(files
+        .iter()
+        .any(|f| f.file_name().to_string_lossy().starts_with("quality-blur-")));
+    assert!(!files
+        .iter()
+        .any(|f| f.file_name().to_string_lossy().contains("device-sensitive")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -214,4 +260,64 @@ async fn a_server_that_does_not_confirm_the_save_is_an_error() {
     assert!(upload_session_log(&client(), &server, &sample("x"))
         .await
         .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn older_server_receives_the_same_summary_only_after_unsupported_kind() {
+    use peerdesk_net::stream::{self, StreamKind};
+    let id = Identity::generate().unwrap();
+    let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
+    let server = Server {
+        addr: node.local_addr().unwrap(),
+        pin: Some(id.fingerprint()),
+    };
+    let old = tokio::spawn(async move {
+        {
+            let link = node.accept().await.unwrap().unwrap();
+            let (_send, mut recv) = link.accept_stream().await.unwrap();
+            assert_eq!(
+                stream::read_kind(&mut recv).await.unwrap(),
+                StreamKind::QualityLog
+            );
+            link.close("unknown stream");
+        }
+        let link = node.accept().await.unwrap().unwrap();
+        let (mut send, mut recv) = link.accept_stream().await.unwrap();
+        assert_eq!(
+            stream::read_kind(&mut recv).await.unwrap(),
+            StreamKind::SessionLog
+        );
+        stream::write_status(&mut send, peerdesk_core::sessionlog::STATUS_OK)
+            .await
+            .unwrap();
+        let received = stream::read_session_log(&mut recv).await.unwrap();
+        stream::write_log_ack(&mut send, "saved").await.unwrap();
+        send.finish().unwrap();
+        let _ = send.stopped().await;
+        received
+    });
+    let report = quality("lag-compat");
+    let limit = std::time::Duration::from_secs(8);
+    let sent = tokio::time::timeout(limit, upload_session_log(&client(), &server, &report))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent, LogUpload::Stored("saved".into()));
+    assert_eq!(
+        tokio::time::timeout(limit, old).await.unwrap().unwrap(),
+        report
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quality_stream_rejects_session_archives_and_oversized_payloads() {
+    let dir = std::env::temp_dir().join(format!("peerdesk-quality-limit-{}", std::process::id()));
+    let (server, _signal) = start(Some(&dir));
+    let mut too_big = quality("lag-test");
+    too_big.parts[0].data = vec![0; 4097];
+    for bad in [sample("blur-test"), too_big] {
+        assert!(upload_session_log(&client(), &server, &bad).await.is_err());
+    }
+    assert!(!dir.join("logs").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,7 +2,7 @@
 use super::*;
 use std::sync::Arc;
 
-fn temp(tag: &str) -> PathBuf {
+pub(super) fn temp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("peerdesk-sesslog-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -135,7 +135,7 @@ fn records_are_picked_by_their_start_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn gunzip(data: &[u8]) -> String {
+pub(super) fn gunzip(data: &[u8]) -> String {
     use std::io::Read;
     let mut out = String::new();
     flate2::read::GzDecoder::new(data)
@@ -296,7 +296,7 @@ fn report_lines_do_not_panic() {
     }
 }
 
-fn start_server(
+pub(super) fn start_server(
     data: &Path,
 ) -> (
     Server,

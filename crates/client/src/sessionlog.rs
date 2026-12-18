@@ -20,6 +20,8 @@ use peerdesk_net::rendezvous::{LogUpload, Server};
 
 use crate::redact::Redactor;
 
+pub(crate) mod quality;
+
 /// 关闭上传的标记文件名（在数据目录里）。
 pub const OFF_FILE: &str = "log-upload-off";
 /// 窗口：会话开始前多带多久的日志。
@@ -36,7 +38,7 @@ pub fn enabled(data_dir: &Path) -> bool {
     matches!(data_dir.join(OFF_FILE).try_exists(), Ok(false))
 }
 
-/// 打开或关闭上传。关闭时也清掉尚未发送的崩溃标记。
+/// 打开或关闭普通会话日志。异常摘要使用独立的定长字段，不读取普通日志。
 ///
 /// # Errors
 /// 写标记文件失败。
@@ -50,7 +52,6 @@ pub fn set_enabled(data_dir: &Path, on: bool) -> std::io::Result<()> {
     } else {
         std::fs::create_dir_all(data_dir)?;
         std::fs::write(&marker, b"")?;
-        let _ = std::fs::remove_file(data_dir.join("logs").join(crate::crashreport::MARKER));
         Ok(())
     }
 }
