@@ -2,10 +2,16 @@ package ai.peerdesk.app
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -19,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -39,22 +46,23 @@ internal enum class SettingsTab(val label: Int) {
 internal fun SectionTabs(items: List<Int>, selected: Int, select: (Int) -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        FlowRow(Modifier.fillMaxWidth().selectableGroup(),
+            maxItemsInEachRow = if (LocalDensity.current.fontScale > 1.2f) 2 else items.size,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             items.forEachIndexed { index, label ->
                 val active = selected == index
-                Box(Modifier.width(IntrinsicSize.Max).heightIn(min = 48.dp)
+                Box(Modifier.weight(1f).heightIn(min = 48.dp)
                     .selectable(active, role = Role.Tab) { select(index) }, contentAlignment = Alignment.Center) {
-                    Text(stringResource(label), Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
-                        style = MaterialTheme.typography.titleSmall,
+                    Text(stringResource(label), Modifier.padding(vertical = 12.dp),
+                        textAlign = TextAlign.Center, style = MaterialTheme.typography.titleSmall,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        color = if (active) colors.primary else colors.onSurfaceVariant)
+                        color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant)
                     if (active) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp)
                         .background(colors.primary, RoundedCornerShape(2.dp)))
                 }
             }
         }
-        HorizontalDivider(color = colors.outline.copy(alpha = .18f))
+        HorizontalDivider(color = colors.outlineVariant)
     }
 }
 
@@ -62,26 +70,19 @@ internal fun SectionTabs(items: List<Int>, selected: Int, select: (Int) -> Unit)
 internal fun SettingsPage(
     ui: UiState, vm: PeerDeskViewModel, account: AccountModel, tab: SettingsTab, select: (SettingsTab) -> Unit,
 ) {
-    Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 660.dp).fillMaxSize()
-        .padding(horizontal = 18.dp)) {
+    Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 640.dp).fillMaxSize()
+        .padding(horizontal = 16.dp)) {
         Text(stringResource(R.string.tab_settings), Modifier.padding(top = 20.dp, bottom = 10.dp),
             style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
         SectionTabs(SettingsTab.entries.map { it.label }, tab.ordinal) { select(SettingsTab.entries[it]) }
         key(tab) {
             Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-                .padding(vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                .padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 when (tab) {
                     SettingsTab.General -> {
                         AccountCard(account)
                         PreferenceCard(R.string.mobile_appearance) {
-                            val labels = listOf(R.string.mobile_auto, R.string.mobile_light, R.string.mobile_dark)
-                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Appearance.entries.forEachIndexed { index, mode ->
-                                    FilterChip(ui.appearance == mode, { vm.theme(mode) },
-                                        { Text(stringResource(labels[index])) })
-                                }
-                            }
+                            AppearanceSelector(ui.appearance, vm::theme)
                         }
                     }
                     SettingsTab.Phone -> {
@@ -93,7 +94,7 @@ internal fun SettingsPage(
                     }
                     SettingsTab.Network -> PreferenceCard(R.string.mobile_server_title) {
                         OutlinedTextField(ui.server, vm::setServer, Modifier.fillMaxWidth(), singleLine = true,
-                            shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            shape = RoundedCornerShape(8.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                             leadingIcon = { Icon(painterResource(R.drawable.ic_server), null, Modifier.size(20.dp)) },
                             label = { Text(stringResource(R.string.connect_server)) },
                             placeholder = { Text(stringResource(R.string.connect_server_hint)) })
@@ -111,9 +112,56 @@ internal fun SettingsPage(
 }
 
 @Composable
+private fun AppearanceSelector(current: Appearance, change: (Appearance) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val large = LocalDensity.current.fontScale > 1.3f
+    val labels = listOf(R.string.mobile_auto, R.string.mobile_light, R.string.mobile_dark)
+    FlowRow(Modifier.fillMaxWidth().selectableGroup(), maxItemsInEachRow = if (large) 1 else 3,
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Appearance.entries.forEachIndexed { index, mode ->
+            val active = mode == current
+            val shape = RoundedCornerShape(8.dp)
+            Column(Modifier.weight(1f).clip(shape)
+                .background(if (active) colors.primaryContainer else colors.surface)
+                .border(if (active) 2.dp else 1.dp, if (active) colors.primary else colors.outlineVariant, shape)
+                .selectable(active, role = Role.RadioButton) { change(mode) }
+                .heightIn(min = 48.dp).padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                if (!large) {
+                    AppearancePreview(mode)
+                    Spacer(Modifier.height(8.dp))
+                }
+                Text(stringResource(labels[index]), style = MaterialTheme.typography.labelLarge,
+                    color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
+            }
+        }
+    }
+}
+
+/** 预览沿用真实主题色。跟随系统同时展示明暗两种模式。 */
+@Composable
+private fun AppearancePreview(mode: Appearance) {
+    Canvas(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(4.dp))) {
+        val w = size.width
+        val h = size.height
+        val split = when (mode) { Appearance.System -> w / 2; Appearance.Light -> w; Appearance.Dark -> 0f }
+        for ((i, palette) in listOf(PeerDeskLightColors, PeerDeskDarkColors).withIndex()) {
+            clipRect(if (i == 0) 0f else split, 0f, if (i == 0) split else w, h) {
+                drawRect(palette.background)
+                drawRect(palette.surface, size = Size(w, h * .25f))
+                drawRect(palette.primary, Offset(w * .1f, h * .24f), Size(w * .35f, h * .06f))
+                drawRect(palette.onSurfaceVariant, Offset(w * .1f, h * .48f), Size(w * .8f, h * .06f))
+                drawRect(palette.outline, Offset(w * .1f, h * .68f), Size(w * .54f, h * .06f))
+            }
+        }
+    }
+}
+
+@Composable
 private fun PreferenceCard(title: Int, body: @Composable ColumnScope.() -> Unit) {
-    Surface(shape = RoundedCornerShape(18.dp), border = thinBorder()) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Surface(shape = RoundedCornerShape(12.dp), border = thinBorder()) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             body()
         }
@@ -129,8 +177,8 @@ private fun SavedPasswords(vm: PeerDeskViewModel) {
     var confirm by remember { mutableStateOf(false) }
     var count by remember { mutableIntStateOf(vm.savedCount()) }
     PreferenceCard(R.string.mobile_credentials) {
-        Hint(stringResource(R.string.mobile_credential_count, count))
-        OutlinedButton({ confirm = true }, enabled = count > 0, shape = RoundedCornerShape(12.dp)) {
+        Hint(pluralStringResource(R.plurals.mobile_credential_count, count, count))
+        OutlinedButton({ confirm = true }, enabled = count > 0, shape = RoundedCornerShape(8.dp)) {
             Icon(painterResource(R.drawable.ic_privacy_lock), null, Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.mobile_clear_credentials))
@@ -158,9 +206,9 @@ private fun AboutApp(vm: PeerDeskViewModel) {
     fun open(url: String) {
         browserFailed = !vm.openPublicPage { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
     }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), border = thinBorder()) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), border = thinBorder()) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(52.dp))
                 Column {
                     Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge,
@@ -198,7 +246,7 @@ private fun AboutApp(vm: PeerDeskViewModel) {
                     val known = status as? UpdateResult.Newer
                     Hint(if (known == null) stringResource(R.string.mobile_release_unknown)
                         else stringResource(R.string.mobile_release_available, known.version))
-                    Button({ open(STABLE_RELEASE_PAGE) }, shape = RoundedCornerShape(12.dp)) {
+                    Button({ open(STABLE_RELEASE_PAGE) }, shape = RoundedCornerShape(8.dp)) {
                         Text(stringResource(if (known == null) R.string.mobile_release_view else R.string.mobile_release_get))
                     }
                 }

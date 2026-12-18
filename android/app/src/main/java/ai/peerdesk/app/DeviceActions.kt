@@ -2,7 +2,8 @@ package ai.peerdesk.app
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -45,28 +47,49 @@ internal fun DeviceActions(
     primary: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(12.dp)
-    val outline = BorderStroke(1.dp, colors.outline.copy(alpha = 0.32f))
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically) {
+    val shape = RoundedCornerShape(8.dp)
+    val height = if (primary) 52.dp else 48.dp
+    @Composable fun control(modifier: Modifier) {
         val desktop = DeviceAction.Control
-        val caption = stringResource(desktop.title)
         Button(
             onClick = { onAction(desktop) }, enabled = canConnect, shape = shape,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-            modifier = Modifier.weight(1f).heightIn(min = if (primary) 52.dp else 48.dp),
-            colors = if (primary) ButtonDefaults.buttonColors() else ButtonDefaults.buttonColors(
-                containerColor = colors.primary.copy(alpha = 0.09f), contentColor = colors.primary,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp),
+            modifier = modifier.heightIn(min = height),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (primary) colors.primary else colors.primaryContainer,
+                contentColor = if (primary) colors.onPrimary else colors.onPrimaryContainer,
+                disabledContainerColor = colors.surfaceVariant, disabledContentColor = colors.onSurfaceVariant,
             ),
         ) {
-            Icon(painterResource(desktop.icon), null, Modifier.size(19.dp))
-            Text(caption, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Icon(painterResource(desktop.icon), null, Modifier.size(20.dp))
+            Text(stringResource(desktop.title), Modifier.padding(start = 8.dp),
+                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
         }
+    }
+    @Composable fun RowScope.tools(wide: Boolean) {
         for (action in listOf(DeviceAction.Terminal, DeviceAction.Files)) {
-            OutlinedIconButton({ onAction(action) }, Modifier.size(if (primary) 52.dp else 48.dp),
-                enabled = canUseTools, shape = shape, border = outline) {
-                Icon(painterResource(action.icon), stringResource(action.title), Modifier.size(21.dp))
+            OutlinedIconButton({ onAction(action) },
+                if (wide) Modifier.weight(1f).height(height) else Modifier.size(height),
+                enabled = canUseTools, shape = shape,
+                border = BorderStroke(1.dp, if (canUseTools) colors.outline else colors.outlineVariant),
+                colors = IconButtonDefaults.outlinedIconButtonColors(
+                    contentColor = colors.onSurface, disabledContentColor = colors.onSurfaceVariant),
+            ) {
+                Icon(painterResource(action.icon), stringResource(action.title), Modifier.size(22.dp))
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (maxWidth < 280.dp || LocalDensity.current.fontScale > 1.2f) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                control(Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { tools(true) }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                control(Modifier.weight(1f))
+                tools(false)
             }
         }
     }
@@ -87,11 +110,10 @@ internal fun DeviceBadge(os: PeerOs, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val tint = when (os) {
         PeerOs.MacOs -> colors.onSurface
-        PeerOs.Linux -> if (colors.background.red < .5f) androidx.compose.ui.graphics.Color(0xFFF6BB63)
-            else androidx.compose.ui.graphics.Color(0xFF965312)
+        PeerOs.Linux -> colors.tertiary
         PeerOs.Windows, PeerOs.Unknown -> colors.primary
     }
-    Box(modifier.size(42.dp).background(tint.copy(alpha = .09f), RoundedCornerShape(13.dp)),
+    Box(modifier.size(40.dp).background(tint.copy(alpha = .09f), RoundedCornerShape(10.dp)),
         contentAlignment = Alignment.Center) {
         Icon(painterResource(if (os == PeerOs.Windows) R.drawable.ic_windows_outline else R.drawable.ic_desktop),
             null, Modifier.size(23.dp), tint = tint)
@@ -118,28 +140,42 @@ internal fun RememberChoice(ui: UiState, vm: PeerDeskViewModel) {
 }
 
 @Composable
-internal fun DevicePasswordDialog(
+internal fun DevicePasswordPage(
     action: DeviceAction, ui: UiState, vm: PeerDeskViewModel, dismiss: () -> Unit, submit: () -> Unit,
 ) {
     val focus = remember { FocusRequester() }
     val valid = canStartConnection(ui.code, ui.password)
-    AlertDialog(onDismissRequest = dismiss,
-        properties = androidx.compose.ui.window.DialogProperties(
-            securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
-        title = { Text(stringResource(action.title)) }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(formatCode(ui.code), style = MaterialTheme.typography.titleMedium)
-            Text(ui.server.ifBlank { stringResource(R.string.connect_server_official) },
-                style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            OutlinedTextField(ui.password, vm::setPassword, Modifier.fillMaxWidth().focusRequester(focus),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { if (valid) submit() }),
-                singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                label = { Text(stringResource(R.string.connect_password)) })
-            RememberChoice(ui, vm)
+    Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 540.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(action.title), Modifier.weight(1f),
+                    style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                TextButton(dismiss) { Text(stringResource(R.string.session_cancel)) }
+            }
+            Surface(shape = RoundedCornerShape(12.dp), border = thinBorder()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        DeviceBadge(ui.recent.find { it.matches(ui.server, ui.code) }?.os ?: PeerOs.Unknown)
+                        Column {
+                            Text(formatCode(ui.code), style = MaterialTheme.typography.titleMedium)
+                            Text(ui.server.ifBlank { stringResource(R.string.connect_server_official) },
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    OutlinedTextField(ui.password, vm::setPassword, Modifier.fillMaxWidth().focusRequester(focus),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { if (valid) submit() }),
+                        shape = RoundedCornerShape(8.dp), singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        label = { Text(stringResource(R.string.connect_password)) })
+                    RememberChoice(ui, vm)
+                    Button(onClick = submit, enabled = valid, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(8.dp)) {
+                        Text(stringResource(R.string.connect_button))
+                    }
+                }
+            }
         }
-    }, confirmButton = {
-        Button(onClick = submit, enabled = valid) { Text(stringResource(R.string.connect_button)) }
-    }, dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.session_cancel)) } })
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    }
+    LaunchedEffect(focus) { focus.requestFocus() }
 }

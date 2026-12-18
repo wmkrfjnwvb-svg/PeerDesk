@@ -48,6 +48,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
@@ -68,8 +69,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-/** 设备码输入框的显示：纯数字显示成 3-3-3。 */
-private val CodeTransformation = VisualTransformation { text ->
+/** 设备码输入框的显示：纯数字每三位加一个空格。 */
+internal val CodeTransformation = VisualTransformation { text ->
     TransformedText(
         AnnotatedString(formatCode(text.text)),
         object : OffsetMapping {
@@ -98,10 +99,10 @@ fun ConnectScreen(
     ) {
         Column(
             Modifier
-                .widthIn(max = 540.dp)
+                .widthIn(max = 640.dp)
                 .fillMaxWidth()
                 .verticalScroll(scroll)
-                .padding(horizontal = 20.dp, vertical = 24.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(
@@ -159,33 +160,35 @@ fun ConnectScreen(
 }
 
 @Composable
-internal fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+internal fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
 
 @Composable
 private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean, passwordFocus: FocusRequester, onAction: (DeviceAction) -> Unit) {
     val focusManager = LocalFocusManager.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surface,
         border = thinBorder(),
     ) {
         Column(
-            modifier = Modifier.padding(20.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(stringResource(R.string.connect_title), Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null,
-                    modifier = Modifier.size(width = 86.dp, height = 64.dp))
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                if (LocalDensity.current.fontScale < 1.3f) {
+                    Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null,
+                        modifier = Modifier.size(width = 72.dp, height = 52.dp))
+                }
             }
             var editingCode by remember { mutableStateOf(false) }
             val incomplete = !editingCode && ui.code.length in 1..8
             OutlinedTextField(
                 value = ui.code,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(8.dp),
                 textStyle = MaterialTheme.typography.titleMedium.copy(letterSpacing = 1.5.sp),
                 onValueChange = vm::setCode,
                 label = { Text(stringResource(R.string.connect_code)) },
@@ -208,7 +211,7 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
             }
             OutlinedTextField(
                 value = ui.password,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(8.dp),
                 onValueChange = vm::setPassword,
                 label = { Text(stringResource(R.string.connect_password)) },
                 singleLine = true,
@@ -260,7 +263,7 @@ internal fun ConnectionOptions(ui: UiState, vm: PeerDeskViewModel) {
                 OutlinedTextField(
                     value = ui.server,
                     onValueChange = vm::setServer,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(8.dp),
                     label = { Text(stringResource(R.string.connect_server)) },
                     placeholder = { Text(stringResource(R.string.connect_server_hint)) },
                     supportingText = { Text(stringResource(R.string.connect_server_note)) },

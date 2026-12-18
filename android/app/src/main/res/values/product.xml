@@ -14,7 +14,10 @@
     <string name="device_pinned">Added to this phone</string>
     <string name="device_clear_search">Clear search</string>
     <string name="device_star_note">Tap the star on a device to add it here.</string>
-    <string name="device_sort_count">%1$d devices</string>
+    <plurals name="device_sort_count">
+        <item quantity="one">%1$d device</item>
+        <item quantity="other">%1$d devices</item>
+    </plurals>
     <string name="device_local_list">On this phone</string>
     <string name="mobile_settings_general">General</string>
     <string name="mobile_settings_device">This phone</string>
@@ -25,7 +28,10 @@
     <string name="mobile_light">Light</string>
     <string name="mobile_dark">Dark</string>
     <string name="mobile_credentials">Saved passwords</string>
-    <string name="mobile_credential_count">Saved on this phone for %1$d devices. Passwords never sync to your account.</string>
+    <plurals name="mobile_credential_count">
+        <item quantity="one">Saved on this phone for %1$d device. Passwords never sync to your account.</item>
+        <item quantity="other">Saved on this phone for %1$d devices. Passwords never sync to your account.</item>
+    </plurals>
     <string name="mobile_clear_credentials">Clear saved passwords</string>
     <string name="mobile_clear_confirm">You will need to enter a password the next time you connect to each device.</string>
     <string name="mobile_clear">Clear</string>

@@ -1,0 +1,175 @@
+package ai.peerdesk.app
+
+import android.content.Intent
+import androidx.compose.ui.test.*
+import androidx.lifecycle.Lifecycle
+import org.junit.Assert.assertEquals
+import androidx.lifecycle.ViewModelProvider
+import org.junit.Before
+import org.robolectric.Shadows.shadowOf
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/** 只操作隔离应用的本地设备簿。设备码为样例，不实际发起连接或账号请求。 */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w375dp-h812dp-port-xhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class ProductUiTest {
+    @get:Rule val app = createAndroidComposeRule<MainActivity>()
+
+    @Before fun isolateLocalBook() {
+        // 同一 Robolectric 进程内可能保留上一个用例的模拟数据。用正式删除路径同步内存和存储。
+        app.runOnIdle {
+            val book = ViewModelProvider(app.activity)[AccountModel::class.java]
+            book.local.forEach { book.editLocal(it, delete = true) }
+        }
+    }
+
+    private fun text(id: Int) = app.onNodeWithText(app.activity.getString(id))
+    private fun icon(id: Int, vararg args: Any) =
+        app.onNodeWithContentDescription(app.activity.getString(id, *args))
+
+    private fun ready() {
+        app.waitUntil(10_000) { app.onAllNodesWithText("PeerDesk").fetchSemanticsNodes().isNotEmpty() }
+        text(R.string.device_control).assertIsNotEnabled()
+    }
+
+    private fun addDevice(code: String = "123 456 789", name: String = "Studio") {
+        text(R.string.tab_devices).performClick()
+        text(R.string.book_add).performClick()
+        text(R.string.connect_code).performTextInput(code)
+        text(R.string.book_name).performTextInput(name)
+        text(R.string.book_save).assertIsEnabled().performClick()
+        app.onNodeWithText(name).assertIsDisplayed()
+    }
+
+    @Test fun deviceBookAcceptsFormattedCodesAndPromptsBeforeOpeningEachTool() {
+        ready()
+        addDevice()
+        icon(R.string.book_favorite, "Studio").performClick()
+        text(R.string.device_starred).performClick()
+        icon(R.string.book_unfavorite, "Studio").assertIsDisplayed()
+        app.saveUiShot("devices-favorites-en")
+        for (action in listOf(R.string.device_terminal, R.string.device_files, R.string.device_control)) {
+            icon(R.string.recent_more, "Studio").performClick()
+            app.onNode(hasText(app.activity.getString(action)) and hasAnyAncestor(isPopup())).performClick()
+            text(R.string.connect_password).assertIsDisplayed()
+            text(R.string.connect_button).assertIsNotEnabled()
+            app.onNodeWithText("123 456 789").assertIsDisplayed()
+            text(R.string.session_cancel).performClick()
+        }
+        text(R.string.book_search).performTextInput("XYZ")
+        text(R.string.device_empty_search).assertIsDisplayed()
+        icon(R.string.device_clear_search).performClick()
+        app.onNodeWithText("Studio").assertIsDisplayed()
+        icon(R.string.recent_more, "Studio").performClick()
+        text(R.string.book_delete).performClick()
+        app.onNode(hasText(app.activity.getString(R.string.book_delete)) and hasClickAction()).performClick()
+        app.onNodeWithText("Studio").assertDoesNotExist()
+    }
+
+    @Test fun returningToTheSameDevicePreservesInputAndSwitchingServerClearsIt() {
+        ready()
+        addDevice("987-654-321", "Office")
+        app.onNodeWithText("Office").performClick()
+        text(R.string.connect_password).performTextInput("test-only")
+        text(R.string.device_control).assertIsEnabled()
+        text(R.string.tab_devices).performClick()
+        app.onNodeWithText("Office").performClick()
+        text(R.string.device_control).assertIsEnabled()
+        text(R.string.tab_settings).performClick()
+        text(R.string.mobile_settings_network).performClick()
+        text(R.string.connect_server).performTextInput("test.invalid")
+        text(R.string.tab_connect).performClick()
+        text(R.string.device_control).assertIsNotEnabled()
+    }
+
+    @Test fun appearanceAndAboutRemainReachableOnSmallScreens() {
+        ready()
+        app.saveUiShot("home-light-en")
+        for (action in listOf(R.string.device_files, R.string.device_terminal)) {
+            icon(action).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        }
+        text(R.string.tab_settings).performClick()
+        text(R.string.account_login).assertIsDisplayed()
+        text(R.string.mobile_dark).performClick()
+        text(R.string.mobile_dark).assertIsSelected()
+        app.saveUiShot("settings-dark-en")
+        text(R.string.mobile_settings_about).performClick()
+        text(R.string.mobile_check).assertIsDisplayed()
+        text(R.string.mobile_website).assertIsDisplayed()
+        app.saveUiShot("about-dark-en")
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w360dp-h720dp-port-night-xhdpi")
+    fun chineseDarkModeHandlesDoubleSizedTextAndShortcuts() {
+        ready()
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            text(R.string.device_control).performScrollTo().assertIsDisplayed()
+            app.saveUiShot("home-dark-zh-large")
+            text(R.string.tab_devices).performClick()
+            text(R.string.book_add).assertIsDisplayed()
+            app.saveUiShot("devices-empty-dark-zh-large")
+            text(R.string.device_empty_title).assertIsDisplayed()
+            text(R.string.tab_settings).performClick()
+            text(R.string.mobile_settings_about).assertIsDisplayed().performClick()
+            text(R.string.mobile_check).performScrollTo().assertIsDisplayed()
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w812dp-h375dp-land-xhdpi")
+    fun landscapeHasRoomForSettingsAndNavigation() {
+        ready()
+        text(R.string.tab_settings).performClick()
+        text(R.string.mobile_settings_network).performClick()
+        text(R.string.connect_server).performScrollTo().assertIsDisplayed()
+        app.saveUiShot("settings-network-landscape")
+        text(R.string.tab_devices).performClick()
+        text(R.string.book_add).assertIsDisplayed()
+    }
+
+    @Test fun officialSiteRoundTripKeepsOnlyTheCurrentTemporaryPassword() {
+        ready()
+        text(R.string.connect_code).performTextInput("123 456 789")
+        text(R.string.connect_password).performTextInput("sample-only")
+        text(R.string.tab_settings).performClick()
+        text(R.string.mobile_settings_about).performClick()
+        text(R.string.mobile_website).performClick()
+        val intent = shadowOf(app.activity).nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, intent.action)
+        assertEquals(PRODUCT_SITE, intent.dataString)
+        val scenario = app.activityRule.scenario
+        scenario.moveToState(Lifecycle.State.CREATED)
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        text(R.string.tab_connect).performClick()
+        text(R.string.device_control).assertIsEnabled()
+        scenario.moveToState(Lifecycle.State.CREATED)
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        text(R.string.device_control).assertIsNotEnabled()
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w1024dp-h768dp-land-mdpi")
+    fun tabletShowsTheSameDeviceMenuWithoutOpeningADesktopSession() {
+        ready()
+        addDevice("321 654 987", "工作站")
+        icon(R.string.recent_more, "工作站").performClick()
+        for (action in DeviceAction.entries) {
+            app.onNode(hasText(app.activity.getString(action.title)) and hasAnyAncestor(isPopup()))
+                .assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        }
+        app.saveUiShot("device-menu-tablet-zh")
+    }
+}

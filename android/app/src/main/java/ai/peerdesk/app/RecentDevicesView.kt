@@ -32,13 +32,13 @@ internal fun RecentDevicesView(
                 }
             }
         }
-        Surface(shape = RoundedCornerShape(18.dp), border = thinBorder()) {
+        Surface(shape = RoundedCornerShape(12.dp), border = thinBorder()) {
             Column {
                 val shown = if (expanded) devices else devices.take(3)
                 shown.forEachIndexed { i, d ->
                     key(d.server, d.code) {
                         if (i > 0) HorizontalDivider(Modifier.padding(start = 68.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.17f))
+                            color = MaterialTheme.colorScheme.outlineVariant)
                         DeviceRow(d, onSelect, onRemove, onAction)
                     }
                 }

@@ -67,8 +67,8 @@
     <string name="details_show">Details</string>
     <string name="details_hide">Hide details</string>
     <string name="details_copy">Copy details</string>
-    <string name="session_reconnecting">Connection lost, reconnecting (attempt %1$d)</string>
-    <string name="session_reconnecting_why">Connection lost, reconnecting (attempt %1$d): %2$s</string>
+    <string name="session_reconnecting">Reconnecting (attempt\u00a0%1$d)…</string>
+    <string name="session_reconnecting_why">Reconnecting (attempt\u00a0%1$d) · %2$s</string>
 
     <!-- 失败、结束的原因：一句原因、一句办法。代号见 crates/net/src/reason.rs，文字和桌面端 reasons.rs 相同 -->
     <string name="reason_no_route_cause">Could not reach the other computer: no response, and no usable route.</string>

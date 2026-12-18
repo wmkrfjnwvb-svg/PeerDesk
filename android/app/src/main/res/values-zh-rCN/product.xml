@@ -14,7 +14,10 @@
     <string name="device_pinned">已添加到本机设备</string>
     <string name="device_clear_search">清空搜索</string>
     <string name="device_star_note">点击设备卡片的星标即可收藏。</string>
-    <string name="device_sort_count">%1$d 台</string>
+    <plurals name="device_sort_count">
+        <item quantity="one">%1$d 台</item>
+        <item quantity="other">%1$d 台</item>
+    </plurals>
     <string name="device_local_list">本机设备</string>
     <string name="mobile_settings_general">常规</string>
     <string name="mobile_settings_device">本机</string>
@@ -25,7 +28,10 @@
     <string name="mobile_light">浅色</string>
     <string name="mobile_dark">深色</string>
     <string name="mobile_credentials">已记住的密码</string>
-    <string name="mobile_credential_count">本机已为 %1$d 台设备保存密码，密码不会同步到账号。</string>
+    <plurals name="mobile_credential_count">
+        <item quantity="one">本机已为 %1$d 台设备保存密码，密码不会同步到账号。</item>
+        <item quantity="other">本机已为 %1$d 台设备保存密码，密码不会同步到账号。</item>
+    </plurals>
     <string name="mobile_clear_credentials">清除已记住的密码</string>
     <string name="mobile_clear_confirm">下次连接每台设备时都需重新输入密码。</string>
     <string name="mobile_clear">清除</string>
