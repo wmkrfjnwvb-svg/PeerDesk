@@ -88,6 +88,9 @@ fn with_shared<R>(
 /// # Errors
 /// 打不开剪贴板（原因给用户看）。
 pub fn read_clipboard_files() -> Result<Vec<std::path::PathBuf>, String> {
+    if is_virtual_file_list() || concealed() {
+        return Ok(Vec::new());
+    }
     let mut clip = arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))?;
     Ok(clip.get().file_list().unwrap_or_default())
 }

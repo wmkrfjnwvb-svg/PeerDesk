@@ -41,6 +41,7 @@ pub(super) struct Demand {
     next: u32,
     source: Option<Local>,
     remote: Option<(u32, u16)>,
+    published: Option<FileOffer>,
     pending: Option<Waiting>,
     requests: mpsc::Sender<Pull>,
     pub pulls: mpsc::Receiver<Pull>,
@@ -58,6 +59,7 @@ impl Demand {
             next: 0,
             source: None,
             remote: None,
+            published: None,
             pending: None,
             requests,
             pulls,
@@ -86,6 +88,9 @@ impl Demand {
         }
     }
     fn expire(&mut self) {
+        if let Some(offer) = self.published.take() {
+            offer.revoke();
+        }
         self.finish(Err("原复制内容已失效".into()));
         self.remote = None;
         if let Some(bulk) = self.bulk.take() {
@@ -131,7 +136,7 @@ impl Demand {
         create: impl FnOnce() -> std::io::Result<PathBuf>,
     ) -> Result<(), NetError> {
         let id = pull.id;
-        if self.remote.map(|p| p.0) != Some(id) || self.pending.is_some() {
+        if !pull.active() || self.remote.map(|p| p.0) != Some(id) || self.pending.is_some() {
             let _ = pull.reply.send(Err("这份复制已过期".into()));
             return Ok(());
         }
@@ -172,14 +177,16 @@ impl Demand {
                 }
                 self.changed(*seen, Vec::new(), sender)?;
                 let offer = FileOffer::new(id, count, self.requests.clone());
+                let native = offer.clone();
                 match blocking(&self.clipboard, move |c| {
-                    c.publish(offer).map(|()| c.change_count())
+                    native.publish(|item| c.publish(item).map(|()| c.change_count()))
                 })
                 .await?
                 {
                     Ok(version) => {
                         *seen = version;
                         self.remote = Some((id, count));
+                        self.published = Some(offer);
                     }
                     Err(e) => {
                         crate::note!(warn, "文件剪贴板格式登记失败：{e}");

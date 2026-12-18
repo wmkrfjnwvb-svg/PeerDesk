@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use peerdesk_net::clipsync::FileOffer;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, SetLastError, HANDLE, HINSTANCE, HWND, LPARAM, WIN32_ERROR, WPARAM,
 };
@@ -180,7 +180,20 @@ fn register_clipboard(hwnd: HWND) -> Result<(), String> {
     // SAFETY: hwnd is a valid owner window on this thread.
     unsafe { OpenClipboard(Some(hwnd)) }.map_err(|error| format!("OpenClipboard 失败：{error}"))?;
     // SAFETY: OpenClipboard succeeded immediately above on this thread.
-    let registration = unsafe { EmptyClipboard().and_then(|()| set_delayed_data(CF_HDROP_VALUE)) };
+    let registration = unsafe {
+        // 系统剪贴板历史和云同步不应为了收录本机暂存路径触发 WM_RENDERFORMAT。
+        // 控制格式直接写入。仅 CF_HDROP 延迟渲染，读取标记本身不会下载。
+        EmptyClipboard().and_then(|()| {
+            use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+            let private =
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+            if private == 0 {
+                return Err(windows::core::Error::from_thread());
+            }
+            put_data(private, 1u32.to_le_bytes().to_vec())?;
+            set_delayed_data(CF_HDROP_VALUE)
+        })
+    };
     // Always release clipboard lock even if EmptyClipboard or delayed registration fails.
     // SAFETY: this closes the clipboard opened above.
     let close_result = unsafe { CloseClipboard() };
@@ -251,13 +264,18 @@ unsafe extern "system" fn window_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     match message {
         WM_RENDERFORMAT if wparam.0 == CF_HDROP_VALUE as usize => {
+            // 跨线程取数期间不持有 RefCell 借用，且在取数前后核对原生所有者。
+            let current = || owns_clipboard() && OWNER.load(Ordering::Acquire) == hwnd.0 as usize;
             let paths = CURRENT_OFFER
-                .with(|cell| cell.borrow().as_ref().and_then(|offer| offer.fetch().ok()));
+                .with(|cell| cell.borrow().clone())
+                .filter(|_| current())
+                .and_then(|offer| offer.fetch().ok())
+                .filter(|_| current());
             if let Some(paths) = paths {
                 if let Ok(bytes) = hdrop_bytes(&paths) {
                     // SAFETY: this handler is called in response to WM_RENDERFORMAT.
                     // Per Microsoft documentation, do not open the clipboard here.
-                    let _ = unsafe { put_rendered_data(bytes) };
+                    let _ = unsafe { put_data(CF_HDROP_VALUE, bytes) };
                 }
             }
             windows::Win32::Foundation::LRESULT(0)
@@ -278,7 +296,7 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-unsafe fn put_rendered_data(bytes: Vec<u8>) -> windows::core::Result<()> {
+unsafe fn put_data(format: u32, bytes: Vec<u8>) -> windows::core::Result<()> {
     let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }?;
     let target = unsafe { GlobalLock(memory) };
     if target.is_null() {
@@ -302,7 +320,7 @@ unsafe fn put_rendered_data(bytes: Vec<u8>) -> windows::core::Result<()> {
     }
     // SAFETY: WM_RENDERFORMAT grants the owner permission to set the data
     // directly; the clipboard takes ownership only when this call succeeds.
-    let result = unsafe { SetClipboardData(CF_HDROP_VALUE, HANDLE(memory.0)) };
+    let result = unsafe { SetClipboardData(format, HANDLE(memory.0)) };
     if result.is_invalid() {
         let _ = unsafe { windows::Win32::Foundation::GlobalFree(Some(memory)) };
         Err(windows::core::Error::from_thread())

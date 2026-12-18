@@ -142,7 +142,18 @@ fn respond(
         conn.change_property8(PropMode::REPLACE, r.requestor, property, a.KDE, b"0")?
             .check()?;
     } else if r.target == a.URI || r.target == a.GNOME {
-        let uris = fetch()?.iter().map(|p| uri(p)).collect::<Vec<_>>();
+        // SelectionClear 可能还在事件队列里。换所有者后既不能启动下载也不能发旧路径。
+        let current = || -> Result<bool, Failure> {
+            Ok(conn.get_selection_owner(a.CLIPBOARD)?.reply()?.owner == r.owner)
+        };
+        if !current()? {
+            return Ok(NONE);
+        }
+        let paths = fetch()?;
+        if !current()? {
+            return Ok(NONE);
+        }
+        let uris = paths.iter().map(|p| uri(p)).collect::<Vec<_>>();
         let text = if r.target == a.GNOME {
             format!("copy\n{}", uris.join("\n"))
         } else {

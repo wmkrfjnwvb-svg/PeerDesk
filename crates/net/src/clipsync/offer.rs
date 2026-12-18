@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -98,11 +98,36 @@ impl Drop for Destination {
     }
 }
 
+#[derive(Debug, Default)]
+enum Phase {
+    #[default]
+    New,
+    Publishing(std::thread::ThreadId),
+    Ready,
+    Withdrawn,
+}
+
+#[derive(Debug, Default)]
+struct Generation(Mutex<Phase>);
+
+impl Generation {
+    fn phase(&self) -> std::sync::MutexGuard<'_, Phase> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Pull {
     pub id: u32,
     pub activity: Arc<Activity>,
+    generation: Arc<Generation>,
     pub reply: std::sync::mpsc::SyncSender<Files>,
+}
+
+impl Pull {
+    pub(super) fn active(&self) -> bool {
+        matches!(*self.generation.phase(), Phase::Ready)
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +140,7 @@ impl Pull {
             Self {
                 id,
                 activity,
+                generation: Arc::new(Generation(Mutex::new(Phase::Ready))),
                 reply,
             },
             answer,
@@ -128,7 +154,8 @@ pub struct FileOffer {
     id: u32,
     count: usize,
     requests: mpsc::Sender<Pull>,
-    cache: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    generation: Arc<Generation>,
+    cache: Arc<OnceLock<Files>>,
 }
 
 impl FileOffer {
@@ -137,6 +164,7 @@ impl FileOffer {
             id,
             count: usize::from(count),
             requests,
+            generation: Arc::default(),
             cache: Arc::default(),
         }
     }
@@ -147,17 +175,61 @@ impl FileOffer {
         self.count
     }
 
-    /// 在系统提供器线程处理真实的文件读取。拒绝在 UI 线程和 QUIC 运行时中轮询。
-    pub fn fetch(&self) -> Files {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(paths) = cache.as_ref() {
-            return Ok(paths.clone());
+    // 登记过程中，同线程同步索取会死锁。其他线程可能已经收到系统通知并立即粘贴，
+    // 可以提交请求，但会话要在登记成功后才处理该请求。线程号不跨越会话或世代。
+    pub(super) fn publish(
+        &self,
+        register: impl FnOnce(Self) -> Result<u64, String>,
+    ) -> Result<u64, String> {
+        *self.generation.phase() = Phase::Publishing(std::thread::current().id());
+        let result = register(self.clone());
+        // 必须在原生调用返回的线程上提交。等待异步任务恢复时，这个线程可能已被
+        // 线程池复用来执行用户的第一次粘贴，不能继续把它视为重入的格式查询。
+        *self.generation.phase() = if result.is_ok() {
+            Phase::Ready
+        } else {
+            Phase::Withdrawn
+        };
+        result
+    }
+
+    pub(super) fn revoke(&self) {
+        *self.generation.phase() = Phase::Withdrawn;
+    }
+
+    /// 系统提供器仍属于本会话、本代清单，并且不处于登记的同步回调内。
+    #[must_use]
+    pub fn current(&self) -> bool {
+        if self.requests.is_closed() {
+            return false;
         }
+        match *self.generation.phase() {
+            Phase::Ready => true,
+            Phase::Publishing(thread) => thread != std::thread::current().id(),
+            Phase::New | Phase::Withdrawn => false,
+        }
+    }
+
+    /// 系统实际请求文件数据时调用。同一批各项并发请求只取一次，失败后重新复制才能重试。
+    pub fn fetch(&self) -> Files {
+        let valid = || {
+            self.current()
+                .then_some(())
+                .ok_or_else(|| "文件复制已失效，请重新复制".to_owned())
+        };
+        valid()?;
+        let files = self.cache.get_or_init(|| self.receive()).clone();
+        valid()?;
+        files
+    }
+
+    fn receive(&self) -> Files {
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         let activity = Arc::new(Activity::new(Instant::now()));
         self.requests
             .try_send(Pull {
                 id: self.id,
+                generation: self.generation.clone(),
                 reply,
                 activity: Arc::clone(&activity),
             })
@@ -166,7 +238,6 @@ impl FileOffer {
         if files.len() != self.count {
             return Err("粘贴文件数量与清单不符".into());
         }
-        *cache = Some(files.clone());
         Ok(files)
     }
 }
@@ -179,29 +250,103 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let offer = FileOffer::new(7, 2, tx);
         assert_eq!(offer.count(), 2);
+        assert!(offer.fetch().is_err());
+        offer.publish(|_| Ok(1)).unwrap();
         assert!(rx.try_recv().is_err());
         let worker = std::thread::spawn(move || {
             let pull = rx.blocking_recv().unwrap();
             assert_eq!(pull.id, 7);
             pull.reply.send(Ok(vec!["a".into(), "b".into()])).unwrap();
+            rx
         });
         let first = offer.fetch().unwrap();
-        worker.join().unwrap();
+        let mut rx = worker.join().unwrap();
         assert_eq!(offer.clone().fetch().unwrap(), first);
+        offer.revoke();
+        assert!(offer.fetch().is_err());
+        assert!(rx.try_recv().is_err());
     }
     #[test]
-    fn cancelled_incomplete_and_disconnected_offers_are_not_cached() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let offer = FileOffer::new(1, 2, tx);
-        let worker = std::thread::spawn(move || {
-            for response in [Err("取消".into()), Ok(vec!["a".into()])] {
-                rx.blocking_recv().unwrap().reply.send(response).unwrap();
+    fn repeated_requests_never_restart_cancelled_or_incomplete_transfers() {
+        for answer in [Err("取消".to_owned()), Ok(vec![PathBuf::from("a")])] {
+            let (tx, mut rx) = mpsc::channel(2);
+            let offer = FileOffer::new(1, 2, tx);
+            offer.publish(|_| Ok(1)).unwrap();
+            let mut readers = Vec::new();
+            for _ in 0..4 {
+                let reader = offer.clone();
+                readers.push(std::thread::spawn(move || reader.fetch()));
             }
-        });
-        assert!(offer.fetch().is_err());
-        assert!(offer.fetch().is_err());
-        worker.join().unwrap();
-        assert!(offer.fetch().is_err());
+            let first = rx.blocking_recv().unwrap();
+            first.reply.send(answer).unwrap();
+            for t in readers {
+                assert!(t.join().unwrap().is_err());
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(offer.fetch().is_err());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn synchronous_probe_cannot_fetch_but_immediate_paste_waits_for_publish_commit() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let offer = FileOffer::new(1, 1, tx);
+        let mut queued = None;
+        offer
+            .publish(|native| {
+                assert!(native.fetch().is_err());
+                assert!(rx.try_recv().is_err());
+                let worker = std::thread::spawn(move || native.fetch());
+                let request = rx.blocking_recv().unwrap();
+                assert!(!request.active());
+                queued = Some((request, worker));
+                Ok(1)
+            })
+            .unwrap();
+        let (request, worker) = queued.unwrap();
+        assert!(request.active());
+        request.reply.send(Ok(vec!["one".into()])).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), [PathBuf::from("one")]);
+        offer.revoke();
+        assert!(!request.active());
+    }
+
+    #[test]
+    fn publish_ends_before_the_same_worker_can_be_reused_for_paste() {
+        for ok in [true, false] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let offer = FileOffer::new(8, 1, tx);
+            let result = offer.publish(|native| {
+                assert!(!native.current());
+                if ok {
+                    Ok(1)
+                } else {
+                    Err("拒绝登记".into())
+                }
+            });
+            assert_eq!(result.is_ok(), ok);
+            assert_eq!(offer.current(), ok);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn replacing_during_download_does_not_publish_the_old_result() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let offer = FileOffer::new(1, 1, tx);
+        offer.publish(|_| Ok(1)).unwrap();
+        let consumer = offer.clone();
+        let worker = std::thread::spawn(move || consumer.fetch());
+        let pull = rx.blocking_recv().unwrap();
+        offer.revoke();
+        pull.reply.send(Ok(vec!["old".into()])).unwrap();
+        assert!(worker.join().unwrap().is_err());
+        let next = FileOffer::new(1, 1, offer.requests.clone());
+        next.publish(|_| Ok(2)).unwrap();
+        drop(rx);
+        assert!(!next.current());
+        assert!(next.fetch().is_err());
     }
 }
 

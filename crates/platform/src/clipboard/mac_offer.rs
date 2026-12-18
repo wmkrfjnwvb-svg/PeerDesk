@@ -58,6 +58,9 @@ define_class!(
                 return;
             }
             let ivars = self.ivars();
+            if !ivars.state.offer.current() {
+                return;
+            }
             let current = || {
                 pasteboard.map_or_else(
                     || NSPasteboard::generalPasteboard().changeCount(),
@@ -71,6 +74,9 @@ define_class!(
             else {
                 return;
             };
+            if !ivars.state.offer.current() {
+                return;
+            }
             let Some(url) = file_url_string(path) else {
                 return;
             };

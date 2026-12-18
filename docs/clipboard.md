@@ -13,12 +13,19 @@
 5. 接收端先写入随机暂存目录，确认顶层项数后交给系统。重复读取使用同一批成功结果。写入失败、取消或会话消失不会冒充成功。回执确认暂存完成，最终粘贴位置和应用自身的复制结果由本机系统决定。
 6. 控制端对 2 MiB 起的小文件包和所有走文件管理的请求显示进度、速度、预计时间、可展开的文件列表和取消。文本和 PNG 仍走原来的主动同步，限额分别为 4 和 16 MiB。
 
+## 跨平台的职责边界
+
+- 参照 [MS-RDPECLIP](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/) 的格式公布和数据请求分离方式。协议层处理协商、权限、版本和撤回，文件层处理校验、进度、取消和暂存。系统适配器只公布格式并在需要数据时索取本地路径。没有引入全局按键拦截，也不要求两端使用同一操作系统。
+- 每一代清单由 `FileOffer` 管理。同代的并发请求、多个文件和重复读取共用一次结果，失败或取消后需要重新复制。撤回、断开、下载中换剪贴板均不能再交出旧路径。系统已经交给其他应用的副本无法撤回。
+- 登记中的同步查询不能阻塞登记本身。其他线程收到系统通知后可以立即排队，只有登记成功才会取文件。原生调用返回时须先提交结果再释放工作线程，否则线程池复用该线程执行第一次粘贴时会被误认为重入。跨平台回归见 `clipsync::offer` 和 `paused_view_rejects_late_file_offers_writes_and_progress`。
+- [Windows 虚拟文件](https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cfstr_filecontents) 和 [Apple 文件承诺](https://developer.apple.com/documentation/appkit/nsfilepromiseprovider) 适合支持逐文件取流的目标。本版保留可直接交给 Explorer、Finder 和文件管理器的本地路径，整批取数后一次交付。普通系统 provider 不能鉴别消费者是否源自用户操作。
+
 ## 平台约束
 
-- Windows 使用 [WM_RENDERFORMAT 延迟渲染](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-operations#delayed-rendering) 和 CF_HDROP。登记后 [剪贴板序号](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber) 可能直到实际渲染才递增，用所有者窗口识别本进程。
+- Windows 使用 [WM_RENDERFORMAT 延迟渲染](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-operations#delayed-rendering) 和 CF_HDROP。远端清单附带 ExcludeClipboardContentFromMonitorProcessing，历史排除标记本身可直接读取。登记后 [剪贴板序号](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber) 可能直到实际渲染才递增，用所有者窗口识别本进程。
 - macOS 用 [NSPasteboardItemDataProvider](https://developer.apple.com/documentation/appkit/nspasteboarditemdataprovider) 提供每个顶层项目的文件 URL。远端清单用 [CurrentHostOnly](https://developer.apple.com/documentation/appkit/nspasteboard/contentsoptions/currenthostonly) 限制在当前 Mac，每项带 [ConcealedType](https://nspasteboard.org/) 供本机剪贴板历史和其他会话跳过。系统登记返回前的索取不启动下载。读取前和下载后都核对剪贴板版本。
 - Mac 收到清单时只登记格式。历史工具若无视隐私标记、主动索取文件 URL，系统提供器仍会收到与 Finder 粘贴相同的回调，可能提前启动传输。快捷键和菜单粘贴都保留，无需监听全局键盘。
-- Linux X11 提供 text/uri-list 和 x-special/gnome-copied-files。这里没有覆盖纯 Wayland。
+- Linux [X11 selection](https://www.x.org/releases/current/doc/xorg-docs/icccm/icccm.html#Selections) 取数前后复核所有者，提供 text/uri-list 和 x-special/gnome-copied-files。这里没有覆盖纯 Wayland。
 - 系统提供器有同步等待窗口，特别慢的传输可能超过应用等待时间。成功暂存的文件必须在系统继续引用时可用。不要在回执时删除。
 - 系统标记为敏感的剪贴板不对外同步。诊断不记录剪贴板内容。
 
