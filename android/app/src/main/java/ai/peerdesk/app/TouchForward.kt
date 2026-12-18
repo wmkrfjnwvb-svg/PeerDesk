@@ -42,10 +42,10 @@ fun touchOps(
 /** 设备码输入：只留数字，最多 9 位。 */
 fun sanitizeCode(input: String): String = input.filter { it in '0'..'9' }.take(9)
 
-/** 9 位设备码显示成 3-3-3（不足 9 位时显示已输入的部分）。 */
-fun formatCode(digits: String): String = digits.chunked(3).joinToString("-")
+/** 9 位设备码显示成 三位一组（不足 9 位时显示已输入的部分）。 */
+fun formatCode(digits: String): String = digits.chunked(3).joinToString(" ")
 
-/** 设备码显示成 3-3-3：输入框里存纯数字，显示加横线，光标位置按这个换算。 */
+/** 设备码显示成 三位一组：输入框里存纯数字，显示加空格，光标位置按这个换算。 */
 fun codeDisplayOffset(original: Int): Int = if (original <= 0) 0 else original + (original - 1) / 3
 
 fun codeOriginalOffset(transformed: Int): Int = if (transformed <= 0) 0 else transformed - transformed / 4

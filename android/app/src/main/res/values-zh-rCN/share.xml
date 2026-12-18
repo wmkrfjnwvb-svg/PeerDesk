@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="share_title">允许他人协助这台手机</string>
-    <string name="share_intro">电脑或另一台手机可通过一次性密码连接。</string>
+    <string name="share_title">共享手机屏幕</string>
+    <string name="share_intro">电脑或另一台手机可凭一次性密码连接。默认仅观看，你可以单独允许操作。</string>
     <string name="share_start">发起协助</string>
     <string name="share_stop">停止共享</string>
     <string name="share_cancel">取消</string>
@@ -15,7 +15,8 @@
     <string name="share_input_description">仅在你主动发起并允许控制的协助期间，允许对方点按、滑动、返回和输入文字。服务会检查当前窗口和输入框以避开受保护的控件，不保存无障碍事件。可随时在这里关闭。</string>
     <string name="share_notify_needed">请允许 PeerDesk 发送通知，便于随时停止共享。</string>
     <string name="share_notify_settings">打开通知设置</string>
-    <string name="share_continue">继续</string>
+    <string name="share_continue">申请屏幕共享</string>
+    <string name="share_notify_request">申请通知权限</string>
     <string name="share_screen_declined">已取消屏幕共享，未向对方共享画面。</string>
     <string name="share_starting">正在准备共享屏幕…</string>
     <string name="share_waiting">等待对方连接</string>

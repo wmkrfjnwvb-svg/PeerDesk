@@ -13,6 +13,7 @@ import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
@@ -20,10 +21,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -110,6 +116,9 @@ internal fun HostCard(server: String) {
             confirm = false
         }
     }
+    fun openNotifications() {
+        openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+    }
     fun stop() {
         details = false
         ShareService.end(context)
@@ -126,61 +135,74 @@ internal fun HostCard(server: String) {
         },
         showCode = { details = true },
         stop = ::stop,
+        pending = request != null,
+        failure = failure,
+        onNotifications = ::openNotifications,
     )
-    if (!state.active) {
-        failure?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-        if (failure == R.string.share_notify_needed) {
-            TextButton({
-                openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-            }) { Text(stringResource(R.string.share_notify_settings)) }
-        }
-    }
     if (confirm && !state.active) {
         val step = consentStep(input, inputReady, grants.requestNotify, grants.notify)
         AlertDialog(
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(16.dp),
             onDismissRequest = { confirm = false },
             title = { Text(stringResource(R.string.share_confirm)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(stringResource(R.string.share_disclosure))
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .toggleable(input, role = Role.Checkbox) { input = it },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(input, onCheckedChange = null)
-                        Spacer(Modifier.width(10.dp))
-                        Text(stringResource(R.string.share_allow), style = MaterialTheme.typography.titleSmall)
+                    val choice = RoundedCornerShape(12.dp)
+                    val colors = MaterialTheme.colorScheme
+                    Surface(shape = choice, color = if (input) colors.primaryContainer else colors.background) {
+                        Row(
+                            Modifier.fillMaxWidth().clip(choice)
+                                .toggleable(input, role = Role.Checkbox) { input = it }
+                                .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Checkbox(input, onCheckedChange = null)
+                            Text(stringResource(R.string.share_allow), style = MaterialTheme.typography.titleSmall)
+                        }
                     }
                     if (input) Text(stringResource(R.string.share_access_notice))
-                    if (step == HostConsent.InputSettings) Text(stringResource(R.string.share_access_needed))
-                    if (!grants.notify) Text(stringResource(R.string.share_notify_needed))
+                    val hint = when (step) {
+                        HostConsent.InputSettings -> R.string.share_access_needed
+                        HostConsent.NotifySettings, HostConsent.NotifyPermission -> R.string.share_notify_needed
+                        HostConsent.ScreenCapture -> null
+                    }
+                    if (hint != null) Text(
+                        stringResource(hint),
+                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = colors.onSurface, style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
             },
             dismissButton = { TextButton({ confirm = false }) { Text(stringResource(R.string.share_cancel)) } },
             confirmButton = {
-                Button({
-                    when (step) {
-                        HostConsent.InputSettings -> openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                        HostConsent.NotifySettings -> openSettings(
-                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                        )
-                        HostConsent.NotifyPermission, HostConsent.ScreenCapture -> {
-                            request = ShareRequest(server.trim(), input, step)
-                            confirm = false
-                            if (step == HostConsent.NotifyPermission && Build.VERSION.SDK_INT >= 33) {
-                                runCatching { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }.onFailure {
-                                    request = null
-                                    failure = R.string.share_notify_needed
-                                }
-                            } else requestCapture()
+                Button(
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = {
+                        when (step) {
+                            HostConsent.InputSettings -> openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            HostConsent.NotifySettings -> openNotifications()
+                            HostConsent.NotifyPermission, HostConsent.ScreenCapture -> {
+                                request = ShareRequest(server.trim(), input, step)
+                                confirm = false
+                                if (step == HostConsent.NotifyPermission && Build.VERSION.SDK_INT >= 33) {
+                                    runCatching { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }.onFailure {
+                                        request = null
+                                        failure = R.string.share_notify_needed
+                                    }
+                                } else requestCapture()
+                            }
                         }
-                    }
-                }) {
+                    },
+                ) {
                     Text(stringResource(when (step) {
                         HostConsent.InputSettings -> R.string.share_access_settings
                         HostConsent.NotifySettings -> R.string.share_notify_settings
-                        else -> R.string.share_continue
+                        HostConsent.NotifyPermission -> R.string.share_notify_request
+                        HostConsent.ScreenCapture -> R.string.share_continue
                     }))
                 }
             },
@@ -189,51 +211,90 @@ internal fun HostCard(server: String) {
     if (details && state.phase == HostPhase.Waiting) {
         AlertDialog(
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(16.dp),
             onDismissRequest = { details = false },
             title = { Text(stringResource(R.string.share_waiting)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(R.string.share_id))
-                    Text(state.code, style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
+                    Text(formatCode(state.code), style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
                     Text(stringResource(R.string.share_password))
                     Text(state.password, style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
                     Text(stringResource(R.string.share_hint))
                 }
             },
-            confirmButton = { Button({ details = false }) { Text(stringResource(R.string.share_hide)) } },
+            confirmButton = {
+                Button({ details = false }, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) {
+                    Text(stringResource(R.string.share_hide))
+                }
+            },
             dismissButton = { TextButton(::stop) { Text(stringResource(R.string.share_stop)) } },
         )
     }
 }
 
 @Composable
-private fun HostPanel(state: HostStatus, start: () -> Unit, showCode: () -> Unit, stop: () -> Unit) {
+internal fun HostPanel(
+    state: HostStatus,
+    start: () -> Unit,
+    showCode: () -> Unit,
+    stop: () -> Unit,
+    pending: Boolean = false,
+    failure: Int? = null,
+    onNotifications: () -> Unit = {},
+) {
     val colors = MaterialTheme.colorScheme
-    OutlinedCard(Modifier.fillMaxWidth(), colors = CardDefaults.outlinedCardColors(containerColor = colors.surface)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val shape = RoundedCornerShape(8.dp)
+    val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+    val message = when (state.phase) {
+        HostPhase.Idle -> failure ?: state.notice ?: R.string.share_intro
+        HostPhase.Starting -> R.string.share_starting
+        HostPhase.Waiting -> R.string.share_waiting
+        HostPhase.Connected -> if (state.controls) R.string.share_controlled else R.string.share_connected
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+        color = colors.surface, border = thinBorder(),
+    ) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(painterResource(R.drawable.ic_desktop), null, tint = colors.primary)
-                Text(stringResource(R.string.share_title), style = MaterialTheme.typography.titleMedium)
+                Surface(shape = shape, color = colors.primaryContainer) {
+                    Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.padding(8.dp), tint = colors.primary)
+                }
+                Text(
+                    stringResource(R.string.share_title),
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                )
             }
-            Text(stringResource(when (state.phase) {
-                HostPhase.Idle -> state.notice ?: R.string.share_intro
-                HostPhase.Starting -> R.string.share_starting
-                HostPhase.Waiting -> R.string.share_waiting
-                HostPhase.Connected -> if (state.controls) R.string.share_controlled else R.string.share_connected
-            }), color = if (state.active) colors.primary else colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                stringResource(message), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = when {
+                    state.active -> colors.primary
+                    message == R.string.share_error || message == R.string.share_permission_lost -> colors.error
+                    else -> colors.onSurfaceVariant
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
             if (state.active) {
                 if (state.acceptsInput) {
-                    Text(stringResource(R.string.share_control_hint), style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant)
+                    Text(
+                        stringResource(R.string.share_control_hint), style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
                 }
                 if (state.phase == HostPhase.Waiting) {
-                    OutlinedButton(showCode, Modifier.fillMaxWidth()) { Text(stringResource(R.string.share_credentials)) }
+                    OutlinedButton(showCode, action, shape = shape) { Text(stringResource(R.string.share_credentials)) }
                 }
-                Button(stop, Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = colors.error)) {
-                    Text(stringResource(R.string.share_stop))
-                }
+                Button(
+                    stop, action, shape = shape,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
+                ) { Text(stringResource(R.string.share_stop)) }
             } else {
-                OutlinedButton(start, Modifier.fillMaxWidth()) { Text(stringResource(R.string.share_start)) }
+                if (failure == R.string.share_notify_needed) {
+                    TextButton(onNotifications, Modifier.fillMaxWidth()) { Text(stringResource(R.string.share_notify_settings)) }
+                }
+                OutlinedButton(start, action, enabled = !pending, shape = shape) { Text(stringResource(R.string.share_start)) }
             }
         }
     }

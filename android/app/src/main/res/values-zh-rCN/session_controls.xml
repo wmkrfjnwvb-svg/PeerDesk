@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_key_left">向左键</string>
+    <string name="session_key_up">向上键</string>
+    <string name="session_key_right">向右键</string>
+    <string name="session_key_down">向下键</string>
+    <string name="session_hide_keyboard">收起键盘</string>
+</resources>

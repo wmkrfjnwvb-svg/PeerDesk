@@ -32,8 +32,8 @@ class TouchForwardTest {
 
     @Test fun codeFormatting() {
         assertEquals("123456789", sanitizeCode("12a3-456 789012"))
-        assertEquals("123-456-789", formatCode("123456789"))
-        assertEquals("123-4", formatCode("1234"))
+        assertEquals("123 456 789", formatCode("123456789"))
+        assertEquals("123 4", formatCode("1234"))
         assertEquals("", formatCode(""))
     }
 

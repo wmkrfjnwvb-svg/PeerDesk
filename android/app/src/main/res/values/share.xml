@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="share_title">Share this phone</string>
-    <string name="share_intro">Get one-time help from a computer or another phone.</string>
+    <string name="share_intro">Use a one-time password to let someone view your screen from a computer or phone. Control is optional.</string>
     <string name="share_start">Get help</string>
     <string name="share_stop">Stop sharing</string>
     <string name="share_cancel">Cancel</string>
@@ -15,7 +15,8 @@
     <string name="share_input_description">Lets a person you authorize tap, swipe, go back and enter text during a one-time PeerDesk screen-sharing session. Checks the active window and editable field for protected controls. Does not record accessibility events. You can turn this service off here at any time.</string>
     <string name="share_notify_needed">Enable notifications for PeerDesk so you can always stop sharing.</string>
     <string name="share_notify_settings">Open notifications</string>
-    <string name="share_continue">Continue</string>
+    <string name="share_continue">Share screen</string>
+    <string name="share_notify_request">Request notifications</string>
     <string name="share_screen_declined">Screen sharing was cancelled. Nothing was shared.</string>
     <string name="share_starting">Preparing screen sharing…</string>
     <string name="share_waiting">Waiting for a connection</string>

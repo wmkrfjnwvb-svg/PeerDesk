@@ -13,6 +13,9 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -42,7 +45,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Button
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -128,13 +133,13 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             }
         }
     }
-    // 大鼠标的尺寸：宽 96 dp、本体高 150 dp，上面一条 30 dp 放箭头和关闭按钮，小图标 48 dp
+    // 大鼠标的尺寸：宽 96 dp、本体高 150 dp，上面一条 48 dp 放箭头和关闭按钮，小图标 48 dp
     LaunchedEffect(density) {
         with(density) {
             vm.setMouseSizes(
                 MouseSizes(
-                    width = 96.dp.toPx(), height = 150.dp.toPx(), arrowH = 30.dp.toPx(),
-                    closeSize = 30.dp.toPx(), miniSize = 48.dp.toPx(),
+                    width = 96.dp.toPx(), height = 150.dp.toPx(), arrowH = 48.dp.toPx(),
+                    closeSize = 48.dp.toPx(), miniSize = 48.dp.toPx(),
                 ),
             )
         }
@@ -252,7 +257,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             return@Box
         }
 
-        Toolbar(ui, vm, imeVisible, onBottom = { toolbarBottom = it }, onKeyboard = {
+        fun toggleKeyboard() {
             val v = keyCatcher
             val window = (ctx as? Activity)?.window
             if (v != null && window != null) {
@@ -264,8 +269,13 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                     controller.show(WindowInsetsCompat.Type.ime())
                 }
             }
-        })
+        }
 
+        SessionToolbar(
+            ui, imeVisible, onBottom = { toolbarBottom = it },
+            onKeyboard = ::toggleKeyboard, onToggle = vm::toggleToolbar,
+            onViewOnly = vm::changeViewOnly, onDisconnect = vm::disconnect,
+        )
         if (grant == null) return@Box
         key(grant) {
             // 不复用之前的 InputConnection，延迟提交的旧组合文字也带旧权限。
@@ -277,9 +287,12 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                 },
             )
             if (imeVisible) {
-                ShortcutBar(
-                    ui, vm,
-                    Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { barH = it.height },
+                SessionShortcutBar(
+                    ui, Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { barH = it.height },
+                    onKey = { vm.pressKey(grant, it) },
+                    onModifier = { vm.toggleModifier(grant, it) },
+                    onShortcut = { vm.shortcut(grant, it) },
+                    onHide = ::toggleKeyboard,
                 )
             }
         }
@@ -287,30 +300,43 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
 }
 
 @Composable
-private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
+internal fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
     val message = when {
         ui.reconnecting != null -> stringResource(R.string.session_retrying, ui.reconnecting.attempt)
         ui.route != Route.Unknown -> stringResource(R.string.session_verifying)
         else -> stringResource(R.string.session_connecting)
     }
-    Box(
-        Modifier.fillMaxSize().background(Color(0xFF101C30)).windowInsetsPadding(WindowInsets.displayCutout),
+    BoxWithConstraints(
+        Modifier.fillMaxSize().background(Color(0xFF101C30))
+            .windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
+        val showIllustration = maxHeight >= 280.dp && maxWidth >= 160.dp
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null)
-            if (ui.code.isNotEmpty()) {
-                Text(formatCode(ui.code), style = MaterialTheme.typography.headlineSmall, color = Color.White)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFF85BCFF), strokeWidth = 2.dp)
-                Text(message, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3))
+            // 取消始终留在可见区域。横屏高度不足时只滚动上方内容。
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (showIllustration) Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null)
+                if (ui.code.isNotEmpty()) {
+                    Text(formatCode(ui.code), style = MaterialTheme.typography.headlineSmall, color = Color.White)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFF85BCFF), strokeWidth = 2.dp)
+                    Text(
+                        message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3),
+                    )
+                }
             }
             TextButton(
                 onClick = cancel,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF263852), contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 26.dp, vertical = 10.dp),
@@ -320,19 +346,35 @@ private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
 }
 
 @Composable
-private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onBottom: (Float) -> Unit, onKeyboard: () -> Unit) {
+internal fun SessionToolbar(
+    ui: UiState,
+    imeVisible: Boolean,
+    onBottom: (Float) -> Unit,
+    onKeyboard: () -> Unit,
+    onToggle: () -> Unit,
+    onViewOnly: (Boolean) -> Boolean,
+    onDisconnect: () -> Unit,
+) {
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
-        if (!ui.toolbarVisible) {
+        // 重连时保留上一帧画面，也要让用户看见状态并能马上断开。
+        if (!ui.toolbarVisible && ui.reconnecting == null) {
             Row(
                 Modifier.align(Alignment.TopEnd).padding(6.dp).background(ToolbarBackground, CircleShape),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (ui.verified && ui.input == null) {
-                    val label = if (ui.hostViewOnly == true) R.string.view_only_host else R.string.view_only
-                    Text(stringResource(label), Modifier.padding(start = 12.dp), color = Color.White,
-                        style = MaterialTheme.typography.labelMedium)
+                    val label = when (ui.hostViewOnly) {
+                        true -> R.string.view_only_host
+                        false -> R.string.view_only
+                        null -> R.string.view_only_pending
+                    }
+                    Text(
+                        stringResource(label), Modifier.weight(1f, fill = false).padding(start = 12.dp),
+                        color = Color.White, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                IconButton(onClick = vm::toggleToolbar) {
+                IconButton(onClick = onToggle, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
                 }
             }
@@ -347,7 +389,7 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
                 .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
                 .padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
         ) {
-            SessionControls(ui, vm, imeVisible, onKeyboard)
+            SessionControls(ui, imeVisible, onKeyboard, onToggle, onViewOnly, onDisconnect)
             StatusLine(ui)
         }
     }
@@ -357,42 +399,74 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
 private val ToolbarBackground = Color(0xF2121E31)
 
 @Composable
-private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onKeyboard: () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        // Keep disconnect reachable even with large fonts or a narrow split window.
-        BoxWithConstraints(Modifier.weight(1f)) {
-            val nameWidth = (maxWidth - 48.dp * 3).coerceIn(48.dp, 240.dp)
-            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
-                Text(
-                    name,
-                    modifier = Modifier.width(nameWidth).padding(end = 8.dp),
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (ui.verified) WatchControl(ui, vm::changeViewOnly)
-                if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
-                    Box(
-                        Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
-                            .padding(7.dp),
-                    ) {
-                        Icon(painterResource(R.drawable.ic_keys), stringResource(R.string.toolbar_keyboard), tint = Color.White)
+private fun SessionControls(
+    ui: UiState,
+    imeVisible: Boolean,
+    onKeyboard: () -> Unit,
+    onToggle: () -> Unit,
+    onViewOnly: (Boolean) -> Boolean,
+    onDisconnect: () -> Unit,
+) {
+    val watch = ui.verified && ui.hostViewOnly != null
+    val keyboard = ui.input != null
+    val collapse = ui.reconnecting == null
+    val buttons = listOf(watch, keyboard, collapse).count { it }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // 优先保留 48dp 的操作区。超窄分屏折叠设备名、改用挂断图标，断开始终固定在末端。
+        val toolsWidth = 48.dp * buttons
+        val compact = maxWidth - toolsWidth < 24.dp + 96.dp * LocalDensity.current.fontScale
+        val disconnect = stringResource(R.string.toolbar_disconnect)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            BoxWithConstraints(Modifier.weight(1f)) {
+                val nameWidth = maxWidth - toolsWidth
+                Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    if (nameWidth >= 48.dp) {
+                        val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
+                        Text(
+                            name, Modifier.width(nameWidth.coerceAtMost(240.dp)).padding(end = 8.dp),
+                            color = Color.White, style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (watch) WatchControl(ui, onViewOnly)
+                    if (keyboard) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }, modifier = Modifier.size(48.dp)) {
+                        ToolIcon(R.drawable.ic_keys, R.string.toolbar_keyboard, imeVisible)
+                    }
+                    if (collapse) IconButton(onClick = onToggle, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
                     }
                 }
-                IconButton(onClick = vm::toggleToolbar) {
-                    Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
+            }
+            if (compact) {
+                IconButton(onClick = onDisconnect, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        painterResource(R.drawable.ic_session_disconnect), disconnect,
+                        Modifier.background(Color(0xFF4B2736), RoundedCornerShape(10.dp)).padding(7.dp),
+                        tint = Color(0xFFFFC2C6),
+                    )
                 }
+            } else {
+                TextButton(
+                    onClick = onDisconnect,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.textButtonColors(
+                        containerColor = Color(0xFF4B2736), contentColor = Color(0xFFFFC2C6),
+                    ),
+                ) { Text(disconnect, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
-        TextButton(
-            onClick = vm::disconnect,
-            shape = RoundedCornerShape(10.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF4B2736), contentColor = Color(0xFFFFC2C6)),
-        ) { Text(stringResource(R.string.toolbar_disconnect), maxLines = 1, overflow = TextOverflow.Ellipsis) }
     }
+}
+
+@Composable
+private fun ToolIcon(icon: Int, label: Int, active: Boolean) {
+    Icon(
+        painterResource(icon), stringResource(label),
+        Modifier.size(38.dp).background(if (active) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
+            .padding(7.dp),
+        tint = Color.White,
+    )
 }
 
 /** 主机只允许观看时只读，权限尚未确认时不呈现可操作的开关。 */
@@ -408,17 +482,13 @@ private fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
     val context = LocalContext.current
     val label = if (watching) R.string.view_only_resume else R.string.view_only
     IconToggleButton(
+        modifier = Modifier.size(48.dp),
         checked = watching,
         onCheckedChange = { enabled ->
             if (!change(enabled)) Toast.makeText(context, R.string.view_only_failed, Toast.LENGTH_SHORT).show()
         },
     ) {
-        Box(
-            Modifier.background(if (watching) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
-                .padding(7.dp),
-        ) {
-            Icon(painterResource(R.drawable.ic_eye), stringResource(label), tint = Color.White)
-        }
+        ToolIcon(R.drawable.ic_eye, label, watching)
     }
 }
 
@@ -451,7 +521,10 @@ private fun StatusLine(ui: UiState) {
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(Modifier.size(6.dp).background(status, CircleShape))
-        Text(line, color = Color(0xFFD4E1F3), style = MaterialTheme.typography.bodySmall)
+        Text(
+            line, if (r == null) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = Color(0xFFD4E1F3), style = MaterialTheme.typography.bodySmall,
+        )
     }
     if (ui.verified && ui.input == null) {
         val message = when (ui.hostViewOnly) {
@@ -483,41 +556,85 @@ private fun StatusLine(ui: UiState) {
 }
 
 @Composable
-private fun ShortcutBar(ui: UiState, vm: PeerDeskViewModel, modifier: Modifier) {
-    val grant = ui.input ?: return
+internal fun SessionShortcutBar(
+    ui: UiState,
+    modifier: Modifier,
+    onKey: (Int) -> Unit,
+    onModifier: (ModKey) -> Unit,
+    onShortcut: (Int) -> Unit,
+    onHide: () -> Unit,
+) {
+    if (ui.input == null) return
     val cmd = metaLabelIsCmd(ui.peerOs)
     val metaLabel = stringResource(if (cmd) R.string.key_cmd else R.string.key_win)
+    val colors = MaterialTheme.colorScheme
     Row(
-        modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier.fillMaxWidth().background(colors.surface)
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        KeyButton(stringResource(R.string.key_esc)) { vm.pressKey(grant, KeyEvent.KEYCODE_ESCAPE) }
-        KeyButton(stringResource(R.string.key_tab)) { vm.pressKey(grant, KeyEvent.KEYCODE_TAB) }
-        ModButton(stringResource(R.string.key_ctrl), ModKey.Ctrl in ui.locked) { vm.toggleModifier(grant, ModKey.Ctrl) }
-        ModButton(stringResource(R.string.key_alt), ModKey.Alt in ui.locked) { vm.toggleModifier(grant, ModKey.Alt) }
-        ModButton(metaLabel, ModKey.Meta in ui.locked) { vm.toggleModifier(grant, ModKey.Meta) }
-        KeyButton("←") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_LEFT) }
-        KeyButton("↑") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_UP) }
-        KeyButton("↓") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_DOWN) }
-        KeyButton("→") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_RIGHT) }
-        KeyButton((if (cmd) "⌘" else "Ctrl") + "+C") { vm.shortcut(grant, KeyEvent.KEYCODE_C) }
-        KeyButton((if (cmd) "⌘" else "Ctrl") + "+V") { vm.shortcut(grant, KeyEvent.KEYCODE_V) }
+        // 快捷键可以横向滑动，收起键盘操作留在原位。
+        Row(
+            Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            KeyButton(stringResource(R.string.key_esc)) { onKey(KeyEvent.KEYCODE_ESCAPE) }
+            KeyButton(stringResource(R.string.key_tab)) { onKey(KeyEvent.KEYCODE_TAB) }
+            KeyButton(stringResource(R.string.key_ctrl), ModKey.Ctrl in ui.locked) { onModifier(ModKey.Ctrl) }
+            KeyButton(stringResource(R.string.key_alt), ModKey.Alt in ui.locked) { onModifier(ModKey.Alt) }
+            KeyButton(metaLabel, ModKey.Meta in ui.locked) { onModifier(ModKey.Meta) }
+            KeyButton("←", description = stringResource(R.string.session_key_left)) { onKey(KeyEvent.KEYCODE_DPAD_LEFT) }
+            KeyButton("↑", description = stringResource(R.string.session_key_up)) { onKey(KeyEvent.KEYCODE_DPAD_UP) }
+            KeyButton("↓", description = stringResource(R.string.session_key_down)) { onKey(KeyEvent.KEYCODE_DPAD_DOWN) }
+            KeyButton("→", description = stringResource(R.string.session_key_right)) { onKey(KeyEvent.KEYCODE_DPAD_RIGHT) }
+            KeyButton((if (cmd) "⌘" else "Ctrl") + "+C") { onShortcut(KeyEvent.KEYCODE_C) }
+            KeyButton((if (cmd) "⌘" else "Ctrl") + "+V") { onShortcut(KeyEvent.KEYCODE_V) }
+        }
+        IconButton(onClick = onHide, modifier = Modifier.size(48.dp)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(painterResource(R.drawable.ic_keys), null, tint = colors.primary)
+                Icon(
+                    Icons.Filled.KeyboardArrowDown, stringResource(R.string.session_hide_keyboard),
+                    Modifier.size(16.dp), tint = colors.primary,
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun KeyButton(label: String, onClick: () -> Unit) {
-    FilterChip(selected = false, onClick = onClick, label = { Text(label) })
-}
-
-@Composable
-private fun ModButton(label: String, locked: Boolean, onClick: () -> Unit) {
-    FilterChip(selected = locked, onClick = onClick, label = { Text(label) })
+private fun KeyButton(
+    label: String,
+    locked: Boolean? = null,
+    description: String? = null,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val selected = locked == true
+    Button(
+        onClick = onClick,
+        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics { if (locked != null) this.selected = locked },
+        shape = RoundedCornerShape(8.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (selected) colors.primary else colors.surfaceVariant,
+            contentColor = if (selected) colors.onPrimary else colors.onSurface,
+        ),
+    ) {
+        if (description == null) {
+            Text(label, maxLines = 1)
+        } else {
+            // 方向键与其他按键使用相同的底色。读屏时读出键名，不朗读符号。
+            Text(
+                label, Modifier.clearAndSetSemantics { contentDescription = description },
+                style = MaterialTheme.typography.titleLarge, maxLines = 1,
+            )
+        }
+    }
 }
 
 /** 箭头光标的外形（相对箭头尖的坐标，单位 dp）。 */
@@ -579,7 +696,7 @@ private fun VirtualMouse(m: VMouse, down: Set<Int>) {
         // 关闭按钮：圆底加叉
         val cx = m.close.left + m.close.width / 2
         val cy = m.close.top + m.close.height / 2
-        drawCircle(Color.Black.copy(alpha = 0.6f), radius = 10 * u, center = Offset(cx, cy))
+        drawCircle(Color.Black.copy(alpha = 0.6f), radius = 14 * u, center = Offset(cx, cy))
         drawLine(Color.White, Offset(cx - 4 * u, cy - 4 * u), Offset(cx + 4 * u, cy + 4 * u), 1.8f * u)
         drawLine(Color.White, Offset(cx - 4 * u, cy + 4 * u), Offset(cx + 4 * u, cy - 4 * u), 1.8f * u)
         // 箭头光标，尖对准 (tipX, tipY)
