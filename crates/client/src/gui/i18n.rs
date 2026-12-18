@@ -1830,9 +1830,13 @@ pub const ZH: Strings = Strings {
     security: "安全密码",
     either_password: "两种都可用",
     access_remove: "保存后将移除安全密码，并生成新的临时密码。",
-    access_locked: "无法读取访问密码，已暂停被控。请解锁系统钥匙串后重试。",
+    access_locked: if cfg!(target_os = "linux") {
+        "无法读取访问密码，已暂停被控。请检查访问密码设置。"
+    } else {
+        "无法读取访问密码，已暂停被控。请解锁系统钥匙串后重试。"
+    },
     access_retry: "重新读取",
-    secret_service_help: "无法读写密码。请解锁系统钥匙串后重试。Debian 缺少 Secret Service 时，可安装 gnome-keyring 后重新登录。",
+    secret_service_help: "无法读写原有密码。请解锁系统钥匙串后重试。Debian 缺少 Secret Service 时，可安装 gnome-keyring 后重新登录。",
     security_description: "仅使用安全密码。密码加密保存在本机，重启后仍可使用。",
     either_description: "临时密码或安全密码均可连接。旧版控制端请使用临时密码。",
     security_keep: "留空保留原安全密码",
@@ -2498,9 +2502,13 @@ pub const EN: Strings = Strings {
     security: "Security password",
     either_password: "Allow either",
     access_remove: "Saving removes the security password and generates a new temporary password.",
-    access_locked: "Incoming access is paused. Unlock the system keychain and try again.",
+    access_locked: if cfg!(target_os = "linux") {
+        "Incoming access is paused. Check your access password settings."
+    } else {
+        "Incoming access is paused. Unlock the system keychain and try again."
+    },
     access_retry: "Try again",
-    secret_service_help: "Passwords unavailable. Unlock your keyring and retry. If Debian lacks Secret Service, install gnome-keyring and sign in again.",
+    secret_service_help: "Previous passwords unavailable. Unlock your keyring and retry. If Debian lacks Secret Service, install gnome-keyring and sign in again.",
     security_description: "Only the security password is accepted. It stays encrypted on this computer across restarts.",
     either_description: "Both passwords work. Use the temporary password with older controllers.",
     security_keep: "Leave blank to keep your current password",

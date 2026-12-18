@@ -18,7 +18,7 @@ fn entry(account: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, account).map_err(|e| e.to_string())
 }
 
-// 只识别明确的服务缺失。锁定、拒绝访问、取消提示和其余平台错误均保留原来的失败语义。
+// 识别明确的服务缺失，便于诊断旧库故障。是否能创建本地库由 Vault 判断。
 #[cfg(target_os = "linux")]
 fn missing_service(error: &keyring::Error) -> bool {
     use secret_service::Error as SecretError;
@@ -95,7 +95,7 @@ mod tests {
     }
 
     #[test]
-    fn only_evidence_of_an_absent_provider_enables_client_encryption() {
+    fn only_evidence_of_an_absent_provider_reports_missing_service() {
         let error = |e| keyring::Error::PlatformFailure(Box::new(e));
         assert!(missing_service(&error(SecretError::Unavailable)));
         assert!(missing_service(&error(SecretError::ZbusFdo(
