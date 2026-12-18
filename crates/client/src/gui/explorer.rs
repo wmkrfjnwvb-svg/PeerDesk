@@ -744,9 +744,9 @@ pub struct Reveal {
 // ───────────────────────────── 右键菜单 ─────────────────────────────
 
 /// 右键菜单的宽度（逻辑像素）：和资源管理器的菜单差不多，放得下最长的“删除（移到回收站）”和快捷键。
-pub const MENU_WIDTH: f32 = 232.0;
+pub const MENU_WIDTH: f32 = 220.0;
 /// 右键菜单每一项的高度。
-pub const MENU_ROW_H: f32 = 24.0;
+pub const MENU_ROW_H: f32 = 30.0;
 
 /// 右键菜单（和工具栏、快捷键）能做的事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

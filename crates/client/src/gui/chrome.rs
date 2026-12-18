@@ -12,7 +12,7 @@ pub fn configure(viewport: ViewportBuilder) -> ViewportBuilder {
             .with_title_shown(false)
             .with_titlebar_buttons_shown(true)
     } else {
-        viewport.with_decorations(false)
+        viewport.with_decorations(false).with_transparent(true)
     }
 }
 

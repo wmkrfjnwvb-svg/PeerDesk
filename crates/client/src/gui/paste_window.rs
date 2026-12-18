@@ -334,14 +334,14 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
 /// 分段标题：标题（小标题字号）加数量（灰色小字）。
 fn section_head(ui: &mut egui::Ui, p: &Palette, title: &str, n: usize, first: bool) {
     if !first {
-        ui.add_space(space::S20);
+        ui.add_space(space::S12);
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         ui.label(text(title, font::SUBTITLE, Weight::Semibold));
         ui.label(text(n.to_string(), font::SMALL, Weight::Regular).color(p.muted));
     });
-    ui.add_space(space::S6);
+    ui.add_space(space::S4);
 }
 
 /// 一段任务：一块白底（面）的卡片，行之间一条细线。
@@ -410,20 +410,21 @@ fn toolbar(ui: &mut egui::Ui, v: &View<'_>, summary: &Summary, tasks: &[&Task]) 
     ui.horizontal(|ui| {
         if summary.active > 0 {
             ui.label(text(summary.line(s), font::BODY, Weight::Medium));
+        } else if !tasks.is_empty() {
+            ui.label(text(
+                s.xfer_section_finished,
+                font::SUBTITLE,
+                Weight::Semibold,
+            ));
+            ui.label(text(tasks.len().to_string(), font::SMALL, Weight::Regular).color(p.muted));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let finished = tasks.iter().any(|t| t.state.finished());
             if secondary_button(ui, p, s.xfer_clear_done, ControlSize::Small, finished).clicked() {
                 acts.push(Action::ClearDone);
             }
-            if secondary_button(
-                ui,
-                p,
-                s.xfer_cancel_all,
-                ControlSize::Small,
-                summary.active > 0,
-            )
-            .clicked()
+            if summary.active > 0
+                && secondary_button(ui, p, s.xfer_cancel_all, ControlSize::Small, true).clicked()
             {
                 ui.data_mut(|d| d.insert_temp(ask, true));
             }
@@ -454,7 +455,9 @@ pub fn list(ui: &mut egui::Ui, v: &View<'_>, tasks: &[&Task]) -> Vec<Action> {
                 if group.is_empty() {
                     continue;
                 }
-                section_head(ui, v.p, title, group.len(), first);
+                if !first || summary.active > 0 {
+                    section_head(ui, v.p, title, group.len(), first);
+                }
                 first = false;
                 acts.extend(section(ui, v, &group));
             }

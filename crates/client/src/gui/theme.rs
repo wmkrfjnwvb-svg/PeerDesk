@@ -78,9 +78,9 @@ pub mod space {
 /// 圆角。只有两档，外加胶囊。
 pub mod radius {
     /// 控件：按钮、输入框、导航项、菜单项。
-    pub const CONTROL: f32 = 6.0;
+    pub const CONTROL: f32 = 8.0;
     /// 面板：承载内容的白底区域、浮层。
-    pub const PANEL: f32 = 10.0;
+    pub const PANEL: f32 = 14.0;
     /// 胶囊：状态标签、进度条。
     pub const PILL: f32 = 255.0;
     /// 套在一排控件外面的槽（分段选择）：控件圆角加上槽的留边，看起来同心。不算第三档。
@@ -618,6 +618,12 @@ pub fn panel<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
         .fill(p.surface)
         .stroke(Stroke::new(size::LINE, p.line))
         .corner_radius(radius::PANEL)
+        .shadow(Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 30 } else { 14 }),
+        })
         .inner_margin(pad(space::S24, space::S16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

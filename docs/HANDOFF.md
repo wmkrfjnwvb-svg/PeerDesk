@@ -1,5 +1,7 @@
 # PeerDesk 开发交接
 
+**体验候选分支 `integration/v1-experience`**　承接桌面候选的四项修复，合并界面、跨平台按需粘贴、守护与独立异常摘要。见[范围、诊断与验收入口](desktop-experience.md)。自适应实验暂停。候选构建与主线分开。
+
 **主线 `v1-codex` · 2026-12-17 · P0.3 阶段测试版 [451261a8](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/451261a8db2f1a5ccb992c7c6c6000bac3e66220)**
 
 **桌面候选分支 `integration/v1-desktop`**　基于 `cf54cfa0`，包含 [macOS 文件剪贴板](clipboard.md)、桌面钥匙串解锁后重试、软件像素转换与 Linux x64 OpenH264 打包优化，以及[持续模糊的恢复及回归测试](roadmap/00-h264-scale-recovery.md)。不含自适应开发分支的降帧、重传调度或编码实验。候选版与主线验收分开记录。

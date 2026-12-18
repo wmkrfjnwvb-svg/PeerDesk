@@ -39,9 +39,77 @@ use super::transfers::{Direction, Queue, Runner, State};
 const ROW_H: f32 = 24.0;
 /// 大小、修改时间两列的宽度。
 const SIZE_W: f32 = 84.0;
-const TIME_W: f32 = 132.0;
+const TIME_W: f32 = 148.0;
 /// 每一层缩进。
 const INDENT: f32 = 16.0;
+
+/// 图标、动作和键位在同一个命中区域，禁用时保留原因提示。
+fn file_action_row(ui: &mut egui::Ui, p: &Palette, act: Act, name: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), explorer::MENU_ROW_H),
+        egui::Sense::click(),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    let painter = ui.painter();
+    let active = response.hovered() || response.has_focus();
+    let danger = act == Act::Delete;
+    if active {
+        painter.rect_filled(
+            rect,
+            radius::CONTROL,
+            if danger {
+                p.problem.soft
+            } else {
+                p.accent.soft
+            },
+        );
+    }
+    let primary = if active && danger {
+        p.problem.text
+    } else if active {
+        p.accent.text
+    } else {
+        p.ink
+    };
+    let secondary = if active { primary } else { p.muted };
+    let icon = match act {
+        Act::Open => icon::FOLDER_OPEN,
+        Act::SendToOther => icon::ARROWS_LEFT_RIGHT,
+        Act::Copy => icon::COPY,
+        Act::Paste => icon::FILE_PLUS,
+        Act::Rename => icon::FILE,
+        Act::Delete => icon::TRASH,
+        Act::NewFolder => icon::FOLDER_PLUS,
+        Act::NewFile => icon::FILE_PLUS,
+        Act::Refresh => icon::ARROWS_CLOCKWISE,
+        Act::CopyPath => icon::COPY,
+        Act::Properties => icon::INFO,
+    };
+    let at = |dx| rect.left_center() + egui::vec2(dx, 0.0);
+    painter.text(
+        at(17.0),
+        Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(font::ICON),
+        secondary,
+    );
+    painter.text(
+        at(36.0),
+        Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(font::BODY),
+        primary,
+    );
+    painter.text(
+        rect.right_center() - egui::vec2(10.0, 0.0),
+        Align2::RIGHT_CENTER,
+        shortcut(act, mac()),
+        egui::FontId::proportional(font::SMALL),
+        secondary,
+    );
+    response
+}
 
 /// 等对方回答的请求。
 enum Pending {
@@ -1699,7 +1767,7 @@ impl FilesWindow {
                     if let [left, right] = cols {
                         for (col, side) in [(left, Side::Local), (right, Side::Remote)] {
                             let stroke = if self.focus == side {
-                                p.accent.solid
+                                p.line_strong
                             } else {
                                 p.line
                             };
@@ -2000,7 +2068,13 @@ impl FilesWindow {
         let dragged = egui::DragAndDrop::payload::<Dragged>(ui.ctx());
         let sort = self.pane_ref(side).tree.sort();
         let width = ui.available_width();
-        let name_w = (width - SIZE_W - TIME_W).max(140.0);
+        let compact_time = width < 420.0;
+        let (size_w, time_w) = if compact_time {
+            (72.0, 112.0)
+        } else {
+            (SIZE_W, TIME_W)
+        };
+        let name_w = (width - size_w - time_w).max(72.0);
         let mut events: Vec<RowEvent> = Vec::new();
 
         // 列标题：点一下按这一列排，再点翻转
@@ -2008,8 +2082,8 @@ impl FilesWindow {
             ui.spacing_mut().item_spacing.x = 0.0;
             for (key, text, w) in [
                 (SortKey::Name, self.s.fm_col_name, name_w),
-                (SortKey::Size, self.s.fm_col_size, SIZE_W),
-                (SortKey::Modified, self.s.fm_col_modified, TIME_W),
+                (SortKey::Size, self.s.fm_col_size, size_w),
+                (SortKey::Modified, self.s.fm_col_modified, time_w),
             ] {
                 let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::click());
                 let mark = sort.mark(key).map(|asc| {
@@ -2277,20 +2351,29 @@ impl FilesWindow {
                 );
                 if !item.entry.dir {
                     ui.painter().text(
-                        egui::pos2(rect.left() + name_w + SIZE_W - 10.0, cy),
+                        egui::pos2(rect.left() + name_w + size_w - 10.0, cy),
                         Align2::RIGHT_CENTER,
                         size_text(item.entry.size),
                         egui::FontId::proportional(font::SMALL),
                         p.muted,
                     );
                 }
-                ui.painter().text(
-                    egui::pos2(rect.left() + name_w + SIZE_W + 6.0, cy),
+                let full_time = time_text(item.entry.modified);
+                let time = if compact_time {
+                    full_time.get(5..).unwrap_or(&full_time)
+                } else {
+                    &full_time
+                };
+                let stamp = ui.painter().text(
+                    egui::pos2(rect.left() + name_w + size_w + 6.0, cy),
                     Align2::LEFT_CENTER,
-                    time_text(item.entry.modified),
+                    time,
                     egui::FontId::proportional(font::SMALL),
                     p.muted,
                 );
+                if compact_time && ui.rect_contains_pointer(stamp) {
+                    let _ = r.clone().on_hover_text(full_time);
+                }
                 // 交互
                 let on_tri = r
                     .interact_pointer_pos()
@@ -2563,8 +2646,25 @@ impl FilesWindow {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     // 固定宽度：Area 给内容的可用宽度是整个屏幕剩下的部分，按钮撑满它菜单就几百像素宽
-                    ui.set_width(explorer::MENU_WIDTH);
-                    for entry in menu(&mctx, self.s) {
+                    let entries = menu(&mctx, self.s);
+                    let mut width = explorer::MENU_WIDTH;
+                    for item in &entries {
+                        if let MenuEntry::Item { act, .. } = item {
+                            let measure = |text, size| {
+                                ui.painter()
+                                    .layout_no_wrap(text, egui::FontId::proportional(size), p.ink)
+                                    .size()
+                                    .x
+                            };
+                            width = width.max(
+                                60.0 + measure(label(*act, side, os, self.s), font::BODY)
+                                    + measure(shortcut(*act, mac()).to_owned(), font::SMALL),
+                            );
+                        }
+                    }
+                    ui.set_width(width.ceil());
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for entry in entries {
                         match entry {
                             MenuEntry::Separator => {
                                 ui.separator();
@@ -2574,16 +2674,11 @@ impl FilesWindow {
                                 enabled,
                                 why_not,
                             } => {
-                                let button = egui::Button::new(label(act, side, os, self.s))
-                                    .shortcut_text(
-                                        RichText::new(shortcut(act, mac())).color(p.muted),
-                                    )
-                                    .frame(false)
-                                    .min_size(egui::vec2(
-                                        ui.available_width(),
-                                        explorer::MENU_ROW_H,
-                                    ));
-                                let mut r = ui.add_enabled(enabled, button);
+                                let mut r = ui
+                                    .add_enabled_ui(enabled, |ui| {
+                                        file_action_row(ui, p, act, &label(act, side, os, self.s))
+                                    })
+                                    .inner;
                                 if let Some(why) = &why_not {
                                     r = r.on_disabled_hover_text(why);
                                 }
@@ -2735,5 +2830,46 @@ impl FilesWindow {
             ui.label(RichText::new(why).color(p.problem.text));
         }
         self.transfers_list(ui, p);
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn the_entire_context_row_is_clickable_only_when_enabled() {
+        for enabled in [true, false] {
+            let ctx = egui::Context::default();
+            let mut rect = egui::Rect::NOTHING;
+            let mut clicked = false;
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput::default();
+                if let Some(down) = pressed {
+                    // 字符和快捷键之间的空白也属于整行。
+                    let pos = rect.center();
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: down,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(explorer::MENU_WIDTH);
+                        let response = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                file_action_row(ui, &Palette::of(ctx), Act::Copy, "Copy")
+                            })
+                            .inner;
+                        rect = response.rect;
+                        clicked |= response.clicked();
+                    });
+                });
+            }
+            assert_eq!(clicked, enabled);
+        }
     }
 }

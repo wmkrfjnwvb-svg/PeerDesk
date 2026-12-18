@@ -1,4 +1,4 @@
-//! 主窗口（eframe 接线）：标题栏导航（首页、设备、传输、设置）和底部状态行；首页是“这台电脑”和
+//! 主窗口（eframe 接线）：左侧导航（首页、设备、传输、设置）和底部状态行；首页是“这台电脑”和
 //! “连接远程电脑”两张卡片加最近连接。
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
@@ -50,8 +50,8 @@ use super::stats::short_fingerprint;
 use super::theme::{
     big_input, brand_mark, danger_button, dot, empty_state, font, icon, icon_button, link_button,
     muted, nav_item, notice, open_button, open_icon_button, pad, panel, pill, primary_button,
-    radius, row_primary_button, search_input, secondary_button, section_title, segmented,
-    settings_item, size, space, text, toggle, Appearance, ControlSize, Palette, Signal, Weight,
+    radius, row_primary_button, search_input, secondary_button, section_title, segmented, size,
+    space, text, toggle, Appearance, ControlSize, Palette, Signal, Weight,
 };
 use super::update;
 use super::viewer::Viewer;
@@ -61,14 +61,36 @@ use crate::{EXIT_FAILED, EXIT_OK};
 
 /// 自测模式：启动后自动开启被控、再连接本机。值为 `host` 时只开启被控。CI 用它截图。
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
-/// 页面内容最宽这么多（再宽，一行字太长不好读）。
-/// 内容区左右的留白。960 宽下首页两栏要放得下，所以比以前的 44 小。
-const MAIN_MARGIN: i8 = 32;
-/// 主窗口的固定大小（宽、高）。
+/// 固定窗口里给两张首页卡片保留足够宽度。
+const MAIN_MARGIN: i8 = 20;
+const NAV_WIDTH: f32 = 136.0;
+const WINDOW_RADIUS: u8 = 12;
+
+/// 标题和安装包共用同一张位图。每个界面只解码一次。
+fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
+    let key = egui::Id::new("peerdesk-install-icon");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return Some(tex.id());
+    }
+    let image =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../assets/window-icon.png")).ok()?;
+    let size = [
+        usize::try_from(image.width).ok()?,
+        usize::try_from(image.height).ok()?,
+    ];
+    let tex = ctx.load_texture(
+        "peerdesk-install-icon",
+        egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba),
+        egui::TextureOptions::LINEAR,
+    );
+    let id = tex.id();
+    ctx.data_mut(|d| d.insert_temp(key, tex));
+    Some(id)
+}
+
+const GROUP_ROW_HEIGHT: f32 = 40.0;
 const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
 const PAGE_MAX_WIDTH: f32 = 1060.0;
-const SETTINGS_NAV_WIDTH: f32 = 152.;
-const GROUP_ROW_HEIGHT: f32 = 40.0;
 /// 内容区至少这么宽，两张卡片才并排。
 const HOME_CARDS_WIDE: f32 = 740.0;
 /// 最近连接的搜索框宽度。
@@ -294,7 +316,7 @@ struct App {
     auto_host: bool,
     /// 诊断记录开关（见 `crate::diag_record`）。
     diag_records: bool,
-    /// 上传会话日志和崩溃摘要的开关（见 `crate::sessionlog`，默认开）。
+    /// 上传普通会话日志的开关（见 `crate::sessionlog`，默认开）。
     log_upload: bool,
     /// 无人值守服务的状态（每 2 秒读一次；没装为 `None`）。
     service: Option<crate::unattended::Status>,
@@ -480,7 +502,7 @@ impl App {
         }
     }
 
-    /// 标题、页面切换、更多和窗口按钮始终在同一行。
+    /// 标题、更多和窗口按钮保持在同一行，左侧导航不占标题栏的宽度。
     fn app_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.horizontal(|ui| {
@@ -491,12 +513,12 @@ impl App {
             } else {
                 space::S20
             });
-            let mut blue = *p;
-            blue.ink = p.accent.solid;
             let brand = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S8;
-                    let _ = brand_mark(ui, &blue, space::S28);
+                    if let Some(id) = installed_icon(ui.ctx()) {
+                        let _ = ui.image((id, egui::Vec2::splat(space::S28)));
+                    }
                     ui.label(text("PeerDesk", font::TITLE, Weight::Semibold).color(p.ink));
                 })
                 .response
@@ -513,28 +535,6 @@ impl App {
             });
             if brand.clicked() {
                 open_url(update::WEBSITE);
-            }
-            ui.add_space(space::S28);
-            let active = self.files.active_transfers();
-            for (page, glyph, label) in [
-                (Page::Home, icon::HOUSE, s.nav_start),
-                (Page::Devices, icon::DESKTOP, s.nav_devices),
-                (Page::Transfers, icon::ARROWS_LEFT_RIGHT, s.nav_transfers),
-                (Page::Settings, icon::GEAR_SIX, s.nav_settings),
-            ] {
-                let response = nav_item(ui, p, glyph, label, self.page == page);
-                if response.clicked() {
-                    self.page = page;
-                }
-                if page == Page::Transfers && active > 0 {
-                    ui.painter().circle_filled(
-                        response.rect.right_top() + egui::vec2(-space::S4, space::S6),
-                        space::S4,
-                        p.accent.solid,
-                    );
-                    let _ = response
-                        .on_hover_text(s.transfers_count.replace("{n}", &active.to_string()));
-                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(space::S8);
@@ -569,6 +569,34 @@ impl App {
                 }
                 super::chrome::drag_space(ui);
             });
+        });
+    }
+
+    fn app_navigation(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        ui.vertical(|ui| {
+            ui.add_space(space::S16);
+            let active = self.files.active_transfers();
+            for (page, glyph, label) in [
+                (Page::Home, icon::HOUSE, s.nav_start),
+                (Page::Devices, icon::DESKTOP, s.nav_devices),
+                (Page::Transfers, icon::ARROWS_LEFT_RIGHT, s.nav_transfers),
+                (Page::Settings, icon::GEAR_SIX, s.nav_settings),
+            ] {
+                let response = theme::settings_item(ui, p, glyph, label, self.page == page);
+                if response.clicked() {
+                    self.page = page;
+                }
+                if page == Page::Transfers && active > 0 {
+                    ui.painter().circle_filled(
+                        response.rect.right_top() + egui::vec2(-space::S4, space::S6),
+                        space::S4,
+                        p.accent.solid,
+                    );
+                    let _ = response
+                        .on_hover_text(s.transfers_count.replace("{n}", &active.to_string()));
+                }
+            }
         });
     }
 
@@ -3103,14 +3131,13 @@ impl App {
         self.settings_group = group;
     }
 
-    /// 分组固定在左边，每一组分别记住滚动位置。
+    /// 分组横排固定在内容顶部，每组分别记住滚动位置。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(SETTINGS_NAV_WIDTH);
-                ui.spacing_mut().item_spacing.y = space::S4;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
                 for group in SettingsGroup::ALL {
-                    if settings_item(
+                    if nav_item(
                         ui,
                         p,
                         group.glyph(),
@@ -3124,18 +3151,16 @@ impl App {
                 }
             });
             ui.add_space(space::S12);
-            ui.vertical(|ui| {
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                egui::ScrollArea::vertical()
-                    .id_salt(self.settings_group)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.settings_group {
-                        SettingsGroup::General => self.settings_general(ui, p),
-                        SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
-                        SettingsGroup::Network => self.settings_network(ui, p),
-                        SettingsGroup::About => self.settings_about(ui, p),
-                    });
-            });
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            egui::ScrollArea::vertical()
+                .id_salt(self.settings_group)
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.settings_group {
+                    SettingsGroup::General => self.settings_general(ui, p),
+                    SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
+                    SettingsGroup::Network => self.settings_network(ui, p),
+                    SettingsGroup::About => self.settings_about(ui, p),
+                });
         });
     }
 
@@ -3809,6 +3834,10 @@ pub(super) fn open_folder(dir: &std::path::Path) -> Result<(), String> {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let connected = matches!(
             self.phase,
@@ -3860,7 +3889,15 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("app-header")
             .resizable(false)
             .show_separator_line(true)
-            .frame(egui::Frame::new().fill(p.surface))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .corner_radius(egui::CornerRadius {
+                        nw: WINDOW_RADIUS,
+                        ne: WINDOW_RADIUS,
+                        ..Default::default()
+                    }),
+            )
             .show(ctx, |ui| self.app_header(ui, &p));
         egui::TopBottomPanel::bottom("app-footer")
             .resizable(false)
@@ -3868,9 +3905,24 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(p.row_hover)
+                    .corner_radius(egui::CornerRadius {
+                        sw: WINDOW_RADIUS,
+                        se: WINDOW_RADIUS,
+                        ..Default::default()
+                    })
                     .inner_margin(pad(space::S24, 0.0)),
             )
             .show(ctx, |ui| self.footer(ui, &p));
+        egui::SidePanel::left("app-navigation")
+            .resizable(false)
+            .show_separator_line(true)
+            .exact_width(NAV_WIDTH)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.row_hover)
+                    .inner_margin(egui::Margin::symmetric(8, 0)),
+            )
+            .show(ctx, |ui| self.app_navigation(ui, &p));
         let body = ctx.available_rect();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
@@ -3898,6 +3950,19 @@ impl eframe::App for App {
                 }
             });
 
+        if !cfg!(target_os = "macos") {
+            // 无原生装饰时，描边放在客户区之内，保证浅、深色桌面都能分清窗口边界。
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("window-outline"),
+            ))
+            .rect_stroke(
+                ctx.screen_rect(),
+                WINDOW_RADIUS,
+                egui::Stroke::new(size::LINE, p.line_strong),
+                egui::StrokeKind::Inside,
+            );
+        }
         // 状态行：中央区域底部的留白里（没有状态时什么都不画）
         egui::Area::new(egui::Id::new("status-line"))
             .fixed_pos(egui::pos2(
