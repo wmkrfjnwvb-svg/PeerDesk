@@ -358,7 +358,16 @@ impl Network {
         self.delivery.get_or_insert_with(delivery::Window::default);
     }
 
+    /// 不借用别的帧的肯定回报。发布以来发现的新原片缺口也会否决这份证据。
+    pub(super) fn complete_delivery(&self, id: u32, published: Time) -> bool {
+        self.history
+            .latest_original_gap()
+            .is_none_or(|(sent, _)| sent < published)
+            && self.attempts.originals_delivered(id)
+    }
+
     pub fn path_changed(&mut self, now: Time) {
+        self.attempts.change_path(now);
         self.advancing = false;
         self.estimator.reset_delivery_proof(now);
         #[cfg(feature = "network-trace")]

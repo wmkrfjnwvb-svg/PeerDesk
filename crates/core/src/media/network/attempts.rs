@@ -82,9 +82,29 @@ impl Slot {
 pub(in crate::media) struct Attempts {
     frames: BTreeMap<u32, Vec<Slot>>,
     high: Option<u32>,
+    path_since: Option<Time>,
 }
 
 impl Attempts {
+    pub fn change_path(&mut self, now: Time) {
+        self.path_since = Some(now);
+    }
+
+    /// 结算可以来自纠错。只有本路径每一片原件都实际签收，才能核对纯原片的交付时间。
+    pub fn originals_delivered(&self, frame: u32) -> bool {
+        self.frames.get(&frame).is_some_and(|slots| {
+            !slots.is_empty()
+                && slots.iter().all(|slot| {
+                    slot.retry().is_none()
+                        && slot.latest.is_some_and(|packet| {
+                            packet.kind == PacketKind::Media
+                                && self.path_since.is_none_or(|at| packet.at > at)
+                                && matches!(packet.report, Some((_, true)))
+                        })
+                })
+        })
+    }
+
     pub fn publish(&mut self, frame: u32, count: usize) {
         self.frames.insert(frame, vec![Slot::default(); count]);
     }

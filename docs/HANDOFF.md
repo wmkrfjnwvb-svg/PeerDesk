@@ -2,6 +2,8 @@
 
 **主线 `v1-codex` · 2026-12-17 · P0.3 阶段测试版 [451261a8](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/451261a8db2f1a5ccb992c7c6c6000bac3e66220)**
 
+**桌面候选分支 `integration/v1-desktop`**　基于 `cf54cfa0`，包含 [macOS 文件剪贴板](clipboard.md)、桌面钥匙串解锁后重试、软件像素转换与 Linux x64 OpenH264 打包优化，以及[持续模糊的恢复及回归测试](roadmap/00-h264-scale-recovery.md)。不含自适应开发分支的降帧、重传调度或编码实验。候选版与主线验收分开记录。
+
 **最新进展**　[资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
 
 先确认用户运行的版本、两端系统和实际编码后端。沿同一次会话找第一处行为差异，最后核对画面、输入响应、流量和计算时间。

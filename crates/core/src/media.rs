@@ -2613,7 +2613,44 @@ impl MediaSender {
         }
         while let Some(event) = self.flight.settle_first(feedback) {
             self.apply_settlement(now, event);
+            if event.result == Outcome::Delivered
+                && event.id == feedback.floor
+                && feedback.loss_permille == 0
+            {
+                self.check_scale_delivery(now, event.id);
+            }
             settled(event);
+        }
+    }
+
+    /// 只用本次结算的同一参考链后继帧。重放的 ACK 不会再次产生结算。
+    fn check_scale_delivery(&mut self, now: Time, id: u32) {
+        if self.scale.permille() == crate::scale::FULL_PERMILLE
+            || self.codec != Codec::H264
+            || !self.reports
+            || self.key_pending()
+            || id <= self.reference.anchor()
+        {
+            return;
+        }
+        let Some(frame) = self.recent.iter().rev().find(|f| f.frame == id) else {
+            return;
+        };
+        if !self.network.complete_delivery(id, frame.published) {
+            return;
+        }
+        let Some(rate) = self.scale_rate(now) else {
+            return;
+        };
+        let elapsed = now.since(frame.published);
+        if self
+            .scale
+            .restore_after_delivery(now, rate, frame.bytes, elapsed)
+        {
+            self.refresh.restore = true;
+            self.event(format!(
+                "编码分辨率升回原尺寸：后继帧 {id} 的原片完整交付，用时 {elapsed} µs"
+            ));
         }
     }
 
