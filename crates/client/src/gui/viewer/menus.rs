@@ -218,9 +218,15 @@ pub(super) fn display(
 ) {
     panel(anchor, p, 232., |ui| {
         heading(ui, p, icon::MONITOR, s.d_picture, "");
-        for (glyph, label, key, value) in [
-            (icon::NUMBER_SQUARE_ONE, s.original_size, "1:1", original),
-            (icon::CHART_BAR, s.details, "F12", overlay),
+        for (glyph, label, key, value, dismiss) in [
+            (
+                icon::NUMBER_SQUARE_ONE,
+                s.original_size,
+                "1:1",
+                original,
+                false,
+            ),
+            (icon::CHART_BAR, s.details, "F12", overlay, true),
         ] {
             if row(
                 ui,
@@ -235,6 +241,9 @@ pub(super) fn display(
             .clicked()
             {
                 *value = !*value;
+                if dismiss {
+                    ui.close();
+                }
                 ui.ctx().request_repaint();
             }
         }

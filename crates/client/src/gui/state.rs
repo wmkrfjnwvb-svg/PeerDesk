@@ -506,53 +506,48 @@ pub fn net_texts(cause: NetCause, s: &Strings) -> (String, String) {
     }
 }
 
-/// “详情”面板的内容：两组（本机、对方），每组若干行（名称, 数值）。`path` 是连接路径的说明。
+/// 没收到链路样本时不显示零值。对方的统计可以比本机晚到。
+pub(super) struct DetailRows {
+    pub level: NetLevel,
+    pub status: &'static str,
+    pub warning: Option<String>,
+    pub metrics: [(&'static str, String); 3],
+    pub local: Vec<(&'static str, String)>,
+    pub remote: Option<Vec<(&'static str, String)>>,
+}
+
 #[must_use]
-pub fn detail_rows(
+pub(super) fn detail_rows(
     q: Option<&peerdesk_net::controller::LinkQuality>,
     meter: &NetMeter,
-    path: &str,
     fps: u32,
     s: &Strings,
-) -> Vec<(&'static str, Vec<(&'static str, String)>)> {
-    let Some(q) = q else {
-        return vec![(
-            s.d_local,
-            vec![
-                (s.d_path, path.to_owned()),
-                (s.d_net, s.d_waiting.to_owned()),
-            ],
-        )];
-    };
+) -> Option<DetailRows> {
+    let q = q?;
     let ms = |v: u32| format!("{v} ms");
     let opt_ms = |v: Option<u32>| v.map_or_else(|| s.d_unknown.to_owned(), ms);
     let (level, cause) = meter.shown();
-    let level_text = match level {
-        NetLevel::Good => s.d_good.to_owned(),
-        NetLevel::Fair | NetLevel::Poor => {
-            let name = if level == NetLevel::Poor {
-                s.d_poor
-            } else {
-                s.d_fair
-            };
-            cause.map_or_else(
-                || name.to_owned(),
-                |c| format!("{name} · {}", net_texts(c, s).0),
-            )
-        }
+    let status = match level {
+        NetLevel::Good => s.d_good,
+        NetLevel::Fair => s.d_fair,
+        NetLevel::Poor => s.d_poor,
     };
-    let local = vec![
-        (s.d_path, path.to_owned()),
-        (s.d_net, level_text),
+    let warning = cause
+        .filter(|_| level != NetLevel::Good)
+        .map(|c| net_texts(c, s).0);
+    let metrics = [
         (s.d_rtt, ms(q.rtt_ms)),
-        (s.d_router, opt_ms(q.router_ms)),
+        (s.d_fps, format!("{fps} fps")),
         (
             s.d_loss,
             format!("{:.1}%", f64::from(q.loss_permille) / 10.0),
         ),
+    ];
+    let local = vec![
+        (s.d_picture, format!("{}×{}", q.width, q.height)),
+        (s.d_router, opt_ms(q.router_ms)),
         (s.d_queue, ms(q.queue_ms)),
         (s.d_recv, format!("{} kbps", q.recv_kbps)),
-        (s.d_picture, format!("{}×{} · {fps} fps", q.width, q.height)),
         (
             s.d_decoder,
             format!("{} · {} {}", q.decoder, s.d_slowest, ms(q.decode_ms)),
@@ -564,34 +559,37 @@ pub fn detail_rows(
         ),
         (s.d_fec, q.fec.to_owned()),
     ];
-    let remote = match &q.host {
-        None => vec![(s.d_remote, s.d_old_peer.to_owned())],
-        Some(h) => {
-            let router =
-                (h.router_ms != peerdesk_core::stats::UNKNOWN).then(|| u32::from(h.router_ms));
-            vec![
-                (
-                    s.d_encoder,
-                    if h.encoder.is_empty() {
-                        s.d_none.to_owned()
-                    } else {
-                        h.encoder.clone()
-                    },
-                ),
-                (s.d_encode, ms(u32::from(h.encode_ms))),
-                (s.d_fps, format!("{} / {}", h.fps, h.fps_cap)),
-                (
-                    s.d_bitrate,
-                    format!("{} / {} kbps", h.sent_kbps, h.target_kbps),
-                ),
-                (s.d_capture, format!("{}×{}", h.width, h.height)),
-                (s.d_fec, format!("{:.1}%", f64::from(h.fec_permille) / 10.0)),
-                (s.d_profile, h.profile.clone()),
-                (s.d_router, opt_ms(router)),
-            ]
-        }
-    };
-    vec![(s.d_local, local), (s.d_remote, remote)]
+    let remote = q.host.as_ref().map(|h| {
+        let router = (h.router_ms != peerdesk_core::stats::UNKNOWN).then(|| u32::from(h.router_ms));
+        vec![
+            (
+                s.d_encoder,
+                if h.encoder.is_empty() {
+                    s.d_none.to_owned()
+                } else {
+                    h.encoder.clone()
+                },
+            ),
+            (s.d_encode, ms(u32::from(h.encode_ms))),
+            (s.d_fps, format!("{} / {}", h.fps, h.fps_cap)),
+            (
+                s.d_bitrate,
+                format!("{} / {} kbps", h.sent_kbps, h.target_kbps),
+            ),
+            (s.d_capture, format!("{}×{}", h.width, h.height)),
+            (s.d_fec, format!("{:.1}%", f64::from(h.fec_permille) / 10.0)),
+            (s.d_profile, h.profile.clone()),
+            (s.d_router, opt_ms(router)),
+        ]
+    });
+    Some(DetailRows {
+        level,
+        status,
+        warning,
+        metrics,
+        local,
+        remote,
+    })
 }
 
 #[cfg(test)]
@@ -604,8 +602,8 @@ mod tests {
         let s = &EN;
         let meter = NetMeter::default();
         // 还没有数据
-        let rows = detail_rows(None, &meter, "Direct", 0, s);
-        assert_eq!(rows.len(), 1);
+        let rows = detail_rows(None, &meter, 0, s);
+        assert!(rows.is_none());
         // 对方是老版本（没有状态）
         let q = LinkQuality {
             rtt_ms: 21,
@@ -615,14 +613,15 @@ mod tests {
             fec: "RS",
             ..LinkQuality::default()
         };
-        let rows = detail_rows(Some(&q), &meter, "Direct", 30, s);
-        assert_eq!(rows[1].1[0].1, s.d_old_peer);
-        assert!(rows[0]
-            .1
+        let rows = detail_rows(Some(&q), &meter, 30, s).expect("local sample");
+        assert!(rows.remote.is_none());
+        assert_eq!(rows.metrics[1].1, "30 fps");
+        assert!(rows
+            .local
             .iter()
             .any(|(k, v)| *k == s.d_picture && v.contains("1920×1080")));
-        assert!(rows[0]
-            .1
+        assert!(rows
+            .local
             .iter()
             .any(|(k, v)| *k == s.d_router && v == s.d_unknown));
         // 对方发了状态；网络差
@@ -642,18 +641,15 @@ mod tests {
             }),
             ..q
         };
-        let rows = detail_rows(Some(&q), &meter, "Direct", 30, s);
-        let remote = &rows[1].1;
+        let rows = detail_rows(Some(&q), &meter, 30, s).expect("local sample");
+        let remote = rows.remote.as_ref().expect("host status");
         assert!(remote
             .iter()
             .any(|(k, v)| *k == s.d_encoder && v == "硬件 NVIDIA"));
         assert!(remote.iter().any(|(k, v)| *k == s.d_router && v == "2 ms"));
-        assert!(rows[0]
-            .1
-            .iter()
-            .any(|(k, v)| *k == s.d_net && v.starts_with(s.d_poor)));
-        assert!(rows[0]
-            .1
+        assert_eq!(rows.status, s.d_poor);
+        assert!(rows
+            .local
             .iter()
             .any(|(k, v)| *k == s.d_reaction && v == "120 ms"));
         // 对方编码器名字还没报上来；网络一般
@@ -669,15 +665,14 @@ mod tests {
             }),
             ..q
         };
-        let rows = detail_rows(Some(&q2), &meter, "Relay", 5, s);
-        assert!(rows[1]
-            .1
+        let rows = detail_rows(Some(&q2), &meter, 5, s).expect("remote sample");
+        assert!(rows
+            .remote
+            .as_ref()
+            .expect("host status")
             .iter()
             .any(|(k, v)| *k == s.d_encoder && v == s.d_none));
-        assert!(rows[0]
-            .1
-            .iter()
-            .any(|(k, v)| *k == s.d_net && v.starts_with(s.d_fair)));
+        assert_eq!(rows.status, s.d_fair);
     }
 
     #[test]

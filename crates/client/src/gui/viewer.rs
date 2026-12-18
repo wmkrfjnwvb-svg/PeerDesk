@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use peerdesk_core::frame::Picture;
 use peerdesk_core::proto::{Caps, PeerOs, PowerAction, Purpose};
 
+mod details;
 mod menus;
 
 use super::assistant::{os_label, Shortcut};
@@ -1540,43 +1541,14 @@ impl Viewer {
 
         // 详情面板：两端的网络、画面、编解码（工具条“详情”按钮或 F12 打开）
         if self.overlay {
-            let route = route_name(self.phase.route(), s);
+            let route = route_name(counts.route.or(self.phase.route()), s);
             let path = match self.phase.detail() {
                 "" => route.to_owned(),
                 detail => format!("{route} · {detail}"),
             };
             let fps = u32::try_from(self.fps.fps(now)).unwrap_or(u32::MAX);
-            let rows = detail_rows(self.quality.as_ref(), &self.net, &path, fps, s);
-            let p = Palette::of(ctx);
-            let mut open = true;
-            egui::Window::new(s.d_title)
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::RIGHT_TOP, vec2(-12.0, 64.0))
-                .max_height((screen.height() - 112.).max(76.))
-                .max_width((screen.width() - 56.).max(180.))
-                .vscroll(true)
-                .show(ctx, |ui| {
-                    for (section, items) in rows {
-                        ui.label(text(section, font::SMALL, Weight::Semibold).color(p.accent.text));
-                        egui::Grid::new(section)
-                            .num_columns(2)
-                            .spacing(vec2(16.0, 6.0))
-                            .striped(false)
-                            .show(ui, |ui| {
-                                for (name, value) in items {
-                                    ui.label(RichText::new(name).color(p.muted));
-                                    ui.label(text(value, font::SMALL, Weight::Medium).color(p.ink));
-                                    ui.end_row();
-                                }
-                            });
-                        ui.add_space(space::S8);
-                    }
-                });
-            if !open {
-                self.overlay = false;
-            }
+            let rows = detail_rows(self.quality.as_ref(), &self.net, fps, s);
+            self.overlay = details::show(ctx, self.id, s, &p, &path, rows.as_ref());
         }
         if let Some(window) = &mut self.paste_window {
             if !window.show(ctx, s, &self.peer_name) {
@@ -2065,6 +2037,7 @@ mod control_flow_tests {
         }
         fn labels(&mut self) -> Vec<String> {
             self.draw(vec![]);
+            self.draw(vec![]);
             self.draw(vec![])
                 .0
                 .shapes
@@ -2095,6 +2068,8 @@ mod control_flow_tests {
             assert!(screen.labels().iter().any(|v| v == icon::CHECK));
             screen.click(s.details);
             assert!(screen.viewer.overlay);
+            assert!(!egui::Popup::is_any_open(&screen.ctx));
+            screen.click(icon::DOTS_THREE);
             screen.click(s.original_size);
             assert!(!screen.viewer.original);
         }
@@ -2208,6 +2183,75 @@ mod control_flow_tests {
             }
             screen.click(s.sc_undo);
             assert!(!egui::Popup::is_any_open(&screen.ctx));
+        }
+    }
+
+    fn sample_quality() -> peerdesk_net::controller::LinkQuality {
+        peerdesk_net::controller::LinkQuality {
+            rtt_ms: 38,
+            loss_permille: 3,
+            queue_ms: 4,
+            router_ms: Some(2),
+            recv_kbps: 6420,
+            width: 2560,
+            height: 1440,
+            decoder: "VideoToolbox".into(),
+            decode_ms: 6,
+            reaction_ms: Some(72),
+            fec: "RS",
+            host: Some(peerdesk_core::stats::HostStats {
+                encoder: "NVIDIA NVENC".into(),
+                width: 2560,
+                height: 1440,
+                fps: 59,
+                fps_cap: 60,
+                encode_ms: 5,
+                sent_kbps: 6430,
+                target_kbps: 8000,
+                fec_permille: 50,
+                profile: "stable".into(),
+                router_ms: 3,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn assistant_details_show_measured_values_and_close_without_changing_view() {
+        for s in [&ZH, &EN] {
+            let mut a = Screen::connected(s, PeerOs::Windows);
+            a.size = vec2(1152., 800.);
+            a.click(icon::DOTS_THREE);
+            a.click(s.details);
+            let waiting = a.labels();
+            assert!(waiting.iter().any(|v| v == s.d_waiting), "{waiting:?}");
+            assert!(!a.labels().iter().any(|v| v == s.d_good));
+            let q = sample_quality();
+            a.viewer.net.push(&q);
+            a.viewer.quality = Some(q);
+            a.viewer.fps.record(a.viewer.started.elapsed(), 48);
+            let labels = a.labels();
+            for label in [
+                s.d_title,
+                s.d_local,
+                s.d_remote,
+                "38 ms",
+                "48 fps",
+                "0.3%",
+                "2560×1440",
+                "NVIDIA NVENC",
+                "59 / 60",
+            ] {
+                assert!(
+                    labels.iter().any(|v| v == label),
+                    "missing {label:?}: {labels:?}"
+                );
+            }
+            a.size = vec2(320., 240.);
+            a.click(icon::X);
+            assert!(!a.viewer.overlay);
+            assert!(!a.viewer.original);
+            assert!(a.last.as_ref().is_some_and(|o| o.open));
         }
     }
 
