@@ -1,10 +1,9 @@
 //! 桌面访问凭据。临时密码只在内存中，本机长期密码与已保存的连接密码分开加密。
 use super::{i18n::Strings, password};
-use crate::vault::{KeyStore, Vault, VaultError};
+use crate::vault::{KeyStore, Scope, Vault, VaultError, HOST_FOLDER as FOLDER};
 use peerdesk_core::auth::Auth;
 use std::path::{Path, PathBuf};
 
-const FOLDER: &str = "host-access";
 const ENTRY: &str = "access";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,14 +79,14 @@ pub(super) fn vault_error(error: &VaultError, s: &Strings) -> String {
 
 impl Access {
     pub fn load(dir: &Path, keys: &dyn KeyStore, s: &Strings) -> Result<Self, String> {
-        let folder = dir.join(FOLDER);
         let mut access = Self {
             mode: Mode::Temporary,
             temporary: password::generate()?,
             security: String::new(),
         };
         // 默认模式不会唤起系统钥匙串。已配置的凭据打不开时不得悄悄切到临时访问。
-        let Some(vault) = Vault::open_existing(&folder, keys).map_err(|e| vault_error(&e, s))?
+        let Some(vault) =
+            Vault::existing_for(dir, keys, Scope::Host).map_err(|e| vault_error(&e, s))?
         else {
             return Ok(access);
         };
@@ -135,7 +134,7 @@ impl Access {
         let folder = dir.join(FOLDER);
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let temporary = password::generate()?;
-        let mut vault = Vault::open(&folder, keys).map_err(|e| vault_error(&e, s))?;
+        let mut vault = Vault::open_for(dir, keys, Scope::Host).map_err(|e| vault_error(&e, s))?;
         vault.put(ENTRY, &record).map_err(|e| e.to_string())?;
         self.mode = mode;
         self.security = secret;
@@ -211,12 +210,18 @@ mod tests {
         key: Cell<Option<[u8; 32]>>,
         locked: Cell<bool>,
         reads: Cell<usize>,
+        #[cfg(target_os = "linux")]
+        missing: Cell<bool>,
     }
     impl KeyStore for Store {
-        fn load(&self) -> Result<Option<[u8; 32]>, String> {
+        fn load(&self) -> Result<Option<[u8; 32]>, crate::vault::KeyError> {
             self.reads.set(self.reads.get() + 1);
+            #[cfg(target_os = "linux")]
+            if self.missing.get() {
+                return Err(crate::vault::KeyError::MissingService);
+            }
             if self.locked.get() {
-                Err("locked".into())
+                Err(crate::vault::KeyError::Other("locked".into()))
             } else {
                 Ok(self.key.get())
             }
@@ -407,15 +412,139 @@ mod tests {
         let store = Store::default();
         let mut saved = SavedPasswords::new(&dir, &store);
         saved.set("a", Some("old")).unwrap();
-        let tmp = dir.join(crate::vault::FILE).with_extension("vault.tmp");
-        std::fs::create_dir(&tmp).unwrap();
-        assert!(saved.set("a", Some("new")).is_err());
-        assert_eq!(saved.get("a").unwrap(), Some("old"));
-        assert!(saved.set("a", None).is_err());
-        std::fs::remove_dir(&tmp).unwrap();
+        // 用非目录阻止临时文件写入，测试不依赖随机临时文件名。
+        let backup = dir.with_extension("backup");
+        for value in [Some("new"), None] {
+            std::fs::rename(&dir, &backup).unwrap();
+            std::fs::write(&dir, b"not a directory").unwrap();
+            assert!(saved.set("a", value).is_err());
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::rename(&backup, &dir).unwrap();
+            assert_eq!(saved.get("a").unwrap(), Some("old"));
+        }
         saved.set("a", None).unwrap();
         assert!(Vault::open(&dir, &store).unwrap().get("a").is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_service_uses_separate_local_keys_and_reopens_after_service_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = isolated("local");
+        let store = Store::default();
+        store.missing.set(true);
+        let mut access = Access::load(&root, &store, &ZH).unwrap();
+        let mut saved = SavedPasswords::new(&root, &store);
+        assert_eq!(saved.get("remote").unwrap(), None);
+        assert!(!root.join("identity.key").exists());
+        assert_eq!(store.reads.get(), 0);
+        let temporary = access.self_password().to_owned();
+        saved.set("remote", Some("secret-connection")).unwrap();
+        access
+            .save(&root, &store, Mode::Security, "secret-incoming", &ZH)
+            .unwrap();
+        assert!(store.key.get().is_none());
+        let outgoing = root.join(crate::vault::FILE);
+        let incoming = root.join(FOLDER).join(crate::vault::FILE);
+        for file in [&incoming, &outgoing] {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let bytes = std::fs::read(file).unwrap();
+            assert!(bytes.starts_with(b"PDV2"));
+            let text = String::from_utf8_lossy(&bytes);
+            for plain in ["secret-connection", "secret-incoming", &temporary, "remote"] {
+                assert!(!text.contains(plain));
+            }
+        }
+        let read_count = store.reads.get();
+        store.missing.set(false);
+        let next = Access::load(&root, &store, &ZH).unwrap();
+        assert_eq!(next.mode, Mode::Security);
+        assert_eq!(next.self_password(), "secret-incoming");
+        assert!(next.temporary().is_none());
+        let mut again = SavedPasswords::new(&root, &store);
+        assert_eq!(again.get("remote").unwrap(), Some("secret-connection"));
+        again.set("remote", Some("replacement")).unwrap();
+        assert_eq!(store.reads.get(), read_count);
+        assert_eq!(
+            SavedPasswords::new(&root, &store).get("remote").unwrap(),
+            Some("replacement")
+        );
+        let original = std::fs::read(&outgoing).unwrap();
+        std::fs::copy(&incoming, &outgoing).unwrap();
+        assert_eq!(Vault::open(&root, &store).unwrap_err(), VaultError::Corrupt);
+        std::fs::write(&outgoing, &original).unwrap();
+        let key_file = root.join("identity.key");
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Vault::open(&root, &store).unwrap_err(), VaultError::Corrupt);
+        std::fs::remove_file(&key_file).unwrap();
+        assert!(Access::load(&root, &store, &ZH).is_err());
+        assert_eq!(Vault::open(&root, &store).unwrap_err(), VaultError::Corrupt);
+        assert!(!key_file.exists());
+        assert_eq!(std::fs::read(&outgoing).unwrap(), original);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_service_does_not_rekey_an_existing_keyring_vault() {
+        let root = isolated("keep-keyring");
+        let store = Store::default();
+        let mut saved = SavedPasswords::new(&root, &store);
+        saved.set("host", Some("original")).unwrap();
+        let file = root.join(crate::vault::FILE);
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(bytes.starts_with(b"PDV1"));
+        store.missing.set(true);
+        assert!(matches!(
+            SavedPasswords::new(&root, &store).set("host", Some("new")),
+            Err(VaultError::NoKeychain(_))
+        ));
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+        assert!(!root.join("identity.key").exists());
+        store.missing.set(false);
+        assert_eq!(
+            SavedPasswords::new(&root, &store).get("host").unwrap(),
+            Some("original")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absent_dbus_session_saves_with_the_real_linux_backend() {
+        // 仅在断开用户 D-Bus 的子进程中调用系统钥匙串。不能改并行测试进程的环境。
+        const CHILD: &str = "PEERDESK_TEST_MISSING_DBUS_CHILD";
+        const NO_BUS: &str = "unix:path=/nonexistent/peerdesk/test-no-session";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(), NO_BUS);
+            let root = isolated("no-bus");
+            let mut saved = SavedPasswords::new(&root, &crate::keychain::SAVED);
+            saved.set("demo", Some("synthetic")).unwrap();
+            let mut reopened = SavedPasswords::new(&root, &crate::keychain::SAVED);
+            assert_eq!(reopened.get("demo").unwrap(), Some("synthetic"));
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gui::access::tests::absent_dbus_session_saves_with_the_real_linux_backend",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+            .output()
+            .unwrap();
+        assert!(
+            outcome.status.success()
+                && String::from_utf8_lossy(&outcome.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
     }
 
     #[test]

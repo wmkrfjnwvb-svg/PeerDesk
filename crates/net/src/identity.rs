@@ -77,26 +77,107 @@ impl Identity {
         })
     }
 
-    /// 从目录加载身份；不存在时生成并保存。私钥文件只允许当前用户读写。
+    /// 从目录加载身份。证书和私钥同时不存在时才生成，不覆盖孤立的原件。
     pub fn load_or_create(dir: &Path) -> Result<Self, NetError> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
         let (cert_path, key_path) = (dir.join(CERT_FILE), dir.join(KEY_FILE));
         if cert_path.is_file() && key_path.is_file() {
-            return Ok(Self {
-                cert_der: std::fs::read(&cert_path).map_err(|e| io("读取", &cert_path, &e))?,
-                key_der: std::fs::read(&key_path).map_err(|e| io("读取", &key_path, &e))?,
-            });
+            return Self::read_existing(dir);
+        }
+        std::fs::create_dir_all(dir).map_err(|e| io("创建目录", dir, &e))?;
+        // 首次启动的窗口、会话和凭据保存可能同时需要身份。锁仅用于首次生成，
+        // 锁内再次检查，最后原子发布证书，确保接收方不会看到只写了一部分的密钥。
+        let lock_path = dir.join("identity.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| io("打开", &lock_path, &e))?;
+        lock.lock().map_err(|e| io("锁定", &lock_path, &e))?;
+        if cert_path
+            .try_exists()
+            .map_err(|e| io("读取", &cert_path, &e))?
+            || key_path
+                .try_exists()
+                .map_err(|e| io("读取", &key_path, &e))?
+        {
+            return Self::read_existing(dir);
         }
         let identity = Self::generate()?;
-        std::fs::create_dir_all(dir).map_err(|e| io("创建目录", dir, &e))?;
-        std::fs::write(&key_path, &identity.key_der).map_err(|e| io("写入", &key_path, &e))?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| io("设置权限", &key_path, &e))?;
+        options.mode(0o600);
+        let mut private = options
+            .open(&key_path)
+            .map_err(|e| io("创建", &key_path, &e))?;
+        let tmp = dir.join("identity.crt.tmp");
+        let result = (|| {
+            private
+                .write_all(&identity.key_der)
+                .and_then(|()| private.sync_all())
+                .map_err(|e| io("写入", &key_path, &e))?;
+            let mut cert = options.open(&tmp).map_err(|e| io("创建", &tmp, &e))?;
+            let write = cert
+                .write_all(&identity.cert_der)
+                .and_then(|()| cert.sync_all());
+            drop(cert);
+            write
+                .and_then(|()| std::fs::rename(&tmp, &cert_path))
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    io("写入", &cert_path, &e)
+                })
+        })();
+        drop(private);
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&key_path);
+            return Err(error);
         }
-        std::fs::write(&cert_path, &identity.cert_der).map_err(|e| io("写入", &cert_path, &e))?;
         Ok(identity)
+    }
+
+    fn read_existing(dir: &Path) -> Result<Self, NetError> {
+        let (cert, key) = (dir.join(CERT_FILE), dir.join(KEY_FILE));
+        Ok(Self {
+            cert_der: std::fs::read(&cert).map_err(|e| io("读取", &cert, &e))?,
+            key_der: std::fs::read(&key).map_err(|e| io("读取", &key, &e))?,
+        })
+    }
+
+    /// 仅从已有身份派生本地加密密钥。身份缺失、损坏或私钥权限过宽时拒绝使用。
+    #[cfg(target_os = "linux")]
+    pub fn local_key(dir: &Path, purpose: &[u8]) -> Result<[u8; 32], NetError> {
+        use ring::hkdf;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::os::unix::fs::PermissionsExt;
+
+        let key = dir.join(KEY_FILE);
+        let meta = key.symlink_metadata().map_err(|e| io("读取", &key, &e))?;
+        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(NetError::Io(
+                "客户端私钥必须为仅本用户可读写的普通文件".into(),
+            ));
+        }
+        let id = Self::read_existing(dir)?;
+        rustls::sign::CertifiedKey::from_der(
+            vec![CertificateDer::from(id.cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_der.clone())),
+            &rustls::crypto::ring::default_provider(),
+        )
+        .map_err(|_| NetError::Tls("客户端身份校验失败".into()))?;
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"PeerDesk local credentials v2");
+        let prk = salt.extract(&id.key_der);
+        let mut key = [0u8; 32];
+        prk.expand(&[purpose], hkdf::HKDF_SHA256)
+            .and_then(|okm| okm.fill(&mut key))
+            .map_err(|_| NetError::Tls("派生本地密钥失败".into()))?;
+        Ok(key)
     }
 
     /// 证书的 DER 编码。
@@ -159,6 +240,33 @@ mod tests {
         assert!(!a.key_der().is_empty());
         let debug = format!("{a:?}");
         assert!(debug.contains(&to_hex(&a.fingerprint())));
+    }
+
+    #[test]
+    fn concurrent_initializers_share_an_identity_and_keep_a_surviving_private_key() {
+        let dir = std::env::temp_dir().join(format!("peerdesk-id-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let barrier = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            let work: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        Identity::load_or_create(&dir).unwrap().fingerprint()
+                    })
+                })
+                .collect();
+            let ids: Vec<_> = work
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect();
+            assert!(ids.windows(2).all(|pair| pair.first() == pair.last()));
+        });
+        let before = std::fs::read(dir.join(KEY_FILE)).unwrap();
+        std::fs::remove_file(dir.join(CERT_FILE)).unwrap();
+        assert!(Identity::load_or_create(&dir).is_err());
+        assert_eq!(before, std::fs::read(dir.join(KEY_FILE)).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

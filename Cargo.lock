@@ -3443,10 +3443,12 @@ dependencies = [
  "peerdesk-term",
  "png",
  "raw-window-handle",
+ "secret-service",
  "sys-locale",
  "tokio",
  "tray-icon",
  "win32console",
+ "zbus 4.4.0",
 ]
 
 [[package]]

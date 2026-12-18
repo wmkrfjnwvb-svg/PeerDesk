@@ -1,13 +1,10 @@
-//! 保存的连接密码（加密）。
+//! 连接密码与本机安全密码各保存一份独立的 XChaCha20-Poly1305 密文。
 //!
-//! 文件 `passwords.vault` 在数据目录里，内容用 XChaCha20-Poly1305 加密，文件里没有明文。密钥是随机生成的 32 字节，
-//! 存在系统的钥匙串里（Windows 凭据管理器、macOS 钥匙串、Linux Secret Service，见 `keychain.rs`），不和文件放在一起。
-//! 钥匙串用不了时不保存密码（[`VaultError::NoKeychain`]），界面说明原因，不退回明文。
+//! PDV1 的随机密钥由系统钥匙串保管。仅 Linux 首次保存明确缺少 Secret Service 时，
+//! PDV2 使用设备私钥分用途派生密钥。已有文件严格按标记读取，不因服务状态变化而换密钥。
+//! 本地模式无法防护同时取得设备私钥与密码库的攻击者。临时访问密码不写入此文件。
 //!
-//! 以后多设备同步：只同步这个加密文件，密钥用账户密钥再包一层（端到端加密，服务器看不到内容）。
-//! 这里只管本机的加密存取，同步时再加一层。
-//!
-//! 文件格式：`PDV1`（4 字节）+ 随机数（24 字节）+ 密文。明文是一行一条：`地址的十六进制\t密码的十六进制`。
+//! 文件格式为 4 字节标记 + 24 字节随机数 + 密文。每条记录为十六进制的地址和密码。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,7 +16,42 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 /// 文件名（在数据目录里）。
 pub const FILE: &str = "passwords.vault";
 const MAGIC: &[u8; 4] = b"PDV1";
+#[cfg(target_os = "linux")]
+const LOCAL_MAGIC: &[u8; 4] = b"PDV2";
 const NONCE_LEN: usize = 24;
+pub(crate) const HOST_FOLDER: &str = "host-access";
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Scope {
+    Saved,
+    Host,
+}
+
+impl Scope {
+    fn path(self, root: &Path) -> PathBuf {
+        match self {
+            Self::Saved => root.join(FILE),
+            Self::Host => root.join(HOST_FOLDER).join(FILE),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn local_key(self, root: &Path) -> Result<[u8; 32], VaultError> {
+        let purpose: &[u8] = match self {
+            Self::Saved => b"outgoing/saved-passwords",
+            Self::Host => b"incoming/host-access",
+        };
+        peerdesk_net::Identity::local_key(root, purpose).map_err(|_| VaultError::Corrupt)
+    }
+}
+
+/// 缺少服务和拒绝访问的处理必须不同。
+#[derive(Debug)]
+pub enum KeyError {
+    #[cfg(target_os = "linux")]
+    MissingService,
+    Other(String),
+}
 
 /// 存放加密密钥的地方（系统钥匙串；测试里用内存）。
 pub trait KeyStore {
@@ -27,7 +59,7 @@ pub trait KeyStore {
     ///
     /// # Errors
     /// 钥匙串用不了。
-    fn load(&self) -> Result<Option<[u8; 32]>, String>;
+    fn load(&self) -> Result<Option<[u8; 32]>, KeyError>;
 
     /// 保存密钥。
     ///
@@ -47,6 +79,16 @@ pub enum VaultError {
     Corrupt,
 }
 
+impl From<KeyError> for VaultError {
+    fn from(error: KeyError) -> Self {
+        match error {
+            #[cfg(target_os = "linux")]
+            KeyError::MissingService => Self::NoKeychain("没有 Secret Service".into()),
+            KeyError::Other(reason) => Self::NoKeychain(reason),
+        }
+    }
+}
+
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -60,6 +102,7 @@ impl fmt::Display for VaultError {
 /// 保存的密码：地址 → 密码。
 pub struct Vault {
     path: PathBuf,
+    magic: &'static [u8; 4],
     cipher: XChaCha20Poly1305,
     entries: BTreeMap<String, String>,
 }
@@ -80,21 +123,38 @@ impl Vault {
     /// # Errors
     /// 钥匙串用不了、文件读不了或解不开。
     pub fn open(dir: &Path, keys: &dyn KeyStore) -> Result<Self, VaultError> {
-        if let Some(opened) = Self::open_existing(dir, keys)? {
+        Self::open_for(dir, keys, Scope::Saved)
+    }
+
+    pub(crate) fn open_for(
+        root: &Path,
+        keys: &dyn KeyStore,
+        scope: Scope,
+    ) -> Result<Self, VaultError> {
+        if let Some(opened) = Self::existing_for(root, keys, scope)? {
             return Ok(opened);
         }
-        let key = match keys.load().map_err(VaultError::NoKeychain)? {
-            Some(key) => key,
-            None => {
+        let (magic, key) = match keys.load() {
+            Ok(Some(key)) => (MAGIC, key),
+            Ok(None) => {
                 let mut key = [0u8; 32];
                 getrandom::getrandom(&mut key)
                     .map_err(|e| VaultError::NoKeychain(e.to_string()))?;
                 keys.store(&key).map_err(VaultError::NoKeychain)?;
-                key
+                (MAGIC, key)
             }
+            #[cfg(target_os = "linux")]
+            Err(KeyError::MissingService) => {
+                // 只允许新建库时初始化客户端身份。旧库重开绝不创建或替换身份。
+                peerdesk_net::Identity::load_or_create(root)
+                    .map_err(|e| VaultError::Io(e.to_string()))?;
+                (LOCAL_MAGIC, scope.local_key(root)?)
+            }
+            Err(KeyError::Other(reason)) => return Err(VaultError::NoKeychain(reason)),
         };
         Ok(Self {
-            path: dir.join(FILE),
+            path: scope.path(root),
+            magic,
             cipher: XChaCha20Poly1305::new(&key.into()),
             entries: BTreeMap::new(),
         })
@@ -105,21 +165,31 @@ impl Vault {
         dir: &Path,
         keys: &dyn KeyStore,
     ) -> Result<Option<Self>, VaultError> {
-        let path = dir.join(FILE);
+        Self::existing_for(dir, keys, Scope::Saved)
+    }
+
+    pub(crate) fn existing_for(
+        root: &Path,
+        keys: &dyn KeyStore,
+        scope: Scope,
+    ) -> Result<Option<Self>, VaultError> {
+        let path = scope.path(root);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(VaultError::Io(e.to_string())),
         };
-        // 原文件存在但密钥丢失时，保留密文，不能生成新密钥覆盖。
-        let key = keys
-            .load()
-            .map_err(VaultError::NoKeychain)?
-            .ok_or(VaultError::Corrupt)?;
+        let (magic, key) = match bytes.first_chunk::<4>() {
+            Some(MAGIC) => (MAGIC, keys.load()?.ok_or(VaultError::Corrupt)?),
+            #[cfg(target_os = "linux")]
+            Some(LOCAL_MAGIC) => (LOCAL_MAGIC, scope.local_key(root)?),
+            _ => return Err(VaultError::Corrupt),
+        };
         let cipher = XChaCha20Poly1305::new(&key.into());
-        let entries = decrypt(&cipher, &bytes).ok_or(VaultError::Corrupt)?;
+        let entries = decrypt(&cipher, magic, &bytes).ok_or(VaultError::Corrupt)?;
         Ok(Some(Self {
             path,
+            magic,
             cipher,
             entries,
         }))
@@ -159,11 +229,30 @@ impl Vault {
     }
 
     fn save(&self) -> Result<(), VaultError> {
-        let bytes = encrypt(&self.cipher, &self.entries).map_err(VaultError::Io)?;
-        // 先写临时文件再改名：写到一半断电也不会把原来的文件弄坏
-        let tmp = self.path.with_extension("vault.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| VaultError::Io(e.to_string()))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| VaultError::Io(e.to_string()))
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let bytes = encrypt(&self.cipher, self.magic, &self.entries).map_err(VaultError::Io)?;
+        let mut random = [0; 12];
+        getrandom::getrandom(&mut random).map_err(|e| VaultError::Io(e.to_string()))?;
+        let tmp = self
+            .path
+            .with_extension(format!("vault-{}.tmp", hex(&random)));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| VaultError::Io(e.to_string()))?;
+        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        result
+            .and_then(|()| std::fs::rename(&tmp, &self.path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                VaultError::Io(e.to_string())
+            })
     }
 }
 
@@ -186,6 +275,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 fn encrypt(
     cipher: &XChaCha20Poly1305,
+    magic: &[u8; 4],
     entries: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
     let plain: String = entries
@@ -197,15 +287,19 @@ fn encrypt(
     let sealed = cipher
         .encrypt(XNonce::from_slice(&nonce), plain.as_bytes())
         .map_err(|_| "加密失败".to_owned())?;
-    let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + sealed.len());
-    out.extend_from_slice(MAGIC);
+    let mut out = Vec::with_capacity(magic.len() + NONCE_LEN + sealed.len());
+    out.extend_from_slice(magic);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&sealed);
     Ok(out)
 }
 
-fn decrypt(cipher: &XChaCha20Poly1305, bytes: &[u8]) -> Option<BTreeMap<String, String>> {
-    let rest = bytes.strip_prefix(MAGIC.as_slice())?;
+fn decrypt(
+    cipher: &XChaCha20Poly1305,
+    magic: &[u8; 4],
+    bytes: &[u8],
+) -> Option<BTreeMap<String, String>> {
+    let rest = bytes.strip_prefix(magic.as_slice())?;
     let nonce = rest.get(..NONCE_LEN)?;
     let sealed = rest.get(NONCE_LEN..)?;
     let plain = cipher.decrypt(XNonce::from_slice(nonce), sealed).ok()?;
@@ -233,9 +327,9 @@ mod tests {
     }
 
     impl KeyStore for Memory {
-        fn load(&self) -> Result<Option<[u8; 32]>, String> {
+        fn load(&self) -> Result<Option<[u8; 32]>, KeyError> {
             if self.broken {
-                return Err("没有 Secret Service".to_owned());
+                return Err(KeyError::Other("钥匙串已锁定".to_owned()));
             }
             Ok(*self.key.borrow())
         }
@@ -325,8 +419,8 @@ mod tests {
         assert!(VaultError::Io("x".into()).to_string().contains("读写失败"));
         // 别的格式、短文件、坏的十六进制都解不开
         let cipher = XChaCha20Poly1305::new(&[1u8; 32].into());
-        assert!(decrypt(&cipher, b"XXXX").is_none());
-        assert!(decrypt(&cipher, b"PDV1short").is_none());
+        assert!(decrypt(&cipher, MAGIC, b"XXXX").is_none());
+        assert!(decrypt(&cipher, MAGIC, b"PDV1short").is_none());
         assert!(unhex("abc").is_none());
         assert!(unhex("zz").is_none());
         let _ = std::fs::remove_dir_all(&dir);
