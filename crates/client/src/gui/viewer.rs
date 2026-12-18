@@ -1724,29 +1724,61 @@ impl Viewer {
         let p = Palette::of(ctx);
         let d = relay::dialog(&asked, &self.device_name(), self.server_kind(), s);
         let mut answer = None;
+        // Keep both decisions and the timeout outside the scrollable explanation.
+        // The remote viewer can be as small as 320 × 240 logical pixels.
+        let screen = ctx.screen_rect();
+        let compact = screen.width() < RELAY_DIALOG_WIDTH + 64.;
+        let padding: i8 = if compact { 12 } else { 20 };
+        let room = screen.size() - egui::Vec2::splat(2. * (f32::from(padding) + space::S10));
         let frame = Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0_f32, p.line))
+            .stroke(egui::Stroke::new(super::theme::size::LINE, p.line))
             .corner_radius(12)
-            .inner_margin(egui::Margin::same(20));
+            .inner_margin(egui::Margin::same(padding));
         let _ = egui::Modal::new(egui::Id::new(("relay-ask", self.id)))
             .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(RELAY_DIALOG_WIDTH);
+                ui.set_width(RELAY_DIALOG_WIDTH.min(room.x.max(0.)));
                 ui.spacing_mut().item_spacing.y = space::S6;
-                ui.add(egui::Label::new(text(&d.title, font::SUBTITLE, Weight::Semibold)).wrap());
+                let footer = if compact { 80. } else { 56. };
+                egui::ScrollArea::vertical()
+                    .id_salt(("relay-explanation", self.id))
+                    .max_height((room.y - footer).max(48.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(text(&d.title, font::SUBTITLE, Weight::Semibold))
+                                .wrap(),
+                        );
+                        ui.add_space(space::S4);
+                        ui.add(
+                            egui::Label::new(text(d.reason, font::BODY, Weight::Regular)).wrap(),
+                        )
+                        .on_hover_text(&d.details);
+                        ui.add(
+                            egui::Label::new(text(&d.relay, font::BODY, Weight::Regular)).wrap(),
+                        );
+                        if let Some(quota) = d.quota {
+                            ui.label(text(quota, font::SMALL, Weight::Medium).color(p.accent.text));
+                        }
+                        ui.add_space(space::S6);
+                        super::theme::checkbox(
+                            ui,
+                            &p,
+                            &mut self.relay_remember,
+                            s.relay_remember,
+                            true,
+                        );
+                    });
                 ui.add_space(space::S4);
-                ui.add(egui::Label::new(text(d.reason, font::BODY, Weight::Regular)).wrap())
-                    .on_hover_text(&d.details);
-                ui.add(egui::Label::new(text(&d.relay, font::BODY, Weight::Regular)).wrap());
-                if let Some(quota) = d.quota {
-                    ui.label(text(quota, font::SMALL, Weight::Medium).color(p.accent.text));
+                let countdown = text(&d.countdown, font::CAPTION, Weight::Regular).color(p.muted);
+                if compact {
+                    ui.label(countdown.clone());
                 }
-                ui.add_space(space::S6);
-                super::theme::checkbox(ui, &p, &mut self.relay_remember, s.relay_remember, true);
-                ui.add_space(space::S10);
                 ui.horizontal(|ui| {
-                    ui.label(text(&d.countdown, font::CAPTION, Weight::Regular).color(p.muted));
+                    if !compact {
+                        ui.label(countdown);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary_button(ui, &p, s.relay_use, ControlSize::Medium, true).clicked()
                         {
@@ -1772,7 +1804,8 @@ impl Viewer {
         } else {
             let _ = self.handle.answer_relay(answer);
         }
-        outcome.relay_auto |= answer == RelayAnswer::Use && self.relay_remember;
+        let remember = std::mem::take(&mut self.relay_remember);
+        outcome.relay_auto |= answer == RelayAnswer::Use && remember;
     }
 
     fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>, control: bool) {
@@ -1929,5 +1962,120 @@ mod toolbar_layout_tests {
         assert!(toolbar_width(1200.0) <= TOOLBAR_MAX_WIDTH - 22.0);
         assert_eq!(toolbar_name_width(320.0), 60.0);
         assert_eq!(toolbar_name_width(1200.0), super::TOOLBAR_NAME_WIDTH);
+    }
+}
+
+#[cfg(test)]
+mod control_flow_tests {
+    use super::*;
+    use crate::gui::i18n::{EN, ZH};
+
+    struct Screen {
+        ctx: egui::Context,
+        viewer: Viewer,
+        size: egui::Vec2,
+        s: &'static Strings,
+    }
+    impl Screen {
+        fn new(s: &'static Strings, width: f32, height: f32) -> Self {
+            let ctx = egui::Context::default();
+            let _ = crate::gui::theme::install(&ctx);
+            let mut viewer = Viewer::with_purpose(
+                1,
+                "Studio Desktop".into(),
+                ViewHandle::offline_ui(),
+                Purpose::PICTURE,
+            );
+            viewer.demo = Some(RelayDemo::Direct);
+            Self {
+                ctx,
+                viewer,
+                size: vec2(width, height),
+                s,
+            }
+        }
+        fn draw(&mut self, events: Vec<egui::Event>) -> (egui::FullOutput, bool) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            };
+            let mut remember = false;
+            let output = self.ctx.run(input, |ctx| {
+                remember |= self.viewer.ui(ctx, self.s).relay_auto;
+            });
+            (output, remember)
+        }
+        fn click(&mut self, text: &str) -> bool {
+            self.draw(vec![]);
+            self.draw(vec![]);
+            let (out, _) = self.draw(vec![]);
+            let screen = Rect::from_min_size(Pos2::ZERO, self.size);
+            let pos = out
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|item| {
+                    let egui::Shape::Text(t) = &item.shape else {
+                        return None;
+                    };
+                    let area = t.visual_bounding_rect();
+                    let visible = item.clip_rect.intersect(screen);
+                    (t.galley.text().contains(text) && visible.contains_rect(area))
+                        .then_some(area.center())
+                })
+                .unwrap_or_else(|| {
+                    panic!("cannot click fully visible {text:?} in {:?}", self.size)
+                });
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.draw(vec![
+                egui::Event::PointerMoved(pos),
+                pointer(true),
+                pointer(false),
+            ])
+            .1
+        }
+    }
+
+    #[test]
+    fn collapse_and_reopen_the_viewer_controls() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::new(s, 1080., 640.);
+            screen.click(icon::CARET_UP);
+            assert!(!screen.viewer.assistant);
+            screen.click(icon::CARET_DOWN);
+            assert!(screen.viewer.assistant);
+        }
+    }
+
+    #[test]
+    fn narrow_relay_prompt_keeps_both_decisions_reachable_and_cancel_never_remembers() {
+        for s in [&EN, &ZH] {
+            for (width, height) in [(960., 560.), (320., 240.)] {
+                let mut screen = Screen::new(s, width, height);
+                screen.viewer.demo = Some(RelayDemo::Ask);
+                assert!(!screen.click(s.cancel));
+                assert!(screen.viewer.demo.is_none());
+                screen.viewer.demo = Some(RelayDemo::AskOwn);
+                assert!(!screen.click(s.relay_use));
+                assert!(screen.viewer.demo.is_none());
+                if width > 500. {
+                    screen.viewer.demo = Some(RelayDemo::Ask);
+                    screen.click(s.relay_remember);
+                    assert!(screen.viewer.relay_remember);
+                    assert!(!screen.click(s.cancel));
+                    assert!(screen.viewer.demo.is_none());
+                    assert!(!screen.viewer.relay_remember);
+                    screen.viewer.demo = Some(RelayDemo::Ask);
+                    screen.click(s.relay_remember);
+                    assert!(screen.click(s.relay_use));
+                }
+            }
+        }
     }
 }

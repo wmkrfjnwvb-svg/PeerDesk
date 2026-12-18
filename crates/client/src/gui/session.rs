@@ -1463,3 +1463,24 @@ impl ViewEnv for GuiEnv {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl ViewHandle {
+    /// Render the real viewer in UI tests with no socket, clipboard or OS input handler.
+    pub(super) fn offline_ui() -> Self {
+        Self {
+            mode: ViewMode::default(),
+            events: mpsc::channel().1,
+            input: tokio::sync::mpsc::channel(1).0,
+            stop: watch::channel(false).0,
+            slot: Arc::new(FrameSlot::default()),
+            sound: watch::channel(false).0,
+            view: watch::channel((0, 0)).0,
+            files: FilesLink::default(),
+            meter: Arc::new(VisitMeter::new()),
+            switch: Arc::new(PathSwitch::new()),
+            ask: Arc::new(AskSlot::default()),
+            relay: RelayPolicy::Ask,
+        }
+    }
+}
