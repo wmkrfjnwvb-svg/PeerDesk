@@ -30,7 +30,7 @@ def link(libs, packages, src, target, opt):
     subprocess.run(args + [str(HERE / (src + ".rs")), "-o", str(target)], check=True)
 
 
-def build(label, out):
+def build(label, out, wan=False):
     assert label in ("old", "new")
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, CARGO_TARGET_DIR=str(out / ("target-" + label)))
@@ -43,7 +43,7 @@ def build(label, out):
         env["OPENH264_NO_ASM"] = "1"
     libs = artifacts(args + ["test", "--locked", "--release", "-p", "peerdesk-net",
                              "--test", "reaction", "--no-run"], env)
-    link(libs, ("peerdesk_net", "peerdesk_core", "tokio"), "session",
+    link(libs, ("peerdesk_net", "peerdesk_core", "tokio"), "wan" if wan else "session",
          out / ("loop-" + label), "3" if label == "new" else "z")
     if label == "new":
         libs = artifacts(["cargo", "build", "--locked", "--release",
@@ -60,4 +60,5 @@ def build(label, out):
 
 
 if __name__ == "__main__":
-    build(sys.argv[1], Path(sys.argv[2]).resolve())
+    assert sys.argv[3:] in ([], ["wan"])
+    build(sys.argv[1], Path(sys.argv[2]).resolve(), len(sys.argv) == 4)
