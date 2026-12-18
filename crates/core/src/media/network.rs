@@ -113,6 +113,8 @@ pub(super) struct Network {
     arrivals: Arrivals,
     /// 本份反馈中确认收到的最新原片实际交网时刻。补发、校验和探测不证明新档位已送达。
     pub(super) original_sent: Option<Time>,
+    /// 当前报告中明确跳过的原片。不能证明送达，也不能用于恢复。
+    pub(super) original_gap: Option<Time>,
     advancing: bool,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
@@ -147,6 +149,7 @@ impl Network {
             last: None,
             arrivals: Arrivals::Empty,
             original_sent: None,
+            original_gap: None,
             advancing: false,
             rate_seen: None,
             #[cfg(feature = "network-trace")]
@@ -205,6 +208,7 @@ impl Network {
     ) -> FeedbackUpdate {
         self.arrivals = Arrivals::Empty;
         self.original_sent = None;
+        self.original_gap = None;
         self.advancing = false;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
@@ -234,15 +238,18 @@ impl Network {
                 && u64::try_from(packets.len()).is_ok_and(|n| n >= crate::pacer::MIN_BURST_PACKETS)
                 && packets.iter().all(|p| p.recv_time.is_some());
             self.arrivals = Arrivals::from_results(&packets);
-            self.original_sent = packets
-                .iter()
-                .filter(|p| {
-                    p.recv_time.is_some()
-                        && p.sent.frame.is_some()
-                        && p.sent.kind == crate::cc::report::PacketKind::Media
-                })
-                .map(|p| p.sent.send_time)
-                .max();
+            for result in &packets {
+                let sent = &result.sent;
+                if sent.frame.is_none() || sent.kind != crate::cc::report::PacketKind::Media {
+                    continue;
+                }
+                let latest = if result.recv_time.is_some() {
+                    &mut self.original_sent
+                } else {
+                    &mut self.original_gap
+                };
+                *latest = (*latest).max(Some(sent.send_time));
+            }
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
@@ -391,6 +398,8 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        self.original_sent = None;
+        self.original_gap = None;
         self.advancing = false;
         self.estimator.reset_delivery_proof(now);
         #[cfg(feature = "network-trace")]
@@ -553,8 +562,10 @@ mod tests {
         };
         link.feedback(Time(600), Some(&report), 500);
         assert_eq!(link.original_sent, Some(Time(20)));
+        assert_eq!(link.original_gap, Some(Time(60)));
         link.feedback(Time(700), Some(&report), 500);
         assert_eq!(link.original_sent, None);
+        assert_eq!(link.original_gap, None);
     }
 
     #[test]

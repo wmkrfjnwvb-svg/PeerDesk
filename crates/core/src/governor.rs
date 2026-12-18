@@ -29,7 +29,7 @@ const DOWN_AFTER: u32 = 3;
 /// 按帧数（原来 45 帧）要十几秒才升一档，降到 5 帧后几分钟都升不回来。
 const UP_AFTER_US: u64 = 1_500_000;
 /// 编出来的帧超过预算这么多倍算装不进。
-const OVER_BUDGET_TIMES: usize = 2;
+pub(crate) const OVER_BUDGET_TIMES: usize = 2;
 
 /// 画质让到这个 QP 还装不进预算，才让帧率（“画质 → 帧率 → 分辨率”，`docs/research/P-fps-bitrate.md` 第 9.1、10 节）。
 /// 临时值：屏幕内容编码标准（JCT-VC SCC）主观测试里最粗的一档是 QP 37（锚点 22/27/32/37，
@@ -60,14 +60,16 @@ pub(crate) struct FrameCost {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueueCost {
     pub original_sent: Option<Time>,
+    pub original_gap: Option<Time>,
     pub full: bool,
-    pub before_queue: usize,
+    pub pressure_floor: usize,
 }
 
 impl QueueCost {
     pub(crate) fn pressure_at(self, size: usize) -> Option<Time> {
         self.original_sent
-            .filter(|_| self.full && size > self.before_queue)
+            .or(self.original_gap)
+            .filter(|_| self.full && size > self.pressure_floor)
     }
 }
 
@@ -139,6 +141,8 @@ pub struct FpsGovernor {
     calm_since: Option<Time>,
     /// 切路或持续满载降档后，只计之后实际交网并已证实到达的原片。
     recheck_after: Option<Time>,
+    /// 明确缺口结束的退档不延长在途窗口。下一次定价仍须有动作后的原片。
+    gap_drop: Option<Time>,
     /// 只在满载触发退档后延长在途记账。切路和确认排空后解除。
     draining: bool,
     cadence: Cadence,
@@ -181,6 +185,7 @@ impl FpsGovernor {
             strained: 0,
             calm_since: None,
             recheck_after: None,
+            gap_drop: None,
             draining: false,
             cadence: Cadence::default(),
             motion: motion::History::default(),
@@ -272,7 +277,9 @@ impl FpsGovernor {
     }
 
     fn fresh_original(&self, at: Time) -> bool {
-        self.recheck_after.is_none_or(|since| at > since)
+        self.recheck_after
+            .max(self.gap_drop)
+            .is_none_or(|since| at > since)
     }
 
     fn fit_evidence(&self, cost: FrameCost, queue: Option<QueueCost>, now: Time) -> (Fit, Time) {
@@ -286,7 +293,8 @@ impl FpsGovernor {
         }
         // 自己已经扣过的排队不能再触发两倍超支的快速路径。
         if fit == Fit::Strained
-            && queue.is_some_and(|q| cost.size <= q.before_queue.saturating_mul(OVER_BUDGET_TIMES))
+            && queue
+                .is_some_and(|q| cost.size <= q.pressure_floor.saturating_mul(OVER_BUDGET_TIMES))
         {
             return (Fit::Hold, now);
         }
@@ -307,6 +315,7 @@ impl FpsGovernor {
         cost: FrameCost,
         queue: Option<QueueCost>,
     ) {
+        let gap_only = queue.is_some_and(|q| q.original_sent.is_none() && q.original_gap.is_some());
         let (fit, evidence_at) = self.fit_evidence(cost, queue, now);
         if self.same_path
             && queue.is_some_and(|q| {
@@ -317,6 +326,11 @@ impl FpsGovernor {
         }
         if let Some(s) = &mut sample {
             s.pressure_at = s.pressure_at.filter(|&at| self.fresh_original(at));
+            if gap_only {
+                // 本次只有原片缺口。只有本组已经取得两次独立肯定回报，
+                // 才能沿用第二次确认的交网时刻。缺口本身不续期。
+                s.pressure_at = self.motion.before_gap(*s);
+            }
         }
         let price = if self.same_path {
             if self.scene.continuous() {
@@ -334,7 +348,7 @@ impl FpsGovernor {
             && self.scene.continuous()
             && self.same_path;
         let fit = if pending { Fit::Checking } else { fit };
-        self.settle(now, cost, price, fit, evidence_at);
+        self.settle(now, cost, price, fit, evidence_at, gap_only);
     }
 
     pub(crate) fn path_changed(&mut self, now: Time) {
@@ -343,6 +357,7 @@ impl FpsGovernor {
         self.overflow_since = None;
         self.calm_since = None;
         self.recheck_after = Some(now);
+        self.gap_drop = None;
         self.draining = false;
     }
 
@@ -391,6 +406,7 @@ impl FpsGovernor {
             None,
             cost.fit(self.scene, self.quality_limit),
             now,
+            false,
         )
     }
 
@@ -401,6 +417,7 @@ impl FpsGovernor {
         price: Option<Price>,
         fit: Fit,
         evidence_at: Time,
+        gap_only: bool,
     ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
         let at_start = self.fps();
@@ -417,8 +434,15 @@ impl FpsGovernor {
         {
             // 已有整组超支和排队证据。最多降一个档位，再按新间隔重新定价。
             self.over_budget(now, quoted, cost, true);
-            self.recheck_after = Some(now);
-            self.draining = true;
+            if gap_only {
+                // 只见到缺口时，没有证据把迟到的帧继续按排队计费。
+                self.gap_drop = Some(now);
+                self.draining = false;
+            } else {
+                self.gap_drop = None;
+                self.recheck_after = Some(now);
+                self.draining = true;
+            }
             self.forget_motion();
         } else {
             self.on_fit(evidence_at, quoted, cost, fit);
@@ -641,9 +665,66 @@ mod tests {
     fn report(at: u64, full: bool) -> QueueCost {
         QueueCost {
             original_sent: Some(Time(at)),
+            original_gap: None,
             full,
-            before_queue: 20_000,
+            pressure_floor: 20_000,
         }
+    }
+
+    fn missed(at: u64) -> QueueCost {
+        QueueCost {
+            original_sent: None,
+            original_gap: Some(Time(at)),
+            ..report(at, true)
+        }
+    }
+
+    #[test]
+    fn only_a_newer_gap_can_finish_a_group_with_two_confirmations() {
+        for (first, second, third, expected) in [
+            (report(9000, true), report(19000, true), missed(29000), 240),
+            (report(9000, true), report(9000, true), missed(29000), 360),
+            (report(9000, true), report(19000, true), missed(19000), 360),
+            (missed(9000), report(19000, true), missed(29000), 360),
+            (missed(9000), missed(19000), missed(29000), 360),
+        ] {
+            let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+            pressure_frame(&mut g, 10000, first, 47000, false);
+            pressure_frame(&mut g, 20000, second, 47000, false);
+            assert_eq!(pressure_frame(&mut g, 30000, third, 47000, false), expected);
+            assert!(!g.draining());
+        }
+    }
+
+    #[test]
+    fn a_gap_neither_renews_the_next_price_nor_extends_the_queue() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for (i, q) in [
+            report(9000, true),
+            report(19000, true),
+            missed(29000),
+            report(21000, true),
+            report(22000, true),
+            report(23000, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pressure_frame(
+                &mut g,
+                (u64::try_from(i).unwrap() + 1) * 10000,
+                q,
+                47000,
+                false,
+            );
+        }
+        assert_eq!(g.fps(), 240);
+        assert!(!g.draining());
+        for us in [70000, 80000, 90000] {
+            pressure_frame(&mut g, us, report(us - 1, true), 47000, false);
+        }
+        assert_eq!(g.fps(), 144);
+        assert!(g.draining());
     }
 
     #[test]

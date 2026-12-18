@@ -70,10 +70,10 @@ enum AnchorOverlap {
 pub struct ServiceBudget {
     pub(super) link_bps: u64,
     pub(super) queue_us: u64,
-    /// 扣完保护和画像余量、尚未扣排队的原片份额。满载时按目标节奏核算，
-    /// 避免把准入阻塞期间累积的份额当作该帧率可持续的预算。
-    before_queue: u64,
+    /// 连续变化帧必须超过这份原片额度，才考虑按排队退档。
+    pressure_floor: u64,
     original_sent: Option<Time>,
+    original_gap: Option<Time>,
     pub(super) reserved_bytes: u64,
     pub(super) encoder_interval_us: u64,
     width: std::num::NonZeroU16,
@@ -221,8 +221,9 @@ impl ServiceBudget {
     pub(super) fn queue_cost(self) -> crate::governor::QueueCost {
         crate::governor::QueueCost {
             original_sent: self.original_sent,
+            original_gap: self.original_gap,
             full: self.queue_full(),
-            before_queue: usize::try_from(self.before_queue).unwrap_or(usize::MAX),
+            pressure_floor: usize::try_from(self.pressure_floor).unwrap_or(usize::MAX),
         }
     }
 
@@ -476,12 +477,9 @@ impl MediaSender {
         Some(ServiceBudget {
             link_bps: plan.inputs.link_bps,
             queue_us: plan.inputs.queue_delay_us(),
-            before_queue: if plan.inputs.queue_delay_us() >= super::budget::QUEUE_TARGET_US {
-                plan.encoder.after_profile_bytes
-            } else {
-                plan.frame.after_profile_bytes
-            },
+            pressure_floor: plan.motion_pressure_floor(self.governor.draining()),
             original_sent: self.network.original_sent,
+            original_gap: self.network.original_gap,
             reserved_bytes: start.reserved_bytes,
             encoder_interval_us: plan.encoder_interval_us,
             width,

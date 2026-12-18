@@ -38,10 +38,22 @@ pub(super) struct History {
     rates: u64,
     queued: u32,
     first_report: Option<Time>,
+    confirmed: Option<Time>,
     pub price: Option<Price>,
 }
 
 impl History {
+    /// 缺口不能作为送达。只允许在同一组中沿用已有的第二次确认。
+    pub(super) fn before_gap(&self, sample: MotionSample) -> Option<Time> {
+        let gap = sample.pressure_at?;
+        self.confirmed.filter(|&at| {
+            gap > at
+                && self.queued == self.count
+                && self.basis == Some(sample.basis())
+                && !self.expired(sample.started)
+        })
+    }
+
     pub(super) fn expired(&self, now: Time) -> bool {
         self.last
             .is_some_and(|at| now.since(at) >= crate::scale::IDLE_AFTER_US)
@@ -70,6 +82,7 @@ impl History {
         self.count = 0;
         self.queued = 0;
         self.first_report = None;
+        self.confirmed = None;
         self.bytes = 0;
         self.allowance = 0;
         self.rates = 0;
@@ -95,6 +108,9 @@ impl History {
             self.queued += 1;
             at > *self.first_report.get_or_insert(at)
         });
+        if renewed {
+            self.confirmed = sample.pressure_at;
+        }
         self.add(cost, sample.rate_bps, renewed)
     }
 }

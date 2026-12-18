@@ -168,6 +168,28 @@ pub struct Refinement {
 }
 
 impl FrameBudget {
+    /// 满队列本身会扣减本帧的预算。首次退档时，如果按平滑开编间隔还付得起，
+    /// 至少要达到原有的严重超支条件。退档已确认后，旧帧阻塞会拉长开编间隔，
+    /// 这时只用目标节奏的份额。两种情况都不能把排队折扣当作新内容的开销。
+    pub(super) fn motion_pressure_floor(&self, draining: bool) -> u64 {
+        if self.inputs.queue_delay_us() < QUEUE_TARGET_US {
+            return self.frame.after_profile_bytes;
+        }
+        let target = self.encoder.after_profile_bytes;
+        if draining {
+            return target;
+        }
+        let severe = self
+            .frame
+            .bytes
+            .saturating_mul(crate::governor::OVER_BUDGET_TIMES);
+        target.max(
+            self.frame
+                .after_profile_bytes
+                .min(u64::try_from(severe).unwrap_or(u64::MAX)),
+        )
+    }
+
     /// 排队和解码都占满一拍时，只停止追加大帧额度，保留本拍的正常份额。
     pub(super) fn account_decoder(
         &mut self,
@@ -266,6 +288,37 @@ mod tests {
             }),
             profile: Profile::LONG_HAUL,
         }
+    }
+
+    #[test]
+    fn blocked_capture_is_not_a_quote_for_the_first_drop() {
+        // 720p144，突降后第 104–106 帧的平滑间隔与净份额。
+        let mut inputs = Inputs {
+            prior_age_us: 0,
+            link_bps: 1_457_987,
+            fps: 144,
+            feedback: Some(Feedback {
+                queue_delay_us: 106_164,
+                ..Feedback::default()
+            }),
+            profile: Profile::WIRELESS,
+        };
+        for (interval, bytes, threshold) in [
+            (27_646, 1835, 2014),
+            (24_206, 1630, 1764),
+            (19_890, 1111, 1448),
+        ] {
+            let plan = inputs.allocate(interval, Some(interval), Some(0), ContentPolicy::GAME);
+            assert_eq!(plan.motion_pressure_floor(false), threshold);
+            assert!(bytes <= threshold);
+            assert_eq!(plan.motion_pressure_floor(true), 1012);
+            assert!(bytes > plan.motion_pressure_floor(true));
+        }
+        let unblocked = inputs.allocate(6944, None, Some(0), ContentPolicy::GAME);
+        assert_eq!(unblocked.motion_pressure_floor(false), 1012);
+        inputs.feedback = None;
+        let clear = inputs.allocate(19890, Some(19890), Some(0), ContentPolicy::GAME);
+        assert_eq!(clear.motion_pressure_floor(true), 2899);
     }
 
     #[test]
