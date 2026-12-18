@@ -198,6 +198,43 @@ mod tests {
     use std::cell::Cell;
     use std::os::unix::fs::symlink;
     #[test]
+    fn failed_or_revoked_paste_never_publishes_a_partial_file_or_consumes_the_marker(
+    ) -> io::Result<()> {
+        let root = std::env::temp_dir().canonicalize()?.join(nonce()?);
+        let desktop = root.join("home/Desktop");
+        fs::create_dir_all(&desktop)?;
+        let source = root.join("design.txt");
+        fs::write(&source, b"document")?;
+        assert!(Marker::create(&source, &root).is_err());
+        let marker = Marker::create(&root.join("home"), &root)?;
+        let dest = desktop.join(marker.source.file_name().unwrap());
+        fs::copy(&marker.source, &dest)?;
+        assert!(marker
+            .paste(&dest, || true, || Err("offline".into()))
+            .is_err());
+        assert!(!marker.paste(&dest, || true, || Ok(vec![]))?);
+        for stop_after in [2, 3] {
+            let passed = Cell::new(0);
+            let permitted = || {
+                passed.set(passed.get() + 1);
+                passed.get() <= stop_after
+            };
+            assert!(!marker.paste(&dest, permitted, || Ok(vec![source.clone()]))?);
+            assert_eq!(fs::read_dir(&desktop)?.count(), 1);
+            assert!(marker.verify(&dest).is_some());
+        }
+        let linked = root.join("alias");
+        symlink(&source, &linked)?;
+        assert!(marker.paste(&dest, || true, || Ok(vec![linked])).is_err());
+        assert_eq!(fs::read_dir(&desktop)?.count(), 1);
+        assert!(marker.paste(&dest, || true, || Ok(vec![source]))?);
+        assert!(!dest.exists());
+        assert_eq!(fs::read(desktop.join("design.txt"))?, b"document");
+        drop(marker);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn finder_preview_then_paste_repeat_and_revoke() -> io::Result<()> {
         let root = std::env::temp_dir().canonicalize()?.join(nonce()?);
         fs::create_dir(&root)?;

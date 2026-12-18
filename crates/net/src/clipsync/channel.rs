@@ -331,11 +331,21 @@ mod tests {
     async fn a_picture_link_and_a_different_identity_are_never_accepted() {
         let (picture, wrong, _a, _b) = crate::files::tests::loopback().await;
         let (req, rx) = ClipboardChannel::new(&picture).unwrap();
+        // Two requests for the same picture are distinct UI events. A cancelled event must
+        // not cancel its successor, and diagnostics must not print the peer or ticket.
+        let (next, next_rx) = ClipboardChannel::new(&picture).unwrap();
+        assert_eq!(req, req.clone());
+        assert_ne!(req, next);
+        assert_eq!(format!("{req:?}"), "ClipboardChannel { waiting: true }");
         assert!(!req.attach(Arc::new(wrong)));
         assert!(!req.attach(Arc::new(picture)));
         assert!(req.waiting());
         req.cancel();
         assert!(rx.await.is_err());
         assert!(!req.waiting());
+        assert_eq!(format!("{req:?}"), "ClipboardChannel { waiting: false }");
+        assert!(next.waiting());
+        drop(next_rx);
+        assert!(!next.waiting());
     }
 }
