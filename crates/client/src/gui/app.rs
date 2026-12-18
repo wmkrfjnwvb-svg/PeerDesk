@@ -28,7 +28,7 @@ use peerdesk_net::netcheck::NetReport;
 use peerdesk_net::Identity;
 use peerdesk_platform::guide::{guide, mac_settings_names, Action, Guide, Os};
 
-use super::access::{Access, Editor, Mode};
+use super::access::{vault_error, Access, Editor, Mode, SavedPasswords};
 use super::background::{self, Background, Startup};
 use super::book::{Book, Device, Id, Row};
 use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
@@ -237,8 +237,7 @@ struct App {
     form_password: String,
     /// 连上之后把密码加密保存（见 `crate::vault`）。
     remember_password: bool,
-    /// 保存的密码：用到时才打开（打开要读系统钥匙串，有的系统会弹授权框），打不开时记着原因。
-    vault: Option<Result<crate::vault::Vault, crate::vault::VaultError>>,
+    saved_passwords: SavedPasswords<'static>,
     /// 设备簿：连接过的设备和分组。
     book: Book,
     /// 设备的在线状态（订阅收到的现状，见 `presence.rs`）。
@@ -1143,27 +1142,16 @@ impl App {
                 ui.add_space(space::S4);
                 remote = self.password_entry(ui, p);
                 ui.add_space(space::S2);
-                // 记住密码：加密保存在本机（系统钥匙串用不了时不能勾，悬停说明原因）
+                // 即使上次解锁失败，也允许用户取消保存或在下次连接时重试。
                 ui.horizontal(|ui| {
-                    let blocked = match &self.vault {
-                        Some(Err(e)) => Some(e.to_string()),
-                        Some(Ok(_)) | None => None,
-                    };
-                    let r = theme::checkbox(
+                    let _ = theme::checkbox(
                         ui,
                         p,
                         &mut self.remember_password,
                         s.remember_password,
-                        blocked.is_none(),
-                    );
-                    match blocked {
-                        Some(why) => {
-                            let _ = r.on_disabled_hover_text(why);
-                        }
-                        None => {
-                            let _ = r.on_hover_text(s.remember_password_tip);
-                        }
-                    }
+                        true,
+                    )
+                    .on_hover_text(s.remember_password_tip);
                 });
                 ui.add_space(space::S2);
                 // 远程控制是主按钮；终端、文件是图标按钮（和下面列表行里一样），悬停有说明。三个一行
@@ -1605,7 +1593,8 @@ impl App {
         let fingerprint = Identity::load_or_create(&data_dir)
             .map(|id| to_hex(&id.fingerprint()))
             .map_err(|e| format!("{}：{e}", s.err_identity));
-        let access = Access::load(&data_dir, &crate::keychain::HOST);
+        let access = Access::load(&data_dir, &crate::keychain::HOST, s);
+        let saved_passwords = SavedPasswords::new(&data_dir, &crate::keychain::SAVED);
         let editor = Editor::new(access.as_ref().map_or(Mode::Temporary, |a| a.mode));
         let status = if access.is_ok() {
             Status::info(s.ready)
@@ -1706,7 +1695,7 @@ impl App {
             form: ConnectForm::default(),
             form_password: String::new(),
             remember_password: true,
-            vault: None,
+            saved_passwords,
             views: Vec::new(),
             files: {
                 // PEERDESK_GUI_FILES=1：启动就打开文件管理（截图用）
@@ -1845,26 +1834,6 @@ impl App {
         if let Some(host) = &self.host {
             host.stop();
             self.phase = HostPhase::Stopping;
-        }
-    }
-
-    /// 保存的密码（打开一次，之后复用；打不开时返回原因）。
-    fn vault(&mut self) -> Result<&mut crate::vault::Vault, crate::vault::VaultError> {
-        let data_dir = self.data_dir.clone();
-        self.vault
-            .get_or_insert_with(|| crate::vault::Vault::open(&data_dir, &crate::keychain::SAVED))
-            .as_mut()
-            .map_err(|e| e.clone())
-    }
-
-    /// `addr` 保存的密码；没有或打不开时为空。
-    fn saved_password(&mut self, addr: &str) -> String {
-        match self.vault() {
-            Ok(v) => v.get(addr).unwrap_or_default().to_owned(),
-            Err(e) => {
-                log::warn!("{e}");
-                String::new()
-            }
         }
     }
 
@@ -2343,7 +2312,7 @@ impl App {
                     let _ = muted(ui, p, why);
                 }
                 if secondary_button(ui, p, s.access_retry, ControlSize::Small, true).clicked() {
-                    self.access = Access::load(&self.data_dir, &crate::keychain::HOST);
+                    self.access = Access::load(&self.data_dir, &crate::keychain::HOST, s);
                     if let Ok(access) = &self.access {
                         self.editor = Editor::new(access.mode);
                         self.status = Status::info(s.ready);
@@ -2407,6 +2376,7 @@ impl App {
                                     &crate::keychain::HOST,
                                     editor.mode,
                                     &editor.secret,
+                                    s,
                                 )
                             });
                         match result {
@@ -2742,7 +2712,13 @@ impl App {
         if self.focus_if_open(&self.device_title(&device), intent) {
             return;
         }
-        self.form_password = self.saved_password(&device.addr);
+        self.form_password = match self.saved_passwords.get(&device.addr) {
+            Ok(password) => password.unwrap_or_default().to_owned(),
+            Err(error) => {
+                self.status = Status::error(vault_error(&error, self.s));
+                String::new()
+            }
+        };
         self.form.addr = device.code().0;
         self.form.pin = device.pin;
         self.form_error = None;
@@ -4047,12 +4023,8 @@ impl eframe::App for App {
                 self.status = Status::error(book_error(&e, s));
             }
             // 记住密码：加密保存；没勾时删掉以前保存的
-            let saved = self.vault().and_then(|v| match &r.password {
-                Some(pw) => v.put(&r.addr, pw),
-                None => v.remove(&r.addr),
-            });
-            if let Err(e) = saved {
-                self.status = Status::error(e.to_string());
+            if let Err(e) = self.saved_passwords.set(&r.addr, r.password.as_deref()) {
+                self.status = Status::error(vault_error(&e, s));
             }
         }
     }

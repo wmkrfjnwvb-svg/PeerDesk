@@ -16,6 +16,14 @@ PeerDesk Linux 客户端（测试版）
 - 不要用 sudo 运行：root 连不上你的桌面（会报 Authorization required）。
 - 中文显示需要中文字体（Noto Sans CJK 或文泉驿），没有时中文显示为方框：sudo apt install fonts-noto-cjk
 
+保存密码（可选）：
+- “记住密码”和本机安全密码依赖当前桌面用户的 Secret Service。临时密码无需该服务。
+- 已有兼容的密码管理器时，请启用其 Secret Service 功能并解锁默认钥匙串。请在同一用户的图形桌面中运行 PeerDesk。
+- Debian / Ubuntu 的精简 Xfce 桌面若没有此服务，可运行 sudo apt install gnome-keyring libpam-gnome-keyring，
+  注销桌面后用登录密码重新登录。自动登录或远程桌面会话可能仍需手动解锁钥匙串。
+- 解锁后重新连接或再次保存。本机被控若因无法读取凭据而暂停，在访问设置中点“重新读取”。
+  请保留原钥匙串和密码文件，切勿将密码、密钥或密码文件发送给他人。
+
 出问题时把数据目录里的 logs/peerdesk.log 发过来（~/.config/peerdesk/logs/）。
 
 硬件编码（被控端）：Intel 核显装 intel-media-va-driver（较新）或 i965-va-driver（较老），AMD 装 mesa-va-drivers。
