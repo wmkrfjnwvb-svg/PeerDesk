@@ -902,9 +902,15 @@ mod tests {
         match reply {
             Reply::Done => {
                 assert!(!dir.join("a.txt").exists() && !dir.join("夹").exists());
-                // 真的进了回收站：找得回来
-                let trashed = std::fs::read_dir(trash_files(&dir)).unwrap().count();
-                assert!(trashed >= 2, "回收站里应有 2 项，实际 {trashed}");
+                // 仅 freedesktop 后端使用 sandbox 的 XDG_DATA_HOME。Windows 和 macOS
+                // 调用系统回收站，用例只能检查返回值和测试目录，不遍历用户的系统回收站。
+                #[cfg(target_os = "linux")]
+                {
+                    let trashed = std::fs::read_dir(dir.parent().unwrap().join("Trash/files"))
+                        .unwrap()
+                        .count();
+                    assert!(trashed >= 2, "回收站里应有 2 项，实际 {trashed}");
+                }
             }
             Reply::Failed(why) => {
                 // 回收站用不了：必须原样留着，原因里有办法
@@ -915,11 +921,6 @@ mod tests {
                 panic!("{reply:?}")
             }
         }
-    }
-
-    /// 测试用回收站的“files”目录（freedesktop）。
-    fn trash_files(work: &Path) -> PathBuf {
-        work.parent().unwrap().join("Trash/files")
     }
 
     #[test]

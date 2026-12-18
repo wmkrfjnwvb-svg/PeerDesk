@@ -497,8 +497,18 @@ impl TerminalWindow {
             }
         }
         if close_tab && self.active < self.tabs.len() {
-            self.tabs.remove(self.active);
+            self.detach(self.active);
+        }
+    }
+
+    /// Closing a background tab must never redirect keyboard input to another host.
+    fn detach(&mut self, index: usize) {
+        self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        } else if index == self.active {
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.focus_terminal = !self.tabs.is_empty();
         }
     }
 
@@ -556,105 +566,17 @@ impl TerminalWindow {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
         let s = self.s;
-        let several_devices = self.tabs.iter().any(|e| {
-            self.tabs
-                .first()
-                .is_some_and(|f| f.view.device != e.view.device)
-        });
         ui.horizontal_centered(|ui| {
-            let mut close = None;
-            for (i, e) in self.tabs.iter().enumerate() {
-                let mut label = e.view.title();
-                if label.is_empty() {
-                    // 没有标题：有会话号说“会话 N”；在连就说在连；其他（被拒、断开）就叫“终端”
-                    label = match (e.view.tab().id(), e.view.tab().phase()) {
-                        (Some(id), _) => s.term_session_n.replace("{id}", &id.to_string()),
-                        (None, Phase::Connecting) => s.term_connecting.to_owned(),
-                        (None, _) => s.row_terminal.to_owned(),
-                    };
-                }
-                if several_devices {
-                    label = format!("{label} · {}", e.view.device);
-                }
-                let live = matches!(e.view.tab().phase(), Phase::Live);
-                let busy = matches!(
-                    e.view.tab().phase(),
-                    Phase::Connecting | Phase::Reconnecting { .. }
-                );
-                // 一个标签 = 状态点 + 名称 + 关闭：画在同一块圆角底上（选中 = 主色浅底）
-                let font = super::theme::font_id(font::BODY, Weight::Medium);
-                let color = if i == self.active {
-                    p.accent.text
-                } else {
-                    p.ink
-                };
-                let galley = ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), font.clone(), color);
-                let width = galley.size().x + space::S12 + space::S16 + space::S8 + 26.0;
-                let (rect, tab) = ui
-                    .allocate_exact_size(egui::vec2(width.min(260.0), 28.0), egui::Sense::click());
-                let close_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.right() - 16.0, rect.center().y),
-                    egui::Vec2::splat(20.0),
-                );
-                let close_hit = ui.interact(close_rect, tab.id.with("close"), egui::Sense::click());
-                let fill = if i == self.active {
-                    p.accent.soft
-                } else if tab.hovered() {
-                    p.hover
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(rect, radius::CONTROL, fill);
-                let dot_color = if live {
-                    p.direct.solid
-                } else if busy {
-                    p.relay.solid
-                } else {
-                    p.idle.solid
-                };
-                let dot_at = egui::pos2(rect.left() + space::S12, rect.center().y);
-                if live || busy {
-                    ui.painter().circle_filled(dot_at, 4.0, dot_color);
-                } else {
-                    ui.painter()
-                        .circle_stroke(dot_at, 3.5, egui::Stroke::new(1.5_f32, dot_color));
-                }
-                ui.painter()
-                    .with_clip_rect(rect.with_max_x(close_rect.left()))
-                    .text(
-                        egui::pos2(rect.left() + space::S12 + space::S12, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        font,
-                        color,
-                    );
-                if close_hit.hovered() {
-                    ui.painter()
-                        .rect_filled(close_rect, radius::CONTROL, p.hover);
-                }
-                ui.painter().text(
-                    close_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    icon::X,
-                    super::theme::font_id(font::SMALL, Weight::Regular),
-                    p.muted,
-                );
-                let _ = close_hit.clone().on_hover_text(s.term_close_tab);
-                let _ = tab.clone().on_hover_text(&e.view.device);
-                if close_hit.clicked() {
-                    close = Some(i);
-                } else if tab.clicked() {
-                    self.active = i;
-                    self.focus_terminal = true;
-                }
-            }
-            if let Some(i) = close {
-                // 关标签只是脱离：会话在对方电脑上接着跑
-                self.tabs.remove(i);
-                self.active = self.active.min(self.tabs.len().saturating_sub(1));
-            }
+            // Only the tab strip scrolls. Reserve both controls even when titles are long.
+            let reserved = (ControlSize::Small.height() + ui.spacing().item_spacing.x) * 2.;
+            let available = (ui.available_width() - reserved).max(0.);
+            egui::ScrollArea::horizontal()
+                .id_salt("terminal-tabs")
+                .max_width(available)
+                .auto_shrink([true, true])
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| self.tabs_ui(ui, p));
+                });
             if let Some(device) = self.current_device() {
                 if icon_button(ui, p, icon::PLUS, s.term_new_tab, ControlSize::Small).clicked() {
                     self.add_tab(&device, Tab::open(), dark);
@@ -674,8 +596,7 @@ impl TerminalWindow {
                     {
                         if let Some(e) = self.tabs.get_mut(self.active) {
                             if e.view.end_session() {
-                                self.tabs.remove(self.active);
-                                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                                self.detach(self.active);
                             }
                         }
                     }
@@ -692,6 +613,129 @@ impl TerminalWindow {
                 }
             });
         });
+    }
+
+    fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let several_devices = self.tabs.iter().any(|e| {
+            self.tabs
+                .first()
+                .is_some_and(|f| f.view.device != e.view.device)
+        });
+        let mut close = None;
+        for (i, e) in self.tabs.iter().enumerate() {
+            let mut label = e.view.title();
+            if label.is_empty() {
+                // 没有标题：有会话号说“会话 N”；在连就说在连；其他（被拒、断开）就叫“终端”
+                label = match (e.view.tab().id(), e.view.tab().phase()) {
+                    (Some(id), _) => s.term_session_n.replace("{id}", &id.to_string()),
+                    (None, Phase::Connecting) => s.term_connecting.to_owned(),
+                    (None, _) => s.row_terminal.to_owned(),
+                };
+            }
+            if several_devices {
+                label = format!("{label} · {}", e.view.device);
+            }
+            let live = matches!(e.view.tab().phase(), Phase::Live);
+            let busy = matches!(
+                e.view.tab().phase(),
+                Phase::Connecting | Phase::Reconnecting { .. }
+            );
+            // 一个标签 = 状态点 + 名称 + 关闭：画在同一块圆角底上（选中 = 主色浅底）
+            let font = super::theme::font_id(font::BODY, Weight::Medium);
+            let color = if i == self.active {
+                p.accent.text
+            } else {
+                p.ink
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.clone(), font.clone(), color);
+            let width = galley.size().x + space::S12 + space::S16 + space::S8 + 26.0;
+            let (rect, tab) =
+                ui.allocate_exact_size(egui::vec2(width.min(260.0), 28.0), egui::Sense::click());
+            tab.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, i == self.active, &label)
+            });
+            if tab.has_focus() || (i == self.active && self.focus_terminal) {
+                tab.scroll_to_me(None);
+            }
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 16.0, rect.center().y),
+                egui::Vec2::splat(20.0),
+            );
+            let close_hit = ui.interact(close_rect, tab.id.with("close"), egui::Sense::click());
+            close_hit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s.term_close_tab)
+            });
+            let fill = if i == self.active {
+                p.accent.soft
+            } else if tab.hovered() {
+                p.hover
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(rect, radius::CONTROL, fill);
+            let dot_color = if live {
+                p.direct.solid
+            } else if busy {
+                p.relay.solid
+            } else {
+                p.idle.solid
+            };
+            let dot_at = egui::pos2(rect.left() + space::S12, rect.center().y);
+            if live || busy {
+                ui.painter().circle_filled(dot_at, 4.0, dot_color);
+            } else {
+                ui.painter()
+                    .circle_stroke(dot_at, 3.5, egui::Stroke::new(1.5_f32, dot_color));
+            }
+            ui.painter()
+                .with_clip_rect(ui.clip_rect().intersect(rect.with_max_x(close_rect.left())))
+                .text(
+                    egui::pos2(rect.left() + space::S12 + space::S12, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &label,
+                    font,
+                    color,
+                );
+            if tab.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius::CONTROL,
+                    egui::Stroke::new(super::theme::size::LINE_STRONG, p.ring),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if close_hit.hovered() || close_hit.has_focus() {
+                ui.painter()
+                    .rect_filled(close_rect, radius::CONTROL, p.hover);
+            }
+            ui.painter().text(
+                close_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::X,
+                super::theme::font_id(font::SMALL, Weight::Regular),
+                p.muted,
+            );
+            let _ = close_hit.clone().on_hover_text(s.term_close_tab);
+            let hint = if several_devices {
+                label
+            } else {
+                format!("{label} · {}", e.view.device)
+            };
+            let _ = tab.clone().on_hover_text(hint);
+            if close_hit.clicked() {
+                close = Some(i);
+            } else if tab.clicked() {
+                self.active = i;
+                self.focus_terminal = true;
+            }
+        }
+        if let Some(i) = close {
+            // 关标签只是脱离：会话在对方电脑上接着跑
+            self.detach(i);
+        }
     }
 
     fn picker_ui(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
@@ -988,5 +1032,106 @@ impl TermClipboard for SystemTermClip {
     }
     fn write_text(&mut self, text: &str) -> Result<(), String> {
         peerdesk_platform::write_clipboard_text(text)
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use crate::gui::i18n::EN;
+
+    struct Strip {
+        ctx: egui::Context,
+        window: TerminalWindow,
+    }
+
+    impl Strip {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let _ = super::super::theme::install(&ctx);
+            let window = TerminalWindow::new(&EN, Arc::new(|| {}), false);
+            Self { ctx, window }
+        }
+
+        fn frame(&mut self, width: f32, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 100.),
+                )),
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("term-tabs")
+                    .exact_height(36.)
+                    .show(ctx, |ui| {
+                        self.window.tab_bar(ui, &Palette::of(ctx), false);
+                    });
+            })
+        }
+
+        fn click(&mut self, width: f32, glyph: &str) {
+            self.frame(width, vec![]);
+            let output = self.frame(width, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|item| {
+                    let egui::Shape::Text(t) = &item.shape else {
+                        return None;
+                    };
+                    let center = t.visual_bounding_rect().center();
+                    (t.galley.text() == glyph
+                        && item.clip_rect.contains(center)
+                        && center.x > 0.
+                        && center.x < width)
+                        .then_some(center)
+                })
+                .unwrap_or_else(|| panic!("control {glyph:?} was clipped at width {width}"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(
+                width,
+                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+            );
+        }
+    }
+
+    #[test]
+    fn closing_a_tab_on_the_left_keeps_input_on_the_same_device() {
+        let mut bar = Strip::new();
+        for device in ["A", "B", "C"] {
+            bar.window.add_tab(device, Tab::open(), false);
+        }
+        bar.window.active = 1;
+        bar.click(1100., icon::X);
+        assert_eq!(bar.window.tabs.len(), 2);
+        assert_eq!(bar.window.current_device().as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn tools_remain_clickable_when_many_tabs_fill_a_narrow_window() {
+        let mut bar = Strip::new();
+        for i in 0..8 {
+            bar.window
+                .add_tab(&format!("Studio workstation {i}"), Tab::open(), false);
+        }
+        bar.click(520., icon::PLUS);
+        assert_eq!(bar.window.tabs.len(), 9);
+        assert_eq!(
+            bar.window.current_device().as_deref(),
+            Some("Studio workstation 7")
+        );
+        bar.click(520., icon::DOTS_THREE);
+        bar.click(520., EN.term_reattach_menu);
+        assert_eq!(
+            bar.window.picker.as_ref().unwrap().device,
+            "Studio workstation 7"
+        );
     }
 }

@@ -4219,54 +4219,29 @@ fn history_row(
     } else if theme::quiet_icon(&mut cell, p, icon::X, s.recent_remove_tip).clicked() {
         acts.push(Act::RemoveHistory(row.id));
     }
-    let off_tip = s.offline_cause_unknown;
-    if wide {
-        // 已打开的功能：按钮是“已打开”样子，点它切到那个窗口（对方离线也能点，窗口是本机的）
-        let f = side_button(
-            &mut cell,
-            p,
-            s,
-            (icon::FOLDER, s.row_files),
-            open.files,
-            row,
-        );
-        let t = side_button(
-            &mut cell,
-            p,
-            s,
+    if wide || menu.is_none() {
+        let compact = !wide || device_list::Columns::new(rect, s.lang).compact;
+        let mut side = |label, opened: bool, action| {
+            let enabled = row.side_enabled || opened;
+            let response = if compact {
+                cell.add_enabled_ui(enabled, |ui| side_icon_button(ui, p, s, label, opened))
+                    .inner
+            } else {
+                side_button(&mut cell, p, s, label, opened, row)
+            };
+            if response.clicked() && enabled {
+                acts.push(action);
+            }
+            if !enabled {
+                response.on_disabled_hover_text(s.offline_cause_unknown);
+            }
+        };
+        side((icon::FOLDER, s.row_files), open.files, Act::Files(row.id));
+        side(
             (icon::TERMINAL_WINDOW, s.row_terminal),
             open.terminal,
-            row,
+            Act::Terminal(row.id),
         );
-        if f.clicked() && (row.side_enabled || open.files) {
-            acts.push(Act::Files(row.id));
-        }
-        if t.clicked() && (row.side_enabled || open.terminal) {
-            acts.push(Act::Terminal(row.id));
-        }
-        if !row.side_enabled {
-            if !open.files {
-                let _ = f.on_disabled_hover_text(off_tip);
-            }
-            if !open.terminal {
-                let _ = t.on_disabled_hover_text(off_tip);
-            }
-        }
-    } else if menu.is_none() {
-        let f = side_icon_button(&mut cell, p, s, (icon::FOLDER, s.row_files), open.files);
-        let t = side_icon_button(
-            &mut cell,
-            p,
-            s,
-            (icon::TERMINAL_WINDOW, s.row_terminal),
-            open.terminal,
-        );
-        if f.clicked() && (row.side_enabled || open.files) {
-            acts.push(Act::Files(row.id));
-        }
-        if t.clicked() && (row.side_enabled || open.terminal) {
-            acts.push(Act::Terminal(row.id));
-        }
     }
     if open.remote {
         let tip = s.open_tip.replace("{name}", s.remote_control);

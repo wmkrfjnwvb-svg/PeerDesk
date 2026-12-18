@@ -8,22 +8,28 @@ use egui::{pos2, vec2, Rect, Sense, Ui};
 
 pub(super) const HEADER: f32 = size::CONTROL_SMALL;
 
-struct Columns {
+pub(super) struct Columns {
+    pub(super) compact: bool,
     status: f32,
     last: f32,
     actions: f32,
 }
 
 impl Columns {
-    fn new(right: f32, lang: Lang) -> Self {
+    pub(super) fn new(rect: Rect, lang: Lang) -> Self {
         // 给终端、文件及已打开标记留位。缩窄时先截断设备名，完整名称悬停可见。
         let (status_width, last_width, actions_width) = match lang {
             Lang::Zh => (114., 118., 294.),
             Lang::En => (136., 124., 366.),
         };
-        let actions = right - actions_width;
+        // 设备码的末三位常是同名设备的唯一区别。优先保留完整标识和状态；
+        // 列宽不足时只将两个次要操作切成带说明的图标，不按单行按钮状态重新分列。
+        let identity_width = 236.; // 头像和内边距 66、标识 154、列间距 16
+        let compact = rect.width() < identity_width + status_width + last_width + actions_width;
+        let actions = rect.right() - if compact { 266. } else { actions_width };
         let last = actions - last_width;
         Self {
+            compact,
             status: last - status_width,
             last,
             actions,
@@ -33,7 +39,7 @@ impl Columns {
 
 pub(super) fn header(ui: &mut Ui, p: &Palette, s: &Strings) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER), Sense::hover());
-    let columns = Columns::new(rect.right(), s.lang);
+    let columns = Columns::new(rect, s.lang);
     let corners = egui::CornerRadius {
         sw: 0,
         se: 0,
@@ -84,7 +90,7 @@ pub(super) fn details(
     row: &history::Row,
     actions_left: f32,
 ) -> f32 {
-    let cols = Columns::new(rect.right(), s.lang);
+    let cols = Columns::new(rect, s.lang);
     let status_color = if row.dot == history::Dot::Online {
         p.direct.text
     } else {

@@ -219,3 +219,175 @@ fn failed_removals(page: &mut Page) {
     assert!(page.app.toast.is_none());
     assert_eq!(page.app.status.text, ZH.password_remove_failed);
 }
+
+/// Exercise the entire eframe update, including sidebar, layout, clipping and persistence.
+/// The child process has a fresh profile and never starts a host, polls a server or modifies
+/// login settings. Only synthetic device names and device codes are used.
+#[test]
+fn navigate_and_identify_devices() {
+    const CHILD: &str = "PEERDESK_NAV_TEST_PROFILE";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = default_data_dir();
+        assert_eq!(root, PathBuf::from(path));
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("peerdesk-nav-"));
+        assert_eq!(std::env::var(SELFTEST_ENV).as_deref(), Ok("host"));
+        let strings = match std::env::var("PEERDESK_LANG").as_deref() {
+            Ok("zh") => &ZH,
+            _ => &crate::gui::i18n::EN,
+        };
+        launch_navigation(strings);
+        return;
+    }
+    for lang in ["en", "zh"] {
+        let dir = std::env::temp_dir().join(format!("peerdesk-nav-{}-{lang}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(HOST_OFF_FILE), "").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gui::app::device_flow::navigate_and_identify_devices",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .env("PEERDESK_DATA_DIR", &dir)
+            .env(SELFTEST_ENV, "host")
+            .env("PEERDESK_LANG", lang)
+            .env_remove(PAGE_ENV)
+            .env_remove(TAB_ENV)
+            .env_remove(TERM_ENV)
+            .env_remove("PEERDESK_GUI_FILES")
+            .env_remove("PEERDESK_GUI_SEARCH")
+            .env(CODE_DEMO_ENV, "123456789")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{lang}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+struct Shell {
+    ctx: egui::Context,
+    app: App,
+    frame: eframe::Frame,
+}
+
+impl Shell {
+    fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW.into())),
+            events,
+            ..Default::default()
+        };
+        self.ctx.run(input, |ctx| {
+            eframe::App::update(&mut self.app, ctx, &mut self.frame)
+        })
+    }
+
+    fn labels(&mut self) -> Vec<(String, Pos2)> {
+        self.draw(vec![]);
+        self.draw(vec![])
+            .shapes
+            .into_iter()
+            .filter_map(|item| {
+                let egui::Shape::Text(t) = item.shape else {
+                    return None;
+                };
+                let rect = t.visual_bounding_rect();
+                // galley.text() still contains the full value when egui truncated the visible label.
+                let shown: String = t
+                    .galley
+                    .rows
+                    .iter()
+                    .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+                    .collect();
+                item.clip_rect
+                    .contains(rect.center())
+                    .then_some((shown, rect.center()))
+            })
+            .collect()
+    }
+
+    fn choose(&mut self, text: &str) {
+        let labels = self.labels();
+        let (_, pos) = labels
+            .iter()
+            .find(|(s, _)| s.trim() == text)
+            .or_else(|| labels.iter().find(|(s, _)| s.ends_with(text)))
+            .unwrap_or_else(|| panic!("missing {text:?} in {labels:?}"));
+        self.draw(click(*pos, PointerButton::Primary));
+    }
+}
+
+fn launch_navigation(s: &'static Strings) {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, s, None);
+    app.phase = HostPhase::Listening {
+        port: 0,
+        ipv6: false,
+    };
+    let mut shell = Shell {
+        ctx,
+        app,
+        frame: eframe::Frame::_new_kittest(),
+    };
+    shell.choose(s.nav_transfers);
+    shell.choose(s.connect);
+    assert_eq!(shell.app.page, super::Page::Home);
+    for code in ["987654321", "987654322"] {
+        shell
+            .app
+            .book
+            .remember(
+                code,
+                "",
+                PeerOs::Windows,
+                "Studio Office Computer",
+                unix_now(),
+            )
+            .unwrap();
+    }
+    shell.choose(s.nav_transfers);
+    shell.choose(s.xfer_pick);
+    assert_eq!(shell.app.page, super::Page::Devices);
+    let labels = shell.labels();
+    for code in ["987 654 321", "987 654 322"] {
+        assert!(
+            labels.iter().any(|(label, _)| label.contains(code)),
+            "device code is clipped: {code}, {labels:?}"
+        );
+    }
+    shell.choose(s.nav_settings);
+    for group in [
+        SettingsGroup::About,
+        SettingsGroup::Network,
+        SettingsGroup::ThisPc,
+        SettingsGroup::General,
+    ] {
+        shell.choose(group.label(s));
+        assert_eq!(shell.app.settings_group, group);
+    }
+    for (label, expected) in [
+        (s.appearance_dark, Appearance::Dark),
+        (s.appearance_light, Appearance::Light),
+    ] {
+        shell.choose(label);
+        shell.draw(vec![]);
+        assert_eq!(Appearance::load(&shell.app.data_dir), expected);
+        assert_eq!(
+            shell.ctx.style().visuals.dark_mode,
+            expected == Appearance::Dark
+        );
+    }
+    shell.choose(s.nav_start);
+    assert_eq!(shell.app.page, super::Page::Home);
+    assert!(shell.app.host.is_none() && shell.app.watcher.is_none());
+}
