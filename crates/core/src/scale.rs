@@ -221,6 +221,45 @@ impl ScalePolicy {
         self.permille
     }
 
+    /// 起步节奏可能把首图的确认耗时拉长。只有后继画面至少同样大，
+    /// 逐包签收，且连同排队和往返也满足原期限，才能推翻这一次耗时估算。
+    /// 不修改关键帧测量值、容量估计、像素门槛或降档保护。
+    pub(crate) fn restore_after_delivery(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        bytes: u64,
+        elapsed_us: u64,
+    ) -> bool {
+        let (Some((_, key_bytes, _)), Some(paced)) = (self.last_key, self.key_paced_bps) else {
+            return false;
+        };
+        if self.held
+            || self.loss_during_key
+            || self.link_limited
+            || key_bytes == 0
+            || bytes < key_bytes
+            || elapsed_us == 0
+            || key_bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64) < KEY_MEASURE_MIN_PACKETS
+            || key_bytes.saturating_mul(8_000_000) / paced.max(1) < KEY_MEASURE_MIN_US
+            || !self.affords_full(rate_bps, false)
+            || self
+                .full_transfer_us(rate_bps, false)
+                .is_none_or(|t| t <= UP_WITHIN_US)
+        {
+            return false;
+        }
+        let full_bytes = key_bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000;
+        if elapsed_us.saturating_mul(UP_KEY_GROWTH_PERMILLE) > UP_WITHIN_US * 1000
+            || full_bytes.saturating_mul(8_000_000) > rate_bps.saturating_mul(UP_WITHIN_US)
+        {
+            return false;
+        }
+        self.permille = FULL_PERMILLE;
+        self.since = Some(now);
+        true
+    }
+
     /// 采集到的画面变了。
     pub fn on_change(&mut self, now: Time) {
         self.last_change = Some(now);
@@ -447,6 +486,27 @@ mod tests {
         q.on_keyframe(START_PERMILLE, 14_491, (1440, 900), Some(5_000_000));
         q.on_key_delivered(140_000, 30_000);
         assert_eq!(q.decide(Time(700_000), 21_000_000, false), START_PERMILLE);
+    }
+
+    #[test]
+    fn paced_key_recheck_respects_link_pixel_and_downgrade_limits() {
+        let sample = |pace| {
+            let mut p = ScalePolicy::new();
+            p.on_keyframe(START_PERMILLE, 40_000, (1280, 720), pace);
+            p.on_key_delivered(260_000, 30_000);
+            p
+        };
+        let at = Time(365_000);
+        for mut p in [sample(None), sample(Some(8_000_000))] {
+            assert!(!p.restore_after_delivery(at, 15_000_000, 42_000, 65_000));
+        }
+        let mut p = sample(Some(1_750_000));
+        assert!(!p.restore_after_delivery(at, 2_000_000, 42_000, 65_000));
+        assert!(p.restore_after_delivery(at, 15_000_000, 42_000, 65_000));
+        assert!(p.down(at));
+        p.on_keyframe(START_PERMILLE, 40_000, (1280, 720), Some(1_750_000));
+        p.on_key_delivered(260_000, 30_000);
+        assert!(!p.restore_after_delivery(at.plus(400_000), 15_000_000, 42_000, 65_000));
     }
 
     #[test]

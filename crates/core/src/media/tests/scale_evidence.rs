@@ -353,3 +353,123 @@ fn pixel_approval_consumes_the_reported_observation_without_borrowing_the_trial(
         );
     }
 }
+
+// 首图被起步节奏限制，后继帧已有充足带宽。用合成的长度和虚拟时钟复现，
+// 首图往返扣除后需 230 ms，按三倍估计 690 ms，超过 650 ms 的运动期门槛。
+fn paced_start() -> MediaSender {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.set_fec(Fec::Rs);
+    tx.screen_changed(Time::ZERO);
+    let job = tx.start_frame(Time::ZERO, 30_000);
+    let out = tx
+        .finish_frame(
+            Time::ZERO,
+            &job,
+            Some(closed_service_payload(40_000, true, 35)),
+            false,
+        )
+        .unwrap();
+    for (seq, packet) in (0..).zip(&out) {
+        tx.on_packet_sent(Time(u64::from(seq) * 5_000), seq, packet);
+    }
+    tx.on_feedback(
+        Time(260_000),
+        &Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        },
+    );
+    // 起步探测只更新链路估计。单靠它不能证明大画面已能交付。
+    tx.network.legacy_probe(Time(280_000), 20_000_000);
+    assert_eq!(tx.scale.permille(), START_PERMILLE);
+    assert_eq!(tx.encode_size((1280, 720)), (640, 360));
+    tx
+}
+
+fn send_after_paced_key(tx: &mut MediaSender, bytes: usize) -> ArrivalReport {
+    tx.screen_changed(Time(300_000));
+    let job = tx.start_frame(Time(300_000), 30_000);
+    assert_eq!(job.scale_permille, START_PERMILLE);
+    let out = tx
+        .finish_frame(
+            Time(300_000),
+            &job,
+            Some(closed_service_payload(bytes, false, 30)),
+            true,
+        )
+        .unwrap();
+    let mut report = ArrivalReport {
+        base_seq: 100,
+        arrivals: Vec::new(),
+    };
+    for (i, packet) in (0u32..).zip(out.iter().filter(|p| p.flags & FLAG_PARITY == 0)) {
+        tx.on_packet_sent(Time(300_000 + u64::from(i) * 500), 100 + i, packet);
+        report
+            .arrivals
+            .push(Some(Time(320_000 + u64::from(i) * 500)));
+    }
+    report
+}
+
+fn ack_after_paced_key(tx: &mut MediaSender, report: Option<&ArrivalReport>, now: Time, loss: u16) {
+    let ack = Feedback {
+        floor: 2,
+        delivered: 3,
+        loss_permille: loss,
+        ..Feedback::default()
+    };
+    let body = encode_feedback_v2(&ack, &[], report);
+    tx.on_feedback_datagram(now, &body).unwrap();
+}
+
+#[test]
+fn a_complete_successor_can_disprove_the_paced_key_time_while_moving() {
+    let mut tx = paced_start();
+    let report = send_after_paced_key(&mut tx, 42_000);
+    ack_after_paced_key(&mut tx, Some(&report), Time(365_000), 0);
+    assert!(tx.frame_demand(false).refresh.restore);
+    tx.screen_changed(Time(370_000));
+    assert_eq!(
+        tx.start_frame(Time(370_000), 30_000).scale_permille,
+        FULL_PERMILLE
+    );
+    assert_eq!(tx.encode_size((1280, 720)), (1280, 720));
+}
+
+#[test]
+fn scale_recheck_requires_complete_originals_on_one_path_and_a_real_ack() {
+    for case in [
+        "small", "hole", "partial", "path", "loss", "late", "ack_only", "key_loss", "retry",
+    ] {
+        let mut tx = paced_start();
+        let mut report =
+            send_after_paced_key(&mut tx, if case == "small" { 39_999 } else { 42_000 });
+        match case {
+            "hole" => report.arrivals[3] = None,
+            "partial" => {
+                report.arrivals.pop();
+            }
+            "path" => tx.delivery_path_changed(Time(310_000)),
+            "key_loss" => tx.scale.note_key_loss(),
+            "retry" => tx.network.attempts.queue((2, 1), Time(330_000)),
+            _ => {}
+        }
+        let now = if case == "late" {
+            Time(520_000)
+        } else {
+            Time(365_000)
+        };
+        ack_after_paced_key(
+            &mut tx,
+            (case != "ack_only").then_some(&report),
+            now,
+            u16::from(case == "loss"),
+        );
+        assert_eq!(tx.scale.permille(), START_PERMILLE, "{case}");
+        // 不能靠重复 ACK 把前次缺失的交付证据补进已经结算的帧。
+        ack_after_paced_key(&mut tx, Some(&report), now.plus(1), 0);
+        assert_eq!(tx.scale.permille(), START_PERMILLE, "replayed {case}");
+    }
+}
