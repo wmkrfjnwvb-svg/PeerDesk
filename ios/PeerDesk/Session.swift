@@ -39,7 +39,7 @@ final class Session: ObservableObject {
     // An app switch can also be a trip to the website or the document picker.
     // Keep this draft in process memory only, and only for exactly the same target.
     private var pausedDraft: (target: PasswordTarget, text: String)?
-    var idle: Bool { handle == nil && tool == nil }
+    var idle: Bool { handle == nil && tool == nil && video == nil }
     private var target: PasswordTarget? { PasswordTarget(owner: owner, form: form) }
     @Published private(set) var name = "PeerDesk"
     @Published private(set) var metrics = ""
@@ -194,6 +194,21 @@ final class Session: ObservableObject {
 
     func start() {
         guard form.ready, idle else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if AppRuntime.offline {
+            notice = ""
+            if action == .desktop {
+                name = RecentDevice(form: form, name: nil, os: nil).formattedCode
+                metrics = String(localized: "Connecting…")
+                video = PDVideo()
+            } else {
+                tool = ToolSession(offline: form, action: action) { [weak self] in
+                    self?.authenticated(name: nil, os: nil)
+                }
+            }
+            return
+        }
+        #endif
         let storage: URL
         do {
             storage = try FileManager.default.url(for: .applicationSupportDirectory,
@@ -237,14 +252,15 @@ final class Session: ObservableObject {
             action = .desktop
             notice = message
         }
-        guard let old = handle else { return }
+        guard handle != nil || video != nil else { return }
+        let old = handle
         handle = nil
         timer?.invalidate()
         timer = nil
         controls = SessionControls()
         video = nil
         notice = message
-        pd_stop(old)
+        if let old { pd_stop(old) }
     }
 
     private func read<T: Decodable>(_ message: UnsafeMutablePointer<CChar>?, as: T.Type) -> T? {

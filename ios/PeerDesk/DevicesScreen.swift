@@ -10,6 +10,8 @@ struct DevicesScreen: View {
     @ObservedObject var session: Session
     let select: (String, DeviceAction) -> Void
     @EnvironmentObject private var account: Account
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @FocusState private var searching: Bool
     @AppStorage("localBook") private var data = Data()
     @State private var search = ""
     @State private var favorites = false
@@ -33,7 +35,7 @@ struct DevicesScreen: View {
                             Image(systemName: "person.crop.circle").font(.title2)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Account devices").font(.headline).foregroundStyle(.primary)
-                                Text("Sign in to sync your devices.").font(.footnote).foregroundStyle(.secondary)
+                                Text("Sign in to sync your devices.").font(.footnote).foregroundStyle(Color.peerMuted)
                             }
                             Spacer()
                             Image(systemName: "chevron.right").font(.footnote)
@@ -41,7 +43,7 @@ struct DevicesScreen: View {
                     }.card()
                 }
                 if let message = account.message {
-                    Label(message, systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
+                    Label(message, systemImage: "info.circle").font(.footnote).foregroundStyle(Color.peerMuted)
                 }
             }
             .frame(maxWidth: 960)
@@ -49,7 +51,7 @@ struct DevicesScreen: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Color.peerBackground)
         .navigationTitle("Devices")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -81,23 +83,29 @@ struct DevicesScreen: View {
     private var filters: some View {
         HStack(spacing: 10) {
             HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Image(systemName: "magnifyingglass").foregroundStyle(Color.peerMuted)
                 TextField("Name or device code", text: $search)
+                    .focused($searching).submitLabel(.search)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityIdentifier("device.search")
                 if !search.isEmpty {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .foregroundStyle(.secondary).accessibilityLabel("Clear search")
+                    Button { search = "" } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                    }
+                        .foregroundStyle(Color.peerMuted).accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 13).frame(minHeight: 46)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.2)))
+            .padding(.leading, 12).padding(.trailing, search.isEmpty ? 12 : 2).frame(minHeight: 46)
+            .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(
+                searching ? Color.peerBlue : Color.peerMuted.opacity(0.45), lineWidth: searching ? 2 : 1))
             Button { favorites.toggle() } label: {
                 Image(systemName: favorites ? "star.fill" : "star").font(.title3)
-                    .foregroundStyle(favorites ? Color.orange : Color.secondary)
+                    .foregroundStyle(favorites ? Color.peerAction : Color.peerMuted)
                     .frame(width: 46, height: 46)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.2)))
+                    .background(favorites ? Color.peerSoft : Color.peerSurface, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(
+                        favorites ? Color.peerBlue : Color.peerMuted.opacity(0.45)))
             }
             .accessibilityLabel("Favorites only")
             .accessibilityAddTraits(favorites ? .isSelected : [])
@@ -111,7 +119,7 @@ struct DevicesScreen: View {
             HStack(spacing: 8) {
                 if owner == nil { Text("On this device").font(.headline) }
                 else { Text("Account devices").font(.headline) }
-                Text(verbatim: "\(entries.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                Text(verbatim: "\(entries.count)").font(.subheadline.monospacedDigit()).foregroundStyle(Color.peerMuted)
                 Spacer(minLength: 0)
                 if owner != nil {
                     if account.busy { ProgressView().frame(width: 44, height: 44) }
@@ -130,19 +138,23 @@ struct DevicesScreen: View {
             if entries.isEmpty && !suspended {
                 VStack(spacing: 12) {
                     Image(systemName: book.devices.isEmpty ? "desktopcomputer" : "magnifyingglass")
-                        .font(.title2).foregroundStyle(.secondary).accessibilityHidden(true)
+                        .font(.title2).foregroundStyle(Color.peerMuted).accessibilityHidden(true)
                     if book.devices.isEmpty {
-                        Text("No devices yet").font(.subheadline).foregroundStyle(.secondary)
+                        Text("No devices yet").font(.subheadline).foregroundStyle(Color.peerMuted)
+                        Text("Add the code shown on the computer you want to control.")
+                            .font(.footnote).foregroundStyle(Color.peerMuted).multilineTextAlignment(.center)
                         Button { editor = Selection(owner: owner, entry: nil) } label: {
                             Label("Add device", systemImage: "plus")
-                        }.buttonStyle(.bordered)
+                        }.buttonStyle(PeerActionStyle(subtle: true))
                     } else {
-                        Text("No matching devices").font(.subheadline).foregroundStyle(.secondary)
+                        Text("No matching devices").font(.subheadline).foregroundStyle(Color.peerMuted)
                         Button("Reset filters") { search = ""; favorites = false }
+                            .buttonStyle(PeerActionStyle(subtle: true))
                     }
                 }.frame(maxWidth: .infinity).padding(.vertical, 8).card()
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 14)], spacing: 12) {
+                let column = GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 440 : 306), spacing: 14)
+                LazyVGrid(columns: [column], alignment: .leading, spacing: 12) {
                     ForEach(entries) { entry in
                         deviceCard(entry, owner: owner)
                     }
@@ -159,16 +171,22 @@ struct DevicesScreen: View {
             HStack(spacing: 10) {
                 Button { select(entry.code, .desktop) } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: icon).font(.title3.weight(.medium)).foregroundStyle(.tint)
-                            .frame(width: 44, height: 44)
-                            .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        if !typeSize.isAccessibilitySize {
+                            Image(systemName: icon).font(.title3.weight(.medium)).foregroundStyle(.tint)
+                                .frame(width: 44, height: 44)
+                                .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
+                                .accessibilityHidden(true)
+                        }
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text(verbatim: entry.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                                if entry.favorite { Image(systemName: "star.fill").font(.caption).foregroundStyle(.orange) }
+                                Text(verbatim: entry.name).font(.headline).lineLimit(2).truncationMode(.middle)
+                                if entry.favorite {
+                                    Image(systemName: "star.fill").font(.caption).foregroundStyle(Color.peerWarning)
+                                        .accessibilityLabel("Favorite")
+                                }
                             }
-                            Text(verbatim: code).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                                .lineLimit(1).minimumScaleFactor(0.8)
+                            Text(verbatim: code).font(.subheadline.monospacedDigit()).foregroundStyle(Color.peerMuted)
+                                .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).minimumScaleFactor(0.9)
                         }
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())
@@ -191,24 +209,13 @@ struct DevicesScreen: View {
                         Label("Remove", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 44, height: 44)
+                    Image(systemName: "ellipsis").foregroundStyle(Color.peerMuted).frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }.accessibilityLabel("More actions")
+                    .accessibilityIdentifier("device.more")
             }
             Divider()
-            HStack(spacing: 10) {
-                Button { select(entry.code, .desktop) } label: {
-                    Text("Remote control").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-                }
-                Spacer(minLength: 0)
-                ForEach([DeviceAction.terminal, .files]) { action in
-                    Button { select(entry.code, action) } label: {
-                        Image(systemName: action.icon).font(.body.weight(.medium))
-                            .frame(width: 44, height: 44)
-                            .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 11))
-                    }.accessibilityLabel(Text(action.title))
-                }
-            }
+            ConnectionActions(primary: .desktop, home: false) { select(entry.code, $0) }
         }.card()
     }
 
@@ -237,11 +244,27 @@ private struct EntryEditor: View {
             let entry = BookEntry(code: code, name: name, favorite: favorite)
             let duplicate = target.entry == nil && book.devices.contains { $0.code == code }
             Form {
-                TextField("Name", text: $name)
-                TextField("Device code", text: $code).keyboardType(.numberPad).disabled(target.entry != nil)
-                Toggle("Favorite", isOn: $favorite)
-                if duplicate { Text("Device already saved.") }
-                else { Text("Enter a name (1–40 characters) and a 9-digit code.") }
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Name").font(.subheadline.weight(.medium))
+                        TextField("Name", text: $name)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Device code").font(.subheadline.weight(.medium))
+                        TextField("Device code", text: $code, prompt: Text("9 digits"))
+                            .keyboardType(.numberPad).disabled(target.entry != nil)
+                            .monospacedDigit()
+                            .onChange(of: code) { _, value in
+                                code = value.filter { !$0.isWhitespace }
+                            }
+                    }
+                    Toggle("Favorite", isOn: $favorite)
+                } footer: {
+                    if duplicate {
+                        Label("Device already saved.", systemImage: "exclamationmark.circle")
+                            .foregroundStyle(Color.peerWarning)
+                    } else { Text("Enter a name (1–40 characters) and a 9-digit code.") }
+                }
             }
             .navigationTitle(target.owner == nil ? Text("On this device") : Text("Account devices"))
             .navigationBarTitleDisplayMode(.inline)

@@ -39,11 +39,14 @@ struct DeviceBook: Codable {
     }
 
     func matching(_ query: String) -> [BookEntry] {
-        devices.filter { query.isEmpty || $0.code.contains(query) || $0.name.localizedCaseInsensitiveContains(query) }
-            .sorted {
-                if $0.favorite != $1.favorite { return $0.favorite }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = term.filter { !$0.isWhitespace }
+        return devices.filter {
+            term.isEmpty || $0.code.contains(code) || $0.name.localizedCaseInsensitiveContains(term)
+        }.sorted {
+            if $0.favorite != $1.favorite { return $0.favorite }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
     }
 
     mutating func save(_ entry: BookEntry) {

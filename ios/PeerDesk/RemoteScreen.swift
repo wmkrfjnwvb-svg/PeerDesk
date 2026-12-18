@@ -3,6 +3,8 @@ import SwiftUI
 struct RemoteScreen: View {
     @ObservedObject var session: Session
     let video: PDVideo
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var toolbarBounds = CGRect.zero
     @State private var collapsed = false
     @State private var confirm = false
@@ -56,22 +58,30 @@ struct RemoteScreen: View {
     private var connectionProgress: some View {
         ZStack {
             Color(red: 0.063, green: 0.11, blue: 0.19).ignoresSafeArea()
-            VStack(spacing: 18) {
-                DevicePair().frame(width: 114, height: 84)
-                Text(verbatim: session.name)
-                    .font(.title2.monospacedDigit()).lineLimit(1).truncationMode(.middle)
-                HStack(spacing: 10) {
-                    ProgressView().tint(.cyan).controlSize(.small)
-                    Text(verbatim: session.metrics).font(.callout)
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(spacing: 18) {
+                        if heightClass != .compact && !typeSize.isAccessibilitySize {
+                            DevicePair()
+                        }
+                        Text(verbatim: session.name)
+                            .font(.title2.monospacedDigit()).lineLimit(1).truncationMode(.middle)
+                        HStack(spacing: 10) {
+                            ProgressView().tint(.cyan).controlSize(.small)
+                            Text(verbatim: session.metrics).font(.callout)
+                        }
+                        .foregroundStyle(.secondary)
+                        if !session.notice.isEmpty {
+                            Text(verbatim: session.notice).font(.footnote).lineLimit(2)
+                        }
+                        Button("Cancel") { session.stop() }
+                            .buttonStyle(.bordered).controlSize(.large).tint(.white)
+                    }
+                    .padding(20)
+                    .frame(minHeight: geometry.size.height)
                 }
-                .foregroundStyle(.secondary)
-                if !session.notice.isEmpty {
-                    Text(verbatim: session.notice).font(.footnote).lineLimit(2)
-                }
-                Button("Cancel") { session.stop() }
-                    .buttonStyle(.bordered).controlSize(.large).tint(.white)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .padding(.horizontal, 20)
         }
     }
 
@@ -107,9 +117,15 @@ struct RemoteScreen: View {
                     }
                     .fixedSize(horizontal: true, vertical: false)
                 }
-                Button("Disconnect") { confirm = true }
-                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(.pink).buttonStyle(.bordered).tint(.red)
+                Button { confirm = true } label: {
+                    if typeSize.isAccessibilitySize {
+                        Image(systemName: "xmark.circle").accessibilityLabel("Disconnect")
+                    } else {
+                        Text("Disconnect").lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .controlSize(.large).foregroundStyle(Color(red: 1, green: 0.68, blue: 0.7))
+                .buttonStyle(.bordered).tint(.red)
             }
             connectionStatus
             if !session.notice.isEmpty {
@@ -153,7 +169,7 @@ struct RemoteScreen: View {
                     ForEach(Array(["Esc", "Tab", "←", "↑", "↓", "→", "⌫"].enumerated()), id: \.offset) { index, title in
                         Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index], from: inputID) } label: {
                             keyLabel(title)
-                        }
+                        }.accessibilityLabel(shortcutName(title))
                     }
                 }
             }

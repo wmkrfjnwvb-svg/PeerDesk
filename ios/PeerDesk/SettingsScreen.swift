@@ -17,6 +17,9 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
 struct SettingsScreen: View {
     @ObservedObject var session: Session
     @EnvironmentObject private var account: Account
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var heightClass
+    @FocusState private var editingAddress: Bool
     @AppStorage("appearance") private var appearance = "system"
     @State private var page = SettingsPage.general
     @State private var confirmRecent = false
@@ -27,27 +30,11 @@ struct SettingsScreen: View {
     @State private var checking = false
 
     var body: some View {
+        let compact = heightClass == .compact || typeSize.isAccessibilitySize
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                ForEach(SettingsPage.allCases) { item in
-                    Button {
-                        page = item
-                    } label: {
-                        Text(item.label).font(.subheadline.weight(item == page ? .semibold : .regular))
-                            .foregroundStyle(item == page ? Color.accentColor : Color.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .padding(.horizontal, 2)
-                            .overlay(alignment: .bottom) {
-                                if item == page { Capsule().fill(.tint).frame(width: 34, height: 3) }
-                            }
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityAddTraits(item == page ? .isSelected : [])
-                }
-            }.padding(.horizontal, 12).background(Color(uiColor: .systemBackground))
-            Divider()
+            if !compact { tabs }
             ScrollView {
+                if compact { tabs }
                 VStack(alignment: .leading, spacing: 16) {
                     switch page {
                     case .general: general
@@ -58,10 +45,61 @@ struct SettingsScreen: View {
                 }.frame(maxWidth: 600).padding(18).frame(maxWidth: .infinity)
             }.id(page).scrollDismissesKeyboard(.interactively)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Color.peerBackground)
         .navigationTitle("Settings")
         .onAppear { server = session.form.endpoint }
         .onChange(of: session.form.endpoint) { _, value in server = value }
+    }
+
+    private var tabs: some View {
+        VStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(SettingsPage.allCases) { tab($0) }
+                }
+                Grid(horizontalSpacing: 4, verticalSpacing: 4) {
+                    GridRow { tab(.general); tab(.device) }
+                    GridRow { tab(.network); tab(.about) }
+                }
+            }.padding(.horizontal, 12).padding(.vertical, 4)
+            Divider()
+        }.background(Color.peerSurface)
+    }
+
+    private func tab(_ item: SettingsPage) -> some View {
+        Button {
+            editingAddress = false
+            page = item
+        } label: {
+            Text(item.label).font(.subheadline.weight(item == page ? .semibold : .regular))
+                .foregroundStyle(item == page ? Color.peerAction : Color.peerMuted)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 6).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(item == page ? Color.peerSoft : .clear, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(alignment: .bottom) {
+                    if item == page { Capsule().fill(Color.peerAction).frame(width: 28, height: 3) }
+                }
+                .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(item == page ? .isSelected : [])
+    }
+
+    private func theme(_ title: LocalizedStringKey, id: String) -> some View {
+        let selected = appearance == id
+        return Button {
+            appearance = id
+        } label: {
+            HStack(spacing: 4) {
+                if selected { Image(systemName: "checkmark").font(.footnote.bold()).accessibilityHidden(true) }
+                Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
+            }
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .foregroundStyle(selected ? Color.peerAction : Color.peerMuted)
+            .background(selected ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }.accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var general: some View {
@@ -72,27 +110,31 @@ struct SettingsScreen: View {
                     VStack(alignment: .leading, spacing: 4) {
                         if let user = account.profile {
                             Text(verbatim: user.name).font(.headline).foregroundStyle(.primary)
-                            Text("Account devices").font(.footnote).foregroundStyle(.secondary)
+                            Text("Account devices").font(.footnote).foregroundStyle(Color.peerMuted)
                         } else {
                             Text("Sign in").font(.headline).foregroundStyle(.primary)
-                            Text("Sign in to sync your devices.").font(.footnote).foregroundStyle(.secondary)
+                            Text("Sign in to sync your devices.").font(.footnote).foregroundStyle(Color.peerMuted)
                         }
                     }
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).card()
             VStack(alignment: .leading, spacing: 14) {
                 caption("Appearance", "circle.lefthalf.filled")
-                Picker("Appearance", selection: $appearance) {
-                    Text("System").tag("system")
-                    Text("Light").tag("light")
-                    Text("Dark").tag("dark")
-                }.pickerStyle(.segmented)
+                let layout = typeSize >= .xxLarge
+                    ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+                layout {
+                    theme("System", id: "system")
+                    theme("Light", id: "light")
+                    theme("Dark", id: "dark")
+                }
+                .padding(4)
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 10))
             }.card()
             VStack(alignment: .leading, spacing: 10) {
                 caption("Touch gestures", "hand.tap")
-                Text("Touch instructions").font(.subheadline).foregroundStyle(.secondary)
+                Text("Touch instructions").font(.subheadline).foregroundStyle(Color.peerMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.card()
         }
@@ -103,15 +145,15 @@ struct SettingsScreen: View {
             VStack(alignment: .leading, spacing: 12) {
                 caption("This device", "iphone")
                 Text("Use this device to control another device, open a terminal or transfer files.")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                    .font(.subheadline).foregroundStyle(Color.peerMuted)
                 Divider()
                 Text("iOS does not allow remote control of other apps on this device.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(Color.peerMuted)
             }.frame(maxWidth: .infinity, alignment: .leading).card()
             VStack(alignment: .leading, spacing: 10) {
                 caption("Privacy", "lock.shield")
                 Text("Remembered passwords stay in this device’s Keychain and are not synced with your account.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(Color.peerMuted)
                 Button("Forget saved passwords", role: .destructive) {
                     confirmPasswords = true
                 }.frame(minHeight: 44)
@@ -119,7 +161,7 @@ struct SettingsScreen: View {
                         Button("Forget saved passwords", role: .destructive) { session.forgetPasswords() }
                     }
                 if !session.passwordNotice.isEmpty {
-                    Text(session.passwordNotice).font(.footnote).foregroundStyle(.orange)
+                    Text(session.passwordNotice).font(.footnote).foregroundStyle(Color.peerWarning)
                 }
                 Divider()
                 HStack {
@@ -131,7 +173,7 @@ struct SettingsScreen: View {
                             }
                         }
                     Spacer()
-                    Text(verbatim: "\(session.history.devices.count)").foregroundStyle(.secondary)
+                    Text(verbatim: "\(session.history.devices.count)").foregroundStyle(Color.peerMuted)
                 }.frame(minHeight: 44)
             }.card()
         }
@@ -140,23 +182,27 @@ struct SettingsScreen: View {
     private var network: some View {
         VStack(alignment: .leading, spacing: 14) {
             caption("PeerDesk server", "server.rack")
+            Text("Server address").font(.subheadline.weight(.medium))
             TextField("Server address", text: $server)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                .fieldStyle(false).onChange(of: server) { _, _ in saved = false }
-            Text("Leave blank to use the PeerDesk server.").font(.subheadline).foregroundStyle(.secondary)
-            Text("Account services always use peerdesk.cn.").font(.footnote).foregroundStyle(.secondary)
-            HStack {
+                .focused($editingAddress).fieldStyle(editingAddress)
+                .onChange(of: server) { _, _ in saved = false }
+                .accessibilityIdentifier("network.server")
+            Text("Leave blank to use the PeerDesk server.").font(.subheadline).foregroundStyle(Color.peerMuted)
+            Text("Account services always use peerdesk.cn.").font(.footnote).foregroundStyle(Color.peerMuted)
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 14))
+            layout {
                 Button {
+                    editingAddress = false
                     session.saveServer(server)
                     saved = true
                 } label: {
-                    Label("Save", systemImage: "checkmark").frame(minHeight: 32)
-                }.buttonStyle(.borderedProminent)
-                    .disabled(server.utf8.contains(0))
-                Button("Use default") { server = "" }.frame(minHeight: 44)
-                Spacer()
+                    Label("Save", systemImage: "checkmark")
+                }.buttonStyle(PeerActionStyle()).disabled(server.utf8.contains(0))
+                Button { server = "" } label: { Text("Use default").frame(minHeight: 44) }
             }
-            if saved { Label("Saved", systemImage: "checkmark.circle.fill").font(.footnote).foregroundStyle(.green) }
+            if saved { Label("Saved", systemImage: "checkmark.circle.fill").font(.footnote).foregroundStyle(Color.peerSuccess) }
         }.card()
     }
 
@@ -179,7 +225,7 @@ struct SettingsScreen: View {
                     Label("Check for updates", systemImage: "arrow.clockwise")
                     if checking { ProgressView() }
                 }.frame(maxWidth: .infinity, minHeight: 34)
-            }.buttonStyle(.borderedProminent).disabled(checking)
+            }.buttonStyle(PeerActionStyle()).disabled(checking)
             if let update {
                 switch update {
                 case .available(let release):
@@ -189,13 +235,13 @@ struct SettingsScreen: View {
                             Text(verbatim: " \(release.version)")
                         }
                     }
-                case .current: Text("You’re up to date.").font(.footnote).foregroundStyle(.secondary)
+                case .current: Text("You’re up to date.").font(.footnote).foregroundStyle(Color.peerMuted)
                 case .notFromStore:
                     Text("This build uses its original installation channel for updates.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(Color.peerMuted)
                 case .unavailable:
                     Text("Could not verify an update. Try again later.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(Color.peerMuted)
                 }
             }
             if let url = URL(string: "https://peerdesk.ai") {
@@ -203,10 +249,10 @@ struct SettingsScreen: View {
                     HStack {
                         Label("Website", systemImage: "globe")
                         Spacer()
-                        Text(verbatim: "peerdesk.ai").font(.subheadline)
-                        Image(systemName: "arrow.up.right")
+                        if !typeSize.isAccessibilitySize { Text(verbatim: "peerdesk.ai").font(.subheadline) }
+                        Image(systemName: "arrow.up.right").accessibilityHidden(true)
                     }.frame(minHeight: 44)
-                }
+                }.accessibilityIdentifier("about.website")
             }
         }.card()
     }

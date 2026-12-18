@@ -158,3 +158,18 @@
 "Hide input" = "隐藏输入内容";
 "Show input" = "显示输入内容";
 "Send" = "发送";
+
+"9 digits" = "9 位数字";
+"Add the code shown on the computer you want to control." = "请填写要控制的电脑上显示的设备码。";
+"Open folder" = "打开文件夹";
+"Cancel this transfer?" = "取消当前传输？";
+"Cancel transfer" = "取消传输";
+"Continue transfer" = "继续传输";
+"Up arrow" = "向上键";
+"Down arrow" = "向下键";
+"Left arrow" = "向左键";
+"Right arrow" = "向右键";
+"Backspace" = "退格键";
+"Sign out on this device?" = "退出当前设备的账号？";
+"Checking sign-in options…" = "正在检查可用的登录方式…";
+"Keyboard shortcuts" = "键盘快捷键";

@@ -14,6 +14,28 @@ struct RemoteEntry: Decodable, Identifiable {
     var id: String { name }
 }
 
+/// Private drafts are submitted only by Return or the explicit Send button.
+/// Editing shortcuts must never carry a draft into a different remote prompt.
+struct TerminalInput {
+    let payload: String
+    private let interrupt: Bool
+    private let includesDraft: Bool
+
+    func clearsDraft(sent: Bool) -> Bool { interrupt || (sent && includesDraft) }
+
+    init(draft: String, hidden: Bool, shortcut: String? = nil) {
+        if let shortcut {
+            interrupt = shortcut == "\u{03}" || shortcut == "\u{1b}"
+            includesDraft = !hidden && !interrupt
+            payload = (includesDraft ? draft : "") + shortcut
+        } else {
+            interrupt = false
+            includesDraft = true
+            payload = draft + "\r"
+        }
+    }
+}
+
 struct TerminalFrame: Decodable, Equatable {
     let text: String
     let cols, rows: Int
@@ -176,6 +198,18 @@ final class ToolSession: ObservableObject {
     private let decoder = JSONDecoder()
     private var lastSize = ""
 
+    #if DEBUG && targetEnvironment(simulator)
+    init(offline form: ConnectionForm, action: DeviceAction, onReady: @escaping () -> Void) {
+        self.action = action
+        device = RecentDevice(form: form, name: nil, os: nil).formattedCode
+        self.onReady = onReady
+        receive(.ready)
+        if let first = OfflinePeer.response(to: action == .terminal ? "input" : "places") {
+            receive(first)
+        }
+    }
+    #endif
+
     init?(storage: URL, form: ConnectionForm, action: DeviceAction) {
         guard action != .desktop, form.ready,
               let handle = pd_tool_start(storage.path, form.endpoint, form.code, form.password, action == .terminal)
@@ -287,6 +321,19 @@ final class ToolSession: ObservableObject {
 
     @discardableResult
     private func send(_ op: String, _ a: String = "", _ b: String = "", _ c: String = "") -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if AppRuntime.offline {
+            guard ready else { return false }
+            if op == "resize" { return true }
+            guard let event = OfflinePeer.response(to: op, argument: a) else { return false }
+            // As with polling, deliver only after browse() has registered the pending path.
+            Task { [weak self] in
+                guard let self, self.ready else { return }
+                self.receive(event)
+            }
+            return true
+        }
+        #endif
         guard ready, let handle, ![a,b,c].contains(where: { $0.utf8.contains(0) }),
               pd_tool_send(handle, op, a, b, c) else {
             message = String(localized: "Couldn’t send the request. Try again.")
@@ -320,7 +367,7 @@ final class ToolSession: ObservableObject {
     func pickerFailed() { message = String(localized: "Couldn’t open the selected file.") }
 
     func upload(_ selected: URL) {
-        guard canBrowse, let folder else { return }
+        guard !AppRuntime.offline, canBrowse, let folder else { return }
         let name = selected.lastPathComponent
         guard ToolFiles.valid(name), let staging = try? ToolFiles.temporaryDirectory() else {
             pickerFailed()
@@ -351,7 +398,7 @@ final class ToolSession: ObservableObject {
     }
 
     func download(_ entry: RemoteEntry) {
-        guard canBrowse, let folder, !entry.dir, ToolFiles.valid(entry.name) else { return }
+        guard !AppRuntime.offline, canBrowse, let folder, !entry.dir, ToolFiles.valid(entry.name) else { return }
         guard let staging = try? ToolFiles.temporaryDirectory() else {
             message = String(localized: "Couldn’t prepare local storage.")
             return

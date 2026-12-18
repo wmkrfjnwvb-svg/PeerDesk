@@ -48,11 +48,21 @@ targets:
       - target: PeerDesk
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: cn.peerdesk.remote.tests
+  PeerDeskUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: PeerDesk
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: cn.peerdesk.remote.uitests
+      TEST_TARGET_NAME: PeerDesk
 schemes:
   PeerDesk:
     build:
       targets:
         PeerDesk: all
         PeerDeskTests: [test]
+        PeerDeskUITests: [test]
     test:
-      targets: [PeerDeskTests]
+      targets: [PeerDeskTests, PeerDeskUITests]

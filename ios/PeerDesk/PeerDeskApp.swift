@@ -3,13 +3,13 @@ import UIKit
 
 @main
 struct PeerDeskApp: App {
-    @StateObject private var session = Session()
+    @StateObject private var session = AppRuntime.makeSession()
     @StateObject private var account = Account()
-    @AppStorage("appearance") private var appearance = "system"
+    @AppStorage("appearance", store: AppRuntime.defaults) private var appearance = "system"
     @Environment(\.scenePhase) private var scene
 
     init() {
-        ToolFiles.discardStaleTransfers(in: FileManager.default.temporaryDirectory)
+        if !AppRuntime.offline { ToolFiles.discardStaleTransfers(in: FileManager.default.temporaryDirectory) }
     }
 
     var body: some Scene {
@@ -34,10 +34,14 @@ struct PeerDeskApp: App {
                 session.deviceLocked()
             }
             .environmentObject(account)
-            .task { account.restore() }
+            .defaultAppStorage(AppRuntime.defaults)
+            .transformEnvironment(\.openURL) { action in
+                if AppRuntime.offline { action = OpenURLAction { _ in .discarded } }
+            }
+            .task { if !AppRuntime.offline { account.restore() } }
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .onChange(of: account.profile?.id) { _, id in session.setOwner(id) }
-            .tint(Color(red: 0.09, green: 0.40, blue: 0.91))
+            .tint(.peerAction)
             .modifier(StoreUpdate(idle: session.idle && scene == .active))
             .onChange(of: scene) { _, phase in
                 if phase == .background { session.background() }
@@ -86,6 +90,7 @@ struct DevicePair: View {
 private struct ConnectScreen: View {
     @ObservedObject var session: Session
     @Environment(\.scenePhase) private var scene
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var reveal = false
     @State private var serverOpen = false
     @State private var expanded = false
@@ -99,28 +104,32 @@ private struct ConnectScreen: View {
                     Brand()
                     Spacer()
                     NavigationLink { AccountScreen() } label: {
-                        Label("Account", systemImage: "person.crop.circle")
-                    }.frame(minHeight: 44)
+                        ViewThatFits(in: .horizontal) {
+                            Label("Account", systemImage: "person.crop.circle").fixedSize()
+                            Image(systemName: "person.crop.circle").accessibilityLabel("Account")
+                        }.frame(minWidth: 44, minHeight: 44)
+                    }.accessibilityIdentifier("home.account")
                 }
                 if !session.notice.isEmpty {
                     Label(session.notice, systemImage: "info.circle")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(Color.peerMuted)
                 }
                 credentials
                 if !session.history.devices.isEmpty { recent }
                 options
                 Text("Leaving PeerDesk ends the session.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(Color.peerMuted)
             }
             .frame(maxWidth: 510)
             .padding(20)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Color.peerBackground)
         .scrollDismissesKeyboard(.interactively)
         .onAppear {
             if session.form.code.count == 9 && !session.form.ready { field = .password }
         }
+        .onDisappear { reveal = false }
         .onChange(of: session.form.code) { _, value in
             reveal = false
             if value.count == 9 && field == .code { field = .password }
@@ -136,66 +145,67 @@ private struct ConnectScreen: View {
             HStack {
                 Text("Connect to a device").font(.title3.bold())
                 Spacer(minLength: 0)
-                DevicePair().scaleEffect(0.72).frame(width: 82, height: 60)
-            }
-            TextField("Device code", text: Binding(get: { session.form.code }, set: { session.edit(code: $0) }))
-                .keyboardType(.numberPad).textContentType(.none)
-                .font(.body.monospacedDigit()).tracking(1.4)
-                .focused($field, equals: .code).fieldStyle(field == .code)
-            HStack {
-                Group {
-                    if reveal {
-                        TextField("Password", text: $session.form.password)
-                    } else {
-                        SecureField("Password", text: $session.form.password)
-                    }
+                if !typeSize.isAccessibilitySize {
+                    DevicePair().scaleEffect(0.72).frame(width: 82, height: 60)
                 }
-                .textContentType(.password)
-                .privacySensitive()
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .focused($field, equals: .password)
-                .submitLabel(.go)
-                .onSubmit { session.start() }
-                Button { reveal.toggle() } label: {
-                    Image(systemName: reveal ? "eye.slash" : "eye")
-                        .frame(width: 44, height: 44)
-                }
-                .foregroundStyle(.secondary)
-                .accessibilityLabel(reveal ? Text("Hide password") : Text("Show password"))
             }
-            .fieldStyle(field == .password)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Device code").font(.subheadline.weight(.medium))
+                TextField("Device code", text: Binding(get: { session.form.code }, set: { session.edit(code: $0) }),
+                          prompt: Text("9 digits"))
+                    .keyboardType(.numberPad).textContentType(.none)
+                    .font(.body.monospacedDigit()).tracking(1.4)
+                    .focused($field, equals: .code).fieldStyle(field == .code)
+                    .accessibilityIdentifier("home.code")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Password").font(.subheadline.weight(.medium))
+                password
+            }
             Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
-                .font(.subheadline)
+                .font(.subheadline).frame(minHeight: 44)
                 .disabled(session.form.code.count != 9)
             if session.passwordNotice.isEmpty {
-                Text("Use a temporary or security password.").font(.footnote).foregroundStyle(.secondary)
+                Text("Use a temporary or security password.").font(.footnote).foregroundStyle(Color.peerMuted)
             } else {
                 Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
-                    .font(.footnote).foregroundStyle(.orange)
+                    .font(.footnote).foregroundStyle(Color.peerWarning)
             }
-            HStack(spacing: 10) {
-                Button(action: session.start) {
-                    Label(session.action.title, systemImage: session.action.icon)
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.roundedRectangle(radius: 12))
-                .accessibilityIdentifier("connect")
-                ForEach(DeviceAction.allCases.filter { $0 != session.action }) { action in
-                    Button {
-                        session.choose(action, code: session.form.code)
-                    } label: {
-                        Image(systemName: action.icon).font(.title3)
-                            .frame(width: 48, height: 48)
-                            .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                    }.accessibilityLabel(Text(action.title))
-                }
+            ConnectionActions(primary: session.action, home: true) { action in
+                reveal = false
+                field = nil
+                if action == session.action { session.start() }
+                else { session.choose(action, code: session.form.code) }
             }
             .disabled(!session.form.ready)
+        }.card()
+    }
+
+    private var password: some View {
+        HStack {
+            Group {
+                if reveal {
+                    TextField("Password", text: $session.form.password)
+                } else {
+                    SecureField("Password", text: $session.form.password)
+                }
+            }
+            .accessibilityIdentifier("home.password")
+            .textContentType(.password)
+            .privacySensitive()
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused($field, equals: .password)
+            .submitLabel(.go)
+            .onSubmit { session.start() }
+            Button { reveal.toggle() } label: {
+                Image(systemName: reveal ? "eye.slash" : "eye")
+                    .frame(width: 44, height: 44)
+            }
+            .foregroundStyle(Color.peerMuted)
+            .accessibilityLabel(reveal ? Text("Hide password") : Text("Show password"))
         }
-        .card()
+        .fieldStyle(field == .password)
     }
 
     private var recent: some View {
@@ -206,7 +216,7 @@ private struct ConnectScreen: View {
                 Spacer()
                 if devices.count > 3 {
                     Button { expanded.toggle() } label: {
-                        if expanded { Text("Show less") } else { Text("Show all") }
+                        if expanded { Text("Show less").frame(minHeight: 44) } else { Text("Show all").frame(minHeight: 44) }
                     }
                 }
             }
@@ -246,16 +256,16 @@ private struct ConnectScreen: View {
         HStack(spacing: 12) {
             Image(systemName: "desktopcomputer").foregroundStyle(.tint)
                 .frame(width: 40, height: 40)
-                .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: device.name.isEmpty ? device.formattedCode : device.name)
                     .font(.subheadline.bold()).lineLimit(1).truncationMode(.middle)
                 let details = [device.name.isEmpty ? "" : device.formattedCode, device.os]
                     .filter { !$0.isEmpty }.joined(separator: "  ·  ")
-                if !details.isEmpty { Text(verbatim: details).font(.caption).foregroundStyle(.secondary) }
+                if !details.isEmpty { Text(verbatim: details).font(.caption).foregroundStyle(Color.peerMuted) }
                 if !device.server.isEmpty {
                     Text(verbatim: device.server).lineLimit(1).truncationMode(.middle)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(Color.peerMuted)
                 }
             }
             Spacer(minLength: 0)
@@ -271,19 +281,19 @@ private struct ConnectScreen: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .keyboardType(.URL).focused($field, equals: .server)
                     .fieldStyle(field == .server).padding(.top, 12)
-                Text("Leave blank to use the PeerDesk server.").font(.footnote).foregroundStyle(.secondary)
+                Text("Leave blank to use the PeerDesk server.").font(.footnote).foregroundStyle(Color.peerMuted)
             } label: {
                 Label {
                     if session.form.endpoint.isEmpty { Text("PeerDesk server") }
                     else { Text(verbatim: session.form.endpoint).lineLimit(1).truncationMode(.middle) }
                 } icon: { Image(systemName: "server.rack").foregroundStyle(.tint) }
-                .frame(minHeight: 32)
+                .frame(minHeight: 44)
             }
             Divider()
             DisclosureGroup {
-                Text("Touch instructions").font(.callout).foregroundStyle(.secondary).padding(.top, 10)
+                Text("Touch instructions").font(.callout).foregroundStyle(Color.peerMuted).padding(.top, 10)
             } label: {
-                Label("Touch gestures", systemImage: "hand.tap").frame(minHeight: 32)
+                Label("Touch gestures", systemImage: "hand.tap").frame(minHeight: 44)
             }
         }
         .card()
@@ -293,20 +303,21 @@ private struct ConnectScreen: View {
 extension View {
     func fieldStyle(_ focused: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return self.padding(.horizontal, 14).frame(minHeight: 54)
-            .overlay(shape.stroke(focused ? Color.blue : Color.secondary.opacity(0.45), lineWidth: focused ? 1.6 : 1))
+        return self.padding(.horizontal, 12).frame(minHeight: 52)
+            .background(Color.peerInset, in: shape)
+            .overlay(shape.strokeBorder(focused ? Color.peerBlue : Color.peerMuted.opacity(0.55),
+                                        lineWidth: focused ? 2 : 1))
     }
 
     func card() -> some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        return self.padding(18).background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
-            .overlay(shape.stroke(.secondary.opacity(0.16)))
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return self.padding(16).background(Color.peerSurface, in: shape)
+            .overlay(shape.strokeBorder(Color.peerMuted.opacity(0.22)))
     }
 }
 
 private struct Home: View {
     @ObservedObject var session: Session
-    @Environment(\.colorScheme) private var appearance
     @State private var tab = 0
 
     var body: some View {
@@ -324,8 +335,6 @@ private struct Home: View {
         }
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarBackground(Color(uiColor: .systemBackground), for: .tabBar)
-        .tint(appearance == .dark
-              ? Color(red: 128 / 255.0, green: 179 / 255.0, blue: 1)
-              : Color(red: 25 / 255.0, green: 104 / 255.0, blue: 232 / 255.0))
+        .tint(.peerAction)
     }
 }

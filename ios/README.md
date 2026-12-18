@@ -13,11 +13,24 @@ xcodegen generate
 open PeerDesk.xcodeproj
 ```
 
-The PeerDesk scheme contains the app and its XCTest target. The application target invokes Cargo in DerivedData. Choose the signing team for a physical device. The initial identifier is `cn.peerdesk.remote`. No signing credentials, distribution profiles or store IDs are included.
+The PeerDesk scheme includes the app, unit tests and UI tests. The application target invokes Cargo in DerivedData. Choose the signing team for a physical device. The initial identifier is `cn.peerdesk.remote`. No signing credentials, distribution profiles or store IDs are included.
 
 ## Validation
 
-Run the unit tests in the scheme. Use a real Mac or Windows host to verify the first frame, screen rotation, in-session resolution changes, text entry, left and right clicks, zoom, reconnect and disconnect. Check a second session after backgrounding. A frame accepted by AVFoundation does not prove the display time or visual quality on a device. The Linux checks cover the Rust bridge, Swift model and Swift syntax only.
+From `ios/`, generate the project and select an available iPhone simulator. The UI tests run in the Debug configuration.
+
+```sh
+xcodegen generate
+xcrun simctl list devices available
+xcodebuild test -project PeerDesk.xcodeproj -scheme PeerDesk -configuration Debug \
+  -destination "platform=iOS Simulator,id=$IPHONE_SIMULATOR_UDID" \
+  -parallel-testing-enabled NO -only-testing:PeerDeskTests -only-testing:PeerDeskUITests \
+  CODE_SIGNING_ALLOWED=NO
+```
+
+The UI tests set `PEERDESK_OFFLINE_UI=1` in the simulator process. This fixture is compiled only for Debug simulators. It resets a dedicated preferences suite on each launch, keeps synthetic credentials in memory and blocks account restoration, external links, live peer connections and local file access from the tools. Tests exercise the actual app menus, device search, password selection, connection cancellation, terminal input, remote file browsing, download confirmation, account error state, server save and update status. The result bundle includes screenshots in English and Simplified Chinese, with landscape, large text and dark appearance cases.
+
+The fixture does not test real authentication, media, StoreKit availability or file providers. Use a real Mac or Windows host to verify the first frame, screen rotation, in-session resolution changes, text entry, left and right clicks, zoom, reconnect and disconnect. Check a second session after backgrounding. A frame accepted by AVFoundation does not prove the display time or visual quality on a device. The Linux checks cover the Rust bridge, Swift model and Swift syntax only.
 
 ## App Store updates
 

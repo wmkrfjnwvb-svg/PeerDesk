@@ -23,6 +23,38 @@ private final class MockDevicePasswords: DevicePasswords {
 }
 
 final class MobileToolsTests: XCTestCase {
+    func testTerminalShortcutsNeverFlushPrivateDrafts() {
+        let draft = "synthetic-input"
+        for key in ["\t", "\u{1b}[A", "\u{1b}[B", "\u{1b}[C", "\u{1b}[D", "\u{7f}", "\u{04}"] {
+            let stroke = TerminalInput(draft: draft, hidden: true, shortcut: key)
+            XCTAssertEqual(stroke.payload, key)
+            XCTAssertFalse(stroke.clearsDraft(sent: true))
+        }
+        for hidden in [true, false] {
+            for key in ["\u{03}", "\u{1b}"] {
+                let interrupt = TerminalInput(draft: draft, hidden: hidden, shortcut: key)
+                XCTAssertEqual(interrupt.payload, key)
+                XCTAssertTrue(interrupt.clearsDraft(sent: true))
+                XCTAssertTrue(interrupt.clearsDraft(sent: false))
+            }
+            let enter = TerminalInput(draft: draft, hidden: hidden)
+            XCTAssertEqual(enter.payload, draft + "\r")
+            XCTAssertTrue(enter.clearsDraft(sent: true))
+            XCTAssertFalse(enter.clearsDraft(sent: false))
+        }
+        XCTAssertEqual(TerminalInput(draft: "ls", hidden: false, shortcut: "\t").payload, "ls\t")
+    }
+
+    func testDisplayedCodesCanBePastedIntoDeviceSearchWithoutChangingNames() throws {
+        var book = DeviceBook()
+        book.save(try XCTUnwrap(BookEntry(code: "000000001", name: "Lab Studio", favorite: true)))
+        book.save(try XCTUnwrap(BookEntry(code: "000000002", name: "Lab Tablet", favorite: false)))
+        XCTAssertEqual(book.matching(" 000 000 002 ").map(\.code), ["000000002"])
+        XCTAssertEqual(book.matching("Lab STU").map(\.name), ["Lab Studio"])
+        XCTAssertTrue(book.matching("Lab 000").isEmpty)
+        XCTAssertEqual(book.matching("  ").count, 2)
+    }
+
     @MainActor
     func testSameDeviceSelectionKeepsDraftAndOnlyAuthenticatedSecretsSurviveRestart() async throws {
         let suite = "PeerDeskTest." + UUID().uuidString

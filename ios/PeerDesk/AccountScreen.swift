@@ -8,6 +8,7 @@ struct AccountScreen: View {
     @State private var request: LoginRequest?
     @State private var code = ""
     @State private var failed = false
+    @State private var confirmingSignOut = false
 
     var body: some View {
         Form {
@@ -15,15 +16,24 @@ struct AccountScreen: View {
                 Section {
                     Label(user.name, systemImage: "person.crop.circle.fill")
                     Text(verbatim: user.id).font(.caption.monospaced())
-                    Button("Sign out on this device", role: .destructive) { account.logout() }
+                    Button("Sign out on this device", role: .destructive) { confirmingSignOut = true }
+                        .confirmationDialog("Sign out on this device?", isPresented: $confirmingSignOut,
+                                            titleVisibility: .visible) {
+                            Button("Sign out on this device", role: .destructive) { account.logout() }
+                            Button("Cancel", role: .cancel) {}
+                        }
                 }
             } else if let request {
                 Section {
                     Text("Match these six characters on peerdesk.cn before approving this device.")
                     Text(verbatim: request.prefix).font(.title.monospaced().bold())
-                    SecureField("8-digit approval code", text: $code).keyboardType(.numberPad)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("8-digit approval code").font(.subheadline.weight(.medium))
+                        SecureField("8-digit approval code", text: $code).keyboardType(.numberPad)
+                            .privacySensitive()
+                    }
                     Text("Enter the website approval code, not the SMS code. It expires in 3 minutes.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(Color.peerMuted)
                     Button("Sign in") {
                         account.login(request, code: code)
                         cancel()
@@ -33,22 +43,26 @@ struct AccountScreen: View {
             } else {
                 Section {
                     if loading {
-                        ProgressView()
+                        ProgressView("Checking sign-in options…")
                     } else {
                         if let title = methods?.title {
                             Button(title) { start() }
                         } else {
-                            Text("Sign-in unavailable.")
+                            Label("Sign-in unavailable.", systemImage: "exclamationmark.circle")
+                                .foregroundStyle(Color.peerWarning)
                         }
                         Button("Refresh sign-in options") { Task { await load() } }
                     }
-                    if failed { Text("Unable to open peerdesk.cn.") }
+                    if failed {
+                        Label("Unable to open peerdesk.cn.", systemImage: "exclamationmark.circle")
+                            .foregroundStyle(Color.peerWarning)
+                    }
                 }
             }
             if account.busy { ProgressView() }
-            if let message = account.message { Text(message).foregroundStyle(.secondary) }
+            if let message = account.message { Text(message).foregroundStyle(Color.peerMuted) }
             Text("Sign in on multiple devices to share your account list. Connecting still requires remote authorization.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(Color.peerMuted)
         }
         .disabled(account.busy)
         .navigationTitle("Account")
@@ -60,7 +74,7 @@ struct AccountScreen: View {
     }
 
     private func load() async {
-        guard !loading else { return }
+        guard !AppRuntime.offline, !loading else { return }
         loading = true
         failed = false
         methods = try? await AccountAPI.send("auth/methods")

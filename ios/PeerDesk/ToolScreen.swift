@@ -5,6 +5,7 @@ import UIKit
 struct ToolScreen: View {
     @ObservedObject var tool: ToolSession
     let done: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var confirm = false
 
     var body: some View {
@@ -16,13 +17,13 @@ struct ToolScreen: View {
                     } description: {
                         Text(verbatim: tool.message)
                     } actions: {
-                        Button("Done", action: done).buttonStyle(.borderedProminent)
+                        Button("Done", action: done).buttonStyle(PeerActionStyle())
                     }
                 } else if !tool.ready {
                     VStack(spacing: 18) {
                         DevicePair()
                         ProgressView("Connecting…")
-                        Text(verbatim: tool.device).monospacedDigit().foregroundStyle(.secondary)
+                        Text(verbatim: tool.device).monospacedDigit().foregroundStyle(Color.peerMuted)
                         if !tool.message.isEmpty { Text(verbatim: tool.message).font(.footnote) }
                     }.padding()
                 } else if tool.action == .terminal {
@@ -39,14 +40,18 @@ struct ToolScreen: View {
                         if tool.transfer != nil { confirm = true }
                         else { done() }
                     } label: {
-                        if tool.ready { Text("Disconnect") } else { Text("Close") }
+                        if typeSize.isAccessibilitySize {
+                            Image(systemName: "xmark.circle")
+                                .accessibilityLabel(tool.ready ? Text("Disconnect") : Text("Close"))
+                        } else if tool.ready { Text("Disconnect") }
+                        else { Text("Close") }
                     }
-                    .confirmationDialog("Stop the transfer and disconnect?", isPresented: $confirm) {
+                    .confirmationDialog("Stop the transfer and disconnect?", isPresented: $confirm, titleVisibility: .visible) {
                         Button("Disconnect", role: .destructive, action: done)
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Text(verbatim: tool.device).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(verbatim: tool.device).font(.footnote.monospacedDigit()).foregroundStyle(Color.peerMuted)
                 }
             }
         }
@@ -74,6 +79,7 @@ private struct FileBrowser: View {
     @ObservedObject var tool: ToolSession
     @State private var importing = false
     @State private var choice: TransferChoice?
+    @State private var confirmCancel = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -82,7 +88,7 @@ private struct FileBrowser: View {
             if let job = tool.transfer { transfer(job) }
             if !tool.message.isEmpty {
                 Label(tool.message, systemImage: "info.circle")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(Color.peerMuted)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
             if tool.loading {
@@ -93,7 +99,7 @@ private struct FileBrowser: View {
                 listing
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Color.peerBackground)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             switch result {
             case .success(let file): choice = .upload(file)
@@ -125,26 +131,27 @@ private struct FileBrowser: View {
                     Button(action: tool.back) {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }.accessibilityLabel("Back")
+                } else {
+                    Text("Remote files").font(.headline)
                 }
-                Text("Remote files").font(.headline)
                 Spacer(minLength: 0)
                 Button(action: tool.refresh) {
                     Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                 }.accessibilityLabel("Refresh")
                 if tool.folder != nil {
-                    Button { importing = true } label: {
+                    Button { if !AppRuntime.offline { importing = true } } label: {
                         Label("Upload", systemImage: "square.and.arrow.up").frame(minHeight: 30)
-                    }.buttonStyle(.borderedProminent)
+                    }.buttonStyle(PeerActionStyle())
                 }
             }
             if let path = tool.folder {
                 Text(verbatim: path).lineLimit(2).truncationMode(.middle)
-                    .font(.footnote.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    .font(.footnote.monospaced()).foregroundStyle(Color.peerMuted).textSelection(.enabled)
             }
         }
         .disabled(!tool.canBrowse)
         .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(Color(uiColor: .systemBackground))
+        .background(Color.peerSurface)
     }
 
     @ViewBuilder private var places: some View {
@@ -157,13 +164,13 @@ private struct FileBrowser: View {
                         Image(systemName: "externaldrive").foregroundStyle(.tint)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(verbatim: place.label).font(.headline)
-                            Text(verbatim: place.path).font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: place.path).font(.caption).foregroundStyle(Color.peerMuted)
                                 .lineLimit(1).truncationMode(.middle)
                         }
                         Spacer()
-                        Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
                     }.frame(minHeight: 50).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).accessibilityIdentifier("files.place")
             }.disabled(!tool.canBrowse)
         }
     }
@@ -183,22 +190,24 @@ private struct FileBrowser: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: entry.dir ? "folder.fill" : "doc")
-                                .foregroundStyle(entry.dir ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(entry.dir ? Color.peerAction : Color.peerMuted)
                                 .frame(width: 26)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(verbatim: entry.name).lineLimit(2).truncationMode(.middle)
                                 if !entry.dir {
-                                    Text(verbatim: ToolFiles.size(entry.size)).font(.caption).foregroundStyle(.secondary)
+                                    Text(verbatim: ToolFiles.size(entry.size)).font(.caption).foregroundStyle(Color.peerMuted)
                                 }
                             }
                             Spacer(minLength: 0)
                             Image(systemName: entry.dir ? "chevron.right" : "arrow.down.circle")
-                                .foregroundStyle(entry.dir ? Color.secondary : Color.accentColor)
+                                .foregroundStyle(entry.dir ? Color.peerMuted : Color.peerAction)
                         }.frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(!ToolFiles.valid(entry.name))
+                        .accessibilityIdentifier(entry.dir ? "files.folder" : "files.download")
+                        .accessibilityHint(entry.dir ? Text("Open folder") : Text("Download"))
                 }
                 if tool.truncated {
-                    Text("Only part of this folder is shown.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Only part of this folder is shown.").font(.footnote).foregroundStyle(Color.peerMuted)
                 }
             }.disabled(!tool.canBrowse)
         }
@@ -219,17 +228,24 @@ private struct FileBrowser: View {
                 }
                 Spacer()
                 if job.phase != .saving && job.phase != .cancelling {
-                    Button("Cancel", action: tool.cancel).frame(minHeight: 44)
+                    Button { confirmCancel = true } label: {
+                        Text("Cancel").frame(minWidth: 44, minHeight: 44)
+                    }
+                    .confirmationDialog("Cancel this transfer?", isPresented: $confirmCancel,
+                                        titleVisibility: .visible) {
+                        Button("Cancel transfer", role: .destructive) { tool.cancel() }
+                        Button("Continue transfer", role: .cancel) {}
+                    } message: { Text(verbatim: job.name) }
                 }
             }
             if job.total > 0 {
                 ProgressView(value: Double(min(job.done, job.total)), total: Double(job.total))
                 Text(verbatim: ToolFiles.size(job.done) + " / " + ToolFiles.size(job.total))
-                    .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    .font(.footnote.monospacedDigit()).foregroundStyle(Color.peerMuted)
             } else {
                 ProgressView()
             }
-        }.padding(16).background(.blue.opacity(0.08))
+        }.padding(16).background(Color.peerSoft)
     }
 }
 
@@ -262,30 +278,41 @@ private struct TerminalScreen: View {
     @State private var draft = ""
     @State private var hidden = false
     @FocusState private var typing: Bool
-    private let size: CGFloat = 14
+    @Environment(\.verticalSizeClass) private var heightClass
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 14
 
     var body: some View {
         VStack(spacing: 0) {
             display
             if !tool.message.isEmpty {
-                Text(verbatim: tool.message).font(.footnote).foregroundStyle(.secondary).padding(8)
+                Text(verbatim: tool.message).font(.footnote).foregroundStyle(Color.peerMuted).padding(8)
             }
-            shortcuts
+            if heightClass != .compact { shortcuts }
             Divider()
             HStack(spacing: 8) {
+                if heightClass == .compact {
+                    Menu {
+                        if typing { Button("Hide keyboard") { typing = false } }
+                        keyButtons
+                    } label: {
+                        Image(systemName: "keyboard").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Keyboard shortcuts")
+                }
                 Button { hidden.toggle() } label: {
-                    Image(systemName: hidden ? "lock.fill" : "lock.open").frame(width: 40, height: 44)
+                    Image(systemName: hidden ? "lock.fill" : "lock.open").frame(width: 44, height: 44)
                 }.accessibilityLabel(hidden ? Text("Show input") : Text("Hide input"))
                 Group {
                     if hidden { SecureField("Hidden input", text: $draft) }
                     else { TextField("Command or input", text: $draft) }
                 }
+                .accessibilityIdentifier("terminal.input")
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .font(.body.monospaced()).focused($typing).submitLabel(.send)
-                .onSubmit { submit("\r") }
-                Button { submit("\r") } label: {
+                .frame(minHeight: 44)
+                .onSubmit { submit() }
+                Button { submit() } label: {
                     Image(systemName: "arrow.turn.down.left").frame(width: 44, height: 44)
-                        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
                 }.accessibilityLabel("Send")
             }.padding(.horizontal, 10).padding(.vertical, 8)
         }.privacySensitive().onDisappear { draft = "" }
@@ -301,10 +328,10 @@ private struct TerminalScreen: View {
                 ZStack(alignment: .topLeading) {
                     Text(verbatim: tool.screen?.text ?? "")
                         .font(.system(size: size, design: .monospaced))
-                        .fixedSize().foregroundStyle(.white).textSelection(.enabled)
+                        .fixedSize().foregroundStyle(Color.terminalInk).textSelection(.enabled)
                     if let frame = tool.screen, frame.cursorVisible == true, let col = frame.cursorCol,
                        let row = frame.cursorRow, (0..<frame.cols).contains(col), (0..<frame.rows).contains(row) {
-                        Rectangle().fill(Color.cyan.opacity(0.65)).frame(width: cell, height: 2)
+                        Rectangle().fill(Color.peerBlue).frame(width: cell, height: 2)
                             .offset(x: cell * CGFloat(col), y: font.lineHeight * CGFloat(row + 1) - 2)
                             .allowsHitTesting(false)
                     }
@@ -312,41 +339,52 @@ private struct TerminalScreen: View {
                 .frame(minWidth: width, minHeight: height, alignment: .topLeading)
                 .padding(10)
             }
-            .background(Color(red: 0.055, green: 0.08, blue: 0.125))
-            .onChange(of: geometry.size, initial: true) { _, _ in
-                tool.resize(columns: Int(width / cell), rows: Int(height / font.lineHeight))
+            .background(Color.terminalBackground)
+            .onChange(of: CGSize(width: width / cell, height: height / font.lineHeight),
+                      initial: true) { _, cells in
+                tool.resize(columns: Int(cells.width), rows: Int(cells.height))
             }
         }
     }
 
     private var shortcuts: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                key("Ctrl+C", "\u{03}", flush: false)
-                key("Esc", "\u{1b}", flush: false)
-                key("Tab", "\t")
-                key("↑", "\u{1b}[A")
-                key("↓", "\u{1b}[B")
-                key("←", "\u{1b}[D")
-                key("→", "\u{1b}[C")
-                key("⌫", "\u{7f}")
-                key("Ctrl+D", "\u{04}")
-            }.padding(.horizontal, 12).padding(.vertical, 6)
-        }
+        HStack(spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) { keyButtons }
+            }
+            if typing {
+                Button { typing = false } label: {
+                    Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
+                }.accessibilityLabel("Hide keyboard")
+            }
+        }.padding(.horizontal, 12).padding(.vertical, 6)
     }
 
-    private func key(_ label: String, _ code: String, flush: Bool = true) -> some View {
-        Button { submit(code, flush: flush) } label: {
+    @ViewBuilder private var keyButtons: some View {
+        key("Ctrl+C", "\u{03}")
+        key("Esc", "\u{1b}")
+        key("Tab", "\t")
+        key("↑", "\u{1b}[A")
+        key("↓", "\u{1b}[B")
+        key("←", "\u{1b}[D")
+        key("→", "\u{1b}[C")
+        key("⌫", "\u{7f}")
+        key("Ctrl+D", "\u{04}")
+    }
+
+    private func key(_ label: String, _ code: String) -> some View {
+        Button { submit(code) } label: {
             Text(verbatim: label).font(.subheadline.monospaced().weight(.medium))
-                .frame(minWidth: 32, minHeight: 40)
+                .frame(minWidth: 32, minHeight: 44)
                 .padding(.horizontal, 8)
                 .background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).accessibilityLabel(shortcutName(label))
     }
 
-    private func submit(_ suffix: String, flush: Bool = true) {
-        guard tool.input((flush ? draft : "") + suffix) else { return }
-        draft = ""
+    private func submit(_ shortcut: String? = nil) {
+        let input = TerminalInput(draft: draft, hidden: hidden, shortcut: shortcut)
+        let sent = tool.input(input.payload)
+        if input.clearsDraft(sent: sent) { draft = "" }
         typing = true
     }
 }
