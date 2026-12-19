@@ -894,7 +894,13 @@ impl FrameSlot {
                 return Err(wait);
             }
         }
-        Ok(image.take().map(|(picture, _)| picture))
+        Ok(image.take().map(|(picture, deadline)| {
+            if deadline.is_some() {
+                self.frames.fetch_add(1, Ordering::Relaxed);
+                log::info!("首屏等待到期，窗口取走最新候选");
+            }
+            picture
+        }))
     }
 
     /// 取走最新的解码输出（包括未放行的候选），窗口显示用 display。
@@ -916,7 +922,7 @@ impl FrameSlot {
         self.frames() == 0
     }
 
-    /// 一共收到的画面数。
+    /// 已放行的画面数，未达首屏条件且被替代的候选不计入。
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
@@ -927,14 +933,20 @@ impl FrameSlot {
         [u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1])]
     }
 
-    fn put(&self, picture: Picture, deadline: Option<Instant>) {
+    /// 返回是否需要立即唤醒。相同截止时间的候选复用第一次设置的窗口定时器。
+    fn put(&self, picture: Picture, deadline: Option<Instant>) -> bool {
         let (w, h) = picture.size();
         let [w0, w1] = w.to_be_bytes();
         let [h0, h1] = h.to_be_bytes();
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
-        *self.image.lock().unwrap_or_else(PoisonError::into_inner) = Some((picture, deadline));
-        self.frames.fetch_add(1, Ordering::Relaxed);
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        let wake = deadline.is_none() || image.as_ref().is_none_or(|(_, old)| *old != deadline);
+        *image = Some((picture, deadline));
+        if deadline.is_none() {
+            self.frames.fetch_add(1, Ordering::Relaxed);
+        }
+        wake
     }
 }
 
@@ -998,8 +1010,9 @@ impl ScreenSink for GuiSink {
     }
 
     fn preview(&mut self, picture: &Picture) {
-        self.slot.put(picture.clone(), Some(self.deadline));
-        (self.repaint)();
+        if self.slot.put(picture.clone(), Some(self.deadline)) {
+            (self.repaint)();
+        }
     }
 
     fn present(&mut self, picture: &Picture) {

@@ -379,6 +379,57 @@ async fn host_ending_first_is_reported_to_controller() {
     assert!(report.files.is_empty());
 }
 
+/// 首屏仍在等待时退出会话。解码和反馈照常，不能报告已经放行画面。
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_previews_do_not_claim_a_first_frame() {
+    struct Waiting;
+    impl controller::ScreenSink for Waiting {
+        fn startup_probe(&self) -> Option<controller::StartupProbe> {
+            Some(Box::new(|_| false))
+        }
+        fn preview(&mut self, _: &peerdesk_core::frame::Picture) {}
+        fn present(&mut self, _: &peerdesk_core::frame::Picture) {
+            panic!("首屏仍在等待");
+        }
+    }
+    let policy = Policy::recommended();
+    let p = pair(&policy, &policy);
+    let (host_link, ctrl_link) = links(&p).await;
+    let host_task = tokio::spawn(host::serve(
+        host_link,
+        HostOptions::new(session(&p.host_id, &policy), 30, temp_dir("preview")),
+        Box::new(DemoDesktop::new(320, 240, 1)),
+        Box::new(Recorder::default()),
+    ));
+    let (_tx, rx) = mpsc::channel(1);
+    let report = controller::run(
+        ctrl_link,
+        ControllerOptions {
+            session: session(&p.ctrl_id, &policy),
+            deadline_us: host::FRAME_DEADLINE_US,
+            duration: Some(Duration::from_secs(1)),
+            decoder: None,
+            record: None,
+            clipboard: None,
+            on_established: None,
+            on_link: None,
+            view: None,
+            on_quality: None,
+            audio: None,
+        },
+        Box::new(Waiting),
+        rx,
+        None,
+    )
+    .await
+    .unwrap();
+    host_task.await.unwrap().unwrap();
+    assert!(report.frames_delivered > 0);
+    assert_eq!(report.first_frame, None);
+    assert_eq!(report.max_gap, Duration::ZERO);
+    assert!(report.screen.is_none());
+}
+
 /// 打开发送节奏（实验开关）：会话照常建立、画面送达。
 #[tokio::test(flavor = "multi_thread")]
 async fn paced_session_delivers_frames() {

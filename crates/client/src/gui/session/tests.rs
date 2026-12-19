@@ -1998,11 +1998,13 @@ fn startup_latest_preview_expires_without_another_decode() {
     let deadline = now + startup::LIMIT;
     let put = |w, until| slot.put(Picture::Rgb(Arc::new(Screen::new(w, 16, 0))), until);
     assert!(slot.begin_stream());
-    put(16, Some(deadline));
+    assert!(put(16, Some(deadline)));
     assert_eq!(slot.display(now).err(), Some(startup::LIMIT));
-    put(32, Some(deadline));
+    assert!(!put(32, Some(deadline)));
+    assert_eq!(slot.frames(), 0, "等待中的候选不能算已放行");
     assert_eq!(slot.display(deadline).unwrap().unwrap().size(), (32, 16));
     assert!(slot.display(deadline).unwrap().is_none());
+    assert_eq!(slot.frames(), 1, "只放行最后一幅候选");
     assert!(!slot.begin_stream());
     let next = FrameSlot::default();
     next.put(
@@ -2017,4 +2019,5 @@ fn startup_latest_preview_expires_without_another_decode() {
     );
     next.put(Picture::Rgb(Arc::new(Screen::new(64, 16, 0))), None);
     assert_eq!(next.display(now).unwrap().unwrap().size(), (64, 16));
+    assert_eq!(next.frames(), 1, "切路和被替代的预览都不能虚增帧数");
 }

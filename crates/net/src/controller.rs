@@ -284,7 +284,7 @@ pub struct ControllerReport {
     pub end: String,
     /// 业务追踪。
     pub trace: String,
-    /// 从会话开始（握手完成）到显示第一幅画面用了多久；没显示过画面时为 `None`。
+    /// 握手后到首次调用 present 的时间。窗口自行放行的超时预览由窗口单独计时。
     pub first_frame: Option<Duration>,
     /// 显示第一幅画面之后，相邻两次画面更新最长隔了多久（停下时画面不变也算在内，看卡顿要结合场景）。
     pub max_gap: Duration,
@@ -652,13 +652,28 @@ pub async fn run(
                     }
                     window.decode_us = window.decode_us.max(took);
                     window.decode.add(took);
-                    shown_size = picture.size();
                     media.decode_succeeded();
                     let now = link.now();
                     if frame_log.enabled() {
                         let unix = crate::framelog::unix_us();
                         frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
                     }
+                    tracer.record(link.now(), trace, Stage::FrameDelivered, u64::from(frame_id));
+                    let presenting = std::time::Instant::now();
+                    if ready {
+                        sink.present(&picture);
+                    } else {
+                        sink.preview(&picture);
+                    }
+                    let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    // 旧版 PDSR 的 Shown 记录解码交回（含预览），保持历史对照口径。
+                    if let Some(j) = &journal {
+                        j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us, now.since(first_packet)));
+                    }
+                    if !ready {
+                        continue;
+                    }
+                    shown_size = picture.size();
                     window.frames = window.frames.saturating_add(1);
                     window.max_gap_us = window.max_gap_us.max(now.since(last_shown));
                     if first_frame.is_some() {
@@ -673,22 +688,11 @@ pub async fn run(
                             window.reaction.add_next_frame(took);
                         }
                     }
-                    tracer.record(link.now(), trace, Stage::FrameDelivered, u64::from(frame_id));
-                    let presenting = std::time::Instant::now();
-                    if ready {
-                        sink.present(&picture);
-                    } else {
-                        sink.preview(&picture);
-                    }
                     frame_log.shown(frame_id, crate::framelog::unix_us());
-                    let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
                     window.present.add(present_us);
                     let shown = Shown { frame_id, first_packet, decoded: now, shown: link.now() };
                     for r in tracker.shown(shown) {
                         window.reaction.add(r);
-                    }
-                    if let Some(j) = &journal {
-                        j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us, now.since(first_packet)));
                     }
                     last_picture = Some(picture);
                 }

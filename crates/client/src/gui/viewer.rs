@@ -775,6 +775,13 @@ impl Viewer {
             let started = Instant::now();
             // GL 失败时回退的是已经计数的同一帧，不制造额外的帧率或间隔样本。
             if new_frame {
+                if self.display.last.is_none() {
+                    let (w, h) = picture.size();
+                    log::info!(
+                        "观看窗口首次取图 {w}×{h}，距窗口启动 {} ms",
+                        started.saturating_duration_since(self.started).as_millis()
+                    );
+                }
                 self.display.frame(started);
             }
             let (w, h) = picture.size();
