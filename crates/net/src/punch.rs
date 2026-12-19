@@ -87,6 +87,17 @@ pub async fn sockets(
     nonce: [u8; 16],
     within: Duration,
 ) -> Option<std::net::UdpSocket> {
+    sockets_with_tail(peer, nonce, within, Duration::ZERO).await
+}
+
+/// 提前开端口后仍接收至原截止，避免确认包单向丢失时错过对方最后一批探测。
+/// 仅延长接收，不延长主动发包的窗口。
+pub(crate) async fn sockets_with_tail(
+    peer: SocketAddr,
+    nonce: [u8; 16],
+    within: Duration,
+    tail: Duration,
+) -> Option<std::net::UdpSocket> {
     let any = unspecified(peer.is_ipv6());
     let (tx, mut rx) = mpsc::channel(4);
     let mut tasks = JoinSet::new();
@@ -95,6 +106,7 @@ pub async fn sockets(
     for _ in 0..SOCKETS {
         opened.push(UdpSocket::bind((any, 0)).await);
     }
+    let started = tokio::time::Instant::now();
     for socket in opened.into_iter().flatten() {
         let tx = tx.clone();
         let _ = tasks.spawn(async move {
@@ -104,7 +116,9 @@ pub async fn sockets(
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let _ = socket.send_to(&probe, peer).await;
+                        if tail.is_zero() || started.elapsed() < within {
+                            let _ = socket.send_to(&probe, peer).await;
+                        }
                     }
                     got = socket.recv_from(&mut buf) => {
                         let Ok((len, from)) = got else { continue };
@@ -124,7 +138,10 @@ pub async fn sockets(
         });
     }
     drop(tx);
-    let found = tokio::time::timeout(within, rx.recv()).await.ok().flatten();
+    let found = tokio::time::timeout(within.saturating_add(tail), rx.recv())
+        .await
+        .ok()
+        .flatten();
     tasks.abort_all();
     found
 }
@@ -133,6 +150,30 @@ pub async fn sockets(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test]
+    async fn passive_tail_receives_late_peer_without_sending_more_probes() {
+        let easy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = easy.local_addr().unwrap();
+        let nonce = [43; 16];
+        let active = Duration::from_millis(200);
+        let finder = tokio::spawn(sockets_with_tail(
+            addr,
+            nonce,
+            active,
+            Duration::from_millis(500),
+        ));
+        let mut buf = [0u8; 64];
+        let (_, from) = easy.recv_from(&mut buf).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        while let Ok((_, other)) = easy.try_recv_from(&mut buf) {
+            assert_ne!(other, from, "接收尾段不再主动发包");
+        }
+        easy.send_to(&probe_packet(&nonce, from.port()), from)
+            .await
+            .unwrap();
+        assert!(finder.await.unwrap().is_some());
+    }
 
     #[test]
     fn unspecified_follows_the_family() {

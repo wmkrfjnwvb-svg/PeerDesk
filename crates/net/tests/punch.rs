@@ -374,3 +374,163 @@ async fn bind_first_falls_back_in_order() {
     ));
     assert!(Node::bind_first(&[], &id, &policy).is_err());
 }
+
+/// 控制端容易、被控端难，两端都能通过现有的中继测量互相确认。
+/// 公网地址不回应，局域网较晚才通。只加速备用尝试，不缩短局域网的机会。
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_start_together_and_keep_the_late_lan_route() {
+    coordinated_start([71; 16], Scenario::LateLan).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_finish_the_direct_handshake_without_waiting_for_silent_routes() {
+    coordinated_start([72; 16], Scenario::Public).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_host_echoing_probes_keeps_the_full_wait() {
+    coordinated_start([73; 16], Scenario::LegacyHost).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn early_lan_does_not_start_the_fallback() {
+    coordinated_start([74; 16], Scenario::FastLan).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    LateLan,
+    FastLan,
+    Public,
+    LegacyHost,
+}
+
+async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
+    use peerdesk_core::billing::PUBLIC_ACCOUNT;
+    use peerdesk_core::paths::{Candidate, PathKind};
+    use peerdesk_core::signal::RelayGrant;
+    use peerdesk_net::service::{sign_ticket, RelayService};
+
+    let policy = Policy::recommended();
+    let ctrl = Node::bind(any(), &Identity::generate().unwrap(), &policy).unwrap();
+    let host_id = Identity::generate().unwrap();
+    let host_fp = host_id.fingerprint();
+    let host = Arc::new(Node::bind(any(), &host_id, &policy).unwrap());
+    let relay = RelayService::start(any(), None).await.unwrap();
+    let (session, ticket) = sign_ticket(relay.key(), ctrl.fingerprint(), PUBLIC_ACCOUNT, false);
+    let grant = |side| RelayGrant {
+        addr: relay.addr(),
+        session,
+        side,
+        ticket,
+    };
+    let ctrl_public = UdpSocket::bind(any()).await.unwrap();
+    let host_public = UdpSocket::bind(any()).await.unwrap();
+    let lan = UdpSocket::bind(any()).await.unwrap();
+    let lan_addr = if scenario == Scenario::FastLan {
+        host.local_addr().unwrap()
+    } else {
+        lan.local_addr().unwrap()
+    };
+    let reply = SignalMsg::Peer {
+        device: host_fp,
+        addr: host_public.local_addr().unwrap(),
+        locals: vec![Candidate {
+            addr: lan_addr,
+            kind: PathKind::Lan,
+        }],
+        you: ctrl_public.local_addr().unwrap(),
+        punch: info(Nat::Easy, Nat::Hard, nonce),
+        relay: Some(grant(0)),
+        note: String::new(),
+    };
+    let server = fake_server(move |_| reply.clone());
+    let incoming = Incoming {
+        peer: *ctrl.fingerprint(),
+        addr: ctrl_public.local_addr().unwrap(),
+        locals: vec![],
+        punch: info(Nat::Hard, Nat::Easy, nonce),
+        relay: Some(grant(1)),
+    };
+    let (_shim, _sub) = if scenario == Scenario::LegacyHost {
+        // 旧版仅按收到的序号原样回 pong，没有提前启动的承诺。
+        let shim =
+            peerdesk_net::rendezvous::Shim::start(grant(1), Some(host.local_addr().unwrap()))
+                .await
+                .unwrap();
+        (Some(shim), Some(host.subscribe(nonce)))
+    } else {
+        (answer(&host, &incoming).await.unwrap(), None)
+    };
+    let started = std::time::Instant::now();
+    let lookup = Lookup::Device(host_fp);
+    let dialing = dial(&ctrl, &server, &lookup, PathPolicy::Auto);
+    let first_probe = async |s: &UdpSocket| {
+        tokio::time::timeout(Duration::from_millis(1250), recv_probe(s, &nonce))
+            .await
+            .ok()
+            .map(|_| started.elapsed())
+    };
+    let public = async {
+        let (ctrl_at, host_at) = if scenario == Scenario::LegacyHost {
+            (first_probe(&host_public).await, None)
+        } else {
+            tokio::join!(first_probe(&host_public), first_probe(&ctrl_public))
+        };
+        let link = if matches!(scenario, Scenario::LateLan | Scenario::FastLan) {
+            None
+        } else {
+            // 模拟双方均已收到探测包，被控端主动建真实 QUIC 连接。
+            Some(
+                host.connect(ctrl.local_addr().unwrap(), Some(ctrl.fingerprint()))
+                    .await
+                    .unwrap(),
+            )
+        };
+        (ctrl_at, host_at, link)
+    };
+    let respond = async {
+        if scenario == Scenario::LateLan {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let responder = Node::on_socket(lan.into_std().unwrap(), &host_id, &policy).unwrap();
+            let sub = responder.subscribe(nonce);
+            Some((responder, sub))
+        } else {
+            None
+        }
+    };
+    let ((ctrl_at, host_at, _link), _responder, dialed) =
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(public, respond, dialing)
+        })
+        .await
+        .unwrap();
+    let dialed = dialed.unwrap();
+    assert_eq!(dialed.path, Path::Direct);
+    assert!(dialed.rtts.relay_us.is_some());
+    if matches!(scenario, Scenario::LateLan | Scenario::FastLan) {
+        assert_eq!(dialed.route, PathKind::Lan);
+        assert_eq!(dialed.link.remote_addr(), lan_addr);
+        if scenario == Scenario::FastLan {
+            assert_eq!((ctrl_at, host_at), (None, None));
+            return;
+        }
+    } else if scenario == Scenario::LegacyHost {
+        assert_eq!(dialed.route, PathKind::PeerReflexive);
+        assert!(ctrl_at.is_some_and(|at| at >= Duration::from_secs(1)));
+        return;
+    } else {
+        assert_eq!(dialed.route, PathKind::PeerReflexive);
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "拨号 {:?}，控制端 {ctrl_at:?}、被控端 {host_at:?}",
+            started.elapsed()
+        );
+    }
+    assert!(
+        [ctrl_at, host_at]
+            .iter()
+            .all(|at| at.is_some_and(|at| at < Duration::from_millis(700))),
+        "控制端 {ctrl_at:?}、被控端 {host_at:?}"
+    );
+}

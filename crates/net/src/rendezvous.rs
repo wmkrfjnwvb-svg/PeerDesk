@@ -40,9 +40,9 @@ pub fn prefer_ipv6() -> bool {
 }
 
 /// 一端难打洞时，先让快路径试这么久再开始多端口打洞（和 `Limits::HARD` 的等待一致）。
-const HARD_HEAD_START: Duration = Duration::from_millis(1000);
+const HARD_HEAD_START: Duration = Duration::from_micros(Limits::HARD.direct_wait_us);
 /// 普通打洞时，等这么久控制端还没连上来，被控端就开始多端口打洞（和 `Limits::NORMAL` 的等待一致）。
-const PLAIN_FALLBACK: Duration = Duration::from_millis(1500);
+const PLAIN_FALLBACK: Duration = Duration::from_micros(Limits::NORMAL.direct_wait_us);
 /// 多端口打洞（生日攻击）最多用这么久。
 const BIRTHDAY_TIMEOUT: Duration = Duration::from_millis(3500);
 /// NAT 探测包发几份。
@@ -642,18 +642,24 @@ pub async fn answer(node: &Arc<Node>, incoming: &Incoming) -> Result<Option<Shim
         kind: PathKind::Public,
     });
     let (pinger, peer) = (Arc::clone(node), incoming.peer);
+    let (tx, rx) = oneshot::channel();
+    let early = shim
+        .as_ref()
+        .filter(|_| plan == PunchPlan::Sockets)
+        .map(|s| (s.local_addr(), tx));
     tokio::spawn(async move {
-        crate::ice::keep_pinging(&pinger, sub, nonce, remotes, peer, PINGING_TIME).await;
+        crate::ice::keep_pinging_with(&pinger, sub, nonce, remotes, peer, PINGING_TIME, early)
+            .await;
     });
-    // 一端难打洞时，控制端先用很短的时间试快路径（局域网、IPv6、端口映射），都不通才多端口打洞；
-    // 这边等同样的时间再开始，期间控制端已经连上来的话就不必了。
+    // 本端难且双方都确认支持并行，才提前开端口。否则照旧等快路径，
+    // 期间控制端已经连上来的话就不必了。
     let (node, addr) = (Arc::clone(node), incoming.addr);
     match plan {
         PunchPlan::Skip => {}
         // 普通打洞没通（例如本端路由器把外网先到的包记了一笔，给本机换了端口，对控制端来说
         // 本端就成了“难打洞”的一端）：和控制端同时退到多端口打洞。
         PunchPlan::Plain => {
-            tokio::spawn(host_sockets(node, addr, peer, nonce, PLAIN_FALLBACK));
+            tokio::spawn(host_sockets(node, addr, peer, nonce, PLAIN_FALLBACK, None));
         }
         PunchPlan::Spray => {
             tokio::spawn(async move {
@@ -664,7 +670,14 @@ pub async fn answer(node: &Arc<Node>, incoming: &Incoming) -> Result<Option<Shim
             });
         }
         PunchPlan::Sockets => {
-            tokio::spawn(host_sockets(node, addr, peer, nonce, HARD_HEAD_START));
+            tokio::spawn(host_sockets(
+                node,
+                addr,
+                peer,
+                nonce,
+                HARD_HEAD_START,
+                Some(rx),
+            ));
         }
     }
     Ok(shim)
@@ -997,7 +1010,27 @@ async fn dial_on(
     };
     let probing = Instant::now();
     let direct_allowed = !policy.relay_only();
-    let race = crate::ice::race(node, &mut sub, nonce, remotes, limits, direct_allowed).await;
+    // 仅复用已在测往返的中继，未测、仅中继、旧端均保持原时序。
+    let offer = shim
+        .as_ref()
+        .filter(|_| policy == PathPolicy::Auto && plan == PunchPlan::Spray)
+        .map(Shim::local_addr);
+    let fallback = async {
+        let tried = Instant::now();
+        let found = birthday(node, plan == PunchPlan::Sockets, addr, nonce, target).await;
+        (tried, found)
+    };
+    let mut fallback = Box::pin(fallback);
+    let (race, early) = crate::ice::race_with(
+        node,
+        &mut sub,
+        nonce,
+        remotes,
+        limits,
+        direct_allowed,
+        (offer, fallback.as_mut()),
+    )
+    .await;
     timing.probe = probing.elapsed();
     let report = crate::ice::describe(&race);
     crate::note!(info, "{report}");
@@ -1047,9 +1080,12 @@ async fn dial_on(
     } else if plan != PunchPlan::Skip && !any_direct && !policy.relay_only() {
         // 快路径都不通：多端口打洞（生日攻击）。普通打洞没通时，多半是对方的路由器给对方换了
         // 端口（对方成了难打洞的一端），所以本端撒包、对方开很多端口。
-        let tried = Instant::now();
-        // 本端难时本端开很多端口；否则（对方难，或者普通打洞没通）本端撒包。
-        let found = birthday(node, plan == PunchPlan::Sockets, addr, nonce, target).await;
+        let (tried, found) = match early {
+            Some(result) => result,
+            None => fallback.await,
+        };
+        // 并行段只计一次，探测耗时截止到多端口尝试启动。
+        timing.probe = timing.probe.min(tried.saturating_duration_since(probing));
         timing.direct = tried.elapsed();
         match found {
             Ok(link) => {
@@ -1147,12 +1183,22 @@ async fn host_sockets(
     peer: Fingerprint,
     nonce: [u8; 16],
     after: Duration,
+    early: Option<oneshot::Receiver<()>>,
 ) {
-    tokio::time::sleep(after).await;
+    let deadline = tokio::time::Instant::now() + after;
+    if let Some(rx) = early {
+        tokio::select! {
+            Ok(()) = rx => {},
+            () = tokio::time::sleep_until(deadline) => {},
+        }
+    } else {
+        tokio::time::sleep_until(deadline).await;
+    }
     if node.accepted_recently(&peer, PINGING_TIME) {
         return;
     }
-    let found = crate::punch::sockets(addr, nonce, BIRTHDAY_TIMEOUT).await;
+    let tail = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let found = crate::punch::sockets_with_tail(addr, nonce, BIRTHDAY_TIMEOUT, tail).await;
     // 撞上之前控制端可能已经从别的路连上了：不要再建第二条连接。
     let socket = found.filter(|_| !node.accepted_recently(&peer, PINGING_TIME));
     let linked = match socket {
