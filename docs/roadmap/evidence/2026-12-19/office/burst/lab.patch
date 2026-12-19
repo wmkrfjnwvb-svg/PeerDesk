@@ -1,0 +1,527 @@
+--- a/crates/e2e/examples/trace/record.rs
++++ b/crates/e2e/examples/trace/record.rs
+@@ -53,0 +54,25 @@
++    if !o.decode.records.is_empty() {
++        table(out, "decode.csv", |file| {
++            writeln!(file, "frame_id,enqueued_us,started_us,ready_us,queue_us,service_us,wall_us,completed,shown,edge_pixels,edge_squared_error")?;
++            for r in &o.decode.records {
++                writeln!(
++                    file,
++                    "{},{},{},{},{},{},{},{},{},{},{}",
++                    r.frame_id,
++                    r.enqueued.micros(),
++                    r.started.micros(),
++                    r.ready.micros(),
++                    r.started.since(r.enqueued),
++                    r.charged_us,
++                    r.wall_us,
++                    r.completed,
++                    r.shown,
++                    r.edges
++                        .map_or_else(|| "NA".to_owned(), |e| e.pixels.to_string()),
++                    r.edges
++                        .map_or_else(|| "NA".to_owned(), |e| e.squared_error.to_string())
++                )?;
++            }
++            Ok(())
++        })?;
++    }
+--- a/crates/e2e/src/content.rs
++++ b/crates/e2e/src/content.rs
+@@ -25,0 +26,2 @@
++    /// 从屏幕下沿连续展开隐藏的文档至全屏。Minimizing 可将其原路收回。
++    Maximizing,
+@@ -35 +37 @@
+-    pub const ALL: [(&'static str, Action); 8] = [
++    pub const ALL: [(&'static str, Action); 9] = [
+@@ -43,0 +46 @@
++        ("maximizing", Action::Maximizing),
+@@ -57,0 +61 @@
++            Action::Maximizing => "maximizing",
+@@ -246,0 +251,28 @@
++        let rect = self.scaled_bounds(size, step, frames)?;
++        self.shrinking = Some((step, rect));
++        Some(old.hull(rect))
++    }
++
++    fn maximize(&mut self, size: (u16, u16), frames: u32, seed: u64) -> Option<Rect> {
++        let old = self.bounds(size);
++        let (w, h) = (u32::from(size.0), u32::from(size.1));
++        let step = if self.visible {
++            self.shrinking?.0.min(frames).saturating_sub(1)
++        } else {
++            // 只构造一次原生尺寸的文字，往返运动不能重新随机生成内容。
++            if (self.w, self.h) != (w, h) {
++                *self = Self::new(0, 0, w, h, self.title, h.div_ceil(LINE_H), seed);
++            }
++            self.visible = true;
++            frames.saturating_sub(1)
++        };
++        self.shrinking = if step == 0 {
++            None
++        } else {
++            Some((step, self.scaled_bounds(size, step, frames)?))
++        };
++        let rect = self.bounds(size)?;
++        Some(old.map_or(rect, |r| r.hull(rect)))
++    }
++
++    fn scaled_bounds(&self, size: (u16, u16), step: u32, frames: u32) -> Option<Rect> {
+@@ -255,3 +287 @@
+-        let rect = Rect::clip(x, y.min(bottom - 1), w, h, size)?;
+-        self.shrinking = Some((step, rect));
+-        Some(old.hull(rect))
++        Rect::clip(x, y.min(bottom - 1), w, h, size)
+@@ -723,0 +754,8 @@
++            Action::Maximizing => {
++                ch.dirty.extend(
++                    self.windows
++                        .get_mut(POPUP)
++                        .and_then(|w| w.maximize(size, phase.frames, self.rng.0)),
++                );
++                !ch.dirty.is_empty()
++            }
+@@ -818,0 +857 @@
++                | Action::Maximizing
+@@ -854,0 +894,65 @@
++        }
++    }
++
++    #[test]
++    fn rapid_cycles_reverse_every_picture_and_restore_the_original_desktop() {
++        let mut desktop = RealisticDesktop::new(640, 360, 7).unwrap();
++        let background = desktop.screen().clone();
++        let mut fullscreen = None;
++        for n in [12, 6, 5, 1, 12] {
++            let mut frames = vec![background.clone()];
++            for action in [Action::Maximizing, Action::Minimizing] {
++                for i in 0..n {
++                    let before = desktop.screen().clone();
++                    assert!(desktop
++                        .step_phase(crate::Phase { action, frames: n })
++                        .unwrap());
++                    let (_, pixels) =
++                        check_regions(&before, desktop.screen(), desktop.changes(), action.name());
++                    assert!(pixels > 0);
++                    if action == Action::Maximizing {
++                        frames.push(desktop.screen().clone());
++                    } else {
++                        assert!(desktop.screen() == &frames[(n - 1 - i) as usize]);
++                    }
++                }
++                if action == Action::Maximizing {
++                    assert!(
++                        desktop.screen()
++                            == fullscreen.get_or_insert_with(|| desktop.screen().clone())
++                    );
++                    assert!(!desktop.step(action).unwrap());
++                }
++            }
++            assert!(desktop.screen() == &background);
++        }
++    }
++
++    #[test]
++    fn an_interrupted_window_can_finish_with_a_shorter_phase() {
++        let mut desktop = RealisticDesktop::new(640, 360, 1).unwrap();
++        desktop.step(Action::Maximizing).unwrap();
++        for _ in 0..5 {
++            desktop
++                .step_phase(crate::Phase {
++                    action: Action::Maximizing,
++                    frames: 5,
++                })
++                .unwrap();
++        }
++        assert!(!desktop.step(Action::Maximizing).unwrap());
++    }
++
++    #[test]
++    fn rapid_cycles_have_the_same_geometry_at_thirty_and_sixty() {
++        let mut fast = RealisticDesktop::new(640, 360, 1).unwrap();
++        let mut slow = fast.clone();
++        for action in [Action::Maximizing, Action::Minimizing] {
++            for _ in 0..6 {
++                for _ in 0..2 {
++                    fast.step_phase(crate::Phase { action, frames: 12 })
++                        .unwrap();
++                }
++                slow.step_phase(crate::Phase { action, frames: 6 }).unwrap();
++                assert!(fast.screen() == slow.screen());
++            }
+--- a/crates/e2e/src/decode_clock.rs
++++ b/crates/e2e/src/decode_clock.rs
+@@ -7,0 +8 @@
++    stage_feedback::{DecodeResult, Identity, Outbox, Record},
+@@ -14,0 +16,3 @@
++    fn synchronous_pixels(&self) -> bool {
++        self.0.synchronous_pixels()
++    }
+@@ -32 +36 @@
+-    frame_id: u32,
++    stage: Record,
+@@ -37,0 +42 @@
++    pub(crate) feedback: Option<Outbox>,
+@@ -44,0 +50 @@
++            feedback: None,
+@@ -63 +69,5 @@
+-        let charged_us = self.floor_us.get().max(wall_us);
++        let charged_us = if self.feedback.is_some() {
++            self.floor_us.get()
++        } else {
++            self.floor_us.get().max(wall_us)
++        };
+@@ -64,0 +75,15 @@
++        let stage = Record::receive_done(
++            Identity {
++                frame: job.frame_id,
++                reference: job.ref_frame,
++                header: job.header,
++            },
++            match &result {
++                Ok(Some(_)) => DecodeResult::Picture,
++                Ok(None) => DecodeResult::NoPicture,
++                Err(_) => DecodeResult::Failed,
++            },
++            Some(job.assembled_at.since(job.first_seen)),
++            Some(now.since(enqueued)),
++            Some(charged_us),
++        );
+@@ -66 +91 @@
+-            frame_id: job.frame_id,
++            stage,
+@@ -78,0 +104 @@
++            edges: None,
+@@ -89 +115,4 @@
+-        Some((pending.frame_id, pending.result))
++        if let Some(outbox) = &mut self.feedback {
++            outbox.offer(pending.stage, pending.ready);
++        }
++        Some((pending.stage.identity().frame, pending.result))
+@@ -94 +123 @@
+-            .map(|p| p.frame_id)
++            .map(|p| p.stage.identity().frame)
+--- a/crates/e2e/src/decode_time.rs
++++ b/crates/e2e/src/decode_time.rs
+@@ -2 +2 @@
+-//! L1 RGB 解码任务按 max(floor, wall) 计费一次。
++//! Fixed 按 max(floor, wall) 计费。Service 运行相同的真实解码，按给定服务时长计费并经回程发送阶段反馈。
+@@ -8,0 +9,4 @@
++    /// 用于可重复的双端调度对照。墙钟仅作诊断。
++    Service {
++        us: std::num::NonZeroU64,
++    },
+@@ -19,0 +24 @@
++            Self::Service { us } => format!("service/{us}"),
+@@ -25,0 +31,4 @@
++        } else if let Some(v) = text.strip_prefix("service/") {
++            Some(Self::Service {
++                us: v.parse().ok()?,
++            })
+@@ -41,0 +51,2 @@
++    /// 仅用于同源画质观测。没有同尺寸源、未显示或未启用跟踪时为空。
++    pub edges: Option<crate::quality::Edges>,
+--- a/crates/e2e/src/lib.rs
++++ b/crates/e2e/src/lib.rs
+@@ -1200,0 +1201,4 @@
++    fn shown_edges(&self, _frame_id: u32) -> Option<quality::Edges> {
++        None
++    }
++
+@@ -1270,0 +1275,4 @@
++    }
++
++    fn shown_edges(&self, frame_id: u32) -> Option<quality::Edges> {
++        quality::edges(self.displayed_source(frame_id)?, self.shown.as_deref()?)
+--- a/crates/e2e/src/quality.rs
++++ b/crates/e2e/src/quality.rs
+@@ -2 +2 @@
+-use peerdesk_core::time::Time;
++use peerdesk_core::{screen::Screen, time::Time};
+@@ -3,0 +4,39 @@
++
++/// 取采集原图的强边缘（包括字形、轮廓及其他高对比纹理），避免只看全屏均值。
++/// 亮度按 BT.601 四舍五入到 8 位。无边缘不等于零误差。
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct Edges {
++    pub pixels: u64,
++    pub squared_error: u64,
++}
++
++pub(crate) fn edges(source: &Screen, shown: &Screen) -> Option<Edges> {
++    let (width, height) = (source.width(), source.height());
++    if width < 3 || height < 3 || (width, height) != (shown.width(), shown.height()) {
++        return None;
++    }
++    let y =
++        |p: u32| (299 * ((p >> 16) & 255) + 587 * ((p >> 8) & 255) + 114 * (p & 255) + 500) / 1000;
++    let w = usize::from(width);
++    let mut result = Edges::default();
++    for (rows, display) in source
++        .pixels()
++        .windows(w * 3)
++        .step_by(w)
++        .zip(shown.pixels().chunks_exact(w).skip(1))
++    {
++        let (up, rest) = rows.split_at(w);
++        let (center, down) = rest.split_at(w);
++        let vertical = up.iter().zip(down).skip(1);
++        for ((row, (&top, &bottom)), &value) in
++            center.windows(3).zip(vertical).zip(display.iter().skip(1))
++        {
++            let &[left, mid, right] = row else { continue };
++            if y(left).abs_diff(y(right)) + y(top).abs_diff(y(bottom)) > 64 {
++                result.pixels += 1;
++                result.squared_error += u64::from(y(mid).abs_diff(y(value)).pow(2));
++            }
++        }
++    }
++    (result.pixels > 0).then_some(result)
++}
+@@ -184,0 +224,27 @@
++
++#[cfg(test)]
++mod edge_tests {
++    use super::*;
++
++    #[test]
++    fn edges_use_the_reference_mask_and_do_not_score_missing_pixels() {
++        let mut source = Screen::new(6, 6, 0);
++        assert!(edges(&source, &source).is_none());
++        source.fill(3, 0, 3, 6, 0xff_ff_ff);
++        assert_eq!(
++            edges(&source, &source),
++            Some(Edges {
++                pixels: 8,
++                squared_error: 0
++            })
++        );
++        assert_eq!(
++            edges(&source, &Screen::new(6, 6, 0)),
++            Some(Edges {
++                pixels: 8,
++                squared_error: 4 * 255 * 255
++            })
++        );
++        assert_eq!(edges(&source, &Screen::new(3, 3, 0)), None);
++    }
++}
+--- a/crates/e2e/src/session/tests/decode_clock_tests.rs
++++ b/crates/e2e/src/session/tests/decode_clock_tests.rs
+@@ -580,0 +581,68 @@
++
++#[test]
++fn service_clock_waits_for_decode_and_a_reverse_packet_even_with_temporal_enabled() {
++    use peerdesk_core::stage_feedback::{self, DecodeResult, Envelope, Record};
++    let mode = decode_time::DecodeTime::parse("service/22000").unwrap();
++    assert!(decode_time::DecodeTime::parse("service/0").is_none());
++    let mut s = scenario(mode);
++    assert_eq!(
++        world::from_text(&world::to_text(&s).unwrap())
++            .unwrap()
++            .decode_time,
++        mode
++    );
++    s.temporal = true;
++    s.trace = true;
++    let (mut pair, mut net, mut encoder) = initialize(&s);
++    let pixels = source(&mut pair);
++    frame(
++        &mut pair,
++        &mut net,
++        &mut encoder,
++        pixels,
++        FrameDelivery {
++            captured: 1_000,
++            assembled: 10_000,
++            key: true,
++        },
++        &mut 0,
++    );
++    pump_to(&mut pair, &mut net, Time(31_999));
++    assert!(pair.peer_stage.get().is_none());
++    assert_eq!(pair.rx.stats().decoded, 0);
++    pump_to(&mut pair, &mut net, Time(32_000));
++    let record = &pair.decode_summary.records[0];
++    assert_eq!(record.charged_us, 22_000);
++    assert!(record.completed && record.shown);
++    assert!(record.edges.is_some());
++    assert!(pair.peer_stage.get().is_none());
++    pump_to(&mut pair, &mut net, Time(40_000));
++    let mut reports = 0;
++    while net.peek_time().is_some_and(|at| at <= Time(40_000)) {
++        let d = net.pop().unwrap();
++        let (header, body) = decode_datagram(&d.payload.bytes).unwrap();
++        if header.flags != stage_feedback::CONTROL_FLAG {
++            continue;
++        }
++        let report = Envelope::decode(body).unwrap();
++        assert_eq!(report.report_age.get(), Some(8_000));
++        let Record::ReceiveDone {
++            result: DecodeResult::Picture,
++            queue,
++            service,
++            ..
++        } = report.record
++        else {
++            panic!("missing decode evidence")
++        };
++        assert_eq!((queue.get(), service.get()), (Some(0), Some(22_000)));
++        let host = pair.host;
++        let rate = pair.tx.rate_bps();
++        pair.deliver(&mut net, host, d.payload.bytes.len(), &header, body)
++            .unwrap();
++        assert_eq!(pair.peer_stage.get().unwrap().record, report.record);
++        assert_eq!(pair.tx.rate_bps(), rate);
++        reports += 1;
++    }
++    assert_eq!(reports, 1);
++}
+--- a/crates/e2e/src/session.rs
++++ b/crates/e2e/src/session.rs
+@@ -316,0 +317 @@
++    peer_stage: peerdesk_core::stage_feedback::Latest,
+@@ -453,0 +455 @@
++        assert!(tx.enable_office_motion());
+@@ -454,0 +457,9 @@
++            (Some(decoder), decode_time::DecodeTime::Service { us }) => {
++                tx.enable_stage_timing();
++                let mut worker = decode_clock::Decoder::new(decoder, us);
++                worker.feedback = Some(peerdesk_core::stage_feedback::Outbox::default());
++                (
++                    MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
++                    Some(worker),
++                )
++            }
+@@ -471,2 +482,6 @@
+-            if s.codec != CodecKind::H264 || decoding.is_some() {
+-                return Err(Error::InvalidArgument("同源对照需要 H.264 和同步解码"));
++            if s.codec != CodecKind::H264
++                || matches!(s.decode_time, decode_time::DecodeTime::Fixed { .. })
++            {
++                return Err(Error::InvalidArgument(
++                    "同源对照需要 H.264 和同步解码或可复现的服务时钟",
++                ));
+@@ -504,0 +520 @@
++            peer_stage: peerdesk_core::stage_feedback::Latest::default(),
+@@ -905 +921 @@
+-        let Some(pending) = self.encoding.take_ready(self.now) else {
++        let Some(mut pending) = self.encoding.take_ready(self.now) else {
+@@ -930 +946,10 @@
+-        let out = self.tx.finish_with_hint(
++        let variant=std::env::var("REG_MODE").unwrap();
++        let mut qp=None;
++        if let Some(ref mut frame)=pending.encoded {
++            self.tx.set_encode_time(service_us, true);
++            if variant != "raw" {
++                let actual=frame.qp.take();
++                if variant=="guard" && pending.changed { qp=actual; }
++            }
++        }
++        let out = self.tx.finish_observed(
+@@ -935 +960 @@
+-            hint,
++            hint,qp,
+@@ -1052,0 +1078 @@
++        let polled = feedback.is_some();
+@@ -1067,28 +1093,15 @@
+-            let header = Header {
+-                channel: Channel::Control,
+-                flags,
+-                conn_id: 0,
+-                seq: self.fb_seq,
+-                send_time: now,
+-            };
+-            self.fb_seq = self.fb_seq.wrapping_add(1);
+-            let datagram = encode_datagram(&header, &fb)?;
+-            self.flow
+-                .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
+-            let before = net.stats();
+-            net.send(
+-                self.viewer,
+-                self.host,
+-                datagram.len(),
+-                Packet {
+-                    pair: self.index,
+-                    bytes: datagram,
+-                },
+-            );
+-            diag::event("link.reverse", TraceKey::None, || {
+-                format!(
+-                    "lost_delta={} queue_drop_delta={}",
+-                    net.stats().lost - before.lost,
+-                    net.stats().queue_dropped - before.queue_dropped
+-                )
+-            });
++            self.send_control(net, flags, &fb)?;
++        }
++        // 单发阶段回执，和产品的独立控制包路径相同。回程延迟、丢失和乱序由网络仿真决定。
++        // 不改到达报告的大小或内容，不在解码完成之前通知发送端。
++        if polled {
++            let stage = self.decoding.as_mut().and_then(|d| d.feedback.as_mut());
++            if let Some(outbox) = stage {
++                if let Some(envelope) = outbox.envelope(now, None) {
++                    let bytes = envelope
++                        .encode(1200)
++                        .ok_or(Error::Inconsistent("阶段回执超长"))?;
++                    outbox.submitted();
++                    self.send_control(net, peerdesk_core::stage_feedback::CONTROL_FLAG, &bytes)?;
++                }
++            }
+@@ -1096,0 +1110,38 @@
++        Ok(())
++    }
++
++    fn send_control(
++        &mut self,
++        net: &mut impl Network<Packet>,
++        flags: u8,
++        fb: &[u8],
++    ) -> Result<(), Error> {
++        let now = self.now;
++        let header = Header {
++            channel: Channel::Control,
++            flags,
++            conn_id: 0,
++            seq: self.fb_seq,
++            send_time: now,
++        };
++        self.fb_seq = self.fb_seq.wrapping_add(1);
++        let datagram = encode_datagram(&header, fb)?;
++        self.flow
++            .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
++        let before = net.stats();
++        net.send(
++            self.viewer,
++            self.host,
++            datagram.len(),
++            Packet {
++                pair: self.index,
++                bytes: datagram,
++            },
++        );
++        diag::event("link.reverse", TraceKey::None, || {
++            format!(
++                "lost_delta={} queue_drop_delta={}",
++                net.stats().lost - before.lost,
++                net.stats().queue_dropped - before.queue_dropped
++            )
++        });
+@@ -1123,0 +1175,11 @@
++
++            if header.flags == peerdesk_core::stage_feedback::CONTROL_FLAG {
++                let reply =
++                    self.tx
++                        .on_control_feedback(now, header.flags, body, &mut self.peer_stage)?;
++                debug_assert!(matches!(reply.effect, FeedbackEffect::StageOnly));
++                diag::event("decoder.feedback", TraceKey::Feedback(header.seq), || {
++                    format!("stage={:?} latest={:?}", reply.stage, self.peer_stage.get())
++                });
++                return Ok(());
++            }
+@@ -1390,0 +1453,5 @@
++                        if self.quality.is_some()
++                            && matches!(self.s.decode_time, decode_time::DecodeTime::Service { .. })
++                        {
++                            record.edges = self.stage.shown_edges(frame_id);
++                        }

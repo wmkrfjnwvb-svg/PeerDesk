@@ -15,7 +15,7 @@ use crate::policy::ContentPolicy;
 use crate::time::Time;
 
 /// 连续多少帧装不进才降一档。
-const DOWN_AFTER: u32 = 3;
+pub(crate) const DOWN_AFTER: u32 = 3;
 
 /// Hardware slice QP is evidence about the output bitstream, not a promise that the
 /// encoder obeyed this job's requested quantizer. Keep these paths separate.
@@ -26,7 +26,7 @@ pub enum OutputQuality {
 }
 /// 连续装得下多久（微秒）才升一档。按时间而不是帧数：远程桌面多数时候画面不动、每秒只有几帧，
 /// 按帧数（原来 45 帧）要十几秒才升一档，降到 5 帧后几分钟都升不回来。
-const UP_AFTER_US: u64 = 1_500_000;
+pub(crate) const UP_AFTER_US: u64 = 1_500_000;
 /// 编出来的帧超过预算这么多倍算装不进。
 const OVER_BUDGET_TIMES: usize = 2;
 
@@ -253,6 +253,25 @@ impl FpsGovernor {
                 ));
             }
         }
+    }
+
+    /// 撤回最近一次内容降档。只能恢复相邻的一档，CPU 上限仍独立生效。
+    pub(crate) fn recover_burst(&mut self, now: Time, previous: u32) -> bool {
+        if self.cpu_fps < previous
+            || self.fit_fps >= previous
+            || self.step_from(self.fit_fps, true) != previous
+            || self.strained != 0
+            || self.calm_since.is_none()
+        {
+            return false;
+        }
+        self.change = Some(format!(
+            "office_burst_recovered from={} to={previous}",
+            self.fit_fps
+        ));
+        self.fit_fps = previous;
+        self.calm_since = Some(now);
+        true
     }
 
     /// 帧率是不是因为内容装不进预算降了档（CPU 跟不上降的不算：那不是网络的原因）。

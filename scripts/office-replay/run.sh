@@ -33,7 +33,7 @@ python3 mixed.py
 python3 mixed.py --index > "$out/mixed_private.csv"
 "$out/recordings" "$out"/pdsr/*.pdsr | gzip -n -1 > "$out/events.csv.gz"
 python3 stages.py
-"$out/govern" "$out" > "$out/gov.csv"
+"$out/govern" "$out" "$out/fit-events.csv" > "$out/gov.csv"
 python3 simulate.py "$out"
 python3 display.py "$out"
 python3 check.py "$out" ${baseline:+"$baseline"}

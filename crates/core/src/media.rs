@@ -325,6 +325,7 @@ enum FollowingCapture {
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    motion: bool,
     /// 锁定这帧的原片出队上限，避免排到尾片时重新用旧链路峰值冲出。
     #[cfg(feature = "h264-large-frame-pacing")]
     original_pace: Option<u64>,
@@ -453,6 +454,8 @@ impl ProbeStats {
 /// 编码器先处理它们再编码（见 [`encode_job`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameJob {
+    /// 开编时已经有新采集的画面。后续到达的新输入不能把静态细化变成运动帧。
+    pub changed: bool,
     /// 帧号。
     pub frame_id: u32,
     /// 字节预算。
@@ -1362,12 +1365,48 @@ impl MediaSender {
         .then_some(job.rate_bps)
     }
 
+    // 只缩短超出目标的突发部分。已经发出的数据、编码预算、探测和补发不在这里调节。
+    fn office_pace(&self, now: Time, frame: u32) -> Option<u64> {
+        if !self.office_motion
+            || !self.reports
+            || self.fec != Fec::Rs
+            || frame <= self.reference.anchor()
+            || !self
+                .recent
+                .iter()
+                .rev()
+                .any(|k| k.frame == frame && k.motion)
+            || self.rtt_us == 0
+            || self.last_observation()?.feedback.loss_permille != 0
+        {
+            return None;
+        }
+        self.capacity
+            .delivery_rate(
+                frame,
+                self.network.frame_observation()?,
+                now,
+                self.resend_after_us(),
+                self.cfg.deadline_us,
+            )
+            .map(|rate| rate.max(self.network.encoding_bps_at(now)))
+    }
+
     /// 本次出队使用的速率。修复额度不参与编帧、队列忙闲判断或原片的发送速率估计。
     #[must_use]
     pub fn dispatch_bps(&self, now: Time, pacer: &crate::pacer::Pacer, legacy_pacing: bool) -> u64 {
+        self.dispatch_plan(now, pacer, legacy_pacing).0
+    }
+
+    fn dispatch_plan(
+        &self,
+        now: Time,
+        pacer: &crate::pacer::Pacer,
+        legacy_pacing: bool,
+    ) -> (u64, Option<u32>) {
         let normal = self.pacing_bps(legacy_pacing);
         if !self.reports {
-            return normal;
+            return (normal, None);
         }
         #[cfg(feature = "h264-large-frame-pacing")]
         if let Some(limit) = pacer
@@ -1375,7 +1414,7 @@ impl MediaSender {
             .and_then(|id| self.recent.iter().rev().find(|k| k.frame == id))
             .and_then(|k| k.original_pace)
         {
-            return normal.min(limit);
+            return (normal.min(limit), None);
         }
         // 发生过本地积压超龄且最近反馈仍有排队。新媒体先用可持续目标，
         // 不把为修复准备的短时速度交给新视频。
@@ -1384,11 +1423,20 @@ impl MediaSender {
                 .last_observation()
                 .is_some_and(|o| o.feedback.queue_delay_us != 0)
         {
-            return normal.min(self.rate_bps());
+            return (normal.min(self.rate_bps()), None);
         }
-        self.network
+        if self.office_motion {
+            if let Some(frame) = pacer.original_frame() {
+                if let Some(cap) = self.office_pace(now, frame).filter(|cap| *cap < normal) {
+                    return (cap, Some(frame));
+                }
+            }
+        }
+        let rate = self
+            .network
             .repair_pacing_bps(now)
-            .map_or(normal, |repair| pacer.dispatch_bps(normal, repair))
+            .map_or(normal, |repair| pacer.dispatch_bps(normal, repair));
+        (rate, None)
     }
 
     /// 网络控制器的一行状态（诊断日志用；老的估计器没有）。
@@ -2009,12 +2057,14 @@ impl MediaSender {
         let fec = self.fec_permille();
         // 开编时冻结输入归属。编码期间的下一次采集不能改变该任务。
         let service = self.service_budget(start, &plan, fec);
+        let changed = self.input_since.is_some();
         let delayed_window = self
             .input_since
             .take()
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
         FrameJob {
+            changed,
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
             delayed_window,
@@ -2043,9 +2093,9 @@ impl MediaSender {
         }
     }
 
-    /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
+    /// 切路隔离原片样本与办公调度证据，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
-        self.capacity = office::Capacity::default();
+        self.capacity.path_changed(self.last_frame);
         self.network.path_changed(now);
     }
 
@@ -2189,25 +2239,28 @@ impl MediaSender {
         }
         use crate::governor::OutputQuality;
         let mut quality = OutputQuality::Encoder(encoded.qp);
+        let mut measured = None;
         if self.encoder.is_none() {
             let task_us = now.since(job.started);
             let size =
                 FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
             self.capacity.task(now, size, self.encode_hw, task_us);
             if self.office_motion
+                && job.changed
                 && self.encode_hw
                 && encoded.qp.is_none()
                 && !encoded.key
                 && !job.rate_stale
                 && job.lost.is_empty()
                 && (1..=33_333).contains(&task_us)
-                && self.capacity.spare(now)
             {
-                if let Some(q) = slice_qp {
+                measured = slice_qp.map(|q| (q, encoded.payload.len(), job.budget));
+                if let Some(q) = slice_qp.filter(|_| self.capacity.spare(now)) {
                     quality = OutputQuality::OfficeSlice(q);
                 }
             }
         }
+        let before = self.governor.fps();
         self.governor.on_output(
             now,
             encode_us,
@@ -2216,6 +2269,10 @@ impl MediaSender {
             job.budget,
             quality,
         );
+        if self.office_motion {
+            self.capacity
+                .observe_fit(now, &mut self.governor, before, job.frame_id, measured);
+        }
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
@@ -2362,6 +2419,7 @@ impl MediaSender {
         let deferred = std::mem::take(&mut self.deferred);
         self.recent.push_back(Kept {
             frame: frame_id,
+            motion: job.changed && !encoded.key && job.lost.is_empty(),
             #[cfg(feature = "h264-large-frame-pacing")]
             original_pace: self.large_frame_pace(now, job, encoded.key, data_count, wire),
             resume: service::Resume::published(job, deferred && background.is_some(), reserved),
@@ -2489,14 +2547,16 @@ impl MediaSender {
                                 service,
                                 ..
                             } => {
-                                self.capacity.picture(
+                                if self.capacity.picture(
                                     now,
                                     (identity.header.width, identity.header.height),
                                     submitted.map_or(u64::MAX, |ts| now.since(ts)),
                                     envelope.report_age.get().unwrap_or(u32::MAX),
                                     queue.get().unwrap_or(u32::MAX),
                                     service.get().unwrap_or(0),
-                                );
+                                ) {
+                                    self.capacity.confirm_picture(identity.frame);
+                                }
                             }
                             Record::Encoded { .. } | Record::ReceiveDone { .. } => {
                                 self.capacity.reset_decoder()

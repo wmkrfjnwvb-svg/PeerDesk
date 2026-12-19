@@ -287,6 +287,7 @@ mod tests {
 
     fn job() -> FrameJob {
         FrameJob {
+            changed: true,
             frame_id: 7,
             budget: 40_000,
             delayed_window: None,

@@ -6,11 +6,16 @@ use peerdesk_core::{
     record::{FrameClass, Record, Recording, Role},
     Time,
 };
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, fs, io::Write, path::Path};
 type Ack = (u64, u32, u32, u32, u32);
 fn main() {
     let root = std::env::args().nth(1).unwrap();
     let root = Path::new(&root);
+    let mut changes = std::env::args_os().nth(2).map(|out| {
+        let mut file = fs::File::create_new(out).unwrap();
+        writeln!(file, "seed,frame,time_us,from_fps,to_fps,burst_recovery").unwrap();
+        file
+    });
     let mut remotes = HashMap::<String, Vec<Ack>>::new();
     for l in fs::read_to_string(root.join("remote.csv"))
         .unwrap()
@@ -72,6 +77,7 @@ fn main() {
                         .and_then(|t| at.checked_sub(*t))
                         .unwrap_or(u64::MAX);
                     if capacity.picture(Time(at), size, elapsed, age, q, dt) {
+                        capacity.confirm_picture(frame);
                         accepted += 1
                     }
                 }
@@ -100,8 +106,34 @@ fn main() {
                         }
                         let before = gov.fps();
                         gov.on_start(Time(e.at_us.saturating_sub(age)));
-                        let after =
-                            gov.on_output(now, u64::from(us), hw, len as usize, budget, quality);
+                        gov.on_output(now, u64::from(us), hw, len as usize, budget, quality);
+                        if mode == "guard" {
+                            let sample =
+                                f.qp.filter(|_| {
+                                    fps == 60
+                                        && hw
+                                        && f.class == FrameClass::Content
+                                        && (1..=33_333).contains(&age)
+                                })
+                                .map(|q| (q, len as usize, budget));
+                            capacity.observe_fit(now, &mut gov, before, f.frame_id, sample);
+                        }
+                        let after = gov.fps();
+                        let event = gov.take_change();
+                        if mode == "guard" && after != before {
+                            if let Some(log) = &mut changes {
+                                let recovery =
+                                    event.is_some_and(|s| s.starts_with("office_burst_recovered"));
+                                writeln!(
+                                    log,
+                                    "{id},{},{},{before},{after},{}",
+                                    f.frame_id,
+                                    e.at_us,
+                                    u8::from(recovery)
+                                )
+                                .unwrap();
+                            }
+                        }
                         if after < before {
                             downs += 1;
                         }

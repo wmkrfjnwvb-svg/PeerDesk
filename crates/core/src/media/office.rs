@@ -1,5 +1,7 @@
 //! Per-session office video timings. All sample times use the sender's local clock.
 //! Neither idle source FPS nor the arrival rate of coalesced reports measures decoder speed.
+use crate::estimator::{FrameEvidence, FrameObservation};
+use crate::governor::{FpsGovernor, DOWN_AFTER, QP_QUALITY_SPENT, UP_AFTER_US};
 use crate::Time;
 
 const FRESH_US: u64 = 200_000;
@@ -38,6 +40,19 @@ impl Service {
     }
 }
 
+/// A brief overrun can cut the content cap long after the queue has drained.
+/// Never extend the ordinary upshift timer or carry evidence through idle.
+#[derive(Debug)]
+struct Burst {
+    at: Time,
+    previous: u32,
+    frame: u32,
+    cheap: u32,
+    pictures: u32,
+    clean: u8,
+    last_clean: Option<Time>,
+}
+
 /// Independent local, network and remote observations used by the office preview.
 /// A missing sample must never be interpreted as a fast device.
 #[derive(Default, Debug)]
@@ -53,10 +68,51 @@ pub struct Capacity {
     peer_size: Option<(u16, u16)>,
     local: Option<((u16, u16), bool)>,
     last_clean: Option<Time>,
+    burst: Option<Burst>,
+    recovered: Option<Time>,
+    path_floor: u32,
+    pub(super) paced_frame: Option<u32>,
 }
 
 impl Capacity {
+    pub(super) fn path_changed(&mut self, last_frame: u32) {
+        *self = Self {
+            path_floor: last_frame,
+            ..Self::default()
+        };
+    }
+
+    /// Pace only the immediately following original data. An independent
+    /// capacity measurement means reception stretched beyond the sender's
+    /// timeline and frame-v1's jitter allowance. A lower bound cannot cap a burst.
+    pub(super) fn delivery_rate(
+        &self,
+        frame: u32,
+        observation: FrameObservation,
+        now: Time,
+        return_us: u64,
+        deadline_us: u64,
+    ) -> Option<u64> {
+        (observation.frame > self.path_floor
+            && observation.frame.checked_add(1) == Some(frame)
+            && observation.kind == FrameEvidence::Capacity
+            && observation.bps > 0
+            && observation.valid_at(now, deadline_us)
+            && now.since(observation.available_at) <= return_us)
+            .then_some(observation.bps)
+    }
+
     pub fn network(&mut self, now: Time, queue_us: u32, loss_permille: u16) {
+        if loss_permille != 0 {
+            self.burst = None;
+        } else if let Some(b) = &mut self.burst {
+            if u64::from(queue_us) >= PERIOD_US / 2 {
+                b.clean = 0;
+            } else if b.last_clean.is_none_or(|t| now.since(t) >= PERIOD_US) {
+                b.clean = b.clean.saturating_add(1);
+                b.last_clean = Some(now);
+            }
+        }
         if u64::from(queue_us) < PERIOD_US && loss_permille < 10 {
             self.last_clean = Some(now);
         }
@@ -66,6 +122,9 @@ impl Capacity {
     }
     /// Reset after a size/backend change even before the first new completion.
     pub fn task(&mut self, now: Time, size: (u16, u16), hardware: bool, task_us: u64) {
+        if !self.encoder.fresh(now) {
+            self.burst = None;
+        }
         if self.local != Some((size, hardware)) {
             self.encoder = Service::default();
             self.reset_decoder();
@@ -79,6 +138,7 @@ impl Capacity {
         }
     }
     pub(super) fn reset_decoder(&mut self) {
+        self.burst = None;
         self.decoder = Service::default();
         self.slow = 0;
         self.slack = 0;
@@ -86,6 +146,73 @@ impl Capacity {
         self.guard_us = 0;
         self.queue_us = 0;
     }
+    /// Only accepted, matching ReceiveDone(Picture) records count. A feedback
+    /// floor may include abandoned frames and does not prove successful decode.
+    pub fn confirm_picture(&mut self, frame: u32) {
+        if let Some(b) = &mut self.burst {
+            if frame.checked_sub(b.frame) == b.pictures.checked_add(1) && b.pictures < b.cheap {
+                b.pictures += 1;
+            }
+        }
+    }
+
+    /// Call after the ordinary governor decision. Only changed hardware P frames
+    /// with measured slice QP, fresh rate and no loss notice supply a sample.
+    pub fn observe_fit(
+        &mut self,
+        now: Time,
+        gov: &mut FpsGovernor,
+        before: u32,
+        frame: u32,
+        sample: Option<(u8, usize, usize)>,
+    ) {
+        let Some((_, bytes, budget)) =
+            sample.filter(|&(qp, _, budget)| qp < QP_QUALITY_SPENT && budget > 0)
+        else {
+            self.burst = None;
+            return;
+        };
+        if gov.fps() != before {
+            self.burst = (gov.fps() < before
+                && gov.limits().cpu_fps >= before
+                && self.recovered.is_none_or(|t| now.since(t) >= UP_AFTER_US))
+            .then_some(Burst {
+                at: now,
+                previous: before,
+                frame,
+                cheap: 0,
+                pictures: 0,
+                clean: 0,
+                last_clean: None,
+            });
+            return;
+        }
+        let Some(b) = &mut self.burst else { return };
+        let age = now.since(b.at);
+        // Reprice the frame at the previous cadence. A reduction in frame
+        // count alone must not make an oversized stream appear affordable.
+        if age >= UP_AFTER_US
+            || (bytes as u128) * u128::from(b.previous) > (budget as u128) * u128::from(gov.fps())
+            || frame.checked_sub(b.frame) != b.cheap.checked_add(1)
+        {
+            self.burst = None;
+            return;
+        }
+        b.cheap = b.cheap.saturating_add(1);
+        let previous = b.previous;
+        if age >= FRESH_US
+            && b.cheap >= DOWN_AFTER
+            && b.pictures == b.cheap - 1
+            && b.clean >= 2
+            && b.last_clean.is_some_and(|t| now.since(t) <= 2 * PERIOD_US)
+            && self.spare(now)
+            && gov.recover_burst(now, previous)
+        {
+            self.burst = None;
+            self.recovered = Some(now);
+        }
+    }
+
     /// A slow decoder may have spent most of its delivery time waiting in its
     /// own queue. Only use that exception for overload, never as headroom.
     pub fn picture(
@@ -414,5 +541,172 @@ mod tests {
             preview.on_frame(Time(420_000), 1_000, true, 50_000, 20_000, None),
             30
         );
+    }
+
+    #[test]
+    fn delivery_pacing_requires_fresh_independent_evidence_from_the_predecessor() {
+        let mut c = Capacity::default();
+        let observation = FrameObservation {
+            frame: 27,
+            sent_at: Time(1_000),
+            available_at: Time(61_000),
+            bps: 18_000_000,
+            kind: FrameEvidence::Capacity,
+        };
+        let rate = |c: &Capacity, frame, sample, when| {
+            c.delivery_rate(frame, sample, Time(when), 60_000, 250_000)
+        };
+        assert_eq!(rate(&c, 28, observation, 121_000), Some(18_000_000));
+        for kind in [
+            FrameEvidence::LowerBound,
+            FrameEvidence::ReceiverOnly,
+            FrameEvidence::Unconfirmed,
+        ] {
+            assert_eq!(
+                rate(
+                    &c,
+                    28,
+                    FrameObservation {
+                        kind,
+                        ..observation
+                    },
+                    90_000
+                ),
+                None
+            );
+        }
+        assert_eq!(rate(&c, 28, observation, 121_001), None);
+        assert_eq!(rate(&c, 28, observation, 60_999), None);
+        assert_eq!(rate(&c, 29, observation, 90_000), None);
+        assert_eq!(rate(&c, 27, observation, 90_000), None);
+        assert_eq!(
+            rate(
+                &c,
+                28,
+                FrameObservation {
+                    available_at: Time(251_000),
+                    ..observation
+                },
+                251_001
+            ),
+            None
+        );
+        c.path_changed(27);
+        assert_eq!(rate(&c, 28, observation, 90_000), None);
+        assert_eq!(
+            rate(
+                &c,
+                29,
+                FrameObservation {
+                    frame: 28,
+                    ..observation
+                },
+                90_000
+            ),
+            Some(18_000_000)
+        );
+    }
+
+    #[test]
+    fn repeated_old_pictures_cannot_replace_a_missing_decode() {
+        let (mut c, mut g) = replay_drop();
+        for i in 1..=5 {
+            let now = Time(240_532 + u64::from(i) * 60_000);
+            c.task(now, HD, true, 1_000);
+            c.network(now, 0, 0);
+            assert!(c.picture(now, HD, 60_000, 1_000, 0, 10_000));
+            c.confirm_picture(if i <= 3 { 131 + i } else { 134 });
+            g.on_frame(now, 1_000, true, 2, 100, None);
+            c.observe_fit(now, &mut g, 15, 132 + i, Some((22, 2, 100)));
+        }
+        assert_eq!(g.fps(), 15);
+    }
+
+    // These are the actual measured content sizes, budgets and QPs around
+    // P0008/132. Times below are relative to that frame.
+    fn replay_drop() -> (Capacity, FpsGovernor) {
+        let mut c = Capacity::default();
+        let mut g = FpsGovernor::new(20);
+        for (at, frame, bytes, budget, qp) in [
+            (0, 130, 211_435, 99_163, 22),
+            (48_548, 131, 237_820, 87_023, 25),
+            (240_532, 132, 92_562, 32_232, 25),
+        ] {
+            let now = Time(at);
+            c.task(now, HD, true, 2_000);
+            c.network(now, 79_203, 0);
+            assert!(c.picture(now, HD, 90_000, 0, 40, 9_000));
+            let before = g.fps();
+            g.on_frame(now, 1_000, true, bytes, budget, None);
+            c.observe_fit(now, &mut g, before, frame, Some((qp, bytes, budget)));
+        }
+        assert_eq!(g.fps(), 15);
+        (c, g)
+    }
+
+    fn after_drop(c: &mut Capacity, g: &mut FpsGovernor, pictures: bool) {
+        for (at, frame, bytes, budget, qp) in [
+            (67_370, 133, 204, 135_415, 35),
+            (133_107, 134, 7_046, 122_349, 23),
+            (192_477, 135, 216, 153_323, 30),
+            (285_981, 136, 33_439, 142_033, 21),
+        ] {
+            let now = Time(at + 240_532);
+            c.task(now, HD, true, 2_000);
+            c.network(now, 4_910, 0);
+            assert!(c.picture(now, HD, 80_000, 0, 40, 11_000));
+            if pictures {
+                c.confirm_picture(frame - 1);
+            }
+            assert_eq!(g.fps(), 15);
+            g.on_frame(now, 1_000, true, bytes, budget, None);
+            c.observe_fit(now, g, 15, frame, Some((qp, bytes, budget)));
+        }
+    }
+
+    #[test]
+    fn content_step_can_recover_once_after_confirmed_drain() {
+        let (mut c, mut g) = replay_drop();
+        after_drop(&mut c, &mut g, true);
+        assert_eq!(g.fps(), 20);
+        assert!(g.take_change().unwrap().contains("office_burst_recovered"));
+        for i in 0..3 {
+            let now = Time(590_000 + 50_000 * i);
+            let before = g.fps();
+            g.on_frame(now, 1_000, true, 300, 100, None);
+            c.observe_fit(now, &mut g, before, 137, Some((24, 300, 100)));
+        }
+        assert_eq!(g.fps(), 15);
+        assert!(c.burst.is_none(), "no immediate second rescue");
+    }
+
+    #[test]
+    fn small_frames_alone_cannot_revoke_a_drop() {
+        let (mut c, mut g) = replay_drop();
+        after_drop(&mut c, &mut g, false);
+        assert_eq!(g.fps(), 15);
+        let (mut c, mut g) = replay_drop();
+        c.network(Time(280_000), 112_000, 142);
+        after_drop(&mut c, &mut g, true);
+        assert_eq!(g.fps(), 15);
+        let (mut c, mut g) = replay_drop();
+        c.reset_decoder();
+        after_drop(&mut c, &mut g, true);
+        assert_eq!(g.fps(), 15);
+    }
+
+    #[test]
+    fn burst_evidence_expires_and_must_be_consecutive() {
+        for (at, id, sample) in [
+            (550_000, 133, None),
+            (550_000, 134, Some((20, 1, 100))),
+            (550_000, 133, Some((20, 76, 100))),
+            (550_000, 133, Some((37, 1, 100))),
+            (1_740_532, 133, Some((20, 1, 100))),
+        ] {
+            let (mut c, mut g) = replay_drop();
+            c.observe_fit(Time(at), &mut g, 15, id, sample);
+            assert!(c.burst.is_none());
+        }
     }
 }

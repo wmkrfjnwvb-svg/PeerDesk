@@ -95,11 +95,21 @@ impl MediaSender {
             self.release(packet);
             false
         });
-        let bps = self.dispatch_bps(now, pacer, pacing);
+        let (bps, limited) = self.dispatch_plan(now, pacer, pacing);
         let resume = self.start_resume(pacer.starting_frame());
         if expired || resume {
             pacer.backlog_expired(now, bps);
         }
-        pacer.dispatch(now, bps)
+        let batch = pacer.dispatch(now, bps);
+        if let Some(id) =
+            limited.filter(|&id| self.capacity.paced_frame != Some(id) && !batch.packets.is_empty())
+        {
+            self.capacity.paced_frame = Some(id);
+            self.event(format!(
+                "office_delivery_pace frame={id} dispatch_bps={bps} flight_bytes={}",
+                self.in_flight()
+            ));
+        }
+        batch
     }
 }

@@ -385,3 +385,16 @@ fn motion_overlap_still_obeys_pacer_and_records_only_actual_starts() {
         .join("")
         .contains("motion_overlap frame=2 "));
 }
+
+#[test]
+fn only_real_changes_can_use_the_preceding_frames_delivery_rate() {
+    let (mut tx, _) = delta_at_fps(60_000, 0, None, 60);
+    assert!(!tx.recent.back().unwrap().motion);
+    tx.screen_changed(Time(205_000));
+    assert!(
+        !tx.recent.back().unwrap().motion,
+        "new capture cannot relabel a refinement"
+    );
+    let (tx, _) = delta_at_fps(60_000, 0, Some(199_999), 60);
+    assert!(tx.recent.back().unwrap().motion);
+}

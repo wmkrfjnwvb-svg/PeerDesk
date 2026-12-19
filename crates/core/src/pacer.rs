@@ -271,7 +271,6 @@ impl Pacer {
         self.no_burst_until = now.plus(span);
     }
 
-    #[cfg(feature = "h264-large-frame-pacing")]
     pub(crate) fn original_frame(&self) -> Option<u32> {
         let head = self.queue.front()?;
         if !self.probes.is_empty()
