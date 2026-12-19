@@ -1056,14 +1056,48 @@ impl MediaSender {
         if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
             self.scale.withdraw_confirmation();
         }
+        let candidate = update.probe_candidate_bps.or_else(|| {
+            let bps = self.partial_key_probe(now, feedback)?;
+            self.event(format!(
+                "首帧到达报告不全，按已确认原片核对起探资格 {} kbps",
+                bps / 1000
+            ));
+            Some(bps)
+        });
         self.commit_observation(now, feedback, ext, settled);
         // ACK 可能改变参考帧。结算之后，像素资格和起探各消费自己的输入。
         if let Some(sample) = update.observation.filter(|_| !update.newer_gap) {
             self.confirm_successor(now, sample);
         }
-        if let Some(candidate) = update.probe_candidate_bps {
+        if let Some(candidate) = candidate {
             self.probe_on_candidate(now, candidate);
         }
+    }
+
+    /// 原尺寸硬编首帧已签收，但中间一份到达报告可能永远不来。
+    /// 后续微动帧通常只有一片，不能独立起探。仅在首帧期限内且网络画像
+    /// 判为低排队时核对已有原片，沿用原有两倍门槛和发送预算。
+    fn partial_key_probe(&self, now: Time, feedback: &Feedback) -> Option<u64> {
+        if !self.encode_hw
+            || !self.reports
+            || self.codec != Codec::H264
+            || self.scale.permille() != crate::scale::FULL_PERMILLE
+            || self.start_probe.is_none_or(|p| p.started.is_some())
+        {
+            return None;
+        }
+        let (frame, published) = self.key_sent?;
+        if frame != 1
+            || !self.key_pending()
+            || feedback.floor != frame
+            || !feedback.confirms(frame)
+            || feedback.loss_permille != 0
+            || feedback.queue_delay_us >= self.profile().low_delay_us
+            || now.since(published) > self.cfg.deadline_us
+        {
+            return None;
+        }
+        self.network.partial_probe_bound(frame, START_PROBE_SPAN_US)
     }
 
     /// 只消费这份报告的新证据，不回读估计器缓存。速率、帧号与有效期属于同一帧。
@@ -3271,6 +3305,7 @@ mod tests {
     mod scale_supply;
     mod service;
     mod stage_feedback;
+    mod startup;
     #[cfg(feature = "network-trace")]
     mod trace_pipeline;
 

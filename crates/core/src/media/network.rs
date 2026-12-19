@@ -404,6 +404,14 @@ impl Network {
         self.estimator.state_line()
     }
 
+    /// 新回报必须只覆盖该帧原片。仅有控制确认、重复回报和重传都不能重用旧窗口。
+    pub fn partial_probe_bound(&self, frame: u32, min_span_us: u64) -> Option<u64> {
+        if !self.measured_original(frame) || self.attempts.retries(frame).next().is_some() {
+            return None;
+        }
+        self.estimator.partial_probe_bound(frame, min_span_us)
+    }
+
     pub fn frame_observation(&self) -> Option<FrameObservation> {
         self.estimator.frame_observation()
     }

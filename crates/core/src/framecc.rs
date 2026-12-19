@@ -867,6 +867,22 @@ impl RateEstimator for FrameCc {
         self.observed
     }
 
+    fn partial_probe_bound(&self, frame: u32, min_span_us: u64) -> Option<u64> {
+        let span = self.frames.get(&frame)?;
+        // 只允许中间缺报。切路、明确丢失或没有覆盖首尾的独立窗口均不探。
+        // 沿用整帧的较慢一侧，分子仍只算已确认原片且扣掉第一片。
+        if span.first_send <= self.proof_after
+            || span.sent != span.known_total?.get()
+            || span.first_arrived_send != span.first_send
+            || span.last_arrived_send != span.last_send
+            || span.last_send?.since(span.first_send?) < min_span_us
+            || span.last_recv?.since(span.first_recv?) < min_span_us
+        {
+            return None;
+        }
+        Self::bound(span)
+    }
+
     fn take_frame_bound(&mut self) -> Option<u64> {
         self.frame_bound.take()
     }

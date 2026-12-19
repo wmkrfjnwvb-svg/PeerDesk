@@ -848,6 +848,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         None
     }
 
+    /// 只读核对未收齐报告的帧。缺报原片不计字节，不能以此结算帧或改变码率。
+    fn partial_probe_bound(&self, _frame: u32, _min_span_us: u64) -> Option<u64> {
+        None
+    }
+
     /// 起步探测测得链路容量至少 `capacity_bps`：码率直接定到它的安全比例（升降都按它）。
     fn on_start_probe(&mut self, _now: Time, _capacity_bps: u64) {}
 
