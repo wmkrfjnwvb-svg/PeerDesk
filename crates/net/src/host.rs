@@ -414,7 +414,12 @@ impl EncodeDone {
             );
         }
         let (encoded, refine) = self.result?;
-        media.finish_with_hint(now, &self.job, encoded, refine, self.hint)
+        let measured = if self.changed && self.timing.hardware && !self.timing.dropped {
+            self.timing.qp
+        } else {
+            None
+        };
+        media.finish_observed(now, &self.job, encoded, refine, self.hint, measured)
     }
 }
 
@@ -1165,6 +1170,14 @@ impl Accepted {
                         media.fec_permille(),
                         media.profile_name(),
                     );
+                    {
+                        let (local, remote, queue, interval, spare) = media.office_capacity().summary(link.now());
+                        let interval = motion.then_some(interval);
+                        let spare = motion && spare;
+                        crate::note!(info, target: "peerdesk::stats",
+                          "office_capacity codec={codec:?} capture_hz={} task_us={local:?} decode_us={remote:?} decode_queue_us={queue:?} motion_interval_us={interval:?} spare={spare} fps_limit={}",
+                          opts.fps, media.fps());
+                    }
                     // 各模块这一秒的细节（见 crate::diag）：采集、编码、发送端、码率估计、QUIC，加上各模块的决定
                     if let Some(line) = source.inner.stats_line() {
                         crate::note!(info, target: "peerdesk::stats", "{line}");

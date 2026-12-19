@@ -79,8 +79,15 @@ impl VideoDecoder for ActualDecoder {
         h: &FrameHeader,
         d: &[u8],
     ) -> Result<Option<Picture>, peerdesk_core::Error> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(40));
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        // 30 fps 输入、40 ms 服务的一秒突发不足以填满 16 槽。
+        // 首次完成前模拟一次设备暂停，确实触发旧链保护。常规慢解码另测。
+        let pause = if self.mode == 3 && call == 0 {
+            1200
+        } else {
+            40
+        };
+        std::thread::sleep(Duration::from_millis(pause));
         let picture = self.inner.decode_picture(h, d)?;
         if picture.is_some() {
             self.pictures.fetch_add(1, Ordering::SeqCst);
@@ -155,7 +162,7 @@ async fn with_proof_support(
     let c1 = Arc::clone(&calls);
     let p1 = Arc::clone(&pictures);
     let l1 = Arc::clone(&last);
-    let overload = mode == 3;
+    let overload = matches!(mode, 3 | 4);
     let mut options = HostOptions::new(
         config(&hid, &policy, advertised(host_new)),
         if overload { 60 } else { 30 },
@@ -170,7 +177,7 @@ async fn with_proof_support(
             ticks: 0,
             burst: match mode {
                 0 => 12,
-                3 => 60,
+                3 | 4 => 60,
                 _ => 0,
             },
         }),
@@ -272,10 +279,19 @@ async fn with_proof_support(
         assert!(service.get().is_some_and(|v| v >= 40_000));
     }
     if overload {
-        assert!(
-            cr.frames_delivered < u64::from(hr.frames_sent),
-            "慢解码应触发队列保护"
-        );
+        if mode == 3 {
+            assert!(
+                cr.frames_delivered < u64::from(hr.frames_sent),
+                "慢解码应触发队列保护"
+            );
+        } else {
+            assert!(hr.frames_sent >= 10, "持续滚动不能只发送首尾帧");
+            assert_eq!(
+                cr.frames_delivered,
+                u64::from(hr.frames_sent),
+                "普通 40 ms 解码不应触发旧链丢弃"
+            );
+        }
         assert_eq!(cr.bad_frames, 0);
         assert_eq!(identity.frame, hr.frames_sent, "停手后必须追上最后一帧");
         assert!(cr.screen.is_some());
@@ -316,6 +332,11 @@ async fn with_proof_support(
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_decoder_catches_up_after_scrolling_stops() -> TestResult {
     actual_session(3, true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn office_burst_to_40ms_decoder_preserves_all_frames() -> TestResult {
+    actual_session(4, true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

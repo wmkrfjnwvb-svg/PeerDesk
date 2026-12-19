@@ -1,0 +1,11 @@
+[
+{"name":"mixed-win-direct","width":2240,"height":1400,"rtt_ms":38,"decode_ms":11,"rate_mbps":35,"jitter_ms":3},
+{"name":"mixed-win-relay","width":2240,"height":1400,"rtt_ms":62,"decode_ms":7,"rate_mbps":18,"jitter_ms":5},
+{"name":"mixed-mac-v6","width":2880,"height":1800,"rtt_ms":41,"decode_ms":3,"rate_mbps":30,"jitter_ms":4},
+{"name":"mixed-1080p-25hz","width":1920,"height":1080,"rtt_ms":8,"decode_ms":40,"rate_mbps":100,"jitter_ms":1},
+{"name":"mixed-1080p-15hz","width":1920,"height":1080,"rtt_ms":8,"decode_ms":67,"rate_mbps":100,"jitter_ms":1},
+{"name":"mixed-1080p-30hz","width":1920,"height":1080,"rtt_ms":8,"decode_ms":33,"rate_mbps":100,"jitter_ms":1},
+{"name":"mixed-enc-dec-7-41","width":1920,"height":1080,"rtt_ms":8,"decode_ms":41,"rate_mbps":100,"jitter_ms":1,"encode_ms":7},
+{"name":"mixed-enc-dec-22-7","width":1920,"height":1080,"rtt_ms":8,"decode_ms":7,"rate_mbps":100,"jitter_ms":1,"encode_ms":22},
+{"name":"mixed-enc-dec-45-7","width":1920,"height":1080,"rtt_ms":8,"decode_ms":7,"rate_mbps":100,"jitter_ms":1,"encode_ms":45}
+]

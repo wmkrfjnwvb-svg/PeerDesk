@@ -16,6 +16,14 @@ use crate::time::Time;
 
 /// 连续多少帧装不进才降一档。
 const DOWN_AFTER: u32 = 3;
+
+/// Hardware slice QP is evidence about the output bitstream, not a promise that the
+/// encoder obeyed this job's requested quantizer. Keep these paths separate.
+#[derive(Debug, Clone, Copy)]
+pub enum OutputQuality {
+    Encoder(Option<u8>),
+    OfficeSlice(u8),
+}
 /// 连续装得下多久（微秒）才升一档。按时间而不是帧数：远程桌面多数时候画面不动、每秒只有几帧，
 /// 按帧数（原来 45 帧）要十几秒才升一档，降到 5 帧后几分钟都升不回来。
 const UP_AFTER_US: u64 = 1_500_000;
@@ -130,10 +138,29 @@ impl FpsGovernor {
         budget: usize,
         qp: Option<u8>,
     ) -> u32 {
+        self.on_output(
+            now,
+            encode_us,
+            hardware,
+            size,
+            budget,
+            OutputQuality::Encoder(qp),
+        )
+    }
+
+    pub fn on_output(
+        &mut self,
+        now: Time,
+        encode_us: u64,
+        hardware: bool,
+        size: usize,
+        budget: usize,
+        quality: OutputQuality,
+    ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
         self.last_frame = Some(start);
         self.on_cpu(now, start, encode_us, hardware);
-        self.on_fit(now, size, budget, qp);
+        self.on_fit(now, size, budget, quality);
         self.fps()
     }
 
@@ -165,10 +192,11 @@ impl FpsGovernor {
     }
 
     /// “装不进预算”信号：反应快（帧级），装得下一阵子再升。
-    fn on_fit(&mut self, now: Time, size: usize, budget: usize, qp: Option<u8>) {
+    fn on_fit(&mut self, now: Time, size: usize, budget: usize, quality: OutputQuality) {
         let too_big = budget > 0 && size > budget.saturating_mul(OVER_BUDGET_TIMES);
         // 画质还有余地（QP 没到头）时，装不进先由画质让：不算进降帧率（也不算进降分辨率），但也不算“装得下”
-        let quality_spent = qp.is_none_or(|q| q >= QP_QUALITY_SPENT);
+        let quality_spent =
+            !matches!(quality, OutputQuality::Encoder(Some(q)) if q < QP_QUALITY_SPENT);
         if too_big && !quality_spent {
             self.strained = 0;
             self.calm_since = None;
@@ -186,7 +214,17 @@ impl FpsGovernor {
         if over {
             self.calm_since = None;
             self.strained = self.strained.saturating_add(1);
-            if self.strained >= DOWN_AFTER {
+            // One frame of grace for a measured hardware burst. Do not clear the
+            // consecutive overrun count or delay protection at lower frame rates.
+            let grace = from >= 20
+                && !self.at_floor()
+                && matches!(quality, OutputQuality::OfficeSlice(q) if q < QP_QUALITY_SPENT);
+            if grace && self.strained == DOWN_AFTER && self.change.is_none() {
+                self.change = Some(format!(
+                    "office_slice_grace fps={from} bytes={size} budget={budget}"
+                ));
+            }
+            if self.strained >= DOWN_AFTER + u32::from(grace) {
                 self.strained = 0;
                 self.fit_fps = self.step_from(from, false);
                 if self.fps() != from {

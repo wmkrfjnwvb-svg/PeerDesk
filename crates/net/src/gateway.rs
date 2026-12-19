@@ -295,6 +295,9 @@ pub async fn watch_router(cell: std::sync::Arc<std::sync::atomic::AtomicU32>) {
         let ms = best.map_or(u32::MAX, |d| {
             u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
         });
+        // Only emit completed measurements. Never log a gateway address or reuse
+        // a previous sample as a new one when the current measurement failed.
+        crate::note!(info, target: "peerdesk::stats", "local_gateway_rtt_ms={:?}", best.map(|_| ms));
         cell.store(ms, std::sync::atomic::Ordering::Relaxed);
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
