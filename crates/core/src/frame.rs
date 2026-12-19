@@ -223,9 +223,24 @@ impl Nv12 {
         let (width, height) = (width & !1, height & !1);
         let (w, h) = (usize::from(width), usize::from(height));
         let mut data = Vec::with_capacity(w * h * 3 / 2);
-        copy_rows(&mut data, y, y_pitch, w, h, 16);
-        copy_rows(&mut data, uv, uv_pitch, w, h / 2, 128);
+        copy_nv12(&mut data, (w, h), (y, y_pitch), (uv, uv_pitch));
         Self::new(width, height, data)
+    }
+
+    /// 用同尺寸的新画面覆盖原有存储。裁边和缺行补黑的规则同 [`Self::from_planes`]。
+    pub fn replace_planes(&mut self, y: (&[u8], usize), uv: (&[u8], usize)) {
+        let (w, h) = (usize::from(self.width), usize::from(self.height));
+        // 没有行尾对齐时整面覆盖，不逐行发起短拷贝。两平面不一定相邻。
+        if y.1 == w && uv.1 == w {
+            if let (Some(luma), Some(chroma)) = (y.0.get(..w * h), uv.0.get(..w * h / 2)) {
+                let (dst_y, dst_uv) = self.data.split_at_mut(w * h);
+                dst_y.copy_from_slice(luma);
+                dst_uv.copy_from_slice(chroma);
+                return;
+            }
+        }
+        self.data.clear();
+        copy_nv12(&mut self.data, (w, h), y, uv);
     }
 
     /// 从 I420 的三个平面（OpenH264 的输出）拼成 NV12：亮度照拷，两个色度平面交错。不转颜色。
@@ -255,11 +270,16 @@ impl Nv12 {
     }
 }
 
+fn copy_nv12(data: &mut Vec<u8>, (w, h): (usize, usize), y: (&[u8], usize), uv: (&[u8], usize)) {
+    copy_rows(data, y.0, y.1, w, h, 16);
+    copy_rows(data, uv.0, uv.1, w, h / 2, 128);
+}
+
 /// 从每行 `pitch` 字节的平面里拷 `rows` 行、每行 `width` 字节到 `out` 后面；不够的补 `fill`。
 fn copy_rows(out: &mut Vec<u8>, plane: &[u8], pitch: usize, width: usize, rows: usize, fill: u8) {
     for row in 0..rows {
         let line = plane
-            .get(row * pitch..)
+            .get(row.saturating_mul(pitch)..)
             .and_then(|r| r.get(..width.min(r.len())))
             .unwrap_or_default();
         out.extend_from_slice(line);
@@ -471,6 +491,15 @@ mod tests {
         assert!(t.read_nv12().is_err());
         assert_eq!(t.reads(), 1);
         assert!(Frame::Gpu(Arc::new(t)).to_screen().is_err());
+    }
+
+    #[test]
+    fn nv12_replace_uses_black_for_missing_rows_even_if_offsets_overflow() {
+        let mut frame = gray(2, 4, 91);
+        frame.replace_planes((&[42; 6], usize::MAX / 2 + 1), (&[52; 4], 2));
+        assert_eq!(frame.planes().0, &[42, 42, 16, 16, 16, 16, 16, 16]);
+        frame.replace_planes((&[22; 8], 2), (&[64; 2], 2));
+        assert_eq!(frame.planes().1, &[64, 64, 128, 128]);
     }
 
     #[test]

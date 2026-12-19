@@ -41,6 +41,8 @@ pub mod gpu_quirks;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod h264_dec;
 pub mod hw_chain;
+#[cfg(any(target_os = "macos", test))]
+mod nv12_pool;
 pub mod qp;
 mod refine;
 pub mod slice_qp;
@@ -330,6 +332,15 @@ pub trait HardwareDecoder: Send + std::fmt::Debug {
         self.decode_nv12(data).map_err(HwError::Hardware)
     }
 
+    /// 显示管线可共享只读画面，让解码器在界面释放后复用像素缓冲。
+    ///
+    /// # Errors
+    /// 同 [`Self::decode_nv12_classified`]。
+    fn decode_nv12_shared(&mut self, data: &[u8]) -> Result<Option<std::sync::Arc<Nv12>>, HwError> {
+        self.decode_nv12_classified(data)
+            .map(|frame| frame.map(std::sync::Arc::new))
+    }
+
     /// 能用 [`Self::decode_nv12`]。
     fn gives_nv12(&self) -> bool {
         false
@@ -347,6 +358,9 @@ impl HardwareDecoder for vt::VtDecoder {
     // 出 NV12 时（默认；PEERDESK_VT_NV12=0 退回 BGRA，见 docs/research/M-mac-decode.md）走和 Windows 一样的显卡显示
     fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
         vt::VtDecoder::decode_nv12(self, data)
+    }
+    fn decode_nv12_shared(&mut self, data: &[u8]) -> Result<Option<std::sync::Arc<Nv12>>, HwError> {
+        vt::VtDecoder::decode_nv12_shared(self, data).map_err(HwError::Hardware)
     }
     fn gives_nv12(&self) -> bool {
         vt::VtDecoder::gives_nv12(self)
@@ -527,7 +541,7 @@ impl VideoDecoder for AutoH264Decoder {
         data: &[u8],
     ) -> Result<Option<Picture>, Error> {
         if let Some(hw) = self.hw.as_mut().filter(|h| h.gives_nv12()) {
-            match hw.decode_nv12_classified(data) {
+            match hw.decode_nv12_shared(data) {
                 Ok(None) => return Ok(None),
                 Err(HwError::Stream(why)) => {
                     // 码流的问题：留着硬件解码器，让接收端请求关键帧（解码出错就是这个信号）
@@ -545,9 +559,9 @@ impl VideoDecoder for AutoH264Decoder {
                     } else {
                         let (y, uv) = nv12.planes();
                         let pitch = usize::from(nv12.width());
-                        Nv12::from_planes(w, h, y, pitch, uv, pitch)?
+                        std::sync::Arc::new(Nv12::from_planes(w, h, y, pitch, uv, pitch)?)
                     };
-                    return Ok(Some(Picture::Nv12(std::sync::Arc::new(nv12))));
+                    return Ok(Some(Picture::Nv12(nv12)));
                 }
                 Err(HwError::Hardware(why)) => {
                     log::warn!("硬件解码失败，改用软件解码（OpenH264）：{why}");

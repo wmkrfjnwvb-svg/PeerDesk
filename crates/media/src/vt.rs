@@ -3,9 +3,10 @@
 //! - 编码：`VTCompressionSession`，要求硬件编码器（没有就失败，交回 OpenH264）；Baseline、实时、
 //!   不重排帧、按预算调平均码率；需要时强制关键帧。输出是 AVCC，转成 Annex B，关键帧前补 SPS、PPS
 //!   （接收端是 OpenH264 时也解得了）。每帧编完立即 `CompleteFrames`，输出回调在返回前执行，按帧同步。
-//! - 解码：`VTDecompressionSession`，同步解码。默认让 VideoToolbox 转成 BGRA，回调里在 CPU 上打包成 RGB；
-//!   `PEERDESK_VT_NV12=1` 时要解码器原样的 NV12（IOSurface 缓冲），只拷两个平面，界面在显卡上转颜色
-//!   （业内做法，见 `docs/research/M-mac-decode.md`；默认值等 macOS CI 和实机对比后再改）。
+//! - 解码：`VTDecompressionSession`，同步解码。默认取原样的 NV12（IOSurface 缓冲），
+//!   回调只拷两个平面，界面在显卡上转颜色（见 `docs/research/M-mac-decode.md`）。
+//!   `PEERDESK_VT_NV12_POOL=1` 试验复用已释放的内存画面，尚待实机对照读锁、拷贝与缺页。
+//!   `PEERDESK_VT_NV12=0` 时让 VideoToolbox 转成 BGRA，回调里在 CPU 上打包成 RGB。
 //!   SPS、PPS 变了（换分辨率）就重建会话；还没收到关键帧时不出画面、也不算出错。
 //!   每个会话记一行“建会话耗时、是不是硬件解码、输出缓冲的样子”，每 5 秒记一行解码分段耗时。
 //!
@@ -15,11 +16,12 @@
 #![allow(unsafe_code, non_upper_case_globals, non_snake_case)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use peerdesk_core::frame::Nv12;
 
 use crate::annexb;
+use crate::nv12_pool::Nv12Pool;
 
 type CFTypeRef = *const c_void;
 type OSStatus = i32;
@@ -1105,15 +1107,16 @@ const STATS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 输出回调拷出来的画面。
 enum Output {
-    /// VideoToolbox 转好的 BGRA，打包成 `0x00RRGGBB`（默认）。
+    /// VideoToolbox 转好的 BGRA，打包成 `0x00RRGGBB`。
     Rgb(Picture),
-    /// 解码器原样的 NV12（`PEERDESK_VT_NV12=1`）：只拷两个平面，颜色由界面在显卡上转。
-    Nv12(Nv12),
+    /// 解码器原样的 NV12（默认）：只拷两个平面，颜色由界面在显卡上转。
+    Nv12(Arc<Nv12>),
 }
 
 /// 输出回调和解码线程之间交接的东西（解码器自己持有，地址固定）。
 #[derive(Default)]
 struct DecodeSlot {
+    pool: Option<Nv12Pool>,
     result: Option<Result<Output, String>>,
     /// 回调里 `CVPixelBufferLockBaseAddress` 用的时间（微秒）：缓冲在显存里时包含读回。
     lock_us: u64,
@@ -1234,7 +1237,7 @@ unsafe fn plane<'a>(image: CFTypeRef, index: usize) -> Result<(&'a [u8], usize),
 ///
 /// # Safety
 /// `image` 是有效、已加锁的两平面像素缓冲。
-unsafe fn read_nv12(image: CFTypeRef) -> Result<Output, String> {
+unsafe fn read_nv12(image: CFTypeRef, pool: Option<&mut Nv12Pool>) -> Result<Output, String> {
     // SAFETY: 调用方保证 image 有效、已加锁。
     let (w, h, planes) = unsafe {
         (
@@ -1251,9 +1254,12 @@ unsafe fn read_nv12(image: CFTypeRef) -> Result<Output, String> {
     };
     // SAFETY: 平面数是 2，平面号 0、1 有效；切片在本函数返回前（解锁前）用完。
     let ((y, y_pitch), (uv, uv_pitch)) = unsafe { (plane(image, 0)?, plane(image, 1)?) };
-    Nv12::from_planes(width, height, y, y_pitch, uv, uv_pitch)
-        .map(Output::Nv12)
-        .map_err(|e| format!("解出的 NV12 用不了：{e}"))
+    match pool {
+        Some(pool) => pool.copy((width, height), (y, y_pitch), (uv, uv_pitch)),
+        None => Nv12::from_planes(width, height, y, y_pitch, uv, uv_pitch).map(Arc::new),
+    }
+    .map(Output::Nv12)
+    .map_err(|e| format!("解出的 NV12 用不了：{e}"))
 }
 
 /// 解码输出回调：锁住解出的像素缓冲，按格式拷出来（BGRA → `0x00RRGGBB`，或 NV12 两个平面），
@@ -1292,7 +1298,7 @@ unsafe extern "C" fn on_decoded(
     // SAFETY: 已加锁；按实际的像素格式读，读的范围不超过各平面的 行宽×行数。
     let result = unsafe {
         match CVPixelBufferGetPixelFormatType(image) {
-            PIXEL_NV12 => read_nv12(image),
+            PIXEL_NV12 => read_nv12(image, s.pool.as_mut()),
             PIXEL_BGRA => read_bgra(image),
             other => Err(format!("解出的画面格式不对（{}）", fourcc(other))),
         }
@@ -1541,7 +1547,10 @@ impl VtDecoder {
             session: std::ptr::null(),
             desc: std::ptr::null(),
             params: (Vec::new(), Vec::new()),
-            slot: Box::new(Mutex::new(DecodeSlot::default())),
+            slot: Box::new(Mutex::new(DecodeSlot {
+                pool: Nv12Pool::configured(std::env::var_os("PEERDESK_VT_NV12_POOL").as_deref()),
+                ..DecodeSlot::default()
+            })),
             nv12,
             stats: DecodeStats::new(),
         }
@@ -1696,6 +1705,17 @@ impl VtDecoder {
 
     /// 解一帧，交出解码器原样的 NV12（只拷贝一次，不转颜色）。设成出 BGRA 时返回错误。
     pub fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
+        let frame = self.decode_nv12_shared(data)?;
+        // 仅独占接口交出所有权。显示走共享接口，保留池中引用。
+        if let Ok(mut s) = self.slot.lock() {
+            if let Some(pool) = s.pool.as_mut() {
+                *pool = Nv12Pool::default();
+            }
+        }
+        Ok(frame.map(Arc::unwrap_or_clone))
+    }
+
+    pub fn decode_nv12_shared(&mut self, data: &[u8]) -> Result<Option<Arc<Nv12>>, String> {
         match self.run(data)? {
             None => Ok(None),
             Some(Output::Nv12(nv12)) => Ok(Some(nv12)),
