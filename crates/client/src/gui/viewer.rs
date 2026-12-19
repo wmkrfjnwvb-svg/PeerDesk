@@ -2044,6 +2044,11 @@ mod control_flow_tests {
 
     impl Screen {
         fn connected(s: &'static Strings, os: PeerOs) -> Self {
+            let screen = Self::waiting_for_picture(s, os);
+            screen.viewer.handle.offline_picture();
+            screen
+        }
+        fn waiting_for_picture(s: &'static Strings, os: PeerOs) -> Self {
             let mut screen = Self::new(s, 1080., 620.);
             screen.caps = Some(Caps::POWER);
             screen.viewer.peer_os = os;
@@ -2237,6 +2242,23 @@ mod control_flow_tests {
     }
 
     #[test]
+    fn remote_actions_wait_for_picture_after_handshake() {
+        let mut a = Screen::waiting_for_picture(&ZH, PeerOs::Windows);
+        for button in [icon::FOLDER_OPEN, icon::TERMINAL_WINDOW] {
+            a.click(button);
+            assert!(a
+                .last
+                .as_ref()
+                .is_some_and(|o| !o.open_files && !o.open_terminal));
+        }
+        assert!(!a.labels().iter().any(|v| v.contains(ZH.badge_direct)));
+        a.viewer.handle.offline_picture();
+        a.click(icon::FOLDER_OPEN);
+        assert!(a.last.as_ref().is_some_and(|o| o.open_files));
+        assert!(a.labels().iter().any(|v| v.contains(ZH.badge_direct)));
+    }
+
+    #[test]
     fn assistant_details_show_measured_values_and_close_without_changing_view() {
         for s in [&ZH, &EN] {
             let mut a = Screen::connected(s, PeerOs::Windows);
@@ -2249,7 +2271,8 @@ mod control_flow_tests {
             let q = sample_quality();
             a.viewer.net.push(&q);
             a.viewer.quality = Some(q);
-            a.viewer.fps.record(a.viewer.started.elapsed(), 48);
+            // 夹具放行的第一幅画面已经计入本秒。
+            a.viewer.fps.record(a.viewer.started.elapsed(), 47);
             let labels = a.labels();
             for label in [
                 s.d_title,

@@ -1526,6 +1526,12 @@ mod tests;
 
 #[cfg(test)]
 impl ViewHandle {
+    /// 走正常放行路径。只有完成首屏的夹具才允许使用远端操作。
+    pub(super) fn offline_picture(&self) {
+        self.slot
+            .put(Picture::Rgb(Arc::new(Screen::new(320, 192, 0))), None);
+    }
+
     pub(super) fn offline_sound(&self) -> watch::Receiver<bool> {
         self.sound.subscribe()
     }
