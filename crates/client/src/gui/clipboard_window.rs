@@ -17,6 +17,7 @@ pub struct PasteWindow {
     pub task: FileTransfer,
     started: Instant,
     expanded: bool,
+    drawn: bool,
     finished: Option<Instant>,
 }
 
@@ -50,6 +51,7 @@ impl PasteWindow {
             task,
             started: Instant::now(),
             expanded: false,
+            drawn: false,
             finished: None,
         }
     }
@@ -69,13 +71,27 @@ impl PasteWindow {
             age: self.started.elapsed(),
             state,
         };
-        if transfer.show(ctx, s, &mut self.expanded) {
+        let pressed = transfer.show(ctx, s, &mut self.expanded);
+        if !self.drawn {
+            self.drawn = true;
+            self.task.note_progress_window(true);
+        }
+        if pressed {
             if !state.active() {
                 return false;
             }
             self.task.cancel();
         }
         true
+    }
+}
+
+// 也覆盖任务被替换、会话关闭。没有进入绘制的任务不记关闭。
+impl Drop for PasteWindow {
+    fn drop(&mut self) {
+        if self.drawn {
+            self.task.note_progress_window(false);
+        }
     }
 }
 
@@ -417,7 +433,9 @@ mod tests {
         let _ = theme::install(&ctx);
         let task = FileTransfer::new(vec!["only".into()]);
         let mut window = PasteWindow::new(task.clone());
+        assert!(!window.drawn);
         assert!(draw(&mut window, &ctx, &ZH, vec![]).1);
+        assert!(window.drawn);
         assert!(window.finished.is_none());
         task.cancel();
         assert!(draw(&mut window, &ctx, &ZH, vec![]).1);

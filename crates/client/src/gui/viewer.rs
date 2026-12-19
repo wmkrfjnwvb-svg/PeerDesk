@@ -83,6 +83,7 @@ pub struct Viewer {
     /// 剪贴板提示和它出现的时刻（显示几秒后消失）。
     clip_toast: Option<(String, Instant)>,
     paste_window: Option<super::clipboard_window::PasteWindow>,
+    viewer_focus: Option<bool>,
     keep_files: bool,
     clipboard_channel: Option<peerdesk_net::clipsync::ClipboardChannel>,
     /// 这台设备上还没传完的文件数（主程序每帧告诉它）：关窗口时要问“继续在后台传吗”。
@@ -314,6 +315,7 @@ impl Viewer {
             show_upgrade: false,
             clip_toast: None,
             paste_window: None,
+            viewer_focus: None,
             keep_files: false,
             clipboard_channel: None,
             busy_transfers: 0,
@@ -745,6 +747,15 @@ impl Viewer {
     }
 
     fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
+        // 仅记录远程窗口的焦点初值和变化，不记录按键、窗口标题或其他应用。
+        let focused = ctx.input(|i| i.focused);
+        let previous = self.viewer_focus.replace(focused);
+        if previous != Some(focused) {
+            log::info!(
+                "viewer_focus focused={focused} initial={}",
+                previous.is_none()
+            );
+        }
         let outcome = self.pump(s);
         // 本帧里电源、文件、终端都取同一次连接的能力。
         let caps = self.handle.files_link().map(|link| link.peer_caps());

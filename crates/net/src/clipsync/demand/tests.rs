@@ -391,7 +391,10 @@ async fn trace_file_requests() {
     assert!(!Path::new(&destination).exists());
 
     // 传完后等待回执期间断开，发送端也要留下取消记录。
-    source.receipt = Some((1, transfer()));
+    let task = FileTransfer::with_offer(Some(1), vec!["private-name".into()]);
+    task.clone().note_progress_window(true);
+    task.note_progress_window(false);
+    source.receipt = Some((1, task));
     drop(source);
 
     // 后一次复制空目录，没有正文也能成功暂存。
@@ -445,6 +448,8 @@ async fn clipboard_trace_separates_enumeration_first_data_and_cancellation() {
             "id=1 stage=fetch",
             "id=1 stage=first_data",
             "id=1 stage=cancelled",
+            "id=1 stage=progress_draw",
+            "id=1 stage=progress_drop",
             "id=1 stage=cancelled",
             "id=3 stage=fetch",
             "id=3 stage=staged",

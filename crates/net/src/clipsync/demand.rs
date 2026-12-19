@@ -308,7 +308,7 @@ impl Demand {
         }
         let upload = matches!(direction, Direction::Send(..));
         let (Direction::Receive(paths, _) | Direction::Send(paths, _)) = &direction;
-        let task = FileTransfer::new(paths.iter().map(|p| p.1.clone()).collect());
+        let task = FileTransfer::with_offer(Some(id), paths.iter().map(|p| p.1.clone()).collect());
         file_stage(id, "task");
         self.clipboard.note(ClipNote::Transfer(task.clone()));
         let worker = task.clone();

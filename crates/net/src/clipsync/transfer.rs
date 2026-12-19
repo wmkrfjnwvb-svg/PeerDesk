@@ -5,6 +5,7 @@ use peerdesk_core::file::Outcome;
 use std::path::PathBuf;
 #[derive(Debug)]
 struct Active {
+    offer: Option<u32>,
     names: Vec<String>,
     progress: Progress,
     result: Mutex<Option<Result<(), String>>>,
@@ -25,11 +26,30 @@ impl FileTransfer {
     /// 新建一份文件管理任务对应的进度。
     #[must_use]
     pub fn new(names: Vec<String>) -> Self {
+        Self::with_offer(None, names)
+    }
+
+    pub(super) fn with_offer(offer: Option<u32>, names: Vec<String>) -> Self {
         Self(Arc::new(Active {
+            offer,
             names,
             progress: Progress::default(),
             result: Mutex::new(None),
         }))
+    }
+
+    /// 首次绘制进度浮层和释放浮层时各记录一次，不带文件名。
+    pub fn note_progress_window(&self, drawn: bool) {
+        if let Some(id) = self.0.offer {
+            super::file_stage(
+                id,
+                if drawn {
+                    "progress_draw"
+                } else {
+                    "progress_drop"
+                },
+            );
+        }
     }
 
     /// 顶层文件和目录名。
