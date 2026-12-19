@@ -211,6 +211,14 @@ impl InputState {
         self.pointer = Some(pos);
         match picture.and_then(|p| normalize(pos, p)) {
             Some((x, y)) => {
+                // 同一轮界面事件里只保留连续悬停的最后位置。已按下时保留拖动轨迹，
+                // 点击、滚轮和键盘事件都是边界。这里不等待下一轮事件。
+                if self.buttons.is_empty() {
+                    if let Some(last @ InputEvent::MouseMove { .. }) = out.last_mut() {
+                        *last = InputEvent::MouseMove { x, y };
+                        return true;
+                    }
+                }
                 out.push(InputEvent::MouseMove { x, y });
                 true
             }
@@ -346,9 +354,10 @@ impl InputState {
                             down: true,
                         });
                     }
-                } else if self.buttons.remove(&index) {
-                    // 拖到画面外再松开也要发，否则对端的按钮一直按着。
+                } else if self.buttons.contains(&index) {
+                    // 松开位置也属于拖动，先送位置再清按键。画面外松开仍要发，否则对端会卡住。
                     self.pointer_to(*pos, picture, &mut out.events);
+                    self.buttons.remove(&index);
                     out.events.push(InputEvent::MouseButton {
                         button: index,
                         down: false,
@@ -690,6 +699,57 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= MAX_TEXT_LEN));
         assert_eq!(parts.concat(), text);
         assert!(split_text("").is_empty());
+    }
+
+    #[test]
+    fn hover_burst_keeps_the_click_target_and_all_drag_points() {
+        let mut state = InputState::new();
+        let hover = |n| Event::PointerMoved(pos2(n, 50.0));
+        let press = |n, pressed| Event::PointerButton {
+            pos: pos2(n, 50.0),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut events: Vec<_> = (0..48_u8).map(|n| hover(f32::from(n))).collect();
+        events.push(press(50.0, true));
+        let first = state.translate(&events, Modifiers::NONE, pic()).events;
+        assert_eq!(
+            first,
+            [
+                InputEvent::MouseMove { x: 32768, y: 32768 },
+                InputEvent::MouseButton {
+                    button: 0,
+                    down: true
+                }
+            ]
+        );
+        let drag = state
+            .translate(
+                &[
+                    hover(51.0),
+                    hover(52.0),
+                    press(53.0, false),
+                    hover(54.0),
+                    hover(55.0),
+                ],
+                Modifiers::NONE,
+                pic(),
+            )
+            .events;
+        assert!(matches!(
+            drag.as_slice(),
+            [
+                InputEvent::MouseMove { .. },
+                InputEvent::MouseMove { .. },
+                InputEvent::MouseMove { .. },
+                InputEvent::MouseButton {
+                    button: 0,
+                    down: false
+                },
+                InputEvent::MouseMove { .. }
+            ]
+        ));
     }
 
     #[test]
