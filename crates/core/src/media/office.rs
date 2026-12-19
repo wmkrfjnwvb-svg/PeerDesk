@@ -5,7 +5,7 @@ use crate::governor::{FpsGovernor, DOWN_AFTER, QP_QUALITY_SPENT, UP_AFTER_US};
 use crate::Time;
 
 const FRESH_US: u64 = 200_000;
-const PERIOD_US: u64 = 33_333;
+pub(super) const PERIOD_US: u64 = 33_333;
 const OFFICE_FLOOR_PERIOD_US: u64 = 40_000; // 25 fps
 pub(super) const NORMAL_US: u64 = 30_000;
 
@@ -57,6 +57,8 @@ struct Burst {
 /// A missing sample must never be interpreted as a fast device.
 #[derive(Default, Debug)]
 pub struct Capacity {
+    last_change: Option<Time>,
+    longest_gap_us: Option<u64>,
     encoder: Service,
     decoder: Service,
     queue_us: u64,
@@ -65,16 +67,38 @@ pub struct Capacity {
     guard_us: u64,
     drained: u8,
     pressure: Option<Time>,
+    pressure_since: Option<Time>,
     peer_size: Option<(u16, u16)>,
     local: Option<((u16, u16), bool)>,
     last_clean: Option<Time>,
+    last_loss: Option<Time>,
     burst: Option<Burst>,
     recovered: Option<Time>,
     path_floor: u32,
     pub(super) paced_frame: Option<u32>,
+    pub(super) burst_frame: Option<u32>,
 }
 
 impl Capacity {
+    /// 变化通知来自采集，而非完成编码的回调。停发期间仍保留最长一次源静默。
+    pub(super) fn changed(&mut self, now: Time) {
+        let gap = self
+            .last_change
+            .replace(now)
+            .filter(|&prev| prev <= now)
+            .map_or(u64::MAX, |prev| now.since(prev));
+        self.longest_gap_us = Some(self.longest_gap_us.unwrap_or_default().max(gap));
+    }
+
+    /// 只有积压期间仍有新的变化，且最近一周期还在动时，才能沿用运动反馈。
+    /// 同一张采集重复唤醒，或新路径上的首次变化，均不能证明画面一直在动。
+    pub(super) fn take_change_gap(&mut self, now: Time, first: Option<Time>) -> Option<u64> {
+        let longest = self.longest_gap_us.take()?;
+        let last = self.last_change?;
+        (first? < last && last <= now && now.since(last) <= PERIOD_US && longest < u64::MAX)
+            .then(|| longest.max(now.since(last)))
+    }
+
     pub(super) fn path_changed(&mut self, last_frame: u32) {
         *self = Self {
             path_floor: last_frame,
@@ -104,6 +128,7 @@ impl Capacity {
 
     pub fn network(&mut self, now: Time, queue_us: u32, loss_permille: u16) {
         if loss_permille != 0 {
+            self.last_loss = Some(now);
             self.burst = None;
         } else if let Some(b) = &mut self.burst {
             if u64::from(queue_us) >= PERIOD_US / 2 {
@@ -115,9 +140,15 @@ impl Capacity {
         }
         if u64::from(queue_us) < PERIOD_US && loss_permille < 10 {
             self.last_clean = Some(now);
+            self.pressure_since = None;
         }
+        // 两个门槛之间保留原状态，避免在高水位附近抖动时反复重计。
         if u64::from(queue_us) >= 2 * PERIOD_US || loss_permille >= 10 {
             self.pressure = Some(now);
+            self.pressure_since.get_or_insert(now);
+            if u64::from(queue_us) >= FRESH_US {
+                self.last_clean = None;
+            }
         }
     }
     /// Reset after a size/backend change even before the first new completion.
@@ -288,15 +319,40 @@ impl Capacity {
             _ => 0,
         };
     }
+    fn devices_ready(&self, now: Time) -> bool {
+        self.encoder.room(now)
+            && self.decoder.room(now)
+            && self.guard_us == 0
+            && self.queue_us < PERIOD_US / 2
+    }
+
+    /// 只供已有真实码流 QP 的运动帧。即使当前正在排队，降档也能依据此前两端的
+    /// 实测服务能力缩小步长。不能在没有新回报、持续积压或近期丢包时沿用。
+    #[must_use]
+    pub fn output_quality(&self, now: Time, qp: u8) -> crate::governor::OutputQuality {
+        use crate::governor::OutputQuality;
+        let grace = self.spare(now);
+        if self.devices_ready(now)
+            && self.last_clean.is_some_and(|at| now.since(at) <= FRESH_US)
+            // 给突发留一个排空周期。排队超过两帧且持续了同样长的时间，
+            // 即使此前刚刚排空，也不能沿用那个样本缩小降档幅度。
+            && self.pressure_since.is_none_or(|at| now.since(at) < 2 * PERIOD_US)
+            && self.last_loss.is_none_or(|at| now.since(at) > FRESH_US)
+        {
+            OutputQuality::OfficeMeasured { qp, grace }
+        } else if grace {
+            OutputQuality::OfficeSlice(qp)
+        } else {
+            OutputQuality::Encoder(None)
+        }
+    }
+
     /// Permit at most one extra over-budget frame, never a higher transport limit.
     #[must_use]
     pub fn spare(&self, now: Time) -> bool {
         self.last_clean.is_some_and(|t| now.since(t) <= FRESH_US)
             && self.pressure.is_none_or(|t| now.since(t) > FRESH_US)
-            && self.encoder.room(now)
-            && self.decoder.room(now)
-            && self.guard_us == 0
-            && self.queue_us < PERIOD_US / 2
+            && self.devices_ready(now)
     }
     /// Back off for sustained slow service, even before the queue grows. A single burst of
     /// packet arrivals, a static desktop or a gap in feedback does not lower the cadence.
@@ -323,6 +379,47 @@ impl Capacity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_gap_follows_capture_even_when_a_job_waits_for_the_network() {
+        let mut c = Capacity::default();
+        c.changed(Time(0));
+        assert_eq!(c.take_change_gap(Time(0), Some(Time(0))), None);
+        for i in 1..=20 {
+            c.changed(Time(i * 16_666));
+        }
+        let last = Time(20 * 16_666);
+        assert_eq!(c.take_change_gap(last, Some(Time(16_666))), Some(16_666));
+        assert_eq!(c.take_change_gap(last, Some(Time(16_666))), None);
+        c.changed(last.plus(200_000));
+        c.changed(last.plus(215_000));
+        assert_eq!(
+            c.take_change_gap(last.plus(216_000), Some(last.plus(200_000))),
+            Some(200_000)
+        );
+    }
+
+    #[test]
+    fn stale_single_and_pre_path_changes_do_not_prove_continuous_motion() {
+        let mut c = Capacity::default();
+        c.changed(Time(0));
+        c.take_change_gap(Time(0), None);
+        c.changed(Time(14_000));
+        assert_eq!(c.take_change_gap(Time(14_000), Some(Time(14_000))), None);
+        c.changed(Time(30_000));
+        c.changed(Time(40_000));
+        assert_eq!(
+            c.take_change_gap(Time(40_001 + PERIOD_US), Some(Time(30_000))),
+            None
+        );
+        c.changed(Time(80_000));
+        c.path_changed(2);
+        c.changed(Time(90_000));
+        assert_eq!(c.take_change_gap(Time(95_000), Some(Time(80_000))), None);
+        c.changed(Time(110_000));
+        c.changed(Time(100_000));
+        assert_eq!(c.take_change_gap(Time(121_000), Some(Time(95_000))), None);
+    }
     use crate::governor::{FpsGovernor, OutputQuality, QP_QUALITY_SPENT};
     use OutputQuality::{Encoder, OfficeSlice};
 
@@ -335,6 +432,101 @@ mod tests {
             c.encoded(t, 4_000);
             c.decoded(t, HD, 0, 5_000);
         }
+    }
+
+    #[test]
+    fn transient_queue_can_shorten_a_step_but_cannot_grant_an_extra_frame() {
+        let mut c = Capacity::default();
+        let now = Time(2 * PERIOD_US);
+        warm(&mut c, Time::ZERO);
+        assert!(matches!(c.output_quality(now, 27), Encoder(None)));
+        c.network(now, 0, 0);
+        assert!(matches!(
+            c.output_quality(now, 27),
+            OutputQuality::OfficeMeasured { grace: true, .. }
+        ));
+        let later = now.plus(PERIOD_US);
+        c.network(later, 75_000, 0);
+        assert!(matches!(
+            c.output_quality(later, 27),
+            OutputQuality::OfficeMeasured { grace: false, .. }
+        ));
+        c.network(later, 0, 1);
+        assert!(matches!(c.output_quality(later, 27), Encoder(None)));
+        c.path_changed(7);
+        assert!(matches!(c.output_quality(later, 27), Encoder(None)));
+    }
+
+    #[test]
+    fn sustained_pressure_cannot_reuse_a_recent_drain() {
+        let mut c = Capacity::default();
+        warm(&mut c, Time::ZERO);
+        let t = Time(2 * PERIOD_US);
+        c.network(t, 0, 0);
+        for i in 1..=5 {
+            let at = t.plus(i * PERIOD_US);
+            c.network(at, 75_000, 0);
+            c.encoded(at, 2_000);
+            c.decoded(at, HD, 0, 2_000);
+            let quality = c.output_quality(at, 25);
+            if i <= 2 {
+                assert!(matches!(
+                    quality,
+                    OutputQuality::OfficeMeasured { grace: false, .. }
+                ));
+            } else {
+                assert!(matches!(quality, Encoder(None)));
+            }
+        }
+        let drained = t.plus(6 * PERIOD_US);
+        c.network(drained, 0, 0);
+        assert!(matches!(
+            c.output_quality(drained, 25),
+            OutputQuality::OfficeMeasured { grace: false, .. }
+        ));
+        c.network(drained.plus(1), 200_000, 0);
+        assert!(matches!(
+            c.output_quality(drained.plus(1), 25),
+            Encoder(None)
+        ));
+    }
+
+    #[test]
+    fn oscillating_queue_must_drain_before_the_step_is_available_again() {
+        let mut c = Capacity::default();
+        warm(&mut c, Time::ZERO);
+        let t = Time(2 * PERIOD_US);
+        c.network(t, 0, 0);
+        for (i, queue) in [75_000, 65_000, 75_000, 65_000].into_iter().enumerate() {
+            let at = t.plus((i as u64 + 1) * PERIOD_US);
+            c.network(at, queue, 0);
+            if i >= 2 {
+                assert!(matches!(c.output_quality(at, 25), Encoder(None)));
+            }
+        }
+        let now = t.plus(5 * PERIOD_US);
+        c.network(now, 33_333, 0);
+        assert!(matches!(c.output_quality(now, 25), Encoder(None)));
+        c.network(now.plus(1), 33_332, 0);
+        assert!(matches!(
+            c.output_quality(now.plus(1), 25),
+            OutputQuality::OfficeMeasured { grace: false, .. }
+        ));
+    }
+
+    #[test]
+    fn intermediate_step_needs_both_devices_and_recent_drain() {
+        let mut c = Capacity::default();
+        let t = Time(2 * PERIOD_US);
+        c.network(t, 0, 0);
+        assert!(matches!(c.output_quality(t, 27), Encoder(None)));
+        warm(&mut c, Time::ZERO);
+        c.decoded(t, HD, 80_000, 12_000);
+        assert!(matches!(c.output_quality(t, 27), Encoder(None)));
+        warm(&mut c, t.plus(FRESH_US));
+        let now = t.plus(FRESH_US + 2 * PERIOD_US);
+        c.network(now, 75_000, 0);
+        assert!(matches!(c.output_quality(now, 27), Encoder(None)));
     }
 
     #[test]

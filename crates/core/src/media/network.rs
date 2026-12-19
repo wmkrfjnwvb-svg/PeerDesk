@@ -5,6 +5,8 @@ use crate::trace::network::{self as diag, Key as TraceKey};
 use std::num::NonZeroU32;
 
 pub(super) mod attempts;
+mod train;
+pub(super) use train::Sample;
 #[cfg(feature = "network-trace")]
 mod receipts;
 
@@ -107,6 +109,7 @@ pub(super) struct Network {
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
+    trains: train::Window,
     pub(super) attempts: attempts::Attempts,
     delivery: Option<delivery::Window>,
     last: Option<(Time, Observation)>,
@@ -140,6 +143,7 @@ impl Network {
             estimator,
             link: LinkState::default(),
             history: SendHistory::new(),
+            trains: train::Window::default(),
             attempts: attempts::Attempts::default(),
             delivery: None,
             last: None,
@@ -151,6 +155,17 @@ impl Network {
         }
     }
 
+    pub fn begin_dispatch(&mut self, count: usize) {
+        self.trains.begin(count);
+    }
+
+    pub fn headroom(&self, now: Time, frame: u32, deadline_us: u64) -> Option<Sample> {
+        if !self.estimator.at_capacity_ceiling() {
+            return None;
+        }
+        self.trains.recent(now, frame, deadline_us)
+    }
+
     pub fn sent(
         &mut self,
         packet: SentPacket,
@@ -158,7 +173,8 @@ impl Network {
         total: Option<NonZeroU32>,
         dispatch_bps: Option<u64>,
     ) {
-        self.history.on_sent_for(packet, fragment);
+        let batch = self.trains.dispatched(dispatch_bps);
+        self.history.on_sent_for(packet, fragment, batch);
         self.estimator
             .on_dispatch(packet.send_time, &packet, dispatch_bps);
         if let Some((frame, count)) = packet.frame.zip(total) {
@@ -205,9 +221,16 @@ impl Network {
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let new_range = self.attempts.after_frontier(report.base_seq);
-            let packets = self
-                .history
-                .resolve_with(report, |id, result| self.attempts.reported(now, id, result));
+            let mut sample = train::Report::default();
+            let packets = self.history.resolve_with(report, |id, batch, result| {
+                self.attempts.reported(now, id, result);
+                sample.record(batch, result);
+            });
+            self.trains.reported(
+                now,
+                sample,
+                new_range && packets.len() == report.arrivals.len(),
+            );
             #[cfg(feature = "network-trace")]
             for p in &packets {
                 diag::event(
@@ -258,6 +281,14 @@ impl Network {
     pub fn observe(&mut self, now: Time, observation: Observation) {
         let delivered = u64::from(observation.feedback.recv_bytes_per_s).saturating_mul(8);
         self.note_rate(now, delivered, observation.ext.train_bytes_per_s > 0);
+        if observation.feedback.loss_permille > 0 {
+            self.trains.loss(now);
+        } else if !super::resources::timely_feedback(
+            observation.rtt_us,
+            u64::from(observation.feedback.queue_delay_us),
+        ) {
+            self.trains.suspend(now);
+        }
         self.last = Some((now, observation));
     }
 
@@ -283,6 +314,11 @@ impl Network {
         if qualified {
             self.rate_seen = Some(at);
         }
+    }
+
+    // 最近一次反馈的本地年龄，与最后一次有资格更新码率的样本分开。
+    pub(super) fn feedback_age_us(&self, now: Time) -> Option<u64> {
+        self.last.map(|(at, _)| now.since(at))
     }
 
     pub const fn last_observation(&self) -> Option<Observation> {
@@ -368,6 +404,7 @@ impl Network {
 
     pub fn path_changed(&mut self, now: Time) {
         self.attempts.change_path(now);
+        self.trains.change_path(now);
         self.advancing = false;
         self.estimator.reset_delivery_proof(now);
         #[cfg(feature = "network-trace")]
@@ -569,6 +606,7 @@ mod tests {
         obs.feedback.recv_bytes_per_s = 1;
         link.observe(Time(17), obs);
         assert_eq!(link.last_observation(), Some(obs));
+        assert_eq!(link.feedback_age_us(Time(20)), Some(3));
         assert_eq!(link.rate_age_us(Time(20)), Some(5));
         obs.ext.train_bytes_per_s = 1;
         link.observe(Time(30), obs);

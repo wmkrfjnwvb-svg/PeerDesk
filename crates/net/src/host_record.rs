@@ -294,6 +294,8 @@ mod tests {
             protection: (0, 0),
             service: None,
             burst_limit: None,
+            change_headroom: None,
+            change_gap_us: None,
             lost: Vec::new(),
             feedback: None,
             scale_permille: 750,

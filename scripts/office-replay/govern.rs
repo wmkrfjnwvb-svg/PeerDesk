@@ -97,10 +97,10 @@ fn main() {
                             if mode == "raw" {
                                 quality = OutputQuality::Encoder(f.qp);
                             }
-                            if mode == "guard" && age > 0 && age <= 33_333 && capacity.spare(now) {
+                            if mode == "guard" && age > 0 && age <= 33_333 {
                                 if let Some(q) = f.qp {
-                                    quality = OutputQuality::OfficeSlice(q);
-                                    eligible += 1;
+                                    quality = capacity.output_quality(now, q);
+                                    eligible += u32::from(capacity.spare(now));
                                 }
                             }
                         }

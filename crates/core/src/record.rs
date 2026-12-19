@@ -1174,8 +1174,23 @@ impl Measure {
     }
 }
 
-/// 决定记录里文字最多这么多字节（超过的在字符边界截断）。
+/// 普通决定记录的文字上限（超过的在字符边界截断）。
 pub const DECISION_TEXT_MAX: usize = 240;
+
+// 两种本机产生的固定格式办公诊断。保留末尾的网络排队、丢包和在途信息。
+// 继续用原有的变长字符串字段，旧版读取器也可以读。普通决定仍按 240 字节截断。
+const OFFICE_TIMING_TEXT_MAX: usize = 640;
+
+fn decision_text(text: &str) -> &str {
+    let limit = if text.starts_with("office_motion_step frame=")
+        || text.starts_with("office_delivery_burst frame=")
+    {
+        OFFICE_TIMING_TEXT_MAX
+    } else {
+        DECISION_TEXT_MAX
+    };
+    clip(text, limit)
+}
 
 /// 决定记录：被控端的一条决定（码率升降、探测的开始和结论、帧率、分辨率、网络画像……），
 /// 时间是它发生的时刻（不是每秒取走的时刻）。文字就是文字日志里 `决定 …` 后面的原文。
@@ -1453,7 +1468,7 @@ impl Record {
                 put_varint(out, m.capacity_after_bps);
                 put_varint(out, m.rate_after_bps);
             }
-            Self::Decision(d) => put_text(out, clip(&d.text, DECISION_TEXT_MAX)),
+            Self::Decision(d) => put_text(out, decision_text(&d.text)),
             Self::Gap(g) => {
                 put_varint(out, g.span_us);
                 put_varint(out, u64::try_from(g.dropped.len()).unwrap_or(u64::MAX));
@@ -2721,6 +2736,24 @@ mod tests {
         assert_eq!(read(&[1, 0x80]), None, "组号没写完");
         // 组号有了，后面的字段缺了
         assert_eq!(read(&[1, 6]), None);
+    }
+
+    #[test]
+    fn office_timing_keeps_the_network_tail_in_the_session_recording() {
+        for (event, last) in [
+            ("office_motion_step", "loss_permille=Some(1)"),
+            ("office_delivery_burst", "flight_bytes=314159"),
+        ] {
+            let text = format!("{event} frame=123 {}{last}", "bytes=45000 ".repeat(22));
+            assert!(text.len() > DECISION_TEXT_MAX);
+            let entry = Record::Decision(Decision { text: text.clone() });
+            let rec = Recording::parse(&write_all(&meta(), &[(5, entry)])).unwrap();
+            assert_eq!(rec.decisions().next().unwrap().1.text, text);
+            let huge = format!("{event} frame=1 {}", "a".repeat(1000));
+            assert_eq!(decision_text(&huge).len(), OFFICE_TIMING_TEXT_MAX);
+        }
+        let unrelated = format!("office_motion_step_extra frame=1 {}", "b".repeat(300));
+        assert_eq!(decision_text(&unrelated).len(), DECISION_TEXT_MAX);
     }
 
     #[test]

@@ -759,6 +759,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn evidence_bps(&self) -> u64 {
         self.rate_bps()
     }
+    /// 仅在可持续容量已被配置上限截住时，才考虑原片的短时出队余量。
+    fn at_capacity_ceiling(&self) -> bool {
+        false
+    }
+
     /// 指定时刻可分配给新画面的目标，读取不推进估计器时钟。
     fn encoding_bps_at(&self, _now: Time) -> u64 {
         self.rate_bps()

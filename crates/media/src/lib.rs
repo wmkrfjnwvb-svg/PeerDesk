@@ -1221,11 +1221,15 @@ pub struct H264Encoder {
     /// 只记录硬件已接收的输入。异步回调按提交顺序返回，可能滞后多个任务。
     hw_sent: std::collections::VecDeque<HwSubmission>,
     /// 刚取回的这一帧交的时候要的 QP（交给 `finish`）。
-    hw_out_qp: Option<(qp::Kind, u8)>,
+    hw_out_qp: Option<(qp::Kind, u8, Option<QpAdjustment>)>,
+    /// 当前输入的试算。提交之后随硬件队列走，不能在异步返回时拿新任务的参数对账。
+    qp_adjustment: Option<QpAdjustment>,
     /// `finish` 正在处理的这一帧是硬件编码器按自己的码控编的。
     hw_out_was_own_rc: bool,
     /// 码流里读到的 QP 和要的连续几帧对不上。
     hw_qp_miss: u32,
+    /// 上一张输出的运动增量帧在硬件最细档，且码流也证实了请求值。
+    confirmed_floor: Option<u8>,
     /// 上一次写进日志的“显卡画面怎么交给硬件编码器”（变了才再写，见 [`Self::note_gpu_input`]）。
     gpu_input_note: Option<String>,
     /// 读硬件编码器码流里的片 QP 和填充数据（见 [`slice_qp`]）。
@@ -1262,6 +1266,8 @@ pub struct H264Encoder {
     refine_cost: refine::History,
     deferred: bool,
     burst_limit: Option<usize>,
+    change_headroom: Option<u64>,
+    change_gap_us: Option<u64>,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
     /// 发送端给的链路码率（bit/s，见 [`Pace::link_bps`]）：补清晰一帧最多补多少按它算（见 [`Self::refine_step`]）。
@@ -1271,7 +1277,15 @@ pub struct H264Encoder {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct QpAdjustment {
+    frame: u32,
+    at_us: Option<u64>,
+    planned: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct HwSubmission {
+    adjustment: Option<QpAdjustment>,
     force_key: bool,
     plan: Option<(qp::Kind, u8)>,
     /// 提交时的基础码率。临时补清晰的加成不能变成永久下限。
@@ -1360,8 +1374,10 @@ impl H264Encoder {
             timing: EncodeTiming::default(),
             hw_sent: std::collections::VecDeque::new(),
             hw_out_qp: None,
+            qp_adjustment: None,
             hw_out_was_own_rc: false,
             hw_qp_miss: 0,
+            confirmed_floor: None,
             gpu_input_note: None,
             hw_slice: slice_qp::SliceQp::new(),
             hw_refine: converge::RefineMonitor::default(),
@@ -1381,6 +1397,8 @@ impl H264Encoder {
             refine_cost: refine::History::default(),
             deferred: false,
             burst_limit: None,
+            change_headroom: None,
+            change_gap_us: None,
             rate_bps: None,
             link_bps: None,
             area: content::AreaSampler::new(),
@@ -1515,7 +1533,8 @@ impl H264Encoder {
         }
         let submitted = self.hw_sent.pop_front();
         let asked = submitted.is_none_or(|s| s.force_key);
-        self.hw_out_qp = submitted.and_then(|s| s.plan);
+        self.hw_out_qp =
+            submitted.and_then(|s| s.plan.map(|(kind, asked)| (kind, asked, s.adjustment)));
         // 同一档位已经排队的多个空帧只算一次失败。新档也实际丢帧才能再翻倍。
         self.timing.dropped = data.is_empty();
         if let Some(s) = submitted.filter(|_| data.is_empty()) {
@@ -1604,6 +1623,7 @@ impl H264Encoder {
                         ),
                     }
                     self.hw_qp_miss = 0;
+                    self.confirmed_floor = None;
                     self.hw_profile_checked = false;
                     self.hw_follow.reset();
                     self.hw_open_bps = bps;
@@ -1640,6 +1660,7 @@ impl H264Encoder {
                     self.force_key = force_key;
                 } else {
                     self.hw_sent.push_back(HwSubmission {
+                        adjustment: self.qp_adjustment.take(),
                         force_key,
                         plan,
                         base_bps: self.hw_last_bps,
@@ -1692,6 +1713,43 @@ impl H264Encoder {
         (self.frame_id > STARTUP_FRAMES && self.wide).then_some(qp::WIDE_MAX_QP)
     }
 
+    fn delayed_qp(&self, kind: qp::Kind, planned: u8, target: u64, key_allowed: u64) -> u8 {
+        // 只解除卡在硬件最细档的状态，其他量化档位仍由常规反馈决定。
+        // 硬件尚有输入未输出时，上一张输出未必属于刚才阻塞的参考帧。
+        if kind != qp::Kind::Change
+            || self.confirmed_floor != Some(planned)
+            || !self.hw_sent.is_empty()
+        {
+            return planned;
+        }
+        let Some(gap) = self.change_gap_us.filter(|&us| us < REFINE_AFTER_US) else {
+            return planned;
+        };
+        let Some((qp, bytes)) = self.qp.delayed_change(planned, target.max(key_allowed)) else {
+            return planned;
+        };
+        log::info!(
+            target: "peerdesk::stats",
+            "office_delayed_change frame={} input_at_us={:?} source_gap_us={gap} previous_bytes={bytes} target_bytes={target} limit_bytes={key_allowed} planned={planned} adjusted={qp}",
+            self.frame_id, self.frame_at.map(Time::micros)
+        );
+        qp
+    }
+
+    fn startup_qp(&self, kind: qp::Kind, selected: u8, target: u64, key_allowed: u64) -> u8 {
+        if kind != qp::Kind::Change
+            || !self.wide
+            || self.frame_id > STARTUP_FRAMES
+            || self.burst_limit.is_some()
+            || self.rate_stale
+        {
+            return selected;
+        }
+        self.change_headroom.map_or(selected, |bytes| {
+            qp::startup_change(selected, target, bytes.min(key_allowed))
+        })
+    }
+
     /// 交给硬件编码器之前定这一帧怎么编：返回给它的码率，和逐帧 QP 模式下这一帧的种类、QP。
     /// 返回 `None`：补清晰补不动了，这一帧不编（和软件编码同一个出口，见 `encode_input` 里软件那一段）。
     ///
@@ -1707,6 +1765,7 @@ impl H264Encoder {
         w: usize,
         h: usize,
     ) -> Option<(u64, Option<(qp::Kind, u8)>)> {
+        self.qp_adjustment = None;
         let kind = if key {
             qp::Kind::Key
         } else if changed {
@@ -1748,10 +1807,29 @@ impl H264Encoder {
         };
         let cap = self.wide_cap(bps);
         self.qp.set_limits(cap, self.refine_step());
-        let qp = self
-            .qp
-            .next(kind, target, key_allowed, pixels, None, None)
-            .max(floor);
+        let planned = self.qp.next(kind, target, key_allowed, pixels, None, None);
+        let adjusted = self.delayed_qp(kind, planned, target, key_allowed);
+        let qp = if adjusted > planned {
+            adjusted
+        } else {
+            self.startup_qp(kind, planned, target, key_allowed)
+        }
+        .max(floor);
+        if adjusted > planned || qp < planned {
+            self.qp_adjustment = Some(QpAdjustment {
+                frame: self.frame_id,
+                at_us: self.frame_at.map(|t| t.micros()),
+                planned,
+            });
+        }
+        if qp < planned {
+            log::info!(
+                target: "peerdesk::stats",
+                "office_startup_qp frame={} input_at_us={:?} planned={planned} requested={qp} target_bytes={target} \
+                 limit_bytes={key_allowed} headroom_bytes={}",
+                self.frame_id, self.frame_at.map(Time::micros), self.change_headroom.unwrap_or_default()
+            );
+        }
         if kind == qp::Kind::Refine && self.qp.top().is_some_and(|now| qp >= now) {
             self.refine_left = 0;
             return None;
@@ -2309,7 +2387,15 @@ impl H264Encoder {
         self.timing.budget_bytes = u32::try_from(self.last_budget).unwrap_or(u32::MAX);
         // 编码器自己管码控的帧（不是我们逐帧给 QP 的）：之后核对它有没有跟着码率走
         self.hw_out_was_own_rc = read.is_some() && self.hw_out_qp.is_none();
-        if let Some((kind, asked)) = self.hw_out_qp.take() {
+        self.confirmed_floor = None;
+        if let Some((kind, asked, adjustment)) = self.hw_out_qp.take() {
+            if let Some(input) = adjustment {
+                log::info!(
+                    target: "peerdesk::stats",
+                    "office_hw_output frame={} input_frame={} input_at_us={:?} key={key} planned={} asked={asked} slice_qp={:?} bytes={}",
+                    self.frame_id, input.frame, input.at_us, input.planned, self.timing.qp, data.len()
+                );
+            }
             self.hardware_qp_frame(
                 if key { qp::Kind::Key } else { kind },
                 asked,
@@ -2380,6 +2466,8 @@ impl H264Encoder {
             .and_then(|e| e.qp_floor())
             .unwrap_or(MIN_QP);
         self.soft_converged = Some(asked <= floor.max(MIN_QP));
+        self.confirmed_floor =
+            (kind == qp::Kind::Change && asked == floor && got == Some(asked)).then_some(asked);
         // 编码器没照我们要的 QP 编（差得多，连续几帧）：它不认逐帧 QP。记日志，改回它自己的码控（重开，出一个关键帧）。
         // 读不出 QP 的帧不算对上也不算对不上。
         match got {
@@ -2680,6 +2768,14 @@ impl VideoEncoder for H264Encoder {
             self.resize_reason = Some("控制端窗口大小变了");
         }
         self.view = view;
+    }
+
+    fn set_change_gap(&mut self, gap_us: Option<u64>) {
+        self.change_gap_us = gap_us;
+    }
+
+    fn set_change_headroom(&mut self, bytes: Option<u64>) {
+        self.change_headroom = bytes;
     }
 
     fn set_burst_limit(&mut self, bytes: Option<usize>) {
@@ -4188,6 +4284,178 @@ mod tests {
         assert_eq!(first_qp(700_000, Some(1312), full, 1), qp::MAX_QP);
         assert_eq!(first_qp(700_000, None, 500, 1), qp::MAX_QP);
         assert_eq!(first_qp(700_000, None, full, 2), qp::MAX_QP);
+    }
+
+    #[test]
+    fn change_headroom_never_relaxes_a_finer_setting_or_a_time_limit() {
+        use qp::Kind::{Change, Key, Refine};
+        let mut e = H264Encoder::new(60);
+        e.frame_id = STARTUP_FRAMES;
+        e.wide = true;
+        let request = |e: &H264Encoder| e.startup_qp(Change, 51, 10000, 30000);
+        assert_eq!(request(&e), 51);
+        e.set_change_headroom(Some(30000));
+        assert_eq!(request(&e), 42);
+        assert_eq!(e.startup_qp(Change, 36, 10000, 30000), 36);
+        assert_eq!(e.startup_qp(Change, 51, 10000, 10000), 51);
+        assert_eq!(e.startup_qp(Change, 51, 10000, 11040), 50);
+        assert_eq!(e.startup_qp(Change, 51, 0, 30000), 51);
+        assert_eq!(e.startup_qp(Refine, 51, 10000, 30000), 51);
+        assert_eq!(e.startup_qp(Key, 51, 10000, 30000), 51);
+        e.set_burst_limit(Some(10000));
+        assert_eq!(request(&e), 51);
+        e.set_burst_limit(None);
+        e.set_rate_stale(true);
+        assert_eq!(request(&e), 51);
+        e.set_rate_stale(false);
+        e.frame_id += 1;
+        assert_eq!(request(&e), 51);
+        e.frame_id = 20;
+        e.wide = false;
+        assert_eq!(request(&e), 51);
+        e.wide = true;
+        e.set_change_headroom(None);
+        assert_eq!(request(&e), 51);
+    }
+
+    #[test]
+    fn only_hardware_with_per_frame_control_can_use_change_headroom() {
+        script(|s| *s = Script::default());
+        let mut e = H264Encoder::new(60);
+        e.hw = Some(scripted(1920, 1080, 60, 20_000_000).unwrap());
+        e.frame_id = 20;
+        e.last_budget = 60_000;
+        e.rate_bps = Some(20_000_000);
+        e.qp.on_frame(
+            qp::Kind::Change,
+            120_000,
+            49,
+            1920 * 1080,
+            qp::Coded::Unknown,
+        );
+        let plan = |e: &mut H264Encoder| e.hw_plan(true, false, 20_000_000, 1920, 1080).unwrap();
+        e.set_change_headroom(Some(180_000));
+        assert_eq!(plan(&mut e), (20_000_000, None));
+        script(|s| s.floor = Some(16));
+        assert_eq!(plan(&mut e), (20_000_000, Some((qp::Kind::Change, 42))));
+        script(|s| s.floor = Some(45));
+        assert_eq!(plan(&mut e).1, Some((qp::Kind::Change, 45)));
+        e.set_change_headroom(None);
+        assert_eq!(plan(&mut e).1, Some((qp::Kind::Change, 51)));
+    }
+
+    #[test]
+    fn delayed_motion_uses_one_step_only_after_a_real_overshoot() {
+        use qp::Kind::{Change, Key, Refine};
+        let mut e = H264Encoder::new(60);
+        let pixels = 1920 * 1080;
+        e.qp.on_frame(Change, 400_000, 20, pixels, qp::Coded::Unknown);
+        e.confirmed_floor = Some(20);
+        for gap in [None, Some(200_000), Some(300_000)] {
+            e.set_change_gap(gap);
+            e.qp.on_still();
+            assert_eq!(e.delayed_qp(Change, 20, 80_000, 200_000), 20);
+        }
+        e.set_change_gap(Some(199_999));
+        assert_eq!(e.delayed_qp(Change, 20, 80_000, 200_000), 21);
+        assert_eq!(e.delayed_qp(Change, 20, 80_000, 400_000), 20);
+        assert_eq!(e.delayed_qp(Change, 20, 400_000, 80_000), 20);
+        assert_eq!(e.delayed_qp(Change, 21, 80_000, 200_000), 21);
+        for kind in [Key, Refine] {
+            assert_eq!(e.delayed_qp(kind, 20, 80_000, 100_000), 20);
+        }
+        e.qp.set_limits(Some(20), None);
+        assert_eq!(e.delayed_qp(Change, 20, 80_000, 100_000), 20);
+        e.qp.set_limits(None, None);
+        e.qp.on_frame(Change, 500_000, 21, pixels, qp::Coded::Unknown);
+        assert_eq!(e.delayed_qp(Change, 21, 80_000, 200_000), 21);
+        e.qp.on_frame(Key, 500_000, 21, pixels, qp::Coded::Unknown);
+        e.qp.on_still();
+        assert_eq!(e.delayed_qp(Change, 21, 80_000, 200_000), 21);
+    }
+
+    #[test]
+    fn only_a_matching_hardware_slice_at_the_finest_setting_can_resume() {
+        use qp::Kind::Change;
+        script(|s| {
+            *s = Script::default();
+            s.floor = Some(16);
+        });
+        let mut e = H264Encoder::new(60);
+        e.hw = Some(scripted(1920, 1080, 60, 20_000_000).unwrap());
+        e.frame_id = 90;
+        e.last_budget = 60_000;
+        e.rate_bps = Some(20_000_000);
+        e.set_change_gap(Some(16_666));
+        for (asked, got, requested) in [
+            (16, None, 16),
+            (16, Some(17), 16),
+            (24, Some(24), 24),
+            (16, Some(16), 17),
+        ] {
+            e.hardware_qp_frame(Change, asked, 500_000, 1920 * 1080, got);
+            e.qp.on_still();
+            let (_, plan) = e.hw_plan(true, false, 20_000_000, 1920, 1080).unwrap();
+            assert_eq!(plan, Some((Change, requested)));
+        }
+        e.set_change_gap(None);
+        assert_eq!(
+            e.hw_plan(true, false, 20_000_000, 1920, 1080).unwrap().1,
+            Some((Change, 16))
+        );
+    }
+
+    #[test]
+    fn asynchronous_hardware_output_keeps_the_adjusted_input_stamp() {
+        use qp::Kind::Change;
+        script(|s| {
+            *s = Script::default();
+            s.floor = Some(16);
+        });
+        let mut e = H264Encoder::new(60);
+        e.hw = Some(scripted(1920, 1080, 60, 20_000_000).unwrap());
+        e.frame_id = 44;
+        e.frame_at = Some(Time(120_000));
+        e.last_budget = 60_000;
+        e.rate_bps = Some(20_000_000);
+        e.qp.on_frame(Change, 120_000, 49, 1920 * 1080, qp::Coded::Unknown);
+        e.set_change_headroom(Some(180_000));
+        let first = e.hw_plan(true, false, 20_000_000, 1920, 1080).unwrap().1;
+        assert!(matches!(
+            e.hardware_result(false, false, first, Ok(None)),
+            Hw::Pending
+        ));
+
+        e.frame_at = Some(Time(160_000));
+        e.set_change_headroom(None);
+        let next = e.hw_plan(true, false, 20_000_000, 1920, 1080).unwrap().1;
+        assert!(matches!(
+            e.hardware_result(false, false, next, Ok(Some((vec![1], false)))),
+            Hw::Frame(..)
+        ));
+        let (kind, asked, Some(input)) = e.hw_out_qp.take().unwrap() else {
+            panic!("adjusted input timestamp was lost");
+        };
+        assert_eq!(
+            (kind, asked, input.frame, input.at_us, input.planned),
+            (Change, 42, 44, Some(120_000), 51)
+        );
+        assert!(e.hw_sent.front().unwrap().adjustment.is_none());
+    }
+
+    #[test]
+    fn change_headroom_does_not_change_the_software_bitstream() {
+        let pixels = picture(320, 192);
+        let run = |limit| {
+            let mut enc = H264Encoder::new(60).with_hardware(fake_none);
+            enc.set_change_headroom(limit);
+            enc.coarse_next(47);
+            let first = enc.encode(1, &pixels, true, 3000).unwrap().unwrap();
+            enc.coarse_next(46);
+            let second = enc.encode(2, &pixels, true, 3000).unwrap().unwrap();
+            (first.payload, second.payload)
+        };
+        assert_eq!(run(None), run(Some(100_000)));
     }
 
     /// 编码器认逐帧 QP 时（Media Foundation 的质量模式），QP 由我们给，和软件编码同一个控制器：补到它的最小 QP 为止。

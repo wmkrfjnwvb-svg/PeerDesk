@@ -731,6 +731,10 @@ impl RateEstimator for FrameCc {
         self.allocation.encoding(self.evidence_bps(), Some(now))
     }
 
+    fn at_capacity_ceiling(&self) -> bool {
+        self.capacity_bps == self.max_bps
+    }
+
     fn evidence_bps(&self) -> u64 {
         self.target_for(self.capacity_bps)
     }

@@ -320,13 +320,35 @@ impl Pacer {
 
     /// 同一条出队路径向仿真提供回填前、回填后、出队后的值。
     pub fn dispatch(&mut self, now: Time, rate_bps: u64) -> Dispatch {
+        self.dispatch_scoped(now, rate_bps, None)
+    }
+
+    /// 高于普通出队速率的余量只允许用于同一帧的原片。结尾不够一桶时丢弃
+    /// 正余额，欠下的包仍须下次偿还。不能用余量发校验、重传或下一帧。
+    pub(crate) fn dispatch_scoped(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        original: Option<u32>,
+    ) -> Dispatch {
+        let last = self.last;
         let before = self.tokens;
         let queued_packets = self.queue.len();
         self.refill(now, rate_bps);
         let ready = self.tokens;
         let mut packets = Vec::new();
-        if !self.pop_probes(now, &mut packets) {
-            self.pop_media(&mut packets);
+        if original.is_some() || !self.pop_probes(now, &mut packets) {
+            self.pop_media(&mut packets, original);
+        }
+        if original.is_some() {
+            if packets.is_empty() {
+                // 还没到交网时机就被唤醒。若下一刻插入重传，不可用原片的
+                // 短时速率替它抵债。保留原时钟，让下一次按当时的速率重算。
+                self.last = last;
+                self.tokens = before;
+            } else {
+                self.tokens = self.tokens.min(0);
+            }
         }
         Dispatch {
             rate_bps,
@@ -340,8 +362,8 @@ impl Pacer {
         }
     }
 
-    fn pop_media(&mut self, out: &mut Vec<Outgoing>) {
-        while self.tokens > 0 {
+    fn pop_media(&mut self, out: &mut Vec<Outgoing>, original: Option<u32>) {
+        while self.tokens > 0 && (original.is_none() || self.original_frame() == original) {
             let Some(o) = self.queue.pop_front() else {
                 break;
             };
@@ -406,6 +428,56 @@ mod tests {
             packet.kind = PacketKind::Retransmit;
         }
         packets
+    }
+
+    fn original(id: u32) -> Outgoing {
+        Outgoing {
+            flags: 0,
+            body: vec![0; 1000],
+            kind: PacketKind::Media,
+            fragment: Some((id, 0)),
+        }
+    }
+
+    #[test]
+    fn a_short_train_cannot_fund_parity_a_repair_or_the_next_frame() {
+        for second in [
+            original(9),
+            Outgoing {
+                flags: crate::media::FLAG_PARITY,
+                ..original(8)
+            },
+            Outgoing {
+                kind: PacketKind::Retransmit,
+                ..original(8)
+            },
+        ] {
+            let mut pacer = Pacer::new(Time::ZERO);
+            pacer.push(vec![original(8), second]);
+            let now = Time(10_000);
+            let first = pacer.dispatch_scoped(now, 80_000_000, Some(8));
+            assert_eq!(first.packets.len(), 1);
+            assert_eq!(first.credit.after, 0);
+            assert!(pacer.dispatch(now, 8_000_000).packets.is_empty());
+            assert_eq!(pacer.dispatch(now.plus(1), 8_000_000).packets.len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_early_poll_cannot_pay_debt_for_a_later_repair() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.tokens = 0;
+        p.push(vec![original(8), original(8)]);
+        let first = p.dispatch_scoped(Time(10), 80_000_000, Some(8));
+        assert_eq!(first.credit.after, -900);
+        let early = p.dispatch_scoped(Time(90), 80_000_000, Some(8));
+        assert!(early.packets.is_empty());
+        assert_eq!(early.credit.after, -900);
+        assert_eq!(p.next_due(Time(90), 80_000_000), Some(Time(101)));
+        p.push_front(repairs(1));
+        assert_eq!(p.next_due(Time(90), 8_000_000), Some(Time(911)));
+        assert!(p.dispatch(Time(910), 8_000_000).packets.is_empty());
+        assert_eq!(p.dispatch(Time(911), 8_000_000).packets.len(), 1);
     }
 
     #[test]

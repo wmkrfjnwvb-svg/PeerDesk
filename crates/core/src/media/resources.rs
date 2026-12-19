@@ -59,6 +59,15 @@ impl Path {
 /// 最多借用一次正常的反馈间隔，下一份没有新增原片就恢复普通补发。
 pub(super) const REPORT_INTERVAL_US: u64 = 20_000;
 
+/// 下一轮反馈必须能在一个运动帧周期内回来，拥塞控制才能及时纠偏。
+pub(super) fn timely_feedback(rtt_us: u64, queue_us: u64) -> bool {
+    rtt_us != 0
+        && rtt_us
+            .saturating_add(queue_us)
+            .saturating_add(REPORT_INTERVAL_US)
+            <= super::office::PERIOD_US
+}
+
 pub(super) struct Prefix {
     pub frame: u32,
     pub count: usize,

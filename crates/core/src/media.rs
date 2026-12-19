@@ -321,6 +321,16 @@ enum FollowingCapture {
     Borrowed,
 }
 
+#[derive(Clone, Copy)]
+enum OfficePace {
+    Limit(u32),
+    Burst {
+        frame: u32,
+        normal: u64,
+        sample: network::Sample,
+    },
+}
+
 /// 留着重传的一帧数据分片。
 #[derive(Debug, Clone)]
 struct Kept {
@@ -468,6 +478,10 @@ pub struct FrameJob {
     pub service: Option<ServiceBudget>,
     /// 额外的大帧上限（字节），只作用于该任务。
     pub burst_limit: Option<usize>,
+    /// 有短时交付余量时，本次变化在一个运动周期内可发送的总字节估计。
+    pub change_headroom: Option<u64>,
+    /// 本次任务等待期间仍有变化时，最长的源画面静默间隔（微秒）。
+    pub change_gap_us: Option<u64>,
     /// 上次之后判定丢失的帧。
     pub lost: Vec<u32>,
     /// 上次之后最新的确认 `(floor, mask)`。
@@ -537,6 +551,8 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
     encoder.set_burst_limit(job.burst_limit);
+    encoder.set_change_headroom(job.change_headroom);
+    encoder.set_change_gap(job.change_gap_us);
     encoder.set_service_budget(job.service);
     encoder.set_pace(Pace {
         at: job.started,
@@ -1392,6 +1408,57 @@ impl MediaSender {
             .map(|rate| rate.max(self.network.encoding_bps_at(now)))
     }
 
+    // 仅缩短大运动帧的发送跨度。控制器仍负责可持续码率、在途、降速和修复。
+    // 现有的降速优先；没有足够新鲜的原片证据或有排队时沿用普通节奏。
+    fn office_headroom(
+        &self,
+        now: Time,
+        frame: u32,
+        normal: u64,
+    ) -> Option<(u64, network::Sample)> {
+        // 显式协商了较低上限，不增加原有的瞬时发送额度。
+        if !self.office_motion
+            || !self.reports
+            || self.cfg.max_bps < self.cfg.policy.max_bps
+            || self.fec != Fec::Rs
+            || frame <= self.reference.anchor()
+        {
+            return None;
+        }
+        let sample = self.network.headroom(now, frame, self.cfg.deadline_us)?;
+        let feedback = self.last_observation()?.feedback;
+        if feedback.loss_permille > 0
+            || !resources::timely_feedback(self.rtt_us, u64::from(feedback.queue_delay_us))
+        {
+            return None;
+        }
+        let guarded = sample
+            .bps
+            .saturating_mul(u64::from(self.profile().safety_permille))
+            / 1000;
+        let rate = guarded.min(normal.saturating_mul(2));
+        (rate > normal).then_some((rate, sample))
+    }
+
+    fn office_burst(&self, now: Time, frame: u32, normal: u64) -> Option<(u64, OfficePace)> {
+        let (available, sample) = self.office_headroom(now, frame, normal)?;
+        let kept = self
+            .recent
+            .iter()
+            .rev()
+            .find(|k| k.frame == frame && k.motion)?;
+        let demand = kept.bytes.saturating_mul(8_000_000) / office::PERIOD_US;
+        let rate = available.min(demand);
+        (rate > normal).then_some((
+            rate,
+            OfficePace::Burst {
+                frame,
+                normal,
+                sample,
+            },
+        ))
+    }
+
     /// 本次出队使用的速率。修复额度不参与编帧、队列忙闲判断或原片的发送速率估计。
     #[must_use]
     pub fn dispatch_bps(&self, now: Time, pacer: &crate::pacer::Pacer, legacy_pacing: bool) -> u64 {
@@ -1403,7 +1470,7 @@ impl MediaSender {
         now: Time,
         pacer: &crate::pacer::Pacer,
         legacy_pacing: bool,
-    ) -> (u64, Option<u32>) {
+    ) -> (u64, Option<OfficePace>) {
         let normal = self.pacing_bps(legacy_pacing);
         if !self.reports {
             return (normal, None);
@@ -1427,8 +1494,18 @@ impl MediaSender {
         }
         if self.office_motion {
             if let Some(frame) = pacer.original_frame() {
-                if let Some(cap) = self.office_pace(now, frame).filter(|cap| *cap < normal) {
-                    return (cap, Some(frame));
+                let ceiling = self.office_pace(now, frame);
+                if let Some(cap) = ceiling.filter(|cap| *cap < normal) {
+                    return (cap, Some(OfficePace::Limit(frame)));
+                }
+                if !pacer.restarting_media(now) {
+                    if let Some((rate, pace)) = self.office_burst(now, frame, normal) {
+                        // 旧的交付证据即使高于常速，也可能低于本次提速请求。
+                        let bounded = rate.min(ceiling.unwrap_or(rate));
+                        if bounded > normal {
+                            return (bounded, Some(pace));
+                        }
+                    }
                 }
             }
         }
@@ -1756,6 +1833,9 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
+        if self.office_motion {
+            self.capacity.changed(now);
+        }
         self.input_since.get_or_insert(now);
         if let Some(latest) = self.recent.back_mut() {
             latest.following = match latest.following {
@@ -2058,14 +2138,44 @@ impl MediaSender {
         // 开编时冻结输入归属。编码期间的下一次采集不能改变该任务。
         let service = self.service_budget(start, &plan, fec);
         let changed = self.input_since.is_some();
+        // 只有本次变化确实被在途或出队阻塞过，才把连续变化交给编码器。
+        // 不能将慢采集、慢编码或上次开编前的阻塞当成本次网络压力。
+        let change_gap_us = self
+            .capacity
+            .take_change_gap(now, self.input_since)
+            .filter(|_| {
+                matches!((self.input_since, self.net_limited),
+                (Some(first), Some((at, NetCause::FrameBlocked))) if first <= at && at <= now)
+                    && !key_pending
+                    && lost.is_empty()
+            });
         let delayed_window = self
             .input_since
             .take()
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
+        let frame_id = self.last_frame.wrapping_add(1).max(1);
+        // 只有上一个原帧已证实的临时余量可供下一次开编估算。不能改变
+        // 持续的码率、窗口、静止细化或关键帧的原有首屏额度。
+        let change_headroom = if self.office_motion
+            && self.governor.can_spend_headroom()
+            && changed
+            && !key_pending
+            && lost.is_empty()
+            && plan.burst_limit.is_none()
+            && !plan.rate_stale()
+        {
+            self.office_headroom(now, frame_id, self.pacing_bps(false))
+                .map(|(bps, _)| bps.saturating_mul(office::PERIOD_US) / 8_000_000)
+                .filter(|&bytes| usize::try_from(bytes).is_ok_and(|n| n > plan.frame.bytes))
+        } else {
+            None
+        };
         FrameJob {
             changed,
-            frame_id: self.last_frame.wrapping_add(1).max(1),
+            frame_id,
+            change_headroom,
+            change_gap_us,
             budget: plan.frame.bytes,
             delayed_window,
             service: service.filter(|_| delayed_window.is_none()),
@@ -2255,8 +2365,8 @@ impl MediaSender {
                 && (1..=33_333).contains(&task_us)
             {
                 measured = slice_qp.map(|q| (q, encoded.payload.len(), job.budget));
-                if let Some(q) = slice_qp.filter(|_| self.capacity.spare(now)) {
-                    quality = OutputQuality::OfficeSlice(q);
+                if let Some(q) = slice_qp {
+                    quality = self.capacity.output_quality(now, q);
                 }
             }
         }
@@ -2281,6 +2391,25 @@ impl MediaSender {
         }
         if let Some(change) = self.governor.take_change() {
             self.event(change);
+        }
+        // 与帧记录按 frame 关联。只在有效上限改变时记录，保留原决定和缺测状态。
+        // 此时本帧尚未进在途表。任务耗时含编码，两者不能相加。
+        if self.office_motion && self.governor.fps() != before {
+            let (task_mean, decode_mean, decoder_queue, guard, _) = self.capacity.summary(now);
+            let limits = self.governor.limits();
+            let feedback = self.last_observation().map(|o| o.feedback);
+            self.event(format!(
+                "office_motion_step frame={} from={before} to={} fit={} cpu={} bytes={} budget={} \
+                 slice_qp={slice_qp:?} measured={} task_us={} encode_us={encode_us} \
+                 task_mean_us={task_mean:?} decode_mean_us={decode_mean:?} decoder_queue_us={decoder_queue:?} \
+                 interval_us={guard} flight_before_bytes={} feedback_age_us={:?} net_queue_us={:?} loss_permille={:?}",
+                job.frame_id, self.governor.fps(), limits.fit_fps, limits.cpu_fps,
+                encoded.payload.len(), job.budget,
+                matches!(quality, OutputQuality::OfficeMeasured { .. }),
+                now.since(job.started), self.in_flight(),
+                self.network.feedback_age_us(now),
+                feedback.map(|f| f.queue_delay_us), feedback.map(|f| f.loss_permille),
+            ));
         }
         // 适配的最后一步：帧率已经到底、一直装不进预算 → 降分辨率（画面停下后升回、补清晰）
         if self.governor.overflowing_for(now) >= OVERFLOW_DOWN_US && self.scale.down(now) {
@@ -3533,6 +3662,57 @@ mod tests {
 
     mod activity;
     mod coordinator;
+    mod office_burst;
+
+    #[test]
+    fn office_motion_step_logs_the_trigger_and_keeps_missing_evidence_distinct() {
+        for enabled in [true, false] {
+            let mut sender = MediaSender::detached(
+                SenderConfig {
+                    fps: 60,
+                    ..SenderConfig::default()
+                },
+                Codec::H264,
+            );
+            if enabled {
+                assert!(sender.enable_office_motion());
+            }
+            for tick in 0..3 {
+                let start = Time(tick * 33_333);
+                sender.screen_changed(start);
+                let mut job = sender.start_frame(start, 10_000);
+                job.budget = 1000;
+                let mut output = closed_service_payload(3000, false, 25);
+                output.qp = None;
+                sender.set_encode_time(600, true);
+                sender
+                    .finish_observed(start.plus(1200), &job, Some(output), false, None, Some(25))
+                    .unwrap();
+            }
+            let events = sender.take_timed_events();
+            let mut steps = events
+                .iter()
+                .filter(|(_, t)| t.starts_with("office_motion_step "));
+            if enabled {
+                let (at, text) = steps.next().unwrap();
+                assert_eq!(*at, Time(67_866));
+                for field in [
+                    "frame=3 from=60 to=",
+                    "bytes=3000 budget=1000",
+                    "slice_qp=Some(25)",
+                    "measured=false",
+                    "task_us=1200 encode_us=600",
+                    "decode_mean_us=None",
+                    "feedback_age_us=None",
+                    "net_queue_us=None",
+                    "loss_permille=None",
+                ] {
+                    assert!(text.contains(field), "{text}");
+                }
+            }
+            assert!(steps.next().is_none());
+        }
+    }
 
     #[test]
     fn office_motion_preserves_first_change_and_merges_repeated_capture_wakes() {

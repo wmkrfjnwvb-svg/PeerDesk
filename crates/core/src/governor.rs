@@ -23,7 +23,15 @@ pub(crate) const DOWN_AFTER: u32 = 3;
 pub enum OutputQuality {
     Encoder(Option<u8>),
     OfficeSlice(u8),
+    /// 两端服务都有近期实测，链路最近能排空。是否能宽限一帧仍由原判据决定。
+    OfficeMeasured {
+        qp: u8,
+        grace: bool,
+    },
 }
+const OFFICE_STEP: u32 = 25;
+const OFFICE_PERIOD_US: u64 = 1_000_000 / OFFICE_STEP as u64;
+
 /// 连续装得下多久（微秒）才升一档。按时间而不是帧数：远程桌面多数时候画面不动、每秒只有几帧，
 /// 按帧数（原来 45 帧）要十几秒才升一档，降到 5 帧后几分钟都升不回来。
 pub(crate) const UP_AFTER_US: u64 = 1_500_000;
@@ -58,6 +66,8 @@ pub struct FpsGovernor {
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
     last_frame: Option<Time>,
+    /// 60 Hz 下，25 帧的周期不是采集周期的整数倍。只在这一档保留下一次名义开编时间。
+    office_next: Option<Time>,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -86,6 +96,7 @@ impl FpsGovernor {
             strained: 0,
             calm_since: None,
             last_frame: None,
+            office_next: None,
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -96,6 +107,12 @@ impl FpsGovernor {
     #[must_use]
     pub fn fps(&self) -> u32 {
         self.fit_fps.min(self.cpu_fps)
+    }
+
+    /// 若再一次超支就会触发常规降档，先让现有码控收敛，不追加本帧的画质额度。
+    /// 额外一帧宽限不能当成新的码率预算。
+    pub(crate) const fn can_spend_headroom(&self) -> bool {
+        self.strained.saturating_add(1) < DOWN_AFTER
     }
 
     /// 只读诊断，不触发占用检查，也不取走换档事件。
@@ -110,6 +127,10 @@ impl FpsGovernor {
     /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
+        if let (Some(next), Some(previous)) = (self.office_next, self.last_frame) {
+            // 允许 10% 早到，但不能连发或挤掉一拍正常的办公间隔。
+            return now.since(previous) >= 30_000 && now.plus(OFFICE_PERIOD_US / 10) >= next;
+        }
         let interval = 1_000_000 / u64::from(self.fps());
         self.last_frame
             .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
@@ -158,10 +179,24 @@ impl FpsGovernor {
         quality: OutputQuality,
     ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
-        self.last_frame = Some(start);
+        let previous = self.last_frame.replace(start);
         self.on_cpu(now, start, encode_us, hardware);
         self.on_fit(now, size, budget, quality);
+        self.office_next = self.next_office_tick(start, previous);
         self.fps()
+    }
+
+    // 只在有条件加入的内容档内补偿时钟。显式配置的帧率和 CPU 降档仍按原节拍。
+    fn next_office_tick(&self, start: Time, previous: Option<Time>) -> Option<Time> {
+        if self.fps() != OFFICE_STEP || self.max_fps != 60 || self.steps.contains(&OFFICE_STEP) {
+            return None;
+        }
+        // 只允许保留上一拍的取整误差。错过半个周期或更久就重新计时。
+        let continuing = previous
+            .is_some_and(|last| start.since(last) < OFFICE_PERIOD_US + OFFICE_PERIOD_US / 2);
+        let clock = self.office_next.filter(|_| continuing).unwrap_or(start);
+        let earliest = start.plus(OFFICE_PERIOD_US - 1_000_000 / 60);
+        Some(clock.plus(OFFICE_PERIOD_US).max(earliest))
     }
 
     /// CPU 信号：5 秒检查一次（见 [`crate::cpu`]）。
@@ -218,7 +253,8 @@ impl FpsGovernor {
             // consecutive overrun count or delay protection at lower frame rates.
             let grace = from >= 20
                 && !self.at_floor()
-                && matches!(quality, OutputQuality::OfficeSlice(q) if q < QP_QUALITY_SPENT);
+                && matches!(quality, OutputQuality::OfficeSlice(q)
+                    | OutputQuality::OfficeMeasured { qp: q, grace: true } if q < QP_QUALITY_SPENT);
             if grace && self.strained == DOWN_AFTER && self.change.is_none() {
                 self.change = Some(format!(
                     "office_slice_grace fps={from} bytes={size} budget={budget}"
@@ -226,7 +262,19 @@ impl FpsGovernor {
             }
             if self.strained >= DOWN_AFTER + u32::from(grace) {
                 self.strained = 0;
-                self.fit_fps = self.step_from(from, false);
+                let next = self.step_from(from, false);
+                // 保留常规降档时刻。仅对有服务余量的办公硬编内容，先降至 25。
+                // 继续超支时仍会到 20 及以下，CPU 档、弱网保护和发送准入都独立生效。
+                self.fit_fps = if self.max_fps == 60
+                    && self.cpu_fps > from
+                    && from == 30
+                    && next == 20
+                    && matches!(quality, OutputQuality::OfficeMeasured { qp, .. } if qp < QP_QUALITY_SPENT)
+                {
+                    OFFICE_STEP
+                } else {
+                    next
+                };
                 if self.fps() != from {
                     self.change = Some(format!(
                         "帧率 {from} → {}：内容装不进预算（这帧 {size} 字节，预算 {budget}）",
@@ -257,9 +305,13 @@ impl FpsGovernor {
 
     /// 撤回最近一次内容降档。只能恢复相邻的一档，CPU 上限仍独立生效。
     pub(crate) fn recover_burst(&mut self, now: Time, previous: u32) -> bool {
+        let regular = self.step_from(self.fit_fps, true);
+        // 只有真实发生过 25 → 20 降档，才会携带 25 这个 previous 值。
+        let intermediate =
+            self.max_fps == 60 && previous == OFFICE_STEP && self.fit_fps == 20 && regular == 30;
         if self.cpu_fps < previous
             || self.fit_fps >= previous
-            || self.step_from(self.fit_fps, true) != previous
+            || (regular != previous && !intermediate)
             || self.strained != 0
             || self.calm_since.is_none()
         {
@@ -270,6 +322,9 @@ impl FpsGovernor {
             self.fit_fps
         ));
         self.fit_fps = previous;
+        self.office_next = self
+            .last_frame
+            .and_then(|start| self.next_office_tick(start, None));
         self.calm_since = Some(now);
         true
     }
@@ -317,6 +372,139 @@ impl FpsGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn measured() -> OutputQuality {
+        OutputQuality::OfficeMeasured {
+            qp: 29,
+            grace: false,
+        }
+    }
+
+    #[test]
+    fn frame_before_a_budget_downshift_cannot_spend_extra_even_with_grace() {
+        let mut g = FpsGovernor::new(60);
+        let hardware = OutputQuality::OfficeMeasured {
+            qp: 27,
+            grace: true,
+        };
+        for i in 0..DOWN_AFTER {
+            assert_eq!(g.can_spend_headroom(), i + 1 < DOWN_AFTER);
+            g.on_fit(Time(u64::from(i) * 33_333), 2_001, 1_000, hardware);
+        }
+        assert_eq!(g.fps(), 60);
+        assert!(!g.can_spend_headroom());
+        g.on_fit(Time(133_332), 1_000, 1_000, hardware);
+        assert!(g.can_spend_headroom());
+    }
+
+    fn stepped() -> FpsGovernor {
+        let mut g = FpsGovernor::new(60);
+        for (i, expected) in (0u64..).zip([60, 60, 30, 30, 30, 25]) {
+            let fps = g.on_output(Time(i * 40_000), 1_000, true, 201, 100, measured());
+            assert_eq!(fps, expected);
+        }
+        g
+    }
+
+    #[test]
+    fn measured_step_uses_two_and_three_capture_ticks_without_drifting() {
+        let mut g = stepped();
+        let mut count = 0;
+        let mut intervals = std::collections::BTreeSet::new();
+        let mut last = 0;
+        for tick in 1..=600 {
+            let t = Time(200_000 + tick * 16_666);
+            if g.due(t) {
+                intervals.insert(tick - last);
+                last = tick;
+                count += 1;
+                g.on_output(t, 1_000, true, 150, 100, measured());
+            }
+        }
+        assert_eq!(intervals, [2, 3].into_iter().collect());
+        assert_eq!(count, 250);
+    }
+
+    #[test]
+    fn measured_step_restarts_after_a_missed_tick_or_cpu_recovery() {
+        let mut g = stepped();
+        for at in [260_000, 10_260_000] {
+            g.on_output(Time(at), 1_000, true, 150, 100, measured());
+            assert!(!g.due(Time(at + 35_999)));
+            assert!(g.due(Time(at + 36_000)));
+        }
+        g.cpu_fps = 20;
+        g.on_output(Time(10_310_000), 1_000, true, 150, 100, measured());
+        assert_eq!(g.office_next, None);
+        g.cpu_fps = 30;
+        g.on_output(Time(10_360_000), 1_000, true, 150, 100, measured());
+        assert_eq!(g.office_next, Some(Time(10_400_000)));
+    }
+
+    #[test]
+    fn a_second_drop_can_only_recover_one_measured_step() {
+        let mut g = stepped();
+        for i in 1..=3 {
+            g.on_output(
+                Time(200_000 + i * 40_000),
+                1_000,
+                true,
+                201,
+                100,
+                measured(),
+            );
+        }
+        assert_eq!(g.fps(), 20);
+        g.on_output(Time(370_000), 1_000, true, 10, 100, measured());
+        assert!(g.recover_burst(Time(380_000), 25));
+        assert_eq!(g.fps(), 25);
+        assert_eq!(g.office_next, Some(Time(410_000)));
+    }
+
+    #[test]
+    fn measured_step_rebases_after_idle_and_keeps_overload_protection() {
+        let mut g = stepped();
+        g.on_output(Time(500_000), 1_000, true, 201, 100, measured());
+        assert!(!g.due(Time(535_999)));
+        assert!(g.due(Time(536_000)));
+        g.on_output(Time(540_000), 1_000, true, 201, 100, measured());
+        assert_eq!(
+            g.on_output(Time(580_000), 1_000, true, 201, 100, measured()),
+            20
+        );
+        assert!(!g.due(Time(620_000)));
+        assert!(g.due(Time(625_000)));
+    }
+
+    #[test]
+    fn no_intermediate_step_on_cpu_limit_or_spent_quality() {
+        for (cpu, qp) in [(30, 29), (60, QP_QUALITY_SPENT)] {
+            let mut g = FpsGovernor::new(60);
+            g.cpu_fps = cpu;
+            g.fit_fps = 30;
+            for i in 0..3 {
+                g.on_output(
+                    Time(i * 40_000),
+                    1_000,
+                    true,
+                    201,
+                    100,
+                    OutputQuality::OfficeMeasured { qp, grace: false },
+                );
+            }
+            assert_eq!(g.fps(), 20);
+            assert_eq!(g.office_next, None);
+        }
+    }
+
+    #[test]
+    fn returning_to_thirty_immediately_restores_normal_clock() {
+        let mut g = stepped();
+        g.on_output(Time(250_000), 1_000, true, 50, 100, measured());
+        assert!(g.recover_burst(Time(260_000), 30));
+        assert!(g.due(Time(280_000)));
+        assert_eq!(g.office_next, None);
+    }
 
     #[test]
     fn supply_snapshot_keeps_both_limits_and_does_not_consume_events() {

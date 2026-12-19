@@ -1,6 +1,6 @@
 //! 反馈对发送队列的影响。只有仲裁决定撤销和插入顺序，节奏器持有队列和令牌。
 
-use super::{MediaSender, Outgoing, PacketKind};
+use super::{MediaSender, OfficePace, Outgoing, PacketKind};
 use crate::pacer::Pacer;
 use std::collections::BTreeSet;
 
@@ -95,21 +95,56 @@ impl MediaSender {
             self.release(packet);
             false
         });
-        let (bps, limited) = self.dispatch_plan(now, pacer, pacing);
+        let (mut bps, mut decision) = self.dispatch_plan(now, pacer, pacing);
         let resume = self.start_resume(pacer.starting_frame());
         if expired || resume {
+            if let Some(OfficePace::Burst { normal, .. }) = decision {
+                bps = normal;
+                decision = None;
+            }
             pacer.backlog_expired(now, bps);
         }
-        let batch = pacer.dispatch(now, bps);
-        if let Some(id) =
-            limited.filter(|&id| self.capacity.paced_frame != Some(id) && !batch.packets.is_empty())
-        {
-            self.capacity.paced_frame = Some(id);
-            self.event(format!(
-                "office_delivery_pace frame={id} dispatch_bps={bps} flight_bytes={}",
-                self.in_flight()
-            ));
+        let batch = match decision {
+            Some(OfficePace::Burst { frame, .. }) => pacer.dispatch_scoped(now, bps, Some(frame)),
+            _ => pacer.dispatch(now, bps),
+        };
+        if self.office_motion && self.reports && !batch.packets.is_empty() {
+            self.network.begin_dispatch(batch.packets.len());
+        }
+        if let Some(pace) = decision.filter(|_| !batch.packets.is_empty()) {
+            self.record_pace(now, bps, pace);
         }
         batch
+    }
+
+    fn record_pace(&mut self, now: super::Time, bps: u64, pace: OfficePace) {
+        match pace {
+            OfficePace::Limit(id) => {
+                if self.capacity.paced_frame != Some(id) {
+                    self.capacity.paced_frame = Some(id);
+                    self.event(format!(
+                        "office_delivery_pace frame={id} dispatch_bps={bps} flight_bytes={}",
+                        self.in_flight()
+                    ));
+                }
+            }
+            OfficePace::Burst {
+                frame,
+                normal,
+                sample,
+            } => {
+                if self.capacity.burst_frame != Some(frame) {
+                    self.capacity.burst_frame = Some(frame);
+                    self.event(format!(
+                        "office_delivery_burst frame={frame} normal_bps={normal} dispatch_bps={bps} \
+                         sample_frame={} sample_bps={} sample_age_us={} train_packets={} send_us={} \
+                         arrival_us={} train_batches={} queue_us={} flight_bytes={}",
+                        sample.frame, sample.bps, now.since(sample.sent), sample.packets, sample.send_us,
+                        sample.arrival_us, sample.batches, self.last_observation().map_or(0, |o| o.feedback.queue_delay_us),
+                        self.in_flight()
+                    ));
+                }
+            }
+        }
     }
 }

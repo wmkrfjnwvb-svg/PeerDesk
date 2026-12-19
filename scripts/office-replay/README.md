@@ -44,3 +44,61 @@ worlds.json 的三组原分辨率输入参考实测尺寸、基础往返和解�
 [仿真用例与配对结果](../../docs/roadmap/evidence/2026-12-19/office/burst/README.md)包含 7 组真机会话参数、8 组已有对照、6 组扩展网络、1 组延长收尾和 4 组新输入。可以先看表里的分场景指标，只对需要复核的用例重跑。原始日志留在本地。
 
 `run.sh` 另存 `fit-events.csv`。按发送种子、帧号和本端时钟看 `guard` 何时换档，最后一列为 1 表示队列消退后提前恢复。单独重放时可执行 `govern 旧归档目录 新的事件文件.csv > 新的统计文件.csv`。回放采用历史固定帧和真实解码回报，无法还原所有码率过期、判丢通知、路由重置和无画面事件，也不会重新生成改变调度后的码流。实际客户端以 `office_burst_recovered` 和 `office_delivery_pace` 为准。
+
+## 对比运动画面
+
+两套 H.264 闭环仿真都要保留逐帧记录和解码完成记录。参见[原片发送与帧率恢复实验](../../docs/roadmap/evidence/2026-12-19/office/burst/README.md)的归档命令，使用一致的动作、输入画面生成器和链路种子。用 Python 3.10 及以上版本执行，默认接受未压缩的 CSV 和 .csv.gz。第一份归档是 A，第二份是 B。
+
+```sh
+python3 -B scripts/office-replay/motion.py target-history/burst-base target-history/burst-candidate \
+  --display-hz 60 --deadline-ms 100 > target-history/office-motion.csv
+python3 -B -m unittest discover -s scripts/office-replay
+```
+
+两侧场景集合默认必须相同。用 `--names s1 s2` 可以只核对选定名称。脚本检查场景、会话、编解码配置、种子、源变化时间、动作边界和解码对应关系。source_hash 是输入文件摘要，不能证实两套生成器逐像素一致。若更换渲染器，需另核对源图像。离线仿真不能代替真机显示测量。
+
+- 先看 `scope=run`。连续滚动和拖动合并为 motion，连续最大化和最小化合并为 switch。phase 保留单个动作。捕获内容相同时只计第一次显示，静态补清不增加新画面数。
+- `--display-hz 60` 在从零开始的理想 60 Hz 时钟上，每次只保留最近一张完成画面。省略时按仿真的显示时刻统计。两种模式都把同一时刻的多张输出合为最后一张。真实屏幕扫描和系统调度还会增加延迟。
+- `ever` 计入动作结束后才首次显示的源变化，遗漏的画面不进入延迟分位数。`in_segment` 只计在段内显示的源变化。`timely` 还要求从源变化到显示不超过设定时限。100 ms 是测试用参数，可单独调整。间隔包含首尾空档，低频输入或静止时不据此判定卡顿。
+- `win_min`、`win_max` 以及三个区间的占比按段内全部完整一秒滑窗计算。窗口左闭右开，起点按整数微秒枚举等价事件。不到一秒的动作留空。先看 `win_min` 和 `win_lt25_pct`，再看段平均 `timely_fps`、`gap95_ms` 和 `max_gap_ms`。
+- 画质仅按两侧都显示的同源变化配对。`db10` 为亮度 PSNR 第十百分位，越大越好。`edge_mse90` 为强亮度边缘均方误差第九十百分位，越小越好。边缘含文字及其它轮廓。核实 `common` 和 `edge_common` 覆盖量，低覆盖不能推出整体画质。默认只比较双方及时帧，`ever_` 列同时纳入迟到帧。静止精修效果单独查原归档的末幅和恢复时间。
+
+### 刷新相位与未配对的画质
+
+```bash
+python3 -B scripts/office-replay/motion.py 基线归档 候选归档 --display-hz 60 --display-phases 16 > target-history/office-phases.csv
+```
+
+- 一次读取已有归档，无需重新编码。把一帧刷新周期等分，依次把首次刷新移到每一个起点。相位为 `display_phase / display_steps`，零相位与普通 `--display-hz 60` 一致。对每组相位分别合并同次刷新之前完成的帧，再按内容变化去重。取 `scope=run` 的每个场景最小 `win_min`，并保留各场景的最大间隔。相位只是同一次运行的敏感性分析，不能当成多次独立实验。
+- `a_all_`、`b_all_` 表示各自在该段采集、最终显示的新内容，包括未能及时显示、另一侧没有采集或显示的内容。一起看 `db10`、`db50`、`edge_count` 和 `edge_mse90`，防止只采到简单画面的版本占优。两边内容可以不同，单看分布不能判定同一幅画面的画质变化。与同源配对指标相冲突时须回到逐帧记录核查。
+
+### 每次画面变化等在哪里
+
+```bash
+python3 -B scripts/office-replay/response.py 候选归档 --display-hz 60 > target-history/office-response.csv
+```
+
+仅适用于有解码时钟的 H.264 仿真归档。每次源变化一行，追到第一张覆盖该变化的显示帧。相同刷新内只有最后一张会显示。`exact` 表示确实显示了该源状态，`superseded` 表示已合并，直到看到更新状态才结束等待，`missing` 表示归档结束仍未覆盖。不同源变化可能共用同一帧和后半段耗时，不可用行数计算帧率。
+
+`response_us` 等于八段微秒数之和。依次为等到采集、编码、等到首次交网、首次交网到可解码入队、排队、解码、发布和等待屏幕刷新。`transfer_us` 已含原片发送、网络传输、可能的修复、组帧和参考帧等待。`send_span_overlap_us` 为帧记录末次与首次交网之差，单列诊断，不能再相加。诊断仿真时用模型的解码服务时间，排除跑仿真的机器本身的 CPU 墙钟。`decision` 只表示源变化时那一次判断。没有输入事件的档案无法给出从点击到屏幕点亮的完整时间。
+
+每次评审请同时看两种帧数。带 `visible_` 的字段计入在运动段内产生并在段内显示的全部不同源画面，包含超过响应期限的画面。原有 `win_min`、`gap95_ms`、`max_gap_ms` 只计及时画面。两组间隔都包含段首至第一张、最后一张至段尾。两项最长间隔相差很大时，用户可能看到了连续但滞后的画面。仅凭及时帧间隔无法判断屏幕冻结时间。段长不足一秒时，一秒窗口指标留空。
+
+### 从服务器归档单独查办公调度
+
+本轮[同源画质、网络变量和阶段耗时复核](../../docs/roadmap/evidence/2026-12-19/office/delivery/README.md)使用已有基准。接收新服务器归档后，可以只建索引和提取事件，跳过全量回放。已有对应输入的 index.csv 时，直接用同一目录执行最后一行。输出文件需使用新名字。
+
+```bash
+umask 077
+export PEER_REPLAY_INPUT=/path/to/archives
+export PEER_REPLAY_DIR=target-history/office-new
+mkdir -m 700 "$PEER_REPLAY_DIR"
+python3 -B scripts/office-replay/ingest.py
+python3 -B scripts/office-replay/office_events.py "$PEER_REPLAY_INPUT" "$PEER_REPLAY_DIR" "$PEER_REPLAY_DIR/office.csv"
+```
+
+该表读服务器归档内已去重的端侧文本日志，只输出索引号、行号、相对日期时间差和六类事件的固定数值字段。elapsed_ms 相对于该文件首条时间可读的相应事件，调度决定可能在每秒汇总时才写入。不要以日志行的时间差计算帧间隔。需要更精确的时间时查看该端会话记录中的决定与逐帧时间。文字和会话记录包含的同一事件只算一次。
+
+- 用 log、frame 和相邻的记录对齐 office_motion_step、office_delivery_pace 和 office_delivery_burst。只有初次选择短时加速才记该帧的 burst。用反馈年龄、在途、交付样本、解码队列、网络队列一起解释结果。静态画面帧率低很正常。
+- 硬编调整请求 office_startup_qp、office_delayed_change 的 frame 对应 office_hw_output 的 input_frame，用 input_at_us 复核。后端按提交顺序返回，设备如静默丢弃任务则可能错位。尚未出现输出时不能认为请求生效。布尔值以 0 和 1 表示。None、缺测或不适用的字段留空，incomplete 表示有缺项、解析不了或字段重复。
+- 旧版本没有这些事件时只有表头。服务器普通运行日志、未授权上传的设备、超出留存窗口的文件均可能缺数据。工具不会开启任何日志开关，不输出地址、设备标识或自由文本。索引及所有导出仍只留本地。

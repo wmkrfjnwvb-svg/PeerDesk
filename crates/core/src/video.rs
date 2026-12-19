@@ -227,6 +227,13 @@ pub trait VideoEncoder: Send {
     /// 只约束估算目标，实际大小由编码器和图像内容决定。
     fn set_burst_limit(&mut self, _bytes: Option<usize>) {}
 
+    /// 单次变化帧可用于减轻启动期过度量化的短时交付证据。
+    /// 仅供能控制逐帧 QP 的编码器使用，不替换常规预算，None 撤销上次证据。
+    fn set_change_headroom(&mut self, _bytes: Option<u64>) {}
+
+    /// 多次变化合并到本帧时的最大源间隔。每次开编重新提供，无证据时为 None。
+    fn set_change_gap(&mut self, _gap_us: Option<u64>) {}
+
     /// 此任务的交网试算。传入 None 时清除上次任务的预算。
     fn set_service_budget(&mut self, _budget: Option<crate::media::ServiceBudget>) {}
 

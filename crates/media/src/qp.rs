@@ -304,6 +304,19 @@ fn rescale(bytes: u64, from: u8, to: u8) -> u64 {
     b
 }
 
+/// 先按常规预算试算。在启动期持续变化时，只用实测的临时余量减少极粗的
+/// 量化。QP 42 是试验上限（比宽带稳态高 12 级），预算不足时优先守住时限。
+/// 这是上一帧模型的预测，不是硬编码输出大小的保证。
+pub(crate) fn startup_change(q: u8, target: u64, available: u64) -> u8 {
+    const STARTUP_MAX: u8 = WIDE_MAX_QP + 12;
+    if q <= STARTUP_MAX || target == 0 || target >= available {
+        return q;
+    }
+    (STARTUP_MAX..q)
+        .find(|&finer| rescale(target, q, finer) <= available)
+        .unwrap_or(q)
+}
+
 /// 同一次试算的中间值。只保留标量，不带图像、抽样点或 QP 表。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Choice {
@@ -483,6 +496,19 @@ impl QpControl {
     #[must_use]
     pub fn allows(&self, q: u8) -> bool {
         self.cap.is_none_or(|c| q <= c)
+    }
+
+    /// 上次开编隔得久，但采集仍在连续变化。历史字节仍能表明超支方向，
+    /// 不足以预测合并后这一帧的大小，所以只试探一级，不能突破任何 QP 上限。
+    pub(crate) fn delayed_change(&self, planned: u8, budget: u64) -> Option<(u8, u64)> {
+        let Previous::Change { bytes, qp, .. } = self.previous else {
+            return None;
+        };
+        if !self.stopped || planned != qp || budget == 0 || bytes <= budget {
+            return None;
+        }
+        let next = self.capped(Kind::Change, qp.saturating_add(1).min(self.max_qp));
+        (next > planned).then_some((next, bytes))
     }
 
     /// 按上限夹一下（补清晰的帧不夹）。
