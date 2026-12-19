@@ -686,6 +686,31 @@ pub async fn drive_with(
     result
 }
 
+/// 节点缓存只供下次拨号使用。优先推进当前会话，并行刷新一次。
+/// 会话结束、切路或取消时，未完成的查询随会话释放，不留后台任务。
+async fn with_node_refresh<T>(
+    session: impl std::future::Future<Output = T>,
+    node: &Node,
+    target: &ViewTarget,
+    data_dir: &Path,
+) -> T {
+    let ViewTarget::Device { server, .. } = target else {
+        return session.await;
+    };
+    tokio::pin!(session);
+    let refresh = tokio::select! {
+        biased;
+        result = &mut session => return result,
+        nodes = fetch_nodes(node, server) => nodes,
+    };
+    if let Ok(nodes) = refresh {
+        if !nodes.is_empty() {
+            let _ = save_nodes(data_dir, &nodes);
+        }
+    }
+    session.await
+}
+
 /// 连一次并跑一次会话。
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn one_session(
@@ -746,12 +771,6 @@ async fn one_session(
                 device: *device,
                 account: account.clone(),
             });
-            // 顺便更新集群节点缓存，下次这个服务器崩了还能换别的节点。
-            if let Ok(nodes) = fetch_nodes(node, server).await {
-                if !nodes.is_empty() {
-                    let _ = save_nodes(data_dir, &nodes);
-                }
-            }
             let rtt = dialed.rtt_us.map_or_else(String::new, |us| {
                 format!(
                     " {:.1} ms",
@@ -870,7 +889,7 @@ async fn one_session(
         // 旧连接随会话一起放开；被控端看到同一个控制端的新连接就结束旧会话（见 host_main）
         dialed = upgrade => Ok(Outcome::Moved(Box::new(dialed), PreviousReason::Upgraded)),
         dialed = switch => Ok(Outcome::Moved(Box::new(dialed), PreviousReason::Switched)),
-        report = session => report.map(|(end, video_bytes)| {
+        report = with_node_refresh(session, node, target, data_dir) => report.map(|(end, video_bytes)| {
             state.meter.video(video_bytes);
             if network_lost(&end) {
                 Outcome::Lost(end)
@@ -1094,3 +1113,6 @@ mod tests {
         assert!(bind_for(&v4).is_ipv4() && bind_for(&v6).is_ipv6());
     }
 }
+
+#[cfg(test)]
+mod node_refresh_tests;
