@@ -21,6 +21,8 @@ pub enum Action {
     Dragging,
     /// 切换窗口：第一帧把一个新窗口切到最前面（大面积突变），之后不动。
     Switching,
+    /// 把 Switching 打开的前景窗口连续缩到桌面下边缘。用一个阶段的源帧完成。
+    Minimizing,
     /// 播放视频：视频区域每帧都变。
     Video,
     /// 小动静：鼠标指针每帧移一点（光标、悬停效果、时钟这类），每帧只变一小块。
@@ -30,7 +32,7 @@ pub enum Action {
 
 impl Action {
     /// 全部操作，（名字，值），世界文件读写用。
-    pub const ALL: [(&'static str, Action); 7] = [
+    pub const ALL: [(&'static str, Action); 8] = [
         ("idle", Action::Idle),
         ("typing", Action::Typing),
         ("scrolling", Action::Scrolling),
@@ -38,6 +40,7 @@ impl Action {
         ("switching", Action::Switching),
         ("video", Action::Video),
         ("pointer", Action::Pointer),
+        ("minimizing", Action::Minimizing),
     ];
 
     /// 名字，用于报告。
@@ -51,6 +54,7 @@ impl Action {
             Action::Switching => "switching",
             Action::Video => "video",
             Action::Pointer => "pointer",
+            Action::Minimizing => "minimizing",
         }
     }
 }
@@ -189,6 +193,8 @@ struct Window {
     doc: Canvas,
     scroll: u32,
     visible: bool,
+    /// 只改变显示位置和采样比例，始终从原窗口读像素。
+    shrinking: Option<(u32, Rect)>,
 }
 
 const TITLE_H: u32 = 24;
@@ -216,16 +222,61 @@ impl Window {
             doc,
             scroll: 0,
             visible: true,
+            shrinking: None,
         }
+    }
+
+    fn bounds(&self, size: (u16, u16)) -> Option<Rect> {
+        if !self.visible {
+            return None;
+        }
+        self.shrinking
+            .map(|(_, rect)| rect)
+            .or_else(|| Rect::clip(self.x, self.y, self.w, self.h, size))
+    }
+
+    /// 以整数 smoothstep 靠向屏幕下沿。固定步数让不同机器生成相同的源帧。
+    fn minimize(&mut self, size: (u16, u16), frames: u32) -> Option<Rect> {
+        let old = self.bounds(size)?;
+        let step = self.shrinking.map_or(1, |(n, _)| n + 1);
+        if step >= frames {
+            self.visible = false;
+            self.shrinking = None;
+            return Some(old);
+        }
+        let (i, total) = (u128::from(step), u128::from(frames));
+        let remaining = total.pow(3) - i * i * (3 * total - 2 * i);
+        let scale = |n: u32| u32::try_from(u128::from(n) * remaining / total.pow(3)).unwrap_or(n);
+        let w = scale(self.w).max(1);
+        let h = scale(self.h).max(1);
+        let x = self.x + i32::try_from((self.w - w) / 2).ok()?;
+        let bottom = i32::from(size.1);
+        let y = bottom - i32::try_from(scale(u32::try_from(bottom - self.y).ok()?)).ok()?;
+        let rect = Rect::clip(x, y.min(bottom - 1), w, h, size)?;
+        self.shrinking = Some((step, rect));
+        Some(old.hull(rect))
     }
 
     /// 窗口在 (px, py) 处的颜色；不在窗口内时返回 `None`。
     fn pixel(&self, px: i32, py: i32) -> Option<u32> {
-        let (dx, dy) = (px - self.x, py - self.y);
-        let (dx, dy) = (u32::try_from(dx).ok()?, u32::try_from(dy).ok()?);
-        if !self.visible || dx >= self.w || dy >= self.h {
+        if !self.visible {
             return None;
         }
+        let (dx, dy) = if let Some((_, r)) = self.shrinking {
+            let x = u32::try_from(px - i32::from(r.x)).ok()?;
+            let y = u32::try_from(py - i32::from(r.y)).ok()?;
+            if x >= u32::from(r.w) || y >= u32::from(r.h) {
+                return None;
+            }
+            (x * self.w / u32::from(r.w), y * self.h / u32::from(r.h))
+        } else {
+            let x = u32::try_from(px - self.x).ok()?;
+            let y = u32::try_from(py - self.y).ok()?;
+            if x >= self.w || y >= self.h {
+                return None;
+            }
+            (x, y)
+        };
         if dy < TITLE_H {
             // 标题栏：带一点竖向渐变，右边三个按钮
             let shade = self.title.saturating_sub(dy * 0x0001_0101);
@@ -468,8 +519,8 @@ impl RealisticDesktop {
         self.windows
             .iter()
             .enumerate()
-            .filter(|(i, w)| *i > below && w.visible)
-            .filter_map(|(_, w)| Rect::clip(w.x, w.y, w.w, w.h, size))
+            .filter(|(i, _)| *i > below)
+            .filter_map(|(_, w)| w.bounds(size))
             .collect()
     }
 
@@ -572,12 +623,17 @@ impl RealisticDesktop {
         self.step(Action::Video)
     }
 
-    /// 走一帧。返回画面是否变了；这一步画了哪里、搬了哪里见 [`Self::changes`]。
+    /// 走一帧（单步缩窗固定 24 步）。返回画面是否变了；这一步画了哪里、搬了哪里见 [`Self::changes`]。
     pub fn step(&mut self, action: Action) -> Result<bool, Error> {
+        self.step_phase(crate::Phase { action, frames: 24 })
+    }
+
+    /// 缩窗按阶段长度取样，30 帧和 60 帧实验可保持动画时长、轨迹相同。
+    pub(crate) fn step_phase(&mut self, phase: crate::Phase) -> Result<bool, Error> {
         self.frame = self.frame.wrapping_add(1);
         let size = self.size();
         let mut ch = Changes::empty(size);
-        let changed = match action {
+        let changed = match phase.action {
             Action::Idle => false,
             Action::Typing => {
                 if self.frame.is_multiple_of(3) {
@@ -654,7 +710,9 @@ impl RealisticDesktop {
             Action::Switching => {
                 // 第一次切换：把弹出的窗口放到最前面；之后保持不动。
                 match self.windows.get_mut(POPUP) {
-                    Some(popup) if !popup.visible => {
+                    Some(popup) if !popup.visible || popup.shrinking.is_some() => {
+                        ch.dirty
+                            .extend(popup.shrinking.take().map(|(_, rect)| rect));
                         popup.visible = true;
                         ch.dirty
                             .extend(Rect::clip(popup.x, popup.y, popup.w, popup.h, size));
@@ -662,6 +720,14 @@ impl RealisticDesktop {
                     }
                     Some(_) | None => false,
                 }
+            }
+            Action::Minimizing => {
+                ch.dirty.extend(
+                    self.windows
+                        .get_mut(POPUP)
+                        .and_then(|w| w.minimize(size, phase.frames)),
+                );
+                !ch.dirty.is_empty()
             }
             Action::Video => {
                 self.render_video();
@@ -746,7 +812,11 @@ mod tests {
                 Action::Idle => assert!(changed == 0 && !differs),
                 Action::Typing => assert!(changed == 2 && differs, "每 3 帧一个字"),
                 Action::Switching => assert!(changed == 1 && differs, "只在第一帧突变"),
-                Action::Scrolling | Action::Dragging | Action::Video | Action::Pointer => {
+                Action::Scrolling
+                | Action::Dragging
+                | Action::Video
+                | Action::Pointer
+                | Action::Minimizing => {
                     assert!(changed == 6 && differs);
                 }
             }
@@ -756,6 +826,49 @@ mod tests {
         // 来回拖：方向会反过来
         for _ in 0..200 {
             d.step(Action::Dragging).unwrap();
+        }
+    }
+
+    #[test]
+    fn minimizing_shrinks_visible_popup_and_restores_the_underlying_desktop() {
+        let action = Action::ALL
+            .into_iter()
+            .find(|(name, _)| *name == "minimizing")
+            .expect("world files should accept a continuous minimizing action")
+            .1;
+        let mut desktop = RealisticDesktop::new(640, 360, 3).unwrap();
+        let background = desktop.screen().clone();
+        assert!(!desktop.step(action).unwrap());
+        for _ in 0..2 {
+            assert!(desktop.step(Action::Switching).unwrap());
+            let mut previous = desktop.screen().clone();
+            for _ in 0..24 {
+                assert!(desktop.step(action).unwrap());
+                let (_, changed) =
+                    check_regions(&previous, desktop.screen(), desktop.changes(), "minimizing");
+                assert!(changed > 0);
+                assert!(desktop.changes().moves.is_empty());
+                previous = desktop.screen().clone();
+            }
+            assert_eq!(desktop.screen(), &background);
+            assert!(!desktop.step(action).unwrap());
+        }
+    }
+
+    #[test]
+    fn minimizing_at_thirty_samples_every_second_sixty_hz_picture() {
+        let mut slow = RealisticDesktop::new(640, 360, 11).unwrap();
+        slow.step(Action::Switching).unwrap();
+        let mut fast = slow.clone();
+        for _ in 0..12 {
+            fast.step(Action::Minimizing).unwrap();
+            fast.step(Action::Minimizing).unwrap();
+            slow.step_phase(crate::Phase {
+                action: Action::Minimizing,
+                frames: 12,
+            })
+            .unwrap();
+            assert!(fast.screen() == slow.screen());
         }
     }
 
@@ -864,6 +977,10 @@ mod tests {
                 (Action::Dragging, 120),
                 (Action::Video, 3),
                 (Action::Pointer, 10),
+                (Action::Minimizing, 15),
+                (Action::Dragging, 4),
+                (Action::Switching, 1),
+                (Action::Minimizing, 24),
             ];
             let log = walk(&mut d, &script);
             // 每种操作都有实际变化的帧

@@ -688,7 +688,7 @@ impl<'a> Pair<'a> {
         let rendering = self.profile.start();
         let moved = match video {
             Some(frame) => self.stage.video_at(frame)?,
-            None => self.stage.step(phase.action)?,
+            None => self.stage.step(phase)?,
         };
         self.profile.stop(Part::Render, rendering);
         if let Some(trace) = &mut self.quality {

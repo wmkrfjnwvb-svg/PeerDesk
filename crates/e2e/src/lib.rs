@@ -1144,8 +1144,8 @@ impl CapturedInput {
 /// 合成桌面、真编码、真解码、比亮度信噪比）；全模型仿真（L0，见 `docs/research/Q-redesign/a1-plan.md`）
 /// 以后实现同一个接口，用内容描述代替像素。
 trait Stage {
-    /// 被控端的画面按 `action` 走一拍；返回画面变没变。
-    fn step(&mut self, action: Action) -> Result<bool, Error>;
+    /// 被控端的画面按当前阶段走一拍；返回画面变没变。
+    fn step(&mut self, phase: Phase) -> Result<bool, Error>;
 
     fn video_at(&mut self, _frame: u32) -> Result<bool, Error> {
         Err(Error::InvalidArgument("高刷实验需要真实像素"))
@@ -1252,8 +1252,8 @@ impl Stage for PixelStage {
         Ok(())
     }
 
-    fn step(&mut self, action: Action) -> Result<bool, Error> {
-        let moved = self.desk.step(action)?;
+    fn step(&mut self, phase: Phase) -> Result<bool, Error> {
+        let moved = self.desk.step_phase(phase)?;
         if moved {
             self.current = None;
         }
@@ -1356,8 +1356,8 @@ impl Stage for DescribedStage {
         Ok(CapturedInput::Pixels(Arc::new(self.desk.screen().clone())))
     }
 
-    fn step(&mut self, action: Action) -> Result<bool, Error> {
-        let moved = self.desk.step(action)?;
+    fn step(&mut self, phase: Phase) -> Result<bool, Error> {
+        let moved = self.desk.step_phase(phase)?;
         if moved {
             self.version = self.version.saturating_add(1);
             self.tag.store(self.version, Ordering::Relaxed);
@@ -1453,8 +1453,8 @@ impl Stage for TimelineStage {
             .ok_or(Error::InvalidArgument("还没走第一拍就要编码"))
     }
 
-    /// 时间线是按场景的阶段导出的，这里只管往前走一拍（`_action` 已经体现在时间线里）。
-    fn step(&mut self, _action: Action) -> Result<bool, Error> {
+    /// 时间线是按场景的阶段导出的，这里只管往前走一拍（`_phase` 已经体现在时间线里）。
+    fn step(&mut self, _phase: Phase) -> Result<bool, Error> {
         let (moved, content) = self
             .timeline
             .tick(self.next)

@@ -50,7 +50,7 @@ impl Timeline {
         let mut ticks: Vec<Tick> = Vec::new();
         for phase in phases {
             for _ in 0..phase.frames {
-                let moved = desk.step(phase.action)?;
+                let moved = desk.step_phase(*phase)?;
                 if moved {
                     version = version.saturating_add(1);
                 }
