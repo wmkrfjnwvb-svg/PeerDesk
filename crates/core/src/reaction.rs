@@ -215,8 +215,8 @@ struct HostWindow {
 #[derive(Debug, Default)]
 pub struct HostStamper {
     inputs: u32,
-    /// 还没有被哪次画面变化带上的输入里，最早那个的注入时间。
-    uncovered_since: Option<Time>,
+    /// 尚未带来画面变化的输入。与控制端使用相同的数量和时间上限。
+    uncovered: VecDeque<Time>,
     pending: Option<Pending>,
     flying: Option<Flying>,
     /// 最近一条戳和还要重复的次数。
@@ -234,15 +234,21 @@ impl HostStamper {
     /// 注入了算“操作”的输入（见 [`counts`]）；`next_expected` 是接收端下一个期望的序号（之前的都注入了）。
     pub fn injected(&mut self, now: Time, next_expected: u32) {
         self.inputs = next_expected;
-        if self.uncovered_since.is_none() {
-            self.uncovered_since = Some(now);
+        if self.uncovered.len() >= MAX_INPUTS {
+            self.uncovered.pop_front();
         }
+        self.uncovered.push_back(now);
     }
 
     /// 这一轮取到的画面和上一幅不一样。`busy` 是这时候编码器在干什么。
     /// 之前没有注入过新输入时什么也不做（这次变化和操作无关）。
     pub fn changed(&mut self, now: Time, busy: Busy) {
-        let Some(since) = self.uncovered_since.take() else {
+        // 共享这次变化的输入全部出队。静止时过期的输入不能拉长下一次点击的采集时间。
+        let Some(since) = self
+            .uncovered
+            .drain(..)
+            .find(|at| now.since(*at) <= REACTION_LIMIT_US)
+        else {
             return;
         };
         match self.pending.as_mut() {
@@ -376,7 +382,7 @@ pub struct ReactionTracker {
     inputs: VecDeque<(u32, Time)>,
     stamps: VecDeque<FrameStamp>,
     shown: VecDeque<Shown>,
-    /// 挤掉的操作（等画面的太多）；下次 [`Self::expire`] 一起报告。
+    /// 被挤掉或匹配时已经超时的操作，下次 [`Self::expire`] 一起报告。
     dropped: u32,
 }
 
@@ -459,9 +465,15 @@ impl ReactionTracker {
             let Some((stamp, frame)) = hit else {
                 return true;
             };
+            // 统计定时器可能还没清理。以画面交付时刻判断，不惩罚晚到的戳。
+            let total_us = frame.shown.since(*at);
+            if total_us > REACTION_LIMIT_US {
+                self.dropped = self.dropped.saturating_add(1);
+                return false;
+            }
             done.push(Reaction {
                 seq: *seq,
-                total_us: frame.shown.since(*at),
+                total_us,
                 to_first_packet_us: frame.first_packet.since(*at),
                 to_decoded_us: frame.decoded.since(frame.first_packet),
                 to_shown_us: frame.shown.since(frame.decoded),
@@ -637,6 +649,48 @@ mod tests {
         assert!(!includes(u32::MAX, 2));
         assert!(not_before(7, 7) && not_before(8, 7) && !not_before(6, 7));
         assert!(not_before(1, u32::MAX) && !not_before(u32::MAX, 1));
+    }
+
+    #[test]
+    fn expired_idle_input_cannot_age_the_next_click() {
+        let mut h = HostStamper::new();
+        h.injected(t(0), 1);
+        h.injected(t(3500), 2);
+        h.changed(t(3510), Busy::Idle);
+        h.dispatched(t(3511), 2);
+        let stamp = h.encoded(t(3520), 2).unwrap();
+        assert_eq!((stamp.inputs, stamp.inject_to_change_us), (2, 10_000));
+    }
+
+    #[test]
+    fn shared_frame_keeps_the_oldest_still_pending_input() {
+        let mut h = HostStamper::new();
+        for i in 0..=u32::try_from(MAX_INPUTS).unwrap() {
+            h.injected(t(u64::from(i)), i + 1);
+        }
+        h.changed(t(2001), Busy::Idle);
+        h.dispatched(t(2002), 1);
+        assert_eq!(
+            h.encoded(t(2003), 1).unwrap().inject_to_change_us,
+            2_000_000
+        );
+    }
+
+    #[test]
+    fn late_picture_does_not_turn_a_timeout_into_a_success_between_ticks() {
+        let mut c = ReactionTracker::new();
+        c.sent(t(0), 0);
+        c.sent(t(1900), 1);
+        c.stamp(FrameStamp {
+            frame_id: 1,
+            inputs: 2,
+            ..FrameStamp::default()
+        });
+        let done = c.shown(frame(1, 1950, 1999, 2001));
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].seq, done[0].total_us), (1, 101_000));
+        assert_eq!(c.expire(t(3000)), 1);
+        assert_eq!(c.expire(t(4000)), 0);
     }
 
     /// 被控端：画面没变的帧不带新输入；第一帧带上输入的帧编完时出戳，之后重复两帧。
