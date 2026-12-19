@@ -1193,7 +1193,7 @@ pub struct H264Encoder {
     hw_retry_after: std::time::Duration,
     /// 硬件编码器丢过帧之后学到的码率下限（这个尺寸下低于它放不下一帧；0：还没丢过）。
     hw_floor: u64,
-    /// 上一次交给硬件编码器的码率。
+    /// 最近一次硬件任务的基础码率（不含临时补清晰加成）。
     hw_last_bps: u64,
     hw_open: HardwareOpener,
     /// 硬件编码器的输入（NV12），每帧复用。
@@ -1218,10 +1218,8 @@ pub struct H264Encoder {
     resize_reason: Option<&'static str>,
     /// 这一次编码各步骤的耗时（见 [`EncodeTiming`]）。
     timing: EncodeTiming,
-    /// 交给硬件编码器、还没取回的帧：每帧是否要求了关键帧（按顺序；异步编码器会攒帧）。
-    hw_sent: std::collections::VecDeque<bool>,
-    /// 和 `hw_sent` 一一对应：逐帧给 QP 的编码器，这一帧的种类和要的 QP（编码器自己管码控时为 `None`）。
-    hw_sent_qp: std::collections::VecDeque<Option<(qp::Kind, u8)>>,
+    /// 只记录硬件已接收的输入。异步回调按提交顺序返回，可能滞后多个任务。
+    hw_sent: std::collections::VecDeque<HwSubmission>,
     /// 刚取回的这一帧交的时候要的 QP（交给 `finish`）。
     hw_out_qp: Option<(qp::Kind, u8)>,
     /// `finish` 正在处理的这一帧是硬件编码器按自己的码控编的。
@@ -1270,6 +1268,14 @@ pub struct H264Encoder {
     link_bps: Option<u64>,
     /// 估计画面变了多少（变化面积，见 [`content`]）。
     area: content::AreaSampler,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HwSubmission {
+    force_key: bool,
+    plan: Option<(qp::Kind, u8)>,
+    /// 提交时的基础码率。临时补清晰的加成不能变成永久下限。
+    base_bps: u64,
 }
 
 /// 硬件编码这一步的结果。
@@ -1353,7 +1359,6 @@ impl H264Encoder {
             resize_reason: None,
             timing: EncodeTiming::default(),
             hw_sent: std::collections::VecDeque::new(),
-            hw_sent_qp: std::collections::VecDeque::new(),
             hw_out_qp: None,
             hw_out_was_own_rc: false,
             hw_qp_miss: 0,
@@ -1461,7 +1466,6 @@ impl H264Encoder {
         self.hw = None;
         self.hw_off = true;
         self.hw_sent.clear();
-        self.hw_sent_qp.clear();
         self.force_key = true;
         self.key_reason = "硬件编码出错，改用软件编码";
     }
@@ -1509,22 +1513,20 @@ impl H264Encoder {
                 return Hw::Off;
             }
         }
-        let asked = self.hw_sent.pop_front().unwrap_or(true);
-        self.hw_out_qp = self.hw_sent_qp.pop_front().flatten();
-        // 编码器把这一帧丢了（码控放不下）：告诉发送端，这是预算不够，不是没东西要发；
-        // 同时把给它的码率下限翻倍——丢帧必须有出口，不能一直丢下去（每丢一次翻一倍，几帧之内一定放得下）
+        let submitted = self.hw_sent.pop_front();
+        let asked = submitted.is_none_or(|s| s.force_key);
+        self.hw_out_qp = submitted.and_then(|s| s.plan);
+        // 同一档位已经排队的多个空帧只算一次失败。新档也实际丢帧才能再翻倍。
         self.timing.dropped = data.is_empty();
-        if data.is_empty() && self.hw_last_bps > 0 {
-            let raised = self
-                .hw_floor
-                .max(self.hw_last_bps)
-                .saturating_mul(2)
-                .min(self.max_bps);
-            if raised > self.hw_floor {
+        if let Some(s) = submitted.filter(|_| data.is_empty()) {
+            let raised = s.base_bps.saturating_mul(2).min(self.max_bps);
+            if s.base_bps >= self.hw_floor && raised > self.hw_floor {
                 log::info!(
-                    "视频编码：硬件编码器在 {} kbps 下把帧丢了（码控放不下一帧），给它的码率下限抬到 {} kbps",
+                    "视频编码：硬件编码器在 {} kbps 下把帧丢了（码控放不下一帧），给它的码率下限抬到 {} kbps，最新任务 {} kbps，仍待取回 {} 帧",
+                    s.base_bps / 1000,
+                    raised / 1000,
                     self.hw_last_bps / 1000,
-                    raised / 1000
+                    self.hw_sent.len()
                 );
                 self.hw_floor = raised;
             }
@@ -1551,7 +1553,6 @@ impl H264Encoder {
             self.hw = None;
             self.hw_off = true;
             self.hw_sent.clear();
-            self.hw_sent_qp.clear();
             self.force_key = true;
             self.key_reason = "硬件编码器每帧都是关键帧，改用软件编码";
         }
@@ -1575,15 +1576,13 @@ impl H264Encoder {
             }
         }
         let size = (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0));
-        // 码率不能低到放不下一帧（见 HW_FRAME_FLOOR_PIXELS_PER_BYTE）
-        let bps = self.hw_bps(bps, w, h);
         let reopen = self.hw.as_ref().is_none_or(|e| e.size() != size);
         if reopen {
             self.hw = None;
             self.hw_sent.clear();
-            self.hw_sent_qp.clear();
             // 学到的下限是这个尺寸的，换了尺寸重新学
             self.hw_floor = 0;
+            let bps = self.hw_bps(bps, w, h);
             match (self.hw_open)(size.0, size.1, self.fps, bps) {
                 Ok(e) => {
                     log::info!("视频编码：硬件 {}（{}×{}）", e.name(), size.0, size.1);
@@ -1640,8 +1639,11 @@ impl H264Encoder {
                     // 编码器没收这一帧：不会有它的输出；关键帧要求留到下一帧
                     self.force_key = force_key;
                 } else {
-                    self.hw_sent.push_back(force_key);
-                    self.hw_sent_qp.push_back(plan);
+                    self.hw_sent.push_back(HwSubmission {
+                        force_key,
+                        plan,
+                        base_bps: self.hw_last_bps,
+                    });
                     // 要求已经交给编码器了：不再对后面的帧重复要求
                     self.force_key = false;
                 }
@@ -2394,7 +2396,6 @@ impl H264Encoder {
             }
             self.hw = None;
             self.hw_sent.clear();
-            self.hw_sent_qp.clear();
             self.hw_qp_miss = 0;
             self.soft_converged = None;
             self.key_reason = "硬件编码器不认逐帧 QP，改回它自己的码控";
@@ -2423,7 +2424,6 @@ impl H264Encoder {
         );
         self.hw = None;
         self.hw_sent.clear();
-        self.hw_sent_qp.clear();
         self.key_reason = "硬件编码器不跟码率，按现在的码率重开";
     }
 
@@ -4387,6 +4387,43 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(next(&mut enc, &mut dec), (false, false));
         }
+    }
+
+    #[test]
+    fn changing_size_opens_hardware_without_the_previous_sizes_floor() {
+        let mut enc = H264Encoder::new(60).with_hardware(fake_ok);
+        assert_eq!(enc.hardware_ready(2880, 1800, 700_000), Some(true));
+        enc.hw_floor = 30_000_000;
+        assert_eq!(enc.hardware_ready(2880, 1800, 700_000), Some(false));
+        assert_eq!(enc.hw_bps(700_000, 2880, 1800), 30_000_000);
+        assert_eq!(enc.hardware_ready(1728, 1080, 700_000), Some(true));
+        assert_eq!(enc.hw_open_bps, 700_000);
+        assert_eq!(enc.hw_floor, 0);
+    }
+
+    #[test]
+    fn delayed_hardware_drops_only_raise_the_floor_for_the_rate_actually_tried() {
+        let mut enc = H264Encoder::new(60);
+        let rate = hw_floor_bps(2880, 1800);
+        enc.hw_last_bps = rate;
+        for _ in 0..3 {
+            assert!(matches!(
+                enc.hardware_result(false, false, None, Ok(None)),
+                Hw::Pending
+            ));
+        }
+        // 第一份报告返回时，正在提交的画面已经换了预算。其余两份由 poll 取回。
+        enc.hw_last_bps = 4 * rate;
+        let _ = enc.hardware_result(false, false, None, Ok(Some((Vec::new(), false))));
+        assert_eq!(enc.hw_floor, 2 * rate);
+        for _ in 0..2 {
+            let _ = enc.hardware_output(Vec::new(), false, false);
+            assert_eq!(enc.hw_floor, 2 * rate);
+        }
+        // 真正试过四倍仍丢帧，才允许继续上调。
+        let _ = enc.hardware_output(Vec::new(), false, false);
+        assert_eq!(enc.hw_floor, 8 * rate);
+        assert!(enc.hw_sent.is_empty());
     }
 
     /// 回归（2026-11-27 Mac 日志，`P-fps-bitrate.md` M2）：码率低到硬件编码器的码控放不下一帧时，它把帧整个丢掉；
