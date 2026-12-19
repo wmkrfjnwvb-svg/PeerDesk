@@ -1584,6 +1584,19 @@ impl MediaSender {
         }
     }
 
+    /// 显卡交来的首幅 NV12 已经定了尺寸，编码器直接用它。让首帧预算、关键帧
+    /// 像素计数和下一次采集使用同一比例，避免原尺寸 → 半尺寸 → 原尺寸。
+    /// 只在第一次设置采集目标时调用；后续仍由链路和持续超预算决定是否缩放。
+    pub fn align_first_capture(&mut self, frame: &Frame, native: Option<(u16, u16)>) {
+        if matches!(frame, Frame::Gpu(_))
+            && native.map(crate::scale::even_size) == Some(frame.size())
+            && self.codec == Codec::H264
+            && self.last_frame == 0
+        {
+            self.scale.start_native();
+        }
+    }
+
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
     #[must_use]
     pub fn encode_size(&self, native: (u16, u16)) -> (u16, u16) {
@@ -3807,6 +3820,47 @@ mod tests {
         tx.set_view(Some((0, 0)));
         assert!(tx.wants_frame(), "原始大小：不限");
         assert_eq!(tx.start_frame(Time(1), 10_000).view, None);
+    }
+
+    #[test]
+    fn native_gpu_start_does_not_request_a_half_size_second_capture() {
+        use crate::frame::{Nv12, TestGpuFrame};
+        let size = (2240, 1400);
+        let gpu = Frame::Gpu(Arc::new(TestGpuFrame::new(
+            Nv12::new(size.0, size.1, vec![0; 2240 * 1400 * 3 / 2]).unwrap(),
+        )));
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.screen_changed(Time::ZERO);
+        tx.align_first_capture(&gpu, Some(size));
+        assert_eq!(tx.encode_size(size), size);
+        let job = tx.start_frame(Time::ZERO, 42_000);
+        assert_eq!(job.scale_permille, crate::scale::FULL_PERMILLE);
+        tx.finish_frame(
+            Time(298_000),
+            &job,
+            Some(ownership_key_payload(24_000, size)),
+            false,
+        )
+        .unwrap();
+        tx.align_first_capture(&gpu, Some(size));
+        assert_eq!(tx.encode_size(size), size);
+        assert!(tx.scale.down(Time(3_000_000)));
+        tx.align_first_capture(&gpu, Some(size));
+        assert_eq!(tx.encode_size(size), (1120, 700));
+    }
+
+    #[test]
+    fn startup_keeps_the_conservative_scale_without_native_gpu_pixels() {
+        use crate::frame::{Nv12, TestGpuFrame};
+        let gpu = Frame::Gpu(Arc::new(TestGpuFrame::new(
+            Nv12::new(64, 32, vec![0; 3072]).unwrap(),
+        )));
+        let rgb = Frame::rgb(Screen::new(128, 64, 0));
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.align_first_capture(&gpu, None);
+        tx.align_first_capture(&gpu, Some((128, 64)));
+        tx.align_first_capture(&rgb, Some((128, 64)));
+        assert_eq!(tx.encode_size((128, 64)), (64, 32));
     }
 
     /// 编码尺寸：开始半分辨率时放进控制端窗口；原尺寸时不看窗口。
