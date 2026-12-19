@@ -1,5 +1,7 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod stages;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -867,6 +869,7 @@ impl Accepted {
         // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
         let mut encoding = false;
         let mut pending_change = false;
+        let mut stages = stages::Stages::default();
         // 操作到画面（见 peerdesk_core::reaction）：帧包含到第几个输入、本端各段的时间。本端的统计行总是有；
         // 戳只在对方也支持时发。`encoding_changed` 是正在编的那一帧画面变没变（没变的是补清晰等）。
         let send_stamps = caps.has(Caps::INPUT_STAMP);
@@ -944,6 +947,11 @@ impl Accepted {
                                 Ok(result) => {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
                                         bad_datagrams = bad_datagrams.saturating_add(1);
+                                    }
+                                    if result.stage == peerdesk_core::media::StageDisposition::Accepted {
+                                        if let Some(sample) = peer_stage.get() {
+                                            stages.received(sample);
+                                        }
                                     }
                                     let network = result.effect.network().is_some();
                                     if network {
@@ -1078,13 +1086,18 @@ impl Accepted {
                     let scale = done.job.scale_permille;
                     let view = done.job.view;
                     media.set_max_payload(link.max_payload());
-                    let out = match done.finish(&mut media, link.now(), journal.as_ref()) {
+                    let returned = link.now();
+                    let changed = done.changed;
+                    let encode_us = done.timing.encode_us;
+                    let out = match done.finish(&mut media, returned, journal.as_ref()) {
                         Ok(out) => out,
                         Err(e) => {
                             failed = true;
                             break e.to_string();
                         }
                     };
+                    let kind = if out.is_empty() { 'n' } else if changed { 'c' } else { 'r' };
+                    stages.finish(frame_id, kind, returned, last_encode_us, encode_us, link.now());
                     if frame_log.enabled() {
                         let bytes = out.iter().map(|o| o.body.len()).sum::<usize>();
                         frame_log.compressed(frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
@@ -1121,6 +1134,7 @@ impl Accepted {
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                 }
                 _ = stats_tick.tick() => {
+                    stages.flush();
                     let now = media.stats();
                     // 这一秒的平均编码耗时；这一秒没编码（画面静止）时沿用上一帧的
                     let (encode_us, convert_us) = match window {
@@ -1220,6 +1234,7 @@ impl Accepted {
                     last_stats = now;
                 }
                 () = tick_or_wake(&mut ticker, &frame_wake) => {
+                    let reading = link.now();
                     let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
@@ -1285,13 +1300,18 @@ impl Accepted {
                     // （被在途上限、节奏器拦下时 request_frame 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
                     let allocation = media.send_budget(&pacer);
                     let pacer_busy = media.pacer_busy(allocation, pacing);
+                    use peerdesk_core::media::admission::Decision;
                     if encoding {
+                        if pending_change { stages.blocked(captured_at, Decision::Encoding); }
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
-                    use peerdesk_core::media::admission::Decision;
                     let opportunity = media.request_frame(link.now(), demand.wanted(), false, pacer_busy);
-                    match opportunity.decision() {
+                    let decision = opportunity.decision();
+                    if pending_change && decision != Decision::Start {
+                        stages.blocked(captured_at, decision);
+                    }
+                    match decision {
                         Decision::Start => {}
                         Decision::Network(_) => {
                             stamper.gated();
@@ -1304,6 +1324,7 @@ impl Accepted {
                     frame_log.encoded(job.frame_id, captured);
                     stamper.dispatched(link.now(), job.frame_id);
                     encoding_changed = std::mem::take(&mut pending_change);
+                    stages.start(reading, captured_at, link.now(), allocation.committed());
                     if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();
@@ -1319,6 +1340,7 @@ impl Accepted {
         drop(last_screen);
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
+        stages.flush();
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
         let end = if link.peer_quit() {
             crate::node::END_PEER_QUIT.to_owned()

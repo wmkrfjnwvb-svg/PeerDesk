@@ -109,6 +109,11 @@ async fn links(p: &Pair) -> (Link, Link) {
 async fn full_session_video_input_and_files() {
     show_logs();
     let policy = Policy::recommended();
+    let session = |identity: &Identity| {
+        let mut cfg = session_h264(identity, &policy);
+        cfg.caps = cfg.caps.with(Caps::STAGE_TIMING);
+        cfg
+    };
     let p = pair(&policy, &policy);
     let (host_link, ctrl_link) = links(&p).await;
     assert_eq!(host_link.peer_fingerprint(), &p.ctrl_id.fingerprint());
@@ -137,7 +142,7 @@ async fn full_session_video_input_and_files() {
     let mirror = desktop.mirror();
     let host_task = tokio::spawn(host::serve(
         host_link,
-        HostOptions::new(session_h264(&p.host_id, &policy), 100, dst.clone()),
+        HostOptions::new(session(&p.host_id), 100, dst.clone()),
         Box::new(desktop),
         Box::new(recorder.clone()),
     ));
@@ -169,7 +174,7 @@ async fn full_session_video_input_and_files() {
         ControllerOptions {
             decoder: None,
             record: None,
-            session: session_h264(&p.ctrl_id, &policy),
+            session: session(&p.ctrl_id),
             deadline_us: 200_000,
             duration: Some(Duration::from_millis(1500)),
             clipboard: None,
@@ -189,6 +194,9 @@ async fn full_session_video_input_and_files() {
     .await
     .unwrap();
     let host_report = host_task.await.unwrap().unwrap();
+
+    assert!(report.stage_added_wire_bytes > 0);
+    assert!(host_report.peer_stage.is_some());
 
     // 握手
     assert_eq!(report.suite, Suite::Aes256Gcm);
@@ -971,18 +979,23 @@ impl host::ScreenSource for GpuSource {
     }
 }
 
-/// 显卡画面整条链路：被控端把编码尺寸告诉采集端（开始半分辨率、之后原尺寸），交来的显卡画面直接编
-/// （这里没有硬件编码器：软件编码读回一次 NV12），控制端看到原尺寸的画面。
+/// NV12 已有原尺寸时不应短暂降半。采集端只交了半尺寸时保守起步，再恢复原尺寸。
 #[tokio::test(flavor = "multi_thread")]
 async fn gpu_frames_are_captured_at_the_encode_size() {
     show_logs();
+    check_gpu_capture((640, 360)).await;
+    check_gpu_capture((320, 180)).await;
+}
+
+// 这里没有硬件编码器，软件编码器读回一次 NV12。
+async fn check_gpu_capture(first: (u16, u16)) {
     let policy = Policy::recommended();
     let p = pair(&policy, &policy);
     let (host_link, ctrl_link) = links(&p).await;
     let targets = Arc::new(Mutex::new(Vec::new()));
     let source = GpuSource {
         native: (640, 360),
-        target: (640, 360),
+        target: first,
         targets: Arc::clone(&targets),
         frames: 0,
     };
@@ -1016,8 +1029,8 @@ async fn gpu_frames_are_captured_at_the_encode_size() {
     .unwrap();
     let host_report = host_task.await.unwrap().unwrap();
     let asked = targets.lock().unwrap().clone();
-    assert_eq!(asked.first(), Some(&(320, 180)), "开始半分辨率：{asked:?}");
-    assert!(asked.contains(&(640, 360)), "之后原尺寸：{asked:?}");
+    assert_eq!(asked.first(), Some(&first), "首个采集目标：{asked:?}");
+    assert_eq!(asked.last(), Some(&(640, 360)), "最后恢复原尺寸：{asked:?}");
     assert!(
         report.frames_delivered > 5,
         "送达 {}；被控端发出 {} 帧、{} 字节，结束：{}",

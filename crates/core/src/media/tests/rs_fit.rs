@@ -9,11 +9,25 @@ fn queued_delta(
     queue_delay_us: u32,
     changed: Option<u64>,
 ) -> (MediaSender, Vec<Outgoing>) {
+    delta_at_fps(size, queue_delay_us, changed, SenderConfig::default().fps)
+}
+
+fn delta_at_fps(
+    size: usize,
+    queue_delay_us: u32,
+    changed: Option<u64>,
+    fps: u32,
+) -> (MediaSender, Vec<Outgoing>) {
     let mut tx = MediaSender::detached(
         SenderConfig {
+            fps,
             start_bps: 826_308,
             min_bps: 826_308,
             max_bps: 826_308,
+            policy: ContentPolicy {
+                max_bps: 826_308,
+                ..ContentPolicy::OFFICE
+            },
             profile: Profile::WIRELESS,
             ..SenderConfig::default()
         },
@@ -259,4 +273,115 @@ fn original_pacing_requires_fresh_pressure_and_an_unprotected_delta() {
     tx.set_fec(Fec::Rs);
     tx.set_reports(false);
     assert_eq!(limit(&tx, &job), None);
+}
+
+fn partial_delta(prefix: usize, gap: Option<usize>, rtt: u64) -> (MediaSender, Vec<Outgoing>) {
+    partial_at_fps(prefix, gap, rtt, 60)
+}
+
+fn partial_at_fps(
+    prefix: usize,
+    gap: Option<usize>,
+    rtt: u64,
+    fps: u32,
+) -> (MediaSender, Vec<Outgoing>) {
+    let (mut tx, _) = delta_at_fps(20_000, 0, Some(0), fps);
+    tx.rtt_us = rtt;
+    let report = ArrivalReport {
+        base_seq: 20,
+        arrivals: (0..prefix)
+            .map(|i| (Some(i) != gap).then_some(Time(210_000)))
+            .collect(),
+    };
+    let progress = u16::try_from(prefix).unwrap();
+    let feedback = encode_feedback_v2(
+        &Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        },
+        &[(2, PROGRESS | progress), (2, progress)],
+        Some(&report),
+    );
+    tx.screen_changed(Time(210_000));
+    let batch = tx.on_feedback_datagram(Time(216_000), &feedback).unwrap();
+    (tx, batch)
+}
+
+#[test]
+fn motion_fresh_prefix_suppresses_only_the_unseen_tail_for_one_round() {
+    let (mut tx, batch) = partial_delta(17, None, 9_000);
+    assert!(batch.is_empty(), "末片刚超过往返时间，前面原片仍在持续到达");
+    let nack = encode_feedback_v2(
+        &Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        },
+        &[(2, 17)],
+        None,
+    );
+    assert_eq!(
+        tx.on_feedback_datagram(Time(236_000), &nack).unwrap().len(),
+        1
+    );
+    assert_eq!(partial_delta(17, Some(4), 9_000).1.len(), 1);
+}
+
+#[test]
+fn motion_only_confirmed_original_bytes_can_free_the_next_encode() {
+    let (tx, _) = partial_delta(17, None, 9_000);
+    let now = Time(218_000);
+    let before = tx.in_flight();
+    assert!(before > 20_000);
+    assert!(
+        !tx.admission(now).blocked(),
+        "尾片留在账上，已收原片不应占满窗口"
+    );
+    assert_eq!(tx.in_flight(), before);
+    assert!(tx.pending_frames().any(|p| p.id == 2));
+    assert!(partial_delta(4, None, 9_000).0.admission(now).blocked());
+    assert!(partial_delta(17, Some(4), 9_000).0.admission(now).blocked());
+    assert!(partial_delta(17, None, 50_000).0.admission(now).blocked());
+}
+
+#[test]
+fn motion_does_not_relax_other_cadences_or_old_evidence() {
+    for fps in [30, 90] {
+        let (tx, resends) = partial_at_fps(17, None, 9_000, fps);
+        assert_eq!(resends.len(), 1);
+        assert!(tx.admission(Time(218_000)).blocked());
+    }
+    let (mut tx, _) = partial_delta(17, None, 9_000);
+    let now = Time(218_000);
+    assert!(tx.admission(Time(236_000)).blocked());
+    let max_bps = tx.cfg.max_bps;
+    tx.cfg.max_bps = max_bps / 2;
+    assert!(tx.admission(now).blocked());
+    tx.cfg.max_bps = max_bps;
+    tx.network.attempts.queue((2, 17), now);
+    assert!(tx.admission(now).blocked());
+    tx.network.attempts.cancel((2, 17));
+    assert!(!tx.admission(now).blocked());
+    tx.network.path_changed(Time(217_000));
+    assert!(tx.admission(now).blocked());
+}
+
+#[test]
+fn motion_overlap_still_obeys_pacer_and_records_only_actual_starts() {
+    let (mut tx, _) = partial_delta(17, None, 9_000);
+    let now = Time(218_000);
+    assert_eq!(
+        tx.request_frame(now, true, false, true).decision(),
+        Decision::Network(Block::Pacer)
+    );
+    assert!(!tx.take_events().join("").contains("motion_overlap"));
+    assert_eq!(
+        tx.request_frame(now, true, false, false).decision(),
+        Decision::Start
+    );
+    assert!(tx
+        .take_events()
+        .join("")
+        .contains("motion_overlap frame=2 "));
 }

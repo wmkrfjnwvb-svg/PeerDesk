@@ -56,7 +56,71 @@ impl Path {
     }
 }
 
+/// 最多借用一次正常的反馈间隔，下一份没有新增原片就恢复普通补发。
+pub(super) const REPORT_INTERVAL_US: u64 = 20_000;
+
+pub(super) struct Prefix {
+    pub frame: u32,
+    pub count: usize,
+    pub at: Time,
+}
+
 impl MediaSender {
+    /// 单个大增量帧在短往返路径上顺序到达。不能把未收到的尾包当作已交付。
+    pub(super) fn advancing_delta(&self, now: Time) -> Option<Prefix> {
+        // 仅对已验证的 60 帧办公档重叠两帧。用户额外限速或往返加排队超过一拍时保持原有调度。
+        let wait = self.resend_after_us();
+        if self.codec != Codec::H264
+            || !self.reports
+            || self.fec != Fec::Rs
+            || self.cfg.fps != 60
+            || self.cfg.max_bps < self.cfg.policy.max_bps
+            || self.rtt_us == 0
+            || wait > 1_000_000 / 60
+        {
+            return None;
+        }
+        let mut frames = self.flight.frames();
+        let frame = frames.next()?;
+        let (at, count) = frame.progress?;
+        let path = self.path_budget(now);
+        if frames.next().is_some()
+            || frame.id != self.last_frame
+            || frame.id <= self.reference.anchor()
+            || frame.body_bytes <= path.window()
+            || now.since(at) >= REPORT_INTERVAL_US
+            || path.feedback?.loss_permille != 0
+            || path.deadline_us.saturating_sub(now.since(frame.published))
+                <= REPORT_INTERVAL_US + wait
+            || !self.network.measured_original(frame.id)
+        {
+            return None;
+        }
+        let count = usize::from(count);
+        self.network
+            .attempts
+            .confirmed_prefix(frame.id, count, at)
+            .then_some(Prefix {
+                frame: frame.id,
+                count,
+                at,
+            })
+    }
+
+    /// 仅释放已逐片签收的原片包体。校验、未发、尾包和参考额度继续计入窗口。
+    pub(super) fn received_credit(&self, now: Time) -> Option<u64> {
+        self.input_since?;
+        let prefix = self.advancing_delta(now)?;
+        let kept = self.recent.back().filter(|k| k.frame == prefix.frame)?;
+        Some(
+            kept.packets
+                .get(..prefix.count)?
+                .iter()
+                .map(super::Outgoing::body_bytes)
+                .sum(),
+        )
+    }
+
     pub(super) fn path_budget(&self, now: Time) -> Path {
         let feedback = self.last_observation().map(|o| o.feedback);
         let confirmed = self.codec == Codec::H264

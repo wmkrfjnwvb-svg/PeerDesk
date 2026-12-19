@@ -1554,6 +1554,10 @@ impl MediaSender {
     /// 只读在途快照。下限取上个发布间隔的预算，不预支本次额度。
     #[must_use]
     pub fn admission(&self, now: Time) -> Admission {
+        self.admission_with_credit(now).0
+    }
+
+    fn admission_with_credit(&self, now: Time) -> (Admission, u64) {
         let recent = self
             .flight
             .recent_bytes(now, Admission::recent_us(self.rtt_us));
@@ -1565,10 +1569,17 @@ impl MediaSender {
             self.key_pending(),
         );
         state.reference_reserve = recent.reference;
+        // 这笔抵扣只影响开编，不改真实在途、补发资格或参考帧结算。
+        let credit = if state.over_window() {
+            self.received_credit(now).unwrap_or_default()
+        } else {
+            0
+        };
+        state.recent_bytes = state.recent_bytes.saturating_sub(credit);
         state.follow_repair = state.key_pending && self.can_follow_repair(now);
         state.input_slot_busy = self.input_slot_busy(now);
         state.awaiting_input_receipt = self.awaiting_input_receipt(now);
-        state
+        (state, credit)
     }
 
     #[must_use]
@@ -1589,14 +1600,22 @@ impl MediaSender {
         if !encoding {
             self.touch(now);
         }
+        let (admission, credit) = self.admission_with_credit(now);
         let state = Opportunity {
             wanted,
             encoding,
             pacer_busy,
             due: self.due(now),
-            admission: self.admission(now),
+            admission,
         };
-        if let Decision::Network(block) = state.decision() {
+        let decision = state.decision();
+        if credit > 0 && decision == Decision::Start {
+            self.event(format!(
+                "motion_overlap frame={} received_bytes={credit} remaining_bytes={} window_bytes={}",
+                self.last_frame, admission.recent_bytes, admission.rate_window_bytes.max(admission.frame_floor_bytes)
+            ));
+        }
+        if let Decision::Network(block) = decision {
             let cause = match block {
                 Block::Reference => NetCause::KeyPending,
                 Block::InFlight | Block::Pacer => NetCause::FrameBlocked,
@@ -2463,6 +2482,12 @@ impl MediaSender {
     ) -> Vec<Outgoing> {
         let path = self.path_budget(now);
         let mut round = repair::Round::from_path(now, path);
+        if !requests.missing.is_empty() {
+            round.fresh_tail = self
+                .advancing_delta(now)
+                .filter(|prefix| prefix.at == now)
+                .map(|prefix| prefix.frame);
+        }
         let inventory = self.repair_inventory();
         if self.codec == Codec::H264 && self.reports {
             if let (Some((gap, seq)), Some(feedback)) = (history, path.feedback) {

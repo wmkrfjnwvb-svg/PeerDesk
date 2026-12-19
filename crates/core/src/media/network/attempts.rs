@@ -90,18 +90,42 @@ impl Attempts {
         self.path_since = Some(now);
     }
 
+    /// PROGRESS 只表示数量。用本路径的原片签收逐个核对，排除纠错、
+    /// 乱序、缺口和补发。未收的部分必须尚未交网或仍在报告前沿之后。
+    pub fn confirmed_prefix(&self, frame: u32, count: usize, at: Time) -> bool {
+        let Some((prefix, tail)) = self
+            .frames
+            .get(&frame)
+            .and_then(|s| s.split_at_checked(count))
+        else {
+            return false;
+        };
+        !tail.is_empty()
+            && prefix.last().and_then(|s| s.latest?.report) == Some((at, true))
+            && prefix.iter().all(|slot| self.original_received(slot))
+            && tail.iter().all(|s| {
+                s.queued.is_none()
+                    && s.latest.is_none_or(|p| {
+                        p.kind == PacketKind::Media
+                            && p.report.is_none()
+                            && self.high.is_some_and(|high| newer(p.seq, high))
+                    })
+            })
+    }
+
+    fn original_received(&self, slot: &Slot) -> bool {
+        slot.queued.is_none()
+            && slot.latest.is_some_and(|packet| {
+                packet.kind == PacketKind::Media
+                    && self.path_since.is_none_or(|at| packet.at > at)
+                    && matches!(packet.report, Some((_, true)))
+            })
+    }
+
     /// 结算可以来自纠错。只有本路径每一片原件都实际签收，才能核对纯原片的交付时间。
     pub fn originals_delivered(&self, frame: u32) -> bool {
         self.frames.get(&frame).is_some_and(|slots| {
-            !slots.is_empty()
-                && slots.iter().all(|slot| {
-                    slot.retry().is_none()
-                        && slot.latest.is_some_and(|packet| {
-                            packet.kind == PacketKind::Media
-                                && self.path_since.is_none_or(|at| packet.at > at)
-                                && matches!(packet.report, Some((_, true)))
-                        })
-                })
+            !slots.is_empty() && slots.iter().all(|slot| self.original_received(slot))
         })
     }
 

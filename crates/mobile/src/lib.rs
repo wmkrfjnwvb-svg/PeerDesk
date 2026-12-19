@@ -298,6 +298,7 @@ fn caps() -> Caps {
         .with(Caps::TRANSPORT_CC)
         .with(Caps::PROBE_TRAIN)
         .with(Caps::PROBE_ID)
+        .with(Caps::STAGE_TIMING)
         .with(Caps::INPUT_STAMP)
 }
 
@@ -652,6 +653,7 @@ mod tests {
     #[test]
     fn mobile_can_unpack_negotiated_h264_proofs() {
         assert!(caps().h264_proof().is_some());
+        assert!(caps().has(Caps::STAGE_TIMING));
     }
 
     #[test]

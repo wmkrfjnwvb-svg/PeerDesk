@@ -86,6 +86,7 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::TRANSPORT_CC)
             .with(Caps::PROBE_TRAIN)
             .with(Caps::PROBE_ID)
+            .with(Caps::STAGE_TIMING)
             .with(Caps::INPUT_STAMP),
         policy: policy.clone(),
         auth,
@@ -1035,6 +1036,7 @@ mod tests {
         assert!(config.caps.has(Caps::FILE_DIRS));
         assert!(config.caps.has(Caps::POWER));
         assert!(config.caps.h264_proof().is_some());
+        assert!(config.caps.has(Caps::STAGE_TIMING));
     }
 
     #[test]

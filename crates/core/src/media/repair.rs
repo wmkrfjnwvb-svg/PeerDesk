@@ -116,6 +116,7 @@ pub(super) struct Round {
     allowance_bytes: u64,
     used_bytes: u64,
     tail: Option<TailWait>,
+    pub(super) fresh_tail: Option<u32>,
 }
 
 /// 按交网包龄计时，同时给参考帧剩余的服务期限留下一个往返。
@@ -157,6 +158,7 @@ impl Round {
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
             tail: None,
+            fresh_tail: None,
         }
     }
 
@@ -199,6 +201,9 @@ impl Round {
 
     fn retry_after(&self, inventory: &Inventory<'_>, k: &Kept, id: Fragment, at: Time) -> u64 {
         let mut wait = self.wait_us;
+        if self.fresh_tail == Some(id.0) && inventory.attempts.beyond_report(id) {
+            wait = wait.saturating_add(super::resources::REPORT_INTERVAL_US);
+        }
         if k.resume == super::service::Resume::Serving {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
             wait = wait.max(observed.min(inventory.return_limit_us));

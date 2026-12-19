@@ -29,6 +29,8 @@ use crate::stream::{
 use crate::view_record::{view_frame, ViewJournal, ViewParams};
 use crate::{Fingerprint, Link, NetError};
 
+mod stages;
+
 /// 输入包的重发间隔：有未确认的事件时按这个间隔重发。
 const INPUT_RESEND: Duration = Duration::from_millis(20);
 /// 这么久一个包都没收到就认为网络断了（QUIC 保活每 2 秒一次，正常时不会这么久没包），
@@ -216,6 +218,7 @@ impl std::fmt::Debug for EstablishedHook {
 /// 统计日志的一个窗口：上一次写日志时的累计值，以及这一秒里的帧数和最长间隔。
 #[derive(Debug, Default)]
 struct StatsWindow {
+    stages: stages::Window,
     /// 这一秒最慢的一次解码（微秒）。
     decode_us: u64,
     /// 这一秒的操作到画面：新算法（帧上带输入序号）的各次和旧算法（操作后的下一幅画面）的各次。
@@ -306,13 +309,13 @@ type Decoded = (
     Result<Option<Picture>, peerdesk_core::Error>,
     u64,
     peerdesk_core::time::Time,
-    peerdesk_core::stage_feedback::Record,
-    peerdesk_core::time::Time,
+    stages::Completion,
 );
 
 /// 入线程队列时冻结；不是first_seen到完成的混合延迟。
 struct DecodeTask {
     job: DecodeJob,
+    dispatch_us: u64,
     enqueued: std::time::Instant,
 }
 
@@ -327,12 +330,14 @@ struct DecodeQueue {
 
 impl DecodeQueue {
     // 会话循环是唯一生产者，读取容量到入队期间可用槽只会增加。不能在此等解码，键鼠也走本循环。
-    fn submit(&mut self, jobs: Vec<DecodeJob>, overflow: bool) -> Result<(), ()> {
+    fn submit(&mut self, jobs: Vec<DecodeJob>, overflow: bool, clock: &Link) -> Result<(), ()> {
         for job in jobs {
             let resume = self.recovering && job.header.codec == Codec::H264 && job.header.key;
             let frame = job.frame_id;
             self.jobs
                 .try_send(DecodeTask {
+                    // 包括收齐后等待参考帧补齐的时间，不混入解码线程的排队耗时。
+                    dispatch_us: clock.now().since(job.assembled_at),
                     job,
                     enqueued: std::time::Instant::now(),
                 })
@@ -413,8 +418,11 @@ fn spawn_decoder(
                     result,
                     took,
                     job.first_seen,
-                    snapshot,
-                    completed,
+                    stages::Completion {
+                        stage: snapshot,
+                        dispatch_us: task.dispatch_us,
+                        completed,
+                    },
                 ))
                 .is_err()
             {
@@ -655,9 +663,9 @@ pub async fn run(
             () = &mut time_limit, if !time_up => time_up = true,
             // 解码线程交回一帧：显示。
             done = decoded_rx.recv() => match done {
-                Some((frame_id, ready, Ok(Some(picture)), took, first_packet, stage, completed)) => {
+                Some((frame_id, ready, Ok(Some(picture)), took, first_packet, completion)) => {
                     if stage_on {
-                        stage_outbox.offer(stage, completed);
+                        stage_outbox.offer(completion.stage, completion.completed);
                     }
                     window.decode_us = window.decode_us.max(took);
                     window.decode.add(took);
@@ -671,6 +679,7 @@ pub async fn run(
                     let presenting = std::time::Instant::now();
                     sink.deliver(frame_id, ready, &picture);
                     let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    window.stages.add(completion, link.now(), Some((ready, present_us)));
                     // 旧版 PDSR 的 Shown 记录解码交回（含预览），保持历史对照口径。
                     if let Some(j) = &journal {
                         j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us, now.since(first_packet)));
@@ -701,22 +710,24 @@ pub async fn run(
                     }
                     last_picture = Some(picture);
                 }
-                Some((frame_id, _, Ok(None), took, first_packet, stage, completed)) => {
+                Some((frame_id, _, Ok(None), took, first_packet, completion)) => {
                     if stage_on {
-                        stage_outbox.offer(stage, completed);
+                        stage_outbox.offer(completion.stage, completion.completed);
                     }
+                    let now = link.now();
+                    window.stages.add(completion, now, None);
                     if let Some(j) = &journal {
-                        let now = link.now();
                         j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)));
                     }
                 }
-                Some((frame_id, _, Err(_), took, first_packet, stage, completed)) => {
+                Some((frame_id, _, Err(_), took, first_packet, completion)) => {
                     if stage_on {
-                        stage_outbox.offer(stage, completed);
+                        stage_outbox.offer(completion.stage, completion.completed);
                     }
                     media.decode_failed();
+                    let now = link.now();
+                    window.stages.add(completion, now, None);
                     if let Some(j) = &journal {
-                        let now = link.now();
                         j.frame(now, view_frame(frame_id, ViewResult::DecodeFailed, took, 0, now.since(first_packet)));
                     }
                 }
@@ -816,7 +827,7 @@ pub async fn run(
                             now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
                         ) {
                             Ok((jobs, overflow)) => {
-                                if decode_jobs.submit(jobs, overflow).is_err() {
+                                if decode_jobs.submit(jobs, overflow, &link).is_err() {
                                     failed = true;
                                     break "解码线程结束".to_owned();
                                 }
@@ -905,6 +916,7 @@ pub async fn run(
                     reaction_summary(reactions).0,
                     reaction_summary(reactions).1,
                 );
+                window.stages.log();
                 // 新算法的分段，和旧算法的数放在一起对照
                 if let Some(line) = window.reaction.line().filter(|_| stamped) {
                     crate::note!(info, target: "peerdesk::stats", "{line}");
@@ -1051,6 +1063,7 @@ pub async fn run(
         t.abort();
     }
     frame_log.flush();
+    window.stages.log();
     // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）
     if let Some(j) = journal.take() {
         let reason = end_reason(
