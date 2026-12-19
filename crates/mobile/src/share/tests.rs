@@ -9,7 +9,7 @@ use std::time::Instant;
 #[test]
 fn rgba_respects_padding_and_revoke_discards_the_screen() {
     let surface = Projection::new(2, 2).unwrap();
-    let mut source = Source(surface.clone());
+    let mut source = Source::new(surface.clone());
     assert!(Projection::new(1282, 2).is_none());
     assert!(Projection::new(3, 2).is_none());
     assert!(!surface.submit(&[0; 16], 3, 4));
@@ -21,7 +21,14 @@ fn rgba_respects_padding_and_revoke_discards_the_screen() {
     assert!(surface.submit(&bytes, 12, 4));
     let screen = source.frame().unwrap().to_screen().unwrap();
     assert_eq!(screen.pixels(), &[0x010203, 0x040506, 0x070809, 0x0a0b0c]);
-    assert_eq!(source.change_seq(), Some(1));
+    assert!(surface.submit(&[4; 16], 8, 4));
+    assert_eq!(
+        source.change_seq(),
+        Some(1),
+        "尚未取走的帧不能冒充上一帧的序号"
+    );
+    assert!(source.frame().is_some());
+    assert_eq!(source.change_seq(), Some(2));
     assert_eq!(source.native_size(), Some((2, 2)));
     surface.active.store(false, Ordering::Release);
     assert!(!surface.submit(&bytes, 12, 4));

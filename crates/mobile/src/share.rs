@@ -94,29 +94,42 @@ impl Projection {
         true
     }
 }
-struct Source(Arc<Projection>);
+struct Source {
+    projection: Arc<Projection>,
+    sampled_generation: u64,
+}
+
+impl Source {
+    fn new(projection: Arc<Projection>) -> Self {
+        Self {
+            projection,
+            sampled_generation: 0,
+        }
+    }
+}
+
 impl ScreenSource for Source {
     fn picture_epoch(&self) -> Option<u64> {
-        self.0.active.load(Ordering::Acquire).then_some(1)
+        self.projection.active.load(Ordering::Acquire).then_some(1)
     }
     fn frame(&mut self) -> Option<Frame> {
-        let pixels = self.0.pixels.lock().unwrap_or_else(PoisonError::into_inner);
-        self.picture_epoch().map(|_| pixels.frame.clone())
+        let pixels = self
+            .projection
+            .pixels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.picture_epoch()?;
+        self.sampled_generation = pixels.generation;
+        Some(pixels.frame.clone())
     }
     fn native_size(&self) -> Option<(u16, u16)> {
-        Some(self.0.size)
+        Some(self.projection.size)
     }
     fn change_seq(&self) -> Option<u64> {
-        Some(
-            self.0
-                .pixels
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .generation,
-        )
+        Some(self.sampled_generation)
     }
     fn on_new_frame(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.0
+        self.projection
             .pixels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -331,7 +344,7 @@ async fn serve(dir: PathBuf, server: Server, controls: Controls) -> Result<(), N
         .events
         .try_send(r#"{"type":"connected"}"#.into())
         .map_err(|_| NetError::Closed("手机已停止共享".into()))?;
-    let source = Source(controls.projection.clone());
+    let source = Source::new(controls.projection.clone());
     let result = session
         .serve_picture(Box::new(source), Box::new(controls))
         .await;

@@ -77,6 +77,7 @@ pub trait ScreenSource: Send {
     fn set_target_size(&mut self, _size: (u16, u16)) {}
 
     /// 画面内容的变化计数：内容每变一次加一。没变时会话直接跳过编码，省下整屏比较的 CPU。
+    /// 计数必须对应最近一次 frame 交给会话的画面。采集线程再有新画面时，取走后才更新。
     /// 返回 `None` 表示来源不知道（合成画面、测试），会话每次都自己比较。
     fn change_seq(&self) -> Option<u64> {
         None
@@ -111,12 +112,16 @@ impl PictureSource {
         self.epoch.is_some() && self.inner.picture_epoch() == self.epoch
     }
 
-    fn frame(&mut self) -> Result<Option<Frame>, &'static str> {
+    fn frame(&mut self) -> Result<(Option<Frame>, Option<u64>), &'static str> {
         if !self.current() {
             return Err(STOPPED_BY_HOST);
         }
         let frame = self.inner.frame();
-        self.current().then_some(frame).ok_or(STOPPED_BY_HOST)
+        // 桌面采集器在 frame 中换入新内容。先读计数会让静止后的首次唤醒晚一拍。
+        let seq = self.inner.change_seq();
+        self.current()
+            .then_some((frame, seq))
+            .ok_or(STOPPED_BY_HOST)
     }
 }
 
@@ -1215,9 +1220,7 @@ impl Accepted {
                     last_stats = now;
                 }
                 () = tick_or_wake(&mut ticker, &frame_wake) => {
-                    // 先取变化计数再取画面：中间变了的话，下一帧会再编一次，不会漏。
-                    let seq = source.inner.change_seq();
-                    let frame = match source.frame() {
+                    let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
                     };
@@ -1279,17 +1282,22 @@ impl Accepted {
                         source.inner.set_target_size(target);
                     }
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
-                    // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
+                    // （被在途上限、节奏器拦下时 request_frame 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
                     let allocation = media.send_budget(&pacer);
                     let pacer_busy = media.pacer_busy(allocation, pacing);
                     if encoding {
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
-                    if !media.frame_gate(link.now(), demand.wanted(), pacer_busy) {
-                        // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
-                        stamper.gated();
-                        continue;
+                    use peerdesk_core::media::admission::Decision;
+                    let opportunity = media.request_frame(link.now(), demand.wanted(), false, pacer_busy);
+                    match opportunity.decision() {
+                        Decision::Start => {}
+                        Decision::Network(_) => {
+                            stamper.gated();
+                            continue;
+                        }
+                        Decision::Cadence | Decision::Encoding | Decision::Unchanged => continue,
                     }
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
                     let job = media.start_frame(allocation.at(link.now()), rtt);
@@ -1668,6 +1676,41 @@ mod tests {
         assert_eq!(visible_scale(fit_size, (640, 360)), 500);
         assert_eq!(visible_scale((900, 1600), (450, 800)), 500);
         assert_eq!(visible_scale((640, 360), (1280, 720)), 1000);
+    }
+
+    #[test]
+    fn first_capture_after_idle_carries_the_new_sequence() {
+        // 与 ScreenCapture 一致，只有 frame 取得新内容时才更新已取序号。
+        struct Desktop {
+            latest: Arc<std::sync::atomic::AtomicU64>,
+            sampled: u64,
+        }
+        impl ScreenSource for Desktop {
+            fn frame(&mut self) -> Option<Frame> {
+                self.sampled = self.latest.load(std::sync::atomic::Ordering::Relaxed);
+                Some(Frame::rgb(peerdesk_core::screen::Screen::new(16, 16, 0)))
+            }
+            fn change_seq(&self) -> Option<u64> {
+                Some(self.sampled)
+            }
+        }
+        let latest = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let mut source = PictureSource::new(Box::new(Desktop {
+            latest: latest.clone(),
+            sampled: 1,
+        }));
+        assert_eq!(source.frame().map(|(_, seq)| seq), Ok(Some(1)));
+        latest.store(2, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            source.frame().map(|(_, seq)| seq),
+            Ok(Some(2)),
+            "点击唤醒这一轮即应看到变化"
+        );
+        assert_eq!(
+            source.frame().map(|(_, seq)| seq),
+            Ok(Some(2)),
+            "下一拍不应再报一次"
+        );
     }
 
     #[test]
