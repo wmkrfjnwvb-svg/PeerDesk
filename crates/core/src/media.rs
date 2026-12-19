@@ -646,6 +646,8 @@ pub struct MediaSender {
     /// 纠错方式（握手协商）。
     fec: Fec,
     governor: FpsGovernor,
+    // 仅办公试包启用。独立于编码器的预算、降档和采集唤醒。
+    office_motion: bool,
     /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_budget_at`]）。
     sent_start: Option<Time>,
     frame_interval_us: u64,
@@ -736,6 +738,7 @@ impl MediaSender {
             rtt_us: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
+            office_motion: false,
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             inter_cost: overlap::InterCost::default(),
@@ -1415,6 +1418,34 @@ impl MediaSender {
         self.governor.limits()
     }
 
+    /// 办公试包只合并尚未开编的新内容。返回本会话是否适用。
+    #[must_use]
+    pub fn enable_office_motion(&mut self) -> bool {
+        self.office_motion = self.codec == Codec::H264
+            && self.encoder.is_none()
+            && self.cfg.policy == ContentPolicy::OFFICE
+            && self.cfg.fps == 60;
+        self.office_motion
+    }
+
+    fn office_motion_due(&self, now: Time) -> bool {
+        // 与 FpsGovernor 一样给时钟留 10% 抖动容差，避免 60 Hz 的两拍错过 30 帧。
+        // 计时从确实发出的上一帧开编时算。采集事件不续期，空闲也不存追赶额度。
+        const MIN_INTERVAL_US: u64 = 30_000;
+        if self.office_motion
+            && self.fps() > 30
+            && self.input_since.is_some()
+            && self.notes.0.is_empty()
+            && self.refresh == Refresh::default()
+            && !self.key_pending()
+        {
+            return self
+                .sent_start
+                .is_none_or(|at| now.since(at) >= MIN_INTERVAL_US);
+        }
+        true
+    }
+
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
@@ -1424,6 +1455,7 @@ impl MediaSender {
         // 照常出帧后 0 个，144 场窄带看不出差别（`docs/research/V1-framecc.md` 3.3）。
         (self.reports || self.start_probe.is_none_or(|p| p.started.is_none()))
             && self.governor.due(now)
+            && self.office_motion_due(now)
     }
 
     /// 编码线程报告这一帧编了多久（微秒）、是不是硬件编码（流水线的，CPU 过载门限放宽），
@@ -3365,6 +3397,57 @@ mod tests {
 
     mod activity;
     mod coordinator;
+
+    #[test]
+    fn office_motion_preserves_first_change_and_merges_repeated_capture_wakes() {
+        let cfg = SenderConfig {
+            fps: 60,
+            ..SenderConfig::default()
+        };
+        let mut sender = MediaSender::detached(cfg, Codec::H264);
+        sender.screen_changed(Time(0));
+        assert!(sender.enable_office_motion());
+        assert!(sender.due(Time(0)));
+        sender.sent_start = Some(Time(0));
+        sender.screen_changed(Time(16_666));
+        assert!(!sender.due(Time(16_666)));
+        sender.screen_changed(Time(28_000));
+        assert!(!sender.due(Time(29_999)));
+        assert!(sender.due(Time(30_000)));
+        assert!(sender.due(Time(33_332)));
+        sender.screen_changed(Time(900_000));
+        assert!(sender.due(Time(900_000)));
+        assert_eq!(sender.fps(), 60);
+    }
+
+    #[test]
+    fn office_motion_exempts_detail_repair_view_and_unselected_sessions() {
+        let cfg = SenderConfig {
+            fps: 60,
+            ..SenderConfig::default()
+        };
+        let mut sender = MediaSender::detached(cfg, Codec::H264);
+        sender.sent_start = Some(Time(0));
+        sender.screen_changed(Time(16_666));
+        assert!(sender.due(Time(16_666)));
+        assert!(sender.enable_office_motion());
+        sender.input_since = None;
+        assert!(sender.due(Time(16_666)));
+        sender.screen_changed(Time(16_666));
+        sender.notes.0.push(1);
+        assert!(sender.due(Time(16_666)));
+        sender.notes.0.clear();
+        sender.set_view(Some((1920, 1080)));
+        assert!(sender.due(Time(16_666)));
+        assert!(!MediaSender::detached(cfg, Codec::Tile).enable_office_motion());
+        for fps in [15, 25, 30, 90, 144] {
+            assert!(
+                !MediaSender::detached(SenderConfig { fps, ..cfg }, Codec::H264)
+                    .enable_office_motion()
+            );
+        }
+    }
+
     mod idle_restore;
     mod lifecycle;
     mod quiet_retry;

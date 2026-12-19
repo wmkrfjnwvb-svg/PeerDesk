@@ -840,7 +840,12 @@ impl Accepted {
             },
             codec,
         );
-        crate::note!(info, "内容策略：{}", opts.policy.name);
+        let motion = media.enable_office_motion();
+        crate::note!(
+            info, target: "peerdesk::stats",
+            "内容策略：{} codec={codec:?} capture_hz={} motion_target={} max_bps={} office_preview={motion}",
+            opts.policy.name, opts.fps, if motion { 30 } else { opts.fps }, opts.max_bps
+        );
         media.set_reports(true);
         let stage_on = caps.has(Caps::STAGE_TIMING);
         if stage_on {
