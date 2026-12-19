@@ -374,12 +374,14 @@ impl Viewer {
             .then(|| self.handle.counts().relay_bytes)
     }
 
-    /// 重试：用原来的目标和密码重新连一次（窗口不关，画面区回到“连接中”）。
-    /// 没有重连办法（不是从设备列表发起的）时什么都不做；界面上也不画“重试”按钮。
+    /// 新访问不能沿用上一次的纹理或显卡回退画面。
     fn retry(&mut self) {
         if let Some(again) = &self.reconnect {
             self.handle.stop();
             self.handle = again();
+            self.texture = None;
+            self.yuv = super::yuv::YuvView::default();
+            self.showing_yuv = false;
             self.phase = ViewPhase::Connecting;
         }
     }
@@ -434,14 +436,11 @@ impl Viewer {
                 self.power.on_attempt_failed();
             }
             if self.power.tick(now, self.peer_state) == super::power::Step::Reconnect {
-                match &self.reconnect {
-                    Some(again) => {
-                        self.handle.stop();
-                        self.handle = again();
-                        self.phase = ViewPhase::Connecting;
-                        self.power_attempt = true;
-                    }
-                    None => self.power.on_attempt_failed(),
+                if self.reconnect.is_some() {
+                    self.retry();
+                    self.power_attempt = true;
+                } else {
+                    self.power.on_attempt_failed();
                 }
             }
             // 等待中每秒刷新一次（计时、试连）
@@ -759,7 +758,17 @@ impl Viewer {
         mut outcome: Outcome,
         caps: Option<Caps>,
     ) -> Outcome {
-        let latest = self.handle.frames().take();
+        let latest = if self.phase.is_ended() {
+            None
+        } else {
+            match self.handle.frames().display(Instant::now()) {
+                Ok(frame) => frame,
+                Err(wait) => {
+                    ctx.request_repaint_after(wait);
+                    None
+                }
+            }
+        };
         let new_frame = latest.is_some();
         // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。
         if let Some(picture) = self.yuv.next_picture(latest) {
@@ -816,6 +825,7 @@ impl Viewer {
             self.texture = None;
             self.showing_yuv = false;
         }
+        let waiting = !self.showing_yuv && self.texture.is_none();
         let live = matches!(self.phase, ViewPhase::Connected { .. });
         self.power_step(ctx, s, live);
         let counts = self.counts();
@@ -824,7 +834,7 @@ impl Viewer {
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
         let screen = ctx.screen_rect();
-        let mut control = live && !self.handle.view_only();
+        let mut control = live && !waiting && !self.handle.view_only();
         let at = self
             .assistant_at
             .unwrap_or_else(|| screen.center_top() + vec2(0.0, 8.0));
@@ -955,6 +965,9 @@ impl Viewer {
                                 // 连接状态
                                 let mut net_hint: Option<String> = None;
                                 let (state, color) = match &self.phase {
+                                    ViewPhase::Connected { .. } if waiting => {
+                                        (s.connecting.to_owned(), Signal::Idle)
+                                    }
                                     ViewPhase::Connecting => {
                                         (s.connecting.to_owned(), Signal::Idle)
                                     }
@@ -1481,7 +1494,7 @@ impl Viewer {
                             let _ = painter.text(
                                 avail.center(),
                                 Align2::CENTER_CENTER,
-                                s.waiting_frame,
+                                s.connecting,
                                 FontId::proportional(18.0),
                                 Color32::GRAY,
                             );

@@ -35,10 +35,23 @@ const INPUT_RESEND: Duration = Duration::from_millis(20);
 /// 不等 10 秒的空闲超时，好让界面尽快显示“网络重连中”并换通道。
 const SILENCE_LOST_US: u64 = 3_000_000;
 
+/// 仅首屏使用，在解码线程检查当前码流。放行后丢弃，后续不再检查。
+pub type StartupProbe = Box<dyn FnMut(&DecodeJob) -> bool + Send>;
+
 /// 画面去向。窗口显示实现这个接口。
 pub trait ScreenSink: Send {
     /// 认证后由被控端声明的限制。每条新连接单独通知，独立于本地暂停输入。
     fn host_view_only(&mut self, _restricted: bool) {}
+
+    /// 默认直接呈现。需要等待的窗口只缓存最新候选，不阻塞解码和反馈。
+    fn startup_probe(&self) -> Option<StartupProbe> {
+        None
+    }
+
+    /// 还未达到首屏条件的候选。
+    fn preview(&mut self, picture: &Picture) {
+        self.present(picture);
+    }
 
     /// 画面有更新。`picture` 是解码器给的格式（NV12 或 RGB）：界面把 NV12 交给显卡转颜色。
     fn present(&mut self, picture: &Picture);
@@ -280,6 +293,7 @@ pub struct ControllerReport {
 /// 解码线程交回的结果：帧号、画面、解码耗时（微秒）、收到这一帧第一个分片的时间。
 type Decoded = (
     u32,
+    bool,
     Result<Option<Picture>, peerdesk_core::Error>,
     u64,
     peerdesk_core::time::Time,
@@ -331,6 +345,7 @@ fn spawn_decoder(
     decoder: Box<dyn VideoDecoder>,
     backend: Arc<std::sync::Mutex<String>>,
     clock: Arc<Link>,
+    mut probe: Option<StartupProbe>,
 ) -> (DecodeQueue, mpsc::UnboundedReceiver<Decoded>) {
     let (jobs, mut job_rx) = mpsc::channel::<DecodeTask>(DECODE_QUEUE_CAPACITY);
     let resume_at = Arc::new(AtomicU32::new(0));
@@ -378,9 +393,14 @@ fn spawn_decoder(
                     *b = name;
                 }
             }
+            // 参数集可能在没有出图的任务里，仍然按解码顺序读取。
+            if probe.as_mut().is_some_and(|check| check(&job)) && matches!(result, Ok(Some(_))) {
+                probe = None;
+            }
             if done_tx
                 .send((
                     job.frame_id,
+                    probe.is_none(),
                     result,
                     took,
                     job.first_seen,
@@ -574,8 +594,12 @@ pub async fn run(
     } else {
         peerdesk_core::transport::Fec::Xor
     });
-    let (mut decode_jobs, mut decoded_rx) =
-        spawn_decoder(decoder, Arc::clone(&decoder_name), Arc::clone(&link));
+    let (mut decode_jobs, mut decoded_rx) = spawn_decoder(
+        decoder,
+        Arc::clone(&decoder_name),
+        Arc::clone(&link),
+        sink.startup_probe(),
+    );
     let stage_on = caps.has(Caps::STAGE_TIMING);
     let mut stage_outbox = peerdesk_core::stage_feedback::Outbox::default();
     let mut stage_added_wire_bytes = 0u64;
@@ -622,7 +646,7 @@ pub async fn run(
             () = &mut time_limit, if !time_up => time_up = true,
             // 解码线程交回一帧：显示。
             done = decoded_rx.recv() => match done {
-                Some((frame_id, Ok(Some(picture)), took, first_packet, stage, completed)) => {
+                Some((frame_id, ready, Ok(Some(picture)), took, first_packet, stage, completed)) => {
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -651,7 +675,11 @@ pub async fn run(
                     }
                     tracer.record(link.now(), trace, Stage::FrameDelivered, u64::from(frame_id));
                     let presenting = std::time::Instant::now();
-                    sink.present(&picture);
+                    if ready {
+                        sink.present(&picture);
+                    } else {
+                        sink.preview(&picture);
+                    }
                     frame_log.shown(frame_id, crate::framelog::unix_us());
                     let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
                     window.present.add(present_us);
@@ -664,7 +692,7 @@ pub async fn run(
                     }
                     last_picture = Some(picture);
                 }
-                Some((frame_id, Ok(None), took, first_packet, stage, completed)) => {
+                Some((frame_id, _, Ok(None), took, first_packet, stage, completed)) => {
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -673,7 +701,7 @@ pub async fn run(
                         j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)));
                     }
                 }
-                Some((frame_id, Err(_), took, first_packet, stage, completed)) => {
+                Some((frame_id, _, Err(_), took, first_packet, stage, completed)) => {
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }

@@ -285,7 +285,6 @@ pub struct Strings {
     pub relay: &'static str,
     pub not_available: &'static str,
     pub live_stats_pending: &'static str,
-    pub waiting_frame: &'static str,
     /// 最小化主窗口。
     pub minimize: &'static str,
     pub close: &'static str,
@@ -1486,7 +1485,6 @@ pub const ZH: Strings = Strings {
     relay: "中继",
     not_available: "暂无",
     live_stats_pending: "会话结束时给出",
-    waiting_frame: "等待第一帧画面…",
     minimize: "最小化",
     close: "关闭",
     fps_limit: "帧率上限",
@@ -2160,7 +2158,6 @@ pub const EN: Strings = Strings {
     relay: "relay",
     not_available: "n/a",
     live_stats_pending: "shown when the session ends",
-    waiting_frame: "Waiting for the first frame…",
     minimize: "Minimize",
     close: "Close",
     fps_limit: "Max fps",

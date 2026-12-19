@@ -3,6 +3,7 @@
 //! 界面线程和会话线程之间只有通道：会话线程发事件过来并请求重绘，界面每帧取走；
 //! 界面通过句柄发输入、断开或停止。句柄被丢弃时会话自己结束。
 
+mod startup;
 mod view_clipboard;
 mod view_mode;
 pub(super) use view_mode::ViewMode;
@@ -879,18 +880,40 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
 #[derive(Debug, Default)]
 pub struct FrameSlot {
     host_view_only: AtomicBool,
-    image: Mutex<Option<Picture>>,
+    image: Mutex<Option<(Picture, Option<Instant>)>>,
     frames: AtomicU64,
     size: AtomicU32,
 }
 
 impl FrameSlot {
-    /// 取走最新的画面（没有新画面时为 `None`）。
+    /// 到期前只保留最新候选；没有后续帧时，窗口按返回的时长自行唤醒。
+    pub(super) fn display(&self, now: Instant) -> Result<Option<Picture>, Duration> {
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, Some(deadline))) = image.as_ref() {
+            if let Some(wait) = startup::remaining(*deadline, now) {
+                return Err(wait);
+            }
+        }
+        Ok(image.take().map(|(picture, _)| picture))
+    }
+
+    /// 取走最新的解码输出（包括未放行的候选），窗口显示用 display。
     pub fn take(&self) -> Option<Picture> {
         self.image
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+            .map(|(picture, _)| picture)
+    }
+
+    /// 自动切路时废弃旧连接未展示的候选。已经放行的窗口无需再等。
+    fn begin_stream(&self) -> bool {
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*image, Some((_, Some(_)))) {
+            *image = None;
+            return true;
+        }
+        self.frames() == 0
     }
 
     /// 一共收到的画面数。
@@ -904,13 +927,13 @@ impl FrameSlot {
         [u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1])]
     }
 
-    fn put(&self, picture: Picture) {
+    fn put(&self, picture: Picture, deadline: Option<Instant>) {
         let (w, h) = picture.size();
         let [w0, w1] = w.to_be_bytes();
         let [h0, h1] = h.to_be_bytes();
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
-        *self.image.lock().unwrap_or_else(PoisonError::into_inner) = Some(picture);
+        *self.image.lock().unwrap_or_else(PoisonError::into_inner) = Some((picture, deadline));
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -934,6 +957,7 @@ pub fn to_color_image(screen: &Screen) -> ColorImage {
 
 #[derive(Clone)]
 struct GuiSink {
+    deadline: Instant,
     mode: ViewMode,
     slot: Arc<FrameSlot>,
     repaint: Repaint,
@@ -956,9 +980,31 @@ impl ScreenSink for GuiSink {
         (self.repaint)();
     }
 
+    fn startup_probe(&self) -> Option<controller::StartupProbe> {
+        let deadline = self.deadline;
+        if !self.slot.begin_stream() || Instant::now() >= deadline {
+            return None;
+        }
+        let mut reader = peerdesk_media::slice_qp::SliceQp::new();
+        let mut quality = startup::Quality::default();
+        Some(Box::new(move |job| {
+            Instant::now() >= deadline
+                || job.header.codec == peerdesk_core::video::Codec::Tile
+                || quality.clear(
+                    (job.header.width, job.header.height),
+                    reader.frame(&job.data).qp,
+                )
+        }))
+    }
+
+    fn preview(&mut self, picture: &Picture) {
+        self.slot.put(picture.clone(), Some(self.deadline));
+        (self.repaint)();
+    }
+
     fn present(&mut self, picture: &Picture) {
         // 只是多一个引用，不拷贝像素、不转颜色
-        self.slot.put(picture.clone());
+        self.slot.put(picture.clone(), None);
         (self.repaint)();
     }
 }
@@ -1290,6 +1336,7 @@ pub(super) fn start_view_in_mode(
         switch: Arc::clone(&switch),
     };
     let sink = GuiSink {
+        deadline: Instant::now() + startup::LIMIT,
         mode: mode.clone(),
         slot: Arc::clone(&slot),
         repaint: Arc::clone(&emitter.repaint),
