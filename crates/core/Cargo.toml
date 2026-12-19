@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# 实验：有排队时限制超出 RS 保护范围的 H.264 大帧出队速率。
+h264-large-frame-pacing = []
 network-trace = []
 h264-burst-guard = []
 h264-batch-confidence = []

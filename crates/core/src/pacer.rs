@@ -271,6 +271,18 @@ impl Pacer {
         self.no_burst_until = now.plus(span);
     }
 
+    #[cfg(feature = "h264-large-frame-pacing")]
+    pub(crate) fn original_frame(&self) -> Option<u32> {
+        let head = self.queue.front()?;
+        if !self.probes.is_empty()
+            || head.kind != PacketKind::Media
+            || head.flags & crate::media::FLAG_PARITY != 0
+        {
+            return None;
+        }
+        Some(head.fragment?.0)
+    }
+
     pub(crate) fn starting_frame(&self) -> Option<u32> {
         let head = self.queue.front()?;
         match (head.kind, head.fragment) {

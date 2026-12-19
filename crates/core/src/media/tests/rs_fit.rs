@@ -166,3 +166,97 @@ fn encoding_and_reference_credit_have_independent_inclusive_limits() {
         65536
     );
 }
+
+#[test]
+fn large_delta_pacing_stays_with_originals_and_leaves_repairs_alone() {
+    use crate::pacer::Pacer;
+    let mut tx = MediaSender::detached(
+        SenderConfig {
+            start_bps: 30_000_000,
+            max_bps: 30_000_000,
+            profile: Profile::WIRELESS,
+            ..SenderConfig::default()
+        },
+        Codec::H264,
+    );
+    tx.set_reports(true);
+    tx.set_fec(Fec::Rs);
+    let ack = Feedback {
+        queue_delay_us: 26_500,
+        ..Feedback::default()
+    };
+    tx.on_feedback_datagram(Time(60_000), &encode_feedback_v2(&ack, &[], None))
+        .unwrap();
+    let now = Time(70_000);
+    let mut job = tx.start_frame(now, 50_000);
+    job.rate_bps = 7_896_000;
+    job.link_bps = 21_000_000;
+    let out = tx
+        .finish_frame(
+            now,
+            &job,
+            Some(closed_service_payload(337_893, false, 22)),
+            false,
+        )
+        .unwrap();
+    assert!(out.len() >= 256 && out.iter().all(|p| p.flags & FLAG_PARITY == 0));
+    let mut retry = out[0].clone();
+    retry.kind = PacketKind::Retransmit;
+    let mut pacer = Pacer::new(now);
+    pacer.push(out);
+    let normal = tx.pacing_bps(false);
+    assert!(normal > job.rate_bps);
+    let expected = if cfg!(feature = "h264-large-frame-pacing") {
+        job.rate_bps
+    } else {
+        normal
+    };
+    assert_eq!(tx.dispatch_bps(now, &pacer, false), expected);
+    let first = pacer.pop_ready(now, expected);
+    assert!(!first.is_empty());
+    assert_eq!(tx.dispatch_bps(now, &pacer, false), expected);
+    pacer.push_front(vec![retry]);
+    assert_eq!(tx.dispatch_bps(now, &pacer, false), normal);
+}
+
+#[cfg(feature = "h264-large-frame-pacing")]
+#[test]
+fn original_pacing_requires_fresh_pressure_and_an_unprotected_delta() {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.set_fec(Fec::Rs);
+    let now = Time(10_000);
+    let mut job = tx.start_frame(now, 20_000);
+    job.link_bps = 20_000_000;
+    job.rate_bps = 8_000_000;
+    let limit = |s: &MediaSender, job: &FrameJob| s.large_frame_pace(now, job, false, 291, 347_205);
+    assert_eq!(limit(&tx, &job), None);
+    for delay in [0, 26_500] {
+        let ack = Feedback {
+            queue_delay_us: delay,
+            ..Feedback::default()
+        };
+        tx.on_feedback_datagram(now, &encode_feedback_v2(&ack, &[], None))
+            .unwrap();
+        assert_eq!(limit(&tx, &job), (delay > 0).then_some(8_000_000));
+    }
+    assert_eq!(tx.large_frame_pace(now, &job, true, 291, 347_205), None);
+    assert_eq!(tx.large_frame_pace(now, &job, false, 255, 347_205), None);
+    assert_eq!(tx.large_frame_pace(now, &job, false, 291, 250_000), None);
+    assert_eq!(tx.large_frame_pace(now, &job, false, 291, 1_000_001), None);
+    assert_eq!(
+        tx.large_frame_pace(now.plus(tx.cfg.deadline_us + 1), &job, false, 291, 347_205),
+        None
+    );
+    job.rate_stale = true;
+    assert_eq!(limit(&tx, &job), None);
+    job.rate_stale = false;
+    job.rate_bps = 10_000_001;
+    assert_eq!(limit(&tx, &job), None);
+    job.rate_bps = 8_000_000;
+    tx.set_fec(Fec::Xor);
+    assert_eq!(limit(&tx, &job), None);
+    tx.set_fec(Fec::Rs);
+    tx.set_reports(false);
+    assert_eq!(limit(&tx, &job), None);
+}

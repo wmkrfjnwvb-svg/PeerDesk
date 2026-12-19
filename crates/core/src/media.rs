@@ -324,6 +324,9 @@ enum FollowingCapture {
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    /// 锁定这帧的原片出队上限，避免排到尾片时重新用旧链路峰值冲出。
+    #[cfg(feature = "h264-large-frame-pacing")]
+    original_pace: Option<u64>,
     resume: service::Resume,
     following: FollowingCapture,
     input: FrameInput,
@@ -1320,12 +1323,53 @@ impl MediaSender {
             .unwrap_or_else(|| crate::pacer::rate_for(legacy_pacing, rates.target_bps))
     }
 
+    // 大幅切换后，编码预算已因排队收紧，链路估计仍可能来自切换前。
+    // 超出 RS 符号空间后没有校验片，突发挤掉的每个原片都需要补发。
+    // 只借用开编时已有的预算，不改编码内容和重传审批，不锁住超过一秒的发送量。
+    #[cfg(feature = "h264-large-frame-pacing")]
+    fn large_frame_pace(
+        &self,
+        now: Time,
+        job: &FrameJob,
+        key: bool,
+        originals: usize,
+        media_bytes: u64,
+    ) -> Option<u64> {
+        if self.codec != Codec::H264
+            || self.fec != Fec::Rs
+            || !self.reports
+            || key
+            || originals < 256
+            || job.rate_stale
+            || job.rate_bps == 0
+            || job.rate_bps > job.link_bps / 2
+            || self.cfg.policy.big_frame_us == 0
+            || self.network.observation_age(now) > self.cfg.deadline_us
+            || self.last_observation()?.feedback.queue_delay_us == 0
+        {
+            return None;
+        }
+        let bits = media_bytes.saturating_mul(8);
+        (bits <= job.rate_bps
+            && bits.saturating_mul(1_000_000)
+                > job.link_bps.saturating_mul(self.cfg.policy.big_frame_us))
+        .then_some(job.rate_bps)
+    }
+
     /// 本次出队使用的速率。修复额度不参与编帧、队列忙闲判断或原片的发送速率估计。
     #[must_use]
     pub fn dispatch_bps(&self, now: Time, pacer: &crate::pacer::Pacer, legacy_pacing: bool) -> u64 {
         let normal = self.pacing_bps(legacy_pacing);
         if !self.reports {
             return normal;
+        }
+        #[cfg(feature = "h264-large-frame-pacing")]
+        if let Some(limit) = pacer
+            .original_frame()
+            .and_then(|id| self.recent.iter().rev().find(|k| k.frame == id))
+            .and_then(|k| k.original_pace)
+        {
+            return normal.min(limit);
         }
         // 发生过本地积压超龄且最近反馈仍有排队。新媒体先用可持续目标，
         // 不把为修复准备的短时速度交给新视频。
@@ -2221,6 +2265,8 @@ impl MediaSender {
         let deferred = std::mem::take(&mut self.deferred);
         self.recent.push_back(Kept {
             frame: frame_id,
+            #[cfg(feature = "h264-large-frame-pacing")]
+            original_pace: self.large_frame_pace(now, job, encoded.key, data_count, wire),
             resume: service::Resume::published(job, deferred && background.is_some(), reserved),
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
