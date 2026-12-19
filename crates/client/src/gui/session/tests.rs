@@ -1996,7 +1996,13 @@ fn startup_latest_preview_expires_without_another_decode() {
     let slot = FrameSlot::default();
     let now = Instant::now();
     let deadline = now + startup::LIMIT;
-    let put = |w, until| slot.put(Picture::Rgb(Arc::new(Screen::new(w, 16, 0))), until);
+    let put = |w, until| {
+        slot.put(
+            u32::from(w),
+            Picture::Rgb(Arc::new(Screen::new(w, 16, 0))),
+            until,
+        )
+    };
     assert!(slot.begin_stream());
     assert!(put(16, Some(deadline)));
     assert_eq!(slot.display(now).err(), Some(startup::LIMIT));
@@ -2008,16 +2014,118 @@ fn startup_latest_preview_expires_without_another_decode() {
     assert!(!slot.begin_stream());
     let next = FrameSlot::default();
     next.put(
+        0,
         Picture::Rgb(Arc::new(Screen::new(16, 16, 0))),
         Some(deadline),
     );
     assert!(next.begin_stream());
     assert!(next.display(deadline).unwrap().is_none());
     next.put(
+        0,
         Picture::Rgb(Arc::new(Screen::new(32, 16, 0))),
         Some(deadline),
     );
-    next.put(Picture::Rgb(Arc::new(Screen::new(64, 16, 0))), None);
+    next.put(0, Picture::Rgb(Arc::new(Screen::new(64, 16, 0))), None);
     assert_eq!(next.display(now).unwrap().unwrap().size(), (64, 16));
     assert_eq!(next.frames(), 1, "切路和被替代的预览都不能虚增帧数");
+}
+
+#[test]
+fn display_trace_keeps_only_pulled_frames_and_measures_queue_time() {
+    let now = Instant::now();
+    let mut pulls = startup::Pulls::default();
+    let queued = Duration::from_micros(123);
+    let first = pulls.push(7, now, now + queued, true).unwrap();
+    assert!(first.contains("timeout=true") && first.contains("pull_frame_gap_wait_us=7/0/123"));
+    assert!(pulls
+        .push(9, now, now + queued + Duration::from_millis(20), false)
+        .is_none());
+    let line = pulls.take_line().unwrap();
+    assert!(line.contains("9/20000/20123"));
+    assert!(pulls.take_line().is_none());
+    assert!(pulls
+        .push(12, now, now + Duration::from_secs(2), false)
+        .is_some());
+}
+
+#[test]
+fn server_receives_matching_real_records_after_viewer_closes() {
+    use crate::gui::settings::ServerSettings;
+    use peerdesk_core::record::{Record, Recording};
+    use std::io::Read;
+
+    let root = temp_dir("real-paired-logs");
+    let (server, _signal, _rt) = crate::sessionlog::tests::start_server(&root);
+    let host_dir = root.join("host");
+    let ctrl_dir = root.join("controller");
+    let settings = ServerSettings {
+        addr: server.addr.to_string(),
+        pin: to_hex(&server.pin.unwrap()),
+        account: String::new(),
+    };
+    settings.save(&host_dir).unwrap();
+    settings.save(&ctrl_dir).unwrap();
+    let (h, port, mut seen) = host(&host_dir, "secret-pw", None);
+    let v = start_view(local(port, None), "secret-pw", ctrl_dir, counter().0);
+    let deadline = Instant::now() + WAIT;
+    while !matches!(v.frames().display(Instant::now()), Ok(Some(_))) {
+        assert!(Instant::now() < deadline, "没有取到首图");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(v);
+    wait_for(
+        || h.poll(),
+        &mut seen,
+        |e| matches!(e, HostEvent::SessionEnded(_)),
+    );
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let mut ids = std::collections::BTreeMap::new();
+        for day in std::fs::read_dir(root.join("logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            for file in std::fs::read_dir(day.path()).unwrap().flatten() {
+                let path = file.path();
+                if !path.to_string_lossy().ends_with(".pdsr.gz") {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                let data = std::fs::read(&path).unwrap();
+                if flate2::read::GzDecoder::new(data.as_slice())
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                {
+                    continue; // 服务器仍在写盘
+                }
+                let record = Recording::parse(&bytes).unwrap();
+                assert!(!record.stats.truncated_tail && record.stats.bad_blocks == 0);
+                assert!(record
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e.record, Record::End(_))));
+                assert_eq!(record.meta.commit.as_deref(), Some(env!("PEERDESK_COMMIT")));
+                let role = record.meta.role.name();
+                let id = record.meta.session_id.unwrap();
+                let log = path.with_extension("").with_extension("log.gz");
+                let mut text = String::new();
+                flate2::read::GzDecoder::new(std::fs::File::open(log).unwrap())
+                    .read_to_string(&mut text)
+                    .unwrap();
+                let [a, b, c, d, ..] = id;
+                assert!(text.contains(&format!("records={role}/{a:02x}{b:02x}{c:02x}{d:02x}")));
+                assert!(text.contains("attached=1 skipped=0 unreadable=0 pending=0"));
+                let _ = ids.insert(role, id);
+            }
+        }
+        if ids.len() == 2 {
+            assert_eq!(ids.get("host"), ids.get("controller"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "服务端未收到双端记录");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
 }

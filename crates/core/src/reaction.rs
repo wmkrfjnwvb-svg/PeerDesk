@@ -533,12 +533,21 @@ impl ReactionWindow {
         let col = |f: fn(&Reaction) -> u64| -> String {
             ms(median(&self.reactions.iter().map(f).collect::<Vec<_>>()))
         };
+        // 每秒一批，保留实际样本供会话级分位数统计和逐帧对照。没有按键、坐标或输入内容。
+        let samples = self
+            .reactions
+            .iter()
+            .take(128)
+            .map(|r| format!("{}/{}", r.frame_id, r.total_us))
+            .collect::<Vec<_>>()
+            .join(",");
+        let omitted = self.reactions.len().saturating_sub(128);
         let busy = |b: Busy| self.reactions.iter().filter(|r| r.host.busy == b).count();
         Some(format!(
             "操作响应 {} 次（发出操作到显示第一幅带上它的画面）：中位 {} ms，最大 {} ms；各段中位：\
              发出→收到首包 {} ms（其中被控端 注入→画面变了 {} ms、等编码器 {} ms、编码 {} ms），\
              收到→解码完 {} ms，解码完→交给界面 {} ms；被控端画面变了的时候编码器正忙 {} 次\
-             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次",
+             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次 response_frame_us={samples} omitted={omitted}",
             self.reactions.len(),
             ms(median(&self.totals)),
             ms(self.totals.iter().copied().max().unwrap_or(0)),
@@ -910,7 +919,8 @@ mod tests {
         assert_eq!(w.next_frame(), &[12_000]);
         let line = w.line().unwrap();
         assert!(
-            line.contains("操作响应 3 次")
+            line.contains("response_frame_us=1/60000,1/90000,1/70000")
+                && line.contains("操作响应 3 次")
                 && line.contains("中位 70.0 ms，最大 90.0 ms")
                 && line.contains("发出→收到首包 63.0 ms")
                 && line.contains("注入→画面变了 20.0 ms、等编码器 9.0 ms、编码 11.0 ms")

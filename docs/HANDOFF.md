@@ -14,6 +14,8 @@
 
 本机后续先查 `target-history/office-candidate/README.md` 的分项证据，原版慢放和会话索引保持独立。当前优先复核 Mac 控制 Windows 的静止后点击和切窗长尾，然后在 IPv6、移动网与跨运营商条件下核对首次和最终直连、重试与中继用量。Windows 预读导致传输的反馈仍然开放，按[双端对照方法](clipboard.md)验证。不要把观察日志当作修复。
 
+**真机回传优先使用服务端会话归档。** 双端装同一分支包，打开“连接记录”和“上传普通会话日志”，使用同一收集服务器。测试结束后正常断开并让应用留在后台。优先收对应日期目录内的两端 `.log.gz` 和全部 `.pdsr.gz`。按[回传清单](roadmap/office-candidate.md#真机回传)查缺失和串联关系，有明确缺口时才按需补单端资料。
+
 ## 先前客户端交接
 
 **当前开发分支 `feat/mobile-tools-host`**　承接 `fix/clipboard-files-vault` 的 `03dba16c`。双端同版验收，见[安装、密码回退、手机权限与 UI 回归](mobile-tools.md)和[剪贴板连接与平台验收](clipboard.md)。自适应实验暂停，另见 `h264/adaptive-policy` 的 `ad5ac5a3`。没有把试验策略合进本轮。

@@ -188,7 +188,7 @@ fn noise(len: usize, mut x: u32) -> Vec<u8> {
 
 #[test]
 fn oversized_material_is_trimmed_or_skipped() {
-    // 日志装不下：丢最早的一半，直到装得下；一行都装不下就空
+    // 日志装不下：保留首尾，并标出中间缺行
     let text: String = (0..64)
         .map(|i| {
             let line: String = noise(200, 7 + i)
@@ -198,12 +198,16 @@ fn oversized_material_is_trimmed_or_skipped() {
             format!("{i:04} {line}\n")
         })
         .collect();
-    let small = fit_log(&text, 1500);
+    let small = fit_log("header\n", &text, 1500);
     assert!(small.len() <= 1500);
     let text_back = gunzip(&small);
-    assert!(text_back.contains("0063 ") && !text_back.contains("0000 "));
-    assert!(fit_log("abc\n", 1).is_empty());
-    assert!(fit_log("", 1000).len() > 1, "空文本也是合法的 gzip");
+    assert!(
+        text_back.contains("0063 ")
+            && text_back.starts_with("header\n0000 ")
+            && text_back.contains("omitted_lines=")
+    );
+    assert!(fit_log("", "abc\n", 1).is_empty());
+    assert!(fit_log("", "", 1000).len() > 1, "空文本也是合法的 gzip");
 
     // 会话记录太大：跳过（随机数据压不下去）
     let dir = temp("big");
@@ -296,7 +300,7 @@ fn report_lines_do_not_panic() {
     }
 }
 
-pub(super) fn start_server(
+pub(crate) fn start_server(
     data: &Path,
 ) -> (
     Server,
@@ -438,4 +442,110 @@ fn wrong_server_identity_fails_with_a_reason() {
     );
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn server_bundle_identifies_build_and_prioritizes_this_visit() {
+    let dir = temp("manifest");
+    write_logs(&dir);
+    let records = dir.join(crate::diag_record::DIR);
+    std::fs::create_dir_all(&records).unwrap();
+    for i in 0..MAX_PARTS {
+        std::fs::write(
+            records.join(format!("20261207T082950Z-{i:08x}-host.pdsr")),
+            b"previous",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        records.join("20261207T083100Z-0a0b0c0d-host.pdsr"),
+        b"current",
+    )
+    .unwrap();
+    std::fs::write(
+        records.join("20261207T083101Z-af00abcd-host.pdsr.part"),
+        b"unfinished",
+    )
+    .unwrap();
+    let p = prepare(&dir, Role::Host, &window()).unwrap();
+    assert_eq!(gunzip(&p.upload.parts[1].data), "current");
+    let text = gunzip(&p.upload.parts[0].data);
+    assert!(text.contains(&crate::crashreport::build_info()));
+    assert!(text.contains("role=host"));
+    assert!(text.contains("start_ms=1796632200000 end_ms=1796632320000"));
+    assert!(text.contains("attached=7 skipped=2 unreadable=0 pending=1"));
+    assert!(text.contains("records=host/0a0b0c0d"));
+    assert!(!text.contains("af00abcd") && !text.contains("203.0.113.9"));
+    assert!(p.upload.payload_len() <= MAX_UPLOAD);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn both_server_archives_include_the_same_session_after_async_finalize() {
+    let dir = temp("paired");
+    let root = dir.join("server");
+    let (server, _signal, _rt) = start_server(&root);
+    for role in [Role::Host, Role::Controller] {
+        let client = dir.join(role.name());
+        write_logs(&client);
+        let records = client.join(crate::diag_record::DIR);
+        std::fs::create_dir_all(&records).unwrap();
+        let name = format!("20261207T083100Z-a1b2c3d4-{}.pdsr", role.name());
+        let part = records.join(format!("{name}.part"));
+        std::fs::write(&part, b"session").unwrap();
+        let mut waits = 0;
+        wait_for_records(&client, &window(), |_| {
+            waits += 1;
+            std::fs::rename(&part, records.join(&name)).unwrap();
+        });
+        assert_eq!(waits, 1);
+        let Outcome::Uploaded(_, id) = run(&client, &server, role, &window()) else {
+            panic!("server did not store session")
+        };
+        let stem = root.join("logs").join(id);
+        let text = gunzip(&std::fs::read(stem.with_extension("log.gz")).unwrap());
+        assert!(text.contains(&format!("records={}/a1b2c3d4", role.name())));
+        assert!(text.contains("pending=0") && text.contains("attached=1"));
+        assert!(!text.contains("203.0.113.9"));
+        assert_eq!(
+            gunzip(&std::fs::read(stem.with_extension("pdsr.gz")).unwrap()),
+            "session"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_explicit_rate_limits_are_retried_and_retries_are_bounded() {
+    let limited = Outcome::Refused(peerdesk_core::sessionlog::status_text(
+        peerdesk_core::sessionlog::STATUS_TOO_OFTEN,
+    ));
+    let mut sent = 0;
+    let mut waits = Vec::new();
+    let result = retry_limited(
+        || {
+            sent += 1;
+            limited.clone()
+        },
+        |d| waits.push(d),
+    );
+    assert_eq!(result, limited);
+    assert_eq!(sent, 3);
+    assert_eq!(waits, vec![Duration::from_secs(31); 2]);
+    let mut sequence = [limited, Outcome::Off].into_iter();
+    assert_eq!(
+        retry_limited(|| sequence.next().unwrap(), |_| {}),
+        Outcome::Off
+    );
+    for outcome in [
+        Outcome::Refused("full"),
+        Outcome::Failed("timeout".into()),
+        Outcome::Unsupported,
+        Outcome::Uploaded(13, "ok".into()),
+    ] {
+        assert_eq!(
+            retry_limited(|| outcome.clone(), |_| panic!("unexpected retry")),
+            outcome
+        );
+    }
 }

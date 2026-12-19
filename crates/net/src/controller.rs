@@ -48,6 +48,15 @@ pub trait ScreenSink: Send {
         None
     }
 
+    /// 同一个帧号贯穿发送记录、解码、输入响应和窗口取图。无需诊断的接收端沿用原接口。
+    fn deliver(&mut self, _frame_id: u32, ready: bool, picture: &Picture) {
+        if ready {
+            self.present(picture);
+        } else {
+            self.preview(picture);
+        }
+    }
+
     /// 还未达到首屏条件的候选。
     fn preview(&mut self, picture: &Picture) {
         self.present(picture);
@@ -660,11 +669,7 @@ pub async fn run(
                     }
                     tracer.record(link.now(), trace, Stage::FrameDelivered, u64::from(frame_id));
                     let presenting = std::time::Instant::now();
-                    if ready {
-                        sink.present(&picture);
-                    } else {
-                        sink.preview(&picture);
-                    }
+                    sink.deliver(frame_id, ready, &picture);
                     let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
                     // 旧版 PDSR 的 Shown 记录解码交回（含预览），保持历史对照口径。
                     if let Some(j) = &journal {

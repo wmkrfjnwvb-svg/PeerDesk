@@ -476,6 +476,14 @@ impl Recorder {
             .write(true)
             .create_new(true)
             .open(&part)?;
+        // 和服务器 .log.gz 清单及两端 .pdsr 的短会话号一致，不记录目录和设备标识。
+        if let Some([a, b, c, d, ..]) = meta.session_id {
+            crate::note!(
+                info,
+                "session_stream role={} id={a:02x}{b:02x}{c:02x}{d:02x}",
+                meta.role.name()
+            );
+        }
         let out = FileOutput {
             file,
             dir: dir.to_owned(),

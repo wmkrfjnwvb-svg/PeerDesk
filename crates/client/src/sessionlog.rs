@@ -3,7 +3,7 @@
 //!
 //! - 开关：默认开；数据目录里有 `log-upload-off` 这个空文件就是关（和 `diag_record` 的开关同一个做法）。
 //! - 时间窗口：会话开始前 30 秒到结束后 5 秒（前面多带一点，连接阶段的日志在会话“开始”之前）。
-//! - 上传在后台线程里做，有超时，不挡会话收尾和界面；失败只记一行日志，不重试。
+//! - 上传在后台线程里做，有超时，不挡会话收尾和界面；服务端明确限频时才延后重试，同一窗口最多再试两次。
 //!   老服务器不认识这种上传，记一行“服务器不支持上传日志，需要更新服务器”，同一个服务器本次运行不再试。
 //! - 逻辑都在这里（取窗口、压缩、凑上传），连服务器那一步在 `peerdesk_net::rendezvous::upload_session_log`。
 
@@ -159,20 +159,40 @@ fn record_start_secs(name: &str) -> Option<u64> {
 /// 窗口里开始的会话记录（正常结束的 `.pdsr`，不含写到一半的 `.part`），按时间排。
 #[must_use]
 pub fn records_in_window(records: &Path, window: &Window) -> Vec<PathBuf> {
+    scan_records(records, window).0
+}
+
+/// 记录线程会异步把 .part 改为正式文件，未收尾的只计数。
+fn scan_records(records: &Path, window: &Window) -> (Vec<PathBuf>, usize) {
     let (from, to) = window.log_range_ms();
-    let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(records)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let secs = record_start_secs(&e.file_name().to_string_lossy())?;
-            (from / 1000..=to / 1000)
-                .contains(&secs)
-                .then(|| (secs, e.path()))
-        })
-        .collect();
+    let mut found = Vec::new();
+    let mut pending = 0;
+    for entry in std::fs::read_dir(records).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let part = name.strip_suffix(".part");
+        if record_start_secs(part.unwrap_or(&name))
+            .is_some_and(|secs| (from / 1000..=to / 1000).contains(&secs))
+        {
+            if part.is_some() {
+                pending += 1;
+            } else {
+                found.push(entry.path());
+            }
+        }
+    }
     found.sort();
-    found.into_iter().map(|(_, p)| p).collect()
+    (found, pending)
+}
+
+/// 只接受记录器生成的短会话号和角色，禁止把任意本机文件名拼进上传清单。
+fn record_tag(path: &Path) -> Option<(&str, &str)> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".pdsr")?;
+    let (id, role) = name.get(17..)?.split_once('-')?;
+    (id.len() == 8
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(role, "controller" | "host"))
+    .then_some((role, id))
 }
 
 /// gzip 压缩。
@@ -183,18 +203,33 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     enc.finish().unwrap_or_default()
 }
 
-/// 把脱敏后的日志压成一份，压缩后超过 `budget` 就丢掉最早的一半行再试，直到装得下。
-fn fit_log(text: &str, budget: usize) -> Vec<u8> {
-    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+/// 超预算时保留连接与收尾，明确标记中间缺了多少行。清单始终保留。
+fn fit_log(header: &str, text: &str, budget: usize) -> Vec<u8> {
+    let packed = gzip(format!("{header}{text}").as_bytes());
+    if packed.len() <= budget {
+        return packed;
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut keep = lines.len() / 2;
     loop {
-        let packed = gzip(lines.concat().as_bytes());
+        let (head, _) = lines.split_at(keep.div_ceil(2));
+        let (_, tail) = lines.split_at(lines.len() - keep / 2);
+        let packed = gzip(
+            format!(
+                "{header}{}[session_diag omitted_lines={}]\n{}",
+                head.concat(),
+                lines.len() - keep,
+                tail.concat()
+            )
+            .as_bytes(),
+        );
         if packed.len() <= budget {
             return packed;
         }
-        if lines.len() <= 1 {
+        if keep == 0 {
             return Vec::new();
         }
-        lines = lines.split_off(lines.len() / 2);
+        keep /= 2;
     }
 }
 
@@ -208,40 +243,66 @@ pub struct Prepared {
 }
 
 /// 凑一次上传：窗口里的日志（脱敏）加窗口里的会话记录，合计压缩后不超过 [`MAX_UPLOAD`]。
-/// 日志优先；记录一份一份往里放，放不下的跳过。窗口里什么都没有返回 `None`。
+/// 优先保留本次同角色的逐帧记录，文本至少预留 128 KiB，窗口里什么都没有返回 `None`。
 #[must_use]
 pub fn prepare(data_dir: &Path, role: Role, window: &Window) -> Option<Prepared> {
     let text = read_log(&data_dir.join("logs"), window);
-    let redacted = Redactor::new().text(&text);
+    let (mut paths, pending) = scan_records(&data_dir.join(crate::diag_record::DIR), window);
+    let start = unix_ms(window.start);
+    let end = unix_ms(window.end);
     let mut parts = Vec::new();
-    let mut used = 0usize;
-    if !redacted.is_empty() {
-        let data = fit_log(&redacted, MAX_UPLOAD);
-        used += data.len();
-        parts.push(Part {
-            kind: PartKind::Log,
-            data,
-        });
-    }
-    let mut skipped = 0;
-    for path in records_in_window(&data_dir.join(crate::diag_record::DIR), window) {
+    let mut tags = Vec::new();
+    let (mut skipped, mut unreadable) = (0, 0);
+    let mut left = MAX_UPLOAD;
+    // 重连/切路时窗口可能覆盖多份旧记录，不要让上次访问挤掉本次访问。
+    paths.reverse();
+    paths.sort_by_key(|path| {
+        let in_visit = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(record_start_secs)
+            .is_some_and(|t| (start / 1000..=end / 1000).contains(&t));
+        let same_role = record_tag(path).is_some_and(|(r, _)| r == role.name());
+        (!same_role, !in_visit)
+    });
+    for path in paths {
+        if parts.len() >= MAX_PARTS - 1 {
+            skipped += 1;
+            continue;
+        }
         let Ok(raw) = std::fs::read(&path) else {
+            unreadable += 1;
             continue;
         };
         let data = gzip(&raw);
-        if parts.len() < MAX_PARTS && used + data.len() <= MAX_UPLOAD {
-            used += data.len();
-            parts.push(Part {
-                kind: PartKind::Record,
-                data,
-            });
-        } else {
+        if data.len() > left.saturating_sub(128 * 1024) {
             skipped += 1;
+            continue;
         }
+        left -= data.len();
+        tags.push(
+            record_tag(&path).map_or_else(|| "unknown".to_owned(), |(r, id)| format!("{r}/{id}")),
+        );
+        parts.push(Part {
+            kind: PartKind::Record,
+            data,
+        });
     }
-    if parts.is_empty() {
+    if parts.is_empty() && text.is_empty() && pending + unreadable + skipped == 0 {
         return None;
     }
+    let header = format!(
+        "[session_diag v=1] {} role={} start_ms={start} end_ms={end} recording={} attached={} skipped={skipped} unreadable={unreadable} pending={pending} records={}\n",
+        crate::crashreport::build_info(), role.name(), crate::diag_record::enabled(data_dir), parts.len(), tags.join(",")
+    );
+    let data = fit_log(&header, &Redactor::new().text(&text), left);
+    parts.insert(
+        0,
+        Part {
+            kind: PartKind::Log,
+            data,
+        },
+    );
     Some(Prepared {
         upload: Upload {
             id: window.id(role),
@@ -353,6 +414,31 @@ pub fn report(outcome: &Outcome, id: &str) {
     }
 }
 
+// 记录器在独立线程收尾。仅在窗口内有未完成的文件时等待，崩溃遗留文件不能无限阻塞。
+fn wait_for_records(dir: &Path, window: &Window, mut sleep: impl FnMut(Duration)) {
+    let records = dir.join(crate::diag_record::DIR);
+    for _ in 0..20 {
+        if scan_records(&records, window).1 == 0 {
+            break;
+        }
+        sleep(AFTER / 20);
+    }
+}
+
+// 服务器在读正文之前拒绝同设备 30 秒内的再次上传。未知结果不重试，避免重复写入。
+fn retry_limited(mut send: impl FnMut() -> Outcome, mut sleep: impl FnMut(Duration)) -> Outcome {
+    use peerdesk_core::sessionlog::{status_text, STATUS_TOO_OFTEN};
+    let mut outcome = send();
+    for _ in 0..2 {
+        if outcome != Outcome::Refused(status_text(STATUS_TOO_OFTEN)) {
+            break;
+        }
+        sleep(Duration::from_secs(31));
+        outcome = send();
+    }
+    outcome
+}
+
 /// 会话结束后在后台线程里上传。`server` 是本机登记的服务器（没有就不传）。立刻返回，不挡会话收尾。
 pub fn upload_in_background(
     data_dir: &Path,
@@ -371,10 +457,24 @@ pub fn upload_in_background(
     let _ = std::thread::Builder::new()
         .name("peerdesk-log-upload".into())
         .spawn(move || {
-            let outcome = run(&data_dir, &server, role, &window);
+            use crate::gui::{i18n::ZH, settings::ServerSettings};
+            wait_for_records(&data_dir, &window, std::thread::sleep);
+            let outcome = retry_limited(
+                || {
+                    // 不重定向旧窗口。开关由 run 在每次发送前复核。
+                    let current = ServerSettings::try_load(&data_dir)
+                        .ok()
+                        .and_then(|s| s.server(&ZH).ok());
+                    if current != Some(server) {
+                        return Outcome::Off;
+                    }
+                    run(&data_dir, &server, role, &window)
+                },
+                std::thread::sleep,
+            );
             report(&outcome, &window.id(role));
         });
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

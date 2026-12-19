@@ -876,11 +876,20 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
 
 // ---------------------------------------------------------------- 控制端
 
+#[derive(Debug)]
+struct QueuedPicture {
+    picture: Picture,
+    deadline: Option<Instant>,
+    frame_id: u32,
+    queued: Instant,
+}
+
 /// 最新一帧画面，界面取走后清空。存解码器给的格式（NV12 或 RGB），界面在显卡上转颜色。
 #[derive(Debug, Default)]
 pub struct FrameSlot {
     host_view_only: AtomicBool,
-    image: Mutex<Option<(Picture, Option<Instant>)>>,
+    image: Mutex<Option<QueuedPicture>>,
+    pulls: Mutex<startup::Pulls>,
     frames: AtomicU64,
     size: AtomicU32,
 }
@@ -889,18 +898,39 @@ impl FrameSlot {
     /// 到期前只保留最新候选；没有后续帧时，窗口按返回的时长自行唤醒。
     pub(super) fn display(&self, now: Instant) -> Result<Option<Picture>, Duration> {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, Some(deadline))) = image.as_ref() {
-            if let Some(wait) = startup::remaining(*deadline, now) {
+        if let Some(deadline) = image.as_ref().and_then(|p| p.deadline) {
+            if let Some(wait) = startup::remaining(deadline, now) {
                 return Err(wait);
             }
         }
-        Ok(image.take().map(|(picture, deadline)| {
-            if deadline.is_some() {
-                self.frames.fetch_add(1, Ordering::Relaxed);
-                log::info!("首屏等待到期，窗口取走最新候选");
-            }
-            picture
-        }))
+        let Some(frame) = image.take() else {
+            return Ok(None);
+        };
+        let timeout = frame.deadline.is_some();
+        if timeout {
+            self.frames.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(image);
+        let line = self
+            .pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(frame.frame_id, frame.queued, now, timeout);
+        if let Some(line) = line {
+            log::info!("{line}");
+        }
+        Ok(Some(frame.picture))
+    }
+
+    fn flush_pulls(&self) {
+        let line = self
+            .pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_line();
+        if let Some(line) = line {
+            log::info!("{line}");
+        }
     }
 
     /// 取走最新的解码输出（包括未放行的候选），窗口显示用 display。
@@ -909,13 +939,13 @@ impl FrameSlot {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-            .map(|(picture, _)| picture)
+            .map(|frame| frame.picture)
     }
 
     /// 自动切路时废弃旧连接未展示的候选。已经放行的窗口无需再等。
     fn begin_stream(&self) -> bool {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*image, Some((_, Some(_)))) {
+        if image.as_ref().is_some_and(|frame| frame.deadline.is_some()) {
             *image = None;
             return true;
         }
@@ -934,15 +964,23 @@ impl FrameSlot {
     }
 
     /// 返回是否需要立即唤醒。相同截止时间的候选复用第一次设置的窗口定时器。
-    fn put(&self, picture: Picture, deadline: Option<Instant>) -> bool {
+    fn put(&self, frame_id: u32, picture: Picture, deadline: Option<Instant>) -> bool {
         let (w, h) = picture.size();
         let [w0, w1] = w.to_be_bytes();
         let [h0, h1] = h.to_be_bytes();
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        let wake = deadline.is_none() || image.as_ref().is_none_or(|(_, old)| *old != deadline);
-        *image = Some((picture, deadline));
+        let wake = deadline.is_none()
+            || image
+                .as_ref()
+                .is_none_or(|frame| frame.deadline != deadline);
+        *image = Some(QueuedPicture {
+            frame_id,
+            picture,
+            deadline,
+            queued: Instant::now(),
+        });
         if deadline.is_none() {
             self.frames.fetch_add(1, Ordering::Relaxed);
         }
@@ -994,31 +1032,51 @@ impl ScreenSink for GuiSink {
 
     fn startup_probe(&self) -> Option<controller::StartupProbe> {
         let deadline = self.deadline;
+        self.slot.flush_pulls();
         if !self.slot.begin_stream() || Instant::now() >= deadline {
             return None;
         }
         let mut reader = peerdesk_media::slice_qp::SliceQp::new();
         let mut quality = startup::Quality::default();
+        let mut first = true;
         Some(Box::new(move |job| {
-            Instant::now() >= deadline
-                || job.header.codec == peerdesk_core::video::Codec::Tile
-                || quality.clear(
-                    (job.header.width, job.header.height),
-                    reader.frame(&job.data).qp,
-                )
+            let now = Instant::now();
+            let expired = now >= deadline;
+            let tile = job.header.codec == peerdesk_core::video::Codec::Tile;
+            let size = (job.header.width, job.header.height);
+            let qp = if expired || tile {
+                None
+            } else {
+                reader.frame(&job.data).qp
+            };
+            let ready = expired || tile || quality.clear(size, qp);
+            if first || ready {
+                let elapsed = now
+                    .saturating_duration_since(deadline - startup::LIMIT)
+                    .as_millis();
+                log::info!("startup_probe frame={} elapsed_ms={elapsed} size={}x{} qp={qp:?} expired={expired} ready={ready}", job.frame_id, size.0, size.1);
+                first = false;
+            }
+            ready
         }))
     }
 
-    fn preview(&mut self, picture: &Picture) {
-        if self.slot.put(picture.clone(), Some(self.deadline)) {
+    fn deliver(&mut self, frame_id: u32, ready: bool, picture: &Picture) {
+        // 只复制引用，过渡候选复用同一个唤醒定时器。
+        if self
+            .slot
+            .put(frame_id, picture.clone(), (!ready).then_some(self.deadline))
+        {
             (self.repaint)();
         }
     }
 
+    fn preview(&mut self, picture: &Picture) {
+        self.deliver(0, false, picture);
+    }
+
     fn present(&mut self, picture: &Picture) {
-        // 只是多一个引用，不拷贝像素、不转颜色
-        self.slot.put(picture.clone(), None);
-        (self.repaint)();
+        self.deliver(0, true, picture);
     }
 }
 
@@ -1416,6 +1474,7 @@ async fn view_main(
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
     let upload_dir = data_dir.clone();
+    let slot = Arc::clone(&sink.slot);
     let env: Arc<dyn ViewEnv> = Arc::new(GuiEnv {
         lag: Mutex::default(),
         purpose,
@@ -1452,6 +1511,7 @@ async fn view_main(
         ),
         Err(e) => peerdesk_net::note!(warn, "控制：连接或会话失败：{e}"),
     }
+    slot.flush_pulls();
     // 会话结束：后台上传这次的日志（立刻返回，不挡收尾；开关、超时、失败都在 sessionlog 里处理）
     upload_logs(
         &upload_dir,
@@ -1476,6 +1536,16 @@ impl ViewEnv for GuiEnv {
     }
 
     fn event(&self, event: viewer::ViewEvent) {
+        if let viewer::ViewEvent::Connected { route, rtts, .. } = &event {
+            let elapsed = Instant::now()
+                .saturating_duration_since(self.sink.deadline - startup::LIMIT)
+                .as_millis();
+            log::info!(
+                "visit_path elapsed_ms={elapsed} route={route:?} direct_us={:?} relay_us={:?}",
+                rtts.direct_us,
+                rtts.relay_us
+            );
+        }
         crate::sessionlog::quality::observe_view(&self.lag, &self.data_dir, &event);
         self.ev.send(ViewEvent::from(event));
     }
@@ -1529,7 +1599,7 @@ impl ViewHandle {
     /// 走正常放行路径。只有完成首屏的夹具才允许使用远端操作。
     pub(super) fn offline_picture(&self) {
         self.slot
-            .put(Picture::Rgb(Arc::new(Screen::new(320, 192, 0))), None);
+            .put(0, Picture::Rgb(Arc::new(Screen::new(320, 192, 0))), None);
     }
 
     pub(super) fn offline_sound(&self) -> watch::Receiver<bool> {
