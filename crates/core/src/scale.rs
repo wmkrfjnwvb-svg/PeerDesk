@@ -126,6 +126,11 @@ impl ScalePolicy {
         }
     }
 
+    /// 保留已经记录的首次变化时间，只对齐尚未编码的首幅显卡画面。
+    pub(crate) fn start_native(&mut self) {
+        self.permille = FULL_PERMILLE;
+    }
+
     /// 现在的比例（千分比）。
     #[must_use]
     pub const fn permille(&self) -> u16 {

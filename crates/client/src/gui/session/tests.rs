@@ -1990,3 +1990,31 @@ async fn aborted_picture_task_releases_the_host_for_another_controller() {
     let mut table = serving.table.lock().unwrap();
     assert!(matches!(table.slots.arrive([2; 32]), Arrive::First(_)));
 }
+
+#[test]
+fn startup_latest_preview_expires_without_another_decode() {
+    let slot = FrameSlot::default();
+    let now = Instant::now();
+    let deadline = now + startup::LIMIT;
+    let put = |w, until| slot.put(Picture::Rgb(Arc::new(Screen::new(w, 16, 0))), until);
+    assert!(slot.begin_stream());
+    put(16, Some(deadline));
+    assert_eq!(slot.display(now).err(), Some(startup::LIMIT));
+    put(32, Some(deadline));
+    assert_eq!(slot.display(deadline).unwrap().unwrap().size(), (32, 16));
+    assert!(slot.display(deadline).unwrap().is_none());
+    assert!(!slot.begin_stream());
+    let next = FrameSlot::default();
+    next.put(
+        Picture::Rgb(Arc::new(Screen::new(16, 16, 0))),
+        Some(deadline),
+    );
+    assert!(next.begin_stream());
+    assert!(next.display(deadline).unwrap().is_none());
+    next.put(
+        Picture::Rgb(Arc::new(Screen::new(32, 16, 0))),
+        Some(deadline),
+    );
+    next.put(Picture::Rgb(Arc::new(Screen::new(64, 16, 0))), None);
+    assert_eq!(next.display(now).unwrap().unwrap().size(), (64, 16));
+}

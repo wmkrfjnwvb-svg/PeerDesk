@@ -1268,8 +1268,12 @@ impl Accepted {
                         u16::try_from(packed & 0xffff).unwrap_or(0),
                     )));
                     // 编码尺寸告诉采集端：能在显卡上缩放的来源之后就按它采（变了才告诉）
+                    let native = source.inner.native_size();
+                    if target_size.is_none() {
+                        media.align_first_capture(&frame, native);
+                    }
                     let target = peerdesk_core::scale::even_size(
-                        media.encode_size(source.inner.native_size().unwrap_or(screen_size)),
+                        media.encode_size(native.unwrap_or(screen_size)),
                     );
                     if target_size.replace(target) != Some(target) {
                         source.inner.set_target_size(target);

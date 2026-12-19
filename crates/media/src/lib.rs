@@ -1714,6 +1714,22 @@ impl H264Encoder {
         let pixels = u64::try_from(w.saturating_mul(h)).unwrap_or(u64::MAX);
         let target = u64::try_from(self.last_budget).unwrap_or(u64::MAX);
         let key_allowed = self.burst_bytes(kind, target, self.encode_bps(self.last_budget));
+        // 原尺寸显卡首图没有前帧可参考。常规 100 ms 额度连 QP 51 的
+        // 预计大小都装不下时，只为首次关键帧放宽估算，最多多给四级 QP。
+        // 不借用硬编码率下限，不改变发送节奏或覆盖显式限额。
+        let key_allowed = if self.frame_id == 1
+            && key
+            && self.timing.nv12_direct
+            && self.scale_permille == peerdesk_core::scale::FULL_PERMILLE
+            && !self.rate_stale
+            && self.burst_limit.is_none()
+            && key_allowed < self.qp.key_bytes(pixels, qp::MAX_QP)
+        {
+            let one_second = self.link_bps.unwrap_or(0) / 8;
+            key_allowed.max(one_second.min(self.qp.key_bytes(pixels, qp::MAX_QP - 4)))
+        } else {
+            key_allowed
+        };
         let cap = self.wide_cap(bps);
         self.qp.set_limits(cap, self.refine_step());
         let qp = self
@@ -4126,6 +4142,38 @@ mod tests {
                 "码率原样交给编码器：{bps:?}"
             );
         }
+    }
+
+    #[test]
+    fn native_gpu_first_key_avoids_maximum_quantization_within_startup_budget() {
+        let frame = Frame::Gpu(gpu_frame(2240, 1400));
+        let first_qp = |link_bps, limit, scale, id| {
+            script(|s| {
+                *s = Script {
+                    floor: Some(16),
+                    honest: true,
+                    bytes: 23847,
+                    ..Script::default()
+                };
+            });
+            let mut enc = H264Encoder::new(60).with_hardware(scripted);
+            enc.set_scale(scale);
+            enc.set_pace(Pace {
+                at: Time::ZERO,
+                rate_bps: link_bps,
+                link_bps,
+            });
+            enc.set_burst_limit(limit);
+            enc.encode_frame(id, &frame, true, 1312).unwrap().unwrap();
+            script(|s| s.asked[0])
+        };
+        let full = peerdesk_core::scale::FULL_PERMILLE;
+        let first = first_qp(700_000, None, full, 1);
+        assert!(first < qp::MAX_QP, "起步 QP {first}");
+        assert_eq!(first_qp(100_000, None, full, 1), qp::MAX_QP);
+        assert_eq!(first_qp(700_000, Some(1312), full, 1), qp::MAX_QP);
+        assert_eq!(first_qp(700_000, None, 500, 1), qp::MAX_QP);
+        assert_eq!(first_qp(700_000, None, full, 2), qp::MAX_QP);
     }
 
     /// 编码器认逐帧 QP 时（Media Foundation 的质量模式），QP 由我们给，和软件编码同一个控制器：补到它的最小 QP 为止。
