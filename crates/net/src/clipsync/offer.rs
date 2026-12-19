@@ -1,8 +1,9 @@
 //! 一个不可变的文件清单世代。系统可能为同一次粘贴反复索取格式，所有条目共用一次下载。
+use super::file_stage;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -13,26 +14,33 @@ const IDLE: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub(crate) struct Activity {
+    id: u32,
+    first_data: Once,
     start: Instant,
     last_ms: AtomicU64,
     expired: AtomicBool,
 }
 
 impl Activity {
-    fn new(start: Instant) -> Self {
+    fn new(id: u32, start: Instant) -> Self {
         Self {
+            id,
+            first_data: Once::new(),
             start,
             last_ms: AtomicU64::new(0),
             expired: AtomicBool::new(false),
         }
     }
 
+    // 仅在接收端成功处理非空 Data 后调用。一次复制可有多个文件流。
     pub(crate) fn progress(&self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.start);
         self.last_ms.store(
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
+        self.first_data
+            .call_once(|| file_stage(self.id, "first_data"));
     }
 
     fn remaining(&self, now: Instant) -> Duration {
@@ -134,7 +142,7 @@ impl Pull {
 impl Pull {
     pub(super) fn for_test(id: u32, expired: bool) -> (Self, std::sync::mpsc::Receiver<Files>) {
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
-        let activity = Arc::new(Activity::new(Instant::now()));
+        let activity = Arc::new(Activity::new(id, Instant::now()));
         activity.expired.store(expired, Ordering::Relaxed);
         (
             Self {
@@ -238,7 +246,9 @@ impl FileOffer {
 
     fn receive(&self) -> Files {
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
-        let activity = Arc::new(Activity::new(Instant::now()));
+        // 未命中缓存时系统提供器首次取数。Windows 的格式预读也会走到这里。
+        file_stage(self.id, "provider_read");
+        let activity = Arc::new(Activity::new(self.id, Instant::now()));
         self.requests
             .try_send(Pull {
                 id: self.id,
@@ -370,7 +380,7 @@ mod slow_link {
     #[test]
     fn continuous_progress_keeps_the_observed_232_second_paste_alive() {
         let start = Instant::now();
-        let timer = Activity::new(start);
+        let timer = Activity::new(1, start);
         let at = |secs| start + Duration::from_secs(secs);
         for second in 1..=232 {
             assert!(
@@ -386,7 +396,7 @@ mod slow_link {
     #[test]
     fn stalled_provider_notifies_the_transfer_to_cancel() {
         let start = Instant::now() - IDLE;
-        let timer = Activity::new(start);
+        let timer = Activity::new(1, start);
         let (_tx, rx) = std::sync::mpsc::sync_channel(1);
         assert!(timer.wait(&rx).is_err());
         assert!(timer.expired());
@@ -394,7 +404,7 @@ mod slow_link {
 
     #[test]
     fn only_the_requested_destination_can_extend_a_paste() {
-        let timer = Arc::new(Activity::new(Instant::now()));
+        let timer = Arc::new(Activity::new(1, Instant::now()));
         let dest = PathBuf::from("paste-watch-test");
         let watch = Destination::register(&dest, &timer);
         assert!(destination_activity(&dest.join("different")).is_none());

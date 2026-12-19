@@ -1,7 +1,7 @@
 //! 文件复制与粘贴是两个动作。只有系统提供器发来的 Pull 才能建立接收目录、消费内容。
 use super::offer::{Destination, Pull};
 use super::transfer::{Direction, Paths};
-use super::{blocking, ClipNote, FileOffer, FileTransfer, SystemClipboard};
+use super::{blocking, file_stage, ClipNote, FileOffer, FileTransfer, SystemClipboard};
 use crate::{Link, NetError};
 use peerdesk_core::clipboard::{ClipMsg, FileAction, Sender};
 use std::collections::VecDeque;
@@ -85,6 +85,16 @@ impl Demand {
         }
     }
     fn expire(&mut self) {
+        // 下载期间 pending 和 bulk 属于同一请求，撤销时每端只记一次。
+        let active = self
+            .pending
+            .as_ref()
+            .map(|w| w.pull.id)
+            .or_else(|| self.bulk.as_ref().map(|b| b.id))
+            .or_else(|| self.receipt.as_ref().map(|(id, _)| *id));
+        if let Some(id) = active {
+            file_stage(id, "cancelled");
+        }
         if let Some(offer) = self.published.take() {
             offer.revoke();
         }
@@ -120,6 +130,7 @@ impl Demand {
             return Ok(());
         }
         self.send(FileAction::List { id, count })?;
+        file_stage(id, "announce");
         self.source = Some(Local { id, version, paths });
         Ok(())
     }
@@ -155,7 +166,9 @@ impl Demand {
             pull,
             dir,
         });
-        self.send(FileAction::Fetch { id, destination })
+        self.send(FileAction::Fetch { id, destination })?;
+        file_stage(id, "fetch");
+        Ok(())
     }
 
     pub async fn control(
@@ -184,6 +197,7 @@ impl Demand {
                         *seen = version;
                         self.remote = Some((id, count));
                         self.published = Some(offer);
+                        file_stage(id, "published");
                     }
                     Err(e) => {
                         crate::note!(warn, "文件剪贴板格式登记失败：{e}");
@@ -241,6 +255,7 @@ impl Demand {
             .map_err(|e| e.to_string())
             .and_then(|files| self.verify_count(files));
         let ok = files.is_ok();
+        file_stage(wait.pull.id, if ok { "staged" } else { "staging_failed" });
         self.finish(files);
         ok
     }
@@ -294,6 +309,7 @@ impl Demand {
         let upload = matches!(direction, Direction::Send(..));
         let (Direction::Receive(paths, _) | Direction::Send(paths, _)) = &direction;
         let task = FileTransfer::new(paths.iter().map(|p| p.1.clone()).collect());
+        file_stage(id, "task");
         self.clipboard.note(ClipNote::Transfer(task.clone()));
         let worker = task.clone();
         let peer = Arc::clone(peer);
@@ -313,9 +329,11 @@ impl Demand {
             self.expire();
         }
         if let Some((id, _)) = self.receipt.take_if(|(_, t)| t.cancelled()) {
+            file_stage(id, "cancelled");
             self.send(FileAction::Withdraw { id })?;
         }
         if let Some(b) = self.bulk.take_if(|b| b.task.cancelled()) {
+            file_stage(b.id, "cancelled");
             b.result.abort();
             if b.upload {
                 self.send(FileAction::Withdraw { id: b.id })?;

@@ -25,6 +25,11 @@ use crate::NetError;
 /// 多久看一次本机剪贴板有没有变（只读一个计数，开销可以忽略）。
 pub const POLL: Duration = Duration::from_millis(100);
 
+// 同一条剪贴板连接、同一复制方向内按代次对齐。禁止传入路径、内容或原始错误。
+fn file_stage(id: u32, stage: &'static str) {
+    crate::note!(info, "clip_file id={id} stage={stage}");
+}
+
 /// 给界面看的剪贴板事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipNote {

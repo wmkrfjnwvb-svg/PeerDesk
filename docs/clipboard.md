@@ -23,6 +23,26 @@
 - **Windows**　使用 [延迟渲染](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-operations#delayed-rendering)的 CF_HDROP。提供路径前取齐这一批文件。未实现 [Shell 的逐项 IStream](https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cfstr_filecontents)。实际索取该格式的第三方程序也可能触发传输。
 - **Linux X11**　TARGETS 查询只枚举格式，实际读取 URI 列表才取数。剪贴板管理器也可能请求 URI。测试使用隔离 Xvfb。没有原生 Wayland 验收。
 
+## Mac 控制 Windows 时定位提前取数
+
+切窗、展开右键菜单再取消，都应无正文、无进度窗、无目标文件。当前仍使用 Windows 延迟 CF_HDROP。预读这个格式和用户粘贴走同一回调，日志用于复测，不判定用户意图。已有记录中，12 月 12 日的 Files 属于旧版，12 月 18 日有一次剪贴板文件连接未就绪，均不能证明新版切窗时已读正文。
+
+用双端同版、单会话、单向复制和合成文件。同步录制 Mac 会话窗口与 Windows 本机屏幕，标记复制、切窗、右键展开、点击粘贴或按 Ctrl+V、首次弹窗、目标目录新增文件的时间。控制端居中的“传输中”浮层只在 Mac 画面上显示。若 Windows 本机也出现窗口，另核对窗口所属应用。只保留匿名事件时间和阶段，删去路径、名称和设备信息。
+
+按两端日志的 UTC 时间和 `clip_file id=… stage=…` 对齐。序号只在同一方向、同一次剪贴板连接内有效。重连后重新分段。系统在登记返回前也可能发起读取，provider_read 偶尔会领先 published。两机时钟未校准时不要直接比较跨机毫秒差。
+
+|记录端|阶段|能证明的事实|
+|---|---|---|
+|Mac|announce|公告进入发送队列|
+|Windows|published|系统提供器登记成功|
+|Windows|provider_read → fetch|首次未缓存取数，随后请求进入发送队列。预读也可能触发|
+|Mac|task|控制端创建传输任务并通知界面，尚不能证明已显示窗口|
+|Windows|first_data|接收端成功处理第一块非空正文。空文件或空文件夹无此记录|
+|Windows|staged / staging_failed|暂存目录校验结果。最终目标需现场核对|
+|任一端|cancelled|活动请求或任务被取消、撤销或失效，包括中断|
+
+每轮重新复制。A 依次只复制、切窗、展开菜单再取消，应止于登记。B 分别右键粘贴和 Ctrl+V，首次请求应在操作后，单次任务、单次首块记录。再测同一批重复粘贴（允许命中缓存）、多文件、重名、空目录、取消、断开与重连后重新复制。记录正文哈希和目录结构是否一致。若发生提前取数，再对照关闭第三方剪贴板应用前后行为。仅隐藏浮层不会阻止传输。
+
 ## 回归入口
 
 ```sh

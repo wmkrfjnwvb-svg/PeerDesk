@@ -340,3 +340,114 @@ async fn repeated_download_cannot_replace_a_running_transfer() {
     first.cancel();
     assert_eq!(bulk.result.await.unwrap(), Err("已取消".to_owned()));
 }
+
+struct Provider;
+impl SystemClipboard for Provider {
+    fn change_count(&self) -> u64 {
+        8
+    }
+    fn read(&self) -> Option<Copied> {
+        None
+    }
+    fn write(&self, _: &Clip) -> Result<u64, String> {
+        Err("禁止写入".into())
+    }
+    fn publish(&self, _: FileOffer) -> Result<u64, String> {
+        Ok(self.change_count())
+    }
+}
+
+async fn trace_file_requests() {
+    let mut source = host();
+    source
+        .changed(
+            7,
+            vec!["private-name".into(), "folder".into()],
+            &mut sender(),
+        )
+        .unwrap();
+    let mut d = Demand::new(Some(Side::Host { files: true }), Arc::new(Provider));
+    control(&mut d, take(&mut source)).await.unwrap();
+    let offer = d.published.clone().unwrap();
+    assert_eq!(offer.count(), 2);
+    assert!(d.pulls.try_recv().is_err());
+    let reader = std::thread::spawn(move || offer.fetch());
+    let pull = tokio::time::timeout(std::time::Duration::from_secs(5), d.pulls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    d.request(pull).unwrap();
+    let FileAction::Fetch { destination, .. } = take(&mut d) else {
+        panic!("没有发出文件请求");
+    };
+    let activity = crate::clipsync::destination_activity(Path::new(&destination)).unwrap();
+    let now = std::time::Instant::now();
+    activity.progress(now);
+    activity.progress(now);
+    control(&mut d, FileAction::Withdraw { id: 1 })
+        .await
+        .unwrap();
+    assert!(reader.join().unwrap().is_err());
+    assert!(!Path::new(&destination).exists());
+
+    // 传完后等待回执期间断开，发送端也要留下取消记录。
+    source.receipt = Some((1, transfer()));
+    drop(source);
+
+    // 后一次复制空目录，没有正文也能成功暂存。
+    let (dir, answer) = request(&mut d, false);
+    let empty = dir.join("private-name");
+    std::fs::create_dir(&empty).unwrap();
+    control(&mut d, FileAction::Uploaded { id: 3 })
+        .await
+        .unwrap();
+    assert_eq!(
+        answer.try_recv().unwrap().unwrap(),
+        std::slice::from_ref(&empty)
+    );
+    std::fs::remove_dir(empty).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+// 全局日志器只能初始化一次，在单独的测试进程里走客户端实际使用的日志路径。
+#[tokio::test]
+async fn clipboard_trace_separates_enumeration_first_data_and_cancellation() {
+    const CHILD: &str = "PEERDESK_TEST_CLIP_TRACE_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        crate::logfile::init(Path::new(&dir), false);
+        trace_file_requests().await;
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pd-clip-trace-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().unwrap())
+        .env(CHILD, &dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let file = dir.join(crate::logfile::FILE);
+    let log = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(!log.contains("private-name") && !log.contains("PeerDesk-paste-"));
+    let events: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.split_once("clip_file ").map(|(_, fields)| fields))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "id=1 stage=announce",
+            "id=1 stage=published",
+            "id=1 stage=provider_read",
+            "id=1 stage=fetch",
+            "id=1 stage=first_data",
+            "id=1 stage=cancelled",
+            "id=1 stage=cancelled",
+            "id=3 stage=fetch",
+            "id=3 stage=staged",
+        ]
+    );
+}
