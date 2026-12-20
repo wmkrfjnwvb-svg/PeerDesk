@@ -74,6 +74,30 @@ fn envelope(feedback: Option<Vec<u8>>, record: Record) -> Vec<u8> {
 }
 
 #[test]
+fn backlog_counts_only_submitted_packets_and_no_future_ack() {
+    for (submitted, future) in [(true, false), (false, false), (true, true)] {
+        let (mut tx, _, _, id) = endpoints();
+        tx.encoder = None;
+        if !submitted {
+            let ring = tx.stage_identities.as_mut().unwrap();
+            ring.cancel(id.frame);
+            ring.register(id);
+        }
+        let feedback = Feedback {
+            floor: id.frame + u32::from(future),
+            delivered: 3,
+            ..Default::default()
+        };
+        tx.acknowledge(Time(10_000), &feedback, |_| {});
+        assert_eq!(
+            tx.capacity.delivered_after(id.frame),
+            (submitted && !future).then_some(0)
+        );
+        assert!(!tx.flight.contains(id.frame));
+    }
+}
+
+#[test]
 fn stage_route_is_authorized_once_and_does_not_consume_network_or_retime_duplicate() {
     let (mut tx, _, _, id) = endpoints();
     assert!(tx.stage_identity(id).is_some());

@@ -5,6 +5,7 @@ use crate::governor::{FpsGovernor, DOWN_AFTER, QP_QUALITY_SPENT, UP_AFTER_US};
 use crate::Time;
 
 const FRESH_US: u64 = 200_000;
+const DECODER_HORIZON_US: u64 = 750_000;
 pub(super) const PERIOD_US: u64 = crate::governor::OFFICE_PERIOD_US;
 pub(super) const NORMAL_US: u64 = 30_000;
 
@@ -66,6 +67,20 @@ pub(super) struct MotionWindow {
     pub total: u64,
 }
 
+#[derive(Eq, PartialEq)]
+enum PictureSample {
+    Accepted,
+    Renewed,
+    Rejected,
+}
+
+struct PeerTiming {
+    assembly: Option<u32>,
+    age: u32,
+    queue: u32,
+    service: u32,
+}
+
 /// Independent local, network and remote observations used by the office preview.
 /// A missing sample must never be interpreted as a fast device.
 #[derive(Default, Debug)]
@@ -76,6 +91,10 @@ pub struct Capacity {
     decoder: Service,
     queue_us: u64,
     guard_us: u64,
+    // 最近一次能证明慢端限速仍有必要的时刻。不能作为可提速的设备样本。
+    guard_at: Option<Time>,
+    drain_until: Option<Time>,
+    delivered_run: Option<(u32, u32)>,
     drained: u8,
     pressure: Option<Time>,
     pressure_since: Option<Time>,
@@ -122,6 +141,7 @@ impl Capacity {
 
     /// 只采信本次办公会话已启用之后发布的变化，保留采集与编解码观测。
     pub(super) fn begin_office(&mut self, last_frame: u32) {
+        self.break_delivery_run();
         self.path_floor = last_frame;
         self.receipts = [None; 2];
     }
@@ -243,6 +263,8 @@ impl Capacity {
     pub(super) fn reset_decoder(&mut self) {
         self.burst = None;
         self.decoder = Service::default();
+        self.guard_at = None;
+        self.drain_until = None;
         self.drained = 0;
         self.guard_us = 0;
         self.queue_us = 0;
@@ -314,28 +336,164 @@ impl Capacity {
         }
     }
 
-    /// A slow decoder may have spent most of its delivery time waiting in its
-    /// own queue. Only use that exception for overload, never as headroom.
+    // 只使用已经发布、确实结算的连续帧。跳号或参考链变化中断证据。
+    pub(super) fn break_delivery_run(&mut self) {
+        self.delivered_run = None;
+        self.drain_until = None;
+    }
+
+    pub(super) fn delivered(&mut self, frame: u32) {
+        let start = match self.delivered_run {
+            Some((start, end)) if end.checked_add(1) == Some(frame) => start,
+            _ => {
+                self.break_delivery_run();
+                frame
+            }
+        };
+        self.delivered_run = Some((start, frame));
+    }
+
+    pub(super) fn delivered_after(&self, frame: u32) -> Option<u32> {
+        self.delivered_run
+            .filter(|&(start, _)| frame >= start)
+            .and_then(|(_, end)| end.checked_sub(frame))
+    }
+
+    /// 旧路径的已知帧可以结算，但不能建立或撤销新路径上的解码限速。
+    pub(super) fn stage(
+        &mut self,
+        now: Time,
+        submitted: Option<Time>,
+        envelope: &crate::stage_feedback::Envelope,
+    ) {
+        use crate::stage_feedback::{DecodeResult, Record};
+        let identity = envelope.record.identity();
+        if identity.frame <= self.path_floor {
+            return;
+        }
+        let Record::ReceiveDone {
+            result: DecodeResult::Picture,
+            assembly,
+            queue,
+            service,
+            ..
+        } = envelope.record
+        else {
+            self.reset_decoder();
+            return;
+        };
+        let timing = PeerTiming {
+            assembly: assembly.get(),
+            age: envelope.report_age.get().unwrap_or(u32::MAX),
+            queue: queue.get().unwrap_or(u32::MAX),
+            service: service.get().unwrap_or(0),
+        };
+        let frame = identity.frame;
+        // 只数紧接本帧且收端已明确 ACK 的连续后继。组帧成功并不等同已经显示。
+        let ahead = self.delivered_after(frame).unwrap_or_default();
+        let was_draining = self.drain_until(now).is_some();
+        let sample = self.measure_picture(
+            now,
+            (identity.header.width, identity.header.height),
+            submitted.map_or(u64::MAX, |ts| now.since(ts)),
+            timing,
+        );
+        if sample == PictureSample::Accepted {
+            self.confirm_picture(frame);
+        }
+        // 仅在预计积压会超出观测窗口时进入排空。续期不能开始新的停发。
+        // 保留一帧待解和一帧在解。下个有效回报可提前放行，沉默时自动到期。
+        if sample != PictureSample::Rejected {
+            let service = u64::from(service.get().unwrap_or_default());
+            let risk = service * u64::from(ahead) > DECODER_HORIZON_US;
+            self.drain_until = (self.guard_us > PERIOD_US
+                && service > 2 * PERIOD_US
+                && queue.get().is_some_and(|q| u64::from(q) >= service)
+                && ahead > 2
+                && (was_draining || (risk && sample == PictureSample::Accepted)))
+                .then(|| now.plus(FRESH_US));
+        }
+    }
+
+    pub(super) fn drain_until(&self, now: Time) -> Option<Time> {
+        self.drain_until.filter(|&deadline| now < deadline)
+    }
+
+    /// 未附组帧耗时的采样入口。保留原采样窗口，不可延续超龄积压。
     pub fn picture(
         &mut self,
         now: Time,
         size: (u16, u16),
         elapsed_us: u64,
-        age_us: u32,
-        queue_us: u32,
-        service_us: u32,
+        age: u32,
+        queue: u32,
+        service: u32,
     ) -> bool {
-        let slow = u64::from(service_us) > PERIOD_US
-            && elapsed_us <= 750_000
-            && u64::from(queue_us) + u64::from(service_us) <= elapsed_us
-            && elapsed_us.saturating_sub(u64::from(queue_us)) <= FRESH_US;
-        if (elapsed_us > FRESH_US && !slow) || u64::from(age_us) > PERIOD_US {
-            // 回程晚到不证明慢端已经恢复。旧样本既不续期，也不允许扩张。
-            // 重新累计可提速的样本数，保留已知的慢端限制及其原到期时刻。
+        self.measure_picture(
+            now,
+            size,
+            elapsed_us,
+            PeerTiming {
+                assembly: None,
+                age,
+                queue,
+                service,
+            },
+        ) == PictureSample::Accepted
+    }
+
+    /// A slow decoder may have spent most of its delivery time waiting in its
+    /// own queue. Only use that exception for overload, never as headroom.
+    fn measure_picture(
+        &mut self,
+        now: Time,
+        size: (u16, u16),
+        elapsed_us: u64,
+        timing: PeerTiming,
+    ) -> PictureSample {
+        let PeerTiming {
+            assembly,
+            age: age_us,
+            queue: queue_us,
+            service: service_us,
+        } = timing;
+        let service = u64::from(service_us);
+        let queue = u64::from(queue_us);
+        let age = u64::from(age_us);
+        let consistent =
+            u64::from(assembly.unwrap_or_default()) + queue + service + age <= elapsed_us;
+        let slow = consistent && service > PERIOD_US && elapsed_us - queue <= FRESH_US;
+        if !consistent
+            || (elapsed_us > FRESH_US && (!slow || elapsed_us > DECODER_HORIZON_US))
+            || age > PERIOD_US
+        {
+            // 已经在排队的帧可能很旧，但解码刚刚完成。仅当最近慢端回报连续、
+            // 排队以外的耗时仍新鲜，且所有已知耗时能由本地实测包龄解释时，
+            // 维持原限速。不能凭这种回报建立新限速、改变速率或确认提速。
+            let renew = slow
+                && elapsed_us > DECODER_HORIZON_US
+                && age <= PERIOD_US
+                && queue_us != u32::MAX
+                && queue >= service
+                && assembly.is_some()
+                && self.guard_us > PERIOD_US
+                && self
+                    .guard_at
+                    .is_some_and(|at| now >= at && now.since(at) <= FRESH_US)
+                && self.local.is_some_and(|(s, _)| s == size)
+                && self.peer_size == Some(size);
+            if renew {
+                self.guard_at = Some(now);
+            }
+            // 回程晚到不证明慢端已经恢复。重新累计可提速的样本数。
             self.decoder.n = 0;
             self.burst = None;
             self.drained = 0;
-            return false;
+            return if renew {
+                PictureSample::Renewed
+            } else {
+                PictureSample::Rejected
+            };
         }
         if self.local.is_none_or(|(s, _)| s != size)
             || size.0 == 0
@@ -345,32 +503,56 @@ impl Capacity {
             || queue_us == u32::MAX
         {
             self.reset_decoder();
-            return false;
+            return PictureSample::Rejected;
         }
         self.decoded(now, size, queue_us, service_us);
-        true
+        PictureSample::Accepted
     }
     fn decoded(&mut self, now: Time, size: (u16, u16), queue_us: u32, service_us: u32) {
-        if self.peer_size != Some(size) || self.decoder.at.is_none_or(|at| now.since(at) > 750_000)
+        if self.peer_size != Some(size)
+            || self
+                .guard_at
+                .is_none_or(|at| now.since(at) > DECODER_HORIZON_US)
         {
             self.reset_decoder();
             self.peer_size = Some(size);
         }
         let queue = u64::from(queue_us);
         let service = u64::from(service_us);
+        // 慢端可能由本地排期主动间隔超过 200ms。排空连续性容许一拍
+        // 回报抖动，设备提速所需的真实采样窗口仍为 FRESH_US。
+        let continuity = FRESH_US.max(self.guard_us + PERIOD_US);
+        if self
+            .decoder
+            .at
+            .is_none_or(|t| now < t || now.since(t) > continuity)
+        {
+            self.drained = 0;
+        }
+        let rising_slow = self.decoder.fresh(now)
+            && self.decoder.n > 0
+            && self.decoder.last > 2 * PERIOD_US
+            && service > 2 * PERIOD_US
+            && queue >= service
+            && queue > self.queue_us;
         self.decoder.push(now, service);
+        self.guard_at = Some(now);
         self.queue_us = queue;
-        self.drained = if queue < PERIOD_US / 2 && service <= PERIOD_US {
+        let mean = self.decoder.mean;
+        let sustainable = service <= PERIOD_US || (self.decoder.n >= 3 && mean <= PERIOD_US);
+        self.drained = if queue < PERIOD_US / 2 && sustainable {
             self.drained.saturating_add(1)
         } else {
             0
         };
         // 用实际服务窗口而非连续慢样本。交替快慢时也须更新限速，积压
         // 超过一帧才额外留出排空时间，最多每帧多等一个服务周期的四分之一。
-        let mean = self.decoder.mean;
-        if self.drained >= 2 || mean <= PERIOD_US {
+        // 过期后首张快速完成会重置均值。须连续观察到两次低排队才放开限速。
+        if self.drained >= 2 {
             self.guard_us = 0;
-        } else if self.decoder.n >= 3 && (service > PERIOD_US || self.guard_us == 0 || queue > mean)
+        } else if mean > PERIOD_US
+            && (self.decoder.n >= 3 || rising_slow)
+            && (service > PERIOD_US || self.guard_us == 0 || queue > mean)
         {
             let excess = queue.saturating_sub(mean);
             self.guard_us = mean + excess.min(mean) / 4;
@@ -415,7 +597,10 @@ impl Capacity {
     /// packet arrivals, a static desktop or a gap in feedback does not lower the cadence.
     #[must_use]
     pub fn interval_us(&self, now: Time) -> u64 {
-        if self.decoder.at.is_some_and(|at| now.since(at) <= 750_000) {
+        if self
+            .guard_at
+            .is_some_and(|at| now.since(at) <= DECODER_HORIZON_US)
+        {
             self.guard_us.max(NORMAL_US)
         } else {
             NORMAL_US
@@ -819,6 +1004,309 @@ mod tests {
             c.task(now, HD, false, task);
             assert!(!c.spare(now));
             assert!(!c.picture(now, (1280, 720), 10_000, 0, 0, 5000));
+        }
+    }
+
+    fn backlog(
+        c: &mut Capacity,
+        at: Time,
+        size: (u16, u16),
+        elapsed: u64,
+        age: u32,
+        queue: u32,
+        service: u32,
+    ) -> bool {
+        c.measure_picture(
+            at,
+            size,
+            elapsed,
+            PeerTiming {
+                assembly: Some(0),
+                age,
+                queue,
+                service,
+            },
+        ) == PictureSample::Accepted
+    }
+
+    fn slow_queue() -> Capacity {
+        let mut c = Capacity::default();
+        c.task(Time::ZERO, HD, true, 5_000);
+        for i in 0..3 {
+            assert!(c.picture(
+                Time(450_000 + i * 150_000),
+                HD,
+                450_000 + i * 140_000,
+                10_000,
+                u32::try_from(280_000 + i * 140_000).unwrap(),
+                150_000
+            ));
+        }
+        c
+    }
+
+    #[test]
+    fn continuous_backlog_only_renews_an_active_limit_and_must_drain() {
+        let mut c = slow_queue();
+        let interval = c.interval_us(Time(750_000));
+        assert!(interval >= 150_000);
+        for i in 1..=8 {
+            let at = Time(750_000 + i * 150_000);
+            assert!(!backlog(&mut c, at, HD, 840_000, 10_000, 670_000, 150_000));
+            assert_eq!(c.interval_us(at), interval);
+            assert!(!c.spare(at));
+        }
+        assert_eq!(c.summary(Time(1_950_000)).1, None);
+        assert_eq!(c.interval_us(Time(2_700_000)), interval);
+        assert_eq!(c.interval_us(Time(2_700_001)), NORMAL_US);
+        // 回到可采样范围不应丢掉仍然有效的限速。
+        assert!(c.picture(Time(2_100_000), HD, 600_000, 10_000, 430_000, 150_000));
+        assert_eq!(c.interval_us(Time(2_100_000)), interval);
+        assert!(c.picture(Time(2_110_000), HD, 25_000, 0, 0, 10_000));
+        assert_eq!(c.interval_us(Time(2_110_000)), interval);
+        assert!(c.picture(Time(2_120_000), HD, 25_000, 0, 0, 10_000));
+        assert_eq!(c.interval_us(Time(2_120_000)), NORMAL_US);
+    }
+
+    #[test]
+    fn a_fast_completion_behind_the_backlog_cannot_reopen_admission() {
+        let mut c = slow_queue();
+        let limit = c.interval_us(Time(750_000));
+        assert!(!backlog(
+            &mut c,
+            Time(900_000),
+            HD,
+            840_000,
+            10_000,
+            670_000,
+            150_000
+        ));
+        assert!(c.picture(Time(940_000), HD, 130_000, 5_000, 100_000, 10_000));
+        assert_eq!(c.interval_us(Time(940_000)), limit);
+        assert!(c.picture(Time(970_000), HD, 26_000, 5_000, 0, 10_000));
+        assert_eq!(c.interval_us(Time(970_000)), limit);
+        assert!(c.picture(Time(1_000_000), HD, 26_000, 5_000, 0, 10_000));
+        assert_eq!(c.interval_us(Time(1_000_000)), NORMAL_US);
+    }
+
+    #[test]
+    fn one_empty_queue_is_insufficient_even_with_a_low_mean() {
+        let mut c = slow_queue();
+        let interval = c.interval_us(Time(750_000));
+        assert!(!backlog(
+            &mut c,
+            Time(900_000),
+            HD,
+            840_000,
+            10_000,
+            670_000,
+            150_000
+        ));
+        for i in 0..2 {
+            assert!(c.picture(
+                Time(940_000 + i * 20_000),
+                HD,
+                130_000,
+                5_000,
+                100_000,
+                10_000
+            ));
+        }
+        assert!(c.picture(Time(1_010_000), HD, 50_000, 0, 0, 40_000));
+        assert_eq!(c.interval_us(Time(1_010_000)), interval);
+    }
+
+    #[test]
+    fn inconsistent_or_incomplete_durations_cannot_refresh_the_guard() {
+        let mut c = slow_queue();
+        assert!(!c.picture(Time(900_000), HD, 840_000, 10_000, 670_000, 150_000));
+        assert!(!c.picture(Time(920_000), HD, 20_000, 0, 100_000, 10_000));
+        assert!(
+            c.measure_picture(
+                Time(930_000),
+                HD,
+                20_000,
+                PeerTiming {
+                    assembly: Some(11_000),
+                    age: 1_000,
+                    queue: 0,
+                    service: 10_000
+                }
+            ) == PictureSample::Rejected
+        );
+        assert_eq!(c.interval_us(Time(1_500_001)), NORMAL_US);
+    }
+
+    #[test]
+    fn a_backlog_receipt_needs_current_identity_and_all_wire_durations() {
+        use crate::stage_feedback::{DecodeResult, DurationUs, Envelope, Identity, Record};
+        use crate::video::{Codec, FrameHeader};
+        for (frame, assembly, renew) in [
+            (9, Some(10_000), true),
+            (9, Some(10_001), false),
+            (9, None, false),
+            (8, Some(0), false),
+        ] {
+            let mut c = slow_queue();
+            c.begin_office(8);
+            let id = Identity {
+                frame,
+                reference: frame - 1,
+                header: FrameHeader {
+                    codec: Codec::H264,
+                    key: false,
+                    width: HD.0,
+                    height: HD.1,
+                },
+            };
+            let envelope = Envelope {
+                feedback: None,
+                record: Record::receive_done(
+                    id,
+                    DecodeResult::Picture,
+                    assembly,
+                    Some(670_000),
+                    Some(150_000),
+                ),
+                report_age: DurationUs::measured(10_000),
+            };
+            let parsed = Envelope::decode(&envelope.encode(1200).unwrap()).unwrap();
+            for i in 9..=16 {
+                c.delivered(i);
+            }
+            c.stage(Time(900_000), Some(Time(60_000)), &parsed);
+            assert_eq!(c.drain_until(Time(900_000)), None);
+            assert_eq!(c.interval_us(Time(1_500_001)) > NORMAL_US, renew);
+        }
+    }
+
+    #[test]
+    fn same_tick_picture_can_cancel_drain_and_a_missing_ack_cannot_start_it() {
+        use crate::stage_feedback::{DecodeResult, DurationUs, Envelope, Identity, Record};
+        use crate::video::{Codec, FrameHeader};
+        let receipt = |frame, queue, service| Envelope {
+            feedback: None,
+            record: Record::receive_done(
+                Identity {
+                    frame,
+                    reference: frame - 1,
+                    header: FrameHeader {
+                        codec: Codec::H264,
+                        key: false,
+                        width: HD.0,
+                        height: HD.1,
+                    },
+                },
+                DecodeResult::Picture,
+                Some(4_000),
+                Some(queue),
+                Some(service),
+            ),
+            report_age: DurationUs::measured(1_000),
+        };
+        for (missing, held) in [(None, true), (Some(12), false)] {
+            let mut c = slow_queue();
+            for i in 9..=16 {
+                if missing != Some(i) {
+                    c.delivered(i);
+                }
+            }
+            let at = Time(900_000);
+            c.stage(at, Some(Time(530_000)), &receipt(9, 210_000, 150_000));
+            assert_eq!(c.drain_until(at), held.then_some(Time(1_100_000)));
+            assert_eq!(c.drain_until(Time(1_100_000)), None);
+            c.stage(at, Some(Time(875_000)), &receipt(16, 0, 4_000));
+            assert_eq!(c.drain_until(at), None);
+        }
+        let mut c = slow_queue();
+        for i in 9..=16 {
+            c.delivered(i);
+        }
+        c.stage(
+            Time(900_000),
+            Some(Time(200_000)),
+            &receipt(9, 540_000, 150_000),
+        );
+        let at = Time(1_050_000);
+        c.stage(at, Some(Time(210_000)), &receipt(10, 680_000, 150_000));
+        assert_eq!(c.drain_until(at), Some(Time(1_250_000)));
+        c.stage(at, Some(Time(220_000)), &receipt(14, 670_000, 150_000));
+        assert_eq!(c.drain_until(at), None);
+
+        let mut c = slow_queue();
+        for i in 9..=16 {
+            c.delivered(i);
+        }
+        c.stage(
+            Time(900_000),
+            Some(Time(60_000)),
+            &receipt(9, 670_000, 150_000),
+        );
+        assert_eq!(c.drain_until(Time(900_000)), None);
+    }
+
+    #[test]
+    fn sender_limited_fast_samples_can_release_a_guard_longer_than_freshness() {
+        let mut c = Capacity::default();
+        for i in 1..=3 {
+            c.decoded(Time(i * 180_000), HD, 360_000, 180_000);
+        }
+        assert_eq!(c.interval_us(Time(540_000)), 225_000);
+        c.decoded(Time(765_000), HD, 0, 4_000);
+        assert_eq!(c.interval_us(Time(765_000)), 225_000);
+        c.decoded(Time(990_000), HD, 0, 4_000);
+        assert_eq!(c.interval_us(Time(990_000)), NORMAL_US);
+        assert!(!c.decoder.room(Time(990_000)));
+    }
+
+    #[test]
+    fn two_slow_samples_need_growing_backlog_to_brake_early() {
+        for (q, expected) in [(149_999, false), (150_000, true)] {
+            let mut c = Capacity::default();
+            c.decoded(Time(200_000), HD, 100_000, 150_000);
+            assert_eq!(c.interval_us(Time(200_000)), NORMAL_US);
+            c.decoded(Time(350_000), HD, q, 150_000);
+            assert_eq!(c.interval_us(Time(350_000)) > NORMAL_US, expected);
+        }
+        let mut c = slow_queue();
+        for t in [850_000, 1_100_000] {
+            c.decoded(Time(t), HD, 0, 4_000);
+            assert!(c.interval_us(Time(t)) > NORMAL_US);
+        }
+        c.decoded(Time(1_120_000), HD, 0, 4_000);
+        assert_eq!(c.interval_us(Time(1_120_000)), NORMAL_US);
+    }
+
+    #[test]
+    fn old_pictures_cannot_establish_or_restart_a_dormant_limit() {
+        for (at, size, elapsed, age, queue, service) in [
+            (950_001, HD, 840_000, 10_000, 670_000, 150_000),
+            (900_000, HD, 840_000, 33_334, 670_000, 150_000),
+            (900_000, HD, 840_000, 10_000, 690_000, 150_000),
+            (900_000, HD, 840_000, 10_000, 600_000, 150_000),
+            (900_000, HD, 840_000, 10_000, 670_000, 10_000),
+            (900_000, (320, 240), 840_000, 10_000, 670_000, 150_000),
+            (900_000, HD, u64::MAX, 0, u32::MAX, 150_000),
+        ] {
+            let mut c = slow_queue();
+            assert!(!backlog(
+                &mut c,
+                Time(at),
+                size,
+                elapsed,
+                age,
+                queue,
+                service
+            ));
+            assert_eq!(c.interval_us(Time(1_500_001)), NORMAL_US);
+        }
+        let mut c = slow_queue();
+        c.path_changed(8);
+        c.task(Time(850_000), HD, true, 5_000);
+        for i in 0..5 {
+            let now = Time(900_000 + i * 150_000);
+            assert!(!backlog(&mut c, now, HD, 840_000, 10_000, 670_000, 150_000));
+            assert_eq!(c.interval_us(now), NORMAL_US);
         }
     }
 

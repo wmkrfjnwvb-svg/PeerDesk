@@ -339,6 +339,15 @@ impl IdentityRing {
     pub fn cancel(&mut self, frame: u32) {
         self.frames.retain(|x| x.identity.frame != frame);
     }
+    /// 已交网的原片才可计入连续签收。保留发布或仅发送校验均不够。
+    pub(crate) fn submitted_by(&self, frame: u32, now: Time) -> bool {
+        self.frames
+            .iter()
+            .rev()
+            .find(|sent| sent.identity.frame == frame)
+            .and_then(|sent| sent.first_submit)
+            .is_some_and(|at| at <= now)
+    }
     pub fn known_submitted(&self, identity: Identity) -> Option<SentIdentity> {
         self.frames
             .iter()

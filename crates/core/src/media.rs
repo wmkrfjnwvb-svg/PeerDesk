@@ -1612,8 +1612,14 @@ impl MediaSender {
     }
 
     fn clock_window(&self, now: Time) -> (Time, Time) {
-        self.governor
-            .window(self.sent_start, self.service_period(now))
+        let period = self.service_period(now);
+        let (open, target) = self.governor.window(self.sent_start, period);
+        if period > office::PERIOD_US {
+            if let Some(deadline) = self.capacity.drain_until(now) {
+                return (open.max(deadline), target.max(deadline));
+            }
+        }
+        (open, target)
     }
 
     fn probe_allows_media(&self) -> bool {
@@ -2689,6 +2695,7 @@ impl MediaSender {
         self.last_frame = frame_id;
         if encoded.key {
             self.reference.publish_key(frame_id);
+            self.capacity.break_delivery_run();
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         self.flight
@@ -2784,30 +2791,7 @@ impl MediaSender {
                         ring.accepted(envelope.record, now);
                     }
                     if self.encoder.is_none() || self.office_motion {
-                        use crate::stage_feedback::{DecodeResult, Record};
-                        match envelope.record {
-                            Record::ReceiveDone {
-                                identity,
-                                result: DecodeResult::Picture,
-                                queue,
-                                service,
-                                ..
-                            } => {
-                                if self.capacity.picture(
-                                    now,
-                                    (identity.header.width, identity.header.height),
-                                    submitted.map_or(u64::MAX, |ts| now.since(ts)),
-                                    envelope.report_age.get().unwrap_or(u32::MAX),
-                                    queue.get().unwrap_or(u32::MAX),
-                                    service.get().unwrap_or(0),
-                                ) {
-                                    self.capacity.confirm_picture(identity.frame);
-                                }
-                            }
-                            Record::Encoded { .. } | Record::ReceiveDone { .. } => {
-                                self.capacity.reset_decoder()
-                            }
-                        }
+                        self.capacity.stage(now, submitted, &envelope);
                     }
                     StageDisposition::Accepted
                 }
@@ -3177,6 +3161,22 @@ impl MediaSender {
         }
         let mut delivered_floor = false;
         while let Some(event) = self.flight.settle_first(feedback) {
+            // 限制普通开编需要比结算更强的证据。异常确认不可预支将来帧或未交网的帧。
+            if (self.encoder.is_none() || self.office_motion)
+                && event.result == Outcome::Delivered
+                && event.id >= self.reference.anchor()
+            {
+                if feedback.floor <= self.last_frame
+                    && self
+                        .stage_identities
+                        .as_ref()
+                        .is_some_and(|ring| ring.submitted_by(event.id, now))
+                {
+                    self.capacity.delivered(event.id);
+                } else {
+                    self.capacity.break_delivery_run();
+                }
+            }
             self.apply_settlement(now, event);
             delivered_floor |= event.result == Outcome::Delivered && event.id == feedback.floor;
             settled(event);
@@ -3253,6 +3253,9 @@ impl MediaSender {
         use reference::Intent;
         let intent = self.reference.assess(event);
         if event.result != Outcome::Delivered {
+            if event.id >= self.reference.anchor() {
+                self.capacity.break_delivery_run();
+            }
             if let Some(ring) = &mut self.stage_identities {
                 ring.cancel(event.id);
             }
