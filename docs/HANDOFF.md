@@ -8,6 +8,8 @@
 
 [按源和收包拆分的诊断](../benchmarks/office/office30-networks/STAGES.md)已对 258 场的两个版本复算。5Gophers 整场多解 53 张，提交反少 64 张。另有 4G 两场、5G 一场共 7 段动作被零下行完全覆盖，原场保留失败，恢复单列。关注参考帧缺片等待和稳态显示时钟。探测错峰、断流时重置容量和仅发单包探测均有代价，已撤回，实验补丁与日志见上面的选场对照。最新开发候选为 `5e0a34d1c11b924617d904c2f039e2ac0166c825`，见[连续运动原片签收的升档对照](../benchmarks/office/office30-networks/MOTION_SCALE.md)。r17c 网络选测 0/32，历史与压力稳态占比分别为 60.24% 和 17.63%，综合均未通过。原始证据见 motion 与 check17 分卷。R2 全量仅代表 R2。
 
+后续协议修复 `98faed0392503fe78c93c5f20ed4f18483c2a18f` 保留独立签收标志、对齐仿真发送时机。已撤回静止尾帧额外回报。详见[两场机制对照和 32 场实验](../benchmarks/office/office30-networks/CONFIRMATION.md)。该试验的结果不能作为协议修复版的成绩。
+
 ## 上轮重构分支 · 真实事件回放与办公 30 帧
 
 **refactor/office30-control 尚未通过画质与稳态门槛。** H.264 运动开编和传输代码为 `15456d1b9b10c48507fd5f54a8af154ab65e9537`，源自 `perf/office-motion-delivery` 的 `fc80f0b9d21da5625a1d5beaf4a862dc43d7f620`。软件仿真配对参照是 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。真实事件与门槛工具为 `a00338d1e98b3d204761fd75380b722a5e93a0dd`。
