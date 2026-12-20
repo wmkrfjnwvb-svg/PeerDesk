@@ -1,6 +1,27 @@
 # PeerDesk 开发交接
 
-## 当前候选 · 2026-12-19 办公切窗延迟与动态画质
+## 办公 30 FPS 双版本基准 · 优先复用这批结果
+
+**查已有结果不用重新编译或跑全量。** 切到归档分支 `bench/office30-v1-vs-fc80f0b`，先看[基准报告](../benchmarks/office/30fps-98a4470-fc80f0b/README.md)与[六模块设计](../benchmarks/office/30fps-98a4470-fc80f0b/DESIGN.md)。本次只归档证据，未修改产品代码。归档分支的提交号不代表被测版本。
+
+这批数据已固定在 [ff5d3903a938dafa53ef99b2f9ec4f3ef4a12954](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/ff5d3903a938dafa53ef99b2f9ec4f3ef4a12954/benchmarks/office/30fps-98a4470-fc80f0b)。后续核对请引用该快照和下表中的两个源码提交。逐帧等 7,384 个文件和逐函数 568 份 CSV 合计 8,843,885,658 B，压成 62 片共 330,491,703 B。每个分片均可独立读取，没有上传真机会话原包。
+
+| 测试身份 | 实际分支 | 被测提交 |
+|---|---|---|
+| v1 画质基线 | `v1-codex` | [98a4470c342ea6c07c428c08ea153a5b886dea65](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/98a4470c342ea6c07c428c08ea153a5b886dea65) |
+| 当前候选 | `perf/office-motion-delivery` | [fc80f0b9d21da5625a1d5beaf4a862dc43d7f620](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/fc80f0b9d21da5625a1d5beaf4a862dc43d7f620) |
+
+- **先看结果。** 每版 282 个不同输入，另做 2 个同开关对照，共 284 对、568 次有效 H.264 仿真。查[汇总](../benchmarks/office/30fps-98a4470-fc80f0b/results/summary.csv)、[逐场帧率和码率](../benchmarks/office/30fps-98a4470-fc80f0b/results/sessions.csv)、[逐动作响应](../benchmarks/office/30fps-98a4470-fc80f0b/results/actions.csv)、[同源画质](../benchmarks/office/30fps-98a4470-fc80f0b/results/paired.csv)、[切窗逐帧时间](../benchmarks/office/30fps-98a4470-fc80f0b/results/switches.csv)和[开编节拍](../benchmarks/office/30fps-98a4470-fc80f0b/results/cadence.csv)。
+- **需要查原始记录时**，按 `suite + world + version` 定位。详见[单场解包和离线复算](../benchmarks/office/30fps-98a4470-fc80f0b/REPLAY.md)、[构建身份](../benchmarks/office/30fps-98a4470-fc80f0b/BUILD.md)及[文件校验清单](../benchmarks/office/30fps-98a4470-fc80f0b/SHA256SUMS)。13 片 XZ 含逐帧、发包与反馈，49 片 Zstandard 单独保留逐函数记录，复算六表只需第一层。
+- **下一步先对齐产品入口。** 外网不限速、无损、虚拟编解码零耗时，1080p 滚动与拖动达到 30 新帧/秒，切窗帧仅发包就跨 63.175 ms。微软 144 组在 30 Hz 源降到 20 档后常出现 66.666 ms 采集间隔。优先区分大帧发包、开编节拍和接收积压。原生仿真未启用产品的 `enable_office_motion`，不能用 282 对结果一致认定两版真机相同。以下 `df31459` 的连续开合扩测另有适配器与口径，请分开引用。
+
+完整归档可直接运行下列命令验证。默认检查 SHA-256 与所有场景索引。加 `--rebuild` 会从逐帧记录复算六张表，加 `--network` 则另验逐函数 CSV。仅最后一项需要本机安装 `zstd`。
+
+```bash
+python3 -IB benchmarks/office/30fps-98a4470-fc80f0b/verify.py
+```
+
+## 上一轮试包 · 2026-12-19 办公切窗延迟与动态画质
 
 **试包 `df31459` 局域网有改善，跨网仍慢，动态画质低于 v1，尚未达到发布目标。** 分支 `perf/office-motion-delivery`，上一包 `39ced21`。本轮只处理办公延迟与画质。持续运动时每秒要显示 25–30 张不同的新画面，画质基准为 `v1-codex` 的 `98a4470`。首幅可读就显示，三秒仅作兜底。穿透、界面、剪贴板留待后续。
 
