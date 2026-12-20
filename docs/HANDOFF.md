@@ -10,6 +10,8 @@
 
 后续协议修复 `98faed0392503fe78c93c5f20ed4f18483c2a18f` 保留独立签收标志、对齐仿真发送时机。已撤回静止尾帧额外回报。详见[两场机制对照和 32 场实验](../benchmarks/office/office30-networks/CONFIRMATION.md)。该试验的结果不能作为协议修复版的成绩。
 
+[短帧纠错选测](../benchmarks/office/office30-networks/SHORT_RS.md) 7 个版本均未合入。r19g 在微软接入有改善，微软固定无改善，一条 5G 行车明显退步。原始数据用 guard19 分卷，仅 r18final 是正确对照。
+
 ## 上轮重构分支 · 真实事件回放与办公 30 帧
 
 **refactor/office30-control 尚未通过画质与稳态门槛。** H.264 运动开编和传输代码为 `15456d1b9b10c48507fd5f54a8af154ab65e9537`，源自 `perf/office-motion-delivery` 的 `fc80f0b9d21da5625a1d5beaf4a862dc43d7f620`。软件仿真配对参照是 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。真实事件与门槛工具为 `a00338d1e98b3d204761fd75380b722a5e93a0dd`。
