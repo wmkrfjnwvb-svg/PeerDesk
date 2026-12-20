@@ -390,7 +390,16 @@ impl<'a> Pair<'a> {
         let tag = Arc::new(AtomicU64::new(0));
         let feed = ChangeFeed::default();
         let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
-        // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
+        let deferred = s.decode_time != decode_time::DecodeTime::Zero;
+        if s.temporal
+            && (s.codec != CodecKind::H264
+                || deferred && (!s.virtual_decode || !decoder.synchronous_pixels()))
+        {
+            return Err(Error::InvalidArgument(
+                "同源对照需要 L1 H.264 同步像素，延时提交需启用虚拟解码时钟",
+            ));
+        }
+        // 延时模式由 DecodeWorker 按帧号应用同源证据，PixelStage 只接收最终画面。
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
             CodecKind::H264L0 => {
                 // 导出时间线要画一遍像素（有缓存）；它不算进会话的计时，单独报
@@ -422,7 +431,8 @@ impl<'a> Pair<'a> {
             ),
             CodecKind::Tile | CodecKind::H264 => (
                 Box::new(PixelStage {
-                    temporal: s.temporal.then(peerdesk_core::temporal::Filter::default),
+                    temporal: (s.temporal && !deferred)
+                        .then(peerdesk_core::temporal::Filter::default),
                     desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
                     shown: None,
                     current: None,
@@ -480,9 +490,6 @@ impl<'a> Pair<'a> {
             peerdesk_core::temporal::ProofFormat::Motion
         };
         if s.temporal {
-            if s.codec != CodecKind::H264 || decoding.is_some() {
-                return Err(Error::InvalidArgument("同源对照需要 H.264 和同步解码"));
-            }
             rx.enable_rgb_format(proof_format);
         }
         rx.set_keyframe_grace(s.codec.is_h264());
@@ -2332,6 +2339,54 @@ mod tests {
             }
             assert_eq!(paired, count("feedback"));
         }
+    }
+
+    #[test]
+    fn temporal_virtual_decode_charges_each_picture_once_before_display() {
+        let mut s = completion_scenario(
+            "deferred-rgb",
+            vec![Phase {
+                action: Action::Scrolling,
+                frames: 18,
+            }],
+            7_000,
+        );
+        s.temporal = true;
+        s.trace = true;
+        s.office30 = true;
+        s.decode_time = decode_time::DecodeTime::fixed(4_000).unwrap();
+        assert!(run(&s).is_err());
+        s.virtual_decode = true;
+        let outcome = run(&s).unwrap();
+        assert_eq!(outcome.bad, 0);
+        assert!(outcome.phases[0].frames_shown > 1);
+        let mut count = 0;
+        for event in outcome.quality.as_ref().unwrap() {
+            if let quality::Event::Shown {
+                frame_id,
+                at_us,
+                psnr,
+                ..
+            } = event
+            {
+                let record = outcome
+                    .decode
+                    .records
+                    .iter()
+                    .find(|r| r.frame_id == *frame_id)
+                    .unwrap();
+                assert!(record.shown && record.completed && !psnr.is_nan());
+                assert_eq!(record.charged_us, 4_000);
+                assert_eq!(*at_us, record.started.micros() + 4_000);
+                count += 1;
+            }
+        }
+        assert_eq!(
+            count,
+            outcome.decode.records.iter().filter(|r| r.shown).count()
+        );
+        assert!(count > 1);
+        assert_eq!(outcome.quality, run(&s).unwrap().quality);
     }
 
     #[test]

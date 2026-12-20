@@ -13,6 +13,10 @@ use std::collections::VecDeque;
 
 struct L1Rgb(Box<dyn VideoDecoder>);
 impl VideoDecoder for L1Rgb {
+    fn synchronous_pixels(&self) -> bool {
+        // 只延迟提交，不改变实际解码器对帧和像素归属的保证。
+        self.0.synchronous_pixels()
+    }
     fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
         self.0.decode(header, data)
     }
@@ -128,5 +132,86 @@ impl Decoder {
             .map(|p| p.frame_id)
             .chain(self.waiting.iter().map(|w| w.job.frame_id))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peerdesk_core::{
+        stage_feedback::Outbox,
+        temporal::{Filter, Source},
+        video::{Codec, EncodedFrame},
+    };
+    use std::sync::Arc;
+
+    // 固定两次解码的像素，单独核对延时 worker 是否恰好做了一次同源恢复。
+    struct Pixels(Screen);
+    impl VideoDecoder for Pixels {
+        fn synchronous_pixels(&self) -> bool {
+            true
+        }
+
+        fn decode(&mut self, _: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
+            let value = u32::from(data[0]);
+            self.0 = Screen::new(8, 8, value * 0x010101);
+            Ok(Some(&self.0))
+        }
+
+        fn screen(&self) -> Option<&Screen> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn temporal_virtual_decode_restores_only_the_same_source() {
+        let header = FrameHeader {
+            codec: Codec::H264,
+            key: true,
+            width: 8,
+            height: 8,
+        };
+        let source = Arc::new(Screen::new(8, 8, 0x646464));
+        let mut proof = Source::default();
+        let mut inline = Filter::default();
+        let mut worker = Decoder::new(
+            Box::new(Pixels((*source).clone())),
+            std::num::NonZeroU64::new(4_000).unwrap(),
+        );
+        worker.virtual_time = true;
+        let mut outbox = Outbox::default();
+        for (id, qp, value, capture) in [
+            (1, 12, 100, source.clone()),
+            (2, 48, 190, source),
+            (3, 48, 150, Arc::new(Screen::new(8, 8, 0x969696))),
+        ] {
+            let encoded = EncodedFrame {
+                payload: header.frame(&[value]),
+                key: true,
+                qp: Some(qp),
+            };
+            let hint = proof.for_frame(id, &capture, Some(&encoded)).unwrap();
+            let raw = Screen::new(8, 8, u32::from(value) * 0x010101);
+            let expected = inline.present(id, true, Some(hint), &raw);
+            assert_eq!(*expected != raw, id == 2);
+            let now = Time(u64::from(id) * 33_333);
+            worker.enqueue(
+                now,
+                vec![DecodeJob {
+                    frame_id: id,
+                    ref_frame: id,
+                    header,
+                    data: vec![value],
+                    first_seen: now,
+                    assembled_at: now,
+                    hint: Some(hint),
+                }],
+            );
+            worker.start(now).unwrap();
+            assert!(worker.complete(now.plus(3_999), &mut outbox).is_none());
+            let (shown, picture) = worker.complete(now.plus(4_000), &mut outbox).unwrap();
+            assert_eq!(shown, id);
+            assert_eq!(picture.unwrap().unwrap().to_screen().unwrap(), *expected);
+        }
     }
 }
