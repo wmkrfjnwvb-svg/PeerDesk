@@ -1,10 +1,10 @@
 # 办公网络批次 R2 的恢复与复算
 
-**批次仍在运行。** 本页只对应软件 H.264 候选 `7455f524a5a893b015b4c4bcbd5895e6e7321c1f`，对照为 v1 `98a4470`。以 `net-r2/manifest.json` 的 `state=complete` 和三套归档校验为前提。运行中的单场结果、`switch/interim` 及其他提交的实验均不能计入验收。
+**批次已完成，综合通过 0/258。** 已用分卷还原并复算，见[分组对照](../../benchmarks/office/office30-networks/README.md)。 本页只对应软件 H.264 候选 `7455f524a5a893b015b4c4bcbd5895e6e7321c1f`，对照为 v1 `98a4470`。以 `net-r2/manifest.json` 的 `state=complete` 和三套归档校验为前提。运行中的单场结果、`switch/interim` 及其他提交的实验均不能计入验收。
 
 ## 恢复已有日志
 
-以下命令在含复算工具的仓库根目录用同一 Bash 会话执行。需要 Python 3.10+、Git 中的 R2 提交、仓库指定的 Rust、GNU tar 和 zstd。等分卷齐全后使用新目录。仅构建 gzip 还原工具，复算不运行归档中的 batch。
+以下命令在含复算工具的仓库根目录用同一 Bash 会话执行。需要 Python 3.10+、Git 中的 R2 提交、仓库指定的 Rust、GNU tar 和 zstd。复算使用新目录。仅构建 gzip 还原工具，复算不运行归档中的 batch。
 
 ```bash
 set -euo pipefail
