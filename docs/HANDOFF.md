@@ -16,6 +16,8 @@
 
 [提前补片与解码计时](../benchmarks/office/office30-networks/DECODER.md)保留了 H.264 同源画质和虚拟时钟组合能力 `c9aa7a4c3461972146b1278ba32394b33805c039`。提前补片实验未合入。两种解码模式的结果不能互相代替，日志见 combined23 分卷。
 
+[接收端有界队列仿真](../benchmarks/office/office30-networks/QUEUE.md)已加入 `f57b7dc9c121ce32e434295615d2bc206ae4a8a1`。补充实验用 `bounded16`，旧 `fixed` 保持无限队列，原 34 场不要换输入。150 ms 档暴露慢端回报过期，4 ms 零丢包档稳态 89.71%。复核用 queue24 分卷。
+
 ## 上轮重构分支 · 真实事件回放与办公 30 帧
 
 **refactor/office30-control 尚未通过画质与稳态门槛。** H.264 运动开编和传输代码为 `15456d1b9b10c48507fd5f54a8af154ab65e9537`，源自 `perf/office-motion-delivery` 的 `fc80f0b9d21da5625a1d5beaf4a862dc43d7f620`。软件仿真配对参照是 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。真实事件与门槛工具为 `a00338d1e98b3d204761fd75380b722a5e93a0dd`。
