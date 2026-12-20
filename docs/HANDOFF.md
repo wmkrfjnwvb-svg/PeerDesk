@@ -16,6 +16,14 @@
 - [试包构建](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/50544848712)的 12 项包内文件校验通过，iOS 仅模拟器。整套 CI 仍有 5 项测试失败，v1 和上一包也有同样失败。**尚无 df31459 真机复测。**
 - 先看[封包后扩测、真机分方向统计及失败项](roadmap/evidence/2026-12-19/office/delivery/final/README.md)，再查[首轮结果与复算方法](roadmap/evidence/2026-12-19/office/delivery/README.md)。本地归档在 `target-history/office-motion-delivery/`。复用时间线，先复核回退场景，避免反复跑全量或让用户反复装包。
 
+### 本次对话的日志与仿真基准
+
+[归档分支的说明和数据](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/a26acd98ba30985be2b25ad8ff8935e753c6493f/benchmarks/office/2026-12-19)在 `archive/office-replay-20261219` 提交 `a26acd9`。日常查看先读 [summary.json](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/a26acd98ba30985be2b25ad8ff8935e753c6493f/benchmarks/office/2026-12-19/summary.json) 和 `metrics.tar.xz`。在归档目录运行 `python3 -B verify.py` 可校验摘要，按需加 `--replay` 或 `--motion` 独立复算。试包仍为 `df31459`。
+
+- 本批覆盖对话中 20 个附件的 17 个，包括最后的 `3.tar.gz` 和两份同名但内容不同的单日包。按内容去重后得到 585 份完整录制和 581 份文本日志。另有 1 份未完成录制只索引。回放覆盖 811,793 个发送帧、830,594 个接收画面事件及 5,659 条对端阶段反馈。序号以本批映射为准，跨批不能直接按短号拼表。
+- `logs (2).tar.gz`、`2026-12-15.tar.gz`、`2026-12-16.tar.gz` 超过本次附件工具上限，尚未入库。收到分片后先还原三份原包，再接在 A17 后导入，重做去重与覆盖核对。旧版真机与 144 条切窗仿真时间线分开统计。
+- 公开仓库只存脱敏指标、合成时间线和加密压缩分片。还原原件用归档里的 `restore.py` 和单独保管的口令，输出到仓库外。禁止将明文、口令和私有映射提交到 Git。
+
 ### 接手时如何查日志
 
 - 固定同一分辨率、相同办公画质和 60 Hz 采集设置。先把手机控制 Windows、Mac 控制 Windows、手机控制 Mac 的记录按构建、角色、显示器、网络和编码路径分开。分别标记静止后第一下、连续开合、滚动后再切窗、停手回清。优先用已有服务器归档[单独提取调度事件](../scripts/office-replay/README.md#从服务器归档单独查办公调度)，按原有诊断授权与上传开关收集，避免上传原始日志至代码库。服务器普通运行日志无法还原缺失的端侧数据。
