@@ -15,6 +15,7 @@ pub(super) struct Path {
     // 原片和探测共用一个顺序。只推进已闭合的有效测量，不让零星小包抢先。
     latest_send: Option<Time>,
     loss: Option<LossWindow>,
+    small: Option<super::small::Group>,
 }
 
 impl Path {
@@ -24,6 +25,7 @@ impl Path {
             changed_at,
             latest_send: None,
             loss: None,
+            small: None,
         }
     }
 
@@ -74,6 +76,7 @@ impl Path {
         }
         if Rates::measure(span).is_some() {
             self.latest_send = span.last_send;
+            self.small = None;
         }
         true
     }
@@ -84,7 +87,36 @@ impl FrameCc {
         self.path.as_mut().is_none_or(|p| p.accept(now, span))
     }
 
+    // 聚合只在路径起步速率以下有意义。实测下界沿用单次提速上限。
+    pub(super) fn small_delivery(&mut self, now: Time, frame: u32, span: &Span) {
+        let Some(path) = self.path.as_mut() else {
+            return;
+        };
+        if self.capacity_bps >= path.start_bps
+            || span.first_send <= self.proof_after
+            || !path.newer(span.first_send)
+        {
+            path.small = None;
+            return;
+        }
+        let Some(group) = super::small::Group::push(&mut path.small, now, frame, span) else {
+            return;
+        };
+        let Some(rate) = group.lower_bound() else {
+            return;
+        };
+        let bound = rate.min(path.start_bps / 8);
+        if bound > self.capacity_bps / 8 {
+            path.latest_send = span.last_send;
+            self.on_sample(super::Sample::AtLeast(bound));
+            self.notes.push(group.note(rate, self.capacity_bps));
+        }
+    }
+
     pub(super) fn invalidate_proof(&mut self, now: Time) {
+        if let Some(path) = &mut self.path {
+            path.small = None;
+        }
         self.paired = super::corroboration::Corroboration::Unknown;
         self.proof_after = Some(now);
         if self.path.is_some() {

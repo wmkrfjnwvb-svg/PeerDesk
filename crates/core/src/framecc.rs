@@ -24,6 +24,9 @@ mod corroboration;
 mod descent;
 mod path;
 mod service;
+mod small;
+#[cfg(test)]
+mod small_tests;
 mod window;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
@@ -1211,6 +1214,7 @@ impl FrameCc {
                 }
             }
             let before = (self.capacity_bps, self.jitter_us);
+            self.small_delivery(closed.at, frame, &span);
             self.paired.original(closed.at, &span, self.jitter_us);
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
