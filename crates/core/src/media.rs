@@ -3049,7 +3049,11 @@ impl MediaSender {
         self.network.observe(now, obs);
         // 取证必须在移除在途帧之前，恢复判断必须在结算之后。
         let delivered = self.latest_idle_delivery(now, feedback);
-        self.acknowledge(now, feedback, settled);
+        // 补确认只有位图，既无排队也无丢包观测。只在正常回报中复核分辨率。
+        let delivered_floor = self.acknowledge(now, feedback, settled);
+        if delivered_floor && feedback.loss_permille == 0 {
+            self.check_scale_delivery(now, feedback.floor, feedback.queue_delay_us);
+        }
         self.adapt_profile(feedback.loss_permille);
         self.restore_idle(now, delivered);
         #[cfg(feature = "network-trace")]
@@ -3146,7 +3150,13 @@ impl MediaSender {
         Some((kept.bytes, now.since(kept.published)))
     }
 
-    fn acknowledge(&mut self, now: Time, feedback: &Feedback, mut settled: impl FnMut(Settlement)) {
+    /// 返回本次是否新结算了回报边界的送达，累计位图不能重放同一份证据。
+    fn acknowledge(
+        &mut self,
+        now: Time,
+        feedback: &Feedback,
+        mut settled: impl FnMut(Settlement),
+    ) -> bool {
         if let Some(latest) = self.recent.back_mut() {
             if let FollowingCapture::AwaitingReceipt(id) = latest.following {
                 if feedback.confirms(id) {
@@ -3158,20 +3168,17 @@ impl MediaSender {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
+        let mut delivered_floor = false;
         while let Some(event) = self.flight.settle_first(feedback) {
             self.apply_settlement(now, event);
-            if event.result == Outcome::Delivered
-                && event.id == feedback.floor
-                && feedback.loss_permille == 0
-            {
-                self.check_scale_delivery(now, event.id);
-            }
+            delivered_floor |= event.result == Outcome::Delivered && event.id == feedback.floor;
             settled(event);
         }
+        delivered_floor
     }
 
     /// 只用本次结算的同一参考链后继帧。重放的 ACK 不会再次产生结算。
-    fn check_scale_delivery(&mut self, now: Time, id: u32) {
+    fn check_scale_delivery(&mut self, now: Time, id: u32, queue_delay_us: u32) {
         if self.scale.permille() == crate::scale::FULL_PERMILLE
             || self.codec != Codec::H264
             || !self.reports
@@ -3190,9 +3197,20 @@ impl MediaSender {
             return;
         };
         let elapsed = now.since(frame.published);
+        // 仅在办公运动中接纳这一帧原件的实际服务，不能复用别帧、探测或旧路径。
+        let motion_bps = if self.office_motion
+            && frame.motion
+            && elapsed <= self.cfg.deadline_us
+            && queue_delay_us < self.profile().low_delay_us
+        {
+            self.network
+                .delivered_on_frame(id, now, self.cfg.deadline_us)
+        } else {
+            None
+        };
         if self
             .scale
-            .restore_after_delivery(now, rate, frame.bytes, elapsed)
+            .restore_after_delivery(now, rate, frame.bytes, elapsed, motion_bps)
         {
             self.refresh.restore = true;
             self.event(format!(

@@ -226,38 +226,47 @@ impl ScalePolicy {
         self.permille
     }
 
-    /// 起步节奏可能把首图的确认耗时拉长。只有后继画面至少同样大，
-    /// 逐包签收，且连同排队和往返也满足原期限，才能推翻这一次耗时估算。
-    /// 不修改关键帧测量值、容量估计、像素门槛或降档保护。
+    /// 后继原件全部签收后核对原尺寸预算。首图被节奏限速时可以按比例推算。
+    /// 若首图确实遇到瓶颈，只有实发体积已覆盖整张原尺寸关键帧的办公运动帧
+    /// 才能提供新的交付证据。两者都不改写容量、历史测量和主动降档保护。
     pub(crate) fn restore_after_delivery(
         &mut self,
         now: Time,
         rate_bps: u64,
         bytes: u64,
         elapsed_us: u64,
+        motion_bps: Option<u64>,
     ) -> bool {
-        let (Some((_, key_bytes, _)), Some(paced)) = (self.last_key, self.key_paced_bps) else {
+        let Some((_, key_bytes, _)) = self.last_key else {
             return false;
         };
-        if self.held
-            || self.loss_during_key
-            || self.link_limited
-            || key_bytes == 0
-            || bytes < key_bytes
-            || elapsed_us == 0
-            || key_bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64) < KEY_MEASURE_MIN_PACKETS
-            || key_bytes.saturating_mul(8_000_000) / paced.max(1) < KEY_MEASURE_MIN_US
-            || !self.affords_full(rate_bps, false)
-            || self
-                .full_transfer_us(rate_bps, false)
-                .is_none_or(|t| t <= UP_WITHIN_US)
-        {
+        let Some(predicted_us) = self.full_transfer_us(rate_bps, false) else {
+            return false;
+        };
+        if self.held || key_bytes == 0 || bytes < key_bytes || elapsed_us == 0 {
             return false;
         }
         let full_bytes = key_bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000;
-        if elapsed_us.saturating_mul(UP_KEY_GROWTH_PERMILLE) > UP_WITHIN_US * 1000
-            || full_bytes.saturating_mul(8_000_000) > rate_bps.saturating_mul(UP_WITHIN_US)
-        {
+        if full_bytes.saturating_mul(8_000_000) > rate_bps.saturating_mul(UP_WITHIN_US) {
+            return false;
+        }
+        // 已完整交付相当于原尺寸首图的数据量。连同排队、往返和等回报，
+        // 交付下界也须满足像素门槛，不能只靠瞬时容量高或旧首帧异常。
+        let measured = motion_bps.is_some_and(|service| {
+            let delivered = bytes.saturating_mul(8_000_000) / elapsed_us;
+            let available = rate_bps.min(service).min(delivered);
+            bytes >= full_bytes && elapsed_us <= UP_WITHIN_US && self.affords_full(available, true)
+        });
+        let paced = !self.loss_during_key
+            && !self.link_limited
+            && key_bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64) >= KEY_MEASURE_MIN_PACKETS
+            && self.key_paced_bps.is_some_and(|pace| {
+                key_bytes.saturating_mul(8_000_000) / pace.max(1) >= KEY_MEASURE_MIN_US
+            })
+            && self.affords_full(rate_bps, false)
+            && predicted_us > UP_WITHIN_US
+            && elapsed_us.saturating_mul(UP_KEY_GROWTH_PERMILLE) <= UP_WITHIN_US * 1000;
+        if !measured && !paced {
             return false;
         }
         self.permille = FULL_PERMILLE;
@@ -541,6 +550,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_full_current_delivery_can_replace_stale_key_service() {
+        let mut p = ScalePolicy::new();
+        let at = Time(9_330_722);
+        let key = |p: &mut ScalePolicy| {
+            p.on_keyframe(START_PERMILLE, 7_267, (640, 360), Some(1_750_000));
+            p.note_key_loss();
+        };
+        key(&mut p);
+        let link = Some(8_000_000);
+        assert!(!p.restore_after_delivery(at, 5_700_000, 23_666, 126_152, link));
+        p.on_key_delivered(1_008_305, 100_000);
+        assert!(p.link_limited);
+        assert_eq!(p.decide(at, 5_700_000, false), START_PERMILLE);
+        assert!(!p.restore_after_delivery(at, 5_700_000, 23_666, 126_152, None));
+        assert!(!p.restore_after_delivery(at, 5_700_000, 21_800, 126_152, link));
+        assert!(!p.restore_after_delivery(at, 5_700_000, 23_666, 126_152, Some(150_000)));
+        assert!(!p.restore_after_delivery(at, 150_000, 23_666, 126_152, link));
+        assert!(!p.restore_after_delivery(at, 5_700_000, 23_666, 350_000, link));
+        assert!(!p.restore_after_delivery(at, 5_700_000, 23_666, 0, link));
+        assert!(p.restore_after_delivery(at, 5_700_000, 23_666, 126_152, link));
+        assert_eq!(p.permille(), FULL_PERMILLE);
+        assert!(!p.restore_after_delivery(at, 5_700_000, 23_666, 126_152, link));
+        assert!(p.down(at));
+        key(&mut p);
+        p.on_key_delivered(1_008_305, 100_000);
+        assert!(!p.restore_after_delivery(at, 5_700_000, 23_666, 126_152, link));
+    }
+
+    #[test]
     fn paced_key_recheck_respects_link_pixel_and_downgrade_limits() {
         let sample = |pace| {
             let mut p = ScalePolicy::new();
@@ -550,15 +588,15 @@ mod tests {
         };
         let at = Time(365_000);
         for mut p in [sample(None), sample(Some(8_000_000))] {
-            assert!(!p.restore_after_delivery(at, 15_000_000, 42_000, 65_000));
+            assert!(!p.restore_after_delivery(at, 15_000_000, 42_000, 65_000, None));
         }
         let mut p = sample(Some(1_750_000));
-        assert!(!p.restore_after_delivery(at, 2_000_000, 42_000, 65_000));
-        assert!(p.restore_after_delivery(at, 15_000_000, 42_000, 65_000));
+        assert!(!p.restore_after_delivery(at, 2_000_000, 42_000, 65_000, None));
+        assert!(p.restore_after_delivery(at, 15_000_000, 42_000, 65_000, None));
         assert!(p.down(at));
         p.on_keyframe(START_PERMILLE, 40_000, (1280, 720), Some(1_750_000));
         p.on_key_delivered(260_000, 30_000);
-        assert!(!p.restore_after_delivery(at.plus(400_000), 15_000_000, 42_000, 65_000));
+        assert!(!p.restore_after_delivery(at.plus(400_000), 15_000_000, 42_000, 65_000, None));
     }
 
     #[test]

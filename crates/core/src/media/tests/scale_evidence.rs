@@ -473,3 +473,77 @@ fn scale_recheck_requires_complete_originals_on_one_path_and_a_real_ack() {
         assert_eq!(tx.scale.permille(), START_PERMILLE, "replayed {case}");
     }
 }
+
+#[test]
+fn motion_restore_needs_this_paths_current_ordinary_delivery() {
+    for case in [
+        "clear", "queue", "path", "late", "loss", "retry", "legacy", "partial",
+    ] {
+        let mut tx = paced_start();
+        if case != "legacy" {
+            assert!(tx.enable_office_motion());
+        }
+        tx.scale.note_key_loss();
+        let mut report = send_after_paced_key(&mut tx, 120_000);
+        let mut ack = Feedback {
+            floor: 2,
+            delivered: 3,
+            ..Feedback::default()
+        };
+        let mut now = Time(410_000);
+        match case {
+            "queue" => ack.queue_delay_us = tx.profile().low_delay_us,
+            "path" => tx.delivery_path_changed(Time(370_000)),
+            "late" => now = Time(300_001 + tx.cfg.deadline_us),
+            "loss" => ack.loss_permille = 1,
+            "retry" => tx.network.attempts.queue((2, 1), Time(380_000)),
+            "partial" => {
+                report.arrivals.pop();
+            }
+            _ => {}
+        }
+        let body = encode_feedback_v2(&ack, &[], Some(&report));
+        tx.on_feedback_datagram(now, &body).unwrap();
+        let expected = if case == "clear" {
+            FULL_PERMILLE
+        } else {
+            START_PERMILLE
+        };
+        assert_eq!(tx.scale.permille(), expected, "{case}");
+        ack_after_paced_key(&mut tx, Some(&report), now.plus(1), 0);
+        assert_eq!(tx.scale.permille(), expected, "replayed {case}");
+    }
+}
+
+#[test]
+fn bitmap_after_the_last_original_can_settle_without_promoting_scale() {
+    let mut tx = paced_start();
+    assert!(tx.enable_office_motion());
+    tx.scale.note_key_loss();
+    let report = send_after_paced_key(&mut tx, 120_000);
+    // 只模拟本会话请求了可靠交付位图。原片回报先到，帧边界仍停在首图。
+    tx.recent.back_mut().unwrap().packets[0].flags |= reports::REQUEST_CONFIRMATION;
+    let ack = Feedback {
+        floor: 1,
+        delivered: 1,
+        ..Feedback::default()
+    };
+    let body = encode_feedback_v2(&ack, &[], Some(&report));
+    tx.on_feedback_datagram(Time(409_000), &body).unwrap();
+    assert!(tx.network.complete_delivery(2, Time(300_000)));
+    assert!(tx
+        .network
+        .delivered_on_frame(2, Time(409_000), tx.cfg.deadline_us)
+        .is_some());
+    let receipt = Feedback {
+        floor: 2,
+        delivered: 3,
+        ..Feedback::default()
+    };
+    tx.on_delivery_confirmation(Time(410_000), &encode_feedback_v2(&receipt, &[], None))
+        .unwrap();
+    assert!(!tx.flight.contains(2));
+    assert_eq!(tx.scale.permille(), START_PERMILLE);
+    ack_after_paced_key(&mut tx, Some(&report), Time(411_000), 0);
+    assert_eq!(tx.scale.permille(), START_PERMILLE);
+}
