@@ -1,0 +1,4 @@
+tag,world,group,same_frames,old_upgrade_ms,old_new_fps,old_steady_pct,old_latency_ms,old_gap_ms,old_p10_db,old_max_gap,upgrade_ms,new_fps,steady_pct,latency_ms,gap_ms,p10_db,max_gap,old_only,new_only,common,paired_p10_db,paired_median_db,below_minus3
+r17c,12db3e76067995cb,ucc4g,False,,27.9847,69.7832,66.0502,37.7609,18.6054,183.334,29950,27.9847,69.7832,66.0502,37.7609,18.6054,183.334,0,0,3582,0.0,0.0,0
+r17c,2e08e78ab5878a87,synthetic-access,False,,29.3362,94.9873,64.4881,34.8964,18.636,50.0,12711,29.2815,91.4022,66.8312,36.7193,30.602,50.0,7,0,3748,0.0,0.0,0
+r17c,75533d9284cb87c9,ucc4g,False,,28.8753,96.7447,80.374,35.6777,18.6419,50.0,2628,29.0003,95.9634,81.6755,36.7193,44.6534,50.0,0,16,3696,24.3352,25.4823,0
