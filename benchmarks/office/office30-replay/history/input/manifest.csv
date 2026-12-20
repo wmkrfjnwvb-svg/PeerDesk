@@ -1,0 +1,27 @@
+name,kind,issue,sources,frames,fps,seed,sha256
+hist-wake,synthetic,静止三秒后切窗回糊,W1 O1,195,30,97,4827f34da6fb54bc6c2e82bad79c694183652de20cd32c5836bb3192f9baffcc
+hist-wake-spike,synthetic,唤醒时往返尖峰,W1,195,30,97,de3a93be75ea3edd7ad6a363b384260b265a160787544933e52a11ed0b6b3e81
+hist-light,synthetic,轻操作后首个大变化,W1 O1,189,30,97,bba1fe92e54c8c7f0a9132e90bc8399056a1c5d3e2f4e376975f849dc012a730
+hist-start,synthetic,首图后持续微动,O2,189,30,97,b95581204f691898c6ff8d88b683e9a0ad31248ad36b2f39da27e5daffbbe7e1
+hist-start-low,synthetic,弱网首屏与三秒后切换,O2,189,30,97,f59e5814f7974a974048fc5284bca2be759f58c82963bf916c8129cf6bc7939e
+hist-lan,synthetic,局域网交替拖滚与单次切窗,M1 M2,201,30,97,9295eaa8f139756917f0b3a9c4013e586017f3a0cdf904a33d1b5776c872d830
+hist-cross,synthetic,跨网大帧后等待,M1 M2 X1,201,30,97,b439b53ec90c967f32d3a377563e6b447f227306c08cd790a4027d589f00533c
+hist-scroll-lan,synthetic,滚动后切窗再拖滚,M2,201,30,97,a5fdfc8d5d58f3dd8a839499a751d95256d38add0fd361c2b661d220ce2f23d9
+hist-scroll-cross,synthetic,跨网滚动后切窗再拖滚,M2 X1,201,30,97,d74b410637f71a86ad6a3de8a1c108afa1e2e7dea78965ba1281fe15a706e20d
+hist-drag,synthetic,拖动后切窗对照,S1,159,30,2,a2842ede55a1441b28e61c302abb08597c033ac9074abe26c91b15ad4e8696eb
+hist-step,synthetic,降速时切窗与末幅精修,S1,159,30,2,87ffa5641460f71c5df6cf2c6cbbb3bab34f3cc295b2f1917754baedb4b8a7d9
+hist-step-alt,synthetic,第二个末幅画质反例,S1,159,30,7,fdb27cbfd52b74a5b94913c0ab1e69e6c7b5fcb7d627ef7fe40cea74fc60b713
+hist-step-control,synthetic,第二个反例的恒速对照,S1,159,30,7,f14f58d7acd8cd98ea83960e4a3705f374cb9afbdcc6d3020a069462191dd3de
+hist-work,synthetic,滚动拖动与停手对照,A X1,204,30,97,070fdad6015d15b695a575f3e0517ef642584dd099e7232c929d03874dd79c27
+hist-encode,synthetic,发送端处理过慢,A W3,204,30,97,329a3c4d91aa3b8d6884707faf4d250623b5a8e2a3dcb7cfe2727c053aeb6438
+hist-decode,synthetic,接收端处理过慢,A W2 X1 N1,204,30,97,429eb7eedb33c1764c39f110aa52540a9654eb5b5ecbbd494ba77239902afce7
+hist-decode-mid,synthetic,解码服务接近一帧,A X1 N1,204,30,97,ad2016886928c951e3176da05ab4805e1ef0dfc1b13e3954c73ee867e3fd26f0
+hist-wan,synthetic,跨网混合操作对照,A X1,204,30,97,ebb00280277b43f56f1fd10a535f6f0ba1fa7181096940a0a3e0bbf79dcf34ce
+hist-rtt,synthetic,高基础往返,A X1,204,30,97,7fb025f86994afb4f80db5d6c41864e6fdc62e3ab9328bcebe3768ff31c1716b
+hist-rate,synthetic,低容量下排队与恢复,A,204,30,97,7e6d5ee09b0fe9961f952f7b4193046dfc3583ebee4f6e6d6c243bd3bf2b5085
+hist-loss,synthetic,独立随机丢包下的恢复,A N2 R1,204,30,97,701f40951c9d2161337558dfaab7acfdaeb10de035cecc20abe8e6053275acfe
+hist-batch,synthetic,成批到达与重传请求,N2,204,30,97,6eceb85a49dca52c50ae0afbfd48bc653781dd29a6462835cb6698b7491c430e
+hist-jitter,synthetic,高抖动下停手补清,J1,204,30,97,7263f42c1beea72cca92834cad543713f53de5303a7b4baa932995901af8f0fe
+hist-recovery,synthetic,降速及回升中保持运动,A S1,204,30,97,8ba6835b5cc82cb2cf672ea06091dc07770a06601c8b91e9b375b65ec6204085
+hist-route,synthetic,在途路径条件突变与恢复,O2,204,30,97,ac9b8e1fb408032e197cc8af0e68e87ae18713e376466f67cb311578581a9aaf
+hist-refine,synthetic,细化期丢包与确认超时压力,R1,195,30,97,287363307ee307e8d56242e5ba19067860083cddaafc63c3b04c1d4b14b98999

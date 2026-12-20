@@ -1,6 +1,15 @@
 # PeerDesk 开发交接
 
-## 当前候选 · 2026-12-19 办公切窗延迟与动态画质
+## 当前重构分支 · 真实事件回放与办公 30 帧
+
+**refactor/office30-control 尚未通过画质与稳态门槛。** H.264 运动开编和传输代码为 `15456d1b9b10c48507fd5f54a8af154ab65e9537`，源自 `perf/office-motion-delivery` 的 `fc80f0b9d21da5625a1d5beaf4a862dc43d7f620`。软件仿真配对参照是 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。真实事件与门槛工具为 `a00338d1e98b3d204761fd75380b722a5e93a0dd`。
+
+先看[本轮报告](../benchmarks/office/office30-replay/README.md)、[逐项结果](../benchmarks/office/office30-replay/status.json)和[自动回放命令](../scripts/office30/README.md)。真实录制包含 392 份完整发送和 238 份接收侧记录，接收包含一份残档。历史症状组的平均新画面从 24.59 升至 27.96 帧/秒，仍存在切窗漏显和局部场景画质回退。默认 60 Hz 模拟办公入口仍有未稳住的长间隔。首要核对[大帧超过一拍的真实样本](../benchmarks/office/office30-replay/real/over-period.csv)中 P0263、P0034、P0371 的相邻帧、出队与参考等待，保持 H.264，避免把链路额度和帧级签收混为一项。
+
+- 历史数据已脱敏、分片并完成从分片恢复复算。默认运行 `check.py` 可重放真实时序，加 `--frozen` 复核已存两版报告。更换候选只需 `--batch`，复用已存的 v1。两组冻结门槛均失败，返回 1 为预期行为。历史实机画质和实际显示帧率缺必要证据，状态为 unknown。
+- 之前的全量版本对照继续使用分支 [bench/office30-v1-vs-fc80f0b](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/ff5d3903a938dafa53ef99b2f9ec4f3ef4a12954/benchmarks/office/30fps-98a4470-fc80f0b) 的不可变归档，勿把本轮新跑的 34 个短场景当作那套全量基准。
+
+## 历史候选 · 2026-12-19 办公切窗延迟与动态画质
 
 **试包 `df31459` 局域网有改善，跨网仍慢，动态画质低于 v1，尚未达到发布目标。** 分支 `perf/office-motion-delivery`，上一包 `39ced21`。本轮只处理办公延迟与画质。持续运动时每秒要显示 25–30 张不同的新画面，画质基准为 `v1-codex` 的 `98a4470`。首幅可读就显示，三秒仅作兜底。穿透、界面、剪贴板留待后续。
 

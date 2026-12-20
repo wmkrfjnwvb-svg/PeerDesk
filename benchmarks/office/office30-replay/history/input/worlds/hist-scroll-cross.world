@@ -1,0 +1,27 @@
+world 1
+name hist-scroll-cross
+width 1920
+height 1080
+fps 30
+codec h264
+byte_model default
+encode_time openh264-office/7000
+rng_layout 1
+seed 97
+estimator frame-v1
+profile stable
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 5
+phase.0 action=scrolling frames=45
+phase.1 action=switching frames=3
+phase.2 action=dragging frames=27
+phase.3 action=scrolling frames=30
+phase.4 action=idle frames=96
+links 1
+link.0 at=0 delay_us=18000 jitter_us=3000 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

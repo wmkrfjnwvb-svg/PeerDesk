@@ -1,0 +1,9 @@
+name,kind,issue,sources,frames,fps,seed,sha256
+stress60-work,synthetic,滚动拖动与停手对照,A X1,408,60,97,6eb3536c56b988ecb05cbc82bcf1f942ef52baeae033900074cf8fb99fa0ed9d
+stress60-lan,synthetic,局域网交替拖滚与单次切窗,M1 M2,402,60,97,71c7a3142aa287f9aa82190608045c1056dcb942136de8fabae05f18f4e5921f
+stress60-wan,synthetic,跨网混合操作对照,A X1,408,60,97,df3848fb0998eea8e9467f0894fd7c3e14659937c23106f5487bb45bfe636075
+stress60-step,synthetic,降速时切窗与末幅精修,S1,318,60,2,06ec697dbf57931e2a49146afa859c9f13020788a5e5c5f0e2e35ab68adf52c7
+stress60-loss,synthetic,独立随机丢包下的恢复,A N2 R1,408,60,97,3d372b136d2514ef3c065b2004945bcb69d314e96a61081f9d82212a24f36b48
+stress60-recovery,synthetic,回升后继续拖动和滚动,A S1,612,60,97,8dcd7c05d1b0217e06998762f6ff1ce9a6236215a7845129322097ab43149b90
+stress60-decode-40,synthetic,持续运动与 40 ms 解码下限,A W2 X1 N1,900,60,97,bbb8c0b850b4d4392fe7003ba0326dee9b4189821b44a7dc4a613fccdb4a3723
+stress60-decode-67,synthetic,持续运动与 67 ms 解码下限,A W2 X1 N1,900,60,97,499eaf61f29335a68fb0ad179073e62e8ba69ffb59986cfdd6df30e9d0e7a0e5

@@ -1,0 +1,23 @@
+{
+  "suite": "history",
+  "manifest_sha256": "7a9066a07f46226accd648b07ecca2979ee4997197a3d5165bea6c1b70a8a836",
+  "virtual_decode": true,
+  "baseline": {
+    "source": "15456d1b9b10c48507fd5f54a8af154ab65e9537",
+    "office30": false,
+    "executable_sha256": "7393b36b62b69e0c3c90478020b4f08cb0d61e9162c28aa54632c96b1752a497",
+    "results": {
+      "55fc533bbb0f5355": "fc4aa1946d5029d93711a31f7a1718bcb67712bac1277ca783b5d10a66181bdc",
+      "ede3f130329287a7": "52e0d009b10aa1310c57a97e25185d7292983fff902d9d08bb52e8fa1dfaabcc"
+    }
+  },
+  "candidate": {
+    "source": "15456d1b9b10c48507fd5f54a8af154ab65e9537",
+    "office30": true,
+    "executable_sha256": "7393b36b62b69e0c3c90478020b4f08cb0d61e9162c28aa54632c96b1752a497",
+    "results": {
+      "55fc533bbb0f5355": "07bc63047dee1f37b6b0cda2e3627bc3b079b7d73f2f88f7c9ebce3af868c459",
+      "ede3f130329287a7": "f639817b9c8b29c2e509db17e9846a31a044857a0a6c3f943bd7d0ccc8302bbe"
+    }
+  }
+}

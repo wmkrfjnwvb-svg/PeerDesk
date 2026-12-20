@@ -1,0 +1,28 @@
+world 1
+name stress60-decode-67
+width 1920
+height 1080
+fps 60
+codec h264
+byte_model default
+encode_time openh264-office/7000
+decode_time fixed/67000
+rng_layout 1
+seed 97
+estimator frame-v1
+profile stable
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 5
+phase.0 action=scrolling frames=180
+phase.1 action=dragging frames=180
+phase.2 action=scrolling frames=180
+phase.3 action=dragging frames=180
+phase.4 action=scrolling frames=180
+links 1
+link.0 at=0 delay_us=3200 jitter_us=800 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=100000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
