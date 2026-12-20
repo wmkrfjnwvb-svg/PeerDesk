@@ -1,0 +1,37 @@
+source,groups,copies,tx_samples,rx_samples,rtt_max_ms,cases
+N001,N1 W1,2,0,2772,479,light rtt wake work
+N002,N1 W1,2,2773,0,482,light rtt wake work
+N003,N1 W2,2,0,3435,574,decode drag rtt work
+N004,N1 W2,2,3437,0,482,decode drag rtt work
+N005,N1 W3,2,143,115,81,encode rtt work
+N006,N1 W3,2,261,347,85,encode rtt work
+N007,N1,1,0,685,63,work
+N008,N1,1,14,138,252,rtt work
+N009,N1,1,2001,941,466,rtt work
+N010,N1,1,197,508,60,work
+N011,N1,1,132,0,336,rtt work
+N012,N1,1,657,0,78,work
+N013,N1,1,4389,174,481,rtt work
+N014,N1,1,34,0,68,work
+N015,N1,1,3972,84,355,rtt work
+N016,N1,1,653,0,103,rtt work
+N017,N1,1,0,176,496,rtt work
+N018,N1,1,0,102,59,work
+N019,N1,1,68,0,103,rtt work
+N020,N1,1,0,79,40,work
+N021,N1,1,0,2490,496,rtt work
+N022,N1,1,4634,2071,481,rtt work
+N023,N1,1,0,166,84,rtt work
+N024,N1,1,197,427,60,work
+N025,N1,2,508,16,363,rtt work
+N026,N1,1,1312,3163,500,rtt work
+N027,N1,1,1496,7173,500,rtt work
+N028,N1,1,375,0,481,rtt work
+N029,N1,1,218,0,98,rtt work
+N030,N1,1,0,261,65,work
+N031,N1,1,3467,0,334,rtt work
+N032,N1,1,3494,84,355,rtt work
+N033,N1,1,0,370,63,work
+N034,N1,1,377,9,108,rtt work
+N035,N1,1,79,0,58,work
+N036,N1,1,278,0,83,rtt work

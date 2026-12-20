@@ -246,7 +246,8 @@ impl FpsGovernor {
         self.advance(start, previous);
     }
 
-    pub(crate) fn interrupt_load(&mut self) {
+    /// 真实停手或历史证据中断。保留已选档位，丢弃不连续的升降档样本。
+    pub fn interrupt_load(&mut self) {
         self.strained = 0;
         self.calm_since = None;
         self.overflow_since = None;

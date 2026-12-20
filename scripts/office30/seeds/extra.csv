@@ -1,0 +1,17 @@
+source,kind,samples,large_frames,encode95_us,decode95_us,receive95_us,rtt_max_ms,cases
+X01,frames,58,0,23994,,,,work
+X02,frames,99,1,22478,,,,work cross
+X03,views,118,,,36092,65611,,work decode decode-mid
+X04,frames,120,0,11331,,,,work
+X05,frames,243,0,18661,,,,work
+X06,frames,334,16,13355,,,,work cross
+X07,frames,624,35,20239,,,,work cross
+X08,frames,3396,66,20340,,,,work cross
+Y01,text,9,,,,,60,work
+Y02,text,19,,,,,82,work rtt
+Y03,text,10,,,,,77,work
+Y04,text,6,,,,,38,work
+Y05,text,32,,,,,87,work rtt
+Y06,text,29,,,,,36,work
+Y07,text,175,,,,,51,work
+Y08,text,12,,,,,36,work
