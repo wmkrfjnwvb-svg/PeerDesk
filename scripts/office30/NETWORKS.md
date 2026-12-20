@@ -78,3 +78,18 @@ python3 -B "$tool/recovery.py" --source "$work/inputs/pop/427791b5ad62ef2e.world
 ```
 
 原片首达和接收端首图可能来自积压。另看恢复后新发原片首达、新源首显及首个完整稳定秒的确认时间。未观察到的指标保留为空，单个稳定秒只描述该秒。该诊断不参与任何通过数。
+
+## 分析原场的运动帧与收包批次
+
+继续使用上文还原的目录。此步骤只读取现有日志。工具验证发布清单、两个版本的文件指纹和既有窗口计数。网络原场与补充切窗分开，诊断只处理 258 场原场。
+
+```bash
+python3 -B "$tool/diagnose.py" --published "$pub" --inputs "$work/inputs" \
+  --baseline "$work/reference/v1" --candidate "$work/net-r2" --revision "$rev" \
+  --worlds "$pack/reports/worlds.csv" --out "$work/stages"
+for name in stages stage_groups stage_rates; do
+  cmp "$pack/reports/$name.csv" "$work/stages/$name.csv"
+done
+```
+
+[统计含义及解读](../../benchmarks/office/office30-networks/STAGES.md)中区分了运动段的源状态和整场收到一个包后连续释放的多幅图。每个文件按固定输入重建，逐组选择 `side=baseline` 或 `side=candidate`。

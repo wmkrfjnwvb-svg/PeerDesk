@@ -6,6 +6,8 @@
 
 本次全量候选固定为 `7455f524a5a893b015b4c4bcbd5895e6e7321c1f`，参照为 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。旧版全量证据沿用 `bench/office30-v1-vs-fc80f0b` 的 `e4dcfe06d20d0c4b3fe60da2e4d588160799bd18`。后续采集重排、连续小帧交付与校验间隔仅做了[选场对照](../benchmarks/office/office30-networks/TRIALS.md)，不能沿用本轮结果。新候选复用 v1 的归档，不重复跑旧版。
 
+[按源和收包拆分的诊断](../benchmarks/office/office30-networks/STAGES.md)已对 258 场的两个版本复算。5Gophers 整场多解 53 张，提交反少 64 张。关注参考帧缺片等待和稳态显示时钟。探测错峰、断流时重置容量和仅发单包探测均有代价，已撤回，实验补丁与日志见上面的选场对照。最近保留的生产版本为 `b5a7d5f851032ee7bc183b7ae9dd8b531b0ebbd3`。
+
 ## 上轮重构分支 · 真实事件回放与办公 30 帧
 
 **refactor/office30-control 尚未通过画质与稳态门槛。** H.264 运动开编和传输代码为 `15456d1b9b10c48507fd5f54a8af154ab65e9537`，源自 `perf/office-motion-delivery` 的 `fc80f0b9d21da5625a1d5beaf4a862dc43d7f620`。软件仿真配对参照是 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。真实事件与门槛工具为 `a00338d1e98b3d204761fd75380b722a5e93a0dd`。
