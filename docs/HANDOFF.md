@@ -14,6 +14,8 @@
 
 [启动探测和反馈时序试验](../benchmarks/office/office30-networks/TIMING.md)已撤回。r20 两版历史选测、r21 四版各 12 场网络选测均未通过。保留 timing21 分卷，继续复用 guard19 的 r18final 对照。
 
+[提前补片与解码计时](../benchmarks/office/office30-networks/DECODER.md)保留了 H.264 同源画质和虚拟时钟组合能力 `c9aa7a4c3461972146b1278ba32394b33805c039`。提前补片实验未合入。两种解码模式的结果不能互相代替，日志见 combined23 分卷。
+
 ## 上轮重构分支 · 真实事件回放与办公 30 帧
 
 **refactor/office30-control 尚未通过画质与稳态门槛。** H.264 运动开编和传输代码为 `15456d1b9b10c48507fd5f54a8af154ab65e9537`，源自 `perf/office-motion-delivery` 的 `fc80f0b9d21da5625a1d5beaf4a862dc43d7f620`。软件仿真配对参照是 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。真实事件与门槛工具为 `a00338d1e98b3d204761fd75380b722a5e93a0dd`。
