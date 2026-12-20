@@ -105,7 +105,9 @@ impl FrameCc {
         let Some(rate) = group.lower_bound() else {
             return;
         };
-        let bound = rate.min(path.start_bps / 8);
+        let bound = rate
+            .max(group.pair_rate().unwrap_or_default())
+            .min(path.start_bps / 8);
         if bound > self.capacity_bps / 8 {
             path.latest_send = span.last_send;
             self.on_sample(super::Sample::AtLeast(bound));

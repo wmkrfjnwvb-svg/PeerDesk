@@ -47,7 +47,10 @@ pub(super) struct Group {
     recv_head: u64,
     bytes: u64,
     parity: u64,
-    pending: Option<(Time, Time, u32)>,
+    // 只记连续、确实分两次发送的包对。小帧之间的空闲不算作派发间隔。
+    separated: u32,
+    slowest: u64,
+    pending: Option<(Time, Time, u32, bool)>,
 }
 
 impl Group {
@@ -88,19 +91,43 @@ impl Group {
                 recv_head: span.first_size,
                 bytes: 0,
                 parity: 0,
+                separated: 0,
+                slowest: u64::MAX,
                 pending: None,
             });
         // 下一帧原片到达后才有封闭区间，末帧校验从不进入分子。
-        if let Some((sent, arrived, size)) = group.pending {
+        let mut pair = None;
+        if let Some((sent, arrived, size, planned)) = group.pending {
             if group.last <= sent
                 && sent < first
                 && group.last_recv < arrived
                 && arrived < first_recv
             {
                 group.parity = group.parity.saturating_add(u64::from(size));
+                let dispatch = sent.since(group.last);
+                let arrival = arrived.since(group.last_recv);
+                if planned
+                    && dispatch >= super::PACER_TICK_US
+                    && arrival >= super::PACER_TICK_US
+                    && arrival.saturating_add(DELTA_UNIT_US) >= dispatch / 2
+                {
+                    let elapsed = arrived
+                        .since(group.last_recv)
+                        .saturating_add(DELTA_UNIT_US)
+                        .max(dispatch)
+                        .max(MIN_SPAN_US);
+                    pair = Some(u64::from(size) * 1_000_000 / elapsed);
+                }
             }
         }
-        group.pending = span.parity;
+        if let Some(bps) = pair {
+            group.separated += 1;
+            group.slowest = group.slowest.min(bps);
+        } else {
+            group.separated = 0;
+            group.slowest = u64::MAX;
+        }
+        group.pending = span.parity.map(|(s, r, n)| (s, r, n, span.measured_parity));
         group.frame = frame;
         group.last = span.last_send?;
         group.last_recv = span.last_recv?;
@@ -113,9 +140,14 @@ impl Group {
         Some(group)
     }
 
+    /// 两个独立完整的收发间隔都能支撑时，以较慢的一对作为小步试发依据。
+    pub(super) fn pair_rate(&self) -> Option<u64> {
+        (self.separated >= 2).then_some(self.slowest)
+    }
+
     pub(super) fn note(&self, rate: u64, capacity: u64) -> String {
         format!(
-            "连续小帧 {}–{}，原片 {} B 校验 {} B，发 {} µs 收 {} µs，实测下界 {} bps，容量 {} bps",
+            "连续小帧 {}–{}，原片 {} B 校验 {} B，发 {} µs 收 {} µs，持续下界 {} bps，分开发送 {} 对，最慢一对 {:?} bps，容量 {} bps",
             self.frame.wrapping_sub(self.count - 1),
             self.frame,
             self.bytes,
@@ -123,6 +155,8 @@ impl Group {
             self.last.since(self.first),
             self.last_recv.since(self.first_recv),
             rate.saturating_mul(8),
+            self.separated,
+            self.pair_rate().map(|b|b.saturating_mul(8)),
             capacity
         )
     }

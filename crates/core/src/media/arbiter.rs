@@ -131,15 +131,39 @@ impl MediaSender {
             }
             pacer.backlog_expired(now, bps);
         }
+        let held = pacer.parity_measurement();
         let batch = match decision {
             Some(OfficePace::Burst { frame, normal, .. }) => {
                 pacer.advance_original(now, frame, normal, bps)
             }
-            None if self.needs_measurement(now, pacer) => pacer.dispatch_measurement(now, bps),
+            None if self.needs_measurement(now, pacer) => {
+                if self.rate_bps() < self.cfg.start_bps
+                    && !self.key_pending()
+                    && self.path_budget(now).queue_us() < super::resources::REPORT_INTERVAL_US
+                {
+                    pacer.dispatch_parity_measurement(now, bps)
+                } else {
+                    pacer.dispatch_measurement(now, bps)
+                }
+            }
             _ => pacer.dispatch(now, bps),
         };
         if self.office_motion && self.reports && !batch.packets.is_empty() {
             self.network.begin_dispatch(batch.packets.len());
+            // 只有实际从等待状态释放的校验可参与间隔估计。自然分批不作证。
+            if let Some(id) = held {
+                if batch
+                    .packets
+                    .iter()
+                    .any(|p| p.flags & super::FLAG_PARITY != 0 && p.fragment == Some(id))
+                    && self.path_budget(now).queue_us() < super::resources::REPORT_INTERVAL_US
+                    && self
+                        .last_observation()
+                        .is_some_and(|o| o.feedback.loss_permille == 0)
+                {
+                    self.network.measured_parity(id.0);
+                }
+            }
         }
         if let Some(pace) = decision.filter(|_| !batch.packets.is_empty()) {
             self.record_pace(now, bps, pace);

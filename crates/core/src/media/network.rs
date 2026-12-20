@@ -186,6 +186,10 @@ impl Network {
         }
     }
 
+    pub(super) fn measured_parity(&mut self, frame: u32) {
+        self.estimator.on_measured_parity(frame);
+    }
+
     pub fn frame_input(&mut self, frame: u32, input: FrameInput) {
         self.estimator.on_frame_input(frame, input);
     }

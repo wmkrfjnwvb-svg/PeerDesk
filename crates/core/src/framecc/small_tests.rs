@@ -321,3 +321,55 @@ fn small_window_requires_same_report_and_enough_original_bytes() {
     cc.on_report(Time(300_000), &short, 50_000);
     assert_eq!(cc.capacity_bps(), FLOOR, "三帧原片仅有 1998 B");
 }
+
+#[test]
+fn two_separately_dispatched_pairs_can_verify_recovery_without_probe_bytes() {
+    let mut cc = meter(true, 250_000);
+    let packets = small_pairs(&mut cc, 800, |_| Some((PacketKind::Media, 1, 2_000, 2_250)));
+    cc.on_measured_parity(1);
+    cc.on_measured_parity(2);
+    cc.on_report(Time(350_000), &packets, 80_000);
+    assert_eq!(cc.capacity_bps(), 375_000);
+    assert_eq!(cc.frame_observation(), None);
+    assert_eq!(cc.take_probe_result(), None);
+    assert_eq!(cc.take_frame_bound(), None);
+    assert!(!cc.confirmed_delivery(Time(350_000)));
+}
+
+#[test]
+fn one_pair_or_one_slow_interval_does_not_verify_recovery() {
+    for (delay, arrival) in [
+        (0, 2_000),
+        (1_999, 2_000),
+        (2_000, 30_000),
+        (30_000, 2_000),
+        (2_000, 0),
+    ] {
+        let mut cc = meter(true, 250_000);
+        let packets = small_pairs(&mut cc, 800, |id| {
+            if id == 2 {
+                Some((PacketKind::Media, 1, delay, arrival))
+            } else {
+                Some((PacketKind::Media, 1, 2_000, 2_000))
+            }
+        });
+        cc.on_measured_parity(1);
+        cc.on_measured_parity(2);
+        cc.on_report(Time(350_000), &packets, 80_000);
+        assert_eq!(cc.capacity_bps(), 250_000);
+    }
+}
+
+#[test]
+fn natural_splits_and_compressed_arrivals_do_not_qualify_as_trials() {
+    for (measured, rx) in [(false, 4000), (true, 250), (true, 1999)] {
+        let mut cc = meter(true, 250_000);
+        let packets = small_pairs(&mut cc, 800, |_| Some((PacketKind::Media, 1, 4000, rx)));
+        if measured {
+            cc.on_measured_parity(1);
+            cc.on_measured_parity(2);
+        }
+        cc.on_report(Time(350_000), &packets, 80_000);
+        assert_eq!(cc.capacity_bps(), 250_000);
+    }
+}

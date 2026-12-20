@@ -822,6 +822,9 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 已交网原片对应新变化画面。未证实、细化和独立帧不能产生新变化证据。
     fn on_frame_input(&mut self, _frame: u32, _input: FrameInput) {}
 
+    /// 组内校验按测量计划单独出队。只有随后收到匹配回报才可结算。
+    fn on_measured_parity(&mut self, _frame: u32) {}
+
     /// 已有原始数据包发出的一帧，其分片总数；不含校验/重传，不表示全部已发完。
     /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。
     fn on_frame_packet_count(&mut self, _frame: u32, _total: std::num::NonZeroU32) {}

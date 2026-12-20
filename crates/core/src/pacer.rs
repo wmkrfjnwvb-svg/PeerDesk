@@ -109,6 +109,22 @@ pub struct Dispatch {
     pub credit: Credit,
 }
 
+// RS 第一组校验与首片原片可以共用 (帧号, 0)，补发也沿用原片序号。
+#[derive(Debug, Clone, Copy)]
+struct MeasurementTail {
+    fragment: (u32, u16),
+    parity: bool,
+    due: Time,
+}
+
+impl MeasurementTail {
+    fn matches(self, packet: &Outgoing) -> bool {
+        packet.kind == PacketKind::Media
+            && packet.fragment == Some(self.fragment)
+            && (packet.flags & crate::media::FLAG_PARITY != 0) == self.parity
+    }
+}
+
 /// 视频分片的发送队列加令牌桶；探测组按自己的速率插在前面发。
 #[derive(Debug, Clone)]
 pub struct Pacer {
@@ -121,8 +137,8 @@ pub struct Pacer {
     repaying: bool,
     last: Time,
     no_burst_until: Time,
-    // 测量只指定某一原片的最早交网时刻。普通令牌始终可供插队的修复使用。
-    measurement_tail: Option<((u32, u16), Time)>,
+    // 测量只指定某一分片的最早交网时刻。普通令牌始终可供插队的修复使用。
+    measurement_tail: Option<MeasurementTail>,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
     probes: VecDeque<(ProbeCluster, u32, Option<Time>)>,
 }
@@ -194,6 +210,9 @@ impl Pacer {
 
     /// 重传的分片插到队首（按原顺序）。
     pub(crate) fn push_front(&mut self, out: Vec<Outgoing>) {
+        if !out.is_empty() {
+            self.cancel_parity_measurement();
+        }
         for o in out.into_iter().rev() {
             self.queue.push_front(o);
         }
@@ -221,13 +240,7 @@ impl Pacer {
         let before = self.queue.len();
         self.queue.retain(|o| {
             let retained = keep(o);
-            if !retained
-                && o.kind == PacketKind::Media
-                && o.flags & crate::media::FLAG_PARITY == 0
-                && self
-                    .measurement_tail
-                    .is_some_and(|(id, _)| o.fragment == Some(id))
-            {
+            if !retained && self.measurement_tail.is_some_and(|tail| tail.matches(o)) {
                 self.measurement_tail = None;
             }
             retained
@@ -287,6 +300,7 @@ impl Pacer {
     // 补片等到审批过期，队列已无法兑现刚才的发包速度。保留实际欠账，
     // 在一个桶的正常回填期内只允许逐包重新出发。未发的包不消耗令牌。
     pub(crate) fn backlog_expired(&mut self, now: Time, rate_bps: u64) {
+        self.cancel_parity_measurement();
         let capacity = u64::try_from(Self::burst_bytes(rate_bps)).unwrap_or(u64::MAX);
         let span = capacity.saturating_mul(8_000_000).div_ceil(rate_bps.max(1));
         self.no_burst_until = now.plus(span);
@@ -410,9 +424,60 @@ impl Pacer {
     /// 只有本来能整批发完的原片才留一片作测量，不改回填量或借用后续额度。
     pub(crate) fn dispatch_measurement(&mut self, now: Time, rate_bps: u64) -> Dispatch {
         if let Some(tail) = self.measurement_candidate(now, rate_bps) {
-            self.measurement_tail = Some((tail, now.plus(crate::framecc::PACER_TICK_US)));
+            self.measurement_tail = Some(MeasurementTail {
+                fragment: tail,
+                parity: false,
+                due: now.plus(crate::framecc::PACER_TICK_US),
+            });
         }
         self.dispatch(now, rate_bps)
+    }
+
+    pub(crate) fn parity_measurement(&self) -> Option<(u32, u16)> {
+        self.measurement_tail
+            .filter(|t| t.parity)
+            .map(|t| t.fragment)
+    }
+
+    /// 只延迟原本同批的校验，给逐包实际交网留出时差。不增加包、不预支令牌。
+    pub(crate) fn dispatch_parity_measurement(&mut self, now: Time, rate_bps: u64) -> Dispatch {
+        let Some(fragment) = self.parity_candidate(now, rate_bps) else {
+            return self.dispatch_measurement(now, rate_bps);
+        };
+        self.measurement_tail = Some(MeasurementTail {
+            fragment,
+            parity: true,
+            due: now.plus(crate::framecc::MIN_SPAN_US),
+        });
+        self.dispatch(now, rate_bps)
+    }
+
+    fn parity_candidate(&self, now: Time, rate_bps: u64) -> Option<(u32, u16)> {
+        if self.queue.len() != 2
+            || !self.probes.is_empty()
+            || self.measurement_tail.is_some()
+            || self.repaying
+            || self.ordinary.is_some()
+            || rate_bps == 0
+        {
+            return None;
+        }
+        let frame = self.starting_frame()?;
+        let parity = self.queue.back()?;
+        let fragment = parity.fragment?;
+        // 普通出队只要求发完原片后余额仍为正，否则自然拆批，不设置时钟。
+        let available = u64::try_from(self.refilled(now, rate_bps)).ok()?;
+        (parity.kind == PacketKind::Media
+            && parity.flags & crate::media::FLAG_PARITY != 0
+            && fragment.0 == frame
+            && self.queue.front()?.body_bytes() < available)
+            .then_some(fragment)
+    }
+
+    fn cancel_parity_measurement(&mut self) {
+        if self.measurement_tail.is_some_and(|tail| tail.parity) {
+            self.measurement_tail = None;
+        }
     }
 
     fn measurement_candidate(&self, now: Time, rate_bps: u64) -> Option<(u32, u16)> {
@@ -451,12 +516,8 @@ impl Pacer {
     }
 
     fn tail_due(&self) -> Option<Time> {
-        let (id, due) = self.measurement_tail?;
-        let head = self.queue.front()?;
-        (head.kind == PacketKind::Media
-            && head.flags & crate::media::FLAG_PARITY == 0
-            && head.fragment == Some(id))
-        .then_some(due)
+        let tail = self.measurement_tail?;
+        tail.matches(self.queue.front()?).then_some(tail.due)
     }
 
     /// 同一条出队路径向仿真提供回填前、回填后、出队后的值。
@@ -610,6 +671,144 @@ mod tests {
                 ..original(7)
             })
             .collect()
+    }
+
+    fn parity(id: u32) -> Outgoing {
+        Outgoing {
+            flags: crate::media::FLAG_PARITY,
+            ..original(id)
+        }
+    }
+
+    #[test]
+    fn parity_waits_a_real_tick_without_delaying_the_matching_original() {
+        let mut p = Pacer::new(Time::ZERO);
+        let rate = 800_000;
+        let pair = vec![original(7), parity(7)];
+        p.push(pair.clone());
+        assert_eq!(
+            p.clone().dispatch_measurement(Time::ZERO, rate).packets,
+            pair
+        );
+        let now = Time(50_000);
+        let first = p.dispatch_parity_measurement(now, rate);
+        assert_eq!(first.packets, vec![original(7)]);
+        assert_eq!(first.credit.after, first.credit.ready - 1000);
+        assert_eq!(p.reserved().parity, 1000);
+        assert_eq!(p.reserved().original, 0);
+        let due = now.plus(4_000);
+        assert_eq!(p.parity_measurement(), parity(7).fragment);
+        assert_eq!(p.next_due(now, rate), Some(due));
+        assert!(p
+            .dispatch_parity_measurement(now.plus(3_999), rate)
+            .packets
+            .is_empty());
+        assert_eq!(p.next_due(now.plus(3_999), rate), Some(due));
+        let last = p.dispatch(due, rate);
+        assert_eq!(p.parity_measurement(), None);
+        assert_eq!(last.packets, vec![parity(7)]);
+        assert_eq!(last.credit.after, last.credit.ready - 1000);
+        assert!(p.is_empty() && p.measurement_tail.is_none());
+    }
+
+    #[test]
+    fn parity_measurement_requires_an_isolated_pair_and_normal_credit() {
+        let rate = 800_000;
+        for packets in [
+            vec![original(7), parity(8)],
+            vec![original(7), parity(7), original(8)],
+            vec![original(7), parity(7), parity(7)],
+            vec![parity(7), original(7)],
+            vec![
+                original(7),
+                Outgoing {
+                    kind: PacketKind::Retransmit,
+                    ..parity(7)
+                },
+            ],
+            train(2),
+            train(3),
+        ] {
+            let mut p = Pacer::new(Time::ZERO);
+            p.push(packets);
+            let mut legacy = p.clone();
+            let expected = legacy.dispatch_measurement(Time::ZERO, rate);
+            let actual = p.dispatch_parity_measurement(Time::ZERO, rate);
+            assert_eq!(actual.packets, expected.packets);
+            assert_eq!(actual.credit, expected.credit);
+            assert_eq!(
+                p.next_due(Time::ZERO, rate),
+                legacy.next_due(Time::ZERO, rate)
+            );
+        }
+        let mut p = Pacer::new(Time::ZERO);
+        p.push(vec![original(7), parity(7)]);
+        p.push_probe(ProbeCluster {
+            id: 1,
+            target_bps: rate,
+            packets: 1,
+        });
+        let batch = p.dispatch_parity_measurement(Time::ZERO, rate);
+        assert_eq!(batch.packets.len(), 3);
+        assert_eq!(batch.packets[0].kind, PacketKind::Probe(1));
+        assert!(p.is_empty());
+
+        let mut p = Pacer::new(Time::ZERO);
+        p.tokens = 1000;
+        p.push(vec![original(7), parity(7)]);
+        let first = p.dispatch_parity_measurement(Time::ZERO, rate);
+        assert_eq!(first.credit.after, 0);
+        assert!(p.measurement_tail.is_none());
+        assert_eq!(p.next_due(Time::ZERO, rate), Some(Time(10)));
+        assert!(p.dispatch(Time(9), rate).packets.is_empty());
+    }
+
+    #[test]
+    fn repair_preempts_parity_but_cannot_fund_it_with_borrowed_tokens() {
+        let rate = 800_000;
+        let mut p = Pacer::new(Time::ZERO);
+        p.tokens = 1001;
+        p.push(vec![original(7), parity(7)]);
+        let first = p.dispatch_parity_measurement(Time::ZERO, rate);
+        assert_eq!(first.credit.after, 1);
+        assert_eq!(
+            p.next_due(Time::ZERO, rate),
+            Some(Time(crate::framecc::MIN_SPAN_US))
+        );
+        let repair = Outgoing {
+            kind: PacketKind::Retransmit,
+            ..original(7)
+        };
+        p.push_front(vec![repair.clone()]);
+        assert!(p.measurement_tail.is_none());
+        let sent = p.dispatch(Time::ZERO, rate);
+        assert_eq!(sent.packets, vec![repair]);
+        assert_eq!(sent.credit.after, -999);
+        assert!(p.dispatch(Time(2000), rate).packets.is_empty());
+        assert_eq!(p.next_due(Time(2000), rate), Some(Time(10_000)));
+        assert_eq!(p.dispatch(Time(10_000), rate).packets, vec![parity(7)]);
+    }
+
+    #[test]
+    fn retiring_parity_or_changing_route_cancels_the_measurement_clock() {
+        let rate = 800_000;
+        let mut p = Pacer::new(Time::ZERO);
+        p.push(vec![original(7), parity(7)]);
+        assert_eq!(
+            p.dispatch_parity_measurement(Time::ZERO, rate).packets,
+            vec![original(7)]
+        );
+        let mut retired = p.clone();
+        assert_eq!(retired.retain(|_| false), 1);
+        assert!(retired.is_empty() && retired.measurement_tail.is_none());
+        let mut expired = p.clone();
+        expired.backlog_expired(Time(100), rate);
+        assert_eq!(expired.next_due(Time(100), rate), Some(Time(100)));
+        assert_eq!(expired.dispatch(Time(100), rate).packets, vec![parity(7)]);
+        p.change_route(Time(100));
+        assert_eq!(p.next_due(Time(100), rate), Some(Time(110)));
+        assert!(p.dispatch(Time(100), rate).packets.is_empty());
+        assert_eq!(p.dispatch(Time(110), rate).packets, vec![parity(7)]);
     }
 
     #[test]

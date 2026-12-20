@@ -143,6 +143,7 @@ struct Span {
     first_sent_size: u32,
     // 实际签收的校验只用于跨帧线速，不能结清原片。
     parity: Option<(Time, Time, u32)>,
+    measured_parity: bool,
 }
 
 impl Span {
@@ -889,6 +890,12 @@ impl RateEstimator for FrameCc {
         span.sent_at(now, trial_limit, packet.size);
         // 太旧的记录丢掉（报告丢了的那几帧）
         self.prune_spans(now, false);
+    }
+
+    fn on_measured_parity(&mut self, frame: u32) {
+        if let Some(span) = self.frames.get_mut(&frame) {
+            span.measured_parity = true;
+        }
     }
 
     fn on_frame_input(&mut self, frame: u32, input: FrameInput) {
