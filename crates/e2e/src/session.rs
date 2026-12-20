@@ -1310,6 +1310,7 @@ impl<'a> Pair<'a> {
                 stage.effect.apply(&mut self.tx, &mut self.pacer);
             }
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
+            let network = effect.network().is_some();
             effect.apply(&mut self.tx, &mut self.pacer);
             diag::event("arbiter.applied", TraceKey::None, || {
                 format!(
@@ -1323,7 +1324,10 @@ impl<'a> Pair<'a> {
             });
 
             self.profile.stop(Part::Control, controlling);
-            self.send(net)?;
+            // 与主机相同，独立签收只结算队列，不创建新的发送时机。
+            if network {
+                self.send(net)?;
+            }
             if self.trace_events {
                 let events = self.tx.take_timed_events();
                 if let Some(j) = self.journal.as_mut() {

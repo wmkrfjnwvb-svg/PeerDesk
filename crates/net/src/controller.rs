@@ -254,6 +254,43 @@ fn reaction_summary(v: &[u64]) -> (u64, u64) {
     (median / 1000, max / 1000)
 }
 
+/// 只有普通反馈能装进阶段信封。补确认保留独立标志，不作为一次网络测量。
+/// 返回阶段观测新增的线长，单发时包含自己的数据报头。
+fn send_feedback<E>(
+    now: peerdesk_core::Time,
+    report: Option<peerdesk_core::media::reports::Report>,
+    mut stage: Option<(&mut peerdesk_core::stage_feedback::Outbox, usize)>,
+    mut send: impl FnMut(u8, &[u8]) -> Result<(), E>,
+) -> Result<u64, E> {
+    use peerdesk_core::proto::HEADER_LEN;
+    use peerdesk_core::stage_feedback::CONTROL_FLAG;
+
+    if let Some(report) = report {
+        let flags = report.control_flags();
+        if let (0, Some((outbox, limit))) = (flags, stage.as_mut()) {
+            if let Some(bytes) = outbox
+                .envelope(now, Some(report.body.clone()))
+                .and_then(|e| e.encode(*limit))
+            {
+                send(CONTROL_FLAG, &bytes)?;
+                let added = bytes.len() - report.body.len();
+                outbox.submitted();
+                return Ok(u64::try_from(added).unwrap_or(u64::MAX));
+            }
+        }
+        // 装不下时也先发完整原反馈，不为阶段快照截短到达报告。
+        send(flags, &report.body)?;
+    }
+    if let Some((outbox, limit)) = stage {
+        if let Some(bytes) = outbox.envelope(now, None).and_then(|e| e.encode(limit)) {
+            send(CONTROL_FLAG, &bytes)?;
+            outbox.submitted();
+            return Ok(u64::try_from(bytes.len() + HEADER_LEN).unwrap_or(u64::MAX));
+        }
+    }
+    Ok(0)
+}
+
 /// 统计日志的间隔。
 const STATS_EVERY: Duration = Duration::from_secs(1);
 
@@ -997,38 +1034,16 @@ pub async fn run(
                 for frame_id in check.expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
-                let feedback = check.report.map(|report| report.body);
-                if stage_on && stage_outbox.dirty() {
-                    let limit = link.max_payload();
-                    let combined = stage_outbox.envelope(now, feedback.clone())
-                        .and_then(|envelope| envelope.encode(limit));
-                    if let Some(bytes) = combined {
-                        let prior = feedback.as_ref()
-                            .map_or(0, |body| body.len() + peerdesk_core::proto::HEADER_LEN);
-                        if let Err(e) = link.send_flags(Channel::Control, peerdesk_core::stage_feedback::CONTROL_FLAG, &bytes) {
-                            break e.to_string();
-                        }
-                        let added = u64::try_from(bytes.len() + peerdesk_core::proto::HEADER_LEN - prior)
-                            .unwrap_or(u64::MAX);
-                        stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added);
-                        stage_outbox.submitted();
-                    } else {
-                        // 原反馈/到达报告完整先发；不为阶段快照截短网络证据。
-                        if let Some(bytes) = feedback {
-                            if let Err(e) = link.send(Channel::Control, &bytes) { break e.to_string(); }
-                        }
-                        if let Some(bytes) = stage_outbox.envelope(now, None).and_then(|envelope| envelope.encode(limit)) {
-                            if let Err(e) = link.send_flags(Channel::Control, peerdesk_core::stage_feedback::CONTROL_FLAG, &bytes) {
-                                break e.to_string();
-                            }
-                            let added = u64::try_from(bytes.len() + peerdesk_core::proto::HEADER_LEN)
-                                .unwrap_or(u64::MAX);
-                            stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added);
-                            stage_outbox.submitted();
-                        }
-                    }
-                } else if let Some(bytes) = feedback {
-                    if let Err(e) = link.send(Channel::Control, &bytes) { break e.to_string(); }
+                let stage = if stage_on && stage_outbox.dirty() {
+                    Some((&mut stage_outbox, link.max_payload()))
+                } else {
+                    None
+                };
+                match send_feedback(now, check.report, stage, |flags, body| {
+                    link.send_flags(Channel::Control, flags, body).map(drop)
+                }) {
+                    Ok(added) => stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added),
+                    Err(e) => break e.to_string(),
                 }
                 if sender.pending() > 0 {
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
@@ -1277,6 +1292,85 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
 #[cfg(test)]
 mod tests {
     use super::reaction_summary;
+
+    #[test]
+    fn delivery_only_stays_separate_and_stage_pays_its_own_header() {
+        use peerdesk_core::adaptive::Feedback;
+        use peerdesk_core::media::reports::{Reason, Report, DELIVERY_ONLY};
+        use peerdesk_core::proto::HEADER_LEN;
+        use peerdesk_core::stage_feedback::{DecodeResult, Identity, Outbox, Record, CONTROL_FLAG};
+        use peerdesk_core::video::{Codec, FrameHeader};
+        use peerdesk_core::Time;
+
+        let identity = Identity {
+            frame: 2,
+            reference: 1,
+            header: FrameHeader {
+                codec: Codec::H264,
+                key: false,
+                width: 640,
+                height: 360,
+            },
+        };
+        let record = Record::receive_done(identity, DecodeResult::Picture, None, None, Some(42));
+        let now = Time(100);
+        let mut stage = Outbox::default();
+        stage.offer(record, now);
+        let separate = stage.envelope(now, None).unwrap().encode(1200).unwrap();
+        let body = peerdesk_core::media::encode_feedback_v2(
+            &Feedback {
+                floor: 2,
+                delivered: 3,
+                ..Feedback::default()
+            },
+            &[],
+            None,
+        );
+        let report = |reason| {
+            Some(Report {
+                reason,
+                body: body.clone(),
+            })
+        };
+        let combined = stage
+            .envelope(now, Some(body.clone()))
+            .unwrap()
+            .encode(1200)
+            .unwrap();
+        let split = |flags| vec![(flags, body.clone()), (CONTROL_FLAG, separate.clone())];
+        for (reason, limit, expected) in [
+            (Reason::Confirmation, 1200, split(DELIVERY_ONLY)),
+            (Reason::Settled, separate.len(), split(0)),
+            (Reason::Settled, 1200, vec![(CONTROL_FLAG, combined)]),
+        ] {
+            let mut outbox = Outbox::default();
+            outbox.offer(record, now);
+            let mut sent = Vec::new();
+            let added =
+                super::send_feedback(now, report(reason), Some((&mut outbox, limit)), |f, b| {
+                    sent.push((f, b.to_vec()));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert!(!outbox.dirty());
+            assert_eq!(sent, expected);
+            let wire: usize = sent.iter().map(|(_, b)| HEADER_LEN + b.len()).sum();
+            assert_eq!(
+                usize::try_from(added).unwrap(),
+                wire - HEADER_LEN - body.len()
+            );
+        }
+        let confirmation = || report(Reason::Confirmation);
+        assert_eq!(
+            super::send_feedback(now, confirmation(), None, |f, _| Err(f)),
+            Err(DELIVERY_ONLY)
+        );
+        let failed = super::send_feedback(now, confirmation(), Some((&mut stage, 1200)), |f, _| {
+            (f != CONTROL_FLAG).then_some(()).ok_or(f)
+        });
+        assert_eq!(failed, Err(CONTROL_FLAG));
+        assert!(stage.dirty());
+    }
 
     #[test]
     fn reaction_summary_is_median_and_max_in_ms() {
