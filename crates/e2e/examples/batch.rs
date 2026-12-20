@@ -1,7 +1,7 @@
 //! 批量运行器（只在本地跑，不进 CI、不进安装包）：输入一批世界文件（[`peerdesk_e2e::world`]），并行跑，
 //! 每个会话输出一行 CSV。
 //!
-//! 用法：`batch [--archive 新目录] [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...`
+//! 用法：`batch [--archive 新目录] [--temporal] [--office30] [--virtual-decode] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...`
 //! - `--codec`、`--byte-model`、`--byte-noise`：把读进来的每个世界换一档再跑（世界文件本身不改）。三档对账时用同一批
 //!   L1 的世界文件跑出 L0.5、L0 的各种配置；`session` 列是不随这三样变的会话身份，汇总脚本（`scripts/a1-reconcile.py`）靠它对上。
 //! - `--layout`：把布局 1 的世界按 `NetworkPlan::to_layout2` 换成布局 2 再跑（A2-3 的对照）；`2-loss-first` 把丢包放回瓶颈之前。
@@ -328,6 +328,8 @@ fn run_one(path: &Path, tier: &Tier, archive: Option<&Path>) -> Result<String, S
     };
     let mut world = world;
     world.scenario.temporal = tier.temporal;
+    world.scenario.office30 = tier.office30;
+    world.scenario.virtual_decode = tier.virtual_decode;
     let started = Instant::now();
     let folder = archive.map(|root| root.join(&world.hash));
     let outcome = if let Some(dir) = &folder {
@@ -335,6 +337,22 @@ fn run_one(path: &Path, tier: &Tier, archive: Option<&Path>) -> Result<String, S
             return Err("--archive 仅适用于真实软件 H.264 世界".to_owned());
         }
         std::fs::create_dir(dir).map_err(|e| format!("{}：{e}", dir.display()))?;
+        std::fs::write(
+            dir.join("temporal.txt"),
+            if tier.temporal {
+                "temporal=1\n"
+            } else {
+                "temporal=0\n"
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        if tier.virtual_decode {
+            std::fs::write(dir.join("virtual-decode.txt"), "virtual-decode=1\n")
+                .map_err(|e| e.to_string())?;
+        }
+        if tier.office30 {
+            std::fs::write(dir.join("office30.txt"), "office30=1\n").map_err(|e| e.to_string())?;
+        }
         world.scenario.trace = true;
         world.scenario.trace_departures = true;
         record::capture(&world, dir, Some("network.csv.gz"), true, false)?
@@ -379,6 +397,8 @@ fn collect(args: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 #[derive(Clone, Copy, Default)]
 struct Tier {
     temporal: bool,
+    office30: bool,
+    virtual_decode: bool,
     codec: Option<CodecKind>,
     byte_model: Option<ByteModelKind>,
     byte_noise: Option<ByteNoise>,
@@ -417,6 +437,8 @@ fn parse_args() -> Result<Options, String> {
                 archive = Some(PathBuf::from(dir));
             }
             "--temporal" => tier.temporal = true,
+            "--office30" => tier.office30 = true,
+            "--virtual-decode" => tier.virtual_decode = true,
             "--jobs" => {
                 let v = args.next().ok_or("--jobs 后面要跟线程数")?;
                 jobs = v
@@ -505,7 +527,7 @@ fn main() -> ExitCode {
             }
             let _ = writeln!(
                 std::io::stderr(),
-                "用法：batch [--archive 新目录] [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...\n\
+                "用法：batch [--archive 新目录] [--temporal] [--office30] [--virtual-decode] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...\n\
                  后四个参数把读进来的每个世界换一档再跑（对账用），世界文件本身不改"
             );
             return ExitCode::from(2);

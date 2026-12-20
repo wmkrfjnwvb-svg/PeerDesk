@@ -285,6 +285,29 @@ impl ScalePolicy {
         key_pending: bool,
         receipt: Option<(u64, u64)>,
     ) -> bool {
+        self.try_idle(now, rate_bps, key_pending, receipt, None)
+    }
+
+    // 仅在长静止时使用刚刚确认的同路径、同组探测。既不改写旧帧的交付率，
+    // 也不允许借此跳过当前尺寸关键帧的签收或提高运动中的码率。
+    pub(crate) fn idle_probe(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        key_pending: bool,
+        bps: u64,
+    ) -> bool {
+        self.try_idle(now, rate_bps, key_pending, None, Some(bps))
+    }
+
+    fn try_idle(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        key_pending: bool,
+        receipt: Option<(u64, u64)>,
+        probe: Option<u64>,
+    ) -> bool {
         let still = self.last_change.map(|t| now.since(t));
         let long = still.is_some_and(|t| t >= LONG_IDLE_US);
         let within = if long {
@@ -295,7 +318,7 @@ impl ScalePolicy {
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
             && (long || self.affords_full(rate_bps, self.confirmed(now)))
             && self
-                .full_transfer_us(rate_bps, key_pending)
+                .transfer_with_probe(rate_bps, key_pending, probe.filter(|_| long))
                 .is_some_and(|t| t <= within || self.recent_frame_fits(receipt))
         {
             self.permille = FULL_PERMILLE;
@@ -335,12 +358,21 @@ impl ScalePolicy {
 
     /// 推算按原尺寸出关键帧要传多久（微秒）。已经是原尺寸、有关键帧没送到、还没有这个比例的关键帧时为 `None`。
     fn full_transfer_us(&self, rate_bps: u64, key_pending: bool) -> Option<u64> {
+        self.transfer_with_probe(rate_bps, key_pending, None)
+    }
+
+    fn transfer_with_probe(
+        &self,
+        rate_bps: u64,
+        key_pending: bool,
+        probe: Option<u64>,
+    ) -> Option<u64> {
         if self.permille >= FULL_PERMILLE || key_pending {
             return None;
         }
         let (_, bytes, _) = self.last_key.filter(|(p, _, _)| *p == self.permille)?;
         // 要等这个比例的关键帧送到、测出链路实际多快
-        let delivered = self.delivered_bps?;
+        let delivered = self.delivered_bps?.max(probe.unwrap_or(0));
         let full_bytes = bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000;
         Some(full_bytes.saturating_mul(8_000_000) / rate_bps.min(delivered).max(1))
     }
@@ -433,6 +465,21 @@ mod tests {
 
     /// 720p 的半分辨率：原尺寸 0.92 百万像素，变化时要约 600 kbps。
     const HALF_720P: (u16, u16) = (640, 360);
+
+    #[test]
+    fn idle_probe_can_supersede_an_old_slow_key_after_delivery() {
+        let mut p = ScalePolicy::new();
+        let t = Time(LONG_IDLE_US + 1);
+        p.on_change(Time::ZERO);
+        p.on_keyframe(START_PERMILLE, 100_000, HALF_720P, None);
+        assert!(!p.idle_probe(t, 8_000_000, false, 8_000_000));
+        p.on_key_delivered(2_010_000, 10_000);
+        assert!(!p.on_idle(t, 8_000_000, false));
+        assert!(!p.idle_probe(t, 8_000_000, true, 8_000_000));
+        assert!(!p.idle_probe(t, 100_000, false, 8_000_000));
+        assert!(p.idle_probe(t, 8_000_000, false, 8_000_000));
+        assert_eq!(p.permille(), FULL_PERMILLE);
+    }
 
     #[test]
     fn round_trip_is_not_counted_as_transfer() {

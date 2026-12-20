@@ -57,6 +57,7 @@ impl Attempt {
 #[derive(Clone, Copy, Default)]
 struct Slot {
     original: Option<Time>,
+    repairs: u8,
     latest: Option<Attempt>,
     queued: Option<Time>,
     received_at: Option<Time>,
@@ -88,6 +89,9 @@ pub(in crate::media) struct Attempts {
 impl Attempts {
     pub fn change_path(&mut self, now: Time) {
         self.path_since = Some(now);
+        for slot in self.frames.values_mut().flatten() {
+            slot.repairs = 0;
+        }
     }
 
     /// PROGRESS 只表示数量。用本路径的原片签收逐个核对，排除纠错、
@@ -172,12 +176,26 @@ impl Attempts {
             let (at, true) = attempt.report? else {
                 return None;
             };
-            (attempt.kind == PacketKind::Media).then(|| at.since(attempt.at))
+            (attempt.kind == PacketKind::Media && self.path_since.is_none_or(|t| attempt.at > t))
+                .then(|| at.since(attempt.at))
         });
         // 同帧内只保留已观察的范围。单个样本没有额外裕量。
         let first = waits.next()?;
         let (low, high) = waits.fold((first, first), |(lo, hi), age| (lo.min(age), hi.max(age)));
         Some(high.saturating_add(high - low))
+    }
+
+    /// 只在两次补发均已交网、最后一份副本仍在报告范围之外时才有等待的依据。
+    pub fn repeated_unreported(&self, id: Fragment) -> bool {
+        self.slot(id).is_some_and(|s| {
+            s.repairs >= 2
+                && s.latest.is_some_and(|p| {
+                    p.kind == PacketKind::Retransmit
+                        && p.report.is_none()
+                        && self.high.is_some_and(|h| newer(p.seq, h))
+                        && self.path_since.is_none_or(|t| p.at > t)
+                })
+        })
     }
 
     pub fn after_frontier(&self, seq: u32) -> bool {
@@ -240,6 +258,7 @@ impl Attempts {
         if packet.kind == PacketKind::Media {
             slot.original.get_or_insert(packet.send_time);
         } else {
+            slot.repairs = slot.repairs.saturating_add(1);
             slot.queued = None;
         }
         slot.latest = Some(Attempt {
@@ -282,5 +301,44 @@ impl Attempts {
             coverage: a.coverage(self.high),
             reported_at: a.report.map(|(at, _)| at),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_wait_needs_two_submissions_and_ends_at_report_or_route_change() {
+        let packet = |seq| SentPacket {
+            seq,
+            send_time: Time(u64::from(seq)),
+            size: 1200,
+            kind: PacketKind::Retransmit,
+            frame: Some(18),
+        };
+        let mut a = Attempts::default();
+        let id = (18, 0);
+        a.publish(18, 1);
+        a.high = Some(9);
+        a.sent(id, packet(10));
+        assert!(!a.repeated_unreported(id));
+        a.sent(id, packet(11));
+        assert!(a.repeated_unreported(id));
+        a.reported(
+            Time(12),
+            Some(id),
+            &PacketResult {
+                sent: packet(11),
+                recv_time: None,
+            },
+        );
+        assert!(!a.repeated_unreported(id));
+        a.sent(id, packet(14));
+        assert!(a.repeated_unreported(id));
+        a.change_path(Time(15));
+        assert!(!a.repeated_unreported(id));
+        a.sent(id, packet(16));
+        assert!(!a.repeated_unreported(id));
     }
 }

@@ -769,6 +769,12 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         self.rate_bps()
     }
 
+    /// 办公控制按路径隔离容量证据，协议上的确认仍可正常结算。
+    fn set_path_control(&mut self, _enabled: bool) {}
+
+    /// 同一反馈已报告正向压力，禁止由其中的快样本反向上调。
+    fn suspend_growth(&mut self, _now: Time) {}
+
     /// 切路后，旧对账仍可完成，不能继续授权等待。
     fn reset_delivery_proof(&mut self, _now: Time) {}
 

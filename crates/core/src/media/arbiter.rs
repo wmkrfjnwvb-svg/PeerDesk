@@ -36,9 +36,12 @@ impl FeedbackEffect {
         // 已有预留保留原次序。重复投递的同一批审批不能再插队或重复占用额度。
         let mut queued = BTreeSet::new();
         let mut unique = |packet: &Outgoing| {
-            sender.wanted(packet)
-                && (packet.kind != PacketKind::Retransmit
-                    || packet.fragment.is_none_or(|id| queued.insert(id)))
+            if !sender.wanted(packet) {
+                sender.release(packet);
+                return false;
+            }
+            packet.kind != PacketKind::Retransmit
+                || packet.fragment.is_none_or(|id| queued.insert(id))
         };
         pacer.retain(&mut unique);
         if let Some(mut batch) = approved {
@@ -105,7 +108,9 @@ impl MediaSender {
             pacer.backlog_expired(now, bps);
         }
         let batch = match decision {
-            Some(OfficePace::Burst { frame, .. }) => pacer.dispatch_scoped(now, bps, Some(frame)),
+            Some(OfficePace::Burst { frame, normal, .. }) => {
+                pacer.advance_original(now, frame, normal, bps)
+            }
             _ => pacer.dispatch(now, bps),
         };
         if self.office_motion && self.reports && !batch.packets.is_empty() {

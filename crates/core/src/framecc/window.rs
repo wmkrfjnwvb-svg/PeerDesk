@@ -6,7 +6,9 @@ pub(super) struct Rates {
     pub send_us: u64,
     pub recv_us: u64,
     pub received: u64,
-    /// 整帧发送窗口，包含丢失首尾片占用的时间。只供调速。
+    /// 总交网量（不含首片）除以实际发送跨度，丢包不能减少已发负载。
+    pub offered: Option<u64>,
+    /// 已达字节除以整帧发送跨度，保留给旧控制和探测下界。
     pub over_full_span: Option<u64>,
     /// 确认到达的原片在发送端的跨度。只以这些原片验证交付。
     pub matched_send: Option<u64>,
@@ -26,6 +28,12 @@ impl Rates {
             send_us,
             recv_us,
             received: bytes / recv_us,
+            offered: (send_us >= PACER_TICK_US).then(|| {
+                span.sent_bytes
+                    .saturating_sub(u64::from(span.first_sent_size))
+                    .saturating_mul(1_000_000)
+                    / send_us
+            }),
             over_full_span: (send_us >= PACER_TICK_US).then(|| bytes / send_us),
             matched_send: (arrived_us >= PACER_TICK_US).then(|| bytes / arrived_us),
         })
@@ -41,6 +49,24 @@ impl Rates {
 
     pub fn stretch(self) -> u64 {
         self.recv_us.saturating_sub(self.send_us)
+    }
+
+    /// 仅报告同一组完整原片在收发两端都能证实的速率。对应用自限也适用。
+    pub(super) fn lower_bound(
+        self,
+        span: &Span,
+        frame: u32,
+        at: Time,
+        uncertainty_us: u64,
+    ) -> Option<FrameObservation> {
+        let rate = self.delivery_floor(span.received, uncertainty_us)?;
+        Some(FrameObservation {
+            frame,
+            sent_at: span.last_arrived_send?,
+            available_at: at,
+            bps: rate.saturating_mul(8),
+            kind: FrameEvidence::LowerBound,
+        })
     }
 }
 
@@ -58,10 +84,9 @@ pub(super) fn observation(
     let (rate, kind) = match sample {
         Sample::Capacity(_, _) if independent => (rates.received, FrameEvidence::Capacity),
         Sample::Capacity(_, _) => (rates.received, FrameEvidence::ReceiverOnly),
-        Sample::AtLeast(_) if independent && span.arrived == span.sent => (
-            rates.delivery_floor(span.received, uncertainty_us)?,
-            FrameEvidence::LowerBound,
-        ),
+        Sample::AtLeast(_) if independent && span.arrived == span.sent => {
+            return rates.lower_bound(span, frame, at, uncertainty_us)
+        }
         Sample::AtLeast(_) => (rates.received, FrameEvidence::Unconfirmed),
         Sample::Probed(_) => return None,
     };

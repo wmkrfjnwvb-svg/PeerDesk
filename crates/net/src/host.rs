@@ -129,10 +129,22 @@ impl PictureSource {
 
 /// 等下一个节拍，或者来源说有新画面了，先到先算。两者都不会丢：节拍错过了按 `Skip` 补一次，
 /// `Notify::notify_one` 在没人等时留一张票，下次一等就到。
-async fn tick_or_wake(ticker: &mut tokio::time::Interval, wake: &tokio::sync::Notify) {
+async fn tick_or_wake(
+    ticker: &mut tokio::time::Interval,
+    wake: &tokio::sync::Notify,
+    scheduled: Option<Duration>,
+) {
+    let scheduled = async {
+        match scheduled {
+            Some(Duration::ZERO) => (),
+            Some(delay) => tokio::time::sleep(delay).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         _ = ticker.tick() => {}
         () = wake.notified() => {}
+        () = scheduled => {}
     }
 }
 
@@ -923,8 +935,27 @@ impl Accepted {
         // 文件连接仍可能与画面共用物理出口，图片同步保留让路机制。
         let video_share = Arc::new(crate::side::VideoShare::default());
 
+        let mut media_peer = link.remote_addr();
+        let mut check_route = |media: &mut MediaSender, pacer: &mut peerdesk_core::pacer::Pacer| {
+            if motion {
+                let peer = link.remote_addr();
+                if peer != media_peer {
+                    media_peer = peer;
+                    media.change_route(link.now(), pacer);
+                }
+            }
+        };
         let end = loop {
+            check_route(&mut media, &mut pacer);
             video_share.set(encoding || !pacer.is_empty());
+            let scheduled = if pending_change && !encoding {
+                let now = link.now();
+                media
+                    .pending_wake(now, &pacer, pacing)
+                    .map(|t| Duration::from_micros(t.since(now)))
+            } else {
+                None
+            };
             tokio::select! {
                 // 按顺序检查：先处理收到的数据报（输入、反馈）和控制消息，最后才采集、编码下一帧。
                 // 编码可能要好几毫秒；不这样排，编码期间到达的输入要排在后面。
@@ -953,6 +984,7 @@ impl Accepted {
                         },
                         // 控制通道的数据报是观看端的反馈：哪些帧到了、链路有没有积压。
                         Channel::Control => {
+                            check_route(&mut media, &mut pacer);
                             match media.on_control_feedback(link.now(), header.flags, &payload, &mut peer_stage) {
                                 Ok(result) => {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
@@ -1251,7 +1283,7 @@ impl Accepted {
                     }
                     last_stats = now;
                 }
-                () = tick_or_wake(&mut ticker, &frame_wake) => {
+                () = tick_or_wake(&mut ticker, &frame_wake, scheduled) => {
                     let reading = link.now();
                     let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,

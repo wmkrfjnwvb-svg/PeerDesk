@@ -124,7 +124,8 @@ impl super::MediaSender {
         } else {
             self.cfg.fps
         };
-        grant.busy(self.pacing_bps(pacing), 1_000_000 / u64::from(fps.max(1)))
+        let interval = (1_000_000 / u64::from(fps.max(1))).max(self.service_period(self.clock));
+        grant.busy(self.pacing_bps(pacing), interval)
     }
 
     #[must_use]

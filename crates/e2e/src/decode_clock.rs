@@ -5,6 +5,7 @@ use peerdesk_core::{
     frame::Picture,
     media::{DecodeJob, DecodeWorker},
     screen::Screen,
+    stage_feedback::{DecodeResult, Identity, Record},
     video::{FrameHeader, VideoDecoder},
     Error, Time,
 };
@@ -32,12 +33,15 @@ struct Pending {
     frame_id: u32,
     ready: Time,
     result: Result<Option<Picture>, Error>,
+    stage: Record,
 }
 pub(crate) struct Decoder {
     worker: DecodeWorker,
     floor_us: std::num::NonZeroU64,
     waiting: VecDeque<Waiting>,
     pending: Option<Pending>,
+    pub(crate) virtual_time: bool,
+    pub(crate) stage_feedback: bool,
 }
 impl Decoder {
     pub(crate) fn new(decoder: Box<dyn VideoDecoder>, floor_us: std::num::NonZeroU64) -> Self {
@@ -46,6 +50,8 @@ impl Decoder {
             floor_us,
             waiting: VecDeque::new(),
             pending: None,
+            virtual_time: false,
+            stage_feedback: false,
         }
     }
     pub(crate) fn enqueue(&mut self, now: Time, jobs: Vec<DecodeJob>) {
@@ -60,12 +66,33 @@ impl Decoder {
         let wall = std::time::Instant::now();
         let result = self.worker.decode(&job);
         let wall_us = u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let charged_us = self.floor_us.get().max(wall_us);
+        // 复放时按输入的服务时间扣费，主机负载只记诊断，不改变网络事件顺序。
+        let charged_us = if self.virtual_time {
+            self.floor_us.get()
+        } else {
+            self.floor_us.get().max(wall_us)
+        };
+        let stage = Record::receive_done(
+            Identity {
+                frame: job.frame_id,
+                reference: job.ref_frame,
+                header: job.header,
+            },
+            match &result {
+                Ok(Some(_)) => DecodeResult::Picture,
+                Ok(None) => DecodeResult::NoPicture,
+                Err(_) => DecodeResult::Failed,
+            },
+            Some(job.assembled_at.since(job.first_seen)),
+            Some(now.since(enqueued)),
+            Some(charged_us),
+        );
         let ready = now.plus(charged_us);
         self.pending = Some(Pending {
             frame_id: job.frame_id,
             ready,
             result,
+            stage,
         });
         Some(DecodeRecord {
             frame_id: job.frame_id,
@@ -81,11 +108,18 @@ impl Decoder {
     pub(crate) fn ready(&self) -> Option<Time> {
         self.pending.as_ref().map(|p| p.ready)
     }
-    pub(crate) fn complete(&mut self, now: Time) -> Option<(u32, Result<Option<Picture>, Error>)> {
+    pub(crate) fn complete(
+        &mut self,
+        now: Time,
+        outbox: &mut peerdesk_core::stage_feedback::Outbox,
+    ) -> Option<(u32, Result<Option<Picture>, Error>)> {
         if !self.pending.as_ref().is_some_and(|p| p.ready <= now) {
             return None;
         }
         let pending = self.pending.take()?;
+        if self.stage_feedback {
+            outbox.offer(pending.stage, pending.ready);
+        }
         Some((pending.frame_id, pending.result))
     }
     pub(crate) fn unfinished(&self) -> Vec<u32> {

@@ -71,6 +71,7 @@ pub(super) struct Inventory<'a> {
     pub kept: &'a VecDeque<Kept>,
     pub attempts: &'a Attempts,
     return_limit_us: u64,
+    office: bool,
 }
 
 impl<'a> Inventory<'a> {
@@ -204,9 +205,20 @@ impl Round {
         if self.fresh_tail == Some(id.0) && inventory.attempts.beyond_report(id) {
             wait = wait.saturating_add(super::resources::REPORT_INTERVAL_US);
         }
-        if k.resume == super::service::Resume::Serving {
+        let repeated = inventory.office && inventory.attempts.repeated_unreported(id);
+        if repeated || k.resume == super::service::Resume::Serving {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
-            wait = wait.max(observed.min(inventory.return_limit_us));
+            let limit = if repeated {
+                // 留出下一次修复的一个往返，明确的缺口仍按普通冷却。
+                inventory
+                    .return_limit_us
+                    .saturating_sub(at.since(k.published))
+                    .saturating_sub(self.wait_us)
+                    .min(self.wait_us.saturating_mul(2))
+            } else {
+                inventory.return_limit_us
+            };
+            wait = wait.max(observed.min(limit));
         }
         if let Some(tail) = &self.tail {
             if inventory.attempts.beyond_report(id) && inventory.flight.protected_progress(id.0) {
@@ -366,6 +378,7 @@ impl super::MediaSender {
             flight: &self.flight,
             kept: &self.recent,
             attempts: &self.network.attempts,
+            office: self.office_motion,
             // 交网到处理回报包含往返路径，收端的组帧时限从到达后才开始。
             return_limit_us: self.cfg.deadline_us.saturating_add(self.rtt_us),
         }

@@ -115,6 +115,10 @@ pub struct Pacer {
     queue: VecDeque<Outgoing>,
     /// 当前可发的字节数（可以为负：一个包超出额度时先发出，欠的下次补）。
     tokens: i64,
+    /// 当前原片批次若按可持续节奏发送时的余额。跨帧、补包或探测前按此余额还账。
+    ordinary: Option<(u32, i64)>,
+    // 回到普通出队后，先按常速填平余额，再允许新的提前发送。
+    repaying: bool,
     last: Time,
     no_burst_until: Time,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
@@ -128,6 +132,8 @@ impl Pacer {
         Self {
             queue: VecDeque::new(),
             tokens: i64::MAX,
+            ordinary: None,
+            repaying: false,
             last: now,
             no_burst_until: Time::ZERO,
             probes: VecDeque::new(),
@@ -282,6 +288,75 @@ impl Pacer {
         Some(head.fragment?.0)
     }
 
+    pub(crate) fn original_bytes(&self, frame: u32) -> u64 {
+        self.queue
+            .iter()
+            .take_while(|p| {
+                p.kind == PacketKind::Media
+                    && p.flags & crate::media::FLAG_PARITY == 0
+                    && p.fragment.is_some_and(|(id, _)| id == frame)
+            })
+            .map(Outgoing::body_bytes)
+            .sum()
+    }
+
+    pub(crate) fn may_advance(&self, frame: u32, normal: u64) -> bool {
+        let cap = Self::burst_bytes(normal);
+        // 上一片可能刚好把普通余额扣到借额以下。此时必须按常速排下一拍，
+        // 否则高速时钟到期而普通额度仍非正，空批次会在原时刻反复被唤醒。
+        !self.repaying
+            && self.tokens > -cap
+            && self.ordinary.is_none_or(|(id, balance)| {
+                id == frame && balance > -cap && self.tokens.saturating_sub(balance) < cap
+            })
+    }
+
+    /// 绑定一个原片序列。普通余额只按实际交网的分片扣费，不能给重传或下一帧留下提速。
+    pub(crate) fn advance_original(
+        &mut self,
+        now: Time,
+        frame: u32,
+        normal: u64,
+        rate: u64,
+    ) -> Dispatch {
+        if !self.may_advance(frame, normal) {
+            return self.dispatch(now, normal);
+        }
+        let elapsed = now.since(self.last);
+        let balance = self.ordinary.map_or(self.tokens, |(_, n)| n);
+        let earned = normal.saturating_mul(elapsed) / 8_000_000;
+        let regular = balance
+            .saturating_add(i64::try_from(earned).unwrap_or(i64::MAX))
+            .min(Self::burst_bytes(normal));
+        let limit = regular.saturating_add(Self::burst_bytes(normal));
+        let mut dispatched = self.dispatch_limited(now, rate, Some(frame), limit);
+        if !dispatched.packets.is_empty() {
+            let sent = dispatched.packets.iter().fold(0_i64, |bytes, p| {
+                bytes.saturating_add(i64::try_from(p.body.len()).unwrap_or(i64::MAX))
+            });
+            self.ordinary = Some((frame, regular.saturating_sub(sent)));
+            if self.original_frame() != Some(frame) || !self.may_advance(frame, normal) {
+                self.repay();
+                dispatched.credit.after = self.tokens;
+            }
+        }
+        dispatched
+    }
+
+    fn repay(&mut self) {
+        if let Some((_, regular)) = self.ordinary.take() {
+            self.repaying = self.tokens > regular && regular < 0;
+            self.tokens = self.tokens.min(regular);
+        }
+    }
+
+    pub(crate) fn change_route(&mut self, now: Time) {
+        self.probes.clear();
+        self.repay();
+        self.tokens = self.tokens.min(0);
+        self.last = now;
+    }
+
     pub(crate) fn starting_frame(&self) -> Option<u32> {
         let head = self.queue.front()?;
         match (head.kind, head.fragment) {
@@ -320,7 +395,12 @@ impl Pacer {
 
     /// 同一条出队路径向仿真提供回填前、回填后、出队后的值。
     pub fn dispatch(&mut self, now: Time, rate_bps: u64) -> Dispatch {
-        self.dispatch_scoped(now, rate_bps, None)
+        self.repay();
+        let batch = self.dispatch_scoped(now, rate_bps, None);
+        if batch.credit.ready > 0 {
+            self.repaying = false;
+        }
+        batch
     }
 
     /// 高于普通出队速率的余量只允许用于同一帧的原片。结尾不够一桶时丢弃
@@ -331,10 +411,21 @@ impl Pacer {
         rate_bps: u64,
         original: Option<u32>,
     ) -> Dispatch {
+        self.dispatch_limited(now, rate_bps, original, i64::MAX)
+    }
+
+    fn dispatch_limited(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        original: Option<u32>,
+        limit: i64,
+    ) -> Dispatch {
         let last = self.last;
         let before = self.tokens;
         let queued_packets = self.queue.len();
         self.refill(now, rate_bps);
+        self.tokens = self.tokens.min(limit);
         let ready = self.tokens;
         let mut packets = Vec::new();
         if original.is_some() || !self.pop_probes(now, &mut packets) {
@@ -437,6 +528,57 @@ mod tests {
             kind: PacketKind::Media,
             fragment: Some((id, 0)),
         }
+    }
+
+    #[test]
+    fn borrowed_credit_always_advances_virtual_time_or_sends_a_packet() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.tokens = 0;
+        p.push((0..100).map(|_| original(7)).collect());
+        let mut now = Time::ZERO;
+        let normal = 7_840_000;
+        for _ in 0..150 {
+            let burst = p.may_advance(7, normal);
+            let rate = if burst { normal * 2 } else { normal };
+            let Some(next) = p.next_due(now, rate) else {
+                break;
+            };
+            let batch = if burst {
+                p.advance_original(next, 7, normal, rate)
+            } else {
+                p.dispatch(next, rate)
+            };
+            assert!(!batch.packets.is_empty() || next > now);
+            now = next;
+        }
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn one_backlogged_frame_cannot_borrow_the_same_cap_twice() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.push((0..300).map(|_| original(7)).collect());
+        let mut sent = 0;
+        for t in [0, 6_000, 12_000] {
+            sent += p
+                .advance_original(Time(t), 7, 40_000_000, 80_000_000)
+                .packets
+                .len() as u64;
+            assert!(sent * 1000 <= 100_000 + 5 * t);
+        }
+    }
+
+    #[test]
+    fn borrowed_original_credit_is_repaid_before_the_next_frame() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.tokens = 0;
+        p.push(vec![original(7), original(7), original(8)]);
+        assert_eq!(p.original_bytes(7), 2000);
+        let first = p.advance_original(Time(1000), 7, 8_000_000, 16_000_000);
+        assert_eq!(first.packets.len(), 2);
+        assert_eq!(p.tokens, -1000);
+        assert!(p.dispatch(Time(2000), 8_000_000).packets.is_empty());
+        assert_eq!(p.dispatch(Time(2001), 8_000_000).packets.len(), 1);
     }
 
     #[test]

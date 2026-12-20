@@ -402,6 +402,10 @@ pub struct Scenario {
     pub withhold_confirmations: bool,
     /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
     pub temporal: bool,
+    /// 启用与产品相同的 H.264 办公开编和传输控制。独立于源更新频率。
+    pub office30: bool,
+    /// 对固定解码服务只扣场景指定的时间，独立于控制策略。
+    pub virtual_decode: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
     pub start_probe: bool,
     /// 内容策略（现在只有办公；以后的游戏、电影模式各加场景守住）。
@@ -429,6 +433,8 @@ impl Scenario {
             pacing: peerdesk_core::pacer::enabled(),
             fec: fec_from(std::env::var_os("PEERDESK_FEC").as_deref()),
             temporal: false,
+            office30: false,
+            virtual_decode: false,
             trace_departures: false,
             withhold_confirmations: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
@@ -457,6 +463,8 @@ impl Scenario {
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
             temporal: false,
+            office30: false,
+            virtual_decode: false,
             trace_departures: false,
             withhold_confirmations: false,
             trace: false,
@@ -2221,11 +2229,6 @@ impl Wire for Path<Packet> {
             .map(|i| self.cross_stats(i))
             .collect()
     }
-}
-
-/// 只通知原包送达对照切路。既有控制、探测与解码参考不变。
-fn route_changed(tx: &mut MediaSender, _rx: &mut MediaReceiver, at: Time) {
-    tx.delivery_path_changed(at);
 }
 
 #[cfg(test)]

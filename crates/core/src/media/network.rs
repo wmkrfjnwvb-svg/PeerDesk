@@ -402,9 +402,20 @@ impl Network {
             && self.attempts.originals_delivered(id)
     }
 
+    pub fn set_path_control(&mut self, enabled: bool) {
+        self.estimator.set_path_control(enabled);
+    }
+
+    pub fn suspend_growth(&mut self, now: Time) {
+        self.estimator.suspend_growth(now);
+    }
+
     pub fn path_changed(&mut self, now: Time) {
         self.attempts.change_path(now);
         self.trains.change_path(now);
+        self.last = None;
+        self.rate_seen = None;
+        self.arrivals = Arrivals::Empty;
         self.advancing = false;
         self.estimator.reset_delivery_proof(now);
         #[cfg(feature = "network-trace")]

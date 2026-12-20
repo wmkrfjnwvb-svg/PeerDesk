@@ -22,6 +22,7 @@
 mod allocation;
 mod corroboration;
 mod descent;
+mod path;
 mod service;
 mod window;
 #[cfg(feature = "network-trace")]
@@ -134,14 +135,16 @@ struct Span {
     dispatch_bps: Option<u64>,
     /// 首片交网后为后续调速选出的试发上限（字节/秒）。探测组不受媒体试发上限约束。
     trial_limit: u64,
-    /// 发出的字节数（每个包含包头）：只给测量记录用，不参与任何决定。
+    /// 交网总量含丢失片。发送跨度起于首片交网，计算供给速率时扣掉首片。
     sent_bytes: u64,
+    first_sent_size: u32,
 }
 
 impl Span {
     fn sent_at(&mut self, now: Time, trial_limit: u64, size: u32) {
         if self.sent == 0 {
             self.trial_limit = trial_limit;
+            self.first_sent_size = size;
         }
         self.sent_bytes = self.sent_bytes.saturating_add(u64::from(size));
         self.sent = self.sent.saturating_add(1);
@@ -177,6 +180,17 @@ impl Span {
             }
             None => self.lost = self.lost.saturating_add(1),
         }
+    }
+
+    /// 新鲜、完整并覆盖至少两个包间隔，才可独立声明链路交付下界。
+    fn complete_rates(&self, after: Option<Time>) -> Option<Rates> {
+        if self.first_send <= after
+            || self.arrived != self.sent
+            || self.arrived < MIN_ARRIVED_TO_RAISE
+        {
+            return None;
+        }
+        Rates::measure(self).filter(|r| r.matched_send.is_some())
     }
 
     /// 本次报告新增原包后的历史服务快照；窗口保守地从整个span首次发送算。
@@ -218,6 +232,7 @@ type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 #[derive(Debug, Clone)]
 pub struct FrameCc {
     profile: Profile,
+    path: Option<path::Path>,
     min_bps: u64,
     max_bps: u64,
     /// 可用容量的估计（比特每秒）。
@@ -274,6 +289,7 @@ impl FrameCc {
     pub fn new(profile: Profile, start_bps: u64, min_bps: u64, max_bps: u64) -> Self {
         Self {
             profile,
+            path: None,
             min_bps,
             max_bps,
             capacity_bps: start_bps.clamp(min_bps, max_bps),
@@ -397,6 +413,10 @@ impl FrameCc {
                 self.capacity_bps / 1000,
                 match sample {
                     Sample::AtLeast(b) => window::trial_note(b, observation),
+                    Sample::Capacity(b, 0) if self.path.is_some() => format!(
+                        "连续丢失且交付未增（{} kbps），按实际交付收紧容量",
+                        b.saturating_mul(8) / 1000
+                    ),
                     Sample::Capacity(b, stretch) if evidence != Some(FrameEvidence::Capacity) =>
                         format!(
                             "接收侧降速（{} kbps，拉长 {} ms），未证实独立容量",
@@ -423,21 +443,26 @@ impl FrameCc {
     ///   假丢包是量尺的毛病（真实链路按顺序交付，见 `sim::Link::cellular`），修了量尺；
     /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
     ///
-    /// 没用上时带上原因（给测量记录）；判断本身和原来只返回 `Option` 时逐条相同。
-    fn classify(&self, span: &Span) -> Result<Sample, UnusedWhy> {
+    /// 按路径控制时，只有新鲜、无丢失、具备真实发送跨度的原片或探测才能提高持续容量。
+    fn classify(&mut self, span: &Span) -> Result<Sample, UnusedWhy> {
         let Some(rates) = Rates::measure(span) else {
             return Err(Self::why_unrated(span));
         };
-        let limit = Self::control_limit(span, rates);
+        let limit = if self.path.is_some() {
+            rates.offered.unwrap_or(span.trial_limit)
+        } else {
+            Self::control_limit(span, rates)
+        };
         #[cfg(feature = "network-trace")]
         diag::event("framecc.window", TraceKey::None, || {
             format!(
-                "send_us={} recv_us={} received_Bps={} full_span_Bps={:?} matched_send_Bps={:?} \
+                "send_us={} recv_us={} received_Bps={} offered_Bps={:?} full_span_Bps={:?} matched_send_Bps={:?} \
                     arrived={} sent={} estimate_bps={} min_arrived={} min_recv_us={} jitter_us={} \
                     jitter_times={} drop_permille={} control_limit_Bps={}",
                 rates.send_us,
                 rates.recv_us,
                 rates.received,
+                rates.offered,
                 rates.over_full_span,
                 rates.matched_send,
                 span.arrived,
@@ -454,13 +479,36 @@ impl FrameCc {
         let rate = rates.received;
         let recv = rates.recv_us;
         let estimate = self.capacity_bps / 8;
+        let stretched = rates.stretch() >= self.jitter_us.saturating_mul(JITTER_TIMES)
+            // 有丢失时，单个时钟量化误差不能证明正向排队增长。
+            && (self.path.is_none() || rates.stretch() >= crate::cc::report::DELTA_UNIT_US);
+        let stalled = self
+            .path
+            .as_mut()
+            .is_some_and(|path| path.loss_stall(span, rates, estimate));
+        // 发端自限时保留真实下界。到达压缩不能把它伪装成增长，也不能打断连续降速。
+        if self.path.is_some()
+            && rates
+                .offered
+                .is_some_and(|sent| sent < estimate || (sent == estimate && rate >= estimate))
+        {
+            return Err(UnusedWhy::SentSlow);
+        }
         if rate > estimate {
             if span.arrived < MIN_ARRIVED_TO_RAISE {
                 return Err(UnusedWhy::TooFew);
             }
+            if self.path.is_some() {
+                if span.first_send <= self.proof_after || span.lost != 0 {
+                    return Err(UnusedWhy::Expired);
+                }
+                if rates.matched_send.is_none() {
+                    return Err(UnusedWhy::ShortSpan);
+                }
+            }
             Ok(Sample::AtLeast(rate.min(limit)))
         } else if recv >= MIN_SPAN_US
-            && rates.stretch() >= self.jitter_us.saturating_mul(JITTER_TIMES)
+            && (stalled || stretched)
             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
             && limit >= estimate
         {
@@ -469,7 +517,7 @@ impl FrameCc {
             Err(UnusedWhy::Band)
         } else if recv < MIN_SPAN_US {
             Err(UnusedWhy::ShortSpan)
-        } else if rates.stretch() < self.jitter_us.saturating_mul(JITTER_TIMES) {
+        } else if !stretched {
             Err(UnusedWhy::Jitter)
         } else {
             Err(UnusedWhy::SentSlow)
@@ -587,7 +635,7 @@ impl FrameCc {
         let Some(current) = observed else {
             return;
         };
-        // 旧报告仍可参与调速，但不能覆盖更新的原片证据。
+        // 只发布按本地发送顺序更新的原片证据。
         if self
             .observed
             .is_none_or(|old| (old.sent_at, old.frame) < (current.sent_at, current.frame))
@@ -637,32 +685,47 @@ impl FrameCc {
     /// 收到报告时和定时（[`RateEstimator::on_tick`]）都查：只在报告里查的话，最后一份报告比“最后一个包之后
     /// 30 ms”早到时，这一组要等下一份报告才测完；可探测时不出帧，接收端没有新包就不发反馈，结果一直等到
     /// 起步探测到时间、恢复出帧才出来（局域网复刻种子 10：结果和截止同一毫秒到，起步探测只探了一组）。
-    fn finish_probes(&mut self, now: Time) {
-        let finished: Vec<u32> = self
-            .probes
+    fn ready_probes(&self, now: Time) -> Vec<(Option<Time>, u32)> {
+        self.probes
             .iter()
             .filter(|(_, s)| {
                 s.resolved >= s.sent && s.last_send.is_some_and(|t| now.since(t) >= PROBE_SETTLE_US)
             })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in finished {
-            if let Some(span) = self.probes.remove(&id) {
-                self.finish_train(now, id, &span);
-            }
+            .map(|(&id, span)| (span.last_send, id))
+            .collect()
+    }
+
+    fn finish_probe(&mut self, now: Time, id: u32) {
+        if let Some(span) = self.probes.remove(&id) {
+            self.finish_train(now, id, &span);
         }
     }
 
     fn finish_train(&mut self, now: Time, id: u32, span: &Span) {
-        if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
-            if recv > 0 && span.received > 0 {
-                self.probe_results
-                    .push((id, span.received.saturating_mul(8_000_000) / recv));
-            }
+        if !self.accept_window(now, span) {
+            self.note_expired(now, true, id, span);
+            return;
         }
+        let result = self.classify(span);
+        // 即使没有提速，也要让发送端结算低速组。新控制只报告新鲜完整、
+        // 收发两端都有时钟跨度的组，避免按压缩的到达时间续探。
+        let probe_bps = if self.path.is_some() {
+            span.complete_rates(self.proof_after).and_then(|r| {
+                r.matched_send
+                    .map(|sent| r.received.min(sent).saturating_mul(8))
+            })
+        } else {
+            span.last_recv
+                .zip(span.first_recv)
+                .filter(|_| span.received > 0)
+                .and_then(|(l, f)| {
+                    span.received
+                        .saturating_mul(8_000_000)
+                        .checked_div(l.since(f))
+                })
+        };
         let before = (self.capacity_bps, self.jitter_us);
         // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
-        let result = self.classify(span);
         match result {
             Ok(Sample::AtLeast(b)) => {
                 if self.guard_delivery && span.first_send > self.proof_after {
@@ -681,8 +744,14 @@ impl FrameCc {
                 }
                 self.on_sample(Sample::Probed(b));
             }
-            Ok(other) => self.on_sample(other),
+            Ok(other) => {
+                self.suspend_growth(now);
+                self.on_sample(other);
+            }
             Err(_) => {}
+        }
+        if let Some(bps) = probe_bps {
+            self.probe_results.push((id, bps));
         }
         let outcome = Self::outcome_of(result, span, true);
         self.note_measure(now, true, id, span, outcome, before);
@@ -809,7 +878,7 @@ impl RateEstimator for FrameCc {
 
             span.prior_gap_us = previous.map(|t| now.since(t));
         }
-        if self.link_evidence {
+        if self.link_evidence && self.path.is_none() {
             span.sequence.get_or_insert((packet.seq, packet.seq)).1 = packet.seq;
         }
         span.sent_at(now, trial_limit, packet.size);
@@ -832,15 +901,17 @@ impl RateEstimator for FrameCc {
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
         self.allocation.expire(now);
-        if packets.iter().any(|p| p.recv_time.is_none()) {
-            self.reset_delivery_proof(now);
+        let changed_at = self.path.and_then(|p| p.changed_at);
+        if packets
+            .iter()
+            .any(|p| p.recv_time.is_none() && Some(p.sent.send_time) > changed_at)
+        {
+            self.invalidate_proof(now);
         }
-        if self.link_evidence {
+        if self.link_evidence && self.path.is_none() {
             self.service.observe(now, packets);
         }
         let closed = self.collect_report(now, packets);
-        // 同一报告内仍先采用已经稳定的探测，再依帧号采用刚测完的帧。
-        self.finish_probes(now);
         self.apply_frames(closed, rtt_us);
         self.allocation.reported(now);
     }
@@ -855,12 +926,32 @@ impl RateEstimator for FrameCc {
 
     fn on_tick(&mut self, now: Time) {
         self.allocation.expire(now);
-        self.finish_probes(now);
+        self.apply_frames(
+            ClosedFrames {
+                at: now,
+                spans: Vec::new(),
+            },
+            0,
+        );
+    }
+
+    fn set_path_control(&mut self, enabled: bool) {
+        if enabled {
+            self.path
+                .get_or_insert_with(|| path::Path::new(self.capacity_bps, None));
+        } else {
+            self.path = None;
+        }
+    }
+
+    fn suspend_growth(&mut self, now: Time) {
+        if self.path.is_some() {
+            self.invalidate_proof(now);
+        }
     }
 
     fn reset_delivery_proof(&mut self, now: Time) {
-        self.paired = corroboration::Corroboration::Unknown;
-        self.proof_after = Some(now);
+        self.change_path(now);
     }
 
     fn confirmed_delivery(&self, now: Time) -> bool {
@@ -876,6 +967,7 @@ impl RateEstimator for FrameCc {
         // 只允许中间缺报。切路、明确丢失或没有覆盖首尾的独立窗口均不探。
         // 沿用整帧的较慢一侧，分子仍只算已确认原片且扣掉第一片。
         if span.first_send <= self.proof_after
+            || self.path.is_some_and(|path| !path.newer(span.last_send))
             || span.sent != span.known_total?.get()
             || span.first_arrived_send != span.first_send
             || span.last_arrived_send != span.last_send
@@ -947,6 +1039,11 @@ impl FrameCc {
             };
             // packets已经由SentHistory.resolve去重；未报告的新发送、空报告、loss均不新增服务。
             span.record(p.sent.send_time, p.recv_time, u64::from(p.sent.size));
+            if self.path.is_some_and(|path| {
+                span.first_send <= self.proof_after || !path.fresh(now, span.last_arrived_send)
+            }) {
+                continue;
+            }
             let service = p.recv_time.and_then(|_| span.closed_service(source, now));
             if let Some(service) = service {
                 self.remember_service(service);
@@ -979,7 +1076,7 @@ impl FrameCc {
 
     // 单批发送没有可测的发送速率。若接收跨度也在当前抖动范围内，
     // 计划节奏不能充当链路容量下界。真实降速信号和专用探测单独处理。
-    fn classify_frame(&self, span: &Span, rtt_us: u64) -> Result<Sample, UnusedWhy> {
+    fn classify_frame(&mut self, span: &Span, rtt_us: u64) -> Result<Sample, UnusedWhy> {
         let sample = self.classify(span)?;
         let resumed = rtt_us != 0 && span.prior_gap_us.is_some_and(|gap| gap >= rtt_us);
         if self.guard_bursts
@@ -1060,8 +1157,15 @@ impl FrameCc {
             0
         };
         let observed = window::observation(span, frame, now, sample, uncertainty_us);
+        if matches!(sample, Sample::Capacity(..)) {
+            self.suspend_growth(now);
+        }
         self.remember_frame(observed);
         self.adjust(sample, timing, Some(now), observed);
+        // 新路径控制只发布可持续目标。短时排空由发送端按实际额度结算。
+        if self.path.is_some() {
+            return;
+        }
         self.allocation.observe_in_flight(now, span.last_send);
         if let Some(usage) = self.short_term_usage(span, previous, prior) {
             if let Some(expires) = self.allocation.grant(now, rtt_us, usage) {
@@ -1074,8 +1178,21 @@ impl FrameCc {
     }
 
     /// 分类依赖当前容量与抖动，必须在采用样本时依次做。
-    fn apply_frames(&mut self, closed: ClosedFrames, rtt_us: u64) {
+    fn apply_frames(&mut self, mut closed: ClosedFrames, rtt_us: u64) {
+        // 用两种窗口的实际发送顺序结算。同一报告的较晚探测不能抢先覆盖原片的降速信号。
+        // 对照组保留按组号先探测再按帧号结算的次序。
+        let mut probes = self.ready_probes(closed.at);
+        if self.path.is_some() {
+            probes.sort_unstable();
+            closed.spans.sort_by_key(|(_, s)| s.last_send);
+        }
+        let mut probes = probes.into_iter().peekable();
         for (frame, span) in closed.spans {
+            while let Some((_, id)) =
+                probes.next_if(|(sent, _)| self.path.is_none() || *sent < span.last_send)
+            {
+                self.finish_probe(closed.at, id);
+            }
             #[cfg(feature = "network-trace")]
             let _sample = diag::enter("framecc.evaluate", TraceKey::Frame(frame), || {
                 format!(
@@ -1084,14 +1201,30 @@ impl FrameCc {
                 )
             });
 
-            if let Some(bound) = Self::bound(&span) {
-                self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
+            if !self.accept_window(closed.at, &span) {
+                self.note_expired(closed.at, false, frame, &span);
+                continue;
+            }
+            if self.path.is_none() || span.first_send > self.proof_after {
+                if let Some(bound) = Self::bound(&span) {
+                    self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
+                }
             }
             let before = (self.capacity_bps, self.jitter_us);
             self.paired.original(closed.at, &span, self.jitter_us);
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
                 self.apply_frame(closed.at, frame, &span, sample, rtt_us);
+            } else if matches!(result, Err(UnusedWhy::SentSlow)) && self.path.is_some() {
+                let observed = span.complete_rates(self.proof_after).and_then(|r| {
+                    r.lower_bound(
+                        &span,
+                        frame,
+                        closed.at,
+                        self.jitter_us.saturating_mul(JITTER_TIMES),
+                    )
+                });
+                self.remember_frame(observed);
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(closed.at, false, frame, &span, outcome, before);
@@ -1111,6 +1244,9 @@ impl FrameCc {
             });
 
             self.track_jitter(&span);
+        }
+        for (_, id) in probes {
+            self.finish_probe(closed.at, id);
         }
     }
 }

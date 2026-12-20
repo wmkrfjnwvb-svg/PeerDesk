@@ -6,7 +6,6 @@ use crate::Time;
 
 const FRESH_US: u64 = 200_000;
 pub(super) const PERIOD_US: u64 = 33_333;
-const OFFICE_FLOOR_PERIOD_US: u64 = 40_000; // 25 fps
 pub(super) const NORMAL_US: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -62,8 +61,6 @@ pub struct Capacity {
     encoder: Service,
     decoder: Service,
     queue_us: u64,
-    slow: u8,
-    slack: u64,
     guard_us: u64,
     drained: u8,
     pressure: Option<Time>,
@@ -88,6 +85,10 @@ impl Capacity {
             .filter(|&prev| prev <= now)
             .map_or(u64::MAX, |prev| now.since(prev));
         self.longest_gap_us = Some(self.longest_gap_us.unwrap_or_default().max(gap));
+    }
+
+    pub(super) fn source_paused(&self) -> bool {
+        self.longest_gap_us.is_some_and(|gap| gap > 2 * PERIOD_US)
     }
 
     /// 只有积压期间仍有新的变化，且最近一周期还在动时，才能沿用运动反馈。
@@ -171,8 +172,6 @@ impl Capacity {
     pub(super) fn reset_decoder(&mut self) {
         self.burst = None;
         self.decoder = Service::default();
-        self.slow = 0;
-        self.slack = 0;
         self.drained = 0;
         self.guard_us = 0;
         self.queue_us = 0;
@@ -203,8 +202,8 @@ impl Capacity {
             self.burst = None;
             return;
         };
-        if gov.fps() != before {
-            self.burst = (gov.fps() < before
+        if gov.motion_fps() != before {
+            self.burst = (gov.motion_fps() < before
                 && gov.limits().cpu_fps >= before
                 && self.recovered.is_none_or(|t| now.since(t) >= UP_AFTER_US))
             .then_some(Burst {
@@ -259,14 +258,20 @@ impl Capacity {
             && elapsed_us <= 750_000
             && u64::from(queue_us) + u64::from(service_us) <= elapsed_us
             && elapsed_us.saturating_sub(u64::from(queue_us)) <= FRESH_US;
-        if (elapsed_us > FRESH_US && !slow)
-            || self.local.is_none_or(|(s, _)| s != size)
+        if (elapsed_us > FRESH_US && !slow) || u64::from(age_us) > PERIOD_US {
+            // 回程晚到不证明慢端已经恢复。旧样本既不续期，也不允许扩张。
+            // 重新累计可提速的样本数，保留已知的慢端限制及其原到期时刻。
+            self.decoder.n = 0;
+            self.burst = None;
+            self.drained = 0;
+            return false;
+        }
+        if self.local.is_none_or(|(s, _)| s != size)
             || size.0 == 0
             || size.1 == 0
             || service_us == 0
             || service_us == u32::MAX
             || queue_us == u32::MAX
-            || u64::from(age_us) > PERIOD_US
         {
             self.reset_decoder();
             return false;
@@ -275,7 +280,8 @@ impl Capacity {
         true
     }
     fn decoded(&mut self, now: Time, size: (u16, u16), queue_us: u32, service_us: u32) {
-        if self.peer_size != Some(size) || !self.decoder.fresh(now) {
+        if self.peer_size != Some(size) || self.decoder.at.is_none_or(|at| now.since(at) > 750_000)
+        {
             self.reset_decoder();
             self.peer_size = Some(size);
         }
@@ -283,41 +289,21 @@ impl Capacity {
         let service = u64::from(service_us);
         self.decoder.push(now, service);
         self.queue_us = queue;
-        self.slow = if service > PERIOD_US {
-            self.slow.saturating_add(1)
-        } else {
-            0
-        };
-        self.drained = if queue < PERIOD_US / 2 && service <= OFFICE_FLOOR_PERIOD_US {
+        self.drained = if queue < PERIOD_US / 2 && service <= PERIOD_US {
             self.drained.saturating_add(1)
         } else {
             0
         };
-        if self.drained >= 2 {
+        // 用实际服务窗口而非连续慢样本。交替快慢时也须更新限速，积压
+        // 超过一帧才额外留出排空时间，最多每帧多等一个服务周期的四分之一。
+        let mean = self.decoder.mean;
+        if self.drained >= 2 || mean <= PERIOD_US {
             self.guard_us = 0;
-            self.slack = 0;
+        } else if self.decoder.n >= 3 && (service > PERIOD_US || self.guard_us == 0 || queue > mean)
+        {
+            let excess = queue.saturating_sub(mean);
+            self.guard_us = mean + excess.min(mean) / 4;
         }
-        // Do not reduce ordinary 25–30 fps bursts to 20 fps through capture
-        // rounding. Intervene there only for deep, persistent decoder backlog.
-        // With a slower peer start earlier, before the feedback becomes stale.
-        if self.slow >= 3 && self.decoder.mean > PERIOD_US {
-            // A few milliseconds of device jitter around 40 ms must not
-            // move an otherwise capable peer across the cadence boundary.
-            let deep = queue >= 2 * FRESH_US;
-            let target = self.decoder.mean * 9 / 10;
-            if deep || (service > OFFICE_FLOOR_PERIOD_US && target > OFFICE_FLOOR_PERIOD_US) {
-                self.guard_us = target.min(100_000);
-            }
-        }
-    }
-    // Tolerate at most one capture tick of rounding on the next frame. Don't
-    // accumulate credit while idle or when another limiter is holding the sender.
-    pub(super) fn published(&mut self, now: Time, gap: Option<u64>) {
-        let due = self.interval_us(now);
-        self.slack = match gap {
-            Some(us) if due > NORMAL_US && us <= due + 18_000 => us.saturating_sub(due),
-            _ => 0,
-        };
     }
     fn devices_ready(&self, now: Time) -> bool {
         self.encoder.room(now)
@@ -358,8 +344,8 @@ impl Capacity {
     /// packet arrivals, a static desktop or a gap in feedback does not lower the cadence.
     #[must_use]
     pub fn interval_us(&self, now: Time) -> u64 {
-        if self.decoder.fresh(now) {
-            self.guard_us.saturating_sub(self.slack).max(NORMAL_US)
+        if self.decoder.at.is_some_and(|at| now.since(at) <= 750_000) {
+            self.guard_us.max(NORMAL_US)
         } else {
             NORMAL_US
         }
@@ -599,37 +585,79 @@ mod tests {
         for i in 0..3 {
             let t = Time(i * 67_000);
             c.decoded(t, HD, 40_000, 67_000);
-            assert_eq!(c.interval_us(t), if i < 2 { NORMAL_US } else { 60_300 });
+            assert_eq!(c.interval_us(t), if i < 2 { NORMAL_US } else { 67_000 });
         }
-        c.published(Time(140_000), Some(66_666));
-        assert_eq!(c.interval_us(Time(145_000)), 53_934);
-        c.published(Time(150_000), Some(150_000));
-        assert_eq!(c.interval_us(Time(150_000)), 60_300);
+        assert_eq!(c.interval_us(Time(145_000)), 67_000);
+        assert_eq!(c.interval_us(Time(150_000)), 67_000);
         c.decoded(Time(160_000), HD, 0, 10_000);
-        assert_eq!(c.interval_us(Time(160_000)), 60_300);
+        assert_eq!(c.interval_us(Time(160_000)), 67_000);
         c.decoded(Time(170_000), HD, 0, 10_000);
         assert_eq!(c.interval_us(Time(170_000)), NORMAL_US);
     }
 
     #[test]
-    fn twenty_five_fps_peer_keeps_cadence_until_deep_backlog() {
+    fn a_late_report_does_not_release_a_slow_peer() {
         let mut c = Capacity::default();
-        for i in 0..8 {
-            c.decoded(Time(i * 40_000), HD, 100_000, 40_000);
-            assert_eq!(c.interval_us(Time(i * 40_000)), NORMAL_US);
+        c.task(Time::ZERO, HD, true, 4_000);
+        for i in 0..3 {
+            c.decoded(Time(i * 67_000), HD, 0, 67_000);
         }
-        c.decoded(Time(320_000), HD, 400_000, 40_000);
-        assert_eq!(c.interval_us(Time(320_000)), 36_000);
-        assert_eq!(c.interval_us(Time(320_000 + FRESH_US + 1)), NORMAL_US);
+        assert!(!c.picture(Time(384_000), HD, 250_000, 0, 0, 5_000));
+        assert_eq!(c.interval_us(Time(384_000)), 67_000);
+        c.decoded(Time(405_000), HD, 0, 67_000);
+        assert_eq!(c.interval_us(Time(405_000)), 67_000);
+        c.decoded(Time(420_000), HD, 0, 12_000);
+        c.decoded(Time(440_000), HD, 0, 12_000);
+        assert_eq!(c.interval_us(Time(440_000)), NORMAL_US);
     }
 
     #[test]
-    fn ordinary_service_jitter_does_not_cross_the_capture_boundary() {
+    fn alternating_service_updates_both_overload_and_recovery() {
+        let mut c = Capacity::default();
+        for i in 0..40 {
+            c.decoded(
+                Time(i * 67_000),
+                HD,
+                0,
+                if i % 2 == 0 { 30_000 } else { 60_000 },
+            );
+        }
+        assert!(c.interval_us(Time(39 * 67_000)) > PERIOD_US);
+        for i in 40..80 {
+            c.decoded(
+                Time(i * 67_000),
+                HD,
+                0,
+                if i % 2 == 0 { 30_000 } else { 34_000 },
+            );
+        }
+        assert_eq!(c.interval_us(Time(79 * 67_000)), NORMAL_US);
+    }
+
+    #[test]
+    fn slow_peer_drains_backlog_then_tracks_its_service_period() {
+        let mut c = Capacity::default();
+        for i in 0..8 {
+            c.decoded(Time(i * 40_000), HD, 100_000, 40_000);
+            assert_eq!(
+                c.interval_us(Time(i * 40_000)),
+                if i < 2 { NORMAL_US } else { 50_000 }
+            );
+        }
+        c.decoded(Time(320_000), HD, 400_000, 40_000);
+        assert_eq!(c.interval_us(Time(320_000)), 50_000);
+        c.decoded(Time(330_000), HD, 0, 40_000);
+        assert_eq!(c.interval_us(Time(330_000)), 40_000);
+        assert_eq!(c.interval_us(Time(330_000 + 750_000 + 1)), NORMAL_US);
+    }
+
+    #[test]
+    fn a_run_of_slow_completions_is_not_dismissed_as_jitter() {
         let mut c = Capacity::default();
         for i in 0..10 {
             let t = Time(i * 41_000);
             c.decoded(t, HD, 50_000, 41_000);
-            assert_eq!(c.interval_us(t), NORMAL_US);
+            assert_eq!(c.interval_us(t), if i < 2 { NORMAL_US } else { 43_250 });
         }
     }
 
@@ -710,7 +738,7 @@ mod tests {
             (400_000, 67_000),
         ] {
             assert!(!c.picture(Time(800_000), HD, elapsed, 0, 160_000, service));
-            assert_eq!(c.interval_us(Time(800_000)), NORMAL_US);
+            assert_eq!(c.interval_us(Time(1_200_000)), NORMAL_US);
         }
     }
 
@@ -853,6 +881,38 @@ mod tests {
             assert_eq!(g.fps(), 15);
             g.on_frame(now, 1_000, true, bytes, budget, None);
             c.observe_fit(now, g, 15, frame, Some((qp, bytes, budget)));
+        }
+    }
+
+    #[test]
+    fn sixty_hz_source_recovers_to_the_effective_motion_rate() {
+        let mut c = Capacity::default();
+        let mut g = FpsGovernor::new(60);
+        for frame in 1_u32..=9 {
+            let at = Time(u64::from(frame) * 40_000);
+            c.task(at, HD, true, 1_000);
+            c.network(at, 0, 0);
+            assert!(c.picture(at, HD, 15_000, 0, 0, 5_000));
+            c.confirm_picture(frame - 1);
+            g.on_start_with_service(at, PERIOD_US);
+            let before = g.motion_fps();
+            let bytes = if frame <= 4 { 300 } else { 20 };
+            g.on_output(
+                at,
+                1_000,
+                true,
+                bytes,
+                100,
+                OutputQuality::OfficeMeasured {
+                    qp: 22,
+                    grace: true,
+                },
+            );
+            c.observe_fit(at, &mut g, before, frame, Some((22, bytes, 100)));
+            assert_eq!(
+                g.motion_fps(),
+                if (4..9).contains(&frame) { 25 } else { 30 }
+            );
         }
     }
 

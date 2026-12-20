@@ -1202,7 +1202,7 @@ impl MediaSender {
             .extend(effects.notes.into_iter().map(|note| (now, note)));
         for (id, bps) in effects.probes {
             if self.codec == Codec::H264 && self.reports && id & IDLE_PROBE_ID_BASE != 0 {
-                self.record_idle_sample(id, bps);
+                self.record_idle_sample(now, id, bps);
             } else if id & START_PROBE_ID_BASE != 0 {
                 self.start_probe_result(now, bps);
             }
@@ -1214,10 +1214,25 @@ impl MediaSender {
     }
 
     /// 估计器已经处理了这组到达记录。这里只按实际组号结算一次，不能重复更新码率。
-    fn record_idle_sample(&mut self, id: u32, bps: u64) {
+    fn record_idle_sample(&mut self, now: Time, id: u32, bps: u64) {
         let Some(probe) = self.probing.take_if(|p| p.id == id) else {
             return;
         };
+        // 探测目标通常高于视频所需速率。独立核算静态恢复，不要求整组跑满。
+        if self.office_motion
+            && !self.probing_late
+            && now.since(self.probing_at) < IDLE_PROBE_TIMEOUT_US
+            && self.input_since.is_none()
+            && self.scale.idle_probe(
+                now,
+                self.rate_bps(),
+                self.key_pending(),
+                bps.min(probe.target_bps),
+            )
+        {
+            self.refresh.restore = true;
+            self.event("静止探测证实当前链路可以恢复原尺寸".to_owned());
+        }
         let decision = if Self::probe_reached_target(bps, probe.target_bps) {
             ProbeVerdict::Confirmed
         } else {
@@ -1440,14 +1455,26 @@ impl MediaSender {
         (rate > normal).then_some((rate, sample))
     }
 
-    fn office_burst(&self, now: Time, frame: u32, normal: u64) -> Option<(u64, OfficePace)> {
+    fn office_burst(
+        &self,
+        now: Time,
+        frame: u32,
+        normal: u64,
+        pacer: &crate::pacer::Pacer,
+    ) -> Option<(u64, OfficePace)> {
         let (available, sample) = self.office_headroom(now, frame, normal)?;
         let kept = self
             .recent
             .iter()
             .rev()
             .find(|k| k.frame == frame && k.motion)?;
-        let demand = kept.bytes.saturating_mul(8_000_000) / office::PERIOD_US;
+        // 按本帧尚未交网的原片、剩余的服务时隙报价。已经交网的字节不能再次借用。
+        let period = self.governor.period_us(office::PERIOD_US);
+        let remaining = period.saturating_sub(now.since(kept.published));
+        let demand = pacer
+            .original_bytes(frame)
+            .saturating_mul(8_000_000)
+            .div_ceil(remaining.max(1));
         let rate = available.min(demand);
         (rate > normal).then_some((
             rate,
@@ -1498,8 +1525,8 @@ impl MediaSender {
                 if let Some(cap) = ceiling.filter(|cap| *cap < normal) {
                     return (cap, Some(OfficePace::Limit(frame)));
                 }
-                if !pacer.restarting_media(now) {
-                    if let Some((rate, pace)) = self.office_burst(now, frame, normal) {
+                if !pacer.restarting_media(now) && pacer.may_advance(frame, normal) {
+                    if let Some((rate, pace)) = self.office_burst(now, frame, normal, pacer) {
                         // 旧的交付证据即使高于常速，也可能低于本次提速请求。
                         let bounded = rate.min(ceiling.unwrap_or(rate));
                         if bounded > normal {
@@ -1546,13 +1573,13 @@ impl MediaSender {
         self.governor.limits()
     }
 
-    /// 办公试包只在开编前合并需求。返回本会话是否适用。
+    /// 真实会话与虚拟时钟显式选择同一策略。内置软件编码器也使用同一开编入口。
     #[must_use]
     pub fn enable_office_motion(&mut self) -> bool {
         self.office_motion = self.codec == Codec::H264
-            && self.encoder.is_none()
             && self.cfg.policy == ContentPolicy::OFFICE
-            && self.cfg.fps == 60;
+            && matches!(self.cfg.fps, 30 | 60);
+        self.network.set_path_control(self.office_motion);
         self.office_motion
     }
 
@@ -1561,33 +1588,64 @@ impl MediaSender {
         &self.capacity
     }
 
-    fn office_motion_due(&self, now: Time) -> bool {
-        // 与 FpsGovernor 一样给时钟留 10% 抖动容差，避免 60 Hz 的两拍错过 30 帧。
-        // 计时从确实发出的上一帧开编时算。采集事件不续期，空闲也不存追赶额度。
-        if self.office_motion
-            && (self.input_since.is_some()
-                || (self.refine && self.capacity.interval_us(now) > office::NORMAL_US))
-            && self.notes.0.is_empty()
-            && self.refresh == Refresh::default()
-            && !self.key_pending()
+    // 服务时长是对同一个节拍的约束。无变化的补清不受运动目标限制，但仍尊重慢端。
+    fn service_period(&self, now: Time) -> u64 {
+        if !self.office_motion
+            || !self.notes.0.is_empty()
+            || self.refresh != Refresh::default()
+            || self.key_pending()
         {
-            let interval = self.capacity.interval_us(now);
-            return (self.fps() <= 30 && interval == office::NORMAL_US)
-                || self.sent_start.is_none_or(|at| now.since(at) >= interval);
+            return 0;
         }
-        true
+        let device = self.capacity.interval_us(now);
+        if self.input_since.is_some() {
+            device.max(office::PERIOD_US)
+        } else if self.refine && device > office::NORMAL_US {
+            device
+        } else {
+            0
+        }
     }
 
-    /// 按当前帧率，到时间编下一帧了吗。
+    fn clock_window(&self, now: Time) -> (Time, Time) {
+        self.governor
+            .window(self.sent_start, self.service_period(now))
+    }
+
+    fn probe_allows_media(&self) -> bool {
+        self.reports || self.start_probe.is_none_or(|p| p.started.is_none())
+    }
+
+    /// 旧反馈无法区分探测组和媒体。保留协议约束，只做一次时间判定。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
-        // 老的反馈格式：起步探测在探的时候不出新帧，反馈里的包串速率不分探测组和帧，帧混进来会把结果顶高
-        // （2026-11-26 独立审查）。到达报告按组号分开测探测组（见 `crate::framecc`），帧照常出。
-        // 探测要几轮、三百毫秒上下；探的时候不出帧，局域网复刻 12 个种子里 8 个在这期间冻结（最长等 371 ms），
-        // 照常出帧后 0 个，144 场窄带看不出差别（`docs/research/V1-framecc.md` 3.3）。
-        (self.reports || self.start_probe.is_none_or(|p| p.started.is_none()))
-            && self.governor.due(now)
-            && self.office_motion_due(now)
+        self.probe_allows_media() && now >= self.clock_window(now).0
+    }
+
+    /// 对已采到、尚未提交的变化只读排期。到时必须重读最新源并走正常准入。
+    /// 发送阻塞由结算、出队或过期事件解除。预测释放不能当作签收。
+    #[must_use]
+    pub fn pending_wake(
+        &self,
+        now: Time,
+        pacer: &crate::pacer::Pacer,
+        pacing: bool,
+    ) -> Option<Time> {
+        if !self.office_motion || self.input_since.is_none() || !self.probe_allows_media() {
+            return None;
+        }
+        let (open, target) = self.clock_window(now);
+        if now < open {
+            return Some(target);
+        }
+        if self.admission(now).blocked() {
+            return None;
+        }
+        let grant = self.path_budget(now).grant(pacer);
+        if self.pacer_busy(grant, pacing) {
+            return None;
+        }
+        Some(now)
     }
 
     /// 编码线程报告这一帧编了多久（微秒）、是不是硬件编码（流水线的，CPU 过载门限放宽），
@@ -1888,7 +1946,8 @@ impl MediaSender {
         out.fragment.is_none_or(|id| {
             self.flight.contains(id.0)
                 && (out.kind != PacketKind::Retransmit
-                    || self.network.attempts.retry(id) == Some(network::attempts::Retry::Queued))
+                    || (self.network.attempts.retry(id) == Some(network::attempts::Retry::Queued)
+                        && (!self.office_motion || !self.network.attempts.received(id))))
         })
     }
 
@@ -2068,7 +2127,11 @@ impl MediaSender {
         let now = start.at;
         self.touch(now);
         self.rtt_us = rtt_us;
-        self.governor.on_start(now);
+        if self.office_motion && self.capacity.source_paused() {
+            self.governor.interrupt_load();
+        }
+        self.governor
+            .on_start_with_service(now, self.service_period(now));
         self.expire_unacked(now);
         // 只给还没有定论的帧留着重传（接收端可能还在收）；已确认、已判丢的不再重传，由接收端的
         // 重传请求和“不再接受的帧号”决定什么时候停。不按“编出来多久”判断：节奏器要把一个大关键帧
@@ -2203,10 +2266,25 @@ impl MediaSender {
         }
     }
 
-    /// 切路隔离原片样本与办公调度证据，主估计器与在途参考保持原逻辑。
+    /// 已知地址迁移和仿真路径事件使用同一入口。未发送的旧路径探测失效。
+    pub fn change_route(&mut self, now: Time, pacer: &mut crate::pacer::Pacer) {
+        if self.office_motion {
+            pacer.change_route(now);
+        }
+        self.delivery_path_changed(now);
+    }
+
+    /// 切路隔离原片和路径证据，已有参考仍按各自的确认结算。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.capacity.path_changed(self.last_frame);
         self.network.path_changed(now);
+        if self.office_motion {
+            self.start_probe = None;
+            self.pending_probe = None;
+            self.probing = None;
+            self.probe_gap = IDLE_PROBE_FIRST_US;
+            self.next_probe = Some(now.plus(IDLE_PROBE_FIRST_US));
+        }
     }
 
     /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
@@ -2332,10 +2410,6 @@ impl MediaSender {
             return Ok(Vec::new());
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
-        if self.office_motion {
-            self.capacity
-                .published(now, self.sent_start.map(|prev| job.started.since(prev)));
-        }
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）
@@ -2350,7 +2424,7 @@ impl MediaSender {
         use crate::governor::OutputQuality;
         let mut quality = OutputQuality::Encoder(encoded.qp);
         let mut measured = None;
-        if self.encoder.is_none() {
+        if self.encoder.is_none() || self.office_motion {
             let task_us = now.since(job.started);
             let size =
                 FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
@@ -2370,15 +2444,19 @@ impl MediaSender {
                 }
             }
         }
-        let before = self.governor.fps();
-        self.governor.on_output(
-            now,
-            encode_us,
-            self.encode_hw,
-            encoded.payload.len(),
-            job.budget,
-            quality,
-        );
+        let before = self.governor.motion_fps();
+        if self.office_motion && (!job.changed || encoded.key) {
+            self.governor.on_non_motion(now, encode_us, self.encode_hw);
+        } else {
+            self.governor.on_output(
+                now,
+                encode_us,
+                self.encode_hw,
+                encoded.payload.len(),
+                job.budget,
+                quality,
+            );
+        }
         if self.office_motion {
             self.capacity
                 .observe_fit(now, &mut self.governor, before, job.frame_id, measured);
@@ -2394,7 +2472,7 @@ impl MediaSender {
         }
         // 与帧记录按 frame 关联。只在有效上限改变时记录，保留原决定和缺测状态。
         // 此时本帧尚未进在途表。任务耗时含编码，两者不能相加。
-        if self.office_motion && self.governor.fps() != before {
+        if self.office_motion && self.governor.motion_fps() != before {
             let (task_mean, decode_mean, decoder_queue, guard, _) = self.capacity.summary(now);
             let limits = self.governor.limits();
             let feedback = self.last_observation().map(|o| o.feedback);
@@ -2403,7 +2481,7 @@ impl MediaSender {
                  slice_qp={slice_qp:?} measured={} task_us={} encode_us={encode_us} \
                  task_mean_us={task_mean:?} decode_mean_us={decode_mean:?} decoder_queue_us={decoder_queue:?} \
                  interval_us={guard} flight_before_bytes={} feedback_age_us={:?} net_queue_us={:?} loss_permille={:?}",
-                job.frame_id, self.governor.fps(), limits.fit_fps, limits.cpu_fps,
+                job.frame_id, self.governor.motion_fps(), limits.fit_fps, limits.cpu_fps,
                 encoded.payload.len(), job.budget,
                 matches!(quality, OutputQuality::OfficeMeasured { .. }),
                 now.since(job.started), self.in_flight(),
@@ -2666,7 +2744,7 @@ impl MediaSender {
                     if let Some(ring) = &mut self.stage_identities {
                         ring.accepted(envelope.record, now);
                     }
-                    if self.encoder.is_none() {
+                    if self.encoder.is_none() || self.office_motion {
                         use crate::stage_feedback::{DecodeResult, Record};
                         match envelope.record {
                             Record::ReceiveDone {
@@ -2754,6 +2832,15 @@ impl MediaSender {
         });
 
         self.touch(now);
+        if self.office_motion
+            && input.arrivals.as_ref().is_some_and(|r| {
+                self.network.attempts.after_frontier(r.base_seq) && !r.arrivals.is_empty()
+            })
+            && (input.feedback.loss_permille > 0
+                || u64::from(input.feedback.queue_delay_us) >= office::PERIOD_US)
+        {
+            self.network.suspend_growth(now);
+        }
         let update = self
             .network
             .feedback(now, input.arrivals.as_ref(), self.rtt_us);
@@ -2897,7 +2984,7 @@ impl MediaSender {
         ext: Extension,
         settled: impl FnMut(Settlement),
     ) {
-        if self.encoder.is_none() {
+        if self.encoder.is_none() || self.office_motion {
             self.capacity
                 .network(now, feedback.queue_delay_us, feedback.loss_permille);
         }
@@ -3697,7 +3784,7 @@ mod tests {
                 let (at, text) = steps.next().unwrap();
                 assert_eq!(*at, Time(67_866));
                 for field in [
-                    "frame=3 from=60 to=",
+                    "frame=3 from=30 to=",
                     "bytes=3000 budget=1000",
                     "slice_qp=Some(25)",
                     "measured=false",
@@ -3712,6 +3799,61 @@ mod tests {
             }
             assert!(steps.next().is_none());
         }
+    }
+
+    #[test]
+    fn idle_probe_below_target_can_still_restore_full_size() {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                fps: 30,
+                start_bps: 2_000_000,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        assert!(tx.enable_office_motion());
+        tx.scale.on_change(Time::ZERO);
+        tx.scale
+            .on_keyframe(crate::scale::START_PERMILLE, 100_000, (640, 360), None);
+        tx.scale.on_key_delivered(2_010_000, 10_000);
+        tx.probing_at = Time(4_000_000);
+        tx.probing = Some(ProbeCluster {
+            id: 91,
+            target_bps: 4_000_000,
+            packets: 10,
+        });
+        tx.record_idle_sample(Time(4_020_000), 91, 1_000_000);
+        assert!(tx.refresh.restore);
+    }
+
+    #[test]
+    fn office_pending_change_wakes_between_captures_once() {
+        let mut sender = MediaSender::detached(
+            SenderConfig {
+                fps: 30,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        let pacer = crate::pacer::Pacer::new(Time::ZERO);
+        assert!(sender.enable_office_motion());
+        sender.sent_start = Some(Time(0));
+        sender.screen_changed(Time(100));
+        assert_eq!(
+            sender.pending_wake(Time(100), &pacer, true),
+            Some(Time(33_333))
+        );
+        sender.screen_changed(Time(21_000));
+        assert_eq!(
+            sender.pending_wake(Time(21_000), &pacer, true),
+            Some(Time(33_333))
+        );
+        assert_eq!(
+            sender.pending_wake(Time(33_333), &pacer, true),
+            Some(Time(33_333))
+        );
+        sender.input_since = None;
+        assert_eq!(sender.pending_wake(Time(33_333), &pacer, true), None);
     }
 
     #[test]
@@ -3756,7 +3898,7 @@ mod tests {
         sender.set_view(Some((1920, 1080)));
         assert!(sender.due(Time(16_666)));
         assert!(!MediaSender::detached(cfg, Codec::Tile).enable_office_motion());
-        for fps in [15, 25, 30, 90, 144] {
+        for fps in [15, 25, 90, 144] {
             assert!(
                 !MediaSender::detached(SenderConfig { fps, ..cfg }, Codec::H264)
                     .enable_office_motion()

@@ -258,6 +258,8 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         trace_departures: _,
         withhold_confirmations,
         temporal: _,
+        office30: _,
+        virtual_decode: _,
         start_probe,
         policy,
         probe_ids,

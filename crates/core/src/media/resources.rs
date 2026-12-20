@@ -153,7 +153,11 @@ impl MediaSender {
     }
 
     pub(super) fn budget_inputs(&self, now: Time) -> budget::Inputs {
-        self.path_budget(now).inputs(self)
+        let mut inputs = self.path_budget(now).inputs(self);
+        if self.service_period(now) != 0 {
+            inputs.fps = inputs.fps.min(30);
+        }
+        inputs
     }
 
     /// 只有本次会话最后提交的同一幅画面能报告解码压力。没有显示时钟时不能外推实显。

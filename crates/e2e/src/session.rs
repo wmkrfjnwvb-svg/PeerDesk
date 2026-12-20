@@ -330,6 +330,8 @@ struct Pair<'a> {
     results: Vec<PhaseResult>,
     seq: u32,
     fb_seq: u32,
+    stage_outbox: peerdesk_core::stage_feedback::Outbox,
+    stage_latest: peerdesk_core::stage_feedback::Latest,
     overall_wait: u64,
     features: Vec<FeatureRow>,
     source_history: Option<peerdesk_core::temporal::Source>,
@@ -451,7 +453,10 @@ impl<'a> Pair<'a> {
             ),
             None => (MediaSender::new(cfg, encoder), Encoding::Inline),
         };
-        let (mut rx, decoding) = match (inline, s.decode_time) {
+        if s.office30 && !tx.enable_office_motion() {
+            return Err(Error::InvalidArgument("office30 需要 30/60 Hz 办公 H.264"));
+        }
+        let (mut rx, mut decoding) = match (inline, s.decode_time) {
             (Some(decoder), decode_time::DecodeTime::Fixed { floor_us }) => (
                 MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
                 Some(decode_clock::Decoder::new(decoder, floor_us)),
@@ -462,6 +467,13 @@ impl<'a> Pair<'a> {
             ),
             (None, _) => (MediaReceiver::detached(Time::ZERO, cfg.deadline_us), None),
         };
+        if let Some(worker) = &mut decoding {
+            worker.virtual_time = s.virtual_decode;
+            if s.office30 {
+                worker.stage_feedback = true;
+                tx.enable_stage_timing();
+            }
+        }
         let proof_format = if cfg!(feature = "h264-stationary-band") {
             peerdesk_core::temporal::ProofFormat::StationaryBand
         } else {
@@ -518,6 +530,8 @@ impl<'a> Pair<'a> {
             results: Vec::new(),
             seq: 0,
             fb_seq: 0,
+            stage_outbox: Default::default(),
+            stage_latest: Default::default(),
             overall_wait: 0,
             features: Vec::new(),
             frame_path: (s.trace && s.codec == CodecKind::H264)
@@ -599,6 +613,7 @@ impl<'a> Pair<'a> {
             return None;
         };
         [
+            self.pending_wake(),
             Some(self.next_feedback),
             Some(self.next_tick),
             self.pacer.next_due(
@@ -694,7 +709,7 @@ impl<'a> Pair<'a> {
         if let Some(trace) = &mut self.quality {
             trace.step(now, moved);
         }
-        let changed = moved || std::mem::take(&mut self.first);
+        let changed = std::mem::take(&mut self.first) || moved;
         if changed && self.waiting_since.is_none() {
             self.waiting_since = Some(now);
         }
@@ -703,8 +718,25 @@ impl<'a> Pair<'a> {
         if changed {
             self.tx.screen_changed(now);
         }
-        // 在途数据超过上限，或上一帧还没发完（发送队列最多放一帧）：这一帧不编，
-        // 变化攒着，等发完、确认之后编最新的画面。
+        self.offer(net, changed, video)
+    }
+
+    fn pending_wake(&self) -> Option<Time> {
+        if self.pending && !self.encoding.busy() {
+            self.tx.pending_wake(self.now, &self.pacer, self.pacing)
+        } else {
+            None
+        }
+    }
+
+    /// 开编与采集分离。额外的开编机会复用最新源，不推进源、动作或采样计数。
+    fn offer<N: Wire>(
+        &mut self,
+        net: &mut Shared<N>,
+        changed: bool,
+        video: Option<u32>,
+    ) -> Result<(), Error> {
+        let now = self.now;
         // 和产品一样每一轮都检查迟迟没有结论的帧（整个关键帧都被瓶颈丢掉时，接收端不知道有这一帧，
         // 只能靠发送端超时判丢；只在编帧时检查的话，等关键帧时不编帧，就永远等下去）。
         if let Some(path) = &mut self.frame_path {
@@ -897,7 +929,7 @@ impl<'a> Pair<'a> {
             return;
         }
         self.route_changes.push(at.micros());
-        route_changed(&mut self.tx, &mut self.rx, at);
+        self.tx.change_route(at, &mut self.pacer);
     }
 
     /// 到模型完成时刻才登记关键帧、在途字节、ACK 计时和下一次静止探测。
@@ -1050,6 +1082,8 @@ impl<'a> Pair<'a> {
                 )
             });
         }
+        let stage_poll = feedback.is_some();
+        let limit = peerdesk_core::proto::MAX_DATAGRAM - peerdesk_core::proto::HEADER_LEN;
         if let Some(report) = feedback.and_then(|check| check.report) {
             let _feedback = diag::enter(
                 "receiver.feedback_send",
@@ -1064,36 +1098,70 @@ impl<'a> Pair<'a> {
                     .receipts
                     .generated(now, self.fb_seq, &fb, self.s.probe_ids, report.reason);
             }
-            let header = Header {
-                channel: Channel::Control,
-                flags,
-                conn_id: 0,
-                seq: self.fb_seq,
-                send_time: now,
+            // 与产品共用封装和容量约束。能合包时只占一个回程数据报，
+            // 不截短到达报告，也不改变独立交付确认的报文语义。
+            let combined = if flags == 0 && self.stage_outbox.dirty() {
+                self.stage_outbox
+                    .envelope(now, Some(fb.clone()))
+                    .and_then(|e| e.encode(limit))
+            } else {
+                None
             };
-            self.fb_seq = self.fb_seq.wrapping_add(1);
-            let datagram = encode_datagram(&header, &fb)?;
-            self.flow
-                .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
-            let before = net.stats();
-            net.send(
-                self.viewer,
-                self.host,
-                datagram.len(),
-                Packet {
-                    pair: self.index,
-                    bytes: datagram,
-                },
-            );
-            diag::event("link.reverse", TraceKey::None, || {
-                format!(
-                    "lost_delta={} queue_drop_delta={}",
-                    net.stats().lost - before.lost,
-                    net.stats().queue_dropped - before.queue_dropped
-                )
-            });
+            if let Some(data) = combined {
+                self.send_control(net, peerdesk_core::stage_feedback::CONTROL_FLAG, &data)?;
+                self.stage_outbox.submitted();
+            } else {
+                self.send_control(net, flags, &fb)?;
+            }
+        }
+        if stage_poll && self.stage_outbox.dirty() {
+            if let Some(envelope) = self.stage_outbox.envelope(now, None) {
+                let data = envelope
+                    .encode(limit)
+                    .ok_or(Error::Inconsistent("阶段回执过大"))?;
+                self.send_control(net, peerdesk_core::stage_feedback::CONTROL_FLAG, &data)?;
+                self.stage_outbox.submitted();
+            }
         }
         self.profile.stop(Part::Control, controlling);
+        Ok(())
+    }
+
+    fn send_control(
+        &mut self,
+        net: &mut impl Network<Packet>,
+        flags: u8,
+        fb: &[u8],
+    ) -> Result<(), Error> {
+        let now = self.now;
+        let header = Header {
+            channel: Channel::Control,
+            flags,
+            conn_id: 0,
+            seq: self.fb_seq,
+            send_time: now,
+        };
+        self.fb_seq = self.fb_seq.wrapping_add(1);
+        let datagram = encode_datagram(&header, fb)?;
+        self.flow
+            .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
+        let before = net.stats();
+        net.send(
+            self.viewer,
+            self.host,
+            datagram.len(),
+            Packet {
+                pair: self.index,
+                bytes: datagram,
+            },
+        );
+        diag::event("link.reverse", TraceKey::None, || {
+            format!(
+                "lost_delta={} queue_drop_delta={}",
+                net.stats().lost - before.lost,
+                net.stats().queue_dropped - before.queue_dropped
+            )
+        });
         Ok(())
     }
 
@@ -1122,6 +1190,22 @@ impl<'a> Pair<'a> {
                 },
             );
 
+            let stage = if header.flags == peerdesk_core::stage_feedback::CONTROL_FLAG {
+                Some(peerdesk_core::stage_feedback::Envelope::decode(body)?)
+            } else {
+                None
+            };
+            if stage.as_ref().is_some_and(|e| e.feedback.is_none()) {
+                let response =
+                    self.tx
+                        .on_control_feedback(now, header.flags, body, &mut self.stage_latest)?;
+                response.effect.apply(&mut self.tx, &mut self.pacer);
+                return Ok(());
+            }
+            let body = stage
+                .as_ref()
+                .and_then(|e| e.feedback.as_deref())
+                .unwrap_or(body);
             if self.s.withhold_confirmations
                 && self
                     .frame_path
@@ -1211,6 +1295,20 @@ impl<'a> Pair<'a> {
                 self.profile.stop(Part::Control, controlling);
                 return Ok(());
             };
+            if let Some(mut envelope) = stage {
+                // 网络部分已走带结算记录的同一反馈处理器，阶段部分只交付一次。
+                envelope.feedback = None;
+                let snapshot = envelope
+                    .encode(peerdesk_core::proto::MAX_DATAGRAM)
+                    .ok_or(Error::Inconsistent("无效的阶段回执"))?;
+                let stage = self.tx.on_control_feedback(
+                    now,
+                    header.flags,
+                    &snapshot,
+                    &mut self.stage_latest,
+                )?;
+                stage.effect.apply(&mut self.tx, &mut self.pacer);
+            }
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             effect.apply(&mut self.tx, &mut self.pacer);
             diag::event("arbiter.applied", TraceKey::None, || {
@@ -1359,7 +1457,10 @@ impl<'a> Pair<'a> {
     }
 
     fn release_decoded(&mut self) -> Result<(), Error> {
-        let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
+        let completion = self
+            .decoding
+            .as_mut()
+            .and_then(|d| d.complete(self.now, &mut self.stage_outbox));
         if let Some((frame_id, result)) = completion {
             if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
                 log.debug.completed(
@@ -1853,6 +1954,12 @@ fn drive<N: Wire>(
             };
             if let Some(p) = pairs.get_mut(d.payload.pair) {
                 p.deliver(&mut net, d.to, size, &header, body)?;
+            }
+        }
+        // 同一时刻的解码、发包、反馈和定时器合并成一次只读检查。
+        for p in &mut pairs {
+            if p.active() && p.pending_wake().is_some_and(|t| t <= p.now) {
+                p.offer(&mut net, false, None)?;
             }
         }
     }
