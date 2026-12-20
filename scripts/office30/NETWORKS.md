@@ -93,3 +93,17 @@ done
 ```
 
 [统计含义及解读](../../benchmarks/office/office30-networks/STAGES.md)中区分了运动段的源状态和整场收到一个包后连续释放的多幅图。每个文件按固定输入重建，逐组选择 `side=baseline` 或 `side=candidate`。
+
+## 检查动作是否完全落在零容量区间
+
+在仓库根目录接着执行。第一步仅读取固定清单和世界参数，第二步核对两个版本的观测记录与文件摘要。这里的原场使用固定世界和固定步长，工具会拒绝不符合假设的输入。两步均不更改判定。
+
+```bash
+(cd "$pack/logs" && sha256sum -c zero.sha256)
+tar --zstd -xf "$pack/logs/zero.tar.zst.part001" -C "$work"
+python3 -B "$work/zero/zero_motion.py" --published "$pub" --worlds "$work/net-r2/worlds" --out "$work/cuts"
+python3 -B "$work/zero/check_motion.py" "$work/cuts/zero_motion_proved.csv" "$work/reference/v1" "$work/net-r2" > "$work/cuts/zero_observed.csv"
+for name in zero_motion_all zero_motion_proved zero_observed; do
+  cmp "$pack/reports/$name.csv" "$work/cuts/$name.csv"
+done
+```
