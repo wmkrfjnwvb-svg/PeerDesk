@@ -141,6 +141,8 @@ struct Span {
     /// 交网总量含丢失片。发送跨度起于首片交网，计算供给速率时扣掉首片。
     sent_bytes: u64,
     first_sent_size: u32,
+    // 实际签收的校验只用于跨帧线速，不能结清原片。
+    parity: Option<(Time, Time, u32)>,
 }
 
 impl Span {
@@ -1051,6 +1053,9 @@ impl FrameCc {
             if let Some(service) = service {
                 self.remember_service(service);
             }
+        }
+        if self.path.is_some_and(|p| self.capacity_bps < p.start_bps) {
+            small::observe_parity(&mut self.frames, packets);
         }
         // 已知原始分片总数时，必须全部实际发出且逐包有了结论，才结束这一帧。
         // 没有总数的旧调用仍等之后的帧开始发，不能把已发前缀当成完整一帧。

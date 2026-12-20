@@ -188,3 +188,136 @@ fn path_change_or_congestion_discards_only_the_old_window() {
         }
     }
 }
+
+// 每帧一片原片，附包的参数依次为种类、序号增量、交网时间差和抵达时间差。
+// 通过真实的发送回调登记每个包，接收端时钟与 original 使用同一个独立零点。
+fn small_pairs(
+    cc: &mut FrameCc,
+    size: u32,
+    extra: impl Fn(u32) -> Option<(PacketKind, u32, u64, u64)>,
+) -> Vec<PacketResult> {
+    let mut packets = Vec::new();
+    let mut seq = 0;
+    for frame in 1..=3 {
+        let at = u64::from(frame) * 80_000;
+        seq += 1;
+        packets.push(original(cc, frame, seq, at, at, size));
+        cc.on_frame_packet_count(frame, NonZeroU32::MIN);
+        if let Some((kind, step, tx, rx)) = extra(frame) {
+            seq += step;
+            let sent = SentPacket {
+                seq,
+                send_time: Time(at + tx),
+                frame: None,
+                kind,
+                size: 800,
+            };
+            cc.on_sent(sent.send_time, &sent);
+            packets.push(PacketResult {
+                sent,
+                recv_time: Some(Time(5_000_000 + at + rx)),
+            });
+        }
+    }
+    packets
+}
+
+#[test]
+fn small_window_counts_interior_parity_only_for_rate() {
+    for together in [true, false] {
+        let mut cc = meter(true, FLOOR);
+        let packets = small_pairs(&mut cc, 800, |_| Some((PacketKind::Media, 1, 0, 1_000)));
+        let now = Time(300_000);
+        if together {
+            cc.on_report(now, &packets, 50_000);
+        } else {
+            for (pair, at) in packets.chunks_exact(2).zip([260_000, 280_000, 300_000]) {
+                cc.on_report(Time(at), pair, 50_000);
+                if at < 300_000 {
+                    assert_eq!(cc.capacity_bps(), FLOOR);
+                }
+            }
+        }
+        // 两份原片和两份校验在 160 ms 内，实测速率超过本轮 1.5 倍上限。
+        assert_eq!(cc.capacity_bps(), 150_000);
+        assert_eq!(cc.frame_observation(), None);
+        assert_eq!(cc.take_frame_bound(), None);
+        assert_eq!(cc.take_probe_result(), None);
+        assert_eq!(cc.closed_service(now, KEEP_US), None);
+        assert!(!cc.confirmed_delivery(now));
+        let records = cc.take_measures();
+        assert_eq!(records.len(), 3);
+        assert!(records.iter().all(|m| {
+            !m.probe && m.sent == 1 && m.arrived == 1 && m.bytes == 800 && m.observation.is_none()
+        }));
+    }
+}
+
+#[test]
+fn last_parity_is_outside_the_small_window_even_when_reported_together() {
+    // 有效的一片校验对应 (1600+800) B / 160250 μs，先取整到 B/s。
+    for (first, expected) in [(None, FLOOR), (Some(1), 119_808), (Some(2), 119_808)] {
+        let mut cc = meter(true, FLOOR);
+        let packets = small_pairs(&mut cc, 800, |id| {
+            (Some(id) == first || id == 3).then_some((PacketKind::Media, 1, 0, 1_000))
+        });
+        cc.on_report(Time(300_000), &packets, 50_000);
+        assert_eq!(cc.capacity_bps(), expected, "first={first:?}");
+    }
+}
+
+#[test]
+fn wire_rate_uses_separate_host_dispatch_clocks() {
+    for delay in [1, 750, 5_000] {
+        let mut cc = meter(true, FLOOR);
+        let packets = small_pairs(&mut cc, 800, |_| {
+            Some((PacketKind::Media, 1, delay, delay + 1_000))
+        });
+        cc.on_report(Time(350_000), &packets, 50_000);
+        assert_eq!(cc.capacity_bps(), 150_000);
+    }
+}
+
+#[test]
+fn small_window_rejects_other_packet_kinds_and_ambiguous_pairing() {
+    for (kind, step, tx, rx) in [
+        (PacketKind::Retransmit, 1, 0, 1_000),
+        (PacketKind::Probe(1), 1, 0, 1_000),
+        (PacketKind::Media, 2, 0, 1_000),
+        (PacketKind::Media, 1, 80_000, 1_000),
+        (PacketKind::Media, 1, 0, 0),
+        (PacketKind::Media, 1, 0, 80_000),
+        (PacketKind::Media, 1, 0, 81_000),
+    ] {
+        let mut cc = meter(true, FLOOR);
+        let packets = small_pairs(&mut cc, 800, |id| {
+            // 每个探测组只发一个包，排除探测组本身提速。
+            let kind = if matches!(kind, PacketKind::Probe(_)) {
+                PacketKind::Probe(id)
+            } else {
+                kind
+            };
+            Some((kind, step, tx, rx))
+        });
+        cc.on_report(Time(350_000), &packets, 50_000);
+        assert_eq!(
+            cc.capacity_bps(),
+            FLOOR,
+            "{kind:?} step={step} tx={tx} rx={rx}"
+        );
+    }
+}
+
+#[test]
+fn small_window_requires_same_report_and_enough_original_bytes() {
+    let mut cc = meter(true, FLOOR);
+    let packets = small_pairs(&mut cc, 800, |_| Some((PacketKind::Media, 1, 0, 1_000)));
+    for (i, packet) in (0..).zip(packets) {
+        cc.on_report(Time(250_000 + i * 10_000), &[packet], 50_000);
+    }
+    assert_eq!(cc.capacity_bps(), FLOOR);
+    let mut cc = meter(true, FLOOR);
+    let short = small_pairs(&mut cc, 666, |_| Some((PacketKind::Media, 1, 0, 1_000)));
+    cc.on_report(Time(300_000), &short, 50_000);
+    assert_eq!(cc.capacity_bps(), FLOOR, "三帧原片仅有 1998 B");
+}
