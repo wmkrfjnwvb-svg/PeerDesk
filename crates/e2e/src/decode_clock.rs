@@ -3,7 +3,7 @@
 use crate::decode_time::DecodeRecord;
 use peerdesk_core::{
     frame::Picture,
-    media::{DecodeJob, DecodeWorker},
+    media::{DecodeJob, DecodeWorker, DECODE_QUEUE_CAPACITY},
     screen::Screen,
     stage_feedback::{DecodeResult, Identity, Record},
     video::{FrameHeader, VideoDecoder},
@@ -44,6 +44,9 @@ pub(crate) struct Decoder {
     floor_us: std::num::NonZeroU64,
     waiting: VecDeque<Waiting>,
     pending: Option<Pending>,
+    recovering: bool,
+    resume_at: u32,
+    pub(crate) bounded: bool,
     pub(crate) virtual_time: bool,
     pub(crate) stage_feedback: bool,
 }
@@ -54,17 +57,49 @@ impl Decoder {
             floor_us,
             waiting: VecDeque::new(),
             pending: None,
+            recovering: false,
+            resume_at: 0,
+            bounded: false,
             virtual_time: false,
             stage_feedback: false,
         }
     }
-    pub(crate) fn enqueue(&mut self, now: Time, jobs: Vec<DecodeJob>) {
-        self.waiting
-            .extend(jobs.into_iter().map(|job| Waiting { job, enqueued: now }));
+    // 与实机通道一致，已交给解码线程的任务不占用等待槽。
+    pub(crate) fn available(&self) -> usize {
+        if self.bounded {
+            DECODE_QUEUE_CAPACITY - self.waiting.len()
+        } else {
+            usize::MAX
+        }
     }
-    pub(crate) fn start(&mut self, now: Time) -> Option<DecodeRecord> {
+    pub(crate) fn enqueue(&mut self, now: Time, jobs: Vec<DecodeJob>, overflow: bool) {
+        assert!(jobs.len() <= self.available());
+        for job in jobs {
+            // 此时只处理 L1 H.264。必须在溢出后的新关键帧确实入队后才能放弃旧链。
+            if self.recovering && job.header.key {
+                self.resume_at = job.frame_id;
+                self.recovering = false;
+            }
+            self.waiting.push_back(Waiting { job, enqueued: now });
+        }
+        self.recovering |= overflow;
+    }
+    pub(crate) fn start(
+        &mut self,
+        now: Time,
+        mut superseded: impl FnMut(u32),
+    ) -> Option<DecodeRecord> {
         if self.pending.is_some() {
             return None;
+        }
+        // 实机在取任务时才跳过旧链。不能提前释放槽位，也不打断正在解码的帧。
+        while let Some(w) = self
+            .waiting
+            .front()
+            .filter(|w| w.job.frame_id < self.resume_at)
+        {
+            superseded(w.job.frame_id);
+            self.waiting.pop_front();
         }
         let Waiting { job, enqueued } = self.waiting.pop_front()?;
         let wall = std::time::Instant::now();
@@ -164,6 +199,68 @@ mod tests {
     }
 
     #[test]
+    fn decode_clock_recovers_only_after_an_independent_task_can_enter() {
+        let mut worker = Decoder::new(
+            Box::new(Pixels(Screen::new(8, 8, 0))),
+            std::num::NonZeroU64::new(4_000).unwrap(),
+        );
+        worker.virtual_time = true;
+        assert_eq!(worker.available(), usize::MAX);
+        worker.bounded = true;
+        let job = |frame_id: u32, key| DecodeJob {
+            header: FrameHeader {
+                codec: Codec::H264,
+                key,
+                width: 8,
+                height: 8,
+            },
+            hint: None,
+            frame_id,
+            ref_frame: if key { frame_id } else { frame_id - 1 },
+            first_seen: Time::ZERO,
+            assembled_at: Time::ZERO,
+            data: vec![100],
+        };
+        let mut outbox = Outbox::default();
+        let mut skipped = vec![];
+        worker.enqueue(Time::ZERO, vec![job(1, true)], false);
+        worker.start(Time::ZERO, |_| panic!("first frame")).unwrap();
+        let capacity = u32::try_from(worker.available()).unwrap();
+        assert_eq!(capacity, 16);
+        worker.enqueue(
+            Time(1),
+            (2..=capacity + 1).map(|i| job(i, i == 3)).collect(),
+            true,
+        );
+        assert_eq!(worker.available(), 0);
+        worker.enqueue(Time(2), vec![], true);
+        let (id, _) = worker.complete(Time(4_000), &mut outbox).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(
+            worker
+                .start(Time(4_000), |i| skipped.push(i))
+                .unwrap()
+                .frame_id,
+            2
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(worker.available(), 1);
+        let recovery = capacity + 4;
+        worker.enqueue(Time(4_001), vec![job(recovery, true)], false);
+        assert!(worker.start(Time(4_002), |i| skipped.push(i)).is_none());
+        assert_eq!(worker.available(), 0);
+        assert!(skipped.is_empty());
+        let (id, _) = worker.complete(Time(8_000), &mut outbox).unwrap();
+        assert_eq!(id, 2);
+        let record = worker.start(Time(8_000), |i| skipped.push(i)).unwrap();
+        assert_eq!(skipped, (3..=capacity + 1).collect::<Vec<_>>());
+        assert_eq!(record.frame_id, recovery);
+        assert_eq!(record.ready, Time(12_000));
+        assert_eq!(worker.available(), DECODE_QUEUE_CAPACITY);
+        assert_eq!(worker.unfinished(), vec![recovery]);
+    }
+
+    #[test]
     fn temporal_virtual_decode_restores_only_the_same_source() {
         let header = FrameHeader {
             codec: Codec::H264,
@@ -206,8 +303,9 @@ mod tests {
                     assembled_at: now,
                     hint: Some(hint),
                 }],
+                false,
             );
-            worker.start(now).unwrap();
+            worker.start(now, |_| panic!("unexpected skip")).unwrap();
             assert!(worker.complete(now.plus(3_999), &mut outbox).is_none());
             let (shown, picture) = worker.complete(now.plus(4_000), &mut outbox).unwrap();
             assert_eq!(shown, id);

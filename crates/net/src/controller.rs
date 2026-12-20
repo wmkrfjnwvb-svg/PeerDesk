@@ -10,7 +10,7 @@ use peerdesk_core::file::FileMeta;
 use peerdesk_core::frame::Picture;
 use peerdesk_core::input::{InputEvent, InputSender};
 use peerdesk_core::media::reports::Schedule;
-use peerdesk_core::media::{DecodeJob, DecodeWorker, MediaReceiver};
+use peerdesk_core::media::{DecodeJob, DecodeWorker, MediaReceiver, DECODE_QUEUE_CAPACITY};
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose};
 use peerdesk_core::reaction::{FrameStamp, ReactionTracker, ReactionWindow, Shown};
 use peerdesk_core::record::ViewResult;
@@ -355,9 +355,6 @@ struct DecodeTask {
     dispatch_us: u64,
     enqueued: std::time::Instant,
 }
-
-/// 允许一次重组窗口的突发（补齐参考帧时会连续交出多帧），不让慢解码积压整场会话。
-const DECODE_QUEUE_CAPACITY: usize = 16;
 
 struct DecodeQueue {
     jobs: mpsc::Sender<DecodeTask>,

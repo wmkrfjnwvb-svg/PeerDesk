@@ -467,7 +467,11 @@ impl<'a> Pair<'a> {
             return Err(Error::InvalidArgument("office30 需要 30/60 Hz 办公 H.264"));
         }
         let (mut rx, mut decoding) = match (inline, s.decode_time) {
-            (Some(decoder), decode_time::DecodeTime::Fixed { floor_us }) => (
+            (
+                Some(decoder),
+                decode_time::DecodeTime::Fixed { floor_us }
+                | decode_time::DecodeTime::Bounded { floor_us },
+            ) => (
                 MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
                 Some(decode_clock::Decoder::new(decoder, floor_us)),
             ),
@@ -479,6 +483,7 @@ impl<'a> Pair<'a> {
         };
         if let Some(worker) = &mut decoding {
             worker.virtual_time = s.virtual_decode;
+            worker.bounded = matches!(s.decode_time, decode_time::DecodeTime::Bounded { .. });
             if s.office30 {
                 worker.stage_feedback = true;
                 tx.enable_stage_timing();
@@ -1399,11 +1404,26 @@ impl<'a> Pair<'a> {
             .map(|_| frame_path::debug::Receive::read(&self.rx));
         let got = if let Some(decoding) = self.decoding.as_mut() {
             // 保持产品语义：现在完成组帧并记录 ACK，CPU 队列稍后才完成。
-            if let Ok(jobs) =
-                self.rx
-                    .on_datagram_deferred(now, header.send_time, header.seq, header.flags, body)
-            {
-                decoding.enqueue(now, jobs);
+            if let Ok((jobs, rejected)) = self.rx.on_datagram_deferred_audited(
+                now,
+                header.send_time,
+                header.seq,
+                header.flags,
+                body,
+                decoding.available(),
+            ) {
+                let overflow = !rejected.is_empty();
+                if overflow {
+                    self.decode_summary.overflow_batches += 1;
+                    if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
+                    {
+                        for &frame in &rejected {
+                            log.debug.decode_overflow(now, header.seq, frame);
+                        }
+                    }
+                    self.decode_summary.rejected.extend(rejected);
+                }
+                decoding.enqueue(now, jobs, overflow);
             }
             None
         } else {
@@ -1456,11 +1476,17 @@ impl<'a> Pair<'a> {
     }
 
     fn start_decode(&mut self) {
-        if self.decoding.is_none() {
+        let Some(decoding) = self.decoding.as_mut() else {
             return;
-        }
+        };
         let profiling = self.profile.start();
-        if let Some(record) = self.decoding.as_mut().and_then(|d| d.start(self.now)) {
+        let now = self.now;
+        if let Some(record) = decoding.start(now, |id| {
+            self.decode_summary.superseded.push(id);
+            if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                log.debug.decode_superseded(now, id);
+            }
+        }) {
             self.decode_summary.records.push(record);
         }
         // 仅记录墙钟诊断数据，不额外计入逻辑 CPU 负载。
@@ -2339,6 +2365,39 @@ mod tests {
             }
             assert_eq!(paired, count("feedback"));
         }
+    }
+
+    #[test]
+    fn decode_clock_queue_size_is_part_of_the_world_and_skips_are_observable() {
+        let mut s = completion_scenario(
+            "saturated-rgb",
+            vec![Phase {
+                action: Action::Scrolling,
+                frames: 90,
+            }],
+            7_000,
+        );
+        s.trace = true;
+        s.temporal = true;
+        s.virtual_decode = true;
+        s.decode_time = decode_time::DecodeTime::fixed(150_000).unwrap();
+        let old = world::to_text(&s).unwrap();
+        assert!(old.contains("decode_time fixed/150000"));
+        assert!(decode_time::DecodeTime::parse("bounded16/0").is_none());
+        assert!(decode_time::DecodeTime::parse("bounded15/150000").is_none());
+        s.decode_time = decode_time::DecodeTime::parse("bounded16/150000").unwrap();
+        let new = world::to_text(&s).unwrap();
+        assert_ne!(world::hash(&old), world::hash(&new));
+        assert_eq!(world::from_text(&new).unwrap().decode_time, s.decode_time);
+        let result = run(&s).unwrap();
+        let d = &result.decode;
+        assert!(d.overflow_batches > 0 && !d.rejected.is_empty());
+        assert!(d.unfinished.len() <= 17);
+        for id in d.rejected.iter().chain(&d.superseded) {
+            assert!(!d.records.iter().any(|r| r.frame_id == *id));
+            assert!(!d.unfinished.contains(id));
+        }
+        assert!(d.rejected.iter().all(|id| !d.superseded.contains(id)));
     }
 
     #[test]

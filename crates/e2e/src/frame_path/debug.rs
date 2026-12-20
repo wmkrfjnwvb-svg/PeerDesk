@@ -186,6 +186,26 @@ impl DebugLog {
         });
     }
 
+    pub(crate) fn decode_overflow(&mut self, at: Time, seq: u32, frame: u32) {
+        self.0.push(Event {
+            at,
+            kind: "decode_overflow",
+            seq: Some(seq),
+            frame: Some(frame),
+            detail: "queue=full".into(),
+        });
+    }
+
+    pub(crate) fn decode_superseded(&mut self, at: Time, frame: u32) {
+        self.0.push(Event {
+            at,
+            kind: "decode_superseded",
+            seq: None,
+            frame: Some(frame),
+            detail: "reason=recovery_key".into(),
+        });
+    }
+
     pub(crate) fn completed(&mut self, at: Time, frame: u32, result: Result<bool, ()>) {
         let state = match result {
             Ok(true) => "picture",

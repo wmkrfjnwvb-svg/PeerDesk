@@ -3307,6 +3307,9 @@ pub struct Shown<'a> {
     pub screen: &'a Screen,
 }
 
+/// 允许一次重组窗口的突发（补齐参考帧时会连续交出多帧），不让慢解码积压整场会话。
+pub const DECODE_QUEUE_CAPACITY: usize = 16;
+
 /// 交给解码线程的一帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeJob {
@@ -3587,6 +3590,21 @@ impl MediaReceiver {
         body: &[u8],
         available: usize,
     ) -> Result<(Vec<DecodeJob>, bool), Error> {
+        self.on_datagram_deferred_audited(now, send_time, seq, flags, body, available)
+            .map(|(jobs, rejected)| (jobs, !rejected.is_empty()))
+    }
+
+    /// 与有界入队共用一次判定，额外返回因槽位不足而未签收的帧号。
+    pub fn on_datagram_deferred_audited(
+        &mut self,
+        now: Time,
+        send_time: Time,
+        seq: u32,
+        flags: u8,
+        body: &[u8],
+        available: usize,
+    ) -> Result<(Vec<DecodeJob>, Vec<u32>), Error> {
+        let mut rejected = Vec::new();
         let mut jobs = self.assemble(now, send_time, seq, flags, body)?;
         for (index, job) in jobs.iter().enumerate() {
             if index < available {
@@ -3595,11 +3613,11 @@ impl MediaReceiver {
             } else {
                 // 未入队的帧不能确认送达，也不能再作为下一帧的参考。
                 self.skip_missing_reference(job.frame_id);
+                rejected.push(job.frame_id);
             }
         }
-        let overflow = jobs.len() > available;
         jobs.truncate(available);
-        Ok((jobs, overflow))
+        Ok((jobs, rejected))
     }
 
     /// 解码线程解出了一帧。
