@@ -761,6 +761,12 @@ impl<'a> Pair<'a> {
         let demand = self.tx.frame_demand(self.pending);
         let allocation = self.tx.send_budget(&self.pacer);
         let pacer_busy = self.tx.pacer_busy(allocation, self.pacing);
+        let limits = (self.s.office30
+            && self
+                .frame_path
+                .as_ref()
+                .is_some_and(|p| p.departures.is_some()))
+        .then(|| self.tx.timeline_limits(now));
         let slot = self
             .tx
             .request_capture(now, demand, changed, self.encoding.busy(), pacer_busy);
@@ -769,6 +775,17 @@ impl<'a> Pair<'a> {
         });
         if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
             log.opportunity(now, changed, demand, slot, self.pacer.queued_bytes());
+            if let Some(limits) = limits {
+                let sample = log.shadow.observe(
+                    now,
+                    changed.then_some(now),
+                    demand,
+                    slot,
+                    limits,
+                    (slot.decision() == Decision::Start).then_some(now),
+                );
+                log.observe_clock(sample);
+            }
         }
         // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
         if self.trace_events && slot.wanted && slot.due {
@@ -861,6 +878,12 @@ impl<'a> Pair<'a> {
                 }
                 if let Some(path) = &mut self.frame_path {
                     let after = self.tx.stats();
+                    if let Some(log) = &mut path.departures {
+                        log.finish_clock(
+                            now,
+                            (after.frames != before.frames).then_some(after.frames),
+                        );
+                    }
                     if after.frames != before.frames {
                         if let Some(log) = &mut path.departures {
                             log.debug.publish(
@@ -942,6 +965,9 @@ impl<'a> Pair<'a> {
         }
         self.route_changes.push(at.micros());
         self.tx.change_route(at, &mut self.pacer);
+        if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+            log.shadow.change_route();
+        }
     }
 
     /// 到模型完成时刻才登记关键帧、在途字节、ACK 计时和下一次静止探测。
@@ -987,6 +1013,12 @@ impl<'a> Pair<'a> {
                 &self.tx,
                 before,
                 pending.changed,
+            );
+        }
+        if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+            log.finish_clock(
+                self.now,
+                (self.tx.stats().frames != before.frames).then_some(pending.job.frame_id),
             );
         }
         if self.tx.stats().frames != before.frames {

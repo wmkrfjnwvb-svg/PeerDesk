@@ -1,5 +1,6 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod clock_log;
 mod stages;
 
 use std::path::PathBuf;
@@ -401,6 +402,22 @@ struct EncodeDone {
 }
 
 impl EncodeDone {
+    fn finish_logged(
+        self,
+        media: &mut MediaSender,
+        now: Time,
+        journal: Option<&HostJournal>,
+        clock: &mut Option<clock_log::ClockLog>,
+    ) -> Result<Vec<Outgoing>, peerdesk_core::Error> {
+        let Some(log) = clock else {
+            return self.finish(media, now, journal);
+        };
+        let completion = clock_log::Completion::new(now, &self);
+        let result = self.finish(media, now, journal);
+        log.finish(completion, &result);
+        result
+    }
+
     /// 正常交付和自然结束的尾帧必须按同一证明和分片规则发送。
     fn finish(
         self,
@@ -935,18 +952,25 @@ impl Accepted {
         // 文件连接仍可能与画面共用物理出口，图片同步保留让路机制。
         let video_share = Arc::new(crate::side::VideoShare::default());
 
+        let mut clock = clock_log::ClockLog::from_env(motion);
         let mut media_peer = link.remote_addr();
-        let mut check_route = |media: &mut MediaSender, pacer: &mut peerdesk_core::pacer::Pacer| {
-            if motion {
-                let peer = link.remote_addr();
-                if peer != media_peer {
-                    media_peer = peer;
-                    media.change_route(link.now(), pacer);
+        let mut check_route =
+            |media: &mut MediaSender,
+             pacer: &mut peerdesk_core::pacer::Pacer,
+             clock: &mut Option<clock_log::ClockLog>| {
+                if motion {
+                    let peer = link.remote_addr();
+                    if peer != media_peer {
+                        media_peer = peer;
+                        media.change_route(link.now(), pacer);
+                        if let Some(log) = clock {
+                            log.change_route();
+                        }
+                    }
                 }
-            }
-        };
+            };
         let end = loop {
-            check_route(&mut media, &mut pacer);
+            check_route(&mut media, &mut pacer, &mut clock);
             video_share.set(encoding || !pacer.is_empty());
             let scheduled = if pending_change && !encoding {
                 let now = link.now();
@@ -984,7 +1008,7 @@ impl Accepted {
                         },
                         // 控制通道的数据报是观看端的反馈：哪些帧到了、链路有没有积压。
                         Channel::Control => {
-                            check_route(&mut media, &mut pacer);
+                            check_route(&mut media, &mut pacer, &mut clock);
                             match media.on_control_feedback(link.now(), header.flags, &payload, &mut peer_stage) {
                                 Ok(result) => {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
@@ -1131,7 +1155,7 @@ impl Accepted {
                     let returned = link.now();
                     let changed = done.changed;
                     let encode_us = done.timing.encode_us;
-                    let out = match done.finish(&mut media, returned, journal.as_ref()) {
+                    let out = match done.finish_logged(&mut media, returned, journal.as_ref(), &mut clock) {
                         Ok(out) => out,
                         Err(e) => {
                             failed = true;
@@ -1297,7 +1321,8 @@ impl Accepted {
                                 break STOPPED_BY_HOST.to_owned();
                             }
                             media.set_max_payload(link.max_payload());
-                            let out = done.finish(&mut media, link.now(), journal.as_ref()).unwrap_or_default();
+                            let returned = link.now();
+                            let out = done.finish_logged(&mut media, returned, journal.as_ref(), &mut clock).unwrap_or_default();
                             for o in out {
                                 if !source.current() {
                                     break;
@@ -1328,7 +1353,11 @@ impl Accepted {
                         stamper.changed(captured_at, Busy::of(encoding, encoding_changed));
                     }
                     // 每一轮都检查迟迟没有确认的帧（不能只在编帧时查：关键帧没确认时根本不编帧）
-                    media.expire_unacked(link.now());
+                    let checked = link.now();
+                    media.expire_unacked(checked);
+                    if let Some(log) = &mut clock {
+                        log.source(generation);
+                    }
                     // 控制端窗口大小（变了的话画面不动也要按新尺寸编一帧）
                     let packed = view.load(std::sync::atomic::Ordering::Relaxed);
                     media.set_view(Some((
@@ -1352,12 +1381,27 @@ impl Accepted {
                     let pacer_busy = media.pacer_busy(allocation, pacing);
                     use peerdesk_core::media::admission::Decision;
                     if encoding {
+                        if let Some(log) = &mut clock {
+                            let demand = media.frame_demand(pending_change);
+                            let slot = media.timeline_busy(checked, demand, changed, pacer_busy);
+                            log.observe(checked, changed.then_some(captured_at), demand, slot, media.timeline_limits(checked), None);
+                        }
                         if pending_change { stages.blocked(captured_at, Decision::Encoding); }
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
-                    let opportunity = media.request_capture(link.now(), demand, changed, false, pacer_busy);
+                    let now = link.now();
+                    let limits = clock.as_ref().map(|_| media.timeline_limits(now));
+                    let opportunity = media.request_capture(now, demand, changed, false, pacer_busy);
                     let decision = opportunity.decision();
+                    let mut observe = |enqueue| {
+                        if let (Some(log), Some(limits)) = (&mut clock, limits) {
+                            log.observe(now, changed.then_some(captured_at), demand, opportunity, limits, enqueue);
+                        }
+                    };
+                    if decision != Decision::Start {
+                        observe(None);
+                    }
                     if pending_change && decision != Decision::Start {
                         stages.blocked(captured_at, decision);
                     }
@@ -1375,10 +1419,18 @@ impl Accepted {
                     stamper.dispatched(link.now(), job.frame_id);
                     encoding_changed = std::mem::take(&mut pending_change);
                     stages.start(reading, captured_at, link.now(), allocation.committed());
+                    let job_started = job.started;
+                    let before = limits.map(|_| link.now());
                     if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
+                        observe(None);
                         failed = true;
                         break "编码线程结束".to_owned();
                     }
+                    observe(before.map(|before| clock_log::Enqueue {
+                        after: link.now(),
+                        before,
+                        job_started,
+                    }));
                     encoding = true;
                 }
             }
@@ -1387,6 +1439,7 @@ impl Accepted {
         // 先关闭编码线程的任务通道，避免在等待文件排空期间持有旧画面。
         drop(jobs);
         drop(encoded_rx);
+        let clock_writer = clock.map(clock_log::ClockLog::close);
         drop(last_screen);
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
@@ -1431,6 +1484,14 @@ impl Accepted {
             }
         }
         link.close("bye");
+        if let Some(writer) = clock_writer {
+            match tokio::time::timeout(Duration::from_secs(2), writer).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => log::warn!("PEERDESK_CLOCK_LOG: write failed: {e}"),
+                Ok(Err(_)) => log::warn!("PEERDESK_CLOCK_LOG: writer exited without status"),
+                Err(_) => log::warn!("PEERDESK_CLOCK_LOG: writer shutdown timed out"),
+            }
+        }
         Ok(HostReport {
             peer_stage: peer_stage.get(),
             last_decode,

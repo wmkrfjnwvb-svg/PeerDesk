@@ -1,5 +1,6 @@
 use peerdesk_core::cc::report::PacketKind;
 use peerdesk_core::media::admission::{Demand, Opportunity};
+use peerdesk_core::media::timeline::{Sample, Shadow};
 use peerdesk_core::media::{Outgoing, FLAG_PARITY};
 use peerdesk_core::pacer::Credit;
 use peerdesk_core::Time;
@@ -12,6 +13,10 @@ pub struct Departures {
     pub debug: crate::frame_path::debug::DebugLog,
     batches: Vec<Batch>,
     attempts: Vec<Attempt>,
+    pub(crate) shadow: Shadow,
+    pub(crate) samples: Vec<Sample>,
+    open_task: Option<u64>,
+    completed: Vec<(u64, Time, Option<u32>)>,
     arrivals: Vec<(u32, Time)>,
     pub(crate) measures: Vec<peerdesk_core::estimator::FrameMeasure>,
     pub receipts: crate::frame_path::receipts::Receipts,
@@ -44,6 +49,39 @@ struct Attempt {
 }
 
 impl Departures {
+    pub(crate) fn observe_clock(&mut self, sample: Sample) {
+        if let Some(task) = sample.task {
+            debug_assert!(self.open_task.is_none());
+            self.open_task = Some(task);
+        }
+        self.samples.push(sample);
+    }
+
+    pub(crate) fn finish_clock(&mut self, at: Time, published: Option<u32>) {
+        if let Some(task) = self.open_task.take() {
+            self.completed.push((task, at, published));
+        }
+    }
+
+    pub fn write_clock(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "{}", Sample::HEADER)?;
+        for row in &self.samples {
+            writeln!(out, "{row}")?;
+        }
+        out.flush()
+    }
+
+    pub fn write_clock_done(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "task,returned_us,published_frame")?;
+        for &(task, at, frame) in &self.completed {
+            match frame {
+                Some(id) => writeln!(out, "{task},{},{id}", at.micros())?,
+                None => writeln!(out, "{task},{},NA", at.micros())?,
+            }
+        }
+        out.flush()
+    }
+
     /// 逐次输出帧和探测的实际估计决定。两端分别取跨度，不相减两端时钟。
     pub fn write_measures(&self, mut out: impl Write) -> io::Result<()> {
         fn span(first: Option<Time>, last: Option<Time>) -> String {

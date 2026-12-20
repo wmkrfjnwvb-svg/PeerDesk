@@ -63,6 +63,10 @@ pub(super) fn capture(
             table(out, "opportunities.csv", |file| {
                 log.write_opportunities(file)
             })?;
+            if w.scenario.office30 {
+                table(out, "clock.csv", |file| log.write_clock(file))?;
+                table(out, "clock_done.csv", |file| log.write_clock_done(file))?;
+            }
             table(out, "arrivals.csv", |file| log.write_arrivals(file))?;
             table(out, "feedback.csv", |file| {
                 log.receipts.write_feedback(file)

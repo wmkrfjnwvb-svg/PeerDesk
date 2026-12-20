@@ -9,6 +9,7 @@
 
 pub mod admission;
 pub mod office;
+pub mod timeline;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
 use crate::video::RefineStatus;
@@ -1909,12 +1910,16 @@ impl MediaSender {
         encoding: bool,
         pacer_busy: bool,
     ) -> Opportunity {
-        let due = if !changed && demand.changed && self.service_period(now) != 0 {
+        let due = self.capture_due(now, demand, changed);
+        self.request_at(now, demand.wanted(), encoding, pacer_busy, due)
+    }
+
+    fn capture_due(&self, now: Time, demand: Demand, changed: bool) -> bool {
+        if !changed && demand.changed && self.service_period(now) != 0 {
             self.probe_allows_media() && now >= self.clock_window(now).1
         } else {
             self.due(now)
-        };
-        self.request_at(now, demand.wanted(), encoding, pacer_busy, due)
+        }
     }
 
     fn request_at(
