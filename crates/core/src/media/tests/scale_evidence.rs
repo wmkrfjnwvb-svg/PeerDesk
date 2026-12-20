@@ -547,3 +547,106 @@ fn bitmap_after_the_last_original_can_settle_without_promoting_scale() {
     ack_after_paced_key(&mut tx, Some(&report), Time(411_000), 0);
     assert_eq!(tx.scale.permille(), START_PERMILLE);
 }
+
+#[test]
+fn motion_run_requires_three_fresh_complete_receipts_on_one_path() {
+    for case in [
+        "clear",
+        "path",
+        "loss",
+        "queue",
+        "profile_high",
+        "hole",
+        "cumulative",
+        "still",
+        "legacy",
+        "late_enable",
+        "last_slow",
+    ] {
+        let mut tx = paced_start();
+        if !matches!(case, "legacy" | "late_enable") {
+            assert!(tx.enable_office_motion());
+        }
+        if case == "last_slow" {
+            tx.scale
+                .on_keyframe(START_PERMILLE, 7_200, (640, 360), None);
+            tx.scale.on_key_delivered(350_000, 30_000);
+        }
+        tx.scale.note_key_loss();
+        let mut seq = 100;
+        for id in 2..=4u32 {
+            let at = Time(300_000 + u64::from(id - 2) * 100_000);
+            if id != 3 || case != "still" {
+                tx.screen_changed(at);
+            }
+            let job = tx.start_frame(at, 30_000);
+            assert_eq!((job.frame_id, job.scale_permille), (id, START_PERMILLE));
+            let payload = match (case, id) {
+                ("last_slow", 4) => 7_200,
+                ("last_slow", _) => 19_000,
+                _ => 42_000,
+            };
+            let frame = closed_service_payload(payload, false, 30);
+            let out = tx.finish_frame(at, &job, Some(frame), false).unwrap();
+            if id == 2 && case == "late_enable" {
+                assert!(tx.enable_office_motion());
+            }
+            let mut report = ArrivalReport {
+                base_seq: seq,
+                arrivals: vec![],
+            };
+            for (i, p) in (0u64..).zip(&out) {
+                tx.on_packet_sent(at.plus(i * 500), seq, p);
+                report.arrivals.push(Some(at.plus(30_000 + i * 500)));
+                seq += 1;
+            }
+            // 推迟中间帧的边界，最后一份累计位图虽能结算两帧，却只有一次新回报。
+            let floor = if id == 3 && case == "cumulative" {
+                2
+            } else {
+                id
+            };
+            let ack = Feedback {
+                floor,
+                delivered: (1 << floor) - 1,
+                queue_delay_us: 10_000,
+                ..Feedback::default()
+            };
+            if id == 3 && case == "hole" {
+                report.arrivals[1] = None;
+            }
+            let body = encode_feedback_v2(&ack, &[], Some(&report));
+            // 前两张各 19KB，最后一张 7.2KB。三帧均速足够，末帧仅 288kbps。
+            let wait = if case == "last_slow" && id == 4 {
+                200_000
+            } else {
+                70_000
+            };
+            tx.on_feedback_datagram(at.plus(wait), &body).unwrap();
+            let restored = id == 4 && case == "clear";
+            assert_eq!(
+                tx.scale.permille() == FULL_PERMILLE,
+                restored,
+                "{case} {id}"
+            );
+            assert_eq!(tx.frame_demand(false).refresh.restore, restored);
+            if id == 2 {
+                // 两次有效签收之间的压力不能被下一份干净回报抹去，重复 ACK 也不凑数。
+                let between = Feedback {
+                    loss_permille: u16::from(case == "loss"),
+                    queue_delay_us: match case {
+                        "queue" => 33_333,
+                        "profile_high" => tx.profile().high_delay_us,
+                        _ => 0,
+                    },
+                    ..ack
+                };
+                let old = encode_feedback_v2(&between, &[], None);
+                tx.on_feedback_datagram(at.plus(80_000), &old).unwrap();
+                if case == "path" {
+                    tx.delivery_path_changed(at.plus(90_000));
+                }
+            }
+        }
+    }
+}

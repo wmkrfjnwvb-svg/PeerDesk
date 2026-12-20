@@ -1576,9 +1576,13 @@ impl MediaSender {
     /// 真实会话与虚拟时钟显式选择同一策略。内置软件编码器也使用同一开编入口。
     #[must_use]
     pub fn enable_office_motion(&mut self) -> bool {
-        self.office_motion = self.codec == Codec::H264
+        let enabled = self.codec == Codec::H264
             && self.cfg.policy == ContentPolicy::OFFICE
             && matches!(self.cfg.fps, 30 | 60);
+        if enabled && !self.office_motion {
+            self.capacity.begin_office(self.last_frame);
+        }
+        self.office_motion = enabled;
         self.network.set_path_control(self.office_motion);
         self.office_motion
     }
@@ -3030,6 +3034,9 @@ impl MediaSender {
         settled: impl FnMut(Settlement),
     ) {
         if self.encoder.is_none() || self.office_motion {
+            if feedback.queue_delay_us >= self.profile().high_delay_us {
+                self.capacity.interrupt_motion(now);
+            }
             self.capacity
                 .network(now, feedback.queue_delay_us, feedback.loss_permille);
         }
@@ -3215,6 +3222,29 @@ impl MediaSender {
             self.refresh.restore = true;
             self.event(format!(
                 "编码分辨率升回原尺寸：后继帧 {id} 的原片完整交付，用时 {elapsed} µs"
+            ));
+            return;
+        }
+        if !self.office_motion || !frame.motion || elapsed == 0 || elapsed > self.cfg.deadline_us {
+            return;
+        }
+        let Some(run) = self
+            .capacity
+            .motion_receipt(id, frame.published, frame.bytes)
+        else {
+            return;
+        };
+        let span = now.since(run.first);
+        // 末帧的实际交付速度也必须足够，不能用前两帧掩盖突发降速。
+        let latest = frame.bytes.saturating_mul(8_000_000) / elapsed;
+        if self.network.complete_delivery(id, run.first)
+            && self
+                .scale
+                .restore_from_motion(now, rate.min(latest), run.smallest, run.total, span)
+        {
+            self.refresh.restore = true;
+            self.event(format!(
+                "编码分辨率升回原尺寸：截至 {id} 连续三张运动帧原片送达，共 {} 字节，用时 {span} µs", run.total
             ));
         }
     }

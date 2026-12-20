@@ -52,6 +52,20 @@ struct Burst {
     last_clean: Option<Time>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Receipt {
+    id: u32,
+    published: Time,
+    bytes: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct MotionWindow {
+    pub first: Time,
+    pub smallest: u64,
+    pub total: u64,
+}
+
 /// Independent local, network and remote observations used by the office preview.
 /// A missing sample must never be interpreted as a fast device.
 #[derive(Default, Debug)]
@@ -69,6 +83,8 @@ pub struct Capacity {
     local: Option<((u16, u16), bool)>,
     last_clean: Option<Time>,
     last_loss: Option<Time>,
+    interrupted: Option<Time>,
+    receipts: [Option<Receipt>; 2],
     burst: Option<Burst>,
     recovered: Option<Time>,
     path_floor: u32,
@@ -104,6 +120,12 @@ impl Capacity {
             .then(|| longest.max(now.since(last)))
     }
 
+    /// 只采信本次办公会话已启用之后发布的变化，保留采集与编解码观测。
+    pub(super) fn begin_office(&mut self, last_frame: u32) {
+        self.path_floor = last_frame;
+        self.receipts = [None; 2];
+    }
+
     pub(super) fn path_changed(&mut self, last_frame: u32) {
         *self = Self {
             path_floor: last_frame,
@@ -131,7 +153,52 @@ impl Capacity {
             .then_some(observation.bps)
     }
 
+    // 仅记录新结算且原片完整的运动帧。旧回报、切路和中间缺帧不能拼成一个窗口。
+    pub(super) fn motion_receipt(
+        &mut self,
+        id: u32,
+        published: Time,
+        bytes: u64,
+    ) -> Option<MotionWindow> {
+        if id <= self.path_floor || self.interrupted.is_some_and(|at| at >= published) {
+            return None;
+        }
+        let (a, b) = (self.receipts[0], self.receipts[1]);
+        if b.is_some_and(|last| id <= last.id) {
+            return None;
+        }
+        self.receipts = [
+            b,
+            Some(Receipt {
+                id,
+                published,
+                bytes,
+            }),
+        ];
+        let (a, b) = (a?, b?);
+        if a.id.checked_add(1) != Some(b.id)
+            || b.id.checked_add(1) != Some(id)
+            || a.published >= b.published
+            || b.published >= published
+        {
+            return None;
+        }
+        Some(MotionWindow {
+            first: a.published,
+            smallest: a.bytes.min(b.bytes).min(bytes),
+            total: a.bytes.checked_add(b.bytes)?.checked_add(bytes)?,
+        })
+    }
+
+    pub(super) fn interrupt_motion(&mut self, now: Time) {
+        self.interrupted = Some(now);
+        self.receipts = [None; 2];
+    }
+
     pub fn network(&mut self, now: Time, queue_us: u32, loss_permille: u16) {
+        if loss_permille != 0 || u64::from(queue_us) >= PERIOD_US {
+            self.interrupt_motion(now);
+        }
         if loss_permille != 0 {
             self.last_loss = Some(now);
             self.burst = None;
@@ -387,6 +454,36 @@ mod tests {
             c.take_change_gap(last.plus(216_000), Some(last.plus(200_000))),
             Some(200_000)
         );
+    }
+
+    #[test]
+    fn motion_run_is_consecutive_distinct_and_local_to_one_path() {
+        let mut c = Capacity::default();
+        let add = |c: &mut Capacity, id| {
+            c.motion_receipt(id, Time(u64::from(id) * 100), u64::from(id) * 10)
+        };
+        for id in [1, 2, 2, 4, 3, 5] {
+            assert!(add(&mut c, id).is_none());
+        }
+        let first = add(&mut c, 6).unwrap();
+        assert_eq!(
+            (first.first, first.smallest, first.total),
+            (Time(400), 40, 150)
+        );
+        assert_eq!(add(&mut c, 7).unwrap().total, 180);
+        c.path_changed(8);
+        for id in [7, 8, 9, 10] {
+            assert!(add(&mut c, id).is_none());
+        }
+        c.network(Time(1050), 0, 1);
+        for id in [11, 12] {
+            assert!(add(&mut c, id).is_none());
+        }
+        c.network(Time(1300), u32::try_from(PERIOD_US).unwrap(), 0);
+        for id in [13, 14, 15] {
+            assert!(add(&mut c, id).is_none());
+        }
+        assert_eq!(add(&mut c, 16).unwrap().first, Time(1400));
     }
 
     #[test]

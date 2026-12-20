@@ -226,6 +226,41 @@ impl ScalePolicy {
         self.permille
     }
 
+    /// 所有计入的运动帧均不得小于已签收的小图关键帧。总量覆盖预计原尺寸载荷，
+    /// 按第一帧发布至最后一帧确认的总时间收费，包含排队、帧间空闲和回程。
+    pub(crate) fn restore_from_motion(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        smallest: u64,
+        total: u64,
+        elapsed_us: u64,
+    ) -> bool {
+        let Some((_, key, _)) = self.last_key else {
+            return false;
+        };
+        if self.held
+            || key == 0
+            || smallest < key
+            || elapsed_us == 0
+            || elapsed_us > UP_WITHIN_US
+            || self.full_transfer_us(rate_bps, false).is_none()
+        {
+            return false;
+        }
+        let full = key.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000;
+        let delivered = total.saturating_mul(8_000_000) / elapsed_us;
+        if total < full
+            || full.saturating_mul(8_000_000) > rate_bps.saturating_mul(UP_WITHIN_US)
+            || !self.affords_full(rate_bps.min(delivered), true)
+        {
+            return false;
+        }
+        self.permille = FULL_PERMILLE;
+        self.since = Some(now);
+        true
+    }
+
     /// 后继原件全部签收后核对原尺寸预算。首图被节奏限速时可以按比例推算。
     /// 若首图确实遇到瓶颈，只有实发体积已覆盖整张原尺寸关键帧的办公运动帧
     /// 才能提供新的交付证据。两者都不改写容量、历史测量和主动降档保护。
@@ -250,13 +285,12 @@ impl ScalePolicy {
         if full_bytes.saturating_mul(8_000_000) > rate_bps.saturating_mul(UP_WITHIN_US) {
             return false;
         }
-        // 已完整交付相当于原尺寸首图的数据量。连同排队、往返和等回报，
-        // 交付下界也须满足像素门槛，不能只靠瞬时容量高或旧首帧异常。
-        let measured = motion_bps.is_some_and(|service| {
-            let delivered = bytes.saturating_mul(8_000_000) / elapsed_us;
-            let available = rate_bps.min(service).min(delivered);
-            bytes >= full_bytes && elapsed_us <= UP_WITHIN_US && self.affords_full(available, true)
-        });
+        if motion_bps.is_some_and(|service| {
+            self.affords_full(service, true)
+                && self.restore_from_motion(now, rate_bps, bytes, bytes, elapsed_us)
+        }) {
+            return true;
+        }
         let paced = !self.loss_during_key
             && !self.link_limited
             && key_bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64) >= KEY_MEASURE_MIN_PACKETS
@@ -266,7 +300,7 @@ impl ScalePolicy {
             && self.affords_full(rate_bps, false)
             && predicted_us > UP_WITHIN_US
             && elapsed_us.saturating_mul(UP_KEY_GROWTH_PERMILLE) <= UP_WITHIN_US * 1000;
-        if !measured && !paced {
+        if !paced {
             return false;
         }
         self.permille = FULL_PERMILLE;
@@ -547,6 +581,29 @@ mod tests {
         q.on_keyframe(START_PERMILLE, 14_491, (1440, 900), Some(5_000_000));
         q.on_key_delivered(140_000, 30_000);
         assert_eq!(q.decide(Time(700_000), 21_000_000, false), START_PERMILLE);
+    }
+
+    #[test]
+    fn motion_run_requires_current_pixels_full_volume_and_service_time() {
+        let mut p = ScalePolicy::new();
+        p.on_keyframe(START_PERMILLE, 7_200, (640, 360), Some(1_750_000));
+        let at = Time(2_000_000);
+        let cost = |p: &mut ScalePolicy, bps, min, bytes, elapsed| {
+            p.restore_from_motion(at, bps, min, bytes, elapsed)
+        };
+        assert!(!cost(&mut p, 599_040, 7_200, 48_672, 650_000));
+        p.on_key_delivered(1_010_000, 100_000);
+        p.held = true;
+        assert!(!cost(&mut p, 599_040, 7_200, 48_672, 650_000));
+        p.held = false;
+        assert!(!cost(&mut p, 599_040, 7_199, 48_672, 650_000));
+        assert!(!cost(&mut p, 599_040, 7_200, 21_599, 100_000));
+        assert!(!cost(&mut p, 599_040, 7_200, 48_671, 650_000));
+        assert!(!cost(&mut p, 599_039, 7_200, 48_672, 650_000));
+        assert!(!cost(&mut p, 599_040, 7_200, 48_673, 650_001));
+        assert!(!cost(&mut p, 599_040, 7_200, 48_672, 0));
+        assert!(cost(&mut p, 599_040, 7_200, 48_672, 650_000));
+        assert_eq!(p.permille(), FULL_PERMILLE);
     }
 
     #[test]
