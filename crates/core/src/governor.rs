@@ -69,6 +69,8 @@ pub struct FpsGovernor {
     /// 本次任务采用的服务周期下限和上一次承诺的绝对时刻。没有独立的慢端或 25 档时钟。
     service_us: u64,
     phase: Option<(u64, Time)>,
+    /// 只在重建相位时用源时刻。CPU 计费和最小开编间隔仍按实际起点。
+    source_at: Option<Time>,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -99,6 +101,7 @@ impl FpsGovernor {
             last_frame: None,
             service_us: 0,
             phase: None,
+            source_at: None,
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -180,15 +183,29 @@ impl FpsGovernor {
     pub const fn on_start_with_service(&mut self, now: Time, service_us: u64) {
         self.frame_start = Some(now);
         self.service_us = service_us;
+        self.source_at = None;
+    }
+
+    pub(crate) fn on_capture_start(&mut self, now: Time, service_us: u64, latest: Option<Time>) {
+        self.on_start_with_service(now, service_us);
+        self.source_at = latest.filter(|&at| {
+            service_us == OFFICE_PERIOD_US && at <= now && now.since(at) < OFFICE_PERIOD_US
+        });
     }
 
     /// 只在同档连续工作时保留相位。长停顿或换档以实际开编为原点，不补欠帧。
     fn advance(&mut self, start: Time, previous: Option<Time>) {
+        let source = self.source_at.take();
         if self.service_us == 0 && !self.measured_step() {
             self.phase = None;
             return;
         }
         let period = self.period_us(self.service_us);
+        // 网络阻塞解除后，以本次编入的最新变化重建相位。否则一次 14 ms 的
+        // 晚开编会永久落后 14 ms。window 仍按真实起点强制最短间隔。
+        let origin = source
+            .filter(|_| period == OFFICE_PERIOD_US)
+            .unwrap_or(start);
         let base = self
             .phase
             .filter(|(p, t)| {
@@ -196,7 +213,7 @@ impl FpsGovernor {
                     && previous.is_some_and(|last| start.since(last) < period + period / 2)
                     && t.micros().abs_diff(start.micros()) < period / 2
             })
-            .map_or(start, |(_, t)| t);
+            .map_or(origin, |(_, t)| t);
         self.phase = Some((period, base.plus(period)));
     }
 
@@ -470,6 +487,38 @@ mod tests {
         }
         g.fit_fps = 30;
         assert_eq!(g.window(Some(Time(490_000)), 33_333).1, Time(523_333));
+    }
+
+    #[test]
+    fn a_late_release_rejoins_the_source_clock_without_an_extra_start() {
+        let mut g = FpsGovernor::new(30);
+        let mut start = Time(280_574);
+        // 30 Hz 输入的第 9 拍在 266664，开编晚了 13910 微秒。
+        for n in 8..100 {
+            let capture = Time(n * OFFICE_PERIOD_US);
+            assert!(start >= capture);
+            g.on_capture_start(start, OFFICE_PERIOD_US, Some(capture));
+            g.on_frame(start.plus(7_000), 7_000, false, 700, 1_000, None);
+            let (open, next) = g.window(Some(start), OFFICE_PERIOD_US);
+            assert!(open.since(start) >= 30_000);
+            let source = capture.plus(OFFICE_PERIOD_US);
+            start = if source >= open { source } else { next };
+            if n >= 12 {
+                assert_eq!(start, source);
+                assert_eq!(next, source);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_or_stale_capture_cannot_set_the_motion_phase() {
+        for (service, age) in [(40_000, 5_000), (33_333, 33_333), (67_000, 20_000)] {
+            let mut g = FpsGovernor::new(30);
+            let start = Time(80_000);
+            g.on_capture_start(start, service, Some(Time(80_000 - age)));
+            g.on_frame(start.plus(7_000), 7_000, false, 700, 1_000, None);
+            assert_eq!(g.window(Some(start), service).1, start.plus(service));
+        }
     }
 
     #[test]

@@ -2135,7 +2135,9 @@ impl MediaSender {
     ) -> Result<Vec<Outgoing>, Error> {
         let start = start.into();
         let now = start.at;
-        if changed {
+        // 已经登记过的待编变化可能在网络队列里等了一段时间。同步编码入口
+        // 不能再把释放时刻记成新采集，单次调用的来源仍在这里登记。
+        if changed && (!self.office_motion || self.input_since.is_none()) {
             self.screen_changed(now);
         }
         let job = self.start_frame(start, rtt_us);
@@ -2162,8 +2164,9 @@ impl MediaSender {
         if self.office_motion && self.capacity.source_paused() {
             self.governor.interrupt_load();
         }
+        let latest = self.input_since.and_then(|_| self.capacity.latest_motion());
         self.governor
-            .on_start_with_service(now, self.service_period(now));
+            .on_capture_start(now, self.service_period(now), latest);
         self.expire_unacked(now);
         // 只给还没有定论的帧留着重传（接收端可能还在收）；已确认、已判丢的不再重传，由接收端的
         // 重传请求和“不再接受的帧号”决定什么时候停。不按“编出来多久”判断：节奏器要把一个大关键帧
@@ -3866,6 +3869,40 @@ mod tests {
         });
         tx.record_idle_sample(Time(4_020_000), 91, 1_000_000);
         assert!(tx.refresh.restore);
+    }
+
+    #[test]
+    fn office_inline_and_split_encoding_rejoin_the_same_capture_after_a_block() {
+        for fps in [30, 60] {
+            let config = SenderConfig { fps, ..cfg() };
+            let mut inline = MediaSender::new(config, Box::new(FakeEncoder::default()));
+            let mut split = MediaSender::detached(config, Codec::H264);
+            let mut encoder = FakeEncoder::default();
+            let screen = Screen::new(64, 64, 9);
+            for sender in [&mut inline, &mut split] {
+                assert!(sender.enable_office_motion());
+                sender.screen_changed(Time(199_998));
+                sender
+                    .capacity
+                    .take_change_gap(Time(199_998), Some(Time(199_998)));
+                sender.screen_changed(Time(233_331));
+                sender.screen_changed(Time(266_664));
+            }
+            let start = Time(280_574);
+            inline.on_frame(start, &screen, true, 50_000).unwrap();
+            let job = split.start_frame(start, 50_000);
+            let encoded = encoder
+                .encode(job.frame_id, &screen, true, job.budget)
+                .unwrap();
+            split.finish_frame(start, &job, encoded, false).unwrap();
+            for sender in [&inline, &split] {
+                assert_eq!(sender.capacity.latest_motion(), Some(Time(266_664)));
+                assert_eq!(
+                    sender.governor.window(Some(start), office::PERIOD_US).1,
+                    Time(310_574)
+                );
+            }
+        }
     }
 
     #[test]

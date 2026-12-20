@@ -87,6 +87,10 @@ impl Capacity {
         self.longest_gap_us = Some(self.longest_gap_us.unwrap_or_default().max(gap));
     }
 
+    pub(super) fn latest_motion(&self) -> Option<Time> {
+        self.last_change.filter(|_| !self.source_paused())
+    }
+
     pub(super) fn source_paused(&self) -> bool {
         self.longest_gap_us.is_some_and(|gap| gap > 2 * PERIOD_US)
     }
