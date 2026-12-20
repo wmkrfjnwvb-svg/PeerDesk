@@ -5,7 +5,7 @@ use crate::governor::{FpsGovernor, DOWN_AFTER, QP_QUALITY_SPENT, UP_AFTER_US};
 use crate::Time;
 
 const FRESH_US: u64 = 200_000;
-pub(super) const PERIOD_US: u64 = 33_333;
+pub(super) const PERIOD_US: u64 = crate::governor::OFFICE_PERIOD_US;
 pub(super) const NORMAL_US: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Default)]

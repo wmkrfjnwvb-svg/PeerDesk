@@ -60,6 +60,7 @@ impl PendingReference {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceBudget {
+    office_motion: bool,
     pub(super) link_bps: u64,
     pub(super) queue_us: u64,
     pub(super) reserved_bytes: u64,
@@ -89,6 +90,12 @@ struct PacketCost {
 }
 
 impl ServiceBudget {
+    /// 发送端已显式启用办公运动策略，不能仅凭帧率或默认策略推断。
+    #[must_use]
+    pub const fn office_motion(self) -> bool {
+        self.office_motion
+    }
+
     #[must_use]
     pub const fn pending(self) -> PendingReference {
         self.pending
@@ -268,6 +275,7 @@ impl MediaSender {
         }
         let (pending, sample) = self.queue_evidence();
         Some(ServiceBudget {
+            office_motion: self.office_motion,
             link_bps: plan.inputs.link_bps,
             queue_us: plan.inputs.queue_delay_us(),
             reserved_bytes: start.reserved_bytes,

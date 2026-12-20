@@ -1356,7 +1356,7 @@ impl Accepted {
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
-                    let opportunity = media.request_frame(link.now(), demand.wanted(), false, pacer_busy);
+                    let opportunity = media.request_capture(link.now(), demand, changed, false, pacer_busy);
                     let decision = opportunity.decision();
                     if pending_change && decision != Decision::Start {
                         stages.blocked(captured_at, decision);

@@ -78,6 +78,30 @@ impl MediaSender {
         true
     }
 
+    // 仅在缺少近期双端测量时给正常运动帧留出测量跨度。保持探测、
+    // 丢包恢复和已有降速/提速判决的出队时序。
+    fn needs_measurement(&self, now: super::Time, pacer: &Pacer) -> bool {
+        self.office_motion
+            && self.reports
+            && self.start_probe.is_none()
+            && !self.network.at_capacity_ceiling()
+            && !pacer.restarting_media(now)
+            && pacer.starting_frame().is_some_and(|frame| {
+                self.recent
+                    .iter()
+                    .rev()
+                    .any(|k| k.frame == frame && k.motion)
+            })
+            && self.network.observation_age(now) <= self.cfg.deadline_us
+            && self
+                .last_observation()
+                .is_some_and(|o| o.feedback.loss_permille == 0)
+            && !self
+                .network
+                .frame_observation()
+                .is_some_and(|s| s.kind.independent() && s.valid_at(now, self.cfg.deadline_us))
+    }
+
     /// 回报之后或队列在等待期间，帧可能已经结算。先撤销，再回填令牌和派发。
     pub fn dispatch_ready(
         &mut self,
@@ -111,6 +135,7 @@ impl MediaSender {
             Some(OfficePace::Burst { frame, normal, .. }) => {
                 pacer.advance_original(now, frame, normal, bps)
             }
+            None if self.needs_measurement(now, pacer) => pacer.dispatch_measurement(now, bps),
             _ => pacer.dispatch(now, bps),
         };
         if self.office_motion && self.reports && !batch.packets.is_empty() {

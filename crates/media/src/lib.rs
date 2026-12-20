@@ -2183,6 +2183,10 @@ impl H264Encoder {
                 | peerdesk_core::media::PendingReference::Drained => qp::Queue::Unknown,
             },
             Some(s) if kind == qp::Kind::Refine && s.partial_sample() => qp::Queue::Recovering,
+            Some(s) if kind == qp::Kind::Change => qp::Queue::low_change(
+                s.office_motion(),
+                s.pending() == peerdesk_core::media::PendingReference::Partial,
+            ),
             Some(_) => qp::Queue::Below,
             None => qp::Queue::Unknown,
         };

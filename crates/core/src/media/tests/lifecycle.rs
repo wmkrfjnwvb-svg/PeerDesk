@@ -53,6 +53,78 @@ fn older_attempt_can_prove_receipt_but_its_negative_report_never_proves_loss_of_
 }
 
 #[test]
+fn office_repairs_follow_packet_evidence_not_an_uncovered_suffix() {
+    for (arrived, progress, expected) in [(true, 1, 0), (false, 1, 2), (true, 2, 1)] {
+        let mut tx = awaiting_receipt();
+        assert!(tx.enable_office_motion());
+        let requests = [(1, PROGRESS | progress), (1, 0), (1, 1)];
+        let first = packet_report(1, arrived, &requests);
+        let batch = tx.on_feedback_datagram(Time(70_000), &first).unwrap();
+        assert_eq!(batch.len(), expected);
+        assert!(tx.key_pending());
+        if expected == 0 {
+            // 无新签收，重复进度不能续等，哪怕同一片仍在报告前沿外。
+            let stalled = encode_feedback_v2(&Feedback::default(), &requests, None);
+            let retry = tx.on_feedback_datagram(Time(90_000), &stalled).unwrap();
+            assert_eq!(retry.len(), 1);
+            assert_eq!(retry[0].fragment, Some((1, 1)));
+        }
+    }
+}
+
+#[test]
+fn office_progress_requires_a_clean_report_and_cannot_hide_a_lost_tail() {
+    for (loss, gap) in [(1, false), (0, true), (0, false)] {
+        let mut tx = awaiting_receipt();
+        assert!(tx.enable_office_motion());
+        let report = |seq: u32| {
+            encode_feedback_v2(
+                &Feedback {
+                    loss_permille: loss,
+                    ..Feedback::default()
+                },
+                &[(1, PROGRESS | u16::try_from(seq).unwrap()), (1, 3)],
+                Some(&ArrivalReport {
+                    base_seq: seq - u32::from(gap),
+                    arrivals: if gap {
+                        vec![None, Some(Time(10_000))]
+                    } else {
+                        vec![Some(Time(u64::from(seq) * 10_000))]
+                    },
+                }),
+            )
+        };
+        let batch = tx.on_feedback_datagram(Time(70_000), &report(1)).unwrap();
+        if loss != 0 || gap {
+            assert_eq!(batch.len(), 1);
+        } else {
+            assert!(batch.is_empty());
+            assert!(tx
+                .on_feedback_datagram(Time(90_000), &report(2))
+                .unwrap()
+                .is_empty());
+            let stalled =
+                encode_feedback_v2(&Feedback::default(), &[(1, PROGRESS | 2), (1, 3)], None);
+            let retry = tx.on_feedback_datagram(Time(110_000), &stalled).unwrap();
+            assert_eq!(retry.len(), 1);
+            assert_eq!(retry[0].fragment, Some((1, 3)));
+        }
+    }
+}
+
+#[test]
+fn office_prefix_cannot_consume_the_last_repair_opportunity() {
+    let mut tx = awaiting_receipt();
+    assert!(tx.enable_office_motion());
+    let first = packet_report(1, true, &[(1, PROGRESS | 1), (1, 1)]);
+    let retry = tx
+        .on_feedback_datagram(Time(tx.cfg.deadline_us - 1), &first)
+        .unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].fragment, Some((1, 1)));
+}
+
+#[test]
 fn known_receipt_rejects_stale_requests_before_charging_or_extending_wait() {
     let mut tx = awaiting_receipt();
     let first = packet_report(1, true, &[(1, 0), (1, 1)]);

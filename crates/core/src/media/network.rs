@@ -159,8 +159,12 @@ impl Network {
         self.trains.begin(count);
     }
 
+    pub(super) fn at_capacity_ceiling(&self) -> bool {
+        self.estimator.at_capacity_ceiling()
+    }
+
     pub fn headroom(&self, now: Time, frame: u32, deadline_us: u64) -> Option<Sample> {
-        if !self.estimator.at_capacity_ceiling() {
+        if !self.at_capacity_ceiling() {
             return None;
         }
         self.trains.recent(now, frame, deadline_us)

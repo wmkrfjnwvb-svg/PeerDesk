@@ -30,6 +30,7 @@ pub enum OutputQuality {
     },
 }
 const OFFICE_STEP: u32 = 25;
+pub(crate) const OFFICE_PERIOD_US: u64 = 1_000_000 / 30;
 
 /// 连续装得下多久（微秒）才升一档。按时间而不是帧数：远程桌面多数时候画面不动、每秒只有几帧，
 /// 按帧数（原来 45 帧）要十几秒才升一档，降到 5 帧后几分钟都升不回来。
@@ -146,13 +147,20 @@ impl FpsGovernor {
             period.div_ceil(10)
         };
         // 60Hz 采集的 25 档可以使用两拍或三拍。设备限制不能靠相位补偿绕开。
-        let floor = if self.measured_step() && service_us <= 33_333 {
+        let floor = if self.measured_step() && service_us <= OFFICE_PERIOD_US {
             30_000
         } else {
             period.saturating_sub(tolerance)
         };
-        let open = Time(target.micros().saturating_sub(tolerance)).max(start.plus(floor));
-        (open, target.max(open))
+        let target = target.max(start.plus(floor));
+        // 慢端的服务周期来自实测。反复提前接受采集，随后又因队列变化重置相位，
+        // 会让发送持续跑在解码前面。保留绝对时钟吸收偶发的晚唤醒。
+        let open = if service_us > OFFICE_PERIOD_US && service_us == period {
+            target
+        } else {
+            Time(target.micros().saturating_sub(tolerance)).max(start.plus(floor))
+        };
+        (open, target)
     }
 
     fn measured_step(&self) -> bool {
@@ -462,6 +470,40 @@ mod tests {
         }
         g.fit_fps = 30;
         assert_eq!(g.window(Some(Time(490_000)), 33_333).1, Time(523_333));
+    }
+
+    #[test]
+    fn slow_service_does_not_borrow_the_next_capture_window() {
+        let mut g = FpsGovernor::new(60);
+        let mut start = Time::ZERO;
+        // 60 Hz 的第四拍略早于服务结束。回报每次略变，不能依赖同周期相位纠偏。
+        for service in [67_000, 67_001].into_iter().cycle().take(120) {
+            g.on_start_with_service(start, service);
+            g.on_frame(start.plus(1_000), 1_000, true, 99, 100, None);
+            let (open, wake) = g.window(Some(start), service);
+            assert!(open > start.plus(4 * 16_666));
+            assert_eq!((open, wake), (start.plus(service), start.plus(service)));
+            start = wake;
+        }
+        // 设备恢复后，普通源事件重新可以提前到达。
+        let last = g.last_frame.unwrap();
+        assert_eq!(
+            g.window(Some(last), OFFICE_PERIOD_US),
+            (last.plus(30_000), last.plus(OFFICE_PERIOD_US))
+        );
+    }
+
+    #[test]
+    fn slow_service_keeps_phase_after_a_late_wake() {
+        let mut g = FpsGovernor::new(60);
+        for (start, next) in [(0, 40_000), (42_000, 80_000), (300_000, 340_000)] {
+            g.on_start_with_service(Time(start), 40_000);
+            g.on_frame(Time(start + 1_000), 1_000, true, 99, 100, None);
+            assert_eq!(
+                g.window(Some(Time(start)), 40_000),
+                (Time(next), Time(next))
+            );
+        }
     }
 
     #[test]

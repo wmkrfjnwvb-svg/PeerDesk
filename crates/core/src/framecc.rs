@@ -74,7 +74,7 @@ const JITTER_TIMES: u64 = 3;
 /// 估计一下掉到几分之一（仿真蜂窝链路第 0.8 秒从 3.4 Mbps 掉到 0.7 Mbps）。
 const JITTER_GAIN_DIV: u64 = 16;
 /// 节奏器发一批的间隔（微秒）：发送跨度短于它就是在一批里发完的，量不出来。
-const PACER_TICK_US: u64 = 2_000;
+pub(crate) const PACER_TICK_US: u64 = 2_000;
 /// 容量样本的平滑权重（‰）。
 const SMOOTH_PERMILLE: u64 = 300;
 /// 容量样本低于估计的这个比例（‰），连着 JUMP_AFTER 次，直接降到样本（链路真的变窄了，不慢慢跟）。

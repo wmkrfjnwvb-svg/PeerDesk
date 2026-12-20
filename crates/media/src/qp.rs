@@ -205,8 +205,20 @@ pub(crate) enum Queue {
     Unknown,
     Unreported,
     Below,
+    /// 已启用办公运动策略，且没有正在重组的更早参考帧。
+    OfficeBelow,
     Recovering,
     Full(Pressure),
+}
+
+impl Queue {
+    pub(crate) fn low_change(office_motion: bool, partial: bool) -> Self {
+        if office_motion && !partial {
+            Self::OfficeBelow
+        } else {
+            Self::Below
+        }
+    }
 }
 
 /// 旧校验只影响上一帧变化后的调粗。连续细化只问同样的发送成本是否付得起。
@@ -244,6 +256,7 @@ enum Previous {
         bytes: u64,
         qp: u8,
         first_target: Option<u64>,
+        spare: u64,
     },
     Refine,
     QueuedRefine {
@@ -387,7 +400,11 @@ impl QpControl {
             // 更早的参考仍在组帧。低排队样本可放行单步，但还不能证明最近的单步已经送完。
             Queue::Recovering if limited => budget,
             Queue::Unreported => extra,
-            Queue::Unknown | Queue::Below | Queue::Recovering | Queue::Full(_) => 0,
+            Queue::Unknown
+            | Queue::Below
+            | Queue::OfficeBelow
+            | Queue::Recovering
+            | Queue::Full(_) => 0,
         };
         budget.saturating_sub(charge)
     }
@@ -397,7 +414,13 @@ impl QpControl {
             (Kind::Change, queue) => Previous::Change {
                 bytes,
                 qp,
-                first_target: (queue == Queue::Below
+                // 只留上一个低排队变化帧的实付差额，不跨帧累积。
+                spare: if queue == Queue::OfficeBelow && self.cap.is_some() {
+                    budget.target.saturating_sub(bytes)
+                } else {
+                    0
+                },
+                first_target: (matches!(queue, Queue::Below | Queue::OfficeBelow)
                     && matches!(
                         self.previous,
                         Previous::Refine | Previous::QueuedRefine { .. }
@@ -662,6 +685,14 @@ impl QpControl {
         u8::try_from(q.clamp(i32::from(MIN_QP), i32::from(self.max_qp))).unwrap_or(self.max_qp)
     }
 
+    // 变化的这块区域整个换成新内容（不能靠运动补偿）时，QP 为 q 估计多大
+    fn renewed(&self, pixels: u64, area: u64, q: u8) -> u64 {
+        self.key_bytes(pixels, q)
+            .saturating_mul(area.min(1000))
+            .saturating_mul(CHANGE_OF_KEY_PERMILLE)
+            / 1_000_000
+    }
+
     fn change_candidate(
         &self,
         Budget {
@@ -674,19 +705,13 @@ impl QpControl {
     ) -> (u8, &'static str) {
         let source;
         let now = self.qp.unwrap_or(BASE_QP);
-        // 变化的这块区域整个换成新内容（不能靠运动补偿）时，QP 为 q 估计多大
-        let renewed = |area: u64, q: u8| {
-            self.key_bytes(pixels, q)
-                .saturating_mul(area.min(1000))
-                .saturating_mul(CHANGE_OF_KEY_PERMILLE)
-                / 1_000_000
-        };
         let q = match self.previous {
             // 上一帧也是在变的增量帧（中间没停过）：按它的实际大小和目标比修正
             Previous::Change {
                 bytes,
                 qp: q,
                 first_target,
+                ..
             } if !self.stopped => {
                 source = "previous";
                 let q = self.adjust_change(bytes, q, first_target, queue, target);
@@ -695,7 +720,7 @@ impl QpControl {
                 // 比按面积估计的小得多（实测窄带上逐帧按面积估计，视频和拖动之后的画面明显更糊）
                 match changed_permille {
                     Some(area) if q < KEY_MIN_QP => q.max(
-                        self.fit(MIN_QP, key_allowed, |x| renewed(area, x))
+                        self.fit(MIN_QP, key_allowed, |x| self.renewed(pixels, area, x))
                             .min(KEY_MIN_QP),
                     ),
                     Some(_) | None => q,
@@ -716,7 +741,7 @@ impl QpControl {
                             MIN_QP
                         },
                         key_allowed,
-                        |x| renewed(area, x),
+                        |x| self.renewed(pixels, area, x),
                     )
                 }
                 None => {
@@ -726,6 +751,52 @@ impl QpControl {
             },
         };
         (q, source)
+    }
+
+    // 持续变化时，每帧剩余的字节可能很多，却始终不够把静止区域补一级。
+    // 只在普通预算一步都补不动时，合用相邻两帧的额度。先按上帧实发量
+    // 折算变化区域的开销，再看静止区域能否降一级，合计仍要装进大帧时限。
+    fn use_change_spare(
+        &self,
+        budget: Budget,
+        candidate: u8,
+        pixels: u64,
+        area: u64,
+        step: &mut Step,
+    ) {
+        let Previous::Change {
+            bytes, qp, spare, ..
+        } = self.previous
+        else {
+            return;
+        };
+        if self.stopped
+            || self.cap.is_none()
+            || budget.queue != Queue::OfficeBelow
+            || spare == 0
+            || candidate >= qp
+            || step.top != qp
+            || step.floor != qp
+        {
+            return;
+        }
+        let Some(more) = step.last_bytes else {
+            return;
+        };
+        let available = budget
+            .target
+            .saturating_add(spare.min(budget.target))
+            .min(budget.key_allowed);
+        let motion = rescale(bytes, qp, qp - 1);
+        // 运动补偿失效时，变化区域整块重编和静止区域补一级也要合计装得下。
+        let renewed = self.renewed(pixels, area, qp - 1);
+        if more <= available.saturating_sub(motion)
+            && more <= budget.key_allowed.saturating_sub(renewed)
+        {
+            step.floor -= 1;
+            step.accepted_bytes = Some(more);
+            step.stop = "change_spare";
+        }
     }
 
     pub(crate) fn choose(
@@ -757,7 +828,12 @@ impl QpControl {
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
-                let floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                let mut floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                if let (Some(_), Some(_), Some(area @ 1..LARGE_CHANGE_PERMILLE)) =
+                    (changed, statics, changed_permille)
+                {
+                    self.use_change_spare(budget, q, pixels, area, &mut floor);
+                }
                 step = Some(floor);
                 q
             }
@@ -850,6 +926,87 @@ mod tests {
     use super::*;
 
     const P720: u64 = 1280 * 720;
+
+    #[test]
+    fn continuous_change_prices_one_static_step_against_two_paid_frames() {
+        // 1080p 滚动的实测预算和编码字节；用两个抽样点模拟变化、静止区域。
+        let pixels = 1920 * 1080;
+        let mut c = QpControl::new(MAX_QP);
+        c.on_frame(Kind::Key, 33_462, 51, pixels, Coded::Unknown);
+        c.set_cap(Some(WIDE_MAX_QP));
+        let previous = Budget {
+            target: 51_703,
+            key_allowed: 151_320,
+            queue: Queue::low_change(true, false),
+        };
+        let next = Budget {
+            target: 52_424,
+            key_allowed: 154_377,
+            queue: Queue::low_change(true, false),
+        };
+        let coded = Coded::Changed(&[true, false], &[145, 855]);
+        c.commit_frame(Kind::Change, 3_976, 21, pixels, coded, previous);
+        let choose = |control: &QpControl, budget, area| {
+            control.choose(
+                Kind::Change,
+                budget,
+                pixels,
+                Some(area),
+                Some(&[true, false]),
+            )
+        };
+        let low = choose(&c, next, 122);
+        assert_eq!((low.candidate, low.qp), (19, 20));
+        let more = low.step.unwrap().accepted_bytes.unwrap();
+        assert!(more > next.target);
+        // 变化区按 24% 换新，单独能发完，连同静止区却会超支。
+        let renewal = c.renewed(pixels, 240, 20);
+        assert!(renewal <= next.key_allowed && renewal + more > next.key_allowed);
+        assert_eq!(choose(&c, next, 240).qp, 21);
+        let cost = more + renewal;
+        let at_limit = |key_allowed| {
+            choose(
+                &c,
+                Budget {
+                    key_allowed,
+                    ..next
+                },
+                240,
+            )
+            .qp
+        };
+        assert_eq!(at_limit(cost - 1), 21);
+        assert_eq!(at_limit(cost), 20);
+        for queue in [
+            Queue::low_change(false, false),
+            Queue::low_change(true, true),
+            Queue::Recovering,
+            Queue::Unreported,
+            Queue::Unknown,
+            Queue::Full(Pressure::Ordinary),
+        ] {
+            assert_eq!(choose(&c, Budget { queue, ..next }, 122).qp, 21);
+        }
+        assert_eq!(
+            choose(&c, next, LARGE_CHANGE_PERMILLE).step.unwrap().floor,
+            21
+        );
+        c.on_still();
+        assert_eq!(choose(&c, next, 122).qp, 21);
+        // 新一帧没有余额，不能再用上上帧的。
+        c.commit_frame(
+            Kind::Change,
+            3_976,
+            21,
+            pixels,
+            coded,
+            Budget {
+                target: 3_976,
+                ..previous
+            },
+        );
+        assert_eq!(choose(&c, next, 122).qp, 21);
+    }
 
     #[test]
     fn keyframes_fit_the_time_limit() {

@@ -751,7 +751,7 @@ impl<'a> Pair<'a> {
         let pacer_busy = self.tx.pacer_busy(allocation, self.pacing);
         let slot = self
             .tx
-            .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
+            .request_capture(now, demand, changed, self.encoding.busy(), pacer_busy);
         diag::event("admission", TraceKey::None, || {
             format!("changed={changed} demand={demand:?} slot={slot:?} queued_bytes={} flight_bytes={} fps={}",self.pacer.queued_bytes(),self.tx.in_flight(),self.tx.fps())
         });

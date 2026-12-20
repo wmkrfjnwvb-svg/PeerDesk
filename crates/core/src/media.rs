@@ -1634,8 +1634,10 @@ impl MediaSender {
         if !self.office_motion || self.input_since.is_none() || !self.probe_allows_media() {
             return None;
         }
-        let (open, target) = self.clock_window(now);
-        if now < open {
+        // 新采集可用 due 的提前窗口。网络事件唤醒的旧采集仍要等到目标时刻，
+        // 否则 60 Hz 源会在下一次采集前抢用上一张，造成一拍、三拍交替。
+        let (_, target) = self.clock_window(now);
+        if now < target {
             return Some(target);
         }
         if self.admission(now).blocked() {
@@ -1819,6 +1821,36 @@ impl MediaSender {
         encoding: bool,
         pacer_busy: bool,
     ) -> Opportunity {
+        self.request_at(now, wanted, encoding, pacer_busy, self.due(now))
+    }
+
+    /// 采集循环和仿真共用。编码结束、网络反馈或定时器触发的重读可能仍是旧图。
+    /// 只有本次确有变化，才能为普通运动帧使用提前窗口。
+    #[must_use]
+    pub fn request_capture(
+        &mut self,
+        now: Time,
+        demand: Demand,
+        changed: bool,
+        encoding: bool,
+        pacer_busy: bool,
+    ) -> Opportunity {
+        let due = if !changed && demand.changed && self.service_period(now) != 0 {
+            self.probe_allows_media() && now >= self.clock_window(now).1
+        } else {
+            self.due(now)
+        };
+        self.request_at(now, demand.wanted(), encoding, pacer_busy, due)
+    }
+
+    fn request_at(
+        &mut self,
+        now: Time,
+        wanted: bool,
+        encoding: bool,
+        pacer_busy: bool,
+        due: bool,
+    ) -> Opportunity {
         if !encoding {
             self.touch(now);
         }
@@ -1827,7 +1859,7 @@ impl MediaSender {
             wanted,
             encoding,
             pacer_busy,
-            due: self.due(now),
+            due,
             admission,
         };
         let decision = state.decision();
@@ -2850,13 +2882,20 @@ impl MediaSender {
             .report_pending(now, &requests.progress, &requests.missing, |id| {
                 !self.network.attempts.received(id)
             });
-        Ok(self.plan_repairs(now, &requests, history, observe))
+        // 不对含丢包或跨帧缺口的回报延期。PROGRESS 本身不能证明原片送达。
+        let clean_report = input.feedback.loss_permille == 0
+            && input
+                .arrivals
+                .as_ref()
+                .is_some_and(|r| !r.arrivals.is_empty() && r.arrivals.iter().all(Option::is_some));
+        Ok(self.plan_repairs(now, &requests, clean_report, history, observe))
     }
 
     fn plan_repairs(
         &mut self,
         now: Time,
         requests: &repair::Requests,
+        clean_report: bool,
         history: Option<(&mut repair::HeadGap, u32)>,
         observe: impl FnMut(repair::Decision),
     ) -> Vec<Outgoing> {
@@ -2869,6 +2908,9 @@ impl MediaSender {
                 .map(|prefix| prefix.frame);
         }
         let inventory = self.repair_inventory();
+        if clean_report {
+            round.observe_progress(requests, &inventory);
+        }
         if self.codec == Codec::H264 && self.reports {
             if let (Some((gap, seq)), Some(feedback)) = (history, path.feedback) {
                 gap.consider(seq, feedback.floor, requests, &inventory, &mut round);
@@ -3846,6 +3888,24 @@ mod tests {
         sender.screen_changed(Time(21_000));
         assert_eq!(
             sender.pending_wake(Time(21_000), &pacer, true),
+            Some(Time(33_333))
+        );
+        let demand = sender.frame_demand(true);
+        assert!(sender.due(Time(30_000)));
+        assert_eq!(
+            sender
+                .request_capture(Time(31_000), demand, false, false, false)
+                .decision(),
+            Decision::Cadence
+        );
+        assert_eq!(
+            sender
+                .request_capture(Time(33_332), demand, true, false, false)
+                .decision(),
+            Decision::Start
+        );
+        assert_eq!(
+            sender.pending_wake(Time(30_000), &pacer, true),
             Some(Time(33_333))
         );
         assert_eq!(

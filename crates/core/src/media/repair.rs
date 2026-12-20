@@ -118,6 +118,7 @@ pub(super) struct Round {
     used_bytes: u64,
     tail: Option<TailWait>,
     pub(super) fresh_tail: Option<u32>,
+    advancing: BTreeSet<u32>,
 }
 
 /// 按交网包龄计时，同时给参考帧剩余的服务期限留下一个往返。
@@ -160,6 +161,7 @@ impl Round {
             used_bytes: 0,
             tail: None,
             fresh_tail: None,
+            advancing: BTreeSet::new(),
         }
     }
 
@@ -200,10 +202,35 @@ impl Round {
         }
     }
 
+    // 组帧器从第一片起按时请求，尚未被回报覆盖的尾片也在其中。
+    // 只在本轮同一路径的逐包回执证实连续原片前沿推进时等待下一次回报。
+    // 该证据不结算帧，也不改变开编准入。停滞、乱序、缺口均走原修复时机。
+    pub(super) fn observe_progress(&mut self, requests: &Requests, inventory: &Inventory<'_>) {
+        if inventory.office && !requests.missing.is_empty() {
+            for &(frame, count) in &requests.progress {
+                if inventory
+                    .attempts
+                    .confirmed_prefix(frame, usize::from(count), self.now)
+                {
+                    self.advancing.insert(frame);
+                }
+            }
+        }
+    }
+
     fn retry_after(&self, inventory: &Inventory<'_>, k: &Kept, id: Fragment, at: Time) -> u64 {
         let mut wait = self.wait_us;
         if self.fresh_tail == Some(id.0) && inventory.attempts.beyond_report(id) {
             wait = wait.saturating_add(super::resources::REPORT_INTERVAL_US);
+        }
+        if self.advancing.contains(&id.0) && inventory.attempts.beyond_report(id) {
+            let next = super::resources::REPORT_INTERVAL_US;
+            let remaining = inventory
+                .return_limit_us
+                .saturating_sub(self.now.since(k.published));
+            if remaining >= next.saturating_add(self.wait_us) {
+                wait = wait.max(self.now.since(at).saturating_add(next));
+            }
         }
         let repeated = inventory.office && inventory.attempts.repeated_unreported(id);
         if repeated || k.resume == super::service::Resume::Serving {

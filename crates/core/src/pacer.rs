@@ -121,6 +121,8 @@ pub struct Pacer {
     repaying: bool,
     last: Time,
     no_burst_until: Time,
+    // 测量只指定某一原片的最早交网时刻。普通令牌始终可供插队的修复使用。
+    measurement_tail: Option<((u32, u16), Time)>,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
     probes: VecDeque<(ProbeCluster, u32, Option<Time>)>,
 }
@@ -136,6 +138,7 @@ impl Pacer {
             repaying: false,
             last: now,
             no_burst_until: Time::ZERO,
+            measurement_tail: None,
             probes: VecDeque::new(),
         }
     }
@@ -216,7 +219,19 @@ impl Pacer {
     /// 只留下 `keep` 说还要发的包（丢掉已经有定论的帧的包），返回丢了几个。
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Outgoing) -> bool) -> usize {
         let before = self.queue.len();
-        self.queue.retain(|o| keep(o));
+        self.queue.retain(|o| {
+            let retained = keep(o);
+            if !retained
+                && o.kind == PacketKind::Media
+                && o.flags & crate::media::FLAG_PARITY == 0
+                && self
+                    .measurement_tail
+                    .is_some_and(|(id, _)| o.fragment == Some(id))
+            {
+                self.measurement_tail = None;
+            }
+            retained
+        });
         before - self.queue.len()
     }
 
@@ -352,6 +367,7 @@ impl Pacer {
 
     pub(crate) fn change_route(&mut self, now: Time) {
         self.probes.clear();
+        self.measurement_tail = None;
         self.repay();
         self.tokens = self.tokens.min(0);
         self.last = now;
@@ -374,23 +390,73 @@ impl Pacer {
                 .is_none_or(|p| p.kind == PacketKind::Media)
     }
 
-    fn refill(&mut self, now: Time, rate_bps: u64) {
+    fn refilled(&self, now: Time, rate_bps: u64) -> i64 {
         let cap = if now < self.no_burst_until {
             1
         } else {
             Self::burst_bytes(rate_bps)
         };
         let earned = rate_bps.saturating_mul(now.since(self.last)) / 8_000_000;
-        self.tokens = self
-            .tokens
+        self.tokens
             .saturating_add(i64::try_from(earned).unwrap_or(i64::MAX))
-            .min(cap);
-        self.last = now;
+            .min(cap)
     }
 
     /// 取出现在可以发的分片（`rate_bps` 是发送速率）。有探测组时先发探测包。
     pub fn pop_ready(&mut self, now: Time, rate_bps: u64) -> Vec<Outgoing> {
         self.dispatch(now, rate_bps).packets
+    }
+
+    /// 只有本来能整批发完的原片才留一片作测量，不改回填量或借用后续额度。
+    pub(crate) fn dispatch_measurement(&mut self, now: Time, rate_bps: u64) -> Dispatch {
+        if let Some(tail) = self.measurement_candidate(now, rate_bps) {
+            self.measurement_tail = Some((tail, now.plus(crate::framecc::PACER_TICK_US)));
+        }
+        self.dispatch(now, rate_bps)
+    }
+
+    fn measurement_candidate(&self, now: Time, rate_bps: u64) -> Option<(u32, u16)> {
+        use crate::framecc::{MIN_ARRIVED_TO_RAISE, MIN_LENGTH, PACER_TICK_US};
+
+        let frame = self.starting_frame()?;
+        if !self.probes.is_empty() || self.repaying || self.ordinary.is_some() {
+            return None;
+        }
+        let available = u64::try_from(self.refilled(now, rate_bps)).ok()?;
+        let mut count = 0;
+        let mut total = 0_u64;
+        let mut before_tail = 0;
+        let mut tail = None;
+        for packet in &self.queue {
+            if packet.kind != PacketKind::Media
+                || packet.flags & crate::media::FLAG_PARITY != 0
+                || packet.fragment.is_none_or(|(id, _)| id != frame)
+            {
+                break;
+            }
+            before_tail = total;
+            if before_tail >= available {
+                return None; // 本来就会拆批，不延长大帧。
+            }
+            tail = packet.fragment;
+            total = total.checked_add(packet.body_bytes())?;
+            count += 1;
+        }
+        if count < MIN_ARRIVED_TO_RAISE || total < MIN_LENGTH || rate_bps == 0 {
+            return None;
+        }
+        // 帧太短，按当前速率不足一拍时不人为拖慢。
+        let tick = rate_bps.checked_mul(PACER_TICK_US)?.div_ceil(8_000_000);
+        tail.filter(|_| before_tail >= tick)
+    }
+
+    fn tail_due(&self) -> Option<Time> {
+        let (id, due) = self.measurement_tail?;
+        let head = self.queue.front()?;
+        (head.kind == PacketKind::Media
+            && head.flags & crate::media::FLAG_PARITY == 0
+            && head.fragment == Some(id))
+        .then_some(due)
     }
 
     /// 同一条出队路径向仿真提供回填前、回填后、出队后的值。
@@ -424,8 +490,8 @@ impl Pacer {
         let last = self.last;
         let before = self.tokens;
         let queued_packets = self.queue.len();
-        self.refill(now, rate_bps);
-        self.tokens = self.tokens.min(limit);
+        self.tokens = self.refilled(now, rate_bps).min(limit);
+        self.last = now;
         let ready = self.tokens;
         let mut packets = Vec::new();
         if original.is_some() || !self.pop_probes(now, &mut packets) {
@@ -455,6 +521,12 @@ impl Pacer {
 
     fn pop_media(&mut self, out: &mut Vec<Outgoing>, original: Option<u32>) {
         while self.tokens > 0 && (original.is_none() || self.original_frame() == original) {
+            if let Some(due) = self.tail_due() {
+                if self.last < due {
+                    break;
+                }
+                self.measurement_tail = None;
+            }
             let Some(o) = self.queue.pop_front() else {
                 break;
             };
@@ -474,14 +546,15 @@ impl Pacer {
         if self.queue.is_empty() {
             return None;
         }
+        let earliest = self.tail_due().unwrap_or(Time::ZERO);
         if self.tokens > 0 {
-            return Some(now);
+            return Some(now.max(earliest));
         }
         let deficit =
             u64::try_from(self.tokens.saturating_neg().saturating_add(1)).unwrap_or(u64::MAX);
         let bps = rate_bps.max(1);
         let wait = deficit.saturating_mul(8_000_000).div_ceil(bps);
-        Some(self.last.plus(wait.max(1)))
+        Some(self.last.plus(wait.max(1)).max(earliest))
     }
 }
 
@@ -528,6 +601,86 @@ mod tests {
             kind: PacketKind::Media,
             fragment: Some((id, 0)),
         }
+    }
+
+    fn train(n: u16) -> Vec<Outgoing> {
+        (0..n)
+            .map(|i| Outgoing {
+                fragment: Some((7, i)),
+                ..original(7)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn measurement_uses_real_dispatch_time_and_ordinary_credit() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.push(train(6));
+        let rate = 8_000_000;
+        let first = p.dispatch_measurement(Time::ZERO, rate);
+        assert_eq!(first.packets.len(), 5);
+        assert_eq!(first.credit.ready, 10_000);
+        assert_eq!(first.credit.after, 5000);
+        let mut sent = first.packets.len();
+        let mut at = Time::ZERO;
+        while let Some(next) = p.next_due(at, rate) {
+            assert!(next > at);
+            at = next;
+            sent += p.dispatch_measurement(at, rate).packets.len();
+        }
+        assert_eq!(sent, 6);
+        assert_eq!(at, Time(crate::framecc::PACER_TICK_US));
+        assert_eq!(p.tokens, 6000);
+        assert!(p.ordinary.is_none());
+    }
+
+    #[test]
+    fn a_repair_can_take_ordinary_credit_while_the_measurement_tail_waits() {
+        let mut p = Pacer::new(Time::ZERO);
+        let rate = 1_000_000;
+        let mut packets = train(3);
+        for packet in &mut packets {
+            packet.body.resize(1200, 0);
+        }
+        p.push(packets);
+        let first = p.dispatch_measurement(Time::ZERO, rate);
+        assert_eq!(first.credit.after, 2400);
+        let due = Time(crate::framecc::PACER_TICK_US);
+        assert_eq!(p.next_due(Time::ZERO, rate), Some(due));
+        let mut repair = original(7);
+        repair.kind = PacketKind::Retransmit;
+        repair.fragment = Some((7, 2));
+        repair.body.resize(1200, 0);
+        p.push_front(vec![repair]);
+        assert_eq!(p.next_due(Time::ZERO, rate), Some(Time::ZERO));
+        let batch = p.dispatch(Time::ZERO, rate);
+        assert_eq!(batch.packets.len(), 1);
+        assert_eq!(batch.packets[0].kind, PacketKind::Retransmit);
+        assert_eq!(batch.credit.after, 1200);
+        assert!(p.dispatch(Time(1000), rate).packets.is_empty());
+        assert_eq!(p.next_due(Time(1000), rate), Some(due));
+        assert_eq!(p.dispatch(due, rate).credit.after, 250);
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn measurement_leaves_short_large_and_unrelated_batches_alone() {
+        let rate = 8_000_000;
+        for packets in [train(2), train(12), repairs(6), pkt(6)] {
+            let mut p = Pacer::new(Time::ZERO);
+            p.push(packets);
+            let normal = p.clone().dispatch(Time::ZERO, rate);
+            let measured = p.dispatch_measurement(Time::ZERO, rate);
+            assert_eq!(normal.credit, measured.credit);
+            assert_eq!(normal.packets.len(), measured.packets.len());
+        }
+        let mut p = Pacer::new(Time::ZERO);
+        p.push(train(3));
+        // 能量到的跨度不足一拍，不能通过拖慢首片制造跨度。
+        assert_eq!(
+            p.dispatch_measurement(Time::ZERO, 16_000_000).packets.len(),
+            3
+        );
     }
 
     #[test]
