@@ -2,6 +2,7 @@
 //! Neither idle source FPS nor the arrival rate of coalesced reports measures decoder speed.
 use crate::estimator::{FrameEvidence, FrameObservation};
 use crate::governor::{FpsGovernor, DOWN_AFTER, QP_QUALITY_SPENT, UP_AFTER_US};
+use crate::scale::MotionTarget;
 use crate::Time;
 
 const FRESH_US: u64 = 200_000;
@@ -62,6 +63,7 @@ struct Receipt {
 
 #[derive(Debug)]
 pub(super) struct MotionWindow {
+    pub count: usize,
     pub first: Time,
     pub smallest: u64,
     pub total: u64,
@@ -103,7 +105,7 @@ pub struct Capacity {
     last_clean: Option<Time>,
     last_loss: Option<Time>,
     interrupted: Option<Time>,
-    receipts: [Option<Receipt>; 2],
+    receipts: std::collections::VecDeque<Receipt>,
     burst: Option<Burst>,
     recovered: Option<Time>,
     path_floor: u32,
@@ -143,7 +145,7 @@ impl Capacity {
     pub(super) fn begin_office(&mut self, last_frame: u32) {
         self.break_delivery_run();
         self.path_floor = last_frame;
-        self.receipts = [None; 2];
+        self.receipts.clear();
     }
 
     pub(super) fn path_changed(&mut self, last_frame: u32) {
@@ -179,40 +181,75 @@ impl Capacity {
         id: u32,
         published: Time,
         bytes: u64,
+        route_goal: Option<MotionTarget>,
     ) -> Option<MotionWindow> {
         if id <= self.path_floor || self.interrupted.is_some_and(|at| at >= published) {
             return None;
         }
-        let (a, b) = (self.receipts[0], self.receipts[1]);
-        if b.is_some_and(|last| id <= last.id) {
-            return None;
+        if let Some(last) = self.receipts.back() {
+            if id <= last.id {
+                return None;
+            }
+            if last.id.checked_add(1) != Some(id) || last.published >= published {
+                self.receipts.clear();
+            }
         }
-        self.receipts = [
-            b,
-            Some(Receipt {
-                id,
-                published,
-                bytes,
-            }),
-        ];
-        let (a, b) = (a?, b?);
-        if a.id.checked_add(1) != Some(b.id)
-            || b.id.checked_add(1) != Some(id)
-            || a.published >= b.published
-            || b.published >= published
+        // 常规只看最近三张。若关键帧测速因换路失效，取覆盖整幅预计字节
+        // 且实际速率也足够的最短连续窗口。最多覆盖 60 Hz 下的一个升档时限，含端点。
+        let cap = if route_goal.is_some() {
+            usize::try_from((crate::scale::UP_WITHIN_US * 60).div_ceil(1_000_000) + 1).unwrap_or(3)
+        } else {
+            3
+        };
+        while self.receipts.len() >= cap
+            || self
+                .receipts
+                .front()
+                .is_some_and(|r| published.since(r.published) >= crate::scale::UP_WITHIN_US)
         {
-            return None;
+            self.receipts.pop_front();
         }
-        Some(MotionWindow {
-            first: a.published,
-            smallest: a.bytes.min(b.bytes).min(bytes),
-            total: a.bytes.checked_add(b.bytes)?.checked_add(bytes)?,
-        })
+        self.receipts.push_back(Receipt {
+            id,
+            published,
+            bytes,
+        });
+        let mut smallest = u64::MAX;
+        let mut total = 0u64;
+        for (i, frame) in self.receipts.iter().rev().enumerate() {
+            total = total.checked_add(frame.bytes)?;
+            smallest = smallest.min(frame.bytes);
+            if i >= 2
+                && route_goal.is_none_or(|goal| {
+                    let elapsed = goal.now.since(frame.published);
+                    total >= goal.bytes
+                        && elapsed != 0
+                        && total.saturating_mul(8_000_000) / elapsed >= goal.min_bps
+                })
+            {
+                return Some(MotionWindow {
+                    count: i + 1,
+                    first: frame.published,
+                    smallest,
+                    total,
+                });
+            }
+        }
+        None
+    }
+
+    // 逐包缺口已证实。撤销额外开支与恢复证据，不虚构本轮汇总丢包率。
+    pub(super) fn current_gap(&mut self, now: Time) {
+        self.interrupt_motion(now);
+        self.last_clean = None;
+        self.last_loss = Some(now);
+        self.burst = None;
+        self.pressure = Some(now);
     }
 
     pub(super) fn interrupt_motion(&mut self, now: Time) {
         self.interrupted = Some(now);
-        self.receipts = [None; 2];
+        self.receipts.clear();
     }
 
     pub fn network(&mut self, now: Time, queue_us: u32, loss_permille: u16) {
@@ -642,10 +679,72 @@ mod tests {
     }
 
     #[test]
+    fn a_migrated_motion_window_requires_paid_bytes_three_receipts_and_no_pressure() {
+        let mut c = Capacity::default();
+        c.path_changed(5);
+        c.network(Time(210_000), 0, 0);
+        let bytes = [335, 2273, 4506, 569, 1457, 4321, 4916, 3575];
+        let mut result = None;
+        for (i, b) in (0u32..).zip(bytes) {
+            assert!(result.is_none());
+            result = c.motion_receipt(
+                6 + i,
+                Time(225_100 + u64::from(i) * 33_000),
+                b,
+                Some(MotionTarget {
+                    bytes: 21_813,
+                    min_bps: 599_040,
+                    now: Time(485_032),
+                }),
+            );
+        }
+        let r = result.unwrap();
+        assert_eq!((r.count, r.first, r.total), (8, Time(225_100), 21_952));
+        c.current_gap(Time(485_100));
+        assert!(c.last_clean.is_none() && c.burst.is_none());
+        assert_eq!(c.last_loss, Some(Time(485_100)));
+        for id in 14..=16 {
+            let r = c.motion_receipt(
+                id,
+                Time(500_000 + u64::from(id - 14) * 30_000),
+                26_000,
+                Some(MotionTarget {
+                    bytes: 21_813,
+                    min_bps: 599_040,
+                    now: Time(600_000),
+                }),
+            );
+            assert_eq!(r.is_some(), id == 16);
+        }
+    }
+
+    #[test]
+    fn migrated_window_may_need_more_than_the_first_suffix_that_paid_the_bytes() {
+        let mut c = Capacity::default();
+        let mut witness = None;
+        for (i, size) in (0u32..).zip([1800, 1800, 5000, 1800, 1800, 5000]) {
+            let sent = Time(20_000 + u64::from(i) * 33_333);
+            witness = c.motion_receipt(
+                i + 1,
+                sent,
+                size,
+                Some(MotionTarget {
+                    bytes: 8_400,
+                    min_bps: 599_040,
+                    now: sent.plus(50_000),
+                }),
+            );
+        }
+        // 末三帧虽有 8600 B，含回程仅 590 kbps。增加一帧可实证 725 kbps。
+        let w = witness.unwrap();
+        assert_eq!((w.count, w.first, w.total), (4, Time(86_666), 13_600));
+    }
+
+    #[test]
     fn motion_run_is_consecutive_distinct_and_local_to_one_path() {
         let mut c = Capacity::default();
         let add = |c: &mut Capacity, id| {
-            c.motion_receipt(id, Time(u64::from(id) * 100), u64::from(id) * 10)
+            c.motion_receipt(id, Time(u64::from(id) * 100), u64::from(id) * 10, None)
         };
         for id in [1, 2, 2, 4, 3, 5] {
             assert!(add(&mut c, id).is_none());

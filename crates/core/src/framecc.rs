@@ -110,6 +110,8 @@ const MEASURES_MAX: usize = 2_048;
 /// 一帧发出和到达的记录。
 #[derive(Debug, Clone, Copy, Default)]
 struct Span {
+    // 已对账但不属于一个有效测量区间。其后到达的包不能重新授权整个窗口。
+    excluded: bool,
     sequence: Option<(u32, u32)>,
     /// 编码输出已定的原始数据分片总数；实际已发数仍由 sent 单独累计。
     known_total: Option<std::num::NonZeroU32>,
@@ -911,6 +913,28 @@ impl RateEstimator for FrameCc {
         }
     }
 
+    fn reconcile_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
+        for p in packets {
+            let (source, span) = match (p.sent.kind, p.sent.frame) {
+                (PacketKind::Probe(id), _) => (ServiceSource::Probe(id), self.probes.get_mut(&id)),
+                (PacketKind::Media, Some(id)) => {
+                    (ServiceSource::Frame(id), self.frames.get_mut(&id))
+                }
+                _ => continue,
+            };
+            if let Some(span) = span {
+                span.excluded = true;
+                // 先前一份可采信的回报可能已经发布了本窗口的前缀。
+                // 拒绝后半段时也必须撤回同一来源，保留其他窗口。
+                self.support.take_if(|s| s.source == source);
+                self.recent_lower.take_if(|s| s.source == source);
+            }
+        }
+        // 仍用原始包号清算。既不推反馈时钟，也不把拒用区间的校验当作新证据。
+        let closed = self.collect_ranges(now, packets, false);
+        self.apply_frames(closed, rtt_us);
+    }
+
     fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
         self.allocation.expire(now);
         let changed_at = self.path.and_then(|p| p.changed_at);
@@ -925,7 +949,13 @@ impl RateEstimator for FrameCc {
         }
         let closed = self.collect_report(now, packets);
         self.apply_frames(closed, rtt_us);
-        self.allocation.reported(now);
+        // 跨路包仍须关闭原有窗口，但它们的反馈周期不属于新路。
+        if changed_at.is_none_or(|at| {
+            packets.iter().all(|p| p.sent.send_time > at)
+                && packets.iter().any(|p| p.recv_time.is_some())
+        }) {
+            self.allocation.reported(now);
+        }
     }
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
@@ -978,7 +1008,8 @@ impl RateEstimator for FrameCc {
         let span = self.frames.get(&frame)?;
         // 只允许中间缺报。切路、明确丢失或没有覆盖首尾的独立窗口均不探。
         // 沿用整帧的较慢一侧，分子仍只算已确认原片且扣掉第一片。
-        if span.first_send <= self.proof_after
+        if span.excluded
+            || span.first_send <= self.proof_after
             || self.path.is_some_and(|path| !path.newer(span.last_send))
             || span.sent != span.known_total?.get()
             || span.first_arrived_send != span.first_send
@@ -1034,6 +1065,15 @@ struct ClosedFrames {
 impl FrameCc {
     /// 只归集逐包结论、历史服务和已测完的帧。尚未用样本更新控制状态。
     fn collect_report(&mut self, now: Time, packets: &[PacketResult]) -> ClosedFrames {
+        self.collect_ranges(now, packets, true)
+    }
+
+    fn collect_ranges(
+        &mut self,
+        now: Time,
+        packets: &[PacketResult],
+        measured: bool,
+    ) -> ClosedFrames {
         for p in packets {
             let source_span = match (p.sent.kind, p.sent.frame) {
                 (PacketKind::Probe(id), _) => self
@@ -1051,9 +1091,11 @@ impl FrameCc {
             };
             // packets已经由SentHistory.resolve去重；未报告的新发送、空报告、loss均不新增服务。
             span.record(p.sent.send_time, p.recv_time, u64::from(p.sent.size));
-            if self.path.is_some_and(|path| {
-                span.first_send <= self.proof_after || !path.fresh(now, span.last_arrived_send)
-            }) {
+            if span.excluded
+                || self.path.is_some_and(|path| {
+                    span.first_send <= self.proof_after || !path.fresh(now, span.last_arrived_send)
+                })
+            {
                 continue;
             }
             let service = p.recv_time.and_then(|_| span.closed_service(source, now));
@@ -1061,7 +1103,7 @@ impl FrameCc {
                 self.remember_service(service);
             }
         }
-        if self.path.is_some_and(|p| self.capacity_bps < p.start_bps) {
+        if measured && self.path.is_some_and(|p| self.capacity_bps < p.start_bps) {
             small::observe_parity(&mut self.frames, packets);
         }
         // 已知原始分片总数时，必须全部实际发出且逐包有了结论，才结束这一帧。

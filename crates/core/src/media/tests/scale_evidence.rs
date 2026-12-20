@@ -328,6 +328,7 @@ fn pixel_approval_consumes_the_reported_observation_without_borrowing_the_trial(
             .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
         tx.scale.on_key_delivered(127_366, 51_000);
         let update = FeedbackUpdate {
+            use_summary: true,
             effects: Effects::default(),
             probe_candidate_bps: probe,
             observation: Some(FrameObservation {

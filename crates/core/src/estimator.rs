@@ -829,6 +829,12 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。
     fn on_frame_packet_count(&mut self, _frame: u32, _total: std::num::NonZeroU32) {}
 
+    /// 仍需关闭对应的在途窗口，但汇总不具备新路径测量资格。
+    /// 不独立消费回报间隔的估计器沿用逐包结算。
+    fn reconcile_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
+        self.on_report(now, packets, rtt_us);
+    }
+
     /// 一份到达报告（已对账）。
     fn on_report(&mut self, _now: Time, _packets: &[PacketResult], _rtt_us: u64) {}
 

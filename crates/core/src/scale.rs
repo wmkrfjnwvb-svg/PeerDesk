@@ -19,6 +19,14 @@ use crate::time::Time;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
 
+/// 换路后本次确认所需的整图载荷和原尺寸像素预算。
+#[derive(Clone, Copy)]
+pub(crate) struct MotionTarget {
+    pub bytes: u64,
+    pub min_bps: u64,
+    pub now: Time,
+}
+
 /// 原尺寸。
 pub const FULL_PERMILLE: u16 = 1000;
 /// 开始时的比例：半分辨率。
@@ -72,10 +80,14 @@ pub struct ScalePolicy {
     permille: u16,
     /// 最近一个关键帧：(按什么比例编的, 字节数, 原尺寸有多少像素)。
     last_key: Option<(u16, u64, u64)>,
+    /// 签收随参考链保留，切路后须另取传输证据。
+    key_received: bool,
+    /// 换路后由当前路径原片独立证实的服务量，只给交互停止后的回清使用。
+    idle_sample: Option<(u64, Time)>,
     /// 最近一个关键帧的实测送达速度（比特每秒）：链路真实能送多快（码率估计在会话开始时
     /// 还是起始值，真实 400 kbps 的链路上会按 4 Mbps 算、过早升回原尺寸）。
     delivered_bps: Option<u64>,
-    /// 会话里见过的最小往返（微秒）：只有传播，不含排队。关键帧从发出到确认的时间扣掉它才是传输时间。
+    /// 当前路径见过的最小往返（微秒）。关键帧从发出到确认的时间扣掉它才是传输时间。
     min_rtt_us: Option<u64>,
     /// 最近一个关键帧发出时节奏器的速率（比特每秒）；`None` 是不限速。
     key_paced_bps: Option<u64>,
@@ -105,6 +117,8 @@ impl ScalePolicy {
         Self {
             permille: START_PERMILLE,
             last_key: None,
+            key_received: false,
+            idle_sample: None,
             delivered_bps: None,
             min_rtt_us: None,
             key_paced_bps: None,
@@ -149,11 +163,29 @@ impl ScalePolicy {
         let p = u64::from(permille.max(1));
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         self.last_key = Some((permille, bytes, pixels.saturating_mul(1_000_000) / (p * p)));
+        self.key_received = false;
         self.key_paced_bps = paced_bps;
         self.delivered_bps = None;
         self.link_limited = false;
         self.confirmed_until = None;
+        self.idle_sample = None;
         self.loss_during_key = false;
+    }
+
+    /// 切路保留已发布的参考、静止起点和主动降档。旧路径上的测速不能用于升档。
+    pub(crate) fn path_changed(&mut self) {
+        self.min_rtt_us = None;
+        self.delivered_bps = None;
+        self.confirmed_until = None;
+        self.idle_sample = None;
+        self.key_paced_bps = None;
+        self.loss_during_key = false;
+        self.link_limited = false;
+    }
+
+    /// 只确认当前参考送达。跨路签收不能给出新路径的交付速度。
+    pub(crate) fn acknowledge_key(&mut self) {
+        self.key_received = self.last_key.is_some();
     }
 
     pub(crate) fn note_key_loss(&mut self) {
@@ -170,14 +202,16 @@ impl ScalePolicy {
 
     pub(crate) fn withdraw_confirmation(&mut self) {
         self.confirmed_until = None;
+        self.idle_sample = None;
     }
 
     /// 最近一个关键帧送到了，从发出到确认用了 `took_us`；`rtt_us` 是现在的往返估计。
     ///
     /// 发出到确认 = 传输 + 往返 + 等反馈。2026-12-05 以前没扣往返：144 场里往返占这段时间的 27–52%（中位），
     /// 小画面上更多（蜂窝链路 240×136 的关键帧送 131 ms、往返 81 ms），估出的链路速度只有实际的一半左右，
-    /// 小画面和往返长的链路一直停在半分辨率。扣会话里见过的最小往返（只扣传播；排队是这一帧自己造成的，算传输）。
+    /// 小画面和往返长的链路一直停在半分辨率。扣当前路径见过的最小往返（只扣传播；排队是这一帧自己造成的，算传输）。
     pub fn on_key_delivered(&mut self, took_us: u64, rtt_us: u64) {
+        self.acknowledge_key();
         let floor = self.min_rtt_us.map_or(rtt_us, |m| m.min(rtt_us));
         self.min_rtt_us = Some(floor);
         if let Some((_, bytes, _)) = self.last_key {
@@ -226,7 +260,61 @@ impl ScalePolicy {
         self.permille
     }
 
-    /// 所有计入的运动帧均不得小于已签收的小图关键帧。总量覆盖预计原尺寸载荷，
+    pub(crate) fn clear_idle_sample(&mut self) {
+        self.idle_sample = None;
+    }
+
+    pub(crate) fn note_idle_sample(&mut self, paid: u64, until: Time) {
+        self.idle_sample = (self.key_received
+            && self.delivered_bps.is_none()
+            && self.permille < FULL_PERMILLE
+            && !self.held
+            && self.meets_pixel_budget(paid))
+        .then_some((paid, until));
+    }
+
+    pub(crate) fn resume_idle(&mut self, now: Time, rate: u64) -> bool {
+        let Some((paid, until)) = self.idle_sample else {
+            return false;
+        };
+        if now > until || self.held || self.permille >= FULL_PERMILLE {
+            self.clear_idle_sample();
+            return false;
+        }
+        if self
+            .last_change
+            .is_none_or(|t| now.since(t) < IDLE_AFTER_US)
+            || !self.meets_pixel_budget(rate.min(paid))
+            || self
+                .transfer_with_probe(rate, false, Some(paid))
+                .is_none_or(|t| t > QUICK_IDLE_UP_WITHIN_US)
+        {
+            return false;
+        }
+        self.clear_idle_sample();
+        self.permille = FULL_PERMILLE;
+        self.since = Some(now);
+        true
+    }
+
+    /// 跨路签收保留内容尺寸。重新证明链路需要完整送达与估计原图等量的有效载荷。
+    pub(crate) fn route_goal(&self, now: Time) -> Option<MotionTarget> {
+        let (scale, key, _) = self.last_key?;
+        (self.key_received
+            && self.delivered_bps.is_none()
+            && !self.held
+            && self.permille == scale
+            && scale < FULL_PERMILLE
+            && key != 0)
+            .then_some(MotionTarget {
+                bytes: key.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000,
+                min_bps: self.required_bps()?,
+                now,
+            })
+    }
+
+    /// 有当路关键帧测速时仍要求每帧不小于小图关键帧。跨路连续窗口按实付总量核对。
+    /// 两者总量均须覆盖预计原尺寸载荷，
     /// 按第一帧发布至最后一帧确认的总时间收费，包含排队、帧间空闲和回程。
     pub(crate) fn restore_from_motion(
         &mut self,
@@ -236,15 +324,18 @@ impl ScalePolicy {
         total: u64,
         elapsed_us: u64,
     ) -> bool {
-        let Some((_, key, _)) = self.last_key else {
+        let Some((scale, key, _)) = self.last_key else {
             return false;
         };
         if self.held
+            || !self.key_received
+            || self.permille >= FULL_PERMILLE
+            || self.permille != scale
             || key == 0
-            || smallest < key
+            || smallest == 0
+            || (self.route_goal(now).is_none() && smallest < key)
             || elapsed_us == 0
             || elapsed_us > UP_WITHIN_US
-            || self.full_transfer_us(rate_bps, false).is_none()
         {
             return false;
         }
@@ -252,7 +343,7 @@ impl ScalePolicy {
         let delivered = total.saturating_mul(8_000_000) / elapsed_us;
         if total < full
             || full.saturating_mul(8_000_000) > rate_bps.saturating_mul(UP_WITHIN_US)
-            || !self.affords_full(rate_bps.min(delivered), true)
+            || !self.meets_pixel_budget(rate_bps.min(delivered))
         {
             return false;
         }
@@ -275,9 +366,6 @@ impl ScalePolicy {
         let Some((_, key_bytes, _)) = self.last_key else {
             return false;
         };
-        let Some(predicted_us) = self.full_transfer_us(rate_bps, false) else {
-            return false;
-        };
         if self.held || key_bytes == 0 || bytes < key_bytes || elapsed_us == 0 {
             return false;
         }
@@ -286,11 +374,14 @@ impl ScalePolicy {
             return false;
         }
         if motion_bps.is_some_and(|service| {
-            self.affords_full(service, true)
+            self.meets_pixel_budget(service)
                 && self.restore_from_motion(now, rate_bps, bytes, bytes, elapsed_us)
         }) {
             return true;
         }
+        let Some(predicted_us) = self.full_transfer_us(rate_bps, false) else {
+            return false;
+        };
         let paced = !self.loss_during_key
             && !self.link_limited
             && key_bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64) >= KEY_MEASURE_MIN_PACKETS
@@ -410,12 +501,12 @@ impl ScalePolicy {
         key_pending: bool,
         probe: Option<u64>,
     ) -> Option<u64> {
-        if self.permille >= FULL_PERMILLE || key_pending {
+        if self.permille >= FULL_PERMILLE || key_pending || !self.key_received {
             return None;
         }
         let (_, bytes, _) = self.last_key.filter(|(p, _, _)| *p == self.permille)?;
-        // 要等这个比例的关键帧送到、测出链路实际多快
-        let delivered = self.delivered_bps?.max(probe.unwrap_or(0));
+        // 跨路签收后，静止回清可以使用同路已核验的原片或探测结果。
+        let delivered = self.delivered_bps.max(probe).filter(|&bps| bps > 0)?;
         let full_bytes = bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000;
         Some(full_bytes.saturating_mul(8_000_000) / rate_bps.min(delivered).max(1))
     }
@@ -427,6 +518,10 @@ impl ScalePolicy {
     fn required_bps(&self) -> Option<u64> {
         let (_, _, pixels) = self.last_key.filter(|(p, _, _)| *p == self.permille)?;
         Some(pixels.saturating_mul(UP_MIN_BPS_PER_MEGAPIXEL) / 1_000_000)
+    }
+
+    fn meets_pixel_budget(&self, measured_bps: u64) -> bool {
+        self.required_bps().is_some_and(|need| measured_bps >= need)
     }
 
     /// 链路撑得住原尺寸的变化帧（[`UP_MIN_BPS_PER_MEGAPIXEL`]）。看码率估计；实测送达速度是链路本身的速度时
@@ -508,6 +603,103 @@ mod tests {
 
     /// 720p 的半分辨率：原尺寸 0.92 百万像素，变化时要约 600 kbps。
     const HALF_720P: (u16, u16) = (640, 360);
+
+    #[test]
+    fn migration_idle_receipt_expires_and_never_approves_live_motion() {
+        let mut p = ScalePolicy::new();
+        p.on_change(Time::ZERO);
+        p.on_keyframe(START_PERMILLE, 7271, HALF_720P, Some(1_750_000));
+        p.path_changed();
+        p.acknowledge_key();
+        let at = Time(IDLE_AFTER_US);
+        p.note_idle_sample(599_039, at);
+        assert!(!p.resume_idle(at, 8_000_000));
+        p.note_idle_sample(1_050_000, at);
+        assert!(!p.resume_idle(at.plus(1), 8_000_000));
+        p.note_idle_sample(1_050_000, at);
+        assert!(!p.resume_idle(Time(IDLE_AFTER_US - 1), 8_000_000));
+        assert_eq!(p.decide(at, 8_000_000, false), START_PERMILLE);
+        assert!(!p.resume_idle(at, 500_000));
+        p.path_changed();
+        assert!(!p.resume_idle(at, 8_000_000));
+        p.note_idle_sample(1_050_000, at);
+        assert!(p.resume_idle(at, 8_000_000));
+        assert_eq!(p.permille(), FULL_PERMILLE);
+    }
+
+    #[test]
+    fn route_change_keeps_geometry_but_needs_new_delivery_evidence() {
+        let mut p = ScalePolicy::new();
+        p.on_change(Time::ZERO);
+        p.on_keyframe(START_PERMILLE, 7_200, HALF_720P, Some(1_750_000));
+        p.on_key_delivered(1_010_000, 10_000);
+        p.confirm_pixels(8_000_000, Time(5_000_000));
+        p.note_key_loss();
+        assert!(p.link_limited && p.confirmed(Time(2_000_000)));
+        let key = p.last_key;
+        p.path_changed();
+        assert_eq!(p.last_key, key);
+        assert!(p.key_received);
+        assert_eq!(p.delivered_bps, None);
+        assert_eq!(p.min_rtt_us, None);
+        assert_eq!(p.key_paced_bps, None);
+        assert_eq!(p.confirmed_until, None);
+        assert!(!p.loss_during_key && !p.link_limited);
+        let now = Time(LONG_IDLE_US);
+        assert_eq!(p.decide(now, 8_000_000, false), START_PERMILLE);
+        assert!(!p.on_idle(now, 8_000_000, false));
+        assert!(!p.restore_after_delivery(now, 8_000_000, 21_600, 100_000, None));
+        assert!(!p.restore_from_motion(now, 599_039, 7_200, 48_672, 650_000));
+        assert!(!p.restore_from_motion(now, 599_040, 7_200, 48_671, 650_000));
+        assert!(p.restore_from_motion(now, 599_040, 7_200, 48_672, 650_000));
+        assert_eq!(p.permille(), FULL_PERMILLE);
+        p.path_changed();
+        assert_eq!(p.permille(), FULL_PERMILLE);
+    }
+
+    #[test]
+    fn crossing_ack_is_required_but_cannot_price_the_route() {
+        let mut p = ScalePolicy::new();
+        p.on_change(Time::ZERO);
+        p.on_keyframe(START_PERMILLE, 7_200, HALF_720P, Some(1_750_000));
+        p.path_changed();
+        let t = Time(LONG_IDLE_US);
+        assert!(!p.idle_probe(t, 8_000_000, false, 8_000_000));
+        assert!(!p.restore_after_delivery(t, 8_000_000, 21_600, 100_000, Some(8_000_000)));
+        p.acknowledge_key();
+        assert_eq!(p.delivered_bps, None);
+        assert_eq!(p.decide(t, 8_000_000, false), START_PERMILLE);
+        assert!(!p.restore_after_delivery(t, 8_000_000, 21_599, 100_000, Some(8_000_000)));
+        assert!(!p.restore_after_delivery(t, 8_000_000, 21_600, 100_000, Some(599_039)));
+        assert!(p.restore_after_delivery(t, 8_000_000, 21_600, 100_000, Some(599_040)));
+    }
+
+    #[test]
+    fn new_path_probe_requires_long_idle_and_respects_downshift() {
+        let mut p = ScalePolicy::full();
+        assert!(p.down(Time::ZERO));
+        p.on_change(Time::ZERO);
+        p.on_keyframe(START_PERMILLE, 100_000, HALF_720P, None);
+        p.on_key_delivered(300_000, 10_000);
+        p.path_changed();
+        assert!(p.held);
+        assert!(!p.restore_from_motion(Time(800_000), 8_000_000, 100_000, 300_000, 500_000));
+        assert!(!p.idle_probe(Time(LONG_IDLE_US - 1), 8_000_000, false, 8_000_000));
+        let t = Time(LONG_IDLE_US);
+        assert!(!p.on_idle(t, 8_000_000, false));
+        assert!(!p.idle_probe(t, 8_000_000, true, 8_000_000));
+        assert!(!p.idle_probe(t, 8_000_000, false, 0));
+        assert!(!p.idle_probe(t, 8_000_000, false, 400_000));
+        assert!(!p.idle_probe(t, 400_000, false, 8_000_000));
+        assert!(p.idle_probe(t, 8_000_000, false, 480_000));
+        assert_eq!(p.permille(), FULL_PERMILLE);
+        assert!(!p.held);
+        p.on_keyframe(FULL_PERMILLE, 300_000, (1280, 720), None);
+        assert!(!p.key_received);
+        p.on_key_delivered(400_000, 100_000);
+        assert_eq!(p.min_rtt_us, Some(100_000));
+        assert_eq!(p.delivered_bps, Some(8_000_000));
+    }
 
     #[test]
     fn idle_probe_can_supersede_an_old_slow_key_after_delivery() {

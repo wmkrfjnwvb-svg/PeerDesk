@@ -87,6 +87,10 @@ pub(in crate::media) struct Attempts {
 }
 
 impl Attempts {
+    pub(super) fn path_since(&self) -> Option<Time> {
+        self.path_since
+    }
+
     pub fn change_path(&mut self, now: Time) {
         self.path_since = Some(now);
         for slot in self.frames.values_mut().flatten() {

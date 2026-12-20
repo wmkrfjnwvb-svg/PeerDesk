@@ -458,6 +458,7 @@ impl super::MediaSender {
 pub struct HeadGap {
     by_growth: bool,
     bounded: bool,
+    path: Option<Time>,
     last: Option<(u32, u32)>,
     gap: bool,
     used: bool,
@@ -493,6 +494,13 @@ impl HeadGap {
             bounded: self.bounded,
             ..Self::default()
         };
+    }
+
+    pub(super) fn begin_path(&mut self, path: Option<Time>) {
+        if self.path != path {
+            self.reset();
+            self.path = path;
+        }
     }
 
     fn observe(&mut self, seq: u32, floor: u32) -> bool {
@@ -675,6 +683,20 @@ mod gap_tests {
         let mut next = Round::new(Time(275), 2_000_000, 50, 0);
         h.honor((8, 2), Time(250), &mut next);
         assert_eq!(next.wait_us, 50);
+    }
+
+    #[test]
+    fn first_valid_report_on_a_new_path_cannot_inherit_an_early_retry() {
+        let mut h = HeadGap::bounded_growth();
+        h.observe(10, 1);
+        h.protect((2, 0), Time(1));
+        h.begin_path(Some(Time(2)));
+        assert!(h.last.is_none() && h.reserved.is_none() && h.bounded && h.by_growth);
+        h.observe(12, 1);
+        assert!(!h.gap);
+        h.begin_path(Some(Time(2)));
+        h.observe(14, 1);
+        assert!(h.gap);
     }
 
     #[test]

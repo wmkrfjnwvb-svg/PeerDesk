@@ -363,7 +363,7 @@ fn motion_does_not_relax_other_cadences_or_old_evidence() {
     assert!(tx.admission(now).blocked());
     tx.network.attempts.cancel((2, 17));
     assert!(!tx.admission(now).blocked());
-    tx.network.path_changed(Time(217_000));
+    tx.network.path_changed(Time(217_000), true);
     assert!(tx.admission(now).blocked());
 }
 

@@ -130,8 +130,26 @@ impl MediaSender {
         )
     }
 
+    /// 逐包切路后，空的 ACK/NACK 不代表新的排队观测。一个往返加两个回报
+    /// 周期后不再把旧排队计入本轮重传与开编。原始观测仍保留给诊断。
+    pub(super) fn path_feedback(&self, now: Time) -> Option<Feedback> {
+        let feedback = self.last_observation()?.feedback;
+        if self.office_motion
+            && self.reports
+            && self.network.boundary().is_some()
+            && self.network.observation_age(now)
+                > self
+                    .rtt_us
+                    .saturating_add(2 * REPORT_INTERVAL_US)
+                    .min(self.cfg.deadline_us)
+        {
+            return None;
+        }
+        Some(feedback)
+    }
+
     pub(super) fn path_budget(&self, now: Time) -> Path {
-        let feedback = self.last_observation().map(|o| o.feedback);
+        let feedback = self.path_feedback(now);
         let confirmed = self.codec == Codec::H264
             && self.reports
             && self.fec == Fec::Rs

@@ -94,8 +94,8 @@ impl MediaSender {
             })
             && self.network.observation_age(now) <= self.cfg.deadline_us
             && self
-                .last_observation()
-                .is_some_and(|o| o.feedback.loss_permille == 0)
+                .path_feedback(now)
+                .is_some_and(|o| o.loss_permille == 0)
             && !self
                 .network
                 .frame_observation()
@@ -158,8 +158,8 @@ impl MediaSender {
                     .any(|p| p.flags & super::FLAG_PARITY != 0 && p.fragment == Some(id))
                     && self.path_budget(now).queue_us() < super::resources::REPORT_INTERVAL_US
                     && self
-                        .last_observation()
-                        .is_some_and(|o| o.feedback.loss_permille == 0)
+                        .path_feedback(now)
+                        .is_some_and(|o| o.loss_permille == 0)
                 {
                     self.network.measured_parity(id.0);
                 }
@@ -194,7 +194,7 @@ impl MediaSender {
                          sample_frame={} sample_bps={} sample_age_us={} train_packets={} send_us={} \
                          arrival_us={} train_batches={} queue_us={} flight_bytes={}",
                         sample.frame, sample.bps, now.since(sample.sent), sample.packets, sample.send_us,
-                        sample.arrival_us, sample.batches, self.last_observation().map_or(0, |o| o.feedback.queue_delay_us),
+                        sample.arrival_us, sample.batches, self.path_feedback(now).map_or(0, |o| o.queue_delay_us),
                         self.in_flight()
                     ));
                 }

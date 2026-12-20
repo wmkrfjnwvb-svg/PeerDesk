@@ -231,11 +231,11 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN + RS_PARITY_PREFIX)
     }
 
-    fn queue_evidence(&self) -> (PendingReference, QueueSample) {
+    fn queue_evidence(&self, sampled: bool) -> (PendingReference, QueueSample) {
         let oldest = self.flight.frames().next();
         let pending = PendingReference::from_oldest(oldest, self.last_frame);
         let sample = match oldest {
-            _ if !self.network.queue_sampled() => QueueSample::Empty,
+            _ if !sampled || !self.network.queue_sampled() => QueueSample::Empty,
             Some(frame)
                 if pending == PendingReference::Partial
                     && self.network.measured_original(frame.id) =>
@@ -273,7 +273,7 @@ impl MediaSender {
         if self.codec != Codec::H264 || self.fec != Fec::Rs || plan.burst_limit.is_some() {
             return None;
         }
-        let (pending, sample) = self.queue_evidence();
+        let (pending, sample) = self.queue_evidence(plan.inputs.feedback.is_some());
         Some(ServiceBudget {
             office_motion: self.office_motion,
             link_bps: plan.inputs.link_bps,
@@ -281,7 +281,8 @@ impl MediaSender {
             reserved_bytes: start.reserved_bytes,
             encoder_interval_us: plan.encoder_interval_us,
             width,
-            prior_parity: self.network.prior_parity(self.sent_start),
+            prior_parity: plan.inputs.feedback.is_some()
+                && self.network.prior_parity(self.sent_start),
             pending,
             sample,
             has_input: self.input_since.is_some(),

@@ -84,7 +84,7 @@ impl Path {
 
 impl FrameCc {
     pub(super) fn accept_window(&mut self, now: Time, span: &Span) -> bool {
-        self.path.as_mut().is_none_or(|p| p.accept(now, span))
+        !span.excluded && self.path.as_mut().is_none_or(|p| p.accept(now, span))
     }
 
     // 聚合只在路径起步速率以下有意义。实测下界沿用单次提速上限。
@@ -289,6 +289,41 @@ mod tests {
     }
 
     #[test]
+    fn rejecting_the_tail_also_retracts_the_already_observed_prefix() {
+        for probe in [false, true] {
+            let mut cc = meter();
+            cc.reset_delivery_proof(Time(1));
+            let packets = send(&mut cc, 1, 10_000, 2_000, 2_000, probe);
+            cc.on_report(Time(20_000), &packets[..3], 10_000);
+            assert!(cc.closed_service(Time(20_000), KEEP_US).is_some());
+            cc.reconcile_report(Time(300_000), &packets[3..], 10_000);
+            assert_eq!(cc.closed_service(Time(300_000), KEEP_US), None);
+            assert_eq!(cc.frame_observation(), None);
+            assert_eq!(cc.capacity_bps(), 2_000_000);
+        }
+    }
+
+    #[test]
+    fn rejected_ranges_close_frames_without_reusing_their_rate_or_service() {
+        for probe in [false, true] {
+            let mut cc = meter();
+            cc.reset_delivery_proof(Time(1));
+            let packets = send(&mut cc, 1, 10_000, 1_000, 1_000, probe);
+            cc.reconcile_report(Time(320_000), &packets[..2], 10_000);
+            cc.on_report(Time(321_000), &packets[2..], 10_000);
+            cc.on_tick(Time(500_000));
+            assert_eq!(cc.capacity_bps(), 2_000_000);
+            assert_eq!(cc.frame_observation(), None);
+            assert_eq!(cc.take_probe_result(), None);
+            assert_eq!(cc.closed_service(Time(500_000), KEEP_US), None);
+            assert!(cc
+                .take_measures()
+                .iter()
+                .any(|m| m.verdict == MeasureVerdict::Unused(UnusedWhy::Expired)));
+        }
+    }
+
+    #[test]
     fn change_path_revokes_old_service_without_losing_packet_accounting() {
         let mut cc = meter();
         let packets = send(&mut cc, 1, 0, 1_000, 1_000, false);
@@ -309,6 +344,13 @@ mod tests {
         assert_eq!(cc.capacity_bps(), 3_000_000);
         assert_eq!(cc.samples, 1);
         assert_eq!(cc.frame_observation().unwrap().frame, 4);
+        // 只有 55ms 的新路报告可决定额度有效期。旧包回报不刷新周期。
+        assert_eq!(
+            cc.allocation
+                .clone()
+                .grant(Time(92_000), 40_000, Usage::Encoding(1)),
+            Some(Time(169_000))
+        );
         assert_eq!(cc.take_probe_result(), None);
         assert_eq!(
             cc.closed_service(Time(90_000), KEEP_US).unwrap().source,

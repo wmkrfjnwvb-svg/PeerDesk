@@ -45,7 +45,7 @@ fn connection(start_bps: u64, size: usize) -> (MediaSender, Pacer) {
             .collect(),
     };
     let at = Time(18_000);
-    sender.network.feedback(at, Some(&report), 6_000);
+    sender.network.feedback(at, Some(&report), 6_000, None);
     sender.network.observe(
         at,
         Observation {
@@ -107,7 +107,7 @@ fn no_shortcut_on_new_congestion_or_an_unrelated_picture() {
             1 => obs.feedback.queue_delay_us = 20_000,
             2 => tx.set_fec(Fec::Xor),
             3 => tx.office_motion = false,
-            4 => tx.network.path_changed(now),
+            4 => tx.network.path_changed(now, true),
             5 => tx.recent.back_mut().unwrap().motion = false,
             6 => tx.cfg.max_bps = 10_000_000,
             7 => tx.rtt_us = 0,

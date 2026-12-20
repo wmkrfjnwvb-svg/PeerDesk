@@ -10,7 +10,7 @@ pub(super) use train::Sample;
 #[cfg(feature = "network-trace")]
 mod receipts;
 
-use crate::adaptive::Profile;
+use crate::adaptive::{DelayTracker, Profile};
 use crate::cc::delivery;
 use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
 use crate::estimator::{FrameInput, FrameMeasure, FrameObservation, Observation, RateEstimator};
@@ -42,12 +42,14 @@ pub(super) struct Effects {
 
 /// 只有反馈事件能带来按帧探测的机会，须等同份反馈的参考确认处理完再使用。
 pub(super) struct FeedbackUpdate {
+    /// 逐包对账、参考确认与汇总测量有各自的证据要求。
+    pub use_summary: bool,
     pub effects: Effects,
     /// 仅用于起探，可来自发送跨度不足的帧。
     pub probe_candidate_bps: Option<u64>,
     /// 本次新采纳的最新原始样本，和报告里供起探使用的最大候选值可以来自不同帧。
     pub observation: Option<FrameObservation>,
-    /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
+    /// 采纳汇总时核对实测之后的原片缺口。否则只报告本次新核实的当路缺口。
     pub newer_gap: bool,
 }
 
@@ -105,7 +107,79 @@ impl Arrivals {
     }
 }
 
+/// 迁移后，收端区间统计仍含旧包及旧路径的时延基线。仅按本机能核对的
+/// 逐包记录重建。两端时钟各算自己的跨度，不直接以跨时钟差估计单程时延。
+struct RouteSample {
+    queue: DelayTracker,
+    last_arrival: Time,
+    last_report: Time,
+}
+
+impl RouteSample {
+    fn measure(
+        state: &mut Option<Self>,
+        changed: Time,
+        deadline_us: u64,
+        now: Time,
+        packets: &[crate::cc::report::PacketResult],
+        summary: &mut super::Feedback,
+    ) -> bool {
+        let Some(end) = packets.iter().filter_map(|p| p.recv_time).max() else {
+            return false;
+        };
+        if state
+            .as_ref()
+            .is_some_and(|s| end < s.last_arrival || now < s.last_report)
+            || packets.iter().any(|p| {
+                p.sent.send_time <= changed
+                    || p.sent.send_time > now
+                    || now.since(p.sent.send_time) > deadline_us
+            })
+        {
+            return false;
+        }
+        let s = state.get_or_insert_with(|| Self {
+            queue: DelayTracker::new(end),
+            last_report: changed,
+            last_arrival: end,
+        });
+        let mut bytes = 0u64;
+        let mut missing = 0u64;
+        let mut first = s.last_arrival;
+        for p in packets {
+            let Some(at) = p.recv_time else {
+                missing += 1;
+                continue;
+            };
+            let payload = usize::try_from(p.sent.size)
+                .unwrap_or(0)
+                .saturating_sub(crate::proto::HEADER_LEN);
+            first = first.min(at);
+            s.queue.on_packet(at, p.sent.send_time, p.sent.seq, payload);
+            bytes = bytes.saturating_add(payload as u64);
+        }
+        // 反馈聚合或回程压缩不能缩短实收窗口。第一份保守地从切路算起。
+        let arrival_span = end.since(first);
+        let span = now.since(s.last_report).max(arrival_span);
+        // 同刻到达或观测过短不能证明吞吐量。仍结算真实的缺包和排队。
+        summary.recv_bytes_per_s =
+            if now > s.last_report && arrival_span >= crate::framecc::MIN_SPAN_US {
+                u32::try_from(bytes.saturating_mul(1_000_000) / span).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+        summary.queue_delay_us = s.queue.report(end).queue_delay_us;
+        // 不把漏掉整份回报的序号跳跃当作下行丢包。
+        summary.loss_permille =
+            u16::try_from(1000 * missing / packets.len() as u64).unwrap_or(1000);
+        s.last_report = now;
+        s.last_arrival = end;
+        true
+    }
+}
+
 pub(super) struct Network {
+    route: Option<RouteSample>,
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
@@ -141,6 +215,7 @@ impl Network {
     pub fn new(estimator: Box<dyn RateEstimator>) -> Self {
         Self {
             estimator,
+            route: None,
             link: LinkState::default(),
             history: SendHistory::new(),
             trains: train::Window::default(),
@@ -223,9 +298,15 @@ impl Network {
         now: Time,
         report: Option<&ArrivalReport>,
         rtt_us: u64,
+        mut office: Option<(&mut super::Feedback, u64)>,
     ) -> FeedbackUpdate {
-        self.arrivals = Arrivals::Empty;
-        self.advancing = false;
+        let boundary = office.as_ref().and(self.attempts.path_since());
+        let mut use_summary = boundary.is_none();
+        let mut current_gap = false;
+        if use_summary {
+            self.arrivals = Arrivals::Empty;
+            self.advancing = false;
+        }
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let new_range = self.attempts.after_frontier(report.base_seq);
@@ -234,11 +315,49 @@ impl Network {
                 self.attempts.reported(now, id, result);
                 sample.record(batch, result);
             });
-            self.trains.reported(
-                now,
-                sample,
-                new_range && packets.len() == report.arrivals.len(),
-            );
+            // 切路后的汇总数字不能拆到单个包。逐包仍交给 FrameCc 按其自身
+            // 的首包边界关闭跨路窗口。只用发送端时钟，切路同刻不归新路。
+            let complete = packets.len() == report.arrivals.len();
+            use_summary = boundary.is_none_or(|at| {
+                new_range
+                    && complete
+                    && office.as_mut().is_some_and(|(f, deadline)| {
+                        RouteSample::measure(&mut self.route, at, *deadline, now, &packets, f)
+                    })
+            });
+            if use_summary {
+                if new_range
+                    && !report.arrivals.is_empty()
+                    && office.is_some_and(|(f, _)| {
+                        f.loss_permille > 0
+                            || u64::from(f.queue_delay_us) >= super::office::PERIOD_US
+                    })
+                {
+                    self.estimator.suspend_growth(now);
+                }
+                self.trains.reported(now, sample, new_range && complete);
+                self.advancing = new_range
+                    && complete
+                    && u64::try_from(packets.len())
+                        .is_ok_and(|n| n >= crate::pacer::MIN_BURST_PACKETS)
+                    && packets.iter().all(|p| p.recv_time.is_some());
+                self.arrivals = Arrivals::from_results(&packets);
+            } else if let (Some(at), Some((_, deadline))) = (boundary, office) {
+                // 跨路报告不可测速，但逐包缺口在新路已核实且仍有效时必须停用加速。
+                current_gap = packets.iter().any(|p| {
+                    p.recv_time.is_none()
+                        && p.sent.send_time > at
+                        && p.sent.send_time <= now
+                        && now.since(p.sent.send_time) <= deadline
+                });
+                if current_gap {
+                    self.trains.loss(now);
+                    self.estimator.suspend_growth(now);
+                    self.advancing = false;
+                    self.arrivals = Arrivals::Empty;
+                    // 不改变上次测速时刻。清成 None 会把过期证据误作尚未起步。
+                }
+            }
             #[cfg(feature = "network-trace")]
             for p in &packets {
                 diag::event(
@@ -256,25 +375,27 @@ impl Network {
                 );
             }
 
-            self.advancing = new_range
-                && packets.len() == report.arrivals.len()
-                && u64::try_from(packets.len()).is_ok_and(|n| n >= crate::pacer::MIN_BURST_PACKETS)
-                && packets.iter().all(|p| p.recv_time.is_some());
-            self.arrivals = Arrivals::from_results(&packets);
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
-            self.estimator.on_report(now, &packets, rtt_us);
+            if use_summary {
+                self.estimator.on_report(now, &packets, rtt_us);
+            } else {
+                self.estimator.reconcile_report(now, &packets, rtt_us);
+            }
             self.effects()
         });
         let current = self.frame_observation();
         FeedbackUpdate {
+            use_summary,
             effects,
             probe_candidate_bps: self.estimator.take_frame_bound(),
             observation: current.filter(|s| Some(*s) != previous),
-            newer_gap: current
-                .zip(self.history.latest_original_gap())
-                .is_some_and(|(s, gap)| gap > (s.sent_at, s.frame)),
+            newer_gap: current_gap
+                || (use_summary
+                    && current
+                        .zip(self.history.latest_original_gap())
+                        .is_some_and(|(s, gap)| gap > (s.sent_at, s.frame))),
         }
     }
 
@@ -414,11 +535,15 @@ impl Network {
         self.estimator.set_path_control(enabled);
     }
 
-    pub fn suspend_growth(&mut self, now: Time) {
-        self.estimator.suspend_growth(now);
+    pub(super) fn boundary(&self) -> Option<Time> {
+        self.attempts.path_since()
     }
 
-    pub fn path_changed(&mut self, now: Time) {
+    pub fn path_changed(&mut self, now: Time, office_reports: bool) {
+        self.route = None;
+        if office_reports {
+            self.link = LinkState::default();
+        }
         self.attempts.change_path(now);
         self.trains.change_path(now);
         self.last = None;
@@ -552,10 +677,13 @@ mod tests {
         assert_eq!(effects.probes, [(7, 20)]);
         assert_eq!(link.rates().target_bps, 800_000);
         assert_eq!(link.rates().pacing_bps, Some(880_000));
-        let first = link.feedback(Time(21), None, 10);
+        let first = link.feedback(Time(21), None, 10, None);
         assert!(first.effects.probes.is_empty());
         assert_eq!(first.probe_candidate_bps, Some(450_000));
-        assert_eq!(link.feedback(Time(22), None, 10).probe_candidate_bps, None);
+        assert_eq!(
+            link.feedback(Time(22), None, 10, None).probe_candidate_bps,
+            None
+        );
     }
 
     #[test]
@@ -574,13 +702,13 @@ mod tests {
             send_time: Time(10),
         };
         link.sent(p, None, NonZeroU32::new(1), None);
-        let first = link.feedback(Time(80), Some(&report), 50);
+        let first = link.feedback(Time(80), Some(&report), 50, None);
         assert_eq!(first.probe_candidate_bps, Some(1200));
-        let replay = link.feedback(Time(100), Some(&report), 50);
+        let replay = link.feedback(Time(100), Some(&report), 50, None);
         assert_eq!(replay.probe_candidate_bps, None);
         let evidence = link.delivery(Time(120), 1000, 2000).unwrap();
         assert_eq!((evidence.packets, evidence.age_us), (1, Some(110)));
-        link.path_changed(Time(130));
+        link.path_changed(Time(130), true);
         assert_eq!(link.delivery(Time(131), 1000, 2000).unwrap().packets, 0);
     }
 
@@ -651,7 +779,7 @@ mod tests {
         let proof = link.receipt(Time(18)).unwrap();
         assert_eq!(Time(18).since(proof.at), 8);
         assert_eq!(proof.support(), 799_984);
-        link.path_changed(Time(20));
+        link.path_changed(Time(20), true);
         assert_eq!(link.receipt(Time(20)), None);
     }
 }

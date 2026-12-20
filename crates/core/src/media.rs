@@ -682,8 +682,8 @@ pub struct MediaSender {
     scale: ScalePolicy,
     /// 编码尺寸要变（画面停下后升回原尺寸、控制端窗口变了）：画面不动也要编一帧。
     refresh: Refresh,
-    /// 最近发出的关键帧：(帧号, 发出时间)。
-    key_sent: Option<(u32, Time)>,
+    /// 开编时已取用 RTT。交付用时仍从发布开始，开编跨路时只确认参考。
+    key_sent: Option<(u32, Time, Time)>,
     /// 控制端显示画面的区域（见 [`FrameJob::view`]）。
     view: Option<(u16, u16)>,
     /// 各模块的决定和原因，连同发生的时间，等会话取走写日志和记录（见 [`Self::take_timed_events`]）。
@@ -923,6 +923,22 @@ impl MediaSender {
         // 估计器按时间结算探测组（最后一份报告可能比结算时刻早到），结果先交回，再看起步探测要不要结束
         let effects = self.network.tick(now);
         self.apply_network(now, effects);
+        // 桌面停住后没有新的逐包汇总。静止恢复按本地时钟复核，不能由空 ACK 续期。
+        if self.office_motion
+            && self.reports
+            && self.network.boundary().is_some()
+            && self.scale.permille() < crate::scale::FULL_PERMILLE
+            && self.input_since.is_none()
+            && self.flight.frames().next().is_none()
+            && self.notes.0.is_empty()
+        {
+            if self.scale.resume_idle(now, self.rate_bps()) {
+                self.refresh.restore = true;
+                self.event("编码分辨率升回原尺寸：新路后继原片已经签收，静止时复核通过".to_owned());
+            } else {
+                self.restore_idle(now, None);
+            }
+        }
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
@@ -1084,6 +1100,14 @@ impl MediaSender {
         if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
             self.scale.withdraw_confirmation();
         }
+        if !update.use_summary {
+            if update.newer_gap {
+                self.capacity.current_gap(now);
+            }
+            // ACK 的参考链效力跨路径保留。汇总速率、排队、丢包和探测不随 ACK 继承。
+            self.acknowledge(now, feedback, settled);
+            return;
+        }
         let candidate = update.probe_candidate_bps.or_else(|| {
             let bps = self.partial_key_probe(now, feedback)?;
             self.event(format!(
@@ -1092,6 +1116,19 @@ impl MediaSender {
             ));
             Some(bps)
         });
+        if self.office_motion && self.reports {
+            if feedback.loss_permille != 0 || feedback.queue_delay_us >= self.profile().low_delay_us
+            {
+                self.scale.clear_idle_sample();
+            } else if let Some(sample) = update.observation.filter(|s| {
+                !update.newer_gap
+                    && s.kind.independent()
+                    && s.frame == feedback.floor
+                    && s.valid_at(now, self.cfg.deadline_us)
+            }) {
+                self.observe_migrated_frame(now, feedback, sample);
+            }
+        }
         self.commit_observation(now, feedback, ext, settled);
         // ACK 可能改变参考帧。结算之后，像素资格和起探各消费自己的输入。
         if let Some(sample) = update.observation.filter(|_| !update.newer_gap) {
@@ -1100,6 +1137,33 @@ impl MediaSender {
         if let Some(candidate) = candidate {
             self.probe_on_candidate(now, candidate);
         }
+    }
+
+    // 仅限刚结算的同一幅原片。实际回执早于 ACK 时不从历史中借用估计。
+    fn observe_migrated_frame(&mut self, now: Time, feedback: &Feedback, sample: FrameObservation) {
+        let Some(boundary) = self.network.boundary() else {
+            return;
+        };
+        let Some((bytes, elapsed)) = self.latest_idle_delivery(now, feedback) else {
+            return;
+        };
+        let Some(frame) = self.recent.back() else {
+            return;
+        };
+        if frame.published <= boundary
+            || elapsed == 0
+            || elapsed > self.cfg.deadline_us
+            || !self
+                .network
+                .complete_delivery(sample.frame, frame.published)
+        {
+            return;
+        }
+        let paid = bytes.saturating_mul(8_000_000) / elapsed;
+        self.scale.note_idle_sample(
+            paid.min(sample.bps).min(self.rate_bps()),
+            sample.sent_at.plus(self.cfg.policy.rate_stale_after_us),
+        );
     }
 
     /// 原尺寸硬编首帧已签收，但中间一份到达报告可能永远不来。
@@ -1114,7 +1178,7 @@ impl MediaSender {
         {
             return None;
         }
-        let (frame, published) = self.key_sent?;
+        let (frame, _, published) = self.key_sent?;
         if frame != 1
             || !self.key_pending()
             || feedback.floor != frame
@@ -1385,7 +1449,7 @@ impl MediaSender {
             || job.rate_bps > job.link_bps / 2
             || self.cfg.policy.big_frame_us == 0
             || self.network.observation_age(now) > self.cfg.deadline_us
-            || self.last_observation()?.feedback.queue_delay_us == 0
+            || self.path_feedback(now)?.queue_delay_us == 0
         {
             return None;
         }
@@ -1408,7 +1472,7 @@ impl MediaSender {
                 .rev()
                 .any(|k| k.frame == frame && k.motion)
             || self.rtt_us == 0
-            || self.last_observation()?.feedback.loss_permille != 0
+            || self.path_feedback(now)?.loss_permille != 0
         {
             return None;
         }
@@ -1441,7 +1505,7 @@ impl MediaSender {
             return None;
         }
         let sample = self.network.headroom(now, frame, self.cfg.deadline_us)?;
-        let feedback = self.last_observation()?.feedback;
+        let feedback = self.path_feedback(now)?;
         if feedback.loss_permille > 0
             || !resources::timely_feedback(self.rtt_us, u64::from(feedback.queue_delay_us))
         {
@@ -1514,8 +1578,8 @@ impl MediaSender {
         // 不把为修复准备的短时速度交给新视频。
         if pacer.restarting_media(now)
             && self
-                .last_observation()
-                .is_some_and(|o| o.feedback.queue_delay_us != 0)
+                .path_feedback(now)
+                .is_some_and(|o| o.queue_delay_us != 0)
         {
             return (normal.min(self.rate_bps()), None);
         }
@@ -1780,8 +1844,8 @@ impl MediaSender {
 
     fn resend_after_us(&self) -> u64 {
         let queue = self
-            .last_observation()
-            .map_or(0, |o| u64::from(o.feedback.queue_delay_us));
+            .path_feedback(self.clock)
+            .map_or(0, |o| u64::from(o.queue_delay_us));
         self.rtt_us.saturating_add(queue).max(1)
     }
 
@@ -2242,7 +2306,7 @@ impl MediaSender {
 
         let (lost, feedback) = std::mem::take(&mut self.notes);
         self.refresh = Refresh::default();
-        let fec = self.fec_permille();
+        let fec = budget::fec_permille(plan.inputs.profile.fec_permille, plan.inputs.feedback);
         // 开编时冻结输入归属。编码期间的下一次采集不能改变该任务。
         let service = self.service_budget(start, &plan, fec);
         let changed = self.input_since.is_some();
@@ -2322,7 +2386,11 @@ impl MediaSender {
     /// 切路隔离原片和路径证据，已有参考仍按各自的确认结算。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.capacity.path_changed(self.last_frame);
-        self.network.path_changed(now);
+        let office_reports = self.office_motion && self.reports;
+        self.network.path_changed(now, office_reports);
+        if office_reports {
+            self.scale.path_changed();
+        }
         if self.office_motion {
             self.start_probe = None;
             self.pending_probe = None;
@@ -2368,8 +2436,8 @@ impl MediaSender {
 
     fn receipt_wait(&self) -> flight::Wait {
         let drain_bps = self
-            .last_observation()
-            .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
+            .path_feedback(self.clock)
+            .map(|o| u64::from(o.recv_bytes_per_s).saturating_mul(8))
             .filter(|bps| *bps > 0)
             .unwrap_or_else(|| self.rate_bps());
         flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps)
@@ -2520,7 +2588,7 @@ impl MediaSender {
         if self.office_motion && self.governor.motion_fps() != before {
             let (task_mean, decode_mean, decoder_queue, guard, _) = self.capacity.summary(now);
             let limits = self.governor.limits();
-            let feedback = self.last_observation().map(|o| o.feedback);
+            let feedback = self.path_feedback(now);
             self.event(format!(
                 "office_motion_step frame={} from={before} to={} fit={} cpu={} bytes={} budget={} \
                  slice_qp={slice_qp:?} measured={} task_us={} encode_us={encode_us} \
@@ -2548,7 +2616,7 @@ impl MediaSender {
             ));
         }
         if encoded.key {
-            self.key_sent = Some((job.frame_id, now));
+            self.key_sent = Some((job.frame_id, job.started, now));
             // 编出来的尺寸在帧头里（缩放、按控制端窗口适配之后的）：原尺寸要多少码率按它推算
             let size =
                 FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
@@ -2569,7 +2637,19 @@ impl MediaSender {
             self.last_frame
         };
         let max = self.symbol_width();
-        let (floor, loss) = job.protection;
+        // 编码跨过路由事件时，旧报价不能决定新路的纠错和布局。
+        let crossed = self.office_motion
+            && self.reports
+            && self.network.boundary().is_some_and(|at| job.started <= at);
+        let (floor, loss) = if crossed {
+            let fresh = self.path_feedback(now);
+            (
+                budget::fec_permille(self.network.profile().fec_permille, fresh),
+                fresh.map_or(0, |f| f.loss_permille),
+            )
+        } else {
+            job.protection
+        };
         let protected = self.fec == Fec::Rs
             && job.burst_limit.is_some()
             && !encoded.key
@@ -2587,13 +2667,17 @@ impl MediaSender {
         } else if job.service.is_some() && now.since(job.started) >= job.interval_us {
             // 异步编码跨过报价周期。参考已经提交，普通列宽按当前保护要求结算，
             // 不向开编预算追溯收费，也不能继续按原报价削减校验填充。
-            (max, self.fec_permille())
+            (
+                max,
+                budget::fec_permille(self.network.profile().fec_permille, self.path_feedback(now)),
+            )
         } else {
             (max, floor)
         };
         let initial = max;
         let max = job
             .delayed_window
+            .filter(|_| !crossed)
             .filter(|_| {
                 self.codec == Codec::H264 && self.fec == Fec::Rs && !encoded.key && !protected
             })
@@ -2603,6 +2687,7 @@ impl MediaSender {
         // 像素一致只证明可复用画面。合并后的输入即使相同，也不借用补清晰的额度。
         let background = job
             .service
+            .filter(|_| !crossed)
             .filter(|s| !s.has_input && !encoded.key && hint.is_some_and(Hint::same_as_previous));
         // 保护报价失效只影响分片布局，暂缓恢复资格仍按实际总量判定。
         let max = background
@@ -2840,7 +2925,7 @@ impl MediaSender {
         observe: impl FnMut(repair::Decision),
         settled: impl FnMut(Settlement),
     ) -> Result<Vec<Outgoing>, Error> {
-        let input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
+        let mut input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
         #[cfg(feature = "network-trace")]
         diag::event("feedback.accept", TraceKey::None, || {
             format!(
@@ -2855,18 +2940,14 @@ impl MediaSender {
         });
 
         self.touch(now);
-        if self.office_motion
-            && input.arrivals.as_ref().is_some_and(|r| {
-                self.network.attempts.after_frontier(r.base_seq) && !r.arrivals.is_empty()
-            })
-            && (input.feedback.loss_permille > 0
-                || u64::from(input.feedback.queue_delay_us) >= office::PERIOD_US)
-        {
-            self.network.suspend_growth(now);
-        }
-        let update = self
-            .network
-            .feedback(now, input.arrivals.as_ref(), self.rtt_us);
+        let update = self.network.feedback(
+            now,
+            input.arrivals.as_ref(),
+            self.rtt_us,
+            (self.office_motion && self.reports)
+                .then_some((&mut input.feedback, self.cfg.deadline_us)),
+        );
+        let use_summary = update.use_summary;
         self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
@@ -2874,11 +2955,24 @@ impl MediaSender {
                 !self.network.attempts.received(id)
             });
         // 不对含丢包或跨帧缺口的回报延期。PROGRESS 本身不能证明原片送达。
-        let clean_report = input.feedback.loss_permille == 0
+        let clean_report = use_summary
+            && input.feedback.loss_permille == 0
             && input
                 .arrivals
                 .as_ref()
                 .is_some_and(|r| !r.arrivals.is_empty() && r.arrivals.iter().all(Option::is_some));
+        let history = history.map(|(gap, seq)| {
+            gap.begin_path(self.network.boundary());
+            (gap, seq)
+        });
+        let history = if use_summary {
+            history
+        } else {
+            if let Some((gap, _)) = history {
+                gap.reset();
+            }
+            None
+        };
         Ok(self.plan_repairs(now, &requests, clean_report, history, observe))
     }
 
@@ -2995,7 +3089,7 @@ impl MediaSender {
     pub fn fec_permille(&self) -> u16 {
         budget::fec_permille(
             self.network.profile().fec_permille,
-            self.last_observation().map(|o| o.feedback),
+            self.path_feedback(self.clock),
         )
     }
 
@@ -3018,7 +3112,10 @@ impl MediaSender {
         settled: impl FnMut(Settlement),
     ) {
         if self.encoder.is_none() || self.office_motion {
-            if feedback.queue_delay_us >= self.profile().high_delay_us {
+            if feedback.queue_delay_us >= self.profile().high_delay_us
+                || (feedback.queue_delay_us >= self.profile().low_delay_us
+                    && self.scale.route_goal(now).is_some())
+            {
                 self.capacity.interrupt_motion(now);
             }
             self.capacity
@@ -3228,9 +3325,20 @@ impl MediaSender {
         if !self.office_motion || !frame.motion || elapsed == 0 || elapsed > self.cfg.deadline_us {
             return;
         }
+        let goal = self.scale.route_goal(now);
+        if goal.is_some()
+            && (queue_delay_us >= self.profile().low_delay_us
+                || self
+                    .network
+                    .boundary()
+                    .is_none_or(|at| frame.published <= at))
+        {
+            self.capacity.interrupt_motion(now);
+            return;
+        }
         let Some(run) = self
             .capacity
-            .motion_receipt(id, frame.published, frame.bytes)
+            .motion_receipt(id, frame.published, frame.bytes, goal)
         else {
             return;
         };
@@ -3244,7 +3352,7 @@ impl MediaSender {
         {
             self.refresh.restore = true;
             self.event(format!(
-                "编码分辨率升回原尺寸：截至 {id} 连续三张运动帧原片送达，共 {} 字节，用时 {span} µs", run.total
+                "编码分辨率升回原尺寸：截至 {id} 连续 {} 张运动帧原片送达，共 {} 字节，用时 {span} µs", run.count, run.total
             ));
         }
     }
@@ -3254,6 +3362,7 @@ impl MediaSender {
         let intent = self.reference.assess(event);
         if event.result != Outcome::Delivered {
             if event.id >= self.reference.anchor() {
+                self.scale.clear_idle_sample();
                 self.capacity.break_delivery_run();
             }
             if let Some(ring) = &mut self.stage_identities {
@@ -3267,9 +3376,16 @@ impl MediaSender {
         if event.result == Outcome::Unconfirmed {
             return;
         }
-        if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == event.id) {
+        if let Some((_, started, sent)) = self.key_sent.filter(|(key, _, _)| *key == event.id) {
             if event.result == Outcome::Delivered {
-                self.scale.on_key_delivered(now.since(sent), self.rtt_us);
+                if self.office_motion
+                    && self.reports
+                    && self.network.boundary().is_some_and(|at| started <= at)
+                {
+                    self.scale.acknowledge_key();
+                } else {
+                    self.scale.on_key_delivered(now.since(sent), self.rtt_us);
+                }
             }
             self.key_sent = None;
         }
