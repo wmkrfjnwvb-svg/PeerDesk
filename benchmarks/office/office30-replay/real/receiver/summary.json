@@ -1,0 +1,15 @@
+{
+  "recordings": 238,
+  "events": 837718,
+  "handoffs": 837718,
+  "evidence": {
+    "first_packet_and_return": 229,
+    "return_only_or_partial_arrival": 8,
+    "partial": 1
+  },
+  "serial_sessions": 229,
+  "decode_scale": 1.0,
+  "integrity": "pass",
+  "motion_verdict": "unknown",
+  "actual_display": "unknown"
+}

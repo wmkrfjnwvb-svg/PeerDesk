@@ -1,0 +1,2 @@
+source,frames,content,payload_bytes,large,paced_eligible,paced_censored,paced_over_period,clock_early,encode_us_n,encode_us_p95,age_us_n,age_us_p95,queue_us_n,queue_us_p95,rtt_us_n,rtt_us_p95,cover_us_n,cover_us_p95,paced_us_n,paced_us_p95,clock_wait_us_n,clock_wait_us_p95
+U0001,420,237,4385843,3,419,0,5,169,420,16826,420,22989,419,10405,419,39462,420,68786,419,6652,237,42642
