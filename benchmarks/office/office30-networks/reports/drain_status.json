@@ -1,0 +1,18 @@
+{
+  "integrity": "pass",
+  "pacing_regression": "pass",
+  "actual_motion_30fps": "unknown",
+  "actual_quality_vs_v1": "unknown",
+  "history": {
+    "regression": "fail",
+    "steady_30fps": "fail",
+    "eq30_pct": 59.63403365680082,
+    "insufficient": 224
+  },
+  "stress": {
+    "regression": "fail",
+    "steady_30fps": "fail",
+    "eq30_pct": 17.627751907328157,
+    "insufficient": 96
+  }
+}

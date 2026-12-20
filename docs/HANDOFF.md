@@ -2,11 +2,13 @@
 
 ## 当前重构分支 · 办公 H.264 与全网验收
 
+最新已测代码 `a2246ca919b6c6a39f0593ec3c5860617a3abbcd` 对照 v1-codex `98a4470c342ea6c07c428c08ea153a5b886dea65`。先看[慢端修复、34 场验收、7 场网络与参考链实验](../benchmarks/office/office30-networks/DRAIN.md)。历史和压力分别为 59.63% 和 17.63%，均失败。实机记录完整性通过，实际 30 帧和同源画质未知。原始明细在 slow25 分卷，无需重跑。下文全网数字仍对应旧版 R2。
+
 **当前不能发布。** 在 `refactor/office30-control` 保留 30 帧目标和 v1 的画质。历史 26 场、压力 8 场、微软固定与接入、MMSys、4G、两类 5G 等网络场景都要通过。全量已跑完并从分卷复算。微软固定 0/144、微软接入 0/24、UCC 4G 0/26、两组 5G 合计 0/15，九组合计 0/258。历史 26 场和压力 8 场也未过。先查[逐组对照和原始日志](../benchmarks/office/office30-networks/README.md)和[还原步骤](../scripts/office30/NETWORKS.md)，不必重跑旧版。4G 原场有一条全程 33 秒零下行，保留失败，另测恢复。验收统计采集源不同且投影到屏幕的画面，不能用开编数、平均码率或重复显示替代。
 
 本次全量候选固定为 `7455f524a5a893b015b4c4bcbd5895e6e7321c1f`，参照为 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。旧版全量证据沿用 `bench/office30-v1-vs-fc80f0b` 的 `e4dcfe06d20d0c4b3fe60da2e4d588160799bd18`。后续采集重排、连续小帧交付与校验间隔仅做了[选场对照](../benchmarks/office/office30-networks/TRIALS.md)，不能沿用本轮结果。新候选复用 v1 的归档，不重复跑旧版。
 
-[按源和收包拆分的诊断](../benchmarks/office/office30-networks/STAGES.md)已对 258 场的两个版本复算。5Gophers 整场多解 53 张，提交反少 64 张。另有 4G 两场、5G 一场共 7 段动作被零下行完全覆盖，原场保留失败，恢复单列。关注参考帧缺片等待和稳态显示时钟。探测错峰、断流时重置容量和仅发单包探测均有代价，已撤回，实验补丁与日志见上面的选场对照。最新开发候选为 `5e0a34d1c11b924617d904c2f039e2ac0166c825`，见[连续运动原片签收的升档对照](../benchmarks/office/office30-networks/MOTION_SCALE.md)。r17c 网络选测 0/32，历史与压力稳态占比分别为 60.24% 和 17.63%，综合均未通过。原始证据见 motion 与 check17 分卷。R2 全量仅代表 R2。
+[按源和收包拆分的诊断](../benchmarks/office/office30-networks/STAGES.md)已对 258 场的两个版本复算。5Gophers 整场多解 53 张，提交反少 64 张。另有 4G 两场、5G 一场共 7 段动作被零下行完全覆盖，原场保留失败，恢复单列。关注参考帧缺片等待和稳态显示时钟。探测错峰、断流时重置容量和仅发单包探测均有代价，已撤回，实验补丁与日志见上面的选场对照。此前开发候选为 `5e0a34d1c11b924617d904c2f039e2ac0166c825`，见[连续运动原片签收的升档对照](../benchmarks/office/office30-networks/MOTION_SCALE.md)。r17c 网络选测 0/32，历史与压力稳态占比分别为 60.24% 和 17.63%，综合均未通过。原始证据见 motion 与 check17 分卷。R2 全量仅代表 R2。
 
 后续协议修复 `98faed0392503fe78c93c5f20ed4f18483c2a18f` 保留独立签收标志、对齐仿真发送时机。已撤回静止尾帧额外回报。详见[两场机制对照和 32 场实验](../benchmarks/office/office30-networks/CONFIRMATION.md)。该试验的结果不能作为协议修复版的成绩。
 
