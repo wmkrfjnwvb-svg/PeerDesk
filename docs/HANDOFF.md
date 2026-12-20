@@ -1,6 +1,12 @@
 # PeerDesk 开发交接
 
-## 当前重构分支 · 真实事件回放与办公 30 帧
+## 当前重构分支 · 办公 H.264 与全网验收
+
+**当前不能发布。** 在 `refactor/office30-control` 保留 30 帧目标和 v1 的画质。历史 26 场、压力 8 场、微软固定与接入、MMSys、4G、两类 5G 等网络场景都要通过。明细与复算见[网络批次](../scripts/office30/NETWORKS.md)。验收统计采集源不同且投影到屏幕的画面，不能用开编数、平均码率或重复显示替代。
+
+本次全量候选固定为 `7455f524a5a893b015b4c4bcbd5895e6e7321c1f`，参照为 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。旧版全量证据沿用 `bench/office30-v1-vs-fc80f0b` 的 `e4dcfe06d20d0c4b3fe60da2e4d588160799bd18`。后续采集重排提交 `b284a1ecadbdb955929ae9e23334b66f479b9bd8` 只做了选场对照，不能沿用本轮结果。新候选复用 v1 的归档，不重复跑旧版。
+
+## 上轮重构分支 · 真实事件回放与办公 30 帧
 
 **refactor/office30-control 尚未通过画质与稳态门槛。** H.264 运动开编和传输代码为 `15456d1b9b10c48507fd5f54a8af154ab65e9537`，源自 `perf/office-motion-delivery` 的 `fc80f0b9d21da5625a1d5beaf4a862dc43d7f620`。软件仿真配对参照是 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。真实事件与门槛工具为 `a00338d1e98b3d204761fd75380b722a5e93a0dd`。
 
