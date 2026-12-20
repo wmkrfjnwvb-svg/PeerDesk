@@ -4,6 +4,14 @@
 
 日常先看 [README](README.md)、[逐动作表](results/actions.csv)、[同源差异](results/paired.csv) 和 [切窗时间线](results/switches.csv)。如果只需要查一帧，按 `suite`、`world`、`version` 定位。仓库根目录用 Python 3.10+ 标准库即可。
 
+**最短校验命令**　已取得完整归档时，在仓库根目录执行下列命令。默认仅核对 SHA-256、场景对应和分片索引。加 `--rebuild` 会在临时目录里从原始日志重建六张表并逐字节比对，需约 1 GB 空闲空间。另加 `--network` 会轮流检查全部逐函数 CSV，需安装 `zstd`。三种用法均不会运行仿真、调用编解码器或更改归档。
+
+```bash
+python3 -IB benchmarks/office/30fps-98a4470-fc80f0b/verify.py
+```
+
+如需保留复算的文件，可逐步执行以下命令。
+
 ```bash
 set -eu
 d=benchmarks/office/30fps-98a4470-fc80f0b
@@ -57,7 +65,7 @@ python3 -IB "$d/network.py" verify "$d/network"
 
 ## 口径
 
-1. `sessions.csv` 为每次仿真的整场统计。冻结、模糊时长、首图和最长等待沿用原工具定义。整场 `sent_mbps` 按发送字节乘 8 除以仿真秒数及 1,000,000 计算，含静止期。目标码率、链路容量、帧载荷和线上字节是四种量。`wall_ms` 受并行任务和 CPU 配额影响，不解释为产品速度。
+1. `sessions.csv` 为每次仿真的整场统计。冻结、模糊时长、首图和最长等待沿用原工具定义。整场 `sent_mbps` 按发送字节乘 8 除以仿真秒数及 1,000,000 计算，含静止期。目标码率、链路容量、帧载荷和线上字节是四种量。`rate_p50_kbps` 和 `rate_p5_kbps` 按反馈条数统计。查时间加权的控制速率用 `logs/*.runs.csv` 中的 `rate_time_p50_kbps`、`rate_time_p5_kbps`。同一行的 `window_bytes` 给出每两秒实际发出字节，末窗可能不足两秒。定义见 [batch.rs](../../../crates/e2e/examples/batch.rs#L23-L24)。`wall_ms` 受并行任务和 CPU 配额影响，不解释为产品速度。
 2. `actions.csv` 单列连续滚动与拖动。按 `opportunities.csv` 还原源状态，校验每阶段末的源计数。采用仓库 [motion.py](../../../scripts/office-replay/motion.py) 的 60 Hz 刷新投影与精确滑窗。仿真 `shown_us` 不是物理实显。每次刷新只取最新完成帧，按源序列递增去重。源变化和首次显示都在阶段内才算新帧。末尾才发出的图可能跨段显示，所以须同时看响应和未覆盖数。源采样周期为整数微秒，30.0003 一类结果仅是截断。
 3. `new_fps` 与 `timely_fps` 为 16 个刷新相位等权平均，后者另要求首次显示在源变化 100 ms 内。`min_1s`、`max_1s`、`worst_gap_ms` 取全部相位最差边界，最长间隔包含段首尾。`phases_ge25` 和 `phases_band` 为每个完整一秒滑窗都满足 ≥25 或 25–30 的相位数。相位相关，不能当作独立用户。60 Hz 输入可能超过 30，不代表满足目标节奏。
 4. `gap_p95_ms` 只看零相位内部相邻新状态。每次变化追到首次显示该状态或更晚状态，允许跨段，记录响应 P95、P99 和未被覆盖的数量 `missing`。未响应不记作零，不进入响应分位。分位数采用向上取整的最近秩。零相位是同一把尺，未覆盖其他相位延迟。首次阻塞按变化时首个原因计一次，多个约束可能同时成立。
