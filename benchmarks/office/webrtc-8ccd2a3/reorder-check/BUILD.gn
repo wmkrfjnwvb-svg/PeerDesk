@@ -1,0 +1,22 @@
+import("//webrtc.gni")
+rtc_executable("checks") {
+  testonly = true
+  sources = [
+    "//modules/video_coding/nack_requester_unittest.cc",
+    "reorder_test.cc",
+  ]
+  deps = [
+    "//api/task_queue",
+    "//api/units:time_delta",
+    "//api/units:timestamp",
+    "//modules:module_api",
+    "//modules/video_coding:nack_requester",
+    "//rtc_base:checks",
+    "//system_wrappers",
+    "//test:create_test_field_trials",
+    "//test:run_loop",
+    "//test:test_support",
+    "//test/time_controller",
+    "//testing/gtest:gtest_main",
+  ]
+}
