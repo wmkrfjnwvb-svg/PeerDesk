@@ -259,14 +259,22 @@
 -  } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty()) {
 +  } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty() &&
 +             CanSendRegularPadding()) {
-@@ -514,0 +518,6 @@
-+      // Match the desktop still interval. Repairs, probes made of padding
-+      // and keepalives must never extend normal padding on an idle screen.
+@@ -496,0 +500,5 @@
++          // One non-empty ordinary padding batch per completed desktop
++          // frame. A batch may contain several packets. Keep probes separate.
++          if (desktop_padding_ && !is_probing) {
++            video_padding_until_ = Timestamp::MinusInfinity();
++          }
+@@ -514,0 +523,8 @@
++      // Only the last media fragment opens a padding window. An incomplete
++      // next frame cancels an unspent opportunity, never accumulating credit.
 +      if (desktop_padding_ && packet_type == RtpPacketMediaType::kVideo &&
 +          rtp_packet->payload_size() > 0) {
-+        video_padding_until_ = now + TimeDelta::Millis(200);
++        video_padding_until_ = rtp_packet->Marker()
++                                   ? now + TimeDelta::Millis(200)
++                                   : Timestamp::MinusInfinity();
 +      }
-@@ -617,1 +626,2 @@
+@@ -617,1 +633,2 @@
 -  if (padding_rate_ > DataRate::Zero() && padding_debt_ == DataSize::Zero()) {
 +  if (padding_rate_ > DataRate::Zero() && padding_debt_ == DataSize::Zero() &&
 +      CanSendRegularPadding()) {

@@ -148,7 +148,7 @@ RECEIVER_PATCHES = ("reorder.patch", "feedback.patch", "assembled.patch", "idle.
 REORDER = {
     "modules/pacing/pacing_controller.cc": (
         "b4f4d95ee346039a0f418e51eb2c1011d4e47e3e159dd0fe8be63e9d8e128e5f",
-        "e11a680a016735ebae8581fe8e51f4683509017d710c62b806680030eeecb97b"),
+        "412625b5ded2cfb7b12533eb4c5da4f5d94601f0b44e7db82c27e231caae88d4"),
     "modules/pacing/pacing_controller.h": (
         "131637ad4b57f44c0125faea089a58fadd8e990416c15767da0de2d7efb63f0b",
         "b3a61853e9e598b9d5829eb8c0366949467828187956822d00fb179703b173ec"),

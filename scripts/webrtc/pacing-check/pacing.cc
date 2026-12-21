@@ -13,47 +13,95 @@ class ActiveVideoPaddingTest : public PacingControllerTest {
 
   const FieldTrials active_ =
       CreateTestFieldTrials("PeerDesk-ActiveVideoPadding/Enabled/");
-  PacingControllerProbing sender_;
+  struct CountingSender : PacingControllerProbing {
+    int batches = 0;
+    std::vector<std::unique_ptr<RtpPacketToSend>> GeneratePadding(
+        DataSize target) override {
+      auto packets = PacingControllerProbing::GeneratePadding(target);
+      if (!packets.empty()) {
+        ++batches;
+      }
+      return packets;
+    }
+  };
+  CountingSender sender_;
   PacingController pacer_{&clock_, &sender_, active_};
+
+  void Video(bool marker, size_t bytes = 1000) {
+    auto packet = video_.BuildNextPacket(bytes);
+    packet->SetMarker(marker);
+    pacer_.EnqueuePacket(std::move(packet));
+    pacer_.ProcessPackets();
+  }
+
+  void NextWake() {
+    AdvanceTimeUntil(pacer_.NextSendTime());
+    pacer_.ProcessPackets();
+  }
 };
 
-TEST_F(ActiveVideoPaddingTest, VideoRenewsPaddingThenQuietStopsBothWakeAndSend) {
-  // Each 1000-byte packet covers 80 ms at the native screencast floor.
-  for (int i = 0; i < 5; ++i) {
-    pacer_.EnqueuePacket(video_.BuildNextPacket());
-    pacer_.ProcessPackets();
-    ASSERT_EQ(sender_.packets_sent(), i + 1);
-    ASSERT_EQ(pacer_.NextSendTime(), clock_.CurrentTime() + TimeDelta::Millis(80));
-    AdvanceTimeUntil(pacer_.NextSendTime());
-  }
+TEST_F(ActiveVideoPaddingTest, OneOrdinaryBatchUntilTheNextFrame) {
+  Video(true);
+  EXPECT_EQ(pacer_.NextSendTime() - clock_.CurrentTime(), TimeDelta::Millis(80));
+  NextWake();
+  ASSERT_EQ(sender_.batches, 1);
+  EXPECT_EQ(pacer_.NextSendTime() - clock_.CurrentTime(),
+            PacingController::kPausedProcessInterval);
+  clock_.AdvanceTimeMilliseconds(50);
   pacer_.ProcessPackets();
-  const int active_padding = sender_.padding_sent();
-  ASSERT_GT(active_padding, 0);
+  EXPECT_EQ(sender_.batches, 1);
+  Video(true);
+  NextWake();
+  EXPECT_EQ(sender_.batches, 2);
+}
 
-  // The pending ordinary wake is already due when the scheduler wakes late.
-  clock_.AdvanceTimeMilliseconds(119);
+TEST_F(ActiveVideoPaddingTest, UnspentWindowExpiresAtTwoHundredMilliseconds) {
+  Video(true);
+  clock_.AdvanceTimeMicroseconds(199999);
   EXPECT_LE(pacer_.NextSendTime(), clock_.CurrentTime());
-  clock_.AdvanceTimeMilliseconds(1);
+  clock_.AdvanceTimeMicroseconds(1);
   EXPECT_GT(pacer_.NextSendTime(), clock_.CurrentTime());
-  for (int i = 0; i < 9; ++i) {
-    AdvanceTimeUntil(pacer_.NextSendTime());
-    pacer_.ProcessPackets();
-    ASSERT_EQ(sender_.padding_sent(), active_padding);
-    ASSERT_EQ(pacer_.NextSendTime() - clock_.CurrentTime(),
-              PacingController::kPausedProcessInterval);
-  }
+  pacer_.ProcessPackets();
+  EXPECT_EQ(sender_.batches, 0);
+}
 
-  // No credit from four seconds of idle time. Resume on the next real frame.
+TEST_F(ActiveVideoPaddingTest, FragmentsCancelUnspentWindowUntilMarker) {
+  Video(true, 100);
+  clock_.AdvanceTimeMilliseconds(3);
+  Video(false, 100);
+  ASSERT_EQ(sender_.packets_sent(), 2);
+  EXPECT_GT(pacer_.NextSendTime() - clock_.CurrentTime(), TimeDelta::Millis(200));
+  clock_.AdvanceTimeMilliseconds(20);
+  Video(true, 100);
+  NextWake();
+  EXPECT_EQ(sender_.batches, 1);
+}
+
+TEST_F(ActiveVideoPaddingTest, EmptyGenerationDoesNotConsumeOpportunity) {
+  Video(true);
+  sender_.SetCanGeneratePadding(false);
+  NextWake();
+  EXPECT_EQ(sender_.batches, 0);
+  EXPECT_GT(pacer_.NextSendTime(), clock_.CurrentTime());
+  sender_.SetCanGeneratePadding(true);
+  NextWake();
+  EXPECT_EQ(sender_.batches, 1);
+}
+
+TEST_F(ActiveVideoPaddingTest, MarkersNeverAccumulateAndBatchCanSpanPackets) {
+  pacer_.SetPacerConfig(PacerConfig::Create(
+      clock_.CurrentTime(), kTargetRate, kTargetRate));
+  Video(true, 100);
+  Video(true, 100);
+  for (int i = 0; i < 20 && sender_.batches == 0; ++i) {
+    NextWake();
+  }
+  ASSERT_EQ(sender_.packets_sent(), 2);
+  ASSERT_EQ(sender_.batches, 1);
+  EXPECT_GT(sender_.padding_packets_sent(), 1);
   clock_.AdvanceTimeMilliseconds(25);
-  pacer_.EnqueuePacket(video_.BuildNextPacket());
-  ASSERT_EQ(pacer_.NextSendTime(), clock_.CurrentTime());
   pacer_.ProcessPackets();
-  EXPECT_EQ(sender_.packets_sent(), 6);
-  EXPECT_EQ(sender_.padding_sent(), active_padding);
-  EXPECT_EQ(pacer_.NextSendTime(), clock_.CurrentTime() + TimeDelta::Millis(80));
-  AdvanceTimeUntil(pacer_.NextSendTime());
-  pacer_.ProcessPackets();
-  EXPECT_EQ(sender_.padding_sent(), 2 * active_padding);
+  EXPECT_EQ(sender_.batches, 1);
 }
 
 TEST_F(ActiveVideoPaddingTest, RepairsAudioAndEmptyVideoDoNotStartPadding) {
@@ -62,7 +110,9 @@ TEST_F(ActiveVideoPaddingTest, RepairsAudioAndEmptyVideoDoNotStartPadding) {
                                    kVideoSsrc, 1, 1, 100));
   pacer_.EnqueuePacket(BuildPacket(RtpPacketMediaType::kForwardErrorCorrection,
                                    kVideoSsrc, 2, 1, 100));
-  pacer_.EnqueuePacket(video_.BuildNextPacket(0));
+  auto empty = video_.BuildNextPacket(0);
+  empty->SetMarker(true);
+  pacer_.EnqueuePacket(std::move(empty));
   pacer_.ProcessPackets();
   EXPECT_EQ(sender_.packets_sent(), 4);
   EXPECT_EQ(pacer_.NextSendTime() - clock_.CurrentTime(),
@@ -73,8 +123,7 @@ TEST_F(ActiveVideoPaddingTest, RepairsAudioAndEmptyVideoDoNotStartPadding) {
 }
 
 TEST_F(ActiveVideoPaddingTest, CongestedKeepaliveDoesNotArmPadding) {
-  pacer_.EnqueuePacket(video_.BuildNextPacket());
-  pacer_.ProcessPackets();
+  Video(true);
   pacer_.SetCongested(true);
   pacer_.EnqueuePacket(video_.BuildNextPacket());
   clock_.AdvanceTimeMilliseconds(499);
