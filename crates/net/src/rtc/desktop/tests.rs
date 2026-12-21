@@ -165,14 +165,23 @@ fn motion_scale_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() 
     let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
     let native = (1920, 1080);
     for at in [0, STILL_US] {
-        a.update(Time(at), true, 0, native, None, Some(1_000_000));
+        a.update(Time(at), true, 0, native, None, Some(1_000_000), false);
     }
     assert_eq!((a.fps, a.scale), (30, TEXT_SCALE));
     for at in [400_000, 400_000 + STILL_US] {
-        a.update(Time(at), true, 0, native, None, Some(150_000));
+        // Cheap prior pictures never veto a frame-rate reduction.
+        a.update(Time(at), true, 0, native, None, Some(150_000), true);
     }
     assert_eq!((a.fps, a.scale), (10, scale::START_PERMILLE));
-    a.update(Time(1_000_000), false, 400_000, native, None, Some(150_000));
+    a.update(
+        Time(1_000_000),
+        false,
+        400_000,
+        native,
+        None,
+        Some(150_000),
+        false,
+    );
     assert_eq!(a.scale, scale::START_PERMILLE);
     a.update(
         Time(4_000_000),
@@ -181,12 +190,136 @@ fn motion_scale_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() 
         native,
         None,
         Some(150_000),
+        false,
     );
     assert_eq!((a.fps, a.scale), (30, FULL_PERMILLE));
     for at in [5_000_000, 5_000_000 + STILL_US] {
-        a.update(Time(at), true, 0, native, Some((640, 360)), Some(200_000));
+        a.update(
+            Time(at),
+            true,
+            0,
+            native,
+            Some((640, 360)),
+            Some(200_000),
+            false,
+        );
     }
     assert_eq!((a.fps, a.scale), (30, TEXT_SCALE));
+}
+
+#[test]
+fn motion_cost_requires_recent_continuous_pictures_at_one_size_and_generation() {
+    let mut cost = MotionCost::default();
+    let size = (1280, 720);
+    // The first sample falls just outside a naive 200 ms lookback at the
+    // decision tick. The six consecutive pictures still cover six slots.
+    let now = Time(4_281_250);
+    let samples = [
+        (4_080_209, 528),
+        (4_114_584, 826),
+        (4_147_917, 917),
+        (4_181_250, 1127),
+        (4_214_584, 1197),
+        (4_247_917, 949),
+    ];
+    for (at, bytes) in samples {
+        assert!(!cost.fits(now, 1, size, 30, 1_000_000));
+        cost.push(Time(at), 1, size, 30, bytes);
+    }
+    // 5544 bytes for six pictures at 30 Hz.
+    assert!(cost.fits(now, 1, size, 30, 221_760));
+    assert!(!cost.fits(now, 1, size, 30, 221_759));
+    assert!(!cost.fits(now, 2, size, 30, 1_000_000));
+    assert!(!cost.fits(now, 1, (640, 360), 30, 1_000_000));
+    assert!(!cost.fits(now, 1, size, 60, 1_000_000));
+    assert!(!cost.fits(now.plus(33_334), 1, size, 30, 1_000_000));
+    cost.push(now.plus(33_334), 1, size, 30, 100);
+    assert_eq!(cost.frames.len(), 1);
+    cost.push(now.plus(66_667), 1, (640, 360), 30, 100);
+    assert_eq!(cost.frames.len(), 1);
+    cost.push(now.plus(100_000), 2, (640, 360), 30, 100);
+    assert_eq!(cost.frames.len(), 1);
+}
+
+#[test]
+fn fitting_motion_defers_only_the_resize_and_keeps_the_original_timer() {
+    for overload in [false, true] {
+        let (mut d, _) = session();
+        let first = offer(&mut d, 0, 1, 0).unwrap();
+        acknowledge(&d, &first);
+        feedback(&d.feedback).rate = Some(24_000);
+        for seq in 2..=7 {
+            let sample = offer(&mut d, (seq - 1) * SECOND / 30 + 1, seq, 0).unwrap();
+            acknowledge(&d, &sample);
+            feedback(&d.feedback).motion_cost.push(
+                sample.offered_at,
+                sample.generation,
+                sample.size(),
+                sample.fps,
+                100,
+            );
+        }
+        let at = d.next_due();
+        assert_eq!(at, Time(233_334));
+        let next = offer(&mut d, at.0, if overload { 8 } else { 7 }, 0);
+        assert_eq!(d.target_size(), Some((320, 192)));
+        assert_eq!(d.adaptation.fps, 30);
+        assert_eq!(d.next_due(), Time(266_667));
+        if overload {
+            let sample = next.unwrap();
+            assert!(sample.changed && !sample.force_key);
+            acknowledge(&d, &sample);
+            feedback(&d.feedback).motion_cost.push(
+                sample.offered_at,
+                sample.generation,
+                sample.size(),
+                sample.fps,
+                101,
+            );
+        } else {
+            // A nominal change of tier must not open a duplicate encoding job.
+            assert!(next.is_none());
+        }
+        let down = offer(&mut d, 266_667, 9, 0).unwrap();
+        assert_eq!((down.scale_permille, down.fps), (scale::START_PERMILLE, 30));
+        assert_eq!(d.next_due(), Time(300_000));
+    }
+}
+
+#[test]
+fn only_accepted_content_counts_and_recovery_breaks_the_window() {
+    let (mut d, mut e) = session();
+    e.h264 = e
+        .h264
+        .with_hardware(|_, _, _, _| Err("软编测试".to_owned()));
+    let first = offer(&mut d, 0, 1, 0).unwrap();
+    e.encode(&first, 10, 1, true, 785_000, 30.0, 785_000)
+        .unwrap()
+        .unwrap();
+    e.accepted(10);
+    let next = offer(&mut d, 33_334, 2, 1).unwrap();
+    let au = e
+        .encode(&next, 20, 33_334, false, 785_000, 30.0, 785_000)
+        .unwrap()
+        .unwrap();
+    assert!(!au.key);
+    e.accepted(19);
+    assert!(feedback(&d.feedback).motion_cost.frames.is_empty());
+    e.accepted(20);
+    e.accepted(20);
+    assert_eq!(d.take_records().len(), 2);
+    assert_eq!(
+        feedback(&d.feedback).motion_cost.frames,
+        [(next.offered_at, u32::try_from(au.annex_b.len()).unwrap())]
+    );
+    d.refresh();
+    let repair = offer(&mut d, 66_667, 2, 1).unwrap();
+    assert!(repair.force_key);
+    e.encode(&repair, 30, 66_667, true, 785_000, 30.0, 785_000)
+        .unwrap()
+        .unwrap();
+    e.accepted(30);
+    assert!(feedback(&d.feedback).motion_cost.frames.is_empty());
 }
 
 #[test]
@@ -344,8 +477,9 @@ fn motion_tier_uses_exact_cost_and_recovers_only_after_sustained_capacity() {
         (u64::from(w) * u64::from(h) * scale::UP_MIN_BPS_PER_MEGAPIXEL).div_ceil(1_000_000),
     )
     .unwrap();
-    let step =
-        |a: &mut Adaptation, time, bps| a.update(Time(time), true, 0, native, None, Some(bps));
+    let step = |a: &mut Adaptation, time, bps| {
+        a.update(Time(time), true, 0, native, None, Some(bps), false)
+    };
     step(&mut a, 0, threshold);
     step(&mut a, STILL_US, threshold);
     assert_eq!((a.scale, a.fps), (TEXT_SCALE, 30));
@@ -370,6 +504,7 @@ fn viewer_limited_motion_never_selects_a_redundant_resize() {
             (1280, 720),
             Some((320, 180)),
             Some(20_000),
+            false,
         );
     }
     assert_eq!(a.scale, TEXT_SCALE);

@@ -37,12 +37,69 @@ pub struct SendRecord {
     pub took_us: u64,
 }
 
+/// Cost of sustaining the current picture size at the configured cadence.
+/// Keep only accepted access units, independent of the diagnostics consumer.
+#[derive(Debug, Default)]
+struct MotionCost {
+    generation: u64,
+    size: (u16, u16),
+    frames: VecDeque<(Time, u32)>,
+}
+
+impl MotionCost {
+    fn sample_count(fps: u32) -> usize {
+        // One adaptation interval, e.g. six samples at 30 Hz, twelve at 60 Hz.
+        usize::try_from((STILL_US * u64::from(fps)).div_ceil(SECOND))
+            .unwrap_or_default()
+            .max(2)
+    }
+
+    fn push(&mut self, at: Time, generation: u64, size: (u16, u16), fps: u32, bytes: u32) {
+        if self.generation != generation
+            || self.size != size
+            || self.frames.back().is_some_and(|&(last, _)| {
+                at <= last || at.since(last) >= 2 * (SECOND / u64::from(fps))
+            })
+        {
+            self.frames.clear();
+        }
+        self.generation = generation;
+        self.size = size;
+        if self.frames.len() == Self::sample_count(fps) {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((at, bytes));
+    }
+
+    fn fits(&self, now: Time, generation: u64, size: (u16, u16), fps: u32, bps: u32) -> bool {
+        let (Some(&(first, _)), Some(&(last, _))) = (self.frames.front(), self.frames.back())
+        else {
+            return false;
+        };
+        let hz = u64::from(fps);
+        if self.generation != generation
+            || self.size != size
+            || self.frames.len() != Self::sample_count(fps)
+            || last.since(first) > STILL_US
+            || now < last
+            || now.since(last) >= 2 * (SECOND / hz)
+        {
+            return false;
+        }
+        // Charge at the ceiling even if a wake was late. Never bank a previous,
+        // higher allocation or credit idle time to the current stream.
+        let bytes: u64 = self.frames.iter().map(|&(_, n)| u64::from(n)).sum();
+        bytes * 8 * hz <= u64::from(bps) * self.frames.len() as u64
+    }
+}
+
 #[derive(Debug, Default)]
 struct Feedback {
     emitted_source: u64,
     last_key: Option<Time>,
     poll_at: Option<Time>,
     rate: Option<u32>,
+    motion_cost: MotionCost,
     records: VecDeque<SendRecord>,
     #[cfg(feature = "rtc-sim")]
     waits: Vec<(Time, u64, u128, u64)>,
@@ -97,6 +154,7 @@ impl Adaptation {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         now: Time,
@@ -105,6 +163,7 @@ impl Adaptation {
         native: (u16, u16),
         view: Option<(u16, u16)>,
         rate: Option<u32>,
+        motion_fits: bool,
     ) {
         let floor = |(w, h): (u16, u16)| {
             (u64::from(w) * u64::from(h))
@@ -190,6 +249,13 @@ impl Adaptation {
             STILL_US
         };
         if now.since(since) >= wait {
+            // A spatial downgrade needs a new IDR. When recent deltas already
+            // fit, keep their references. Leave the candidate armed so a gap
+            // or overload restores the original decision without another wait.
+            if motion_fits && scale < self.scale && self.fps == self.ceiling && fps == self.ceiling
+            {
+                return;
+            }
             self.fps = fps;
             self.scale = scale;
             self.candidate = None;
@@ -330,9 +396,16 @@ impl Desktop {
         } else if idle >= quiet {
             self.motion = false;
         }
-        let (emitted, last_key, poll_at, rate) = {
+        let (emitted, last_key, poll_at, rate, motion_fits) = {
             let fb = feedback(&self.feedback);
-            (fb.emitted_source, fb.last_key, fb.poll_at, fb.rate)
+            let fits = self.motion
+                && fb.rate.is_some_and(|bps| {
+                    let current =
+                        scale::even_size(scale::encode_size(native, self.adaptation.scale, view));
+                    fb.motion_cost
+                        .fits(now, generation, current, self.adaptation.ceiling, bps)
+                });
+            (fb.emitted_source, fb.last_key, fb.poll_at, fb.rate, fits)
         };
         if self
             .request
@@ -351,6 +424,7 @@ impl Desktop {
             native,
             view,
             rate,
+            motion_fits && self.request.is_none(),
         );
         let scale = self.adaptation.scale;
         self.target = Some(scale::even_size(scale::encode_size(native, scale, view)));
@@ -612,6 +686,25 @@ impl peerdesk_rtc::Encoder for Encoder {
         frame.outcome = FrameOutcome::Sent {
             bytes: handoff.bytes,
         };
+        // The offer time belongs to the original input even if hardware
+        // completes it later. Polling must not make an old sample look fresh.
+        match (self.generation, frame.size) {
+            (Some(generation), Some(size))
+                if frame.class == FrameClass::Content
+                    && handoff.record.source > self.last_source
+                    && !self.request_key
+                    && frame.interval_us == Some(SECOND.div_ceil(u64::from(self.fps))) =>
+            {
+                fb.motion_cost.push(
+                    handoff.offered_at,
+                    generation,
+                    size,
+                    self.fps,
+                    handoff.bytes,
+                );
+            }
+            _ => fb.motion_cost.frames.clear(),
+        }
         // Asynchronous output A may be collected during B. Charge its full
         // access unit (including SEI) at this observation, never backdate to A.
         self.refinement
@@ -662,7 +755,13 @@ impl peerdesk_rtc::Encoder for Encoder {
         self.request_key |= force_key || sample.force_key;
         let rate = u64::from(bps).min(self.max_bps);
         self.refinement.observe(sample.offered_at, rate);
-        feedback(&self.feedback).rate = Some(u32::try_from(rate).unwrap_or(u32::MAX));
+        {
+            let mut fb = feedback(&self.feedback);
+            fb.rate = Some(u32::try_from(rate).unwrap_or(u32::MAX));
+            if rate == 0 || self.request_key {
+                fb.motion_cost.frames.clear();
+            }
+        }
         if rate == 0 {
             return Ok(None);
         }
