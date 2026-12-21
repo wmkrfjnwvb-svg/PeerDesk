@@ -235,6 +235,8 @@ struct Counter {
 }
 
 struct State {
+    #[cfg(test)]
+    block_media_before: [u64; 2],
     legs: Vec<Model>,
     relay: Option<SimRelay>,
     control: Option<[Relay; 2]>,
@@ -320,6 +322,15 @@ impl State {
             data: Some(data),
             lost: self.dropped.clone(),
         };
+        // Retire lost IDs through Packet::drop. Leave QUIC signaling alone.
+        #[cfg(test)]
+        if self.base.is_none()
+            && route < 2
+            && self.now < self.block_media_before[route]
+            && matches!(&pkt.data, Some(Data::Media(_)))
+        {
+            return;
+        }
         let src = usize::from(!forward(route));
         model.wire().send(src, 1 - src, size, pkt);
     }
@@ -486,6 +497,8 @@ impl Fabric {
             .map(|_| Model::new(&warmup, 0, None))
             .collect();
         let mut state = State {
+            #[cfg(test)]
+            block_media_before: [0; 2],
             legs,
             relay,
             control,
@@ -502,6 +515,27 @@ impl Fabric {
         // Bind the initial links before either endpoint can submit a datagram.
         state.advance(0);
         (Self(Rc::new(RefCell::new(state))), routes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn block_direct_media_before(&self, until: [u64; 2]) {
+        let mut s = self.0.borrow_mut();
+        assert!(s.base.is_none() && s.relay.is_none());
+        assert!(s.trace.iter().all(|o| o.media_id.is_none()));
+        s.block_media_before = until;
+    }
+
+    #[cfg(test)]
+    pub(super) fn handshake_counts(&self) -> [(u64, u64); 2] {
+        let s = self.0.borrow();
+        assert!(s.base.is_none() && s.relay.is_none() && s.fault.is_none());
+        [0, 1].map(|i| {
+            let c = &s.counts[i];
+            assert_eq!(c.control_drops, 0);
+            assert!(c.quic_delivered > 0);
+            assert_eq!(c.pending, 0);
+            (c.media_drops, c.media_delivered)
+        })
     }
 
     pub fn idle(&self) -> bool {

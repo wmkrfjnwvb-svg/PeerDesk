@@ -3,9 +3,13 @@
 mod control;
 pub mod desktop;
 pub mod display;
+#[cfg(test)]
+mod handshake;
 mod marker;
 mod metrics;
 mod network;
+#[cfg(test)]
+static NATIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod source_retry;
 pub mod text;
@@ -146,6 +150,8 @@ fn flexfec_evidence(sdp: &[u8]) -> (bool, bool) {
 }
 
 struct Connection {
+    #[cfg(test)]
+    handshake: Option<handshake::Observer>,
     native: World,
     fabric: Fabric,
     control: Control,
@@ -231,6 +237,8 @@ impl Connection {
         let mut playout = BufWriter::new(File::create(out.join("playout.tsv"))?);
         writeln!(playout, "world_us\tevent\tvalue")?;
         Ok(Self {
+            #[cfg(test)]
+            handshake: None,
             wire,
             playout,
             native,
@@ -287,6 +295,12 @@ impl Connection {
                     match s.as_str() {
                         "connected" => {
                             self.connected[index] = true;
+                            #[cfg(test)]
+                            if !host {
+                                if let Some(observer) = &mut self.handshake {
+                                    observer.viewer_ready = true;
+                                }
+                            }
                             desktop.refresh();
                         }
                         "new" | "connecting" | "disconnected" => self.connected[index] = false,
@@ -311,6 +325,17 @@ impl Connection {
                     writeln!(self.playout, "{at}\tdecode\t{stats}")?;
                 }
                 Notice::Stats(stats) => {
+                    #[cfg(test)]
+                    if !host && !self.connected[1] && stats.starts_with("path=direct") {
+                        if let Some(observer) = &mut self.handshake {
+                            observer.report(
+                                t - self.signaling_start,
+                                at - self.signaling_start,
+                                self.control.viewer_rtt(),
+                                &stats,
+                            )?;
+                        }
+                    }
                     if !host && stats == "sim_decode_rejected=1" {
                         self.decode_errors += 1;
                     }
@@ -327,6 +352,12 @@ impl Connection {
                 .signal(kind, &bytes)
             {
                 return Err("signaling rejected".into());
+            }
+            #[cfg(test)]
+            if kind == Signal::Candidate {
+                if let Some(observer) = &mut self.handshake {
+                    observer.accepted(t - self.signaling_start, from_host)?;
+                }
             }
         }
         for (host, bytes) in output.packets {

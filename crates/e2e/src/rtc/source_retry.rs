@@ -201,6 +201,9 @@ fn run(out: &Path, offset: u64, policy: Policy) -> Result<()> {
 
 #[test]
 fn same_millisecond_rejection_preserves_reference_and_updated_pixels() -> Result<()> {
+    let _clock = super::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let retained = std::env::var_os("PEERDESK_RETRY_TRACE");
     let root = retained.as_ref().map_or_else(
         || std::env::temp_dir().join(format!("peerdesk-rtc-retry-{}", std::process::id())),

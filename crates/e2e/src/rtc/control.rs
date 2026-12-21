@@ -419,6 +419,13 @@ impl Control {
         self.relay = Some(session);
     }
 
+    #[cfg(test)]
+    pub(super) fn viewer_rtt(&self) -> Duration {
+        let (_, conn) = self.viewer.connection.as_ref().expect("missing viewer");
+        assert!(self.connected() && !conn.is_closed());
+        conn.stats().path.rtt
+    }
+
     pub fn connected(&self) -> bool {
         self.host.pipe.bound && self.viewer.pipe.bound
     }

@@ -140,7 +140,7 @@ impl Stats {
 /// Only the viewer that can offer a relay may shorten its first direct ICE
 /// attempt. An ICE check need not appear in the transport byte counts, so
 /// require candidates in both directions and several fresh observations.
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct DirectStartup {
     local: Arc<AtomicU32>,
     sampled_local: u32,
@@ -190,6 +190,47 @@ impl DirectStartup {
         // The normal ten-second timeout remains the upper bound.
         let wait = Duration::from_secs(4).max(self.longest_rtt.saturating_mul(8));
         now.duration_since(*since) >= wait
+    }
+}
+
+/// Passive simulation of the viewer's silence predicate. No path choice,
+/// relay grant or timeout is issued here. Keep using the live stats parser.
+#[cfg(feature = "rtc-sim")]
+#[derive(Debug)]
+pub struct StartupProbe {
+    start: Instant,
+    attempt: DirectStartup,
+    previous: Stats,
+}
+
+#[cfg(feature = "rtc-sim")]
+impl StartupProbe {
+    pub fn viewer_with_fallback() -> Option<Self> {
+        Some(Self {
+            start: Instant::now(),
+            attempt: DirectStartup::for_route(false, true, &Route::Direct { stun: None })?,
+            previous: Stats::default(),
+        })
+    }
+
+    pub fn accepted_candidate(&mut self, from_host: bool) {
+        if from_host {
+            self.attempt.remote_candidate();
+        } else {
+            self.attempt.local.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Returns (transport byte counters available, silence predicate met).
+    pub fn sample(&mut self, elapsed: Duration, rtt: Duration, report: &str) -> (bool, bool) {
+        let parsed = Stats::parse(report, self.previous);
+        if let Some(s) = parsed {
+            self.previous = s;
+        }
+        (
+            parsed.is_some(),
+            self.attempt.stalled(self.start + elapsed, rtt, parsed),
+        )
     }
 }
 
