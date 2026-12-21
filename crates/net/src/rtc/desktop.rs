@@ -33,6 +33,8 @@ pub struct SendRecord {
     pub frame: record::Frame,
     pub captured_at: Option<Time>,
     pub source: u64,
+    #[cfg(feature = "rtc-sim")]
+    pub rtc_estimate: Option<(u64, u8, u8)>,
     pub backend: String,
     pub took_us: u64,
 }
@@ -558,6 +560,7 @@ impl Desktop {
             scale_permille: scale,
             fps: self.adaptation.fps,
             changed: dirty,
+            capture_seq: self.seq,
             stale: self.stale && dirty,
             refresh_id,
         })
@@ -715,6 +718,8 @@ impl Encoder {
         let record = SendRecord {
             captured_at: Some(input.captured_at),
             source: input.source,
+            #[cfg(feature = "rtc-sim")]
+            rtc_estimate: self.h264.rtc_estimate(),
             backend: self.h264.backend_name(),
             took_us,
             frame: record::Frame {
@@ -857,6 +862,7 @@ impl peerdesk_rtc::Encoder for Encoder {
         };
         self.request_key |= force_key || refresh_id.is_some();
         if rate == 0 {
+            self.h264.reset_rtc_delta();
             return Ok(None);
         }
         // The observed WebRTC fps also includes idle stretches. Its reciprocal
@@ -902,6 +908,7 @@ impl peerdesk_rtc::Encoder for Encoder {
             (changed && !requested_key && self.pending.is_empty()).then_some(
                 peerdesk_media::RtcCadence {
                     source: sample.source,
+                    capture_seq: sample.capture_seq,
                     fps: sample.fps.clamp(1, self.fps),
                 },
             ),

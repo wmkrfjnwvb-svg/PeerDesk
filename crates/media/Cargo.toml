@@ -52,6 +52,7 @@ libc = "0.2"
 libc = "0.2"
 
 [features]
+rtc-sim = []
 # 从源码编译 OpenH264（开发、测试、CI）。发布版改为运行时加载 Cisco 官方的二进制（以后加 `libloading`）。
 default = ["source"]
 source = ["soft", "openh264/source", "openh264-sys2/source"]

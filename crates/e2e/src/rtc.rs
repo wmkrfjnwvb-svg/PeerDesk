@@ -562,6 +562,14 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
             let peerdesk_core::record::FrameOutcome::Sent { bytes } = record.frame.outcome else {
                 return Err("unaccepted access unit in sent records".into());
             };
+            if let Some((offset, unadjusted, adjusted)) = record.rtc_estimate {
+                let at = base + now;
+                writeln!(
+                    connection.log,
+                    "{at}\ttrue\tdelta_estimate\tframe={} source={} offset={} before={} after={}",
+                    record.frame.frame_id, record.source, offset, unadjusted, adjusted
+                )?;
+            }
             writeln!(
                 accepted,
                 "{now}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{:?}\t{bytes}\t{:?}\t{:?}",

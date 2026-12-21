@@ -17,6 +17,8 @@ pub struct Sample {
     pub view: Option<(u16, u16)>,
     pub scale_permille: u16,
     pub fps: u32,
+    /// The capture counter can skip even when successive source IDs differ by one.
+    pub capture_seq: Option<u64>,
     pub changed: bool,
     pub stale: bool,
     /// Source refresh outstanding when this sample was queued. A successful

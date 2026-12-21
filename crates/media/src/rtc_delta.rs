@@ -6,6 +6,7 @@ use super::{Time, REFINE_AFTER_US};
 #[derive(Debug, Clone, Copy)]
 pub struct Cadence {
     pub source: u64,
+    pub capture_seq: Option<u64>,
     pub fps: u32,
 }
 
@@ -32,7 +33,13 @@ impl Slot {
         let prior = previous?;
         let p = prior.slot;
         let us = self.at.since(p.at);
-        (p.cadence.source.checked_add(1) == Some(self.cadence.source)
+        let contiguous = match (p.cadence.capture_seq, self.cadence.capture_seq) {
+            (Some(old), Some(new)) => old.wrapping_add(1) == new,
+            (None, None) => true,
+            _ => false,
+        };
+        (contiguous
+            && p.cadence.source.checked_add(1) == Some(self.cadence.source)
             && p.size == self.size
             && p.cadence.fps == self.cadence.fps
             && self.cadence.fps > 0
@@ -73,12 +80,27 @@ mod tests {
     use super::*;
     fn slot(source: u64) -> Slot {
         Slot {
-            cadence: Cadence { source, fps: 30 },
+            cadence: Cadence {
+                source,
+                capture_seq: None,
+                fps: 30,
+            },
             at: Time(source * 33_334),
             rate: 260_000,
             target: 1_000,
             size: (640, 360),
         }
+    }
+
+    #[test]
+    fn suspending_the_video_allocation_clears_prior_spending() {
+        let mut encoder = crate::H264Encoder::new(30).with_external_rate_control();
+        let a = slot(1).completed(600, None);
+        let b = slot(2);
+        encoder.rtc_delta = Some(b.completed(1300, b.adjacent(Some(a))));
+        assert_eq!(slot(3).adjacent(encoder.rtc_delta).unwrap().offset(), 300);
+        encoder.reset_rtc_delta();
+        assert!(slot(3).adjacent(encoder.rtc_delta).is_none());
     }
 
     #[test]
@@ -99,6 +121,22 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_source_ids_do_not_hide_missed_capture_updates() {
+        let mut a = slot(1);
+        let mut b = slot(2);
+        a.cadence.capture_seq = Some(10);
+        let previous = Some(a.completed(500, None));
+        assert!(b.adjacent(previous).is_none());
+        b.cadence.capture_seq = Some(12);
+        assert!(b.adjacent(previous).is_none());
+        b.cadence.capture_seq = Some(11);
+        assert!(b.adjacent(previous).is_some());
+        a.cadence.capture_seq = Some(u64::MAX);
+        b.cadence.capture_seq = Some(0);
+        assert!(b.adjacent(Some(a.completed(500, None))).is_some());
+    }
+
+    #[test]
     fn a_cut_gap_or_resize_discards_the_offset() {
         let a = slot(1).completed(600, None);
         let b = slot(2);
@@ -113,7 +151,11 @@ mod tests {
                 ..c
             },
             Slot {
-                cadence: Cadence { source: 3, fps: 24 },
+                cadence: Cadence {
+                    source: 3,
+                    capture_seq: None,
+                    fps: 24,
+                },
                 target: 1100,
                 ..c
             },

@@ -237,3 +237,13 @@ fn late_retry_rebases_and_preserves_a_new_refresh_or_capture() {
         assert!(d.next_due() > Time(now));
     }
 }
+
+#[test]
+fn capture_jumps_reach_the_encoder_even_when_sources_are_adjacent() {
+    let (mut d, _) = session();
+    let a = offer(&mut d, 0, 10, 0).unwrap();
+    acknowledge(&d, &a);
+    let b = offer(&mut d, 33_334, 12, 1).unwrap();
+    assert_eq!(a.source + 1, b.source);
+    assert_eq!((a.capture_seq, b.capture_seq), (Some(10), Some(12)));
+}

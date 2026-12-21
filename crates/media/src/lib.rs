@@ -1300,6 +1300,8 @@ pub struct H264Encoder {
     /// 原生媒体链由外部控制器分配净视频码率，编码器不得自行抬高。
     external_rate: bool,
     rtc_delta: Option<rtc_delta::Delta>,
+    #[cfg(feature = "rtc-sim")]
+    rtc_estimate: Option<(u64, u8, u8)>,
     /// 硬件完成任务的序号。软件同步输出沿用当前序号。
     hw_completed: Option<HwSubmission>,
     submitting_change: bool,
@@ -1462,6 +1464,8 @@ impl H264Encoder {
             hw_sent: std::collections::VecDeque::new(),
             external_rate: false,
             rtc_delta: None,
+            #[cfg(feature = "rtc-sim")]
+            rtc_estimate: None,
             hw_completed: None,
             submitting_change: false,
             hw_out_qp: None,
@@ -2118,6 +2122,18 @@ impl H264Encoder {
         self.encode_rtc_frame(frame_id, frame, changed, budget, allow_refine, None)
     }
 
+    /// A zero video allocation suspends the clock without calling encode.
+    pub fn reset_rtc_delta(&mut self) {
+        self.rtc_delta = None;
+    }
+
+    /// Offset in bytes, unadjusted QP, adjusted QP before any IDR retry.
+    #[cfg(feature = "rtc-sim")]
+    #[must_use]
+    pub fn rtc_estimate(&self) -> Option<(u64, u8, u8)> {
+        self.rtc_estimate
+    }
+
     /// Pass source continuity only for changes on the external RTC clock.
     pub fn encode_rtc_frame(
         &mut self,
@@ -2149,6 +2165,10 @@ impl H264Encoder {
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
         // Hardware, empty polls, errors and unmatched samples break continuity.
         let previous = self.rtc_delta.take();
+        #[cfg(feature = "rtc-sim")]
+        {
+            self.rtc_estimate = None;
+        }
         self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
@@ -2443,6 +2463,13 @@ impl H264Encoder {
                 prior.map_or(0, rtc_delta::Delta::offset),
             ),
         };
+        #[cfg(feature = "rtc-sim")]
+        if let Some(delta) = prior.filter(|d| d.offset() != 0) {
+            let unadjusted =
+                self.qp
+                    .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved);
+            self.rtc_estimate = Some((delta.offset(), unadjusted.qp, choice.qp));
+        }
         let plan = encode_log::Plan {
             kind,
             fresh,

@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-rtc-sim = ["webrtc", "peerdesk-rtc/simulation"]
+rtc-sim = ["webrtc", "peerdesk-rtc/simulation", "peerdesk-media/rtc-sim"]
 webrtc = ["soft", "dep:peerdesk-rtc"]
 # 画面编解码（会话的被控端和控制端）。服务端只做信令和中继，不需要它，也就不用编译 C++ 的 openh264，
 # 可以静态链接 musl 发布。
