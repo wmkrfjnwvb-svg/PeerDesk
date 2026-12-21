@@ -77,6 +77,39 @@ fn has_playout_extension(sdp: &[u8]) -> bool {
     })
 }
 
+// Only observe the local video description. The sending offer associates
+// media and repair SSRCs. A receive-only answer need not emit an SSRC group.
+fn flexfec_evidence(sdp: &[u8]) -> (bool, bool) {
+    let Ok(text) = std::str::from_utf8(sdp) else {
+        return (false, false);
+    };
+    let Some(video) = text.lines().find_map(|l| l.strip_prefix("m=video ")) else {
+        return (false, false);
+    };
+    let codec = text.lines().any(|line| {
+        let Some(mapping) = line.strip_prefix("a=rtpmap:") else {
+            return false;
+        };
+        let mut fields = mapping.split_ascii_whitespace();
+        let Some(pt) = fields.next() else {
+            return false;
+        };
+        video.split_ascii_whitespace().skip(2).any(|id| id == pt)
+            && fields
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("flexfec-03/90000"))
+    });
+    let group = text.lines().any(|line| {
+        let Some(pair) = line.strip_prefix("a=ssrc-group:FEC-FR ") else {
+            return false;
+        };
+        let mut ids = pair.split_ascii_whitespace().map(str::parse::<u32>);
+        matches!((ids.next(), ids.next(), ids.next()),
+            (Some(Ok(a)), Some(Ok(b)), None) if a != b)
+    });
+    (codec, group)
+}
+
 struct Connection {
     native: World,
     fabric: Fabric,
@@ -200,6 +233,9 @@ impl Connection {
                             "{at}\t{kind:?}\t{}",
                             has_playout_extension(&bytes)
                         )?;
+                        let (codec, group) = flexfec_evidence(&bytes);
+                        writeln!(self.playout, "{at}\tflexfec_{kind:?}\t{codec}")?;
+                        writeln!(self.playout, "{at}\tfec_fr_{kind:?}\t{group}")?;
                     }
                     self.control.signal(host, kind, bytes)?;
                 }
@@ -583,6 +619,24 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
 #[cfg(test)]
 mod playout_tests {
     use super::*;
+
+    #[test]
+    fn flexfec_does_not_infer_repair_from_the_codec_or_an_unused_mapping() {
+        let video = "m=video 9 UDP/TLS/RTP/SAVPF 96 118\r\na=rtpmap:118 flexfec-03/90000\r\n";
+        assert_eq!(flexfec_evidence(video.as_bytes()), (true, false));
+        let group = "a=ssrc-group:FEC-FR 41 42\r\n";
+        assert_eq!(
+            flexfec_evidence(format!("{video}{group}").as_bytes()),
+            (true, true)
+        );
+        let unused = video.replace("rtpmap:118", "rtpmap:99");
+        let invalid = "a=ssrc-group:FEC-FR 41 41\r\na=ssrc-group:FID 41 42\r\n";
+        assert_eq!(
+            flexfec_evidence(format!("{unused}{invalid}").as_bytes()),
+            (false, false)
+        );
+        assert_eq!(flexfec_evidence(&[0xff]), (false, false));
+    }
 
     #[test]
     fn playout_observation_uses_negotiated_uri_without_exposing_sdp() {

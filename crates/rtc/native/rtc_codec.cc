@@ -345,6 +345,9 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
 std::string PacketTiming(const webrtc::EncodedImage& input, int64_t entry_us) {
   const auto& infos = input.PacketInfos();
   size_t valid = 0;
+  size_t tails = 0;
+  uint32_t tail_ssrc = 0;
+  uint16_t tail_seq = 0;
   int64_t first = std::numeric_limits<int64_t>::max();
   int64_t last = std::numeric_limits<int64_t>::min();
   for (const auto& packet : infos) {
@@ -355,14 +358,28 @@ std::string PacketTiming(const webrtc::EncodedImage& input, int64_t entry_us) {
     if (t > entry_us) continue;
     ++valid;
     first = std::min(first, t);
-    last = std::max(last, t);
+    if (t > last) {
+      tails = 1;
+      last = t;
+      tail_ssrc = packet.ssrc();
+      tail_seq = packet.sequence_number();
+    } else if (t == last) {
+      ++tails;
+    }
   }
   std::string fields = " decode_in_us=" + std::to_string(entry_us) +
                        " packet_infos=" + std::to_string(infos.size()) +
                        " packet_valid=" + std::to_string(valid);
   if (valid > 0 && valid == infos.size()) {
     fields += " rx_first_us=" + std::to_string(first) +
-              " rx_last_us=" + std::to_string(last);
+              " rx_last_us=" + std::to_string(last) +
+              " tail_count=" + std::to_string(tails);
+    // FlexFEC can recover multiple packets on one clock tick. Only a
+    // unique latest packet identifies a tail; its repair path is unknown.
+    if (tails == 1) {
+      fields += " tail_ssrc=" + std::to_string(tail_ssrc) +
+                " tail_seq=" + std::to_string(tail_seq);
+    }
   }
   return fields;
 }
