@@ -287,12 +287,15 @@ impl Connection {
                             self.connected[index] = true;
                             desktop.refresh();
                         }
-                        "disconnected" => self.connected[index] = false,
+                        "new" | "connecting" | "disconnected" => self.connected[index] = false,
                         "closed" | "failed" => return Err(format!("connection {s} at {at}").into()),
                         _ => {}
                     }
                 }
-                Notice::Refresh => desktop.refresh(),
+                Notice::Refresh => {
+                    writeln!(self.log, "{at}\t{host}\trefresh\tnative")?;
+                    desktop.refresh();
+                }
                 Notice::Failure(s) => return Err(format!("native error at {at}: {s}").into()),
                 Notice::Picture(d) => {
                     writeln!(self.log,"{at}\t{host}\tdecoded\tframe={} source={:?} rtp={} bytes={} decode_wall_us={} backend={}",
@@ -465,6 +468,7 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
     let mut events = timeline.into_iter().peekable();
     let mut now = 0;
     let mut stats = 0;
+    let mut last_push = None;
     let mut lost_at = None;
     let mut minimizing = false;
     loop {
@@ -531,8 +535,21 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         if changed || now >= desktop.next_due().0 {
             if let Some(sample) = scene.offer(&mut desktop, now, None, connection.control.inputs())
             {
-                if !connection.connected[0] || !connection.peers[0].submit(sample) {
+                let at = base + now;
+                let (source, changed, refresh) = (sample.source, sample.changed, sample.refresh_id);
+                if !connection.connected[0] {
+                    writeln!(connection.log, "{at}\ttrue\tunconnected\tsource={source}")?;
                     desktop.refresh();
+                } else if connection.peers[0].submit(sample) {
+                    last_push = Some(at);
+                } else {
+                    // Report the observed times. A boolean rejection alone
+                    // cannot distinguish a timestamp collision from no sink.
+                    writeln!(
+                        connection.log,
+                        "{at}\ttrue\tpush_rejected\ttrace_us={now} source={source} changed={changed} refresh={refresh:?} previous_us={last_push:?}"
+                    )?;
+                    desktop.not_submitted();
                 }
             }
         }

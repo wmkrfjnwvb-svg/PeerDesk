@@ -120,3 +120,61 @@ fn delayed_idr_retires_only_the_refresh_attached_to_its_original_submission() {
         .is_none());
     assert!(e.pending.iter().any(|input| input.requested_key));
 }
+
+#[test]
+fn rejected_wakeup_retries_the_latest_source_without_requesting_an_idr() {
+    for replace in [false, true] {
+        let (mut d, _) = session();
+        let first = offer(&mut d, 0, 1, 0).unwrap();
+        acknowledge(&d, &first);
+        let heartbeat = offer(&mut d, 200_000, 1, 0).unwrap();
+        assert!(!heartbeat.changed);
+        let dropped = offer(&mut d, 200_041, 2, 1).unwrap();
+        assert!(dropped.changed && dropped.refresh_id.is_none());
+        let deadline = d.next_due();
+        d.not_submitted();
+        assert_eq!(deadline, d.next_due());
+        let seq = if replace { 3 } else { 2 };
+        assert!(offer(&mut d, 201_000, seq, 1).is_none());
+        let retry = offer(&mut d, deadline.0, seq, 1).unwrap();
+        assert!(retry.changed && retry.refresh_id.is_none());
+        assert_eq!(retry.source, dropped.source + u64::from(replace));
+        assert_eq!(
+            retry.captured_at,
+            if replace {
+                Time(201_000)
+            } else {
+                Time(200_041)
+            }
+        );
+        d.not_submitted();
+        let due = d.next_due();
+        let last = offer(&mut d, due.0, seq, 1).unwrap();
+        assert_eq!(last.source, retry.source);
+        assert!(last.refresh_id.is_none());
+        acknowledge(&d, &last);
+        let due = d.next_due();
+        assert!(offer(&mut d, due.0, seq, 1).is_none());
+    }
+}
+
+#[test]
+fn rejected_idle_poll_and_pending_repairs_remain_due() {
+    let (mut d, _) = session();
+    let first = offer(&mut d, 0, 1, 0).unwrap();
+    d.not_submitted();
+    let retry = offer(&mut d, 33_334, 1, 0).unwrap();
+    assert_eq!(retry.refresh_id, first.refresh_id);
+    acknowledge(&d, &retry);
+    let poll = offer(&mut d, 250_000, 1, 0).unwrap();
+    assert!(!poll.changed);
+    d.not_submitted();
+    let due = d.next_due();
+    let idle = offer(&mut d, due.0, 1, 0).unwrap();
+    assert!(!idle.changed && idle.refresh_id.is_none());
+    d.not_submitted();
+    d.refresh();
+    let due = d.next_due();
+    let external = offer(&mut d, due.0, 1, 0).unwrap();
+    assert!(external.refresh_id > first.refresh_id);
+}

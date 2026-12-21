@@ -219,7 +219,7 @@ impl Events for Callbacks {
                 return;
             }
             Event::State("connected") => Notice::Connected(true),
-            Event::State("disconnected") => Notice::Connected(false),
+            Event::State("new" | "connecting" | "disconnected") => Notice::Connected(false),
             Event::State("failed") => {
                 let _ = self.error.try_send(NetError::Closed(MEDIA_LOST.into()));
                 return;
@@ -417,9 +417,9 @@ impl Host {
             return Ok(());
         }
         if !self.session.peer.submit(sample) {
-            // The native connection can disconnect between notification and submission.
-            // Never keep an unpublished final state marked as delivered.
-            self.desktop.refresh();
+            // This is before OnFrame. Connection recovery and native requests
+            // still refresh independently through Connection::service.
+            self.desktop.not_submitted();
         }
         Ok(())
     }

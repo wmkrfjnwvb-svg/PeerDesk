@@ -372,6 +372,13 @@ impl Desktop {
             || fb.emitted_source != self.source
     }
 
+    /// Native Push declined the sample before broadcast. Retry on the next
+    /// scheduled slot, even for an unchanged target. Nothing was encoded, so
+    /// the reference and any existing refresh request are still valid.
+    pub fn not_submitted(&mut self) {
+        self.previous_offer = None;
+    }
+
     pub fn refresh(&mut self) {
         self.refresh_pending = true;
     }
