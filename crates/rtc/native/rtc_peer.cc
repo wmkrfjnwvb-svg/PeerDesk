@@ -168,6 +168,8 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (key == "WebRTC-RFC8888CongestionControlFeedback")
       return "Enabled,offer:true";
+    if (viewer_ && key == "PeerDesk-CoalesceFeedback")
+      return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
       return "Enabled";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")

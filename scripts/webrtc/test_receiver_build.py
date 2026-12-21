@@ -11,12 +11,13 @@ import build
 def check(src: Path) -> None:
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp) / "src"
-        relative = Path("modules/video_coding")
+        relative = Path("modules")
         folder = work / relative
         folder.mkdir(parents=True)
         for name in build.REORDER:
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src / relative / name, folder / name)
-        original = {p: p.read_bytes() for p in folder.iterdir()}
+        original = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
         try:
             build.overlay(work, "x86_64-unknown-linux-gnu")
             raise AssertionError("stock M159 overlay accepted")
@@ -26,14 +27,14 @@ def check(src: Path) -> None:
             try:
                 with build.receiver_experiment(work):
                     for path in original:
-                        assert build.digest(path) == build.REORDER[path.name][1]
+                        assert build.digest(path) == build.REORDER[path.relative_to(folder).as_posix()][1]
                     if failed:
                         raise RuntimeError("simulated compiler failure")
             except RuntimeError:
                 if not failed:
                     raise
             assert all(p.read_bytes() == content for p, content in original.items())
-        modified = folder / "nack_requester.cc"
+        modified = folder / "video_coding/nack_requester.cc"
         modified.write_bytes(b"foreign version")
         try:
             with build.receiver_experiment(work):

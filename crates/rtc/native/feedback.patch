@@ -1,0 +1,118 @@
+--- a/modules/remote_bitrate_estimator/BUILD.gn
++++ b/modules/remote_bitrate_estimator/BUILD.gn
+@@ -105,0 +106,2 @@
++    "../../api/task_queue",
++    "../../api/task_queue:pending_task_safety_flag",
+--- a/modules/remote_bitrate_estimator/congestion_control_feedback_tracker.h
++++ b/modules/remote_bitrate_estimator/congestion_control_feedback_tracker.h
+@@ -41,0 +42,12 @@
++
++  // Only inspect this report. Prefix slots are retained history, and an
++  // already-reported hole need not delay a subsequent correction.
++  bool HasUnreportedGap() const {
++    if (packets_.empty()) return false;
++    const auto start = next_sequence_number_in_feedback_ -
++                       first_sequence_number_in_packets_;
++    for (auto it = packets_.begin() + start; it != packets_.end(); ++it) {
++      if (!it->received() && !it->last_reported_as_lost) return true;
++    }
++    return false;
++  }
+--- a/modules/remote_bitrate_estimator/congestion_control_feedback_generator.h
++++ b/modules/remote_bitrate_estimator/congestion_control_feedback_generator.h
+@@ -18,0 +19 @@
++#include "api/task_queue/pending_task_safety_flag.h"
+@@ -65,0 +67 @@
++  void CancelPendingFeedback();
+@@ -80,0 +83,2 @@
++  void MaybeSendFeedback(Timestamp now) RTC_RUN_ON(sequence_checker_);
++  void ScheduleFeedback(Timestamp now) RTC_RUN_ON(sequence_checker_);
+@@ -109,0 +114,3 @@
++  const bool coalesce_feedback_;
++  std::optional<Timestamp> gap_deadline_ RTC_GUARDED_BY(sequence_checker_);
++  ScopedTaskSafety feedback_safety_;
+--- a/modules/remote_bitrate_estimator/congestion_control_feedback_generator.cc
++++ b/modules/remote_bitrate_estimator/congestion_control_feedback_generator.cc
+@@ -20,0 +21 @@
++#include "api/task_queue/task_queue_base.h"
+@@ -49 +50,3 @@
+-      max_time_between_feedback_("max_send_delta", TimeDelta::Millis(250)) {
++      max_time_between_feedback_("max_send_delta", TimeDelta::Millis(250)),
++      coalesce_feedback_(
++          env.field_trials().IsEnabled("PeerDesk-CoalesceFeedback")) {
+@@ -77,2 +80,2 @@
+-  if (NextFeedbackTime() < now) {
+-    SendFeedback(now);
++  if (NextFeedbackTime() < now || gap_deadline_.has_value()) {
++    MaybeSendFeedback(now);
+@@ -99,3 +102,60 @@
+-    SendFeedback(now);
+-  }
+-  return NextFeedbackTime() - now;
++    MaybeSendFeedback(now);
++  }
++  return gap_deadline_.value_or(NextFeedbackTime()) - now;
++}
++
++void CongestionControlFeedbackGenerator::CancelPendingFeedback() {
++  RTC_DCHECK_RUN_ON(&sequence_checker_);
++  if (!coalesce_feedback_) return;
++  if (gap_deadline_) feedback_safety_.reset();
++  gap_deadline_.reset();
++  feedback_trackers_.clear();
++  first_arrival_time_since_feedback_.reset();
++  marker_bit_seen_ = false;
++}
++
++void CongestionControlFeedbackGenerator::ScheduleFeedback(Timestamp now) {
++  // The call's periodic task may already be asleep for a full RTCP interval.
++  // Use the current sequence and re-check the clock on an early wake.
++  auto* queue = TaskQueueBase::Current();
++  RTC_DCHECK(queue);
++  const TimeDelta remaining = *gap_deadline_ - now;
++  queue->PostDelayedHighPrecisionTask(
++      SafeTask(feedback_safety_.flag(), [this] {
++        RTC_DCHECK_RUN_ON(&sequence_checker_);
++        const Timestamp now = env_.clock().CurrentTime();
++        if (now < *gap_deadline_) {
++          ScheduleFeedback(now);
++          return;
++        }
++        gap_deadline_.reset();
++        if (NextFeedbackTime() <= now) SendFeedback(now);
++      }),
++      TimeDelta::Millis((remaining.us() + 999) / 1000));
++}
++
++void CongestionControlFeedbackGenerator::MaybeSendFeedback(Timestamp now) {
++  // Only defer a report that was already due. Do not shift the original
++  // marker wait timeout, rate limit, receive timestamps or decoder delivery.
++  constexpr TimeDelta kGrace = TimeDelta::Millis(1);
++  if (coalesce_feedback_ && marker_bit_seen_ &&
++      first_arrival_time_since_feedback_ && TaskQueueBase::Current() &&
++      (gap_deadline_ || now + kGrace <= *first_arrival_time_since_feedback_ +
++                                           max_time_to_wait_for_packet_with_marker_.Get()) &&
++      (!gap_deadline_ || now < *gap_deadline_)) {
++    for (const auto& [unused, tracker] : feedback_trackers_) {
++      if (tracker.HasUnreportedGap()) {
++        if (!gap_deadline_) {
++          gap_deadline_ = now + kGrace;
++          ScheduleFeedback(now);
++        }
++        return;
++      }
++    }
++  }
++  // Another packet or the periodic processor completed the batch first.
++  if (gap_deadline_) {
++    feedback_safety_.reset();
++    gap_deadline_.reset();
++  }
++  SendFeedback(now);
+--- a/modules/congestion_controller/receive_side_congestion_controller.cc
++++ b/modules/congestion_controller/receive_side_congestion_controller.cc
+@@ -115,0 +116,4 @@
++  if (send_rfc8888_congestion_feedback_ &&
++      preferred_rtcp_cc_ack_type != RtcpFeedbackType::CCFB) {
++    congestion_control_feedback_generator_.CancelPendingFeedback();
++  }

@@ -99,9 +99,25 @@ def checkout(work: Path) -> Path:
 # Checked preimages and postimages keep the experiment tied to the reviewed
 # WebRTC files. Apply in a scratch tree before touching the SDK work copy.
 REORDER = {
-    "nack_requester.h": ("c1b29141494448b5d5fca5f435234485e0a361b3faaf7ea95104bf5d5d00e5f0",
+    "remote_bitrate_estimator/BUILD.gn": (
+        "ec9b39ce236c19a2584ed959f41305209320ea0eaa23c0c9dcfa54825915f686",
+        "bc4a64b3506f753db119b8bc08d45c72bd661cb19ac6ca8698a4301aa9ac32ae"),
+    "remote_bitrate_estimator/congestion_control_feedback_tracker.h": (
+        "5675eac8f841e0f3dc980039e77db89d3d7dc9d3bb2bf3aae71b903ccf348d16",
+        "dd4d0765ebb91a6658b4cfac0a916c3ab87e547801a3bea4a448dcaddbee39b6"),
+    "remote_bitrate_estimator/congestion_control_feedback_generator.h": (
+        "5ef9f70897632c0b21572a915ed649c4b7c2b94404bd5692343d014bb74b7f20",
+        "9550baed573f69d919173d48e413c29a59fe52c71076a39188ce88fb1b9f62ca"),
+    "remote_bitrate_estimator/congestion_control_feedback_generator.cc": (
+        "98808e4ff1af07e187db23923dcdfeacf7802a3edf44a54209e0ff5048230525",
+        "e6dcd39d54adfd8b5ea8d1426d3ad61a83cfe73c8589835bfb485dab4a11b2f0"),
+    "congestion_controller/receive_side_congestion_controller.cc": (
+        "857a5cf1aeef078afa68e1badfe682643b97875cc63625ec4c69b1f3e38f35a1",
+        "ff764ad762716abe89bc6a927f585b12431f63440c21a10f06783c5ec2643894"),
+
+    "video_coding/nack_requester.h": ("c1b29141494448b5d5fca5f435234485e0a361b3faaf7ea95104bf5d5d00e5f0",
                          "77e58471652cf03a528dc9d107f1a8a9f6c72109fa362c54f3ea3c94cb491035"),
-    "nack_requester.cc": ("b76608f35d53d9506e0f82312ca9e2d8dc32fc4e793c2fbbe1277c7294442d46",
+    "video_coding/nack_requester.cc": ("b76608f35d53d9506e0f82312ca9e2d8dc32fc4e793c2fbbe1277c7294442d46",
                           "8fea84a4680d4030009b8265b5d41cceb6f9281879880676dc4f62dc63a73756"),
 }
 
@@ -125,7 +141,7 @@ def receiver_experiment(src: Path):
     try:
         with tempfile.TemporaryDirectory(dir=src.parent) as temp:
             base = Path(temp)
-            relative = Path("modules/video_coding")
+            relative = Path("modules")
             (base / relative).mkdir(parents=True)
             for name, (before, _) in REORDER.items():
                 path = src / relative / name
@@ -135,9 +151,10 @@ def receiver_experiment(src: Path):
                 plain = saved[path].replace(b"\r\n", b"\n")
                 if hashlib.sha256(plain).hexdigest() != before:
                     raise SystemExit(f"unreviewed WebRTC input {name}")
+                (base / relative / name).parent.mkdir(parents=True, exist_ok=True)
                 (base / relative / name).write_bytes(plain)
             invoke(base, "git", "apply", "--no-index", "--unidiff-zero",
-                   "--whitespace=error", str(NATIVE / "reorder.patch"))
+                   "--whitespace=error", str(NATIVE / "reorder.patch"), str(NATIVE / "feedback.patch"))
             for name, (_, after) in REORDER.items():
                 path = src / relative / name
                 result = base / relative / name
@@ -172,7 +189,7 @@ def receiver_experiment(src: Path):
 def overlay(src: Path, target: str) -> None:
     # A direct GN driver must never stamp a patched SDK identity on stock M159.
     for name, (_, after) in REORDER.items():
-        if digest(src / "modules/video_coding" / name) != after:
+        if digest(src / "modules" / name) != after:
             raise SystemExit(f"not staged for the receiver experiment {name}")
     destination = src / "peerdesk"
     if (destination.is_symlink() or invoke(src, "git", "ls-files", "peerdesk", output=True)
