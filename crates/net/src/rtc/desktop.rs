@@ -37,8 +37,28 @@ pub struct SendRecord {
     pub took_us: u64,
 }
 
+// One accepted IDR gives the cost per encoded pixel for this capture.
+// This predicts the cost of an optional resize, never the available bandwidth.
+#[derive(Debug, Copy, Clone)]
+struct KeyCost {
+    size: (u16, u16),
+    bytes: u32,
+}
+
+impl KeyCost {
+    fn exceeds(self, current: (u16, u16), target: (u16, u16), bps: u64, us: u64) -> bool {
+        let area = |(w, h)| u128::from(w) * u128::from(h);
+        self.size == current
+            && area(target) > area(current)
+            && us > 0
+            && u128::from(self.bytes) * 8_000_000 * area(target)
+                > u128::from(bps) * u128::from(us) * area(current)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Feedback {
+    accepted_key: Option<(u64, KeyCost)>,
     emitted_source: u64,
     last_key: Option<Time>,
     poll_at: Option<Time>,
@@ -46,6 +66,14 @@ struct Feedback {
     records: VecDeque<SendRecord>,
     #[cfg(feature = "rtc-sim")]
     waits: Vec<(Time, u64, u128, u64)>,
+}
+
+impl Feedback {
+    fn key_cost(&self, generation: u64) -> Option<KeyCost> {
+        self.accepted_key
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, cost)| cost)
+    }
 }
 
 type Shared = Arc<Mutex<Feedback>>;
@@ -100,8 +128,8 @@ impl Adaptation {
     fn update(
         &mut self,
         now: Time,
-        moving: bool,
-        idle: u64,
+        still_for: Option<u64>,
+        key: Option<KeyCost>,
         native: (u16, u16),
         view: Option<(u16, u16)>,
         rate: Option<u32>,
@@ -113,7 +141,7 @@ impl Adaptation {
                 .max(1)
         };
         let normal = floor(native);
-        if !moving {
+        if let Some(idle) = still_for {
             // A new size requires an IDR. Refine the current size first on
             // brief pauses between keystrokes, especially on a narrow link.
             if idle >= scale::LONG_IDLE_US
@@ -158,6 +186,24 @@ impl Adaptation {
             } else {
                 (scale, floor(size))
             };
+        // Recover cadence at the current size first. An optional resize
+        // must not restart the FPS timer as its predicted IDR cost crosses
+        // the encoder's two-frame burst allowance in either direction.
+        let (scale, scaled) = if scale > self.scale {
+            let encoded = |s| scale::even_size(scale::encode_size(native, s, view));
+            let current = encoded(self.scale);
+            let interval = SECOND.div_ceil(u64::from(self.ceiling));
+            let burst_us = self.policy.big_frame_us.min(2 * interval);
+            if self.fps < self.ceiling
+                || key.is_some_and(|k| k.exceeds(current, encoded(scale), rate, burst_us))
+            {
+                (self.scale, floor(current))
+            } else {
+                (scale, scaled)
+            }
+        } else {
+            (scale, scaled)
+        };
         let sustainable = rate.saturating_mul(30) / scaled.max(1);
         let fps = if sustainable >= u64::from(self.ceiling) {
             self.ceiling
@@ -330,9 +376,15 @@ impl Desktop {
         } else if idle >= quiet {
             self.motion = false;
         }
-        let (emitted, last_key, poll_at, rate) = {
+        let (emitted, last_key, poll_at, rate, key) = {
             let fb = feedback(&self.feedback);
-            (fb.emitted_source, fb.last_key, fb.poll_at, fb.rate)
+            (
+                fb.emitted_source,
+                fb.last_key,
+                fb.poll_at,
+                fb.rate,
+                fb.key_cost(generation),
+            )
         };
         if self
             .request
@@ -346,8 +398,8 @@ impl Desktop {
         }
         self.adaptation.update(
             now,
-            self.motion,
-            now.since(self.captured_at),
+            (!self.motion).then(|| now.since(self.captured_at)),
+            key,
             native,
             view,
             rate,
@@ -621,6 +673,15 @@ impl peerdesk_rtc::Encoder for Encoder {
         fb.emitted_source = self.last_source;
         if frame.class == FrameClass::Key {
             fb.last_key = Some(handoff.offered_at);
+            fb.accepted_key = self.generation.zip(frame.size).map(|(generation, size)| {
+                (
+                    generation,
+                    KeyCost {
+                        size,
+                        bytes: handoff.bytes,
+                    },
+                )
+            });
             if handoff.requested_key {
                 self.request_key = false;
             }

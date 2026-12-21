@@ -165,26 +165,40 @@ fn motion_scale_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() 
     let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
     let native = (1920, 1080);
     for at in [0, STILL_US] {
-        a.update(Time(at), true, 0, native, None, Some(1_000_000));
+        a.update(Time(at), None, None, native, None, Some(1_000_000));
     }
     assert_eq!((a.fps, a.scale), (30, TEXT_SCALE));
     for at in [400_000, 400_000 + STILL_US] {
-        a.update(Time(at), true, 0, native, None, Some(150_000));
+        a.update(Time(at), None, None, native, None, Some(150_000));
     }
     assert_eq!((a.fps, a.scale), (10, scale::START_PERMILLE));
-    a.update(Time(1_000_000), false, 400_000, native, None, Some(150_000));
+    a.update(
+        Time(1_000_000),
+        Some(400_000),
+        None,
+        native,
+        None,
+        Some(150_000),
+    );
     assert_eq!(a.scale, scale::START_PERMILLE);
     a.update(
         Time(4_000_000),
-        false,
-        scale::LONG_IDLE_US,
+        Some(scale::LONG_IDLE_US),
+        None,
         native,
         None,
         Some(150_000),
     );
     assert_eq!((a.fps, a.scale), (30, FULL_PERMILLE));
     for at in [5_000_000, 5_000_000 + STILL_US] {
-        a.update(Time(at), true, 0, native, Some((640, 360)), Some(200_000));
+        a.update(
+            Time(at),
+            None,
+            None,
+            native,
+            Some((640, 360)),
+            Some(200_000),
+        );
     }
     assert_eq!((a.fps, a.scale), (30, TEXT_SCALE));
 }
@@ -214,11 +228,16 @@ fn paused_allocations_emit_no_frame_and_the_first_real_output_carries_its_own_st
         })
     );
     e.accepted(19);
+    assert!(feedback(&d.feedback).key_cost(1).is_none());
     assert_eq!(e.refinement.debt, 0);
     assert!(d.take_records().is_empty());
     assert_eq!(feedback(&d.feedback).emitted_source, 0);
     e.accepted(20);
     e.accepted(20);
+    let measured = feedback(&d.feedback).key_cost(1).unwrap();
+    assert_eq!(measured.size, (320, 192));
+    assert_eq!(measured.bytes as usize, out.annex_b.len());
+    assert!(feedback(&d.feedback).key_cost(2).is_none());
     assert_eq!(e.refinement.debt, out.annex_b.len() as u128 * 8_000_000);
     assert_eq!(feedback(&d.feedback).emitted_source, 2);
     let records = d.take_records();
@@ -345,7 +364,7 @@ fn motion_tier_uses_exact_cost_and_recovers_only_after_sustained_capacity() {
     )
     .unwrap();
     let step =
-        |a: &mut Adaptation, time, bps| a.update(Time(time), true, 0, native, None, Some(bps));
+        |a: &mut Adaptation, time, bps| a.update(Time(time), None, None, native, None, Some(bps));
     step(&mut a, 0, threshold);
     step(&mut a, STILL_US, threshold);
     assert_eq!((a.scale, a.fps), (TEXT_SCALE, 30));
@@ -365,8 +384,8 @@ fn viewer_limited_motion_never_selects_a_redundant_resize() {
     for at in [0, STILL_US] {
         a.update(
             Time(at),
-            true,
-            0,
+            None,
+            None,
             (1280, 720),
             Some((320, 180)),
             Some(20_000),
@@ -374,4 +393,97 @@ fn viewer_limited_motion_never_selects_a_redundant_resize() {
     }
     assert_eq!(a.scale, TEXT_SCALE);
     assert!(a.fps < 30);
+}
+
+#[test]
+fn upgrade_cost_charges_only_a_real_resize_at_the_observed_size() {
+    let key = KeyCost {
+        size: (640, 360),
+        bytes: 2_000,
+    };
+    let target = (1280, 720);
+    assert!(!key.exceeds(key.size, target, 960_000, 66_667));
+    assert!(key.exceeds(key.size, target, 960_000, 66_666));
+    assert!(!key.exceeds(key.size, key.size, 1, 1));
+    assert!(!key.exceeds((320, 180), target, 1, 1));
+    assert!(!key.exceeds(key.size, target, 1, 0));
+}
+
+#[test]
+fn costly_motion_resize_allows_fps_recovery_and_later_stable_upgrade() {
+    let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+    a.scale = scale::START_PERMILLE;
+    a.fps = 10;
+    let key = KeyCost {
+        size: (640, 360),
+        bytes: 2897,
+    };
+    let step = |a: &mut Adaptation, at, bps| {
+        a.update(Time(at), None, Some(key), (1280, 720), None, Some(bps));
+    };
+    // Previous video allocation before the 10,267 byte IDR in 8731a30e.
+    for at in [0, SECOND, 2 * SECOND] {
+        step(&mut a, at, 648_432);
+    }
+    assert_eq!((a.scale, a.fps), (scale::START_PERMILLE, 30));
+    step(&mut a, 3 * SECOND, 2_000_000);
+    step(&mut a, 4 * SECOND - 1, 2_000_000);
+    assert_eq!(a.scale, scale::START_PERMILLE);
+    step(&mut a, 4 * SECOND, 2_000_000);
+    assert_eq!(a.scale, FULL_PERMILLE);
+}
+
+#[test]
+fn expensive_idr_does_not_prevent_idle_recovery_or_motion_downgrade() {
+    let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+    let native = (1280, 720);
+    let key = Some(KeyCost {
+        size: (640, 360),
+        bytes: 200_000,
+    });
+    for at in [0, STILL_US] {
+        a.update(Time(at), None, key, native, None, Some(150_000));
+    }
+    assert_eq!(a.scale, scale::START_PERMILLE);
+    a.update(
+        Time(SECOND),
+        Some(scale::IDLE_AFTER_US),
+        key,
+        native,
+        None,
+        Some(700_000),
+    );
+    assert_eq!(a.scale, FULL_PERMILLE);
+    a.scale = scale::START_PERMILLE;
+    a.update(
+        Time(5 * SECOND),
+        Some(scale::LONG_IDLE_US),
+        key,
+        native,
+        None,
+        None,
+    );
+    assert_eq!(a.scale, FULL_PERMILLE);
+}
+
+#[test]
+fn alternating_upgrade_cost_cannot_restart_the_cadence_timer() {
+    let key = KeyCost {
+        size: (640, 360),
+        bytes: 2897,
+    };
+    let native = (1280, 720);
+    for (first, second) in [(1_380_000, 1_410_000), (1_410_000, 1_380_000)] {
+        let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+        a.scale = scale::START_PERMILLE;
+        a.fps = 10;
+        for (at, rate) in [(0, first), (SECOND / 2, second), (SECOND, first)] {
+            a.update(Time(at), None, Some(key), native, None, Some(rate));
+        }
+        assert_eq!((a.fps, a.scale), (30, scale::START_PERMILLE));
+        for at in [2 * SECOND, 3 * SECOND] {
+            a.update(Time(at), None, Some(key), native, None, Some(1_410_000));
+        }
+        assert_eq!((a.fps, a.scale), (30, FULL_PERMILLE));
+    }
 }
