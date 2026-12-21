@@ -9,9 +9,9 @@ from order_study import ARMS, s
 from shared_path import q,t
 
 
-def run(variants):
+def run(variants,prefix='more',reference='path-32'):
     _,parent=q.roster_and_seal()
-    roster=list(q.read(q.ROOT/'path-32'/'paired.tsv'))
+    roster=list(q.read(q.ROOT/reference/'paired.tsv'))
     index=list(q.read(q.ROOT/'baseline-index.tsv'))[24:120]
     selected=[r for r in index if r['mode']=='marker']
     q.check(len(index)==96 and len(roster)==len(selected)==32,"extended count")
@@ -26,13 +26,13 @@ def run(variants):
         q.check(manifest['binary']==expected['binary'] and manifest['revision']==rev,
                 "extended run changed executable")
         q.check(manifest['paired_sha256']==q.sha(q.ROOT/name/'paired.tsv')==
-                q.sha(q.ROOT/'path-32/paired.tsv'),"extended task set")
+                q.sha(q.ROOT/reference/'paired.tsv'),"extended task set")
         t.ARMS[version]=(name,rev)
-    t.run(q.ROOT,"more-trials.tsv",list(variants),roster,parent)
+    t.run(q.ROOT,prefix+"-trials.tsv",list(variants),roster,parent)
     summary=[]
     for family in ['Microsoft','4G','5G','other']:
         for arm in variants:
-            rows=[r for r in q.read(q.ROOT/'more-trials.tsv')
+            rows=[r for r in q.read(q.ROOT/(prefix+"-trials.tsv"))
                   if r['family']==family and r['version']==arm]
             q.check(len(rows)==8,"extended group")
             for r in rows:
@@ -44,7 +44,7 @@ def run(variants):
             summary.append(dict(family=family,version=arm,passed=sum(r['verdict']=='pass' for r in rows),
                 **raw,min_fps=min(float(r['steady_fps']) for r in rows),
                 max_gap_p99_us=max(int(r['gap_p99_us']) for r in rows)))
-    t.write_table('more-groups.tsv',summary)
+    t.write_table(prefix+'-groups.tsv',summary)
 
 
 if __name__=='__main__':
