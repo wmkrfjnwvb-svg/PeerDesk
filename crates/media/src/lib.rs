@@ -2201,7 +2201,7 @@ impl H264Encoder {
                 }
                 return Ok(None);
             }
-            if !allow_refine {
+            if !allow_refine || self.wait_for_refine_budget(size) {
                 self.deferred = true;
                 return Ok(None);
             }
@@ -2805,6 +2805,29 @@ impl H264Encoder {
         })
     }
 
+    // 短暂停顿随时会被下一次输入打断。转换和提交前按当前视频分配检查
+    // 一步的预计耗时。保留剩余步数，分配恢复或进入长静止时重新尝试。
+    fn wait_for_refine_budget(&self, size: (u16, u16)) -> bool {
+        if !self.external_rate || self.big_frame_us == 0 {
+            return false;
+        }
+        let (Some(now), Some(changed), Some(rate)) =
+            (self.frame_at, self.changed_at, self.rate_bps)
+        else {
+            return false;
+        };
+        if now.since(changed) >= peerdesk_core::scale::LONG_IDLE_US
+            || self.hw.as_ref().is_some_and(|hw| hw.qp_floor().is_none())
+        {
+            return false;
+        }
+        let limit = rate.saturating_mul(self.big_frame_us) / 8_000_000;
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        self.qp
+            .minimum_refine_bytes(pixels)
+            .is_some_and(|bytes| bytes > limit)
+    }
+
     /// 补清晰一帧最多补多少字节：链路 [`REFINE_STEP_US`] 传得完的量（按链路码率，不按扣过余量的编码码率）。
     /// 发送端没给链路码率、或者不限大帧时（`big_frame_us` 为 0）为 `None`，按大帧时限（见 qp::REFINE_STEP_KEY_TIMES）。
     fn refine_step(&self) -> Option<u64> {
@@ -3284,6 +3307,58 @@ mod tests {
             ..quote
         };
         assert!(enc.defer_refine(too_large));
+    }
+
+    #[test]
+    fn expensive_refinement_waits_for_rate_or_idle_but_never_blocks_a_change_or_repair() {
+        for next in ["rate", "idle", "change", "repair"] {
+            let mut enc = H264Encoder::new(30)
+                .with_hardware(fake_none)
+                .with_external_rate_control();
+            let frame = Frame::rgb(picture(320, 192));
+            let pace = |at, rate_bps| Pace {
+                at: Time(at),
+                rate_bps,
+                link_bps: rate_bps,
+            };
+            enc.set_pace(pace(0, 128_000));
+            enc.coarse_next(40);
+            assert!(enc
+                .encode_scheduled_frame(1, &frame, true, 500, true)
+                .unwrap()
+                .is_some());
+            let remaining = enc.refine_left;
+            let top = enc.qp.top();
+            let bytes = enc.qp.minimum_refine_bytes(320 * 192).unwrap();
+            assert!(bytes > 0);
+            let rate = (bytes * 8_000_000).div_ceil(enc.big_frame_us);
+            enc.set_pace(pace(240_000, rate - 1));
+            assert!(enc
+                .encode_scheduled_frame(2, &frame, false, 500, true)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                enc.refine_status(),
+                peerdesk_core::video::RefineStatus::Deferred
+            );
+            assert_eq!(remaining, enc.refine_left);
+            assert_eq!(top, enc.qp.top());
+            if next == "repair" {
+                enc.on_lost(1);
+            }
+            let at = if next == "idle" {
+                peerdesk_core::scale::LONG_IDLE_US
+            } else {
+                280_000
+            };
+            enc.set_pace(pace(at, if next == "rate" { rate } else { rate - 1 }));
+            assert!(
+                enc.encode_scheduled_frame(3, &frame, next == "change", 500, true)
+                    .unwrap()
+                    .is_some(),
+                "{next}"
+            );
+        }
     }
 
     #[test]
