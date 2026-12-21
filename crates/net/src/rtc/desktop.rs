@@ -295,6 +295,18 @@ impl Adaptation {
     }
 }
 
+// Native capture times are compared in whole milliseconds. Closeness alone is
+// insufficient to retry: Push must also refuse the first change after idle.
+const NATIVE_TIMESTAMP_STEP_US: u64 = 1_000;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum SourceRetry {
+    #[default]
+    Normal,
+    NearPreviousOffer,
+    Scheduled,
+}
+
 /// One source per picture permission epoch. The caller enforces revocation
 /// before sampling and on teardown, including when the desktop is still.
 #[derive(Debug)]
@@ -310,6 +322,7 @@ pub struct Desktop {
     captured_at: Time,
     inputs: u32,
     previous_offer: Option<Time>,
+    retry: SourceRetry,
     previous_target: Option<(u16, u16)>,
     target: Option<(u16, u16)>,
     refresh_id: u64,
@@ -345,6 +358,7 @@ impl Desktop {
             captured_at: Time::ZERO,
             inputs: 0,
             previous_offer: None,
+            retry: SourceRetry::Normal,
             previous_target: None,
             target: None,
             refresh_id: 0,
@@ -372,11 +386,15 @@ impl Desktop {
             || fb.emitted_source != self.source
     }
 
-    /// Native Push declined the sample before broadcast. Retry on the next
-    /// scheduled slot, even for an unchanged target. Nothing was encoded, so
-    /// the reference and any existing refresh request are still valid.
+    /// Synchronous rejection before OnFrame. Native timestamps can collide
+    /// when a change wakes the source just after a poll. In that case allow
+    /// one new timestamp before the next normal slot. No reference changed.
     pub fn not_submitted(&mut self) {
-        self.previous_offer = None;
+        let previous = self.previous_offer.take();
+        if let (Some(at), SourceRetry::NearPreviousOffer) = (previous, &self.retry) {
+            self.ticks.next = at.plus(NATIVE_TIMESTAMP_STEP_US);
+            self.retry = SourceRetry::Scheduled;
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -496,8 +514,12 @@ impl Desktop {
                 return None;
             }
         }
+        // Keep the due check and the caller's wakeup on the same clock.
+        // A late retry starts its next period here, without a catch-up slot.
+        let retrying = self.retry == SourceRetry::Scheduled;
+        self.retry = SourceRetry::Normal;
         self.ticks
-            .consume(now, self.adaptation.fps, restart || early);
+            .consume(now, self.adaptation.fps, restart || early || retrying);
         let dirty = emitted != self.source;
         // With zero-hertz disabled a PLI can set the next frame type without
         // waking a still source. A sparse unchanged offer services that flag.
@@ -512,6 +534,16 @@ impl Desktop {
             && self.previous_target == self.target
         {
             return None;
+        }
+        if restart
+            && !new_capture
+            && dirty
+            && refresh_id.is_none()
+            && self
+                .previous_offer
+                .is_some_and(|at| now.since(at) < NATIVE_TIMESTAMP_STEP_US)
+        {
+            self.retry = SourceRetry::NearPreviousOffer;
         }
         self.previous_target = self.target;
         self.previous_offer = Some(now);

@@ -63,12 +63,28 @@ impl Trial {
     }
 
     fn check(&mut self, scene: u32, class: FrameClass, changed_at: u64) -> Result<()> {
-        let record = self
-            .desktop
-            .take_records()
-            .into_iter()
+        let records = self.desktop.take_records();
+        for entry in &records {
+            println!(
+                "accepted_source={} frame={} class={:?} bytes={} encoder={}",
+                entry.source,
+                entry.frame.frame_id,
+                entry.frame.class,
+                entry.frame.sent_bytes().unwrap(),
+                entry.backend
+            );
+        }
+        let record = records
+            .iter()
             .find(|r| r.source == u64::from(scene))
             .expect("no accepted picture");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.frame.class == FrameClass::Key)
+                .count(),
+            usize::from(class == FrameClass::Key)
+        );
         assert_eq!(record.frame.class, class);
         let (t, decoded) = self
             .received
@@ -76,6 +92,7 @@ impl Trial {
             .find(|(_, d)| d.frame_id != 0 && d.frame_id == record.frame.frame_id)
             .expect("no decoded output for the accepted frame");
         assert_eq!(decoded.source, Some(record.source));
+        assert_eq!(decoded.inputs, Some(scene - 1));
         let rgb = decoded.picture.to_screen()?;
         assert_eq!((rgb.width(), rgb.height()), (640, 360));
         let pixel = |x, y| rgb.row(x, y, 1)[0].to_le_bytes()[0];
@@ -95,12 +112,19 @@ impl Trial {
     }
 }
 
-fn run(out: &Path, offset: u64, old_policy: bool) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Refresh,
+    NormalSlot,
+    NextTimestamp,
+}
+
+fn run(out: &Path, offset: u64, policy: Policy) -> Result<()> {
     fs::create_dir(out)?;
     let mut s = Scenario::fixed("desktop-retry", Vec::new());
     s.start_bps = 6_000_000;
     s.policy.start_bps = s.start_bps;
-    let (mut desktop, encoder) = Desktop::new(s.fps, s.max_bps, s.policy.clone());
+    let (mut desktop, encoder) = Desktop::new(s.fps, s.max_bps, s.policy);
     let mut connection = Connection::open(&s, out, false, false, Codec::Send(Box::new(encoder)))?;
     let base = connection.establish(&s, &mut desktop)?;
     assert_eq!(base % 1000, 0);
@@ -122,8 +146,10 @@ fn run(out: &Path, offset: u64, old_policy: bool) -> Result<()> {
     trial.advance(changed_at)?;
     let change = trial.offer(2);
     assert!(change.changed && change.refresh_id.is_none());
+    let old_policy = policy == Policy::Refresh;
+    let normal_due = trial.desktop.next_due().0;
     let submitted = trial.connection.peers[0].submit(change);
-    println!("offset_us={offset} old_policy={old_policy} submitted={submitted}");
+    println!("offset_us={offset} policy={policy:?} submitted={submitted}");
     assert_eq!(submitted, offset == 1041);
     if !submitted {
         if old_policy {
@@ -131,7 +157,24 @@ fn run(out: &Path, offset: u64, old_policy: bool) -> Result<()> {
         } else {
             trial.desktop.not_submitted();
         }
-        trial.advance(trial.desktop.next_due().0)?;
+        // Waiting for the pre-rejection deadline reproduces the K11 control.
+        // The active arm follows the actual deadline returned by Desktop.
+        let due = if policy == Policy::NormalSlot {
+            normal_due
+        } else {
+            trial.desktop.next_due().0
+        };
+        let delay = due - changed_at;
+        assert_eq!(
+            delay,
+            if policy == Policy::NextTimestamp {
+                1000
+            } else {
+                33_334
+            }
+        );
+        println!("retry_delay_us={delay}");
+        trial.advance(due)?;
         let retry = trial.offer(2);
         assert_eq!(retry.refresh_id.is_some(), old_policy);
         assert_eq!(retry.source, 2);
@@ -166,9 +209,10 @@ fn same_millisecond_rejection_preserves_reference_and_updated_pixels() -> Result
     if retained.is_none() {
         fs::create_dir(&root)?;
     }
-    run(&root.join("refresh"), 41, true)?;
-    run(&root.join("retry"), 41, false)?;
-    run(&root.join("next-ms"), 1041, false)?;
+    run(&root.join("refresh"), 41, Policy::Refresh)?;
+    run(&root.join("normal"), 41, Policy::NormalSlot)?;
+    run(&root.join("retry"), 41, Policy::NextTimestamp)?;
+    run(&root.join("next-ms"), 1041, Policy::NextTimestamp)?;
     if retained.is_none() {
         fs::remove_dir_all(root)?;
     }

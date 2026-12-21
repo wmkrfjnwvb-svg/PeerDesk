@@ -131,7 +131,7 @@ fn rejected_wakeup_retries_the_latest_source_without_requesting_an_idr() {
         assert!(!heartbeat.changed);
         let dropped = offer(&mut d, 200_041, 2, 1).unwrap();
         assert!(dropped.changed && dropped.refresh_id.is_none());
-        let deadline = d.next_due();
+        let deadline = Time(201_041);
         d.not_submitted();
         assert_eq!(deadline, d.next_due());
         let seq = if replace { 3 } else { 2 };
@@ -149,6 +149,7 @@ fn rejected_wakeup_retries_the_latest_source_without_requesting_an_idr() {
         );
         d.not_submitted();
         let due = d.next_due();
+        assert_eq!(due, deadline.plus(33_334));
         let last = offer(&mut d, due.0, seq, 1).unwrap();
         assert_eq!(last.source, retry.source);
         assert!(last.refresh_id.is_none());
@@ -177,4 +178,62 @@ fn rejected_idle_poll_and_pending_repairs_remain_due() {
     let due = d.next_due();
     let external = offer(&mut d, due.0, 1, 0).unwrap();
     assert!(external.refresh_id > first.refresh_id);
+}
+
+#[test]
+fn short_retry_only_after_an_adjacent_rejected_idle_wakeup() {
+    for offset in [0, 41, 999, 1000, 1041] {
+        for reject in [false, true] {
+            let (mut d, _) = session();
+            let first = offer(&mut d, 0, 1, 0).unwrap();
+            acknowledge(&d, &first);
+            let _ = offer(&mut d, 200_000, 1, 0).unwrap();
+            let now = 200_000 + offset;
+            let _ = offer(&mut d, now, 2, 1).unwrap();
+            if reject {
+                d.not_submitted();
+            }
+            let wait = if reject && offset < 1000 {
+                1000
+            } else {
+                33_334
+            };
+            assert_eq!(d.next_due(), Time(now + wait));
+        }
+    }
+}
+
+#[test]
+fn late_retry_rebases_and_preserves_a_new_refresh_or_capture() {
+    for cause in ["late", "refresh", "capture", "already_requested"] {
+        let (mut d, _) = session();
+        let first = offer(&mut d, 0, 1, 0).unwrap();
+        acknowledge(&d, &first);
+        let _ = offer(&mut d, 200_000, 1, 0).unwrap();
+        if cause == "already_requested" {
+            d.refresh();
+        }
+        let rejected = offer(&mut d, 200_041, 2, 1).unwrap();
+        d.not_submitted();
+        if cause == "already_requested" {
+            assert_eq!(d.next_due(), Time(233_375));
+        } else {
+            assert_eq!(d.next_due(), Time(201_041));
+        }
+        if cause == "refresh" {
+            d.refresh();
+        }
+        let generation = if cause == "capture" { 2 } else { 1 };
+        let now = if cause == "capture" { 200_800 } else { 260_000 };
+        let next = d
+            .offer(Time(now), screen(), Some(2), generation, None, None, 1)
+            .unwrap();
+        assert_eq!(next.refresh_id.is_some(), cause != "late");
+        if cause == "already_requested" {
+            assert_eq!(next.refresh_id, rejected.refresh_id);
+        } else {
+            assert_eq!(d.next_due(), Time(now + 33_334));
+        }
+        assert!(d.next_due() > Time(now));
+    }
 }
