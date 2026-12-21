@@ -172,6 +172,8 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
       return "Enabled";
+    if (!viewer_ && key == "WebRTC-Bwe-RobustThroughputEstimatorSettings")
+      return "enabled:true,window_duration:500ms";
     if (!viewer_ && key == "PeerDesk-MediaSsrcSenderReport")
       return "Enabled";
     if (!viewer_ && key == "PeerDesk-ActiveVideoPadding")
