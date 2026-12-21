@@ -25,6 +25,7 @@ ls -l "$stage"
 # 7z a 会保留旧 ZIP 中的额外文件，每次均从当前暂存目录生成。
 rm -f "$out/$name.zip"
 (cd target/package && 7z a -tzip -bso0 "$out/$name.zip" "$name")
+python3 -IB scripts/webrtc/check_package.py "$out/$name.zip"
 
 iscc=$(command -v iscc || true)
 for candidate in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe"; do

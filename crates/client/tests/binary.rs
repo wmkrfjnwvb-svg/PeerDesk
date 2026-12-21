@@ -14,6 +14,30 @@ use peerdesk_core::config::ServerConfig;
 const BIN: &str = env!("CARGO_BIN_EXE_peerdesk");
 
 #[test]
+fn rtc_check_uses_the_loaded_sdk_without_initializing_user_data() {
+    let root = temp_dir("rtc-check");
+    let data = root.join("data");
+    let check = |extra: &[&str]| {
+        Command::new(BIN)
+            .arg("rtc-check")
+            .args(extra)
+            .env("PEERDESK_DATA_DIR", &data)
+            .output()
+            .unwrap()
+    };
+    let out = check(&[]);
+    assert!(out.status.success());
+    let id = peerdesk_net::check_rtc_identity().unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!("rtc-check ok {id}")
+    );
+    assert_eq!(check(&["extra"]).status.code(), Some(2));
+    assert!(!data.exists());
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn version_and_exit_codes() {
     let out = Command::new(BIN).arg("version").output().unwrap();
     assert!(out.status.success());

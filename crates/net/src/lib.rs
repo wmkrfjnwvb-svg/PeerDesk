@@ -88,3 +88,5 @@ pub mod watch;
 pub use error::NetError;
 pub use identity::{Fingerprint, Identity};
 pub use node::{Link, Node};
+#[cfg(feature = "webrtc")]
+pub use peerdesk_rtc::check_identity as check_rtc_identity;

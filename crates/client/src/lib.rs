@@ -50,12 +50,16 @@ pub const EXIT_USAGE: u8 = 2;
 /// 取 BSD `sysexits.h` 的 `EX_CONFIG`；systemd 单元里的 `RestartPreventExitStatus` 要和它一致。
 pub const EXIT_NO_RETRY: u8 = 78;
 
+/// 打包和安装时使用，进程入口在初始化用户目录之前识别这个命令。
+pub const RTC_CHECK: &str = "rtc-check";
+
 const USAGE: &str = "\
 用法：peerdesk <命令> [参数]
       peerdesk                不带参数：打开图形界面（测试控制台）
 
 命令：
   version                 显示版本
+  rtc-check               核对本机 WebRTC 运行库，输出构建标识
   probe                   探测本机硬件能力
   check-config <文件>     检查客户端配置，并显示服务器的选择顺序
   sim [选项]              在仿真网络上跑一次完整会话
@@ -299,6 +303,13 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
             let _ = writeln!(out, "peerdesk {}", peerdesk_core::VERSION);
             Ok(EXIT_OK)
         }
+        RTC_CHECK if !rest.is_empty() => Ok(usage_error(out, "rtc-check 不接受参数")),
+        RTC_CHECK => peerdesk_net::check_rtc_identity()
+            .map(|id| {
+                let _ = writeln!(out, "rtc-check ok {id}");
+                EXIT_OK
+            })
+            .map_err(Error::Inconsistent),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{USAGE}");
             Ok(EXIT_OK)

@@ -124,6 +124,7 @@ codesign --force -s - --identifier org.peerdesk.client \
   -r='designated => identifier "org.peerdesk.client"' "$app"
 codesign -d -r- "$app"
 codesign --verify --deep --strict --verbose "$app"
+python3 -IB scripts/webrtc/check_package.py "$app"
 cp "packaging/macos/测试说明.txt" "$stage/"
 ln -s /Applications "$stage/Applications"
 

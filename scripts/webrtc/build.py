@@ -33,7 +33,29 @@ TARGETS = {
 }
 
 
+def depot_python(depot: Path) -> Path | None:
+    marker = depot / "python3_bin_reldir.txt"
+    if not marker.is_file():
+        return None
+    relative = Path(marker.read_text(encoding="utf-8").strip())
+    if relative.anchor or ".." in relative.parts or not relative.parts:
+        raise SystemExit("invalid depot_tools Python location")
+    python = depot / relative / ("python3.exe" if sys.platform == "win32" else "python3")
+    return python if python.is_file() else None
+
+
 def invoke(cwd: Path, *args: str, output: bool = False) -> str:
+    if sys.platform == "win32":
+        # Keep GN's quoted --args and git's HEAD^{tree} out of cmd.exe.
+        if args[0] == "git":
+            args = ("git.exe", *args[1:])
+        elif args[0] in {"gn", "autoninja", "gclient"}:
+            depot = Path(os.environ["DEPOT_TOOLS_DIR"])
+            interpreter = (depot / ".cipd_bin/vpython3.exe" if args[0] == "gclient"
+                           else depot_python(depot))
+            if not interpreter or not interpreter.is_file():
+                raise SystemExit("missing depot_tools interpreter")
+            args = (str(interpreter), str(depot / (args[0] + ".py")), *args[1:])
     tool = shutil.which(args[0])
     if not tool:
         raise SystemExit(f"missing command {args[0]}")
@@ -42,6 +64,24 @@ def invoke(cwd: Path, *args: str, output: bool = False) -> str:
         return subprocess.check_output(cmd, cwd=cwd, text=True, encoding="utf-8").strip()
     subprocess.run(cmd, cwd=cwd, check=True)
     return ""
+
+
+def bootstrap(depot: Path) -> None:
+    # Disabling self-update also skips gclient's normal Python bootstrap.
+    # Initialize the locked checkout without fetching a newer depot_tools.
+    if sys.platform == "win32":
+        vpython = depot / ".cipd_bin/vpython3.exe"
+        if not vpython.is_file():
+            invoke(depot, "cmd.exe", "/d", "/c", "cipd_bin_setup.bat")
+            if not vpython.is_file():
+                raise SystemExit("depot_tools CIPD bootstrap incomplete")
+        if not depot_python(depot):
+            invoke(depot, "cmd.exe", "/d", "/c", r"bootstrap\win_tools.bat")
+    elif not depot_python(depot):
+        invoke(depot, "bash", "ensure_bootstrap")
+    # ensure_bootstrap may return success even when a download failed.
+    if not depot_python(depot):
+        raise SystemExit("depot_tools Python bootstrap incomplete")
 
 
 def digest(path: Path) -> str:
@@ -79,9 +119,14 @@ def checkout(work: Path) -> Path:
         invoke(depot, "git", "remote", "add", "origin", TOOLS)
     if not (depot / "gclient").exists() or invoke(depot, "git", "rev-parse", "HEAD", output=True) != DEPOT:
         invoke(depot, "git", "fetch", "--depth=1", "origin", DEPOT)
-        invoke(depot, "git", "checkout", "--detach", DEPOT)
+        invoke(depot, "git", "-c", "core.autocrlf=false", "checkout", "--detach", DEPOT)
+    if invoke(depot, "git", "rev-parse", "HEAD", output=True) != DEPOT:
+        raise SystemExit("depot_tools revision mismatch")
+    invoke(depot, "git", "diff", "--exit-code", "--quiet", "HEAD", "--", ".")
     os.environ.update(PATH=str(depot) + os.pathsep + os.environ["PATH"],
+                      DEPOT_TOOLS_DIR=str(depot), DEPOT_TOOLS_BOOTSTRAP_PYTHON3="1",
                       DEPOT_TOOLS_UPDATE="0", DEPOT_TOOLS_WIN_TOOLCHAIN="0")
+    bootstrap(depot)
     if not (work / ".gclient").exists():
         invoke(work, "gclient", "config", "--name", "src", UPSTREAM)
     src = work / "src"
@@ -153,8 +198,13 @@ def receiver_experiment(src: Path):
                     raise SystemExit(f"unreviewed WebRTC input {name}")
                 (base / relative / name).parent.mkdir(parents=True, exist_ok=True)
                 (base / relative / name).write_bytes(plain)
-            invoke(base, "git", "apply", "--no-index", "--unidiff-zero",
-                   "--whitespace=error", str(NATIVE / "reorder.patch"), str(NATIVE / "feedback.patch"))
+            # The temporary source and its patches must both use LF, even on a
+            # CRLF checkout. Keep the original bytes for SDK identity and rollback.
+            patches = [base / name for name in ("reorder.patch", "feedback.patch")]
+            for patch in patches:
+                patch.write_bytes((NATIVE / patch.name).read_bytes().replace(b"\r\n", b"\n"))
+            invoke(base, "git", "-c", "core.autocrlf=false", "apply", "--no-index",
+                   "--unidiff-zero", "--whitespace=error", *map(str, patches))
             for name, (_, after) in REORDER.items():
                 path = src / relative / name
                 result = base / relative / name
@@ -258,6 +308,8 @@ def build(src: Path, destination: Path, target: str, jobs: int | None) -> None:
         'symbol_level=0', 'rtc_build_examples=false', 'rtc_build_tools=false',
         'rtc_use_h264=false', 'rtc_include_internal_audio_device=true',
         'rtc_include_tests=false', 'rtc_enable_protobuf=false',
+        # Match the validated M159 C++ build in both desktop and simulation.
+        'enable_rust=false', 'rtc_rust=false',
     ]
     if SIM:
         args.append("peerdesk_simulation=true")

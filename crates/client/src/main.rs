@@ -18,6 +18,7 @@ fn main() -> ExitCode {
     // 日志写到数据目录的 logs 里，出问题时把它发出来。无人值守的服务和代理以 SYSTEM 身份运行，
     // 写到 %ProgramData%\PeerDesk\logs（和用户的日志分开，管理员能看到）。
     let logs = match args.first().map(String::as_str) {
+        Some(peerdesk::RTC_CHECK) => return run_cli(&args),
         Some("service" | "agent") => peerdesk::unattended::base_dir().join("logs"),
         Some(_) | None => peerdesk::data_dir().join("logs"),
     };
@@ -47,10 +48,14 @@ fn main() -> ExitCode {
         }
         return ExitCode::from(peerdesk::gui::run());
     }
+    run_cli(&args)
+}
+
+fn run_cli(args: &[String]) -> ExitCode {
     #[cfg(windows)]
     attach_parent_console();
     let mut out = std::io::stdout().lock();
-    ExitCode::from(peerdesk::run(&args, &mut out))
+    ExitCode::from(peerdesk::run(args, &mut out))
 }
 
 /// 标准输出没有被重定向时，挂到父进程（终端）的控制台上，命令行的输出才看得到。

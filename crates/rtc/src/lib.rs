@@ -9,7 +9,7 @@ mod native;
 #[cfg(feature = "simulation")]
 pub use native::simulation;
 #[cfg(feature = "native")]
-pub use native::Peer;
+pub use native::{check_identity, Peer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {

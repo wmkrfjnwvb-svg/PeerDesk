@@ -1,0 +1,6 @@
+# Native SDK fingerprints include raw file bytes on every build host.
+/crates/rtc/native/* text eol=lf
+/crates/rtc/WEBRTC.lock text eol=lf
+/scripts/webrtc/build.py text eol=lf
+# The desktop packagers use Bash on Windows as well.
+/scripts/**/*.sh text eol=lf

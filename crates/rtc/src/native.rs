@@ -240,15 +240,15 @@ pub struct Peer {
 // always has exclusive access. No Sync impl, and no callbacks can access Peer.
 unsafe impl Send for Peer {}
 
-fn check_identity() -> Result<(), &'static str> {
+/// 只核对已加载的运行库并返回匹配的构建标识，不创建会话或启动网络线程。
+pub fn check_identity() -> Result<&'static str, &'static str> {
+    let expected = env!("PDR_BUILD_ID");
     // SAFETY: pdr_build_id returns a process-lifetime NUL-terminated string.
     let actual = unsafe { pdr_build_id() };
-    if actual.is_null()
-        || unsafe { CStr::from_ptr(actual) }.to_bytes() != env!("PDR_BUILD_ID").as_bytes()
-    {
+    if actual.is_null() || unsafe { CStr::from_ptr(actual) }.to_bytes() != expected.as_bytes() {
         return Err("加载的 WebRTC 动态库与此客户端版本不匹配");
     }
-    Ok(())
+    Ok(expected)
 }
 
 impl Peer {
