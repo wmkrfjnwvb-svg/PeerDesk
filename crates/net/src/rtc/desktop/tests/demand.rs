@@ -89,18 +89,22 @@ fn actual_half_idr_unlocks_the_next_change_even_before_sixty_hz_recovers() {
     let half = send(&mut d, 1_565_730, 2);
     assert!(!half.text_demand);
     let packet = e
-        .encode(&half, 20, 1_565_730, true, 875_000, 30., 1_050_420)
+        .encode(&half, 20, 1_565_730, true, 859_167, 60., 1_031_241)
         .unwrap()
         .unwrap();
     assert!(packet.key);
     assert_eq!((packet.width, packet.height), HALF);
     assert_eq!(feedback(&d.feedback).half, None);
+    // Two more captures were offered before the journal first observed
+    // acceptance at 1.785 s. Neither can grant permission based on a request.
+    assert!(!send(&mut d, 1_752_126, 3).text_demand);
+    assert!(!send(&mut d, 1_769_106, 4).text_demand);
     e.accepted(20);
     assert_eq!(feedback(&d.feedback).half, Some((1, HALF)));
     d.adaptation.fps = 30;
-    assert!(send(&mut d, 1_610_000, 3).text_demand);
-    assert!(!send(&mut d, 5_630_000, 4).text_demand);
-    assert!(!send(&mut d, 6_140_000, 5).text_demand);
-    assert!(!send(&mut d, 6_900_000, 6).text_demand);
-    assert!(send(&mut d, 6_940_000, 7).text_demand);
+    assert!(send(&mut d, 1_818_248, 5).text_demand);
+    assert!(!send(&mut d, 5_630_000, 6).text_demand);
+    assert!(!send(&mut d, 6_140_000, 7).text_demand);
+    assert!(!send(&mut d, 6_900_000, 8).text_demand);
+    assert!(send(&mut d, 6_940_000, 9).text_demand);
 }
