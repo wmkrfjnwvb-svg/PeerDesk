@@ -1,6 +1,6 @@
 # WebRTC 首轮可复核数据
 
-[首次往返、纠错与同版复跑](STARTUP_FEC.md) · [大帧之后的画质与 10 倍慢放](MOTION_QP.md) · [双帧显示与输入可见归因](DISPLAY.md) · [运动中升档成本](UPGRADE.md) · [零容量窗口](LIMITS.md) · [发送端恢复与补包](SENDER.md) · [首次缺口反馈与像素覆盖](COALESCE.md) · [乱序、反馈与发送停顿](ORDER.md) · [共享链路与反馈格式](SHARED.md) · [反馈纠错和发包窗口](PROTECTION.md) · [RFC 8888 与办公显示](FEEDBACK.md) · [丢包反馈与纠错](WIRE.md) · [逐帧定位](PACKETS.md) · [传输、开编和断网分析](TRANSPORT.md) · [交互延迟和首屏](LATENCY.md) · [运动调度实测](MOTION.md) · [首轮交互分析](FLOW.md) · [已归档产品基准索引](baseline-index.tsv)
+[变化帧成本与纠错跨度](COST_AND_REPAIR.md) · [首次往返、纠错与同版复跑](STARTUP_FEC.md) · [大帧之后的画质与 10 倍慢放](MOTION_QP.md) · [双帧显示与输入可见归因](DISPLAY.md) · [运动中升档成本](UPGRADE.md) · [零容量窗口](LIMITS.md) · [发送端恢复与补包](SENDER.md) · [首次缺口反馈与像素覆盖](COALESCE.md) · [乱序、反馈与发送停顿](ORDER.md) · [共享链路与反馈格式](SHARED.md) · [反馈纠错和发包窗口](PROTECTION.md) · [RFC 8888 与办公显示](FEEDBACK.md) · [丢包反馈与纠错](WIRE.md) · [逐帧定位](PACKETS.md) · [传输、开编和断网分析](TRANSPORT.md) · [交互延迟和首屏](LATENCY.md) · [运动调度实测](MOTION.md) · [首轮交互分析](FLOW.md) · [已归档产品基准索引](baseline-index.tsv)
 
 分支上已归档前 920 个不同任务，6 项通过，908 项失败，6 项未知。微软 239 项失败，4G 239 项失败，5G 198 项失败、6 项未知。六项通过为其他组 big-screen-start、real-drop 和 light-minute 的直连与中继回放。全量尚未结束。首批 24 项在 logs，其后按 32 项分块。每块有独立 SHA256SUMS、封印和收据索引。用下方相同方法将整块按卷号顺序拼接后解压。解包目录以 runs/任务键 保存，禁止覆盖重跑结果。各试验与复跑数据单列，不计入此索引。
 
