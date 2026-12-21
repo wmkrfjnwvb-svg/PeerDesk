@@ -4,7 +4,7 @@
 
 **尚未通过验收。** 新桌面产品首个源码节点为 `27784dd0d9cfb4b6cbd6958d320c15ff5aae4f56`，从 `refactor/office30-control` 的 `a96e048cc40df116fff6169a3b83eb5e5d4b522c` 分出，画质参照 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。产品首版已做多方静态复审，随后才接仿真。历史 0/258 是旧版 R2 的结果。新版本首批实测微软、4G 和 5G 均失败，全量验收尚未完成。沿用已有 v1 原始日志，严禁挪用旧引擎结果或用缺项抵消失败。
 
-[交互延迟和首屏实验](../benchmarks/office/webrtc-8ccd2a3/LATENCY.md)已归档四版交互对照和两轮补充试验。G 为 `experiment/webrtc-startup-qp` 的 `a925f402910c472314d5ecc363d9191952e5da40`。首轮及复跑各 4/24 通过，均为局域网回放和交互。微软、4G、5G 各 0/6。5G 步行轨迹首秒下行容量为零，至少 9 次输入必超时，验收只允许 4 次。保留原判并[分列恢复后表现](../benchmarks/office/webrtc-8ccd2a3/outage.tsv)。微软直连和广域网文字退步，尚未选为产品版本。复算用四版、变化帧、首屏分卷，无需重跑。产品基准[前 248 项索引](../benchmarks/office/webrtc-8ccd2a3/baseline-index.tsv)已归档，6 项通过、242 项失败。三个必测组各 0/62。继续核对启动排队和下行延迟，不能降低通过门槛。
+[交互延迟和首屏实验](../benchmarks/office/webrtc-8ccd2a3/LATENCY.md)已归档四版交互对照和两轮补充试验。G 为 `experiment/webrtc-startup-qp` 的 `a925f402910c472314d5ecc363d9191952e5da40`。首轮及复跑各 4/24 通过，均为局域网回放和交互。微软、4G、5G 各 0/6。5G 步行轨迹首秒下行容量为零，至少 9 次输入必超时，验收只允许 4 次。保留原判并[分列恢复后表现](../benchmarks/office/webrtc-8ccd2a3/outage.tsv)。微软直连和广域网文字退步，尚未选为产品版本。复算用四版、变化帧、首屏分卷，无需重跑。产品基准[前 376 项索引](../benchmarks/office/webrtc-8ccd2a3/baseline-index.tsv)已归档，6 项通过、370 项失败。三个必测组各 0/94。继续核对启动排队和下行延迟，不能降低通过门槛。
 
 [运动调度与三项指标](../benchmarks/office/webrtc-8ccd2a3/MOTION.md)已留存 `914f522`，24 项均未通过。4G 直连和中继回放提升到 28.33 FPS，交互不达标。必须分列像素确认和 SEI 源更替，不得用后者填补失读。
 
