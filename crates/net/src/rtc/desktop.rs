@@ -132,9 +132,12 @@ impl SparseMotion {
         if (n + current) * SECOND < hz.min(30) * STILL_US {
             return latest_fits;
         }
-        // Only dense high-cadence motion may span two slots for one AU.
-        // The pending source adds no credit to either cost check.
-        fps > 30 && n * SECOND <= hz * STILL_US && burst_fits
+        // At 30 Hz rebuilding the reference can cost several slots. Keep
+        // it only if the latest picture also fits one slot at today's rate.
+        // Above 30 Hz a single AU may still span two slots. The pending
+        // source adds no credit to the window or any suffix.
+        let cadence_fits = fps > 30 || (fps == 30 && latest_fits);
+        cadence_fits && n * SECOND <= hz * STILL_US && burst_fits
     }
 }
 
