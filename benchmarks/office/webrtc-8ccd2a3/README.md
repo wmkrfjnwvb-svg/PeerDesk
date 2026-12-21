@@ -1,8 +1,8 @@
 # WebRTC 首轮可复核数据
 
-[最新运动调度实测](MOTION.md) · [首轮交互分析](FLOW.md) · [已归档产品基准索引](baseline-index.tsv)
+[交互延迟和首屏](LATENCY.md) · [运动调度实测](MOTION.md) · [首轮交互分析](FLOW.md) · [已归档产品基准索引](baseline-index.tsv)
 
-分支上已归档前 152 个不同任务，2 项通过，150 项失败。各组最先完成的 38 项中，微软、4G、5G 均 0/38。两项通过为其他组 big-screen-start 的直连与中继回放。全量尚未结束。首批 24 项在 logs，其后按 32 项分块。每块有独立 SHA256SUMS、封印和收据索引。用下方相同方法将整块按卷号顺序拼接后解压。解包目录以 runs/任务键 保存，禁止覆盖重跑结果。试验 B、C 和复跑数据单列，不计入此索引。
+分支上已归档前 248 个不同任务，6 项通过，242 项失败。各组最先完成的 62 项中，微软、4G、5G 均 0/62。六项通过为其他组 big-screen-start、real-drop 和 light-minute 的直连与中继回放。全量尚未结束。首批 24 项在 logs，其后按 32 项分块。每块有独立 SHA256SUMS、封印和收据索引。用下方相同方法将整块按卷号顺序拼接后解压。解包目录以 runs/任务键 保存，禁止覆盖重跑结果。试验 B 至 G 和复跑数据单列，不计入此索引。
 
 候选提交 `8ccd2a3038ee45ce6e55ceb09c90a7dd506deba8`，前身 `refactor/office30-control` 的 `a96e048cc40df116fff6169a3b83eb5e5d4b522c`，画质参考 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。保留 v1 原有归档，此轮未做同条件画质等价验证。基于 WebRTC M159 Stable `e4a7ca72d35873b589b3b5cb85bb016c60b2534d`，Linux x86_64 真实 PeerConnection 和 H.264，仿真 SDK 和产品 SDK 独立构建。保留已有中继，网络仿真按两段建模。
 
