@@ -37,8 +37,101 @@ pub struct SendRecord {
     pub took_us: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PictureFormat {
+    generation: u64,
+    size: (u16, u16),
+    view: Option<(u16, u16)>,
+}
+
+/// Compare the current prediction chain with the cost of replacing it. Only
+/// accepted access units (including SEI) count, independently of take_records.
+#[derive(Debug, Default)]
+struct SwitchCost {
+    key: Option<(PictureFormat, u32)>,
+    content: VecDeque<(Time, u32)>,
+}
+
+impl SwitchCost {
+    fn samples(fps: u32) -> usize {
+        // One existing adaptation interval, at most twelve pictures at 60 Hz.
+        usize::try_from((STILL_US * u64::from(fps)).div_ceil(SECOND)).unwrap_or_default()
+    }
+
+    fn accepted(&mut self, handoff: &Handoff, previous: u64, fps: u32) {
+        let class = handoff.record.frame.class;
+        if class == FrameClass::Key {
+            self.key = handoff.format.map(|format| (format, handoff.bytes));
+        }
+        if class != FrameClass::Content
+            || self
+                .key
+                .is_none_or(|(format, _)| Some(format) != handoff.format)
+            || previous.checked_add(1) != Some(handoff.record.source)
+        {
+            self.content.clear();
+            return;
+        }
+        let at = handoff.offered_at;
+        if self
+            .content
+            .back()
+            .is_some_and(|&(last, _)| at <= last || at.since(last) >= 2 * (SECOND / u64::from(fps)))
+        {
+            self.content.clear();
+        }
+        if self.content.len() == Self::samples(fps) {
+            self.content.pop_front();
+        }
+        self.content.push_back((at, handoff.bytes));
+    }
+
+    fn keep_full(
+        &self,
+        now: Time,
+        current: (u16, u16),
+        target: (u16, u16),
+        fps: u32,
+        rate: u64,
+        burst_us: u64,
+    ) -> bool {
+        let (Some((format, key_bytes)), Some(&(first, _)), Some(&(last, _))) =
+            (self.key, self.content.front(), self.content.back())
+        else {
+            return false;
+        };
+        let area = |(w, h)| u128::from(w) * u128::from(h);
+        let hz = u64::from(fps);
+        if format.size != current
+            || area(target) >= area(current)
+            || burst_us == 0
+            || u128::from(key_bytes) * 8_000_000 * area(target)
+                <= u128::from(rate) * u128::from(burst_us) * area(current)
+            || self.content.len() != Self::samples(fps)
+            || now < last
+            || now.since(last) >= 2 * (SECOND / hz)
+            || now.since(first) > STILL_US
+        {
+            return false;
+        }
+        // Each suffix must fit the current allocation. This includes the last
+        // P alone and forbids banking an earlier underspend against recent debt.
+        let mut spent = 0;
+        let mut allowed = 0;
+        for &(_, bytes) in self.content.iter().rev() {
+            spent += u64::from(bytes) * 8 * hz;
+            allowed += rate;
+            if spent > allowed {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 struct Feedback {
+    switch: SwitchCost,
     emitted_source: u64,
     last_key: Option<Time>,
     poll_at: Option<Time>,
@@ -97,6 +190,7 @@ impl Adaptation {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         now: Time,
@@ -105,6 +199,7 @@ impl Adaptation {
         native: (u16, u16),
         view: Option<(u16, u16)>,
         rate: Option<u32>,
+        cost: Option<&SwitchCost>,
     ) {
         let floor = |(w, h): (u16, u16)| {
             (u64::from(w) * u64::from(h))
@@ -190,6 +285,22 @@ impl Adaptation {
             STILL_US
         };
         if now.since(since) >= wait {
+            if self.scale == FULL_PERMILLE
+                && scale == scale::START_PERMILLE
+                && self.fps == self.ceiling
+                && fps == self.ceiling
+                && cost.is_some_and(|cost| {
+                    let size = |s| scale::even_size(scale::encode_size(native, s, view));
+                    let burst = self
+                        .policy
+                        .big_frame_us
+                        .min(2 * SECOND.div_ceil(u64::from(fps)));
+                    cost.keep_full(now, size(self.scale), size(scale), fps, rate, burst)
+                })
+            {
+                // Leave the downgrade armed. No new wait if the next P no longer fits.
+                return;
+            }
             self.fps = fps;
             self.scale = scale;
             self.candidate = None;
@@ -330,10 +441,9 @@ impl Desktop {
         } else if idle >= quiet {
             self.motion = false;
         }
-        let (emitted, last_key, poll_at, rate) = {
-            let fb = feedback(&self.feedback);
-            (fb.emitted_source, fb.last_key, fb.poll_at, fb.rate)
-        };
+        let fb = feedback(&self.feedback);
+        let (emitted, last_key, poll_at, rate) =
+            (fb.emitted_source, fb.last_key, fb.poll_at, fb.rate);
         if self
             .request
             .is_some_and(|at| last_key.is_some_and(|key| key >= at))
@@ -344,6 +454,18 @@ impl Desktop {
             self.request = Some(now);
             self.refresh_pending = false;
         }
+        let cost = (self.request.is_none()
+            && poll_at != Some(Time::ZERO)
+            && fb
+                .switch
+                .key
+                .is_some_and(|(format, _)| format.generation == generation && format.view == view)
+            && fb
+                .switch
+                .content
+                .back()
+                .is_some_and(|&(at, _)| Some(at) == self.previous_offer))
+        .then_some(&fb.switch);
         self.adaptation.update(
             now,
             self.motion,
@@ -351,7 +473,9 @@ impl Desktop {
             native,
             view,
             rate,
+            cost,
         );
+        drop(fb);
         let scale = self.adaptation.scale;
         self.target = Some(scale::even_size(scale::encode_size(native, scale, view)));
         // An empty wake advances the timer, but consumes no submission.
@@ -428,6 +552,7 @@ struct Handoff {
     rtp_timestamp: u32,
     offered_at: Time,
     requested_key: bool,
+    format: Option<PictureFormat>,
     bytes: u32,
     record: SendRecord,
 }
@@ -524,6 +649,7 @@ impl Encoder {
         &mut self,
         input: Submission,
         frame: peerdesk_core::video::EncodedFrame,
+        format: Option<PictureFormat>,
     ) -> Result<Encoded, Error> {
         let (header, payload) = FrameHeader::parse(&frame.payload)?;
         let (width, height) = input.size;
@@ -580,6 +706,7 @@ impl Encoder {
             rtp_timestamp: input.rtp_timestamp,
             offered_at: input.offered_at,
             requested_key: input.requested_key,
+            format,
             bytes: u32::try_from(annex_b.len()).unwrap_or(u32::MAX),
             record,
         });
@@ -608,6 +735,7 @@ impl peerdesk_rtc::Encoder for Encoder {
             return;
         };
         let mut fb = feedback(&self.feedback);
+        fb.switch.accepted(&handoff, self.last_source, self.fps);
         let frame = &mut handoff.record.frame;
         frame.outcome = FrameOutcome::Sent {
             bytes: handoff.bytes,
@@ -648,7 +776,8 @@ impl peerdesk_rtc::Encoder for Encoder {
         if self.handoff.take().is_some() {
             self.request_key = true;
         }
-        if self.generation != Some(sample.generation) {
+        let new_capture = self.generation != Some(sample.generation);
+        if new_capture {
             if self.generation.is_some() {
                 // A restarted capture can own a different GPU device. Old
                 // references and outstanding outputs must not cross generations.
@@ -662,7 +791,13 @@ impl peerdesk_rtc::Encoder for Encoder {
         self.request_key |= force_key || sample.force_key;
         let rate = u64::from(bps).min(self.max_bps);
         self.refinement.observe(sample.offered_at, rate);
-        feedback(&self.feedback).rate = Some(u32::try_from(rate).unwrap_or(u32::MAX));
+        {
+            let mut fb = feedback(&self.feedback);
+            fb.rate = Some(u32::try_from(rate).unwrap_or(u32::MAX));
+            if rate == 0 || self.request_key {
+                fb.switch = SwitchCost::default();
+            }
+        }
         if rate == 0 {
             return Ok(None);
         }
@@ -751,10 +886,28 @@ impl peerdesk_rtc::Encoder for Encoder {
             .retain(|input| hardware.outstanding_frames().any(|id| id == input.token));
         let encoded = match (result, completed) {
             (None, _) => None,
-            (Some(frame), Some(input)) => Some(self.completed(input, frame)?),
+            (Some(frame), Some(input)) => {
+                // Only the initial IDR or an unforced one can price a resize.
+                // A delayed output belongs to an earlier offer and viewport.
+                let format = (input.token == self.token
+                    && self.pending.is_empty()
+                    && (new_capture || !self.request_key)
+                    && input.scale == FULL_PERMILLE
+                    && sample.fps == self.fps)
+                    .then_some(PictureFormat {
+                        generation: sample.generation,
+                        size: input.size,
+                        view: sample.view,
+                    });
+                Some(self.completed(input, frame, format)?)
+            }
             (Some(_), None) => return Err(Error::Inconsistent("H.264 输出无法匹配输入任务")),
         };
-        feedback(&self.feedback).poll_at = self.next_poll_at();
+        let mut fb = feedback(&self.feedback);
+        fb.poll_at = self.next_poll_at();
+        if encoded.is_none() {
+            fb.switch.content.clear();
+        }
         Ok(encoded)
     }
 }

@@ -165,14 +165,22 @@ fn motion_scale_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() 
     let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
     let native = (1920, 1080);
     for at in [0, STILL_US] {
-        a.update(Time(at), true, 0, native, None, Some(1_000_000));
+        a.update(Time(at), true, 0, native, None, Some(1_000_000), None);
     }
     assert_eq!((a.fps, a.scale), (30, TEXT_SCALE));
     for at in [400_000, 400_000 + STILL_US] {
-        a.update(Time(at), true, 0, native, None, Some(150_000));
+        a.update(Time(at), true, 0, native, None, Some(150_000), None);
     }
     assert_eq!((a.fps, a.scale), (10, scale::START_PERMILLE));
-    a.update(Time(1_000_000), false, 400_000, native, None, Some(150_000));
+    a.update(
+        Time(1_000_000),
+        false,
+        400_000,
+        native,
+        None,
+        Some(150_000),
+        None,
+    );
     assert_eq!(a.scale, scale::START_PERMILLE);
     a.update(
         Time(4_000_000),
@@ -181,10 +189,19 @@ fn motion_scale_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() 
         native,
         None,
         Some(150_000),
+        None,
     );
     assert_eq!((a.fps, a.scale), (30, FULL_PERMILLE));
     for at in [5_000_000, 5_000_000 + STILL_US] {
-        a.update(Time(at), true, 0, native, Some((640, 360)), Some(200_000));
+        a.update(
+            Time(at),
+            true,
+            0,
+            native,
+            Some((640, 360)),
+            Some(200_000),
+            None,
+        );
     }
     assert_eq!((a.fps, a.scale), (30, TEXT_SCALE));
 }
@@ -362,8 +379,9 @@ fn motion_tier_uses_exact_cost_and_recovers_only_after_sustained_capacity() {
         (u64::from(w) * u64::from(h) * scale::UP_MIN_BPS_PER_MEGAPIXEL).div_ceil(1_000_000),
     )
     .unwrap();
-    let step =
-        |a: &mut Adaptation, time, bps| a.update(Time(time), true, 0, native, None, Some(bps));
+    let step = |a: &mut Adaptation, time, bps| {
+        a.update(Time(time), true, 0, native, None, Some(bps), None)
+    };
     step(&mut a, 0, threshold);
     step(&mut a, STILL_US, threshold);
     assert_eq!((a.scale, a.fps), (TEXT_SCALE, 30));
@@ -388,8 +406,187 @@ fn viewer_limited_motion_never_selects_a_redundant_resize() {
             (1280, 720),
             Some((320, 180)),
             Some(20_000),
+            None,
         );
     }
     assert_eq!(a.scale, TEXT_SCALE);
     assert!(a.fps < 30);
+}
+
+fn switch_cost() -> SwitchCost {
+    // P1 4G direct. The last six accepted full-resolution updates before
+    // frame 48, in the source clock. Byte counts include the SEI.
+    SwitchCost {
+        key: Some((
+            PictureFormat {
+                generation: 1,
+                size: (1280, 720),
+                view: None,
+            },
+            24_383,
+        )),
+        content: [
+            (0, 528),
+            (33_333, 826),
+            (66_666, 917),
+            (100_000, 1127),
+            (133_333, 1197),
+            (166_666, 1275),
+        ]
+        .map(|(at, bytes)| (Time(at), bytes))
+        .into(),
+    }
+}
+
+#[test]
+fn expensive_half_size_requires_a_paid_window_and_latest_p() {
+    let mut cost = switch_cost();
+    assert_eq!(SwitchCost::samples(30), 6);
+    assert_eq!(SwitchCost::samples(60), 12);
+    let holds =
+        |c: &SwitchCost| c.keep_full(Time(STILL_US), (1280, 720), (640, 360), 30, 324_000, 66_668);
+    assert!(holds(&cost));
+    assert!(!cost.keep_full(
+        Time(STILL_US + 1),
+        (1280, 720),
+        (640, 360),
+        30,
+        324_000,
+        66_668
+    ));
+    assert!(!cost.keep_full(
+        Time(STILL_US),
+        (1280, 720),
+        (1280, 720),
+        30,
+        324_000,
+        66_668
+    ));
+    assert!(!cost.keep_full(Time(STILL_US), (1066, 600), (640, 360), 30, 324_000, 66_668));
+    assert!(!cost.keep_full(Time(STILL_US), (1280, 720), (640, 360), 30, 324_000, 0));
+    // 320 kbps over 50 ms buys 2,000 bytes. A quarter of 8,000 fits exactly.
+    cost.key.as_mut().unwrap().1 = 8_000;
+    let exceeds =
+        |c: &SwitchCost| c.keep_full(Time(STILL_US), (1280, 720), (640, 360), 30, 320_000, 50_000);
+    assert!(!exceeds(&cost));
+    cost.key.as_mut().unwrap().1 += 1;
+    assert!(exceeds(&cost));
+    let mut cost = switch_cost();
+    cost.content[5].1 = 1350;
+    assert!(holds(&cost));
+    cost.content[5].1 += 1;
+    assert!(!holds(&cost));
+    cost.content[5].1 = 1200;
+    cost.content[4].1 = 1501;
+    assert!(!holds(&cost)); // One byte still due, despite an affordable mean.
+    cost.content[4].1 -= 1;
+    assert!(holds(&cost));
+    cost.content.pop_front();
+    assert!(!holds(&cost));
+}
+
+#[test]
+fn holding_a_resize_leaves_the_downgrade_armed_and_never_delays_a_fps_cut() {
+    let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+    let cost = switch_cost();
+    let update = |a: &mut Adaptation, at, bps| {
+        a.update(Time(at), true, 0, (1280, 720), None, Some(bps), Some(&cost));
+    };
+    update(&mut a, 0, 324_000);
+    update(&mut a, STILL_US, 324_000);
+    assert_eq!(a.scale, FULL_PERMILLE);
+    assert_eq!(a.candidate, Some((Time::ZERO, scale::START_PERMILLE, 30)));
+    update(&mut a, STILL_US, 300_000); // 1,275 B no longer fits.
+    assert_eq!(a.scale, scale::START_PERMILLE);
+
+    for (bps, scale) in [(125_000, scale::START_PERMILLE), (500_000, TEXT_SCALE)] {
+        let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+        update(&mut a, 0, bps);
+        update(&mut a, STILL_US, bps);
+        assert_eq!(a.scale, scale);
+        assert_eq!(a.fps < 30, bps == 125_000);
+    }
+}
+
+#[test]
+fn switch_evidence_requires_the_last_offer_current_view_and_uninterrupted_stream() {
+    for case in [
+        "paid",
+        "unconfirmed",
+        "generation",
+        "view",
+        "refresh",
+        "pending",
+    ] {
+        let (mut d, _) = session();
+        d.generation = Some(1);
+        d.captured_at = Time(166_666);
+        d.previous_offer = Some(Time(if case == "unconfirmed" {
+            190_000
+        } else {
+            166_666
+        }));
+        d.adaptation.candidate = Some((Time::ZERO, scale::START_PERMILLE, 30));
+        {
+            let mut fb = feedback(&d.feedback);
+            fb.rate = Some(324_000);
+            fb.switch = switch_cost();
+            if case == "generation" {
+                fb.switch.key.as_mut().unwrap().0.generation = 2;
+            }
+            if case == "pending" {
+                fb.poll_at = Some(Time::ZERO);
+            }
+        }
+        if case == "refresh" {
+            d.refresh();
+        }
+        let view = (case == "view").then_some((1280, 720));
+        let s = d
+            .offer(
+                Time(STILL_US),
+                Frame::rgb(Screen::new(1280, 720, 0)),
+                Some(7),
+                1,
+                None,
+                view,
+                0,
+            )
+            .unwrap();
+        assert_eq!(s.scale_permille == FULL_PERMILLE, case == "paid", "{case}");
+        assert_eq!(s.force_key, case == "refresh");
+    }
+}
+
+#[test]
+fn only_accepted_deltas_survive_record_collection_and_recovery_starts_fresh() {
+    let (mut d, mut e) = session();
+    e.h264 = e
+        .h264
+        .with_hardware(|_, _, _, _| Err("软编测试".to_owned()));
+    // Skip slot 3 without skipping a source. The next P starts a new window.
+    for (index, slot, count) in [
+        (0_u32, 0_u64, 0),
+        (1, 1, 1),
+        (2, 2, 2),
+        (3, 4, 1),
+        (4, 5, 0),
+    ] {
+        let at = slot * 33_334;
+        let s = offer(&mut d, at, u64::from(index), 0).unwrap();
+        let out = e
+            .encode(&s, index, 0, index == 4, 6_000_000, 30.0, 6_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.key, index == 0 || index == 4);
+        if index == 1 {
+            e.accepted(99);
+            assert!(feedback(&d.feedback).switch.content.is_empty());
+        }
+        e.accepted(index);
+        assert_eq!(d.take_records().len(), 1);
+        let fb = feedback(&d.feedback);
+        assert_eq!(fb.switch.key.is_some(), index != 4);
+        assert_eq!(fb.switch.content.len(), count);
+    }
 }
