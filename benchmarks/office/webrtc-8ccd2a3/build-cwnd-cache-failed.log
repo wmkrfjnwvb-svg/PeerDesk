@@ -1,0 +1,11 @@
+    Blocking waiting for file lock on build directory
+   Compiling peerdesk-rtc v0.1.0 (/workspace/work/rtc-cwnd/crates/rtc)
+   Compiling peerdesk-net v0.1.0 (/workspace/work/rtc-cwnd/crates/net)
+error[E0599]: no method named `next_poll_at` found for struct `H264Encoder` in the current scope
+   --> crates/net/src/rtc/desktop.rs:501:23
+    |
+501 |             self.h264.next_poll_at()
+    |                       ^^^^^^^^^^^^ method not found in `H264Encoder`
+
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `peerdesk-net` (lib) due to 1 previous error

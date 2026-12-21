@@ -1,0 +1,12 @@
+   Compiling peerdesk-core v0.1.0 (/workspace/work/rtc-buffer/crates/core)
+   Compiling peerdesk-rtc v0.1.0 (/workspace/work/rtc-buffer/crates/rtc)
+   Compiling peerdesk-media v0.1.0 (/workspace/work/rtc-buffer/crates/media)
+   Compiling peerdesk-net v0.1.0 (/workspace/work/rtc-buffer/crates/net)
+   Compiling peerdesk-e2e v0.1.0 (/workspace/work/rtc-buffer/crates/e2e)
+    Finished `release` profile [optimized] target(s) in 3m 14s
+8b15e3550a349d416d878d6eea60aec99f686563
+6261ac61a57e2024df62012df4a82ed224c0edfb3132386f071062851511bdd4  /dev/shm/work/buffer-isolated/release/rtc-world
+ba80bf199b5834e7597529df9543d0d4e728126fc127bde7004bae0629f60b24  /workspace/work/rtc-validation/binaries/8b15e35/rtc-world
+2ab7033963a55ff2cd2548ed6f2d391d4e19c307fc2f127da78f3d5d38bbcdbf  /workspace/work/rtc-sdk-buffer/simulation/x86_64-unknown-linux-gnu/libpeerdesk_rtc.so
+	libpeerdesk_rtc.so => /workspace/work/rtc-sdk-buffer/simulation/x86_64-unknown-linux-gnu/libpeerdesk_rtc.so (0x00007f90d57cc000)
+Different binaries
