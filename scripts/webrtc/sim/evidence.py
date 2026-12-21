@@ -65,6 +65,7 @@ def validate_connection(folder, needs_input, ipv6):
     path = "path=relay" if route == ["relay=true"] else "path=direct"
     connected = set()
     started = decoded = moved = False
+    origin = None
     previous = bound
     last_action = rejected = 0
     for row in read(folder / "rtc.tsv", "\t"):
@@ -85,6 +86,21 @@ def validate_connection(folder, needs_input, ipv6):
                   and len(connected) == 2 and at <= bound + 15_000_000,
                   "invalid RTC trace start")
             started = True
+            origin = at
+        elif event == "refresh":
+            check(side == "true" and value == "native", "invalid native refresh")
+        elif event == "unconnected":
+            check(started and side == "true" and side not in connected
+                  and re.fullmatch(r"source=[1-9][0-9]*", value), "invalid offline offer")
+        elif event == "push_rejected":
+            push = re.fullmatch(
+                r"trace_us=([0-9]+) source=[1-9][0-9]* changed=(?:true|false) "
+                r"refresh=(?:None|Some\([1-9][0-9]*\)) previous_us=(?:None|Some\(([0-9]+)\))",
+                value)
+            check(started and side == "true" and side in connected and push
+                  and int(push[1]) == at - origin
+                  and (push[2] is None or origin <= int(push[2]) <= at),
+                  "invalid pre-broadcast rejection")
         elif event == "decoded":
             check(started and side == "false" and re.fullmatch(
                 r"frame=[0-9]+ source=(?:None|Some\([0-9]+\)) rtp=[0-9]+ bytes=[1-9][0-9]* "

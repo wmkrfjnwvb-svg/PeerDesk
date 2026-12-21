@@ -112,6 +112,39 @@ class Tests(unittest.TestCase):
                 self.validate()
             self.events.pop()
 
+    def test_prebroadcast_rejection_is_distinct_from_decode_failure(self):
+        self.events.insert(1, (3000, "true", "refresh", "native"))
+        self.events.extend([
+            (6000, "true", "push_rejected",
+             "trace_us=2000 source=3 changed=true refresh=None previous_us=Some(5959)"),
+            (6001, "true", "state", "connecting"),
+            (6001, "true", "unconnected", "source=3"),
+            (6100, "true", "state", "connected"),
+            (6200, "true", "push_rejected",
+             "trace_us=2200 source=3 changed=false refresh=Some(2) previous_us=None"),
+        ])
+        self.assertEqual(self.validate(), 0)
+
+    def test_malformed_or_misattributed_offers_are_rejected(self):
+        offer = "trace_us=2000 source=3 changed=true refresh=None previous_us=Some(5959)"
+        for event, value in (("refresh", "wrong"), ("unconnected", "source=3"),
+                             ("push_rejected", offer.replace("2000", "6000")),
+                             ("push_rejected", offer.replace("5959", "6001")),
+                             ("push_rejected", offer.replace("5959", "3999")),
+                             ("push_rejected", offer.replace("source=3", "source=0")),
+                             ("push_rejected", offer + " extra")):
+            self.events.append((6000, "true", event, value))
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.validate()
+            self.events.pop()
+        self.events.append((6000, "false", "push_rejected", offer))
+        with self.assertRaises(ValueError):
+            self.validate()
+        self.events[-1:] = [(6000, "true", "state", "disconnected"),
+                            (6000, "true", "push_rejected", offer)]
+        with self.assertRaises(ValueError):
+            self.validate()
+
 
 if __name__ == "__main__":
     unittest.main()
