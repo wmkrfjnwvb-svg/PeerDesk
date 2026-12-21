@@ -88,6 +88,7 @@ struct Connection {
     signaling_start: u64,
     decode_errors: u64,
     log: BufWriter<File>,
+    wire: BufWriter<File>,
     playout: BufWriter<File>,
 }
 
@@ -157,9 +158,12 @@ impl Connection {
         )?;
         let mut log = BufWriter::new(File::create(out.join("rtc.tsv"))?);
         writeln!(log, "world_us\thost\tevent\tvalue")?;
+        let mut wire = BufWriter::new(File::create(out.join("wire.tsv"))?);
+        writeln!(wire, "world_us\thost\tvalue")?;
         let mut playout = BufWriter::new(File::create(out.join("playout.tsv"))?);
         writeln!(playout, "world_us\tevent\tvalue")?;
         Ok(Self {
+            wire,
             playout,
             native,
             fabric,
@@ -218,6 +222,9 @@ impl Connection {
                     writeln!(self.log,"{at}\t{host}\tdecoded\tframe={} source={:?} rtp={} bytes={} decode_wall_us={} backend={}",
                         d.frame_id,d.source,d.rtp_timestamp,d.bytes,d.decode_us,d.backend)?;
                     picture(at, d);
+                }
+                Notice::Stats(stats) if stats.starts_with("sim_wire=") => {
+                    writeln!(self.wire, "{at}\t{host}\t{stats}")?;
                 }
                 Notice::Stats(stats) if !host && stats.starts_with("sim_playout=") => {
                     writeln!(self.playout, "{at}\tdecode\t{stats}")?;
@@ -501,6 +508,7 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         .control
         .write(File::create(out.join("control.tsv"))?)?;
     connection.log.flush()?;
+    connection.wire.flush()?;
     connection.playout.flush()?;
     connection
         .fabric

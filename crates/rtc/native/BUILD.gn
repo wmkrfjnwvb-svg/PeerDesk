@@ -82,10 +82,14 @@ rtc_shared_library("peerdesk_rtc") {
       "pdr_sim.h",
       "pdr_sim_network.h",
       "rtc_sim.cc",
+      "rtc_sim_events.cc",
+      "rtc_sim_events.h",
       "rtc_sim_network.cc",
       "rtc_sim_network.h",
     ]
     deps += [
+      "//api/rtc_event_log",
+      "//api/rtc_event_log:rtc_event_log_factory_interface",
       "//api/test/network_emulation",
       "//api/units:timestamp",
       "//api:network_emulation_manager_api",
@@ -93,6 +97,8 @@ rtc_shared_library("peerdesk_rtc") {
       "//api:rtp_packet_info",
       "//api:simulated_network_api",
       "//api:time_controller",
+      "//logging:rtc_event_rtp_rtcp",
+      "//modules/rtp_rtcp:rtp_rtcp_format",
       "//rtc_base:copy_on_write_buffer",
       "//test/network:emulated_network",
       "//test:create_test_environment",

@@ -16,6 +16,7 @@
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "peerdesk/rtc_peer.h"
+#include "peerdesk/rtc_sim_events.h"
 #include "peerdesk/rtc_sim_network.h"
 #include "system_wrappers/include/clock.h"
 #include "test/create_test_environment.h"
@@ -105,6 +106,8 @@ PdrPeer* pdr_sim_attach(PdrSim* world, uint32_t role, const PdrConfig* config,
   runtime.remote_ip = world->network->local_ip(host ? 1 : 0);
   runtime.signaling = world->time()->CreateThread(host ? "host" : "viewer");
   runtime.factory.env = webrtc::CreateTestEnvironment({.time = world->time()});
+  runtime.factory.event_log_factory =
+      peerdesk::SimulationEventFactory(*callbacks, world->epoch);
   runtime.factory.network_thread = io->network_thread();
   runtime.factory.socket_factory = io->socket_factory();
   // M159 transfers ownership exactly once. A failed PC initialization must
