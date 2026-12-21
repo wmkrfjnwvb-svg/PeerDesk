@@ -494,8 +494,8 @@ bool ConfigureRelay(const webrtc::Environment& env,
       !ip || (local_ip && local_ip->family() != ip->family()) ||
       relay.port == 0 || relay.side > 1 ||
       std::memcmp(relay.ticket, "PDTKT001", 8) != 0 ||
-      !std::equal(std::begin(relay.session), std::end(relay.session),
-                  std::begin(relay.ticket) + 8)) {
+      !std::ranges::equal(relay.session,
+                          std::span(relay.ticket).subspan<8, sizeof(relay.session)>())) {
     return false;
   }
 

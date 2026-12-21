@@ -55,6 +55,14 @@ struct Observation {
     same: Option<Arc<TextScore>>,
 }
 
+#[derive(Debug, Default)]
+struct Startup {
+    at_us: Option<u64>,
+    source: Option<u64>,
+    first_db: Option<f64>,
+    sharp_at_us: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct Display {
     hz: u32,
@@ -64,6 +72,7 @@ pub struct Display {
     slot: u64,
     pending: Option<Submitted>,
     visible: Option<Visible>,
+    startup: Startup,
     latest_source: u64,
     latest_action: u32,
     superseded: u64,
@@ -92,6 +101,7 @@ impl Display {
             slot: 0,
             pending: None,
             visible: None,
+            startup: Startup::default(),
             latest_source: 0,
             latest_action: 0,
             superseded: 0,
@@ -175,6 +185,47 @@ impl Display {
         (actual, mismatch)
     }
 
+    /// First actual scanout, same-source brightness PSNR on that scanout,
+    /// and first sharp scanout of that same image. These timestamps exclude
+    /// the bootstrap handshake, as in the static startup world.
+    #[must_use]
+    pub fn startup(&self) -> (Option<u64>, Option<f64>, Option<u64>) {
+        (
+            self.startup.at_us,
+            self.startup.first_db,
+            self.startup.sharp_at_us,
+        )
+    }
+
+    fn observe_startup(
+        &mut self,
+        scene: &Scene,
+        now_us: u64,
+        picture: &Picture,
+        source: Option<u64>,
+    ) -> Result<(), Error> {
+        if !has_pixels(picture) || self.startup.sharp_at_us.is_some() {
+            return Ok(());
+        }
+        let first = self.startup.at_us.is_none();
+        if first {
+            self.startup.at_us = Some(now_us);
+            self.startup.source = source;
+        }
+        let Some(id) = source.filter(|s| Some(*s) == self.startup.source) else {
+            return Ok(());
+        };
+        if let Some(db) = scene.pixels.borrow_mut().startup_psnr(scene, picture, id)? {
+            if first {
+                self.startup.first_db = Some(db);
+            }
+            if db >= crate::SHARP_DB {
+                self.startup.sharp_at_us = Some(now_us);
+            }
+        }
+        Ok(())
+    }
+
     pub fn tick(&mut self, now_us: u64, scene: &Scene) -> Result<Refresh, Error> {
         if now_us != self.next_due() || self.pending.as_ref().is_some_and(|s| s.at_us > now_us) {
             return Err(Error::Inconsistent("错过显示时钟或提前使用未来的画面"));
@@ -187,6 +238,12 @@ impl Display {
             self.changed = true;
             let (actual, mismatch) = self.identify(scene, &image.decoded);
             let source = actual.map(|row| u64::from(row.mark.scene));
+            self.observe_startup(
+                scene,
+                now_us,
+                &image.decoded.picture,
+                source.filter(|_| !mismatch),
+            )?;
             if let Some(row) = actual {
                 let id = u64::from(row.mark.scene);
                 if row.at_us > image.at_us {
@@ -491,6 +548,7 @@ pub(super) struct PixelCache {
 struct PixelFrame {
     picture: Picture,
     mark: Option<Mark>,
+    startup_db: Option<(u64, f64)>,
     luma: Option<Vec<u8>>,
     scores: VecDeque<(TextPhase, Arc<TextScore>)>,
 }
@@ -525,6 +583,7 @@ impl PixelCache {
             self.entries.push_front(PixelFrame {
                 picture: picture.clone(),
                 mark: marker::read(scene.epoch, |x, y| pixels.at(x, y)),
+                startup_db: None,
                 luma: None,
                 scores: VecDeque::new(),
             });
@@ -535,6 +594,31 @@ impl PixelCache {
 
     fn mark(&mut self, scene: &Scene, picture: &Picture) -> Option<Mark> {
         self.image(scene, picture)?.mark
+    }
+
+    fn startup_psnr(
+        &mut self,
+        scene: &Scene,
+        picture: &Picture,
+        source: u64,
+    ) -> Result<Option<f64>, Error> {
+        let Some(reference) = scene.current_rgb(source) else {
+            return Ok(None);
+        };
+        let Some(entry) = self.image(scene, picture) else {
+            return Ok(None);
+        };
+        if let Some((_, db)) = entry.startup_db.filter(|(id, _)| *id == source) {
+            return Ok(Some(db));
+        }
+        // Use the archived PixelStage conversion and luma_psnr exactly.
+        // The independent text test continues to simulate the viewport shader.
+        let db = crate::luma_psnr(&picture.to_screen()?, reference);
+        if !db.is_finite() {
+            return Ok(None);
+        }
+        entry.startup_db = Some((source, db));
+        Ok(Some(db))
     }
 
     fn score(
@@ -726,6 +810,54 @@ mod tests {
         display.tick(17_709, &scene)?;
         assert_eq!(display.next_due(), 34_375);
         assert_eq!(display.verdict(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_records_the_first_blur_even_after_same_source_refinement() -> Result<(), Error> {
+        let (mut scene, mut desktop) = scene(Mode::Original)?;
+        let mut display = Display::new(60, 0)?;
+        let sharp = pixels(
+            scene
+                .offer(&mut desktop, 0, None, 0)
+                .ok_or(Error::Inconsistent("缺少首图"))?,
+        )?;
+        let mut blurred = sharp.clone();
+        blurred.picture = Picture::Rgb(Arc::new(Screen::new(320, 240, 0)));
+        display.tick(0, &scene)?;
+        assert_eq!(display.startup(), (None, None, None));
+        display.present(4_000, blurred);
+        display.tick(16_667, &scene)?;
+        let (first_at, first_db, clear) = display.startup();
+        assert_eq!(first_at, Some(16_667));
+        assert!(first_db.is_some_and(|db| db < crate::SHARP_DB));
+        assert_eq!(clear, None);
+        display.present(20_000, sharp);
+        display.tick(33_334, &scene)?;
+        assert_eq!(display.startup(), (first_at, first_db, Some(33_334)));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_never_relabels_an_unknown_first_frame_as_clear() -> Result<(), Error> {
+        let (mut scene, mut desktop) = scene(Mode::Original)?;
+        let mut display = Display::new(60, 0)?;
+        let sharp = pixels(
+            scene
+                .offer(&mut desktop, 0, None, 0)
+                .ok_or(Error::Inconsistent("缺少首图"))?,
+        )?;
+        let mut unknown = sharp.clone();
+        unknown.source = None;
+        display.present(0, unknown);
+        display.tick(0, &scene)?;
+        display.present(500, sharp.clone());
+        display.tick(16_667, &scene)?;
+        assert_eq!(display.startup(), (Some(0), None, None));
+        let mut other_phase = Display::new(60, 999)?;
+        other_phase.present(500, sharp);
+        other_phase.tick(999, &scene)?;
+        assert_eq!(other_phase.startup(), (Some(999), Some(99.0), Some(999)));
         Ok(())
     }
 

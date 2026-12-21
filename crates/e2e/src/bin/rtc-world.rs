@@ -37,13 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let relay = relay.ok_or("missing --route")?;
     let input = input.ok_or("missing --world")?;
     let out = out.ok_or("missing --out")?;
-    if out.exists() {
-        for entry in out.read_dir()? {
-            let entry = entry?;
-            if entry.file_name() != "process.log" || !entry.file_type()?.is_file() {
-                return Err("output is nonempty".into());
-            }
-        }
+    if out.exists() && out.read_dir()?.next().is_some() {
+        return Err("output is nonempty".into());
     }
     fs::create_dir_all(&out)?;
     let result = (|| -> Result<Option<bool>, Box<dyn std::error::Error>> {

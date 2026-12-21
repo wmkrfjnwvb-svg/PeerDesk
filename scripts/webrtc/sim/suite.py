@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 import itertools
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -14,7 +15,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from inventory import (LOCK, MODES, ROUTES, ROOT, canonical, check, digest, environment,
-                       git, prepare, read, sha, write)
+                       git, prepare, read, sha, write, fields)
+from evidence import validate_connection
+from slots import validate_slots
+from text_evidence import validate_text
 
 OUTPUTS = ("result.tsv", "run.txt", "WEBRTC.lock", "input.world", "metrics.tsv", "rtc.tsv",
            "network.tsv", "accepted.tsv", "sources.csv", "control.tsv", "timing-all.txt")
@@ -99,6 +103,150 @@ def files(folder):
             for p in sorted(folder.rglob("*")) if p.is_file() and p != folder / "receipt.json"}
 
 
+def validate_network(rows, relay, ipv6=False, needs_input=False):
+    overhead = (48 if ipv6 else 28) + (17 if relay else 0)
+    active = {2, 3, 4, 5} if relay else {0, 1}
+    seen = set()
+    for row in rows:
+        r = {name: int(value) for name, value in row.items()}
+        route = r["route"]
+        check(route not in seen and all(n >= 0 for n in r.values()), "invalid network counters")
+        seen.add(route)
+        check(r["wire_bytes"] == r["media_wire_bytes"] + r["quic_wire_bytes"], "wire byte mismatch")
+        check(r["delivered"] == r["media_delivered"] + r["quic_delivered"],
+              "mixed delivery mismatch")
+        retired = r["delivered"] + r["media_drops"] + r["quic_drops"]
+        check(retired + r["media_pending"] <= r["datagrams"], "inconsistent packet counter")
+        if route in active:
+            media_packets = r["media_delivered"] + r["media_drops"] + r["media_pending"]
+            quic_packets = r["datagrams"] - media_packets
+            check(r["media_delivered"] > 0, "missing media direction")
+            check(r["media_wire_bytes"] > overhead * media_packets, "missing media payload")
+            check((quic_packets == r["quic_wire_bytes"] == 0) or
+                  (quic_packets > 0 and r["quic_wire_bytes"] > overhead * quic_packets),
+                  "missing control payload")
+            check(r["wire_bytes"] >= r["datagrams"] * overhead, "missing protocol overhead")
+            check(r["datagrams"] >= 1 + int(r["quic_wire_bytes"] > 0), "mixed datagram")
+            if needs_input:
+                check(r["quic_delivered"] > 0, "missing input or feedback direction")
+        else:
+            check(r["wire_bytes"] == 0 and r["datagrams"] == 0, "unexpected alternate route")
+    check(seen == set(range(6)), "incomplete route inventory")
+
+
+def requirements(path, task):
+    # The frozen world determines which evidence is mandatory, before any packet arrives.
+    source = fields(path)
+    rate, fps = int(source["fps"]), task["fps"]
+    phases = []
+    for i in range(int(source["phases"])):
+        spec = dict(part.split("=", 1) for part in source[f"phase.{i}"].split())
+        frames = (int(spec["frames"]) * fps + rate - 1) // rate
+        if frames:
+            phases.append((spec["action"], frames))
+    check(phases, "empty workload")
+    if task["mode"] == "text":
+        left = sum(n for _, n in phases)
+        phases = []
+        for action, seconds in itertools.cycle([("typing", 1), ("idle", 1), ("scrolling", 3),
+                                                ("idle", 1), ("switching", 1), ("idle", 1)]):
+            if not left:
+                break
+            n = min(left, fps * seconds)
+            phases.append((action, n))
+            left -= n
+    actions = {a for a, _ in phases}
+    requires_input = task["mode"] != "replay" and bool(actions - {"idle", "video"})
+    if actions == {"idle"}:
+        return "startup", False
+    if actions <= {"idle", "video"}:
+        return "playback", False
+    start, durations = 0, []
+    for action, frames in phases:
+        if action in ("video", "scrolling", "dragging"):
+            durations.append((start + frames) * 1000000 // fps - start * 1000000 // fps)
+        start += frames
+    if not durations:
+        return "interaction", requires_input
+    return ("motion" if max(durations) >= 1200000 else "short"), requires_input
+
+
+def validate_timing(lines, scope, needs_input, rejected, fps, initial_r, ids=None, shown=None):
+    data = defaultdict(list)
+    for line in lines:
+        parts = line.split()
+        if parts and parts[0] in ("requirements", "smoothness", "responses", "action",
+                                   "freshness", "tail", "motion", "fresh", "short", "continuous"):
+            data[parts[0]].append(dict(t.split("=", 1) for t in parts[1:]))
+    req, = data["requirements"]
+    timing, = data["smoothness"]
+    responses, = data["responses"]
+    check(int(req["bad"]) == rejected and req["scope"] == scope
+          and req["input_required"] == str(needs_input).lower(), "inconsistent timing criteria")
+    check(int(timing["fps"]) == fps and timing["valid"] == "true"
+          and timing["cadence"] == timing["verdict"] == "pass", "inconsistent timeline")
+    if scope == "startup":
+        first = int(req["first_picture_us"])
+        psnr = float(req["first_picture_db"])
+        check(rejected == 0 and 0 <= first <= 1_000_000 and int(req["clear_us"]) == first
+              and math.isfinite(psnr) and psnr >= 38, "invalid first picture")
+    ages, = data["freshness"]
+    check(initial_r == int(responses["unloaded_r_us"]) == int(ages["r_upper_bound_us"]),
+          "inconsistent initial RTT")
+    limit = initial_r + (1_000_000 * (60 + fps) + 60 * fps - 1) // (60 * fps) + 30_000
+    if scope != "startup":
+        check(fps in (30, 60) and int(ages["age_limit_us"]) == limit,
+              "picture age budget mismatch")
+        check(ages["settled"] == "pass" and 0 < len(data["tail"]) == int(ages["settled_targets"])
+              == int(ages["settled_seen"]), "missing final state")
+        for tail in data["tail"]:
+            age = int(tail["visible_us"]) - int(tail["generated_us"])
+            check(tail["timely"] == "pass" and 0 <= age == int(tail["age_us"]) <= limit,
+                  "late final state")
+        if scope == "interaction":
+            check(0 <= int(ages["first_wait_us"]) <= limit and 0 <= int(ages["age_p95_us"]) <= limit,
+                  "late interaction")
+    motions = data["motion"]
+    check(bool(motions) == (scope in ("motion", "short", "playback"))
+          and len(motions) == len(data["fresh"]), "missing movement evidence")
+    short, runs, group = [], [], []
+    for i, (motion, fresh) in enumerate(zip(motions, data["fresh"])):
+        check(int(motion["index"]) == i == int(fresh["index"]) and fresh["smooth"] == "pass"
+              and motion["cadence"] == "pass" and 0 <= int(fresh["first_wait_us"]) <= limit
+              and 0 <= int(fresh["age_p95_us"]) <= limit
+              and (fresh["max_gap_us"] == "NA" or 0 <= int(fresh["max_gap_us"]) <= 100000),
+              "incomplete or late movement")
+        if int(motion["end_us"]) - int(motion["start_us"]) < 1_200_000:
+            short.append(i)
+        group.append(i)
+        if fresh["continues"] == "false":
+            if len(group) > 1 and any(g in short for g in group):
+                runs.append((motions[group[0]]["start_us"], motion["end_us"]))
+            group = []
+    check(not group and short == [int(x["index"]) for x in data["short"]],
+          "missing short movement")
+    check(runs == [(x["start_us"], x["end_us"]) for x in data["continuous"]]
+          and all(x["cadence"] == "pass" for x in data["continuous"]), "missing movement boundary")
+    actions = data["action"]
+    check(needs_input == bool(actions) and len(actions) == int(responses["issued"])
+          == int(responses["visible"]), "missing input observations")
+    if actions:
+        check(ids is not None and shown is not None and len(ids) == len(shown) == len(actions),
+              "input and display ledgers differ")
+        delays = []
+        for i, action in enumerate(actions, 1):
+            issued, injected, changed, visible = (int(action[k]) for k in
+                                                  ("issued_us", "injected_us", "changed_us", "visible_us"))
+            check(int(action["id"]) == i and 0 <= issued <= injected <= changed <= visible,
+                  "invalid action timeline")
+            check(ids and shown and ids.get(i) == (issued, injected, changed)
+                  and shown.get(i) == visible, "action does not match source or display")
+            delays.append(visible - issued)
+        q95 = sorted(delays)[(len(delays) * 95 - 1) // 100]
+        check(timing["input"] == "pass" and int(responses["visible_p95_us"]) == q95 <= limit,
+              "input latency over budget")
+
+
 def observations(folder, task, meta):
     for name in OUTPUTS + (("text-reference.csv",) if task["mode"] == "text" else ()):
         check((folder / name).stat().st_size, f"empty {name}")
@@ -119,17 +267,35 @@ def observations(folder, task, meta):
     metrics = list(read(folder / "metrics.tsv", "\t"))
     check([r["phase"] for r in metrics] == list(map(str, range(16))), "missing or duplicate phase")
     check(set(PHASES) == {p.name for p in folder.glob("phase-*")}, "unexpected phase directory")
+    scope, needs_input = requirements(folder / "input.world", task)
+    if status == "pass":
+        rejected = validate_connection(folder, needs_input, task["ipv6"])
+        validate_slots(folder, PHASES, task)
+        ids = {int(row["action_id"]): tuple(int(row[k]) for k in ("issued_us", "injected_us", "generated_us"))
+               for row in read(folder / "sources.csv") if row["action_id"]}
     for phase, r in zip(PHASES, metrics):
         for name in TABLES:
             path = folder / phase / name
             check(path.stat().st_size, f"missing phase evidence {phase}/{name}")
         if status == "pass":
-            required = ["cadence"] if task["mode"] == "replay" else ["timing", "display"]
+            check(r["scope"] == scope and r["input_required"] == str(needs_input).lower(),
+                  f"wrong workload criteria: {phase}")
+            required = ["cadence", "timing"]
+            if task["mode"] != "replay":
+                required.append("display")
+            if needs_input:
+                required.append("input")
             check(all(r[k] == "Some(true)" for k in required), f"inconsistent result: {phase}")
-            check(next(read(folder / phase / "slots.csv"), None), f"no slots: {phase}")
-            if task["mode"] == "text":
-                check(next(read(folder / phase / "text.csv"), None), f"no text: {phase}")
+            timing = (folder / phase / "timing.txt").read_text().splitlines()
+            shown = {int(row["action_id"]): int(row["at_us"])
+                     for row in read(folder / phase / "slots.csv") if row["action_id"]} if needs_input else {}
+            validate_timing(timing, scope, needs_input, rejected, task["fps"], int(r["r_us_initial"]),
+                            ids, shown)
     if status == "pass":
+        validate_network(read(folder / "network.tsv", "\t"), task["route"] == "relay",
+                         task["ipv6"], needs_input)
+        if task["mode"] == "text":
+            validate_text(folder, PHASES)
         for name, delimiter in [("sources.csv", ","), ("accepted.tsv", "\t"), ("network.tsv", "\t")]:
             check(next(read(folder / name, delimiter), None), f"no evidence: {name}")
     return status, reason, config["world"]
@@ -166,6 +332,10 @@ def run_one(out, binary, timeout, key, task, meta, seal):
             result = subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                     env=environment(), timeout=timeout, check=False)
             code = result.returncode
+            if code and (before / "result.tsv").is_file():
+                reason = next(read(before / "result.tsv", "\t"), {}).get("reason")
+                if reason:
+                    err = f"exit {code}: {reason}"
         except subprocess.TimeoutExpired:
             code, err = -1, f"timeout after {timeout}s"
         except OSError as error:
@@ -228,41 +398,54 @@ def verify(out, release=False):
     unresolved = load(out / "uncovered.json")
     status = Counter()
     groups = defaultdict(Counter)
+    sources = defaultdict(Counter)
+    by_origin = {(r["namespace"], r["case"]): r for r in rows}
     families = {label: Counter() for label in ("Microsoft", "4G", "5G", "other")}
     report = out / "coverage.tsv"
     with report.with_suffix(".partial").open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, delimiter="\t", lineterminator="\n")
         writer.writerow(("namespace", "case", "sha256", "key", "mode", "route", "fps", "status", "reason"))
         for key, task in tasks.items():
-            verdict, reason, observed = audit(folder / key, task, meta, seal) if key in present else (
+            outcome, reason, observed = audit(folder / key, task, meta, seal) if key in present else (
                 "unknown", "missing run", "")
             if observed and any(row["world_hash"] and row["world_hash"] != observed
                                 for row in origins[key]):
-                verdict, reason = "unknown", "wrong recorded world identity"
-            status[verdict] += 1
+                outcome, reason = "unknown", "wrong recorded world identity"
+            status[outcome] += 1
             for row in origins[key]:
-                groups[row["namespace"]][verdict] += 1
-                families[row["family"]][verdict] += 1
+                groups[row["namespace"]][outcome] += 1
+                sources[row["group"]][outcome] += 1
+                families[row["family"]][outcome] += 1
                 writer.writerow((row["namespace"], row["case"], row["sha256"], key,
-                                 task["mode"], task["route"], task["fps"], verdict, reason))
+                                 task["mode"], task["route"], task["fps"], outcome, reason))
+        applicable = {g: verdict(families[g]) for g in ("Microsoft", "4G", "5G")}
         for row in unresolved:
             groups[row["namespace"]]["unknown"] += 1
+            original = by_origin.get((row["namespace"], row["case"]))
+            if original:
+                sources[original["group"]]["unknown"] += 1
+                families[original["family"]]["unknown"] += 1
             writer.writerow((row["namespace"], row["case"], "", "", "", "", "", "unknown", row["reason"]))
     report.with_suffix(".partial").replace(report)
     incomplete = bool(missing or extra or status["unknown"] or
                       any(not families[g] for g in ("Microsoft", "4G", "5G")))
-    simulated = "unknown" if incomplete else verdict(status)
+    adapted = "unknown" if incomplete else verdict(status)
     mandatory = {g: verdict(families[g]) for g in ("Microsoft", "4G", "5G")}
+    simulated = adapted
+    if adapted == "pass" and any(v != "pass" for v in mandatory.values()):
+        simulated = "unknown"
     full = "unknown" if incomplete or unresolved else simulated
     summary = dict(seal=seal, revision=meta["revision"], tasks=len(tasks), results=status,
                    missing=sorted(missing), unexpected=sorted(extra), unresolved=len(unresolved),
-                   groups=groups, families=families, coverage=sha(report),
-                   simulation=simulated, mandatory=mandatory, release=full,
+                   groups=groups, sources=sources, families=families, coverage=sha(report),
+                   mandatory_adapted=applicable,
+                   mandatory_scope="network scenes; independent device costs and hardware excluded",
+                   adapted=adapted, simulation=simulated, mandatory=mandatory, release=full,
                    independent=[dict(row, status="unknown") for row in unresolved])
     pending = out / "summary.partial"
     pending.write_text(canonical(summary) + "\n", encoding="utf-8")
     pending.replace(out / "summary.json")
-    print(canonical(dict(simulation=simulated, mandatory=mandatory, release=full, results=status,
+    print(canonical(dict(adapted=adapted, simulation=simulated, mandatory=mandatory, release=full, results=status,
                          missing=len(missing), unexpected=len(extra), unresolved=len(unresolved))))
     return {"unknown": 2, "fail": 1, "pass": 0}[full if release else simulated]
 

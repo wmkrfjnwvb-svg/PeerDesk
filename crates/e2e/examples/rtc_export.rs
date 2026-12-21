@@ -45,7 +45,21 @@ impl Inventory {
         if case.contains(['\n', '\r', '\t']) || case.is_empty() {
             return Err("invalid scenario ID".into());
         }
-        let contents = world::to_text(s)?;
+        // Scenario::new/fixed use 480x272 only to speed up debug test runs.
+        // The release corpus uses 1280x720. Pick that size before computing the
+        // world identity, leaving explicitly sized workloads and RFC pairs intact.
+        let release;
+        let input = if cfg!(debug_assertions) && (s.width, s.height) == (480, 272) {
+            release = Scenario {
+                width: 1280,
+                height: 720,
+                ..s.clone()
+            };
+            &release
+        } else {
+            s
+        };
+        let contents = world::to_text(input)?;
         let key = world::hash(&contents);
         let dir = self.out.join(suite);
         fs::create_dir_all(&dir)?;

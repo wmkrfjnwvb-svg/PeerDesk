@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use super::control::Issued;
 use super::desktop::{Mode, Scene};
 use super::display::Refresh;
+use crate::{Action, Phase};
 
 const SECOND: u64 = 1_000_000;
 const TRIM: u64 = 100_000;
@@ -149,6 +150,154 @@ fn response_budget(fps: u32) -> Option<u64> {
     Some((SECOND * (HZ + f)).div_ceil(HZ * f) + 30_000)
 }
 
+/// Short workloads have no complete steady one-second window. Count exact
+/// source ids produced by the scheduled workload, allowing the actual last
+/// image to arrive during the drain. An unrelated later source is no credit.
+#[derive(Default, Debug)]
+struct Delivery {
+    generated: u64,
+    shown: u64,
+    first: Option<u64>,
+    last: Option<u64>,
+    first_generated: Option<u64>,
+    first_visible: Option<u64>,
+    first_at: Option<u64>,
+    last_at: Option<u64>,
+    previous_visible: Option<u64>,
+    gaps: Vec<u64>,
+    fresh_ages: Vec<u64>,
+}
+
+impl Delivery {
+    fn record(&mut self, src: u64, generated: u64, at: Option<u64>) {
+        if self.generated == 0 {
+            self.first = Some(src);
+            self.first_generated = Some(generated);
+            self.first_at = at;
+        }
+        self.generated += 1;
+        self.last = Some(src);
+        if let Some(t) = at {
+            self.first_visible.get_or_insert(t);
+            self.fresh_ages.push(t.saturating_sub(generated));
+            if let Some(earlier) = self.previous_visible.replace(t) {
+                self.gaps.push(t.saturating_sub(earlier));
+            }
+            self.shown += 1;
+        }
+        self.last_at = at;
+    }
+
+    fn endpoints(&self) -> Option<bool> {
+        (self.generated > 0).then_some(self.first_at.is_some() && self.last_at.is_some())
+    }
+
+    fn first_wait(&self) -> Option<u64> {
+        self.first_visible?.checked_sub(self.first_generated?)
+    }
+
+    // Use the first scanout of each distinct source, including drain time.
+    // Time-weighted display age (including holds) remains a separate metric.
+    fn timely(&self, limit: Option<u64>) -> Option<bool> {
+        if self.generated == 0 {
+            return None;
+        }
+        let limit = limit?;
+        Some(self.shown > 0 && self.first_wait()? <= limit && p(&self.fresh_ages, 95)? <= limit)
+    }
+
+    fn short(&self, duration: u64, fps: u32, continues: bool) -> Option<bool> {
+        if duration == 0 || !matches!(fps, 30 | 60) || !sufficient(self.generated, duration, fps) {
+            return None;
+        }
+        // At a direct transition between moving phases the next change can
+        // supersede the outgoing image. The crossing gap is still measured.
+        let superseded = continues && self.last_at.is_none() && self.shown + 1 == self.generated;
+        if self.first_at.is_none() || (self.shown != self.generated && !superseded) {
+            return Some(false);
+        }
+        if self.shown == 1 {
+            return Some(true);
+        }
+        let step = HZ / u64::from(fps);
+        Some(p(&self.gaps, 95)? <= hz_limit(step) && p(&self.gaps, 99)? <= hz_limit(step + 1))
+    }
+}
+
+/// A settled state belongs to the actual source, even if it was generated
+/// by a delayed action during the following idle period.
+#[derive(Debug)]
+struct Tail {
+    source: u64,
+    generated_us: u64,
+    visible_us: Option<u64>,
+}
+
+impl Tail {
+    fn timely(&self, limit: Option<u64>, observed_until: Option<u64>) -> Option<bool> {
+        let due = self.generated_us.checked_add(limit?)?;
+        match self.visible_us {
+            Some(at) => Some(at <= due),
+            None => (observed_until? > due).then_some(false),
+        }
+    }
+}
+
+/// Keep adjacent short phases from each claiming one free transition.
+/// Adjacent motion forms one interval population even across phase labels.
+#[derive(Debug)]
+struct Continuous {
+    window: Window,
+    generated: u64,
+    shown: u64,
+    p95: Option<u64>,
+    p99: Option<u64>,
+}
+
+impl Continuous {
+    fn check(&self, fps: u32) -> Option<bool> {
+        if !matches!(fps, 30 | 60) || !sufficient(self.generated, self.window.duration(), fps) {
+            return None;
+        }
+        let step = HZ / u64::from(fps);
+        Some(
+            sufficient(self.shown, self.window.duration(), fps)
+                && self.p95? <= hz_limit(step)
+                && self.p99? <= hz_limit(step + 1),
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+struct Startup {
+    first_us: Option<u64>,
+    psnr_db: Option<f64>,
+    clear_us: Option<u64>,
+    bad: Option<u64>,
+}
+
+impl Startup {
+    /// Same inclusive one-second limit and strict half-second blur gate as
+    /// tests/startup_blur_gate.rs. No QP or encoder metadata substitutes.
+    fn check(&self, observed_until: Option<u64>) -> Option<bool> {
+        if self.bad.is_some_and(|n| n != 0) {
+            return Some(false);
+        }
+        let Some(at) = self.first_us else {
+            return (observed_until? >= SECOND).then_some(false);
+        };
+        if at > SECOND {
+            return Some(false);
+        }
+        let db = self.psnr_db?;
+        if !db.is_finite() || db < crate::SHARP_DB {
+            return Some(false);
+        }
+        let clear = self.clear_us?;
+        Some(self.bad? == 0 && clear == at && clear.checked_sub(at)? < 500_000)
+    }
+}
+
 #[derive(Debug)]
 struct Movement {
     window: Window,
@@ -156,6 +305,9 @@ struct Movement {
     strict: Sliding,
     sources: Option<u64>,
     steady_sources: Option<u64>,
+    delivery: Delivery,
+    continues: bool,
+    incoming_gap: Option<u64>,
     last_source: Option<u64>,
     last_at: Option<u64>,
     fresh: u64,
@@ -181,7 +333,7 @@ impl Movement {
             if let Some(t) = r.generated_us.filter(|&t| t <= r.at_us) {
                 // Time-weighted picture age includes held frames at every refresh.
                 age.push(r.at_us - t);
-                if r.fresh && window.contains(t) && r.source.is_some() {
+                if r.fresh && window.contains(t) && r.source.is_some_and(|s| s > 1) {
                     at.push(r.at_us);
                     if fixed.contains(r.at_us) {
                         slots.push((r.at_us, r.slot));
@@ -227,6 +379,9 @@ impl Movement {
             window,
             sources: None,
             steady_sources: None,
+            delivery: Delivery::default(),
+            continues: false,
+            incoming_gap: None,
             last_source: None,
             last_at: None,
             fresh: u64::try_from(at.len()).unwrap_or(u64::MAX),
@@ -250,8 +405,12 @@ impl Movement {
     }
 
     fn cadence(&self, fps: u32) -> Option<bool> {
+        if self.strict.window_us == 0 {
+            return self
+                .delivery
+                .short(self.window.duration(), fps, self.continues);
+        }
         if !matches!(fps, 30 | 60)
-            || self.strict.window_us == 0
             || !sufficient(self.steady_sources?, self.window.steady().duration(), fps)
         {
             return None;
@@ -266,8 +425,40 @@ impl Movement {
         )
     }
 
-    fn write(&self, out: &mut impl Write, i: usize, fps: u32) -> io::Result<()> {
+    fn worst_gap(&self) -> Option<u64> {
+        self.delivery
+            .gaps
+            .iter()
+            .copied()
+            .chain(self.incoming_gap)
+            .max()
+    }
+
+    fn smooth(&self, fps: u32, limit: Option<u64>) -> Option<bool> {
+        // Only changes during continuous motion count toward this cutoff.
+        // Propagation of the first frame is covered by the latency budget.
+        if self.worst_gap().is_some_and(|gap| gap > STALL) {
+            return Some(false);
+        }
+        combine(self.cadence(fps), self.delivery.timely(limit))
+    }
+
+    fn write(
+        &self,
+        out: &mut impl Write,
+        i: usize,
+        fps: u32,
+        limit: Option<u64>,
+    ) -> io::Result<()> {
         let old = &self.strict;
+        if old.window_us == 0 {
+            let d = &self.delivery;
+            writeln!(out,"short index={i} generated={} delivered={} first={} first_at_us={} last={} last_at_us={} gap_p95_us={} gap_p99_us={} steady_applicable=false",
+                d.generated,d.shown,show(d.first),show(d.first_at),show(d.last),show(d.last_at),show(p(&d.gaps,95)),show(p(&d.gaps,99)))?;
+        }
+        writeln!(out, "fresh index={i} generated={} displayed={} first_wait_us={} age_p95_us={} incoming_gap_us={} max_gap_us={} continues={} smooth={}",
+            self.delivery.generated,self.delivery.shown,show(self.delivery.first_wait()),show(p(&self.delivery.fresh_ages,95)),
+            show(self.incoming_gap),show(self.worst_gap()),self.continues,status(self.smooth(fps,limit)))?;
         writeln!(out,
             "motion index={i} start_us={} end_us={} sources={} fresh={} steady_us={} steady_sources={} steady_fresh={} steady_fps={} gap_p95_us={} gap_p99_us={} off_slot={} gaps={} age_p95_us={} blank_or_unidentified_slots={} stalls_gt100ms={} stalled_us={} longest_gap_us={} last_source={} last_visible_us={} cadence={}",
             self.window.start_us,self.window.end_us,show(self.sources),self.fresh,self.window.steady().duration(),show(self.steady_sources),self.steady_fresh,show(rate(self.steady_fresh,self.window.steady().duration())),
@@ -294,6 +485,14 @@ pub(super) struct Report {
     motions: Vec<Movement>,
     first: BTreeMap<u64, (u64, u64)>,
     receipts: Option<bool>,
+    startup: Startup,
+    updates: Delivery,
+    // Source id, actual generation, scheduled origin (before input transport).
+    changes: Vec<(u64, u64, u64)>,
+    tails: Vec<Tail>,
+    runs: Vec<Continuous>,
+    scope: &'static str,
+    needs_input: bool,
     valid: bool,
     refreshes: usize,
     unidentified: usize,
@@ -309,9 +508,15 @@ pub(super) fn evaluate(
 ) -> Report {
     let mut first = BTreeMap::new();
     let mut visible = BTreeMap::new();
+    // A missing scanout is a measurement hole, not proof of smoothness.
+    // Time is rounded only after adding the display phase and slot offset.
     let mut valid = refresh
-        .windows(2)
-        .all(|pair| matches!(pair,[a,b] if a.at_us < b.at_us && a.slot < b.slot));
+        .first()
+        .is_some_and(|r| r.slot == 0 && r.at_us < hz_limit(1))
+        && refresh.windows(2).all(|pair| {
+            matches!(pair, [a,b] if a.slot.checked_add(1) == Some(b.slot)
+                && (SECOND / HZ..=hz_limit(1)).contains(&b.at_us.saturating_sub(a.at_us)))
+        });
     let mut unidentified = 0;
     let mut max_source = 0;
     for r in refresh {
@@ -360,6 +565,13 @@ pub(super) fn evaluate(
         motions,
         first,
         receipts: None,
+        startup: Startup::default(),
+        updates: Delivery::default(),
+        changes: Vec::new(),
+        tails: Vec::new(),
+        runs: Vec::new(),
+        scope: "unknown",
+        needs_input: true,
         valid,
         refreshes: refresh.len(),
         unidentified,
@@ -373,7 +585,6 @@ impl Report {
     pub fn observe_sources(&mut self, scene: &Scene) {
         self.receipts = Some(scene.mode != Mode::Original);
         let mut changes = BTreeMap::new();
-        let mut sources = Vec::new();
         for src in 1..=scene.source() {
             let Some(row) = scene.lookup(src) else {
                 self.valid = false;
@@ -385,7 +596,13 @@ impl Report {
             if let Some(applied) = row.action {
                 changes.insert(applied.action_id, row.at_us);
             }
-            sources.push((src, row.at_us));
+            let origin = row.action.map_or(row.at_us, |applied| applied.issued_us);
+            // Creation of the initial background is never a motion event.
+            if src > 1 {
+                self.updates
+                    .record(src, row.at_us, self.first.get(&src).map(|&(_, t)| t));
+                self.changes.push((src, row.at_us, origin));
+            }
         }
         for event in &mut self.events {
             event.generated_us = changes.remove(&event.input.action_id);
@@ -394,13 +611,25 @@ impl Report {
             }
         }
         self.valid &= changes.is_empty() && self.first.keys().all(|src| *src <= scene.source());
+        self.index_motion();
+    }
+
+    fn index_motion(&mut self) {
         for motion in &mut self.motions {
             let mut count = 0;
             let mut steady_count = 0;
-            for &(src, at) in sources.iter().filter(|(_, t)| motion.window.contains(*t)) {
-                count += 1;
-                steady_count += u64::from(motion.window.steady().contains(at));
-                motion.last_source = Some(src);
+            for &(src, at, origin) in &self.changes {
+                // A phase's last input can land outside its scheduled window.
+                if motion.window.contains(origin) {
+                    motion
+                        .delivery
+                        .record(src, at, self.first.get(&src).map(|&(_, t)| t));
+                }
+                if motion.window.contains(at) {
+                    count += 1;
+                    steady_count += u64::from(motion.window.steady().contains(at));
+                    motion.last_source = Some(src);
+                }
             }
             motion.sources = Some(count);
             motion.steady_sources = Some(steady_count);
@@ -410,15 +639,221 @@ impl Report {
         }
     }
 
+    fn boundaries(&mut self, stops: impl IntoIterator<Item = u64>) {
+        self.tails.clear();
+        for stop in stops {
+            let Some(&(source, generated_us, _)) = self
+                .changes
+                .iter()
+                .rev()
+                .find(|&&(_, _, origin)| origin < stop)
+            else {
+                continue;
+            };
+            if self.tails.last().is_some_and(|last| last.source == source) {
+                continue;
+            }
+            self.tails.push(Tail {
+                source,
+                generated_us,
+                visible_us: self.first.get(&source).map(|&(_, at)| at),
+            });
+        }
+        self.runs.clear();
+        for group in self
+            .motions
+            .chunk_by(|a, b| a.window.end_us == b.window.start_us)
+        {
+            if group.len() < 2 || !group.iter().any(|m| m.strict.window_us == 0) {
+                continue;
+            }
+            let (Some(first), Some(last)) = (group.first(), group.last()) else {
+                continue;
+            };
+            let window = Window {
+                start_us: first.window.start_us,
+                end_us: last.window.end_us,
+            };
+            let mut joined = Delivery::default();
+            for &(source, generated, origin) in &self.changes {
+                if window.contains(origin) {
+                    joined.record(
+                        source,
+                        generated,
+                        self.first.get(&source).map(|&(_, at)| at),
+                    );
+                }
+            }
+            self.runs.push(Continuous {
+                window,
+                generated: joined.generated,
+                shown: joined.shown,
+                p95: p(&joined.gaps, 95),
+                p99: p(&joined.gaps, 99),
+            });
+        }
+        let mut motions = self.motions.iter_mut();
+        let Some(mut prev) = motions.next() else {
+            return;
+        };
+        for next in motions {
+            if prev.window.end_us == next.window.start_us {
+                prev.continues = true;
+                next.incoming_gap = next
+                    .delivery
+                    .first_visible
+                    .zip(prev.delivery.previous_visible)
+                    .and_then(|(end, start)| end.checked_sub(start));
+            }
+            prev = next;
+        }
+    }
+
+    /// Classify from planned phases only, before looking at delivered frames.
+    /// An empty input log can only be inapplicable for an explicitly passive
+    /// workload (or Original, where the trace is driven without input).
+    pub fn requirements(
+        &mut self,
+        phases: &[Phase],
+        startup: (Option<u64>, Option<f64>, Option<u64>),
+        bad: Option<u64>,
+    ) {
+        let Some(marked) = self.receipts else {
+            self.valid = false;
+            return;
+        };
+        let (first_us, psnr_db, clear_us) = startup;
+        self.startup = Startup {
+            first_us,
+            psnr_db,
+            clear_us,
+            bad,
+        };
+        let mut passive = true;
+        let mut idle = true;
+        if self.fps == 0 {
+            self.valid = false;
+            return;
+        }
+        let mut events = self.events.iter();
+        let mut frames = 0u64;
+        let mut windows = 0usize;
+        let mut stops = Vec::new();
+        for phase in phases.iter().filter(|p| p.frames > 0) {
+            let n = u64::from(phase.frames);
+            let start = frames;
+            frames += n;
+            idle &= phase.action == Action::Idle;
+            if phase.action == Action::Idle {
+                stops.push(super::frame_time(start, self.fps));
+            }
+            if matches!(
+                phase.action,
+                Action::Dragging | Action::Scrolling | Action::Video
+            ) {
+                self.valid &= self.motions.get(windows).is_some_and(|m| {
+                    m.window.start_us == super::frame_time(start, self.fps)
+                        && m.window.end_us == super::frame_time(frames, self.fps)
+                });
+                windows += 1;
+            }
+            let ops = match phase.action {
+                Action::Idle | Action::Video => 0,
+                Action::Switching | Action::Minimizing => 1,
+                Action::Typing => n.div_ceil(3),
+                Action::Dragging | Action::Pointer | Action::Scrolling => n,
+            };
+            passive &= ops == 0;
+            if marked {
+                let stride = if phase.action == Action::Typing { 3 } else { 1 };
+                for i in 0..ops {
+                    self.valid &= events.next().is_some_and(|e| {
+                        e.input.action == phase.action
+                            && e.input.issued_us == super::frame_time(start + i * stride, self.fps)
+                    });
+                }
+            }
+        }
+        self.needs_input = marked && !passive;
+        self.valid &= frames > 0
+            && self
+                .observed_until
+                .is_some_and(|t| t >= super::frame_time(frames, self.fps))
+            && windows == self.motions.len()
+            && events.next().is_none();
+        stops.push(super::frame_time(frames, self.fps));
+        self.boundaries(stops);
+        self.scope = if idle {
+            "startup"
+        } else if passive {
+            "playback"
+        } else if windows == 0 {
+            "interaction"
+        } else if self.motions.iter().all(|m| m.strict.window_us == 0) {
+            "short"
+        } else {
+            "motion"
+        };
+    }
+
+    pub fn scope(&self) -> &'static str {
+        self.scope
+    }
+    pub fn input_required(&self) -> bool {
+        self.needs_input
+    }
+
+    // R includes both directions. It is a conservative upper bound for the
+    // downstream propagation of an already generated picture, not a one-way
+    // measurement. Never subtract observed queuing from the picture's age.
+    fn age_limit(&self) -> Option<u64> {
+        self.r_us?.checked_add(response_budget(self.fps)?)
+    }
+
+    fn settled(&self) -> Option<bool> {
+        let limit = self.age_limit();
+        self.tails
+            .iter()
+            .map(|tail| tail.timely(limit, self.observed_until))
+            .reduce(combine)
+            .flatten()
+    }
+
+    /// Applicable non-input criteria. A short result can never satisfy
+    /// strict30(), which continues to require a full steady sliding window.
     pub(super) fn cadence(&self) -> Option<bool> {
         if !self.valid {
             return None;
         }
-        self.motions
-            .iter()
-            .map(|m| m.cadence(self.fps))
-            .reduce(combine)
-            .flatten()
+        match self.scope {
+            "startup" => {
+                if self.updates.generated != 0 {
+                    return None;
+                }
+                if !self.startup.check(self.observed_until)? {
+                    return Some(false);
+                }
+                Some(self.first.get(&1)?.1 == self.startup.first_us?)
+            }
+            "interaction" => combine(
+                combine(
+                    self.updates.endpoints(),
+                    self.updates.timely(self.age_limit()),
+                ),
+                self.settled(),
+            ),
+            "motion" | "playback" | "short" => {
+                let windows = self
+                    .motions
+                    .iter()
+                    .map(|m| m.smooth(self.fps, self.age_limit()))
+                    .chain(self.runs.iter().map(|r| r.check(self.fps)))
+                    .reduce(combine)
+                    .flatten();
+                combine(windows, self.settled())
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn strict30(&self) -> Option<bool> {
@@ -466,7 +901,11 @@ impl Report {
         if !self.valid {
             return None;
         }
-        combine(self.cadence(), self.input())
+        if self.input_required() {
+            combine(self.cadence(), self.input())
+        } else {
+            self.cadence()
+        }
     }
 
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
@@ -507,11 +946,36 @@ impl Report {
         writeln!(out,
             "smoothness fps={} valid={} refreshes={} unidentified={} last_targets={} last_seen={} cadence={} strict_30={} input={} verdict={} display=simulated_60Hz codec_time=wall_only gpu=unmeasured os_input=unmeasured audio=unmeasured files=unmeasured",
             self.fps,self.valid,self.refreshes,self.unidentified,last,seen,status(self.cadence()),status(self.strict30()),status(self.input()),status(self.verdict()))?;
+        let d = &self.updates;
+        writeln!(out,"requirements scope={} input_required={} changed={} delivered={} first={} first_at_us={} last={} last_at_us={} first_picture_us={} first_picture_db={} clear_us={} bad={}",
+            self.scope(),self.input_required(),d.generated,d.shown,show(d.first),show(d.first_at),show(d.last),show(d.last_at),show(self.startup.first_us),show(self.startup.psnr_db),show(self.startup.clear_us),show(self.startup.bad))?;
+        let limit = self.age_limit();
+        writeln!(out,"freshness r_upper_bound_us={} age_limit_us={} first_wait_us={} age_p95_us={} settled_targets={} settled_seen={} settled={}",
+            show(self.r_us),show(limit),show(d.first_wait()),show(p(&d.fresh_ages,95)),self.tails.len(),
+            self.tails.iter().filter(|t| t.visible_us.is_some()).count(),status(self.settled()))?;
+        for tail in &self.tails {
+            writeln!(
+                out,
+                "tail source={} generated_us={} visible_us={} age_us={} timely={}",
+                tail.source,
+                tail.generated_us,
+                show(tail.visible_us),
+                show(
+                    tail.visible_us
+                        .and_then(|at| at.checked_sub(tail.generated_us))
+                ),
+                status(tail.timely(limit, self.observed_until))
+            )?;
+        }
+        for run in &self.runs {
+            writeln!(out,"continuous start_us={} end_us={} generated={} delivered={} gap_p95_us={} gap_p99_us={} cadence={}",
+                run.window.start_us,run.window.end_us,run.generated,run.shown,show(run.p95),show(run.p99),status(run.check(self.fps)))?;
+        }
         writeln!(out,
             "responses issued={} injected={} acked={} no_change={} changed_unseen={} visible={} injected_p95_us={} ack_p95_us={} visible_p50_us={} visible_p95_us={} visible_p99_us={} unloaded_r_us={} d_visible_p95_us={} d_budget_us={}",
             self.events.len(),injected.len(),acknowledgements.len(),no_change,unseen,responses.len(),show(p(&injected,95)),show(p(&acknowledgements,95)),show(p(&responses,50)),show(p95),show(p(&responses,99)),show(self.r_us),show(delta),show(response_budget(self.fps)))?;
         for (i, motion) in self.motions.iter().enumerate() {
-            motion.write(&mut out, i, self.fps)?;
+            motion.write(&mut out, i, self.fps, limit)?;
         }
         for item in &self.events {
             let event = &item.input;
@@ -555,7 +1019,8 @@ impl Weighted {
         self.invalid += u64::from(!phase.valid);
         for m in &phase.motions {
             self.motions += 1;
-            self.insufficient += u64::from(m.cadence(phase.fps).is_none());
+            self.insufficient +=
+                u64::from(m.strict.window_us == 0 || m.cadence(phase.fps).is_none());
             self.steady_us += m.window.steady().duration();
             self.full_us += m.window.duration();
             self.fresh += m.steady_fresh;
@@ -599,7 +1064,6 @@ impl Weighted {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Action;
 
     fn slot(n: u64, fps: u64) -> Refresh {
         let step = HZ / fps;
@@ -644,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn held_frames_do_not_inflate_fps_and_short_phases_have_no_gate() {
+    fn held_frames_do_not_inflate_fps_and_short_phases_have_no_steady_gate() {
         for fps in [30, 60] {
             let trace: Vec<_> = (0..180).map(|n| slot(n, u64::from(fps))).collect();
             let mut m = Movement::new(
@@ -655,9 +1119,9 @@ mod tests {
                 &trace,
                 fps,
             );
-            m.sources = Some(u64::from(fps) * 3);
+            m.sources = Some(u64::from(fps) * 3 - 1);
             m.steady_sources = Some(m.steady_fresh);
-            assert_eq!(m.fresh, u64::from(fps) * 3);
+            assert_eq!(m.fresh, u64::from(fps) * 3 - 1);
             assert_eq!(m.cadence(fps), Some(true));
             assert_eq!(m.strict30(fps), (fps == 30).then_some(true));
             assert_eq!(m.off_slot, 0);
@@ -674,6 +1138,319 @@ mod tests {
         );
         assert_eq!(short.strict30(30), None);
         assert_eq!(short.cadence(30), None);
+    }
+
+    #[test]
+    fn startup_requires_a_clear_measured_first_picture_and_no_bad_decodes() {
+        let mut evidence = Startup {
+            first_us: Some(SECOND),
+            psnr_db: Some(crate::SHARP_DB),
+            clear_us: Some(SECOND),
+            bad: Some(0),
+        };
+        assert_eq!(evidence.check(Some(2 * SECOND)), Some(true));
+        evidence.first_us = Some(SECOND + 1);
+        assert_eq!(evidence.check(Some(2 * SECOND)), Some(false));
+        evidence.first_us = Some(SECOND);
+        evidence.clear_us = Some(SECOND + 1);
+        assert_eq!(evidence.check(Some(2 * SECOND)), Some(false));
+        evidence.clear_us = Some(SECOND);
+        evidence.psnr_db = None;
+        assert_eq!(evidence.check(Some(2 * SECOND)), None);
+        for db in [crate::SHARP_DB - 0.001, f64::NAN, f64::INFINITY] {
+            evidence.psnr_db = Some(db);
+            assert_eq!(evidence.check(Some(2 * SECOND)), Some(false));
+        }
+        evidence.psnr_db = Some(crate::SHARP_DB);
+        evidence.bad = None;
+        assert_eq!(evidence.check(Some(2 * SECOND)), None);
+        evidence.bad = Some(1);
+        assert_eq!(evidence.check(Some(2 * SECOND)), Some(false));
+        let missing = Startup::default();
+        assert_eq!(missing.check(Some(SECOND - 1)), None);
+        assert_eq!(missing.check(Some(SECOND)), Some(false));
+    }
+
+    #[test]
+    fn idle_requires_the_actual_initial_source_and_uninterrupted_scanouts() {
+        let mut trace: Vec<_> = (0..=60).map(|n| slot(n, 30)).collect();
+        for r in &mut trace {
+            r.source = Some(1);
+            r.generated_us = Some(0);
+            r.fresh = r.slot == 0;
+            r.replaced = r.fresh;
+        }
+        let idle = [Phase {
+            action: Action::Idle,
+            frames: 30,
+        }];
+        let with_trace = |trace: &[Refresh]| {
+            let mut report = evaluate(trace, &[], &[], 30, None);
+            report.receipts = Some(true);
+            report.requirements(&idle, (Some(0), Some(crate::SHARP_DB), Some(0)), Some(0));
+            report
+        };
+        let mut report = with_trace(&trace);
+        assert_eq!(report.scope(), "startup");
+        assert!(!report.input_required());
+        assert_eq!(report.verdict(), Some(true));
+        assert_eq!(report.strict30(), None);
+        report.first.clear();
+        assert_eq!(report.verdict(), None);
+        trace.remove(30);
+        assert_eq!(with_trace(&trace).verdict(), None);
+    }
+
+    #[test]
+    fn short_tracks_exact_endpoints_missing_middle_and_observable_intervals() {
+        let delivery = |times: [Option<u64>; 3]| {
+            let mut d = Delivery::default();
+            for (src, at) in (2..).zip(times) {
+                d.record(src, (src - 2) * SECOND / 30, at);
+            }
+            d
+        };
+        let complete = delivery([Some(50_000), Some(83_334), Some(116_667)]);
+        assert_eq!(complete.short(100_000, 30, false), Some(true));
+        assert_eq!(complete.short(100_000, 60, false), None);
+        let lost = delivery([Some(50_000), None, Some(116_667)]);
+        assert_eq!(lost.short(100_000, 30, false), Some(false));
+        assert_eq!(lost.short(100_000, 30, true), Some(false));
+        assert_eq!(lost.gaps, [66_667]);
+        for times in [
+            [None, Some(83_334), Some(116_667)],
+            [Some(50_000), Some(83_334), None],
+            [Some(50_000), Some(100_000), Some(133_334)],
+        ] {
+            assert_eq!(delivery(times).short(100_000, 30, false), Some(false));
+        }
+        let mut one = Delivery::default();
+        one.record(2, 0, Some(50_000));
+        assert_eq!(one.short(33_333, 30, false), Some(true));
+        assert!(one.gaps.is_empty());
+    }
+
+    #[test]
+    fn planned_video_may_pass_playback_but_missing_planned_input_never_passes() {
+        let trace: Vec<_> = (0..=7)
+            .map(|n| {
+                let mut r = slot(n, 30);
+                r.generated_us = r.source.map(|id| id.saturating_sub(2) * SECOND / 30);
+                r
+            })
+            .collect();
+        let windows = [Window {
+            start_us: 0,
+            end_us: 100_000,
+        }];
+        let mut report = evaluate(&trace, &[], &windows, 30, Some(20_000));
+        report.receipts = Some(true);
+        report.changes = vec![(2, 0, 0), (3, 33_333, 33_333), (4, 66_666, 66_666)];
+        report.index_motion();
+        let phase = |action| [Phase { action, frames: 3 }];
+        report.requirements(&phase(Action::Video), (None, None, None), Some(0));
+        assert_eq!(report.scope(), "playback");
+        assert!(!report.input_required());
+        assert_eq!(report.input(), None);
+        assert_eq!(report.verdict(), Some(true));
+        assert_eq!(report.strict30(), None);
+        report.requirements(&phase(Action::Scrolling), (None, None, None), Some(0));
+        assert_eq!(report.scope(), "short");
+        assert!(report.input_required());
+        assert_eq!(report.verdict(), None);
+    }
+
+    #[test]
+    fn smooth_video_with_a_full_pipeline_can_fail_age_without_changing_strict30() {
+        for (frames, delay_slots) in [(3u32, 90u64), (90, 6)] {
+            // 1.5 seconds late in the short trace, 100 ms late throughout
+            // the long one. Every surviving interval is exactly two slots.
+            let count = u64::from(frames);
+            let trace: Vec<_> = (0..delay_slots + 2 * count)
+                .map(|n| {
+                    let mut r = slot(n, 30);
+                    if n < delay_slots {
+                        r.source = Some(1);
+                        r.generated_us = Some(0);
+                        r.fresh = n == 0;
+                    } else {
+                        let index = (n - delay_slots) / 2;
+                        r.source = Some(index + 2);
+                        r.generated_us = Some(index * SECOND / 30);
+                        r.fresh = (n - delay_slots).is_multiple_of(2);
+                    }
+                    r.replaced = r.fresh;
+                    r
+                })
+                .collect();
+            let windows = [Window {
+                start_us: 0,
+                end_us: count * SECOND / 30,
+            }];
+            let mut report = evaluate(&trace, &[], &windows, 30, Some(0));
+            report.receipts = Some(true);
+            for i in 0..count {
+                let t = i * SECOND / 30;
+                report.changes.push((i + 2, t, t));
+            }
+            report.index_motion();
+            report.requirements(
+                &[Phase {
+                    action: Action::Video,
+                    frames,
+                }],
+                (None, None, None),
+                Some(0),
+            );
+            assert_eq!(report.scope(), "playback");
+            assert_eq!(
+                report.motions.first().and_then(|m| m.cadence(30)),
+                Some(true)
+            );
+            assert_eq!(report.strict30(), (frames == 90).then_some(true));
+            assert_eq!(report.verdict(), Some(false));
+            report.r_us = None;
+            assert_eq!(report.verdict(), None);
+        }
+    }
+
+    #[test]
+    fn exact_age_budget_and_a_rare_stall_are_independent_of_percentiles() {
+        let mut d = Delivery::default();
+        d.record(2, 10_000, Some(73_334));
+        assert_eq!(d.timely(response_budget(60)), Some(true));
+        assert_eq!(d.timely(Some(63_333)), Some(false));
+        let mut m = Movement::new(
+            Window {
+                start_us: 0,
+                end_us: 10 * SECOND,
+            },
+            &[],
+            30,
+        );
+        for i in 0..300 {
+            let generated = i * SECOND / 30;
+            let visible = (!(100..=102).contains(&i)).then_some(generated);
+            m.delivery.record(i + 2, generated, visible);
+        }
+        assert_eq!(m.delivery.timely(Some(80_000)), Some(true));
+        assert_eq!(p(&m.delivery.gaps, 99), Some(33_334));
+        assert!(m.worst_gap().is_some_and(|gap| gap > STALL));
+        assert_eq!(m.smooth(30, Some(80_000)), Some(false));
+    }
+
+    #[test]
+    fn adjacent_motion_may_supersede_the_last_image_but_not_hide_a_stall() {
+        let windows = [
+            Window {
+                start_us: 0,
+                end_us: 100_000,
+            },
+            Window {
+                start_us: 100_000,
+                end_us: 200_000,
+            },
+        ];
+        let mut report = evaluate(&[], &[], &windows, 30, Some(20_000));
+        report.changes = (0..6)
+            .map(|i| {
+                let at = i * SECOND / 30;
+                (i + 2, at, at)
+            })
+            .collect();
+        for &(id, t, _) in &report.changes {
+            if id != 4 {
+                report.first.insert(id, (t, t));
+            }
+        }
+        report.index_motion();
+        report.boundaries([200_000]);
+        assert_eq!(report.tails.len(), 1);
+        assert_eq!(report.settled(), Some(true));
+        assert!(report
+            .motions
+            .iter()
+            .all(|m| m.smooth(30, report.age_limit()) == Some(true)));
+        if let Some(next) = report.motions.last_mut() {
+            assert_eq!(next.incoming_gap, Some(66_667));
+            next.incoming_gap = Some(100_000);
+            assert_eq!(next.smooth(30, Some(100_000)), Some(true));
+            next.incoming_gap = Some(100_001);
+            assert_eq!(next.smooth(30, Some(100_000)), Some(false));
+        }
+    }
+
+    #[test]
+    fn many_two_frame_phases_do_not_hide_half_rate_playback() {
+        for (stages, every_boundary) in [(10u64, true), (60, false)] {
+            let count = stages * 2;
+            let trace: Vec<_> = (0..=2 * count)
+                .map(|n| {
+                    let mut r = slot(n, 30);
+                    let index = (n / 2).min(count - 1);
+                    let held =
+                        index % 2 == 1 && index + 1 < count && (every_boundary || index == 1);
+                    let shown = index - u64::from(held);
+                    r.source = Some(shown + 2);
+                    r.generated_us = Some(shown * SECOND / 30);
+                    r.fresh = n.is_multiple_of(2) && !held && n < 2 * count;
+                    r.replaced = r.fresh;
+                    r
+                })
+                .collect();
+            let windows: Vec<_> = (0..stages)
+                .map(|i| Window {
+                    start_us: i * 2 * SECOND / 30,
+                    end_us: (i + 1) * 2 * SECOND / 30,
+                })
+                .collect();
+            let phases: Vec<_> = (0..stages)
+                .map(|_| Phase {
+                    action: Action::Video,
+                    frames: 2,
+                })
+                .collect();
+            let mut report = evaluate(&trace, &[], &windows, 30, Some(20_000));
+            report.receipts = Some(true);
+            for i in 0..count {
+                let at = i * SECOND / 30;
+                report.changes.push((i + 2, at, at));
+            }
+            report.index_motion();
+            report.requirements(&phases, (None, None, None), Some(0));
+            assert_eq!(report.tails.len(), 1);
+            assert_eq!(report.runs.len(), 1);
+            assert_eq!(
+                report.runs.first().and_then(|run| run.check(30)),
+                Some(!every_boundary)
+            );
+            assert_eq!(report.verdict(), Some(!every_boundary));
+        }
+    }
+
+    #[test]
+    fn actual_idle_tails_include_late_inputs_and_missing_final_images() {
+        let mut report = evaluate(&[], &[], &[], 30, Some(20_000));
+        // The last action from the first movement lands during idle.
+        report.changes = vec![(2, 0, 0), (3, 115_000, 90_000), (4, 300_000, 300_000)];
+        report.first.insert(2, (0, 50_000));
+        report.first.insert(4, (300_000, 350_000));
+        report.boundaries([100_000, 200_000, 400_000]);
+        assert_eq!(report.tails.len(), 2);
+        assert_eq!(report.tails.first().map(|t| t.source), Some(3));
+        report.observed_until = Some(1_000_000);
+        assert_eq!(report.settled(), Some(false));
+        report.first.insert(3, (115_000, 215_000));
+        report.boundaries([100_000, 400_000]);
+        assert_eq!(report.settled(), Some(true));
+        report.first.insert(4, (300_000, 400_001));
+        report.boundaries([100_000, 400_000]);
+        assert_eq!(report.settled(), Some(false));
+        report.first.remove(&4);
+        report.boundaries([100_000, 400_000]);
+        assert_eq!(report.settled(), Some(false));
+        report.observed_until = Some(399_999);
+        assert_eq!(report.settled(), None);
     }
 
     #[test]
@@ -708,18 +1485,14 @@ mod tests {
             ack_us: Some(11_000),
             seq: 1,
         };
-        let mut frame = slot(6, 30);
-        let mut report = evaluate(
-            &[frame.clone()],
-            std::slice::from_ref(&input),
-            &[],
-            30,
-            Some(19_999),
-        );
+        let mut trace: Vec<_> = (0..=6).map(|n| slot(n, 30)).collect();
+        let mut report = evaluate(&trace, std::slice::from_ref(&input), &[], 30, Some(19_999));
         report.receipts = Some(true);
         assert_eq!(report.input(), Some(false));
-        frame.actions.push(1);
-        let mut report = evaluate(&[frame], &[input], &[], 30, Some(20_000));
+        if let Some(frame) = trace.last_mut() {
+            frame.actions.push(1);
+        }
+        let mut report = evaluate(&trace, &[input], &[], 30, Some(20_000));
         assert_eq!(report.input(), None);
         report.receipts = Some(true);
         assert_eq!(report.input(), Some(true));

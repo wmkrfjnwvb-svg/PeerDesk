@@ -74,6 +74,7 @@ struct Connection {
     peers: [SimPeer; 2],
     connected: [bool; 2],
     signaling_start: u64,
+    decode_errors: u64,
     log: BufWriter<File>,
 }
 
@@ -150,6 +151,7 @@ impl Connection {
             queue,
             overflow,
             signaling_start,
+            decode_errors: 0,
             peers: [host, viewer],
             connected: [false; 2],
             log,
@@ -192,7 +194,12 @@ impl Connection {
                         d.frame_id,d.source,d.rtp_timestamp,d.bytes,d.decode_us,d.backend)?;
                     picture(at, d);
                 }
-                Notice::Stats(stats) => writeln!(self.log, "{at}\t{host}\tstats\t{stats}")?,
+                Notice::Stats(stats) => {
+                    if !host && stats == "sim_decode_rejected=1" {
+                        self.decode_errors += 1;
+                    }
+                    writeln!(self.log, "{at}\t{host}\tstats\t{stats}")?;
+                }
             }
         }
         let output = self.control.tick(t, self.fabric.incoming(t)?)?;
@@ -232,7 +239,13 @@ struct Screen {
 fn frame_time(frame: u64, fps: u32) -> u64 {
     frame * SECOND / u64::from(fps)
 }
-fn event_list(s: &Scenario, mode: Mode) -> (Vec<(u64, Phase, u32)>, Vec<Window>, u64) {
+struct Workload {
+    timeline: Vec<(u64, Phase, u32)>,
+    windows: Vec<Window>,
+    duration: u64,
+    phases: Vec<Phase>,
+}
+fn event_list(s: &Scenario, mode: Mode) -> Workload {
     let rate = s.fps;
     let original: u64 = s.phases.iter().map(|p| u64::from(p.frames)).sum();
     let mut phases = s.phases.clone();
@@ -261,7 +274,8 @@ fn event_list(s: &Scenario, mode: Mode) -> (Vec<(u64, Phase, u32)>, Vec<Window>,
     let mut events = Vec::new();
     let mut windows = Vec::new();
     let mut n = 0;
-    for phase in phases {
+    phases.retain(|p| p.frames > 0);
+    for &phase in &phases {
         let start_us = frame_time(n, rate);
         for i in 0..phase.frames {
             events.push((frame_time(n, rate), phase, i));
@@ -277,7 +291,12 @@ fn event_list(s: &Scenario, mode: Mode) -> (Vec<(u64, Phase, u32)>, Vec<Window>,
             });
         }
     }
-    (events, windows, frame_time(n, rate))
+    Workload {
+        timeline: events,
+        windows,
+        duration: frame_time(n, rate),
+        phases,
+    }
 }
 
 fn submit_input(phase: Phase, i: u32) -> bool {
@@ -303,12 +322,18 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
     if !(1..=60).contains(&s.fps) || s.phases.is_empty() {
         return Err("unsupported source rate or empty world".into());
     }
-    let (timeline, windows, duration) = event_list(s, mode);
+    let Workload {
+        timeline,
+        windows,
+        duration,
+        phases,
+    } = event_list(s, mode);
     let end = duration + 2 * SECOND;
     let mut scene = Scene::new(s, mode, 1)?;
     let (mut desktop, encoder) = Desktop::new(s.fps, s.max_bps, s.policy.clone());
     let mut connection = Connection::open(s, out, relay, ipv6, Codec::Send(Box::new(encoder)))?;
     let base = connection.establish(s, &mut desktop)?;
+    let r = connection.fabric.initial_rtt_us()?;
     let mut screens = (0..PHASES)
         .map(|p| {
             Display::new_phase(REFRESH_HZ, p, PHASES).map(|display| Screen {
@@ -450,11 +475,10 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         event.ack_us = event.ack_us.map(|t| t - base);
     }
     let mut verdict = Some(true);
-    let r = network::baseline_us(&s.network);
     let mut summary = File::create(out.join("metrics.tsv"))?;
     writeln!(
         summary,
-        "phase\tr_us_initial\tcadence\tinput\tstrict30\ttiming\tdisplay"
+        "phase\tr_us_initial\tcadence\tinput\tstrict30\ttiming\tdisplay\tscope\tinput_required"
     )?;
     let mut weighted = metrics::Weighted::default();
     for (i, screen) in screens.iter().enumerate() {
@@ -462,6 +486,11 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         fs::create_dir(&dir)?;
         let mut metrics = metrics::evaluate(&screen.refresh, &issued, &windows, s.fps, Some(r));
         metrics.observe_sources(&scene);
+        metrics.requirements(
+            &phases,
+            screen.display.startup(),
+            Some(connection.decode_errors),
+        );
         weighted.add(&metrics);
         metrics.write(File::create(dir.join("timing.txt"))?)?;
         screen
@@ -482,10 +511,12 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         };
         writeln!(
             summary,
-            "{i}\t{r}\t{:?}\t{:?}\t{:?}\t{a:?}\t{b:?}",
+            "{i}\t{r}\t{:?}\t{:?}\t{:?}\t{timing:?}\t{b:?}\t{}\t{}",
             metrics.cadence(),
             metrics.input(),
-            metrics.strict30()
+            metrics.strict30(),
+            metrics.scope(),
+            metrics.input_required()
         )?;
         verdict = merge(
             verdict,

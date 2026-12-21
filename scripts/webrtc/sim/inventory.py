@@ -34,7 +34,10 @@ PAIRED = "benchmarks/office/30fps-98a4470-fc80f0b"
 SUITES = {"e2e": 18, "l0": 5, "record": 5, "encode-clock": 1, "loss-sweep": 12,
           "lan-replica": 24, "a3-ci": 39, "a3": 430, "a3-stress": 84, "pop94": 94}
 RFC = {"rfc8867-ci": 17, "rfc8867": 17 * 12, "rfc8867-720": 4 * 12}
-PINNED = {"ms144": 144, "pop94": 94, "office20": 20, "ideal": 24, "decode": 2}
+# 24 unique controls. Both 30/60 LAN worlds occur in both suites, with distinct
+# old run conditions. Keep both obligations, including the separate decoder run.
+PINNED = {"ms144": 144, "pop94": 94, "office20": 20, "ideal": 22, "decode": 4}
+LAN_PAIR = {"40e836b49bba1da6", "dbcc14e2f3e2c7be"}
 MODES = ("replay", "marker", "text")
 ROUTES = ("direct", "relay")
 
@@ -72,8 +75,10 @@ def git(*args):
 
 
 def environment():
+    # The build-time SDK path is harmless. No profile/codec/TYPECHECK override
+    # from a developer shell is allowed to influence a measured execution.
     return {key: value for key, value in os.environ.items()
-            if not key.startswith("PEERDESK_") or key.startswith("PEERDESK_RTC_")}
+            if not key.upper().startswith("PEERDESK_") or key == "PEERDESK_RTC_DIR"}
 
 
 def invoke(*argv, stdin=None):
@@ -169,15 +174,30 @@ def evidence(out, data):
             f.write(canonical(r) + "\n")
 
 
-def family(name):
-    n = name.lower()
-    if "ucc4g" in n or "ucc-4g" in n:
+def family(group):
+    """Only trace-backed groups contribute to the three named mandatory gates."""
+    if group == "ucc4g":
         return "4G"
-    if "5gophers" in n or "lumos5g" in n or "5g-jitter" in n:
+    if group in ("5gophers", "lumos5g", "5g-jitter"):
         return "5G"
-    if any(k in n for k in ["ms-", "ms24-", "ms144", "mmsys", "office20", "supplement"]):
+    if group in ("ms144", "ms-access", "mmsys24-office", "mmsys24-wan",
+                 "mmsys24-start400", "mmsys24-dev", "mmsys24-startup", "mmsys24-fps"):
         return "Microsoft"
     return "other"
+
+
+def mmsys_group(row, lane):
+    source = row["source"]
+    if source == "mmsys24":
+        check(row["capacity_case"] == row["loss_case"] and row["split"] == "dev"
+              and re.fullmatch(r"ms24-\d{5}(?:-[a-z0-9]+)*", row["capacity_case"]),
+              "not a paired development trace")
+        return "mmsys24-" + lane
+    if source == "synthetic-mix":
+        check(lane == "office" and row["loss_case"] != row["capacity_case"], "unexpected mixed source")
+        return "mixed-office"
+    check(lane == "fps" and source == "synthetic-pressure", "unknown MMSys source")
+    return "synthetic-pressure"
 
 
 def fields(path):
@@ -186,6 +206,24 @@ def fields(path):
     values = dict(line.split(" ", 1) for line in lines)
     check(int(values["fps"]) > 0 and int(values["rng_layout"]) in (1, 2), f"world schema: {path}")
     return values
+
+
+def mixed_projection(source, original):
+    """Project the archived mixed workload to supported actions for a network-only run."""
+    # The old generator uses an obsolete decoder service model and an animation
+    # action outside Action::ALL. Substituting a different decoder floor would
+    # incorrectly equate two cost models. Keep the original as separate evidence.
+    service = source["decode_time"]
+    check(re.fullmatch(r"service/[1-9]\d*", service), "review changed mixed decoder model")
+    lines = original.replace(b"\r\n", b"\n").splitlines(keepends=True)
+    drop = f"decode_time {service}\n".encode()
+    check(lines.count(drop) == 1, "mixed decoder line missing or duplicate")
+    lines.remove(drop)
+    for index in (3, 9):
+        old = f"phase.{index} action=maximizing frames=12\n".encode()
+        check(lines.count(old) == 1, "review changed mixed window animation")
+        lines[lines.index(old)] = old.replace(b"maximizing", b"switching")
+    return b"".join(lines)
 
 
 class Inventory:
@@ -198,28 +236,90 @@ class Inventory:
         self.rows = {}
         self.missing = {}
         self.known = {}
+        self.access = {}
+        self.offices = {}
 
-    def add(self, namespace, name, path, *, key="", shared="", parent="", reference=""):
+    def bind_sources(self, release):
+        """Use the pinned cell/provider map, never match substrings of a filename."""
+        self.access = {r["cell"]: networks.access(r["public"])
+                       for r in read(release / "inputs/pop94.csv")}
+        self.offices = {r["name"]: mmsys_group(r, "office")
+                        for r in read(release / "inputs/office20.csv")}
+        check(Counter(self.access.values()) == networks.COUNTS["pop94"], "access source map")
+        check(Counter(self.offices.values()) == networks.COUNTS["office20"], "office source map")
+
+    def source_group(self, namespace, path, source):
+        if namespace in ("published/ms144", "tracked/crates/e2e/bench/ms144/worlds"):
+            check(re.fullmatch(r"ms-\d{5}", source["name"]), "expected Microsoft short trace")
+            return "ms144"
+        if namespace == "published/office20":
+            return self.offices[source["name"]]
+        if namespace in ("rust/a3", "rust/a3-ci", "rust/pop94", "published/pop94", "rust/a3-stress"):
+            prefix, cell, sample = source["name"].split("/")
+            check(prefix == "a3" and sample.isdigit(), "invalid A3 scenario")
+            if cell.startswith("stress-") and namespace in ("rust/a3-ci", "rust/a3-stress"):
+                return "synthetic-stress"
+            return self.access[cell]
+        if namespace.startswith("tracked/crates/e2e/bench/mmsys-startup/"):
+            with path.open(encoding="utf-8") as stream:
+                provider = stream.readline().split(",", 1)[0]
+            if provider == "# synthetic-quantile":
+                return "synthetic-quantile"
+            check(provider == "# mmsys24", "unknown startup fixture")
+            return "mmsys24-startup"
+        if namespace == "tracked/docs/research/data/repro-5g-jitter":
+            return "5g-jitter"
+        return "other"
+
+    def add(self, namespace, name, path, *, key="", shared="", parent="", reference="", group=None):
         identity = canonical([namespace, name])
         check(identity not in self.rows, f"duplicate origin {identity}")
         source = fields(path)
-        raw = sha(path)
+        if group is None:
+            group = self.source_group(namespace, path, source)
+        if group in ("ms144", "mixed-office", "synthetic-pressure") or group.startswith("mmsys24-"):
+            check(source["rng_layout"] == "1", f"wrong layout: {identity}")
+        if group in ("ms-access", "starlink", "ucc4g", "5gophers", "lumos5g", "5g-jitter",
+                     "synthetic-access", "synthetic-stress"):
+            check(source["rng_layout"] == "2", f"wrong access layout: {identity}")
+        original = sha(path)
+        projected = namespace == "office-replay/mixed"
+        if projected:
+            check(not key, "a network derivative cannot reuse an original world hash")
+            retained = self.out / "frozen/legacy-mixed" / (original + ".world")
+            retained.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, retained)
+            check(sha(retained) == original, "legacy source changed")
+            active = mixed_projection(source, retained.read_bytes())
+            raw = hashlib.sha256(active).hexdigest()
+        else:
+            raw = original
         copied = self.worlds / (raw + ".world")
         if not copied.exists():
-            shutil.copyfile(path, copied)
+            if projected:
+                copied.write_bytes(active)
+            else:
+                shutil.copyfile(path, copied)
+        check(sha(copied) == raw, "execution input digest mismatch")
         if key:
             check(self.known.setdefault(key, raw) == raw, f"world hash collision: {key}")
+        encode, decode = source.get("encode_time", "zero"), source.get("decode_time", "zero")
+        # The native codec runs, but its host wall time is not injected into
+        # the simulated clock. This cannot validate a prescribed slow endpoint.
+        cost_scope = "network-only" if (encode, decode) != ("zero", "zero") else "no-model"
         self.rows[identity] = dict(namespace=namespace, case=name, world_hash=key,
                                    sha256=raw, seed=int(source["seed"]), layout=int(source["rng_layout"]),
                                    fps=int(source["fps"]), name=source["name"], shared=shared,
-                                   family=family("/".join([namespace, name, source["name"]])),
+                                   group=group, family=family(group),
+                                   source_sha256=original, encode_time=encode, decode_time=decode,
+                                   cost_scope=cost_scope, projection="mixed-network" if projected else "",
                                    parent=parent, reference=reference)
         return source
 
-    def block(self, namespace, name, reason):
+    def block(self, namespace, name, reason, **evidence):
         key = canonical([namespace, name])
         check(key not in self.missing, f"duplicate uncovered role {key}")
-        self.missing[key] = dict(namespace=namespace, case=name, reason=reason)
+        self.missing[key] = dict(namespace=namespace, case=name, reason=reason, **evidence)
 
     def exported(self, binary):
         folder = self.out / "export"
@@ -250,6 +350,9 @@ class Inventory:
             check(int(data["seed"]) == int(row["seed"]), "seed mismatch")
         check(paths == set(folder.rglob("*.world")), "orphan Rust world")
         check(counts == SUITES, f"Rust roster differs: {counts}")
+        access = Counter(r["group"] for r in self.rows.values() if r["namespace"] == "rust/a3")
+        check(access == {"ms-access": 24, "ucc4g": 52, "5gophers": 14, "lumos5g": 16,
+                         "starlink": 12, "synthetic-access": 312}, "A3 seed/provider mismatch")
         check({s: len(cases) for s, cases in groups.items()} == RFC, "RFC group count")
         for suite, groups_by_id in groups.items():
             for (group, size), cases in groups_by_id.items():
@@ -277,9 +380,28 @@ class Inventory:
                               ("start400", 400), ("dev", 6716), ("mixed", 9)]:
             files = sorted((worlds / folder).rglob("*.world"))
             check(len(files) == count, f"incomplete generated inputs: {folder}")
-            for file in files:
-                space = "office-replay" if folder == "mixed" else "Microsoft/mmsys24"
-                self.add(space + "/" + folder, file.name, file)
+            if folder == "mixed":
+                for file in files:
+                    self.add("office-replay/mixed", file.name, file)
+                continue
+            lane = Path(folder).name
+            seen = set()
+            counts = Counter()
+            for manifest in sorted((worlds / folder).rglob("manifest.csv")):
+                for row in read(manifest):
+                    path = manifest.parent / row["file"]
+                    check(path not in seen and path.parent == manifest.parent, "duplicate MMSys input")
+                    seen.add(path)
+                    group = mmsys_group(row, lane)
+                    counts[group] += 1
+                    src = self.add("mmsys24/" + lane, path.name, path, group=group)
+                    check((src["name"], src["seed"], src["fps"]) ==
+                          (row["name"], row["seed"], row["source_fps"]), "MMSys input mismatch")
+            check(set(files) == seen, f"MMSys manifest does not match inputs: {lane}")
+            expect = {"office": networks.COUNTS["office20"],
+                      "fps": {"synthetic-pressure": 25, "mmsys24-fps": 10}}
+            check(counts == expect.get(lane, {"mmsys24-" + lane: count}),
+                  f"incorrect MMSys block {lane}: {counts}")
         for suite, count in [("history", 26), ("stress", 8)]:
             dest = worlds / suite
             _, cases = office30.generate(dest, suite, False)
@@ -305,34 +427,64 @@ class Inventory:
         invoke(sys.executable, "-IB", release / "controls.py", generated / "ideal")
         checksums = networks.hashes(release / "inputs/worlds.sha256")
         ms = networks.hashes(release / "inputs/ms144.sha256")
+        # Resolve by the identity exported for the original cell and seed.
+        # A debug-size world has the same cell name and seed but different
+        # pixels and hashes. It must not be accepted as the published input.
+        population = {}
+        for row in read(release / "inputs/pop94.csv"):
+            cell, k, key = row["cell"], row["k"], row["world_hash"]
+            short = self.rows[canonical(["rust/pop94", cell])]
+            full = self.rows[canonical(["rust/a3", f"{cell}/{k}"])]
+            check(k == "0" and key not in population and
+                  short["name"] == full["name"] == f"a3/{cell}/{k}" and
+                  short["seed"] == full["seed"] == int(row["seed"]) and
+                  short["sha256"] == full["sha256"] and
+                  short["world_hash"] == full["world_hash"] == key,
+                  f"pop94/{cell}: wrong world identity; expected {key} at release size, "
+                  f"got {short['world_hash']}; rebuild rtc_export")
+            population[key] = self.worlds / (short["sha256"] + ".world")
+        check({f"pop/{key}.world" for key in population} ==
+              {p for p in checksums if p.startswith("pop/")}, "population checksum roster")
         paths = {}
         for name, digest in checksums.items():
-            actual = (self.out / "export/pop94" / Path(name).name if name.startswith("pop/")
+            actual = (population[Path(name).stem] if name.startswith("pop/")
                       else generated / name)
             check(sha(actual) == digest, f"frozen input mismatch: {name}")
-            paths[fields(actual)["name"]] = actual
+            source = fields(actual)
+            check(source["name"] not in paths, f"ambiguous published world name: {name}")
+            paths[source["name"]] = actual
         for path, digest in ms.items():
             check(sha(ROOT / path) == digest, f"ms144 input mismatch: {path}")
+        controls = {}
         for suite, expected in PINNED.items():
             runs = list(read(release / f"logs/{suite}.runs.csv"))
             before = {r["world_hash"]: r for r in runs if r["version"] == "v1"}
             after = {r["world_hash"] for r in runs if r["version"] == "current"}
             check(len(before) == expected and len(runs) == 2 * expected and before.keys() == after,
                   f"paired roster: {suite}")
+            if suite in ("ideal", "decode"):
+                controls[suite] = set(before)
             by_id = {Path(name).stem: ROOT / name for name in ms}
             for key, row in before.items():
                 path = by_id[key] if suite == "ms144" else paths[row["name"]]
                 self.add("published/" + suite, key, path, key=key, reference=suite)
+            if suite in networks.COUNTS:
+                totals = Counter(row["group"] for row in self.rows.values()
+                                 if row["namespace"] == "published/" + suite)
+                check(totals == networks.COUNTS[suite], f"published trace categories: {suite}")
+        check(controls["ideal"] & controls["decode"] == LAN_PAIR, "decode control identities changed")
         args = (release, generated, generated / "switch")
         supplement.generate(*args)
         for row in read(generated / "switch/manifest.csv"):
             key = row["world_hash"]
+            parent = self.rows[canonical(["published/office20", row["parent_hash"]])]
+            check(row["group"] == parent["group"], "supplement provider mismatch")
             self.add("office30/supplement", key, generated / f"switch/worlds/{key}.world",
-                     key=key, parent=row["parent_hash"])
-        recovery.inputs(self.out / f"export/pop94/{recovery.PARENT}.world", generated / "recovery", True)
+                     key=key, parent=row["parent_hash"], group=parent["group"])
+        recovery.inputs(population[recovery.PARENT], generated / "recovery", True)
         self.add("office30/recovery/ucc4g", recovery.WORLD,
                  generated / f"recovery/worlds/{recovery.WORLD}.world",
-                 key=recovery.WORLD, parent=recovery.PARENT)
+                 key=recovery.WORLD, parent=recovery.PARENT, group="ucc4g")
         # Decode timing controls in the historical archive are separate occurrences.
         legacy = self.out / "frozen/control" / OFFICE
         virtual = json.loads((legacy / "virtual/run.json").read_text())
@@ -346,13 +498,16 @@ class Inventory:
               {"ms144": 144, "pop94": 94, "office20": 20}, "R2 roster")
         for row in prior:
             source = self.rows[canonical(["published/" + row["suite"], row["world"]])]
-            check(source["seed"] == int(row["seed"]), "R2 seed mismatch")
+            check(source["seed"] == int(row["seed"]) and source["group"] == row["group"],
+                  "R2 seed or provider mismatch")
             self.add("R2/" + row["suite"], row["world"], self.worlds / (source["sha256"] + ".world"),
-                     key=row["world"], reference="R2")
+                     key=row["world"], reference="R2", group=source["group"])
 
     def entrypoints(self):
         """Track providers as well as concrete worlds; adding a test cannot shrink the release gate."""
-        tests = {"e2e", "l0", "loss_sweep", "record", "lan_replica", "encode_completion_clock",
+        # L0 backend assertions and recording I/O are independent of replaying
+        # their exported network workloads with the desktop H.264 engine.
+        tests = {"e2e", "loss_sweep", "lan_replica", "encode_completion_clock",
                  "ms_traces", "population", "startup_blur_gate", "rfc8867"}
         examples = {"population", "rfc8867", "rtc_export", "batch", "desktop_metrics"}
         original = git("ls-tree", "-r", "--name-only", BASE, "--", "crates", "scripts",
@@ -418,6 +573,17 @@ class Inventory:
                     binary=sha(binary), exporter=sha(exporter), v1=V1, frozen=BASE, published=PUBLISHED)
         rows = list(self.rows.values())
         for row in rows:
+            if row["cost_scope"] == "network-only":
+                evidence = dict(source_namespace=row["namespace"], source_sha256=row["source_sha256"],
+                                execution_sha256=row["sha256"], seed=row["seed"],
+                                encode_time=row["encode_time"], decode_time=row["decode_time"])
+                self.block("codec-cost/" + row["namespace"], row["case"],
+                           f"historical encode_time={row['encode_time']} decode_time={row['decode_time']}"
+                           " not charged to simulated clock; network result only", **evidence)
+                if row["projection"] == "mixed-network":
+                    self.block("legacy-action/" + row["namespace"], row["case"],
+                               "maximizing unavailable; phases 3/9 use same-length switching"
+                               " only for network coverage", **evidence)
             if row["fps"] > 60:
                 self.block(row["namespace"], row["case"],
                            "original >60 Hz not evaluated; 60 Hz derivative is separate")
@@ -444,6 +610,7 @@ def prepare(out, binary, exporter):
     inventory = Inventory(out)
     start = git("rev-parse", "HEAD")
     release, data = historical_inputs(out)
+    inventory.bind_sources(release)
     evidence(out, data)
     inventory.exported(exporter)
     generated = inventory.generated()

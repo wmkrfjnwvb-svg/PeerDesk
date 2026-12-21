@@ -156,6 +156,15 @@ impl Scene {
         self.latest.size()
     }
 
+    /// Only the latest image is retained. Never compare a late or unlabelled
+    /// picture to a newer desktop and report that as a same-source PSNR.
+    pub(super) fn current_rgb(&self, source: u64) -> Option<&Screen> {
+        match &self.latest {
+            Frame::Rgb(frame) => (source == self.source()).then_some(frame.as_ref()),
+            Frame::Gpu(_) => None,
+        }
+    }
+
     pub(super) fn probe(&self) -> Option<&TextProbe> {
         match &self.content {
             Content::Reading { probe, .. } => Some(probe),

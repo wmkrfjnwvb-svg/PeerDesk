@@ -128,8 +128,9 @@ std::optional<Resolution> KeyResolution(std::span<const uint8_t> data) {
         id.push_back(hex[byte >> 4]);
         id.push_back(hex[byte & 15]);
       }
-      if (!webrtc::H264IsProfileSubsetOf({{"profile-level-id", id}},
-                                          DesktopFormat().parameters))
+      webrtc::CodecParameterMap profile;
+      profile.emplace("profile-level-id", id);
+      if (!webrtc::H264IsProfileSubsetOf(profile, DesktopFormat().parameters))
         return std::nullopt;
       const auto sps = webrtc::SpsParser::ParseSps(nal.subspan(1));
       if (!sps || !sps->frame_mbs_only_flag || sps->chroma_format_idc != 1 ||
@@ -355,6 +356,23 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
 
   int32_t Decode(const webrtc::EncodedImage& input,
                  int64_t render_time_ms) override {
+    const int32_t status = DecodeFrame(input, render_time_ms);
+#if defined(PEERDESK_SIMULATION)
+    // Count at the one native return boundary. This includes failures before
+    // the Rust call, Rust errors, and rejected output. An asynchronous decoder
+    // that accepted the input without yielding a picture returns OK.
+    if (status < 0) {
+      constexpr std::string_view rejected = "sim_decode_rejected=1";
+      cb_.event(cb_.ctx, PDR_STATS,
+                reinterpret_cast<const uint8_t*>(rejected.data()),
+                rejected.size());
+    }
+#endif
+    return status;
+  }
+
+ private:
+  int32_t DecodeFrame(const webrtc::EncodedImage& input, int64_t render_time_ms) {
     if (!configured_ || !callback_)
       return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
     if (!input.data() || !input.size() || input.size() > 32 * 1024 * 1024)
@@ -389,7 +407,6 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
     return callback_->Decoded(frame);
   }
 
- private:
   int32_t LostReference() {
     // Let the receive stream schedule recovery. Never display a delta based
     // on a damaged reference or terminate the entire session on a lost AU.

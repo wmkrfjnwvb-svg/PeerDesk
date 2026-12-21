@@ -1,7 +1,13 @@
-use super::{baseline_us, wrap, Fabric, Link, NetworkPlan, Route, SHIM_KEEPALIVE_US};
+use super::{wrap, Fabric, Link, NetworkPlan, Route, SHIM_KEEPALIVE_US};
 use crate::{Layout2, SegmentedPlan};
 use peerdesk_core::path::{segments::Segment, Delay, Loss};
 use peerdesk_rtc::simulation::Network;
+
+fn wire_report(f: &Fabric) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    f.write(&mut bytes).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
 
 #[test]
 fn bootstrap_accepts_first_datagram_and_waits_for_native_consumer() -> Result<(), String> {
@@ -16,6 +22,43 @@ fn bootstrap_accepts_first_datagram_and_waits_for_native_consumer() -> Result<()
     assert!(f.idle());
     f.begin(0, &plan, 1)?;
     assert!(f.begin(0, &plan, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_and_quic_success_cannot_mask_reverse_media_loss() -> Result<(), String> {
+    let (mut f, _) = Fabric::new(false, false);
+    let plan = NetworkPlan::Layout1(vec![
+        (
+            0,
+            Link {
+                up: false,
+                ..Link::ideal()
+            },
+        ),
+        (1, Link::ideal()),
+    ]);
+    // Both protocols receive packets before the measured epoch. Flush the
+    // native consumer and the QUIC inbox before installing the test path.
+    assert!(f.enqueue(1, 1, 0, 60, 0));
+    assert_eq!(f.poll(1, 0).and_then(|d| d.received_us), Some(0));
+    f.send(false, vec![5]);
+    assert!(f.begin(10, &plan, 11).is_err());
+    assert_eq!(f.incoming(10)?, [(false, vec![5])]);
+    f.begin(10, &plan, 11)?;
+
+    // A reverse media datagram drops, then an ACK arrives after recovery.
+    assert!(f.enqueue(1, 2, 10, 80, 0));
+    assert!(f.incoming(11)?.is_empty());
+    f.send(false, vec![9]);
+    assert_eq!(f.incoming(11)?, [(false, vec![9])]);
+    let before_poll = wire_report(&f)?;
+    assert!(before_poll
+        .lines()
+        .any(|row| row == "1\t109\t2\t1\t1\t0\t80\t29\t0\t0\t1"));
+    let lost = f.poll(1, 11).ok_or("missing media loss")?;
+    assert_eq!((lost.id, lost.received_us), (2, None));
+    assert_eq!(wire_report(&f)?, before_poll);
     Ok(())
 }
 
@@ -70,12 +113,10 @@ fn quic_shares_only_its_own_direction_and_ip_overhead_is_charged_once() -> Resul
         assert_eq!(f.poll(1, 1_000).and_then(|p| p.received_us), Some(1_000));
         assert_eq!(f.next(0), Some(2_000));
         assert_eq!(f.poll(0, 2_000).and_then(|p| p.received_us), Some(2_000));
-        let mut report = Vec::new();
-        f.write(&mut report).map_err(|e| e.to_string())?;
-        let text = String::from_utf8(report).map_err(|e| e.to_string())?;
+        let text = wire_report(&f)?;
         assert!(text
             .lines()
-            .any(|row| row == "0\t2000\t2\t2\t0\t0\t1000\t1000\t0"));
+            .any(|row| row == "0\t2000\t2\t2\t0\t0\t1000\t1000\t0\t1\t1"));
     }
     Ok(())
 }
@@ -100,11 +141,11 @@ fn later_segment_loss_retires_native_id_exactly_once() -> Result<(), String> {
 
 fn compare_paths(plan: &NetworkPlan, forward: u64, reverse: u64) -> Result<(), String> {
     const START: u64 = 100_000;
-    assert_eq!(baseline_us(plan), forward + reverse);
     for relay in [false, true] {
         let (f, _) = Fabric::new(relay, false);
         f.register();
         f.begin(START, plan, 1)?;
+        assert_eq!(f.initial_rtt_us()?, forward + reverse);
         f.send(true, vec![11]);
         f.send(false, vec![12]);
         assert!(f.incoming(START + forward - 1)?.is_empty());
@@ -112,6 +153,14 @@ fn compare_paths(plan: &NetworkPlan, forward: u64, reverse: u64) -> Result<(), S
         assert!(f.incoming(START + reverse - 1)?.is_empty());
         assert_eq!(f.incoming(START + reverse)?, [(false, vec![12])]);
         assert!(f.idle());
+        // One QUIC payload per active hop. Neither warmup registration nor
+        // forwarding through the other leg may inflate a direction.
+        let bytes = if relay { 46 } else { 29 };
+        let report = wire_report(&f)?;
+        for route in if relay { 2..6 } else { 0..2 } {
+            let expected = format!("{route}\t{bytes}\t1\t1\t0\t0\t0\t{bytes}\t0\t0\t1");
+            assert!(report.lines().any(|row| row == expected));
+        }
     }
     Ok(())
 }
@@ -168,4 +217,31 @@ fn relay_never_falls_back_and_time_cannot_regress() {
     let (f, _) = Fabric::new(false, false);
     assert!(f.incoming(20).is_ok());
     assert!(f.incoming(19).is_err());
+}
+
+#[test]
+fn initial_budget_includes_steps_at_zero() -> Result<(), String> {
+    let mut path = Layout2::default();
+    path.start.forward.delay = Delay::Fixed(500);
+    let mut config = path.start.clone();
+    config.forward.delay = Delay::Fixed(2_000);
+    config.reverse.delay = Delay::Fixed(7_000);
+    path.steps.push((
+        0,
+        crate::PathStep {
+            config: config.clone(),
+            up: true,
+        },
+    ));
+    compare_paths(&NetworkPlan::Layout2(Box::new(path)), 2_000, 7_000)?;
+    let mut segments = SegmentedPlan::default();
+    segments.steps.push((
+        0,
+        crate::SegmentStep {
+            config,
+            segment: Segment::BEgress,
+            up: true,
+        },
+    ));
+    compare_paths(&NetworkPlan::Segmented(Box::new(segments)), 2_000, 7_000)
 }

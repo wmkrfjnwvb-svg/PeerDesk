@@ -202,7 +202,8 @@ fn peer_index(ip: IpAddr, ipv6: bool) -> Option<u32> {
 struct Counter {
     bytes: u64,
     datagrams: u64,
-    delivered: u64,
+    media_delivered: u64,
+    quic_delivered: u64,
     media_drops: u64,
     control_drops: u64,
     media_bytes: u64,
@@ -228,6 +229,7 @@ struct State {
 impl State {
     fn idle(&self) -> bool {
         self.fault.is_none()
+            && self.incoming.is_empty()
             && self.legs.iter().all(|model| model.next().is_none())
             && self.counts.iter().all(|c| c.pending == 0)
     }
@@ -347,13 +349,20 @@ impl State {
             self.fault = Some("invalid delivery route");
             return;
         };
-        count.delivered += 1;
+        // Count physical deliveries at this hop, independent of when WebRTC
+        // polls its native id or QUIC consumes the received datagram.
         match d.payload.data.take() {
-            Some(Data::Media(id)) => count.ready.push_back(Delivery {
-                id,
-                received_us: Some(base.saturating_add(d.at.0)),
-            }),
-            Some(Data::Control(data)) => self.route_control(route, data),
+            Some(Data::Media(id)) => {
+                count.media_delivered += 1;
+                count.ready.push_back(Delivery {
+                    id,
+                    received_us: Some(base.saturating_add(d.at.0)),
+                });
+            }
+            Some(Data::Control(data)) => {
+                count.quic_delivered += 1;
+                self.route_control(route, data);
+            }
             None => self.fault = Some("network delivered the same packet twice"),
         }
     }
@@ -476,6 +485,32 @@ impl Fabric {
         Ok(())
     }
 
+    /// Read the actual unloaded leg configurations immediately after begin.
+    /// This includes changes scheduled at t=0, before a trace packet is sent.
+    pub fn initial_rtt_us(&self) -> Result<u64, String> {
+        let s = self.0.borrow();
+        if s.base != Some(s.now) {
+            return Err("RTT baseline outside trace start".into());
+        }
+        fn both<T>(p: &Path<T>) -> u64 {
+            [Dir::Forward, Dir::Reverse]
+                .into_iter()
+                .map(|dir| p.dir(dir).config().delay.nominal_us(Time::ZERO))
+                .fold(0, u64::saturating_add)
+        }
+        Ok(s.legs
+            .iter()
+            .map(|model| match model {
+                Model::Simple(net, _) => net.link(0, 1).map_or(0, |l| l.delay_us.saturating_mul(2)),
+                Model::Layered(path, _) => both(path),
+                Model::Segments(net, _) => Segment::ALL
+                    .into_iter()
+                    .map(|leg| both(net.segment(leg)))
+                    .fold(0, u64::saturating_add),
+            })
+            .fold(0, u64::saturating_add))
+    }
+
     pub fn incoming(&self, now: u64) -> Result<Vec<Incoming>, String> {
         let mut s = self.0.borrow_mut();
         s.advance(now);
@@ -516,19 +551,25 @@ impl Fabric {
         if let Some(reason) = s.fault {
             return Err(io::Error::other(reason));
         }
-        writeln!(out, "route\twire_bytes\tdatagrams\tdelivered\tmedia_drops\tquic_drops\tmedia_wire_bytes\tquic_wire_bytes\tmedia_pending")?;
+        writeln!(out, "route\twire_bytes\tdatagrams\tdelivered\tmedia_drops\tquic_drops\tmedia_wire_bytes\tquic_wire_bytes\tmedia_pending\tmedia_delivered\tquic_delivered")?;
         for (i, c) in s.counts.iter().enumerate() {
             writeln!(
                 out,
-                "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 c.bytes,
                 c.datagrams,
-                c.delivered,
+                c.media_delivered + c.quic_delivered,
                 c.media_drops,
                 c.control_drops,
                 c.media_bytes,
                 c.control_bytes,
                 c.pending
+                    .checked_sub(u64::try_from(c.ready.len()).map_err(io::Error::other)?)
+                    .ok_or_else(|| io::Error::other(
+                        "retired network ids exceed outstanding ids"
+                    ))?,
+                c.media_delivered,
+                c.quic_delivered,
             )?;
         }
         Ok(())
@@ -597,27 +638,5 @@ impl simulation::Network for Fabric {
                 })
             })
             .collect()
-    }
-}
-
-pub fn baseline_us(plan: &NetworkPlan) -> u64 {
-    let both = |p: &PathConfig| {
-        p.forward
-            .delay
-            .nominal_us(Time::ZERO)
-            .saturating_add(p.reverse.delay.nominal_us(Time::ZERO))
-    };
-    match plan {
-        NetworkPlan::Layout1(links) => links
-            .iter()
-            .min_by_key(|(t, _)| *t)
-            .map_or(0, |(_, l)| l.delay_us.saturating_mul(2)),
-        NetworkPlan::Layout2(cfg) => both(&cfg.start),
-        NetworkPlan::Segmented(cfg) => cfg
-            .start
-            .segments
-            .iter()
-            .map(both)
-            .fold(0, u64::saturating_add),
     }
 }
