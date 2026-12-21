@@ -45,9 +45,12 @@ typedef struct {
   uint32_t rtp_timestamp;
   uint16_t width;
   uint16_t height;
+  // Set only when the device identifies the input behind this picture.
+  // Without attribution rtp_timestamp is a presentation slot only.
+  int32_t attributed;
 } PdrDecoded;
 enum {
-  PDR_ABI = 2, PDR_OFFER = 1, PDR_ANSWER = 2, PDR_ICE = 3,
+  PDR_ABI = 4, PDR_OFFER = 1, PDR_ANSWER = 2, PDR_ICE = 3,
   PDR_STATE = 4, PDR_STATS = 5, PDR_ERROR = 6, PDR_REFRESH = 7,
   // Synchronous OnEncodedImage success. Four big-endian bytes carry the
   // encoder's RTP timestamp before the outgoing stream's random offset.
