@@ -2789,6 +2789,22 @@ impl H264Encoder {
         }
     }
 
+    /// 未换画面时最早需要轮询的时刻，与 Pace::at 共用时钟。
+    /// 取硬件输出和修复不能等静止。无时钟时仍由逐次轮询推进静止帧数。
+    #[must_use]
+    pub fn next_poll_at(&self) -> Option<Time> {
+        if self.force_key || self.resize_reason.is_some() || !self.hw_sent.is_empty() {
+            return Some(Time::ZERO);
+        }
+        if self.refine_left == 0 {
+            return None;
+        }
+        Some(match (self.frame_at, self.changed_at) {
+            (Some(_), Some(changed)) => changed.plus(REFINE_AFTER_US),
+            _ => Time::ZERO,
+        })
+    }
+
     /// 补清晰一帧最多补多少字节：链路 [`REFINE_STEP_US`] 传得完的量（按链路码率，不按扣过余量的编码码率）。
     /// 发送端没给链路码率、或者不限大帧时（`big_frame_us` 为 0）为 `None`，按大帧时限（见 qp::REFINE_STEP_KEY_TIMES）。
     fn refine_step(&self) -> Option<u64> {
@@ -2952,11 +2968,7 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn wants_refine(&self) -> bool {
-        // 硬件编码器还攒着帧时也要接着调用，把它们取回来
-        self.force_key
-            || self.resize_reason.is_some()
-            || self.refine_left > 0
-            || !self.hw_sent.is_empty()
+        self.next_poll_at().is_some()
     }
 
     fn backend(&self) -> String {
@@ -4151,6 +4163,20 @@ mod tests {
         assert_eq!(e.drain(), Ok(()));
         assert_eq!(e.encode(&[], 0, true), Ok(Some((vec![1], true))));
         assert_eq!((e.name(), e.size()), ("同步", (2, 2)));
+    }
+
+    #[test]
+    fn unchanged_poll_defers_only_timed_refinement() {
+        let mut e = H264Encoder::new(30);
+        assert_eq!(e.next_poll_at(), None);
+        e.refine_left = 1;
+        assert_eq!(e.next_poll_at(), Some(Time::ZERO));
+        e.frame_at = Some(Time(41));
+        e.changed_at = Some(Time(41));
+        assert_eq!(e.next_poll_at(), Some(Time(41 + REFINE_AFTER_US)));
+        assert!(e.wants_refine());
+        e.on_lost(1);
+        assert_eq!(e.next_poll_at(), Some(Time::ZERO));
     }
 
     #[test]

@@ -97,7 +97,7 @@ fn no_early_retry_or_poll_after_a_real_submission() {
     let first = offer(&mut d, 0, 1, 0).unwrap();
     acknowledge(&d, &first);
     assert!(offer(&mut d, 33_334, 1, 0).is_none());
-    feedback(&d.feedback).needs_poll = true;
+    feedback(&d.feedback).poll_at = Some(Time::ZERO);
     assert!(offer(&mut d, 34_000, 1, 0).is_none());
     let next = offer(&mut d, 35_000, 2, 1).unwrap();
     assert!(next.changed);
@@ -106,6 +106,41 @@ fn no_early_retry_or_poll_after_a_real_submission() {
     assert_eq!(d.next_due(), Time(68_334));
     let submitted = offer(&mut d, 68_334, 3, 2).unwrap();
     assert_eq!(submitted.captured_at, Time(68_333));
+}
+
+#[test]
+fn pending_refinement_leaves_the_first_unused_slot_for_real_input() {
+    let (mut d, mut e) = session();
+    e.h264 = e
+        .h264
+        .with_hardware(|_, _, _, _| Err("软编测试".to_owned()));
+    let first = offer(&mut d, 10_000, 1, 0).unwrap();
+    e.encode(&first, 10, 10_000, true, 785_000, 30.0, 785_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(feedback(&d.feedback).poll_at, Some(Time::ZERO));
+    e.accepted(10);
+    assert_eq!(feedback(&d.feedback).poll_at, Some(Time(210_000)));
+    assert!(d.busy());
+    assert!(offer(&mut d, 43_334, 1, 0).is_none());
+    let fresh = offer(&mut d, 48_000, 2, 1).unwrap();
+    assert_eq!(fresh.captured_at, Time(48_000));
+    assert_eq!(fresh.offered_at, fresh.captured_at);
+    assert_eq!(d.next_due(), Time(81_334));
+}
+
+#[test]
+fn refinement_deadline_does_not_block_a_refresh_or_expire_early() {
+    let (mut d, _) = session();
+    let first = offer(&mut d, 0, 1, 0).unwrap();
+    acknowledge(&d, &first);
+    feedback(&d.feedback).poll_at = Some(Time(200_000));
+    d.refresh();
+    let repair = offer(&mut d, 33_334, 1, 0).unwrap();
+    assert!(repair.force_key);
+    acknowledge(&d, &repair);
+    assert!(offer(&mut d, 166_667, 1, 0).is_none());
+    assert!(!offer(&mut d, 200_000, 1, 0).unwrap().changed);
 }
 
 #[test]

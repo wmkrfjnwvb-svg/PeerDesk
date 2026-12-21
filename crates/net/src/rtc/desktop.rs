@@ -41,7 +41,7 @@ pub struct SendRecord {
 struct Feedback {
     emitted_source: u64,
     last_key: Option<Time>,
-    needs_poll: bool,
+    poll_at: Option<Time>,
     rate: Option<u32>,
     records: VecDeque<SendRecord>,
     #[cfg(feature = "rtc-sim")]
@@ -268,7 +268,7 @@ impl Desktop {
         self.motion
             || self.refresh_pending
             || self.request.is_some()
-            || fb.needs_poll
+            || fb.poll_at.is_some()
             || fb.emitted_source != self.source
     }
 
@@ -330,9 +330,9 @@ impl Desktop {
         } else if idle >= quiet {
             self.motion = false;
         }
-        let (emitted, last_key, poll, rate) = {
+        let (emitted, last_key, poll_at, rate) = {
             let fb = feedback(&self.feedback);
-            (fb.emitted_source, fb.last_key, fb.needs_poll, fb.rate)
+            (fb.emitted_source, fb.last_key, fb.poll_at, fb.rate)
         };
         if self
             .request
@@ -374,7 +374,7 @@ impl Desktop {
             .previous_offer
             .is_none_or(|last| now.since(last) >= STILL_US);
         if !dirty
-            && !poll
+            && poll_at.is_none_or(|at| now < at)
             && self.request.is_none()
             && !heartbeat
             && self.previous_target == self.target
@@ -494,6 +494,14 @@ fn elapsed_us(started: Instant) -> u64 {
 }
 
 impl Encoder {
+    fn next_poll_at(&self) -> Option<Time> {
+        if self.handoff.is_some() || self.request_key {
+            Some(Time::ZERO)
+        } else {
+            self.h264.next_poll_at()
+        }
+    }
+
     fn new(fps: u32, max_bps: u64, policy: ContentPolicy, feedback: Shared) -> Self {
         Self {
             refinement: RefinementBudget::default(),
@@ -617,7 +625,7 @@ impl peerdesk_rtc::Encoder for Encoder {
                 self.request_key = false;
             }
         }
-        fb.needs_poll = self.request_key || self.h264.wants_refine();
+        fb.poll_at = self.next_poll_at();
         if fb.records.len() >= 120 {
             fb.records.pop_front();
             log::warn!("WebRTC 编码记录积压，最早一条缺失");
@@ -746,8 +754,7 @@ impl peerdesk_rtc::Encoder for Encoder {
             (Some(frame), Some(input)) => Some(self.completed(input, frame)?),
             (Some(_), None) => return Err(Error::Inconsistent("H.264 输出无法匹配输入任务")),
         };
-        feedback(&self.feedback).needs_poll =
-            self.handoff.is_some() || self.request_key || self.h264.wants_refine();
+        feedback(&self.feedback).poll_at = self.next_poll_at();
         Ok(encoded)
     }
 }
