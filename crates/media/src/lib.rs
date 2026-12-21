@@ -1845,6 +1845,21 @@ impl H264Encoder {
         (self.frame_id > STARTUP_FRAMES && self.wide).then_some(qp::WIDE_MAX_QP)
     }
 
+    // 首次提交的原尺寸 IDR 是接收端等待补清期间唯一可见的画面。
+    // 试验只影响逐帧 QP，不提高 WebRTC 的分配速率，不延后首次提交。
+    fn frame_qp_cap(&mut self, kind: qp::Kind, bps: u64) -> Option<u8> {
+        let wide = self.wide_cap(bps);
+        if self.external_rate
+            && self.frame_id == 1
+            && kind == qp::Kind::Key
+            && self.scale_permille == peerdesk_core::scale::FULL_PERMILLE
+        {
+            Some(48)
+        } else {
+            wide
+        }
+    }
+
     fn delayed_qp(&self, kind: qp::Kind, planned: u8, target: u64, key_allowed: u64) -> u8 {
         // 只解除卡在硬件最细档的状态，其他量化档位仍由常规反馈决定。
         // 硬件尚有输入未输出时，上一张输出未必属于刚才阻塞的参考帧。
@@ -1937,7 +1952,7 @@ impl H264Encoder {
         } else {
             key_allowed
         };
-        let cap = self.wide_cap(bps);
+        let cap = self.frame_qp_cap(kind, bps);
         self.qp.set_limits(cap, self.refine_step());
         let planned = self.qp.next(kind, target, key_allowed, pixels, None, None);
         let adjusted = self.delayed_qp(kind, planned, target, key_allowed);
@@ -2344,7 +2359,7 @@ impl H264Encoder {
         } else {
             "rate"
         };
-        let cap = self.wide_cap(self.bps);
+        let cap = self.frame_qp_cap(kind, self.bps);
         self.qp.set_limits(cap, self.refine_step());
         let queue = match self.service {
             Some(s) if s.queue_full() => self.qp.full_queue(
@@ -4136,6 +4151,25 @@ mod tests {
         assert_eq!(e.drain(), Ok(()));
         assert_eq!(e.encode(&[], 0, true), Ok(Some((vec![1], true))));
         assert_eq!((e.name(), e.size()), ("同步", (2, 2)));
+    }
+
+    #[test]
+    fn external_rate_startup_cap_is_local_to_the_first_full_size_idr() {
+        use qp::Kind::{Change, Key, Refine};
+        let mut e = H264Encoder::new(30);
+        e.frame_id = 1;
+        assert_eq!(e.frame_qp_cap(Key, 785_000), None);
+        let mut e = e.with_external_rate_control();
+        assert_eq!(e.frame_qp_cap(Key, 785_000), Some(48));
+        assert_eq!(e.frame_qp_cap(Change, 785_000), None);
+        assert_eq!(e.frame_qp_cap(Refine, 785_000), None);
+        e.set_scale(500);
+        assert_eq!(e.frame_qp_cap(Key, 785_000), None);
+        e.set_scale(peerdesk_core::scale::FULL_PERMILLE);
+        e.frame_id = 2;
+        assert_eq!(e.frame_qp_cap(Key, 785_000), None);
+        e.frame_id = STARTUP_FRAMES + 1;
+        assert_eq!(e.frame_qp_cap(Key, WIDE_BPS), Some(qp::WIDE_MAX_QP));
     }
 
     #[test]
