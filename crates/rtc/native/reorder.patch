@@ -1,0 +1,44 @@
+--- a/modules/video_coding/nack_requester.h
++++ b/modules/video_coding/nack_requester.h
+@@ -98,0 +99 @@
++    Timestamp first_due = Timestamp::MinusInfinity();
+@@ -134,0 +136,3 @@
++  const bool wait_for_reordering_;
++  bool first_task_pending_ RTC_GUARDED_BY(worker_thread_) = false;
++
+--- a/modules/video_coding/nack_requester.cc
++++ b/modules/video_coding/nack_requester.cc
+@@ -103,0 +104 @@
++      wait_for_reordering_(field_trials.IsEnabled("PeerDesk-ReorderFirstNack")),
+@@ -229,0 +231,3 @@
++    if (wait_for_reordering_) {
++      nack_info.first_due = clock_->CurrentTime() + TimeDelta::Millis(1);
++    }
+@@ -241,0 +246 @@
++  Timestamp earliest = Timestamp::PlusInfinity();
+@@ -243,0 +249,7 @@
++    // Both arrival-driven feedback and periodic processing must honor the
++    // first deadline. Already requested packets keep their RTT-based retries.
++    if (it->second.sent_at_time.IsInfinite() && now < it->second.first_due) {
++      earliest = std::min(earliest, it->second.first_due);
++      ++it;
++      continue;
++    }
+@@ -263,0 +276,17 @@
++  // Fixed grace and a monotonic clock mean a newer gap cannot bring the
++  // earliest deadline forward. Re-scan live entries after recovery, clears
++  // or a premature wake. No packet or iterator survives the queue hop.
++  if (earliest.IsFinite() && !first_task_pending_) {
++    first_task_pending_ = true;
++    const TimeDelta wait = earliest - now;
++    worker_thread_->PostDelayedHighPrecisionTask(
++        SafeTask(task_safety_.flag(), [this] {
++          RTC_DCHECK_RUN_ON(worker_thread_);
++          first_task_pending_ = false;
++          auto first = GetNackBatch(kSeqNumOnly);
++          if (!first.empty()) {
++            nack_sender_->SendNack(first, /*buffering_allowed=*/false);
++          }
++        }),
++        TimeDelta::Millis((wait.us() + 999) / 1000));
++  }

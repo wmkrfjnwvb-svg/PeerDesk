@@ -1,7 +1,8 @@
-"""Build PeerDesk against unmodified, pinned WebRTC. Cargo never checks out sources."""
+"""Build PeerDesk against pinned WebRTC and the measured receive-side change. Cargo never checks out sources."""
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = ROOT / "crates/rtc"
@@ -94,7 +96,84 @@ def checkout(work: Path) -> Path:
     return src
 
 
+# Checked preimages and postimages keep the experiment tied to the reviewed
+# WebRTC files. Apply in a scratch tree before touching the SDK work copy.
+REORDER = {
+    "nack_requester.h": ("c1b29141494448b5d5fca5f435234485e0a361b3faaf7ea95104bf5d5d00e5f0",
+                         "77e58471652cf03a528dc9d107f1a8a9f6c72109fa362c54f3ea3c94cb491035"),
+    "nack_requester.cc": ("b76608f35d53d9506e0f82312ca9e2d8dc32fc4e793c2fbbe1277c7294442d46",
+                          "8fea84a4680d4030009b8265b5d41cceb6f9281879880676dc4f62dc63a73756"),
+}
+
+
+def replace_source(path: Path, data: bytes) -> None:
+    # Do not truncate a source on ENOSPC or mutate a hard-linked checkout.
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        staged = Path(temp) / path.name
+        staged.write_bytes(data)
+        shutil.copymode(path, staged)
+        staged.replace(path)
+
+
+@contextmanager
+def receiver_experiment(src: Path):
+    lock = src.parent / ".peerdesk-reorder-build"
+    lock.mkdir()
+    saved = {}
+    changed = {}
+    installed = []
+    try:
+        with tempfile.TemporaryDirectory(dir=src.parent) as temp:
+            base = Path(temp)
+            relative = Path("modules/video_coding")
+            (base / relative).mkdir(parents=True)
+            for name, (before, _) in REORDER.items():
+                path = src / relative / name
+                if path.is_symlink() or not path.is_file():
+                    raise SystemExit(f"expected normal file {path}")
+                saved[path] = path.read_bytes()
+                plain = saved[path].replace(b"\r\n", b"\n")
+                if hashlib.sha256(plain).hexdigest() != before:
+                    raise SystemExit(f"unreviewed WebRTC input {name}")
+                (base / relative / name).write_bytes(plain)
+            invoke(base, "git", "apply", "--no-index", "--unidiff-zero",
+                   "--whitespace=error", str(NATIVE / "reorder.patch"))
+            for name, (_, after) in REORDER.items():
+                path = src / relative / name
+                result = base / relative / name
+                if digest(result) != after:
+                    raise SystemExit(f"unexpected WebRTC patch output {name}")
+                changed[path] = result.read_bytes()
+        for path, replacement in changed.items():
+            if path.read_bytes() != saved[path]:
+                raise SystemExit(f"WebRTC changed during staging {path}")
+            installed.append(path)
+            replace_source(path, replacement)
+        yield
+    finally:
+        conflicts = []
+        for path in reversed(installed):
+            try:
+                if not path.is_file() or path.is_symlink():
+                    conflicts.append(path)
+                    continue
+                current = path.read_bytes()
+                if current == changed[path]:
+                    replace_source(path, saved[path])
+                elif current != saved[path]:
+                    conflicts.append(path)
+            except OSError:
+                conflicts.append(path)
+        lock.rmdir()
+        if conflicts:
+            raise SystemExit(f"concurrent change in WebRTC work tree {conflicts}")
+
+
 def overlay(src: Path, target: str) -> None:
+    # A direct GN driver must never stamp a patched SDK identity on stock M159.
+    for name, (_, after) in REORDER.items():
+        if digest(src / "modules/video_coding" / name) != after:
+            raise SystemExit(f"not staged for the receiver experiment {name}")
     destination = src / "peerdesk"
     if (destination.is_symlink() or invoke(src, "git", "ls-files", "peerdesk", output=True)
             or (destination.exists() and not (destination / ".pdr-overlay").is_file())):
@@ -214,8 +293,9 @@ def main() -> None:
     if not opts.work or not opts.out:
         parser.error("set --work and --out to build")
     src = checkout(opts.work.resolve())
-    for target in targets:
-        build(src, opts.out.resolve(), target, opts.jobs)
+    with receiver_experiment(src):
+        for target in targets:
+            build(src, opts.out.resolve(), target, opts.jobs)
 
 
 if __name__ == "__main__":
