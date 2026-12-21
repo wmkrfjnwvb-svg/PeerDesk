@@ -95,6 +95,7 @@ class Record(NamedTuple):
     views: dict
     reactions: list
     unknown_views: int
+    caps: int
 
 
 def optional(r):
@@ -138,6 +139,7 @@ def parse(data):
     sid, role, wall = (meta.get(k, b"") for k in (1, 2, 3))
     require(len(sid) in (0, 16) and role in (b"\0", b"\1") and len(wall) == 8)
     fps = Reader(meta[10]).var() if 10 in meta else 0
+    caps = Reader(meta[13]).var() if 13 in meta else 0
     frames, views, reactions = {}, {}, []
     unknown, count, duration = 0, 0, None
     tallies = Counter()
@@ -189,7 +191,7 @@ def parse(data):
             tallies[tag] += 1
     require(duration is not None and not tallies)
     record = Record(int.from_bytes(wall, "big"), duration, meta.get(7),
-                    meta.get(5), fps, frames, views, reactions, unknown)
+                    meta.get(5), fps, frames, views, reactions, unknown, caps)
     return (sid, role[0]), record, count
 
 
@@ -241,6 +243,7 @@ def evidence(viewer, lines):
     v = viewer.views
     pulls, samples, window = {}, [], set()
     missing = omitted = 0
+    input_log = False
     good = True
     for at, kind, values in sorted(lines):
         t = at - viewer.wall
@@ -254,6 +257,7 @@ def evidence(viewer, lines):
                 if i not in v or pulls.setdefault(i, row) != row:
                     good = False
         else:
+            input_log = True
             missed, raw, skipped = values
             missing += missed
             omitted += skipped
@@ -286,7 +290,7 @@ def evidence(viewer, lines):
                   and all(i in v and v[i].at <= end for i, _ in rows))
     responses = [row for _, rows, _ in samples for row in rows] if exact else []
     first = next(iter(window)) if len(window) == 1 and ordered else None
-    return ordered, responses, first, missing, omitted
+    return ordered, responses, first, missing if input_log else "-", omitted if input_log else "-"
 
 
 def rank(seq, percent=95):
@@ -336,7 +340,7 @@ def window_report(start, end, frames, views, pulls):
     qp = [frames[i].qp for i in active]
     rate = sum(frames[i].length for i in active) * 8 / (end - start)
     return (f"  {start/US:g}–{end/US:g}s 变化={len(active)} "
-            f"交图/取图fps={len(active)/seconds:.2f}/"
+            f"交图/其中已取fps={len(active)/seconds:.2f}/"
             f"{fmt(len(pulled), seconds) if pulls else '-'} "
             f"交图间隔P95/P99={interval_stats(views[i].at for i in active)}ms "
             f"解码P95={fmt(rank(views[i].decode for i in active), 1000)}ms "
@@ -389,16 +393,23 @@ def report(number, host, viewer, lines, windows):
             last = refined[-1]
             out.append(f"    紧随补清={len(refined)}帧/{sum(h[k].length for k in refined)}B "
                        f"至{v[last].at/US:.3f}s QP={h[last].qp}")
-    n, lo, hi = response_bounds(viewer.reactions)
-    if samples:
-        lo = hi = rank(delay for _, delay in samples)
-    p95 = fmt(lo, 1000) if lo == hi else f"{lo/1000:.3f}–{hi/1000:.3f}"
-    matched = [delay + pulls[i][1] for i, delay in samples if i in pulls]
-    out.append(f"  输入→交图 n={n} P95={p95}ms "
-               f"最大={fmt(max((x[3] for x in viewer.reactions), default=None),1000)}ms "
-               f"逐次核实={len(samples)} 日志缺失/截短={missing if lines else '-'}/"
-               f"{omitted if lines else '-'} 同帧取图={len(matched)} "
-               f"输入→取图估计P95={fmt(rank(matched),1000)}ms")
+    if host.caps & viewer.caps & (1 << 15):  # INPUT_STAMP
+        n, lo, hi = response_bounds(viewer.reactions)
+        if samples:
+            lo = hi = rank(delay for _, delay in samples)
+        p95 = fmt(lo, 1000) if lo == hi else f"{lo/1000:.3f}–{hi/1000:.3f}"
+        matched = [(delay + pulls[i][1], v[i].present) for i, delay in samples if i in pulls]
+        earliest = rank(max(0, end - cost) for end, cost in matched)
+        latest = rank(end for end, _ in matched)
+        interval = fmt(earliest, 1000)
+        if earliest != latest:
+            interval += "–" + fmt(latest, 1000)
+        out.append(f"  输入→交图 n={n} P95={p95}ms "
+                   f"最大={fmt(max((x[3] for x in viewer.reactions), default=None),1000)}ms "
+                   f"逐次核实={len(samples)} 未匹配输入={missing} 逐条日志截短={omitted} "
+                   f"同帧取图={len(matched)}/{n} 输入→取图估计P95={interval}ms")
+    else:
+        out.append("  未确认双方具备输入时间戳，输入延迟未知")
     waits = [wait for _, wait in pulls.values()]
     gaps = [gap for gap, _ in pulls.values()][1:]
     fps = len(gaps) * US / sum(gaps) if sum(gaps) else None
@@ -460,11 +471,13 @@ def main():
             continue
         host, viewer = recordings[sid, 0], recordings[sid, 1]
         require(host.codec == viewer.codec == b"h264")
+        rtc = (1 << 0) | (1 << 5)  # H264 and RTC_H264
+        require(host.caps & viewer.caps & rtc == rtc)
         lines = by_prefix.get(sid[:4], ()) if prefixes[sid[:4]] == 1 else ()
         reports.append(report(index, host, viewer, lines, opt.window))
     reports.append("时间从控制端会话起算；分位数用最近秩，范围为可证上下界。"
                    "窗口按交图时刻选帧，变化帧排除关键帧和补清。"
-                   "取图估计为交图延迟加同帧 GUI 等待。"
+                   "取图估计仅用同帧样本，以交图延迟加 GUI 等待为上限，下限扣除可能重叠的交图耗时。"
                    "取图不证明屏幕已点亮，QP 不证明文字可读。")
     print("\n".join(reports))
 

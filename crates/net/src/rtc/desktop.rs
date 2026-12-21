@@ -97,77 +97,6 @@ impl Adaptation {
         }
     }
 
-    /// Minimum media allocation, in bits/s, for this size at 30 Hz.
-    fn cost((w, h): (u16, u16)) -> u64 {
-        (u64::from(w) * u64::from(h) * scale::UP_MIN_BPS_PER_MEGAPIXEL)
-            .div_ceil(1_000_000)
-            .max(1)
-    }
-
-    fn motion_target(&self, native: (u16, u16), view: Option<(u16, u16)>, rate: u64) -> (u16, u32) {
-        // Pick the best readable size at the office cadence FIRST. Spare
-        // capacity may raise cadence once the useful spatial detail fits.
-        let office = self.ceiling.min(30);
-        let size = |s| scale::encode_size(native, s, view);
-        let text = size(TEXT_SCALE);
-        let text_cost = Self::cost(text);
-        let limited = text != scale::scaled_size(native.0, native.1, TEXT_SCALE);
-        // The full tier always transmits the original. When the viewer is
-        // smaller than the text tier, preserve cadence at the visible size.
-        let target = if limited && rate * 30 >= text_cost * u64::from(self.ceiling) {
-            self.ceiling
-        } else {
-            office
-        };
-        let full = Self::cost(native) * u64::from(target);
-        let enough = rate * 30 >= full;
-        let recovered = self.scale == FULL_PERMILLE
-            || rate * 30 * u64::from(TEXT_SCALE).pow(2) >= full * 1_000_000;
-        let (scale, floor) = if enough && recovered {
-            (FULL_PERMILLE, Self::cost(native))
-        } else {
-            // Instead of 1/2 width at 60 Hz, the same pixel budget can buy
-            // 0.707 width at 30 Hz. For a 30 Hz cap the two tiers coincide.
-            let half = u32::from(scale::START_PERMILLE);
-            let balanced = u16::try_from((half * half * self.ceiling / office).isqrt())
-                .unwrap_or(scale::START_PERMILLE);
-            let mut best = (TEXT_SCALE, text_cost);
-            for candidate in [balanced, scale::START_PERMILLE] {
-                if rate * 30 >= best.1 * u64::from(office) {
-                    break;
-                }
-                // Fitting two scales to the same viewport may exchange one
-                // pair of columns for one pair of rows. That is not a smaller
-                // tier and must not trigger a new keyframe.
-                let current = size(best.0);
-                let smaller = size(candidate);
-                if smaller.0 < current.0 && smaller.1 < current.1 {
-                    best = (candidate, Self::cost(smaller));
-                }
-            }
-            best
-        };
-        let sustainable = rate * 30 / floor;
-        let cap = if scale == FULL_PERMILLE || limited {
-            self.ceiling
-        } else {
-            office
-        };
-        let fps = if sustainable >= u64::from(cap) {
-            cap
-        } else {
-            self.policy
-                .fps_steps
-                .iter()
-                .copied()
-                .filter(|&f| f > 0 && u64::from(f) <= sustainable)
-                .max()
-                .unwrap_or_else(|| self.policy.min_fps())
-                .clamp(1, cap)
-        };
-        (scale, fps)
-    }
-
     fn update(
         &mut self,
         now: Time,
@@ -177,22 +106,22 @@ impl Adaptation {
         view: Option<(u16, u16)>,
         rate: Option<u32>,
     ) {
-        let normal = Self::cost(native);
-        let office = self.ceiling.min(30);
+        let floor = |(w, h): (u16, u16)| {
+            (u64::from(w) * u64::from(h))
+                .saturating_mul(scale::UP_MIN_BPS_PER_MEGAPIXEL)
+                .div_ceil(1_000_000)
+                .max(1)
+        };
+        let normal = floor(native);
         if !moving {
-            // Upgrade only at a pause that can absorb an IDR. A sparse first
-            // picture or a pause must not reset a limited desktop to 60 Hz.
+            // A new size requires an IDR. Refine the current size first on
+            // brief pauses between keystrokes, especially on a narrow link.
             if idle >= scale::LONG_IDLE_US
                 || (idle >= scale::IDLE_AFTER_US && rate.is_some_and(|r| u64::from(r) >= normal))
             {
                 self.scale = FULL_PERMILLE;
             }
-            let budget = rate.map_or(self.policy.start_bps, u64::from);
-            self.fps = if budget.saturating_mul(30) >= normal * u64::from(self.ceiling) {
-                self.ceiling
-            } else {
-                office
-            };
+            self.fps = self.ceiling;
             self.candidate = None;
             return;
         }
@@ -200,18 +129,55 @@ impl Adaptation {
             self.candidate = None;
             return;
         };
-        let (scale, fps) = self.motion_target(native, view, u64::from(rate));
+        // Existing desktop evidence gives the minimum sustainable 30 Hz rate
+        // per megapixel. Don't extrapolate upward because a large key arrived.
+        let full = normal * u64::from(self.ceiling) / 30;
+        let rate = u64::from(rate);
+        let text = u64::from(TEXT_SCALE);
+        let scale = if rate < full
+            || (self.scale < FULL_PERMILLE && rate * text * text < full * 1_000_000)
+        {
+            TEXT_SCALE
+        } else {
+            FULL_PERMILLE
+        };
+        // Size can also be constrained by the viewer window. Charging for
+        // invisible pixels would unnecessarily reduce the refresh rate.
+        let size = scale::encode_size(native, scale, view);
+        // Keep the motion cadence before reducing it. Estimate the same cost
+        // for the actual viewer-constrained size on every route. Do not pay
+        // for a resize that would produce the same pixels.
+        let (scale, scaled) =
+            if scale == TEXT_SCALE && rate * 30 < floor(size) * u64::from(self.ceiling) {
+                let smaller = scale::encode_size(native, scale::START_PERMILLE, view);
+                if smaller != size && floor(smaller) < floor(size) {
+                    (scale::START_PERMILLE, floor(smaller))
+                } else {
+                    (scale, floor(size))
+                }
+            } else {
+                (scale, floor(size))
+            };
+        let sustainable = rate.saturating_mul(30) / scaled.max(1);
+        let fps = if sustainable >= u64::from(self.ceiling) {
+            self.ceiling
+        } else {
+            self.policy
+                .fps_steps
+                .iter()
+                .copied()
+                .filter(|&f| f > 0 && u64::from(f) <= sustainable)
+                .max()
+                .unwrap_or_else(|| self.policy.min_fps())
+                .clamp(1, self.ceiling)
+        };
         if (scale, fps) == (self.scale, self.fps) {
             self.candidate = None;
             return;
         }
-        // If the size remains affordable while the spare refresh budget
-        // oscillates, admit it at the cadence sustained across the whole
-        // interval. Extra refresh then has to earn its own stable interval.
-        let (since, fps) = match self.candidate {
-            Some((at, s, f)) if s == scale && scale != self.scale => (at, f.min(fps)),
-            Some((at, s, f)) if (s, f) == (scale, fps) => (at, fps),
-            _ => (now, fps),
+        let since = match self.candidate {
+            Some((at, s, f)) if (s, f) == (scale, fps) => at,
+            _ => now,
         };
         self.candidate = Some((since, scale, fps));
         // Falling capacity affects the codec immediately through SetRates.
@@ -257,13 +223,7 @@ impl Desktop {
     #[must_use]
     pub fn new(fps: u32, max_bps: u64, policy: ContentPolicy) -> (Self, Encoder) {
         let shared = Arc::new(Mutex::new(Feedback::default()));
-        let adaptation = Adaptation::new(
-            fps,
-            ContentPolicy {
-                start_bps: policy.start_bps.min(max_bps).min(policy.max_bps),
-                ..policy
-            },
-        );
+        let adaptation = Adaptation::new(fps, policy);
         let encoder = Encoder::new(
             adaptation.ceiling,
             max_bps.min(policy.max_bps),
