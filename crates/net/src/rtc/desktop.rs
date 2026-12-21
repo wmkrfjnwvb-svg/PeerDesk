@@ -66,6 +66,13 @@ struct MotionPicture {
     generation: u64,
     size: (u16, u16),
     bytes: u32,
+    synchronous_software: bool,
+}
+
+struct MotionCheck {
+    now: Time,
+    source: u64,
+    changed: bool,
 }
 
 impl SparseMotion {
@@ -80,13 +87,17 @@ impl SparseMotion {
 
     fn fits(
         &self,
-        now: Time,
-        source: u64,
+        check: MotionCheck,
         generation: u64,
         size: (u16, u16),
         rate: Option<u32>,
         fps: u32,
     ) -> bool {
+        let MotionCheck {
+            now,
+            source,
+            changed,
+        } = check;
         let Some(bps) = rate.filter(|r| *r > 0 && (1..=MAX_FPS).contains(&fps)) else {
             return false;
         };
@@ -128,23 +139,39 @@ impl SparseMotion {
             // history on a rate cut. This does not estimate the pacer queue.
             burst_fits &= demand <= rate * (n + 1);
         }
-        // Two typing intervals can straddle the quiet-window boundary by a
-        // source tick. Only for a new change with one fresh P picture, check
-        // its immediate predecessor. Both must fit *individually* at today's
-        // rate. Never import its bytes or slot into a dense motion window.
+        // Reprice the two most recent sparse changes. Keep the original
+        // boundary (one tick of sampling jitter), but never expand a dense
+        // window or charge time spent retrying the same pending capture.
         let sparse_limit = hz.min(30) * STILL_US;
-        if n == 1 && current == 1 && latest_fits && (n + 1 + current) * SECOND < sparse_limit {
+        if (1..=2).contains(&n) && current == 1 && 3 * SECOND < sparse_limit {
             let mut history = self.pictures.iter().rev();
             let (Some(last), Some(prev)) = (history.next(), history.next()) else {
                 return false;
             };
-            return now.since(prev.at) < STILL_US + SECOND.div_ceil(hz)
-                && prev.at < last.at
-                && last.at.since(prev.at) < STILL_US
-                && prev.generation == generation
-                && prev.size == size
-                && prev.source.checked_add(1) == Some(last.source)
-                && u64::from(prev.bytes) * 8 * hz <= rate;
+            if now.since(prev.at) >= STILL_US + SECOND.div_ceil(hz)
+                || prev.at >= last.at
+                || last.at.since(prev.at) >= STILL_US
+                || prev.generation != generation
+                || prev.size != size
+                || prev.source.checked_add(1) != Some(last.source)
+            {
+                return false;
+            }
+            // Charge each AU only for the interval *after* it was offered,
+            // capped at two nominal slots. No pooling, queue or delivery
+            // assumption. Delayed codec output has no usable time anchor.
+            let fits_interval = |p: &MotionPicture, until: Time| {
+                let bits = u64::from(p.bytes) * 8;
+                p.synchronous_software
+                    && bits * hz <= 2 * rate
+                    && bits * SECOND <= rate * until.since(p.at)
+            };
+            if changed && fits_interval(prev, last.at) && fits_interval(last, now) {
+                return true;
+            }
+            if n == 1 {
+                return latest_fits && u64::from(prev.bytes) * 8 * hz <= rate;
+            }
         }
         if n < 2 || demand > rate * n {
             return false;
@@ -498,8 +525,11 @@ impl Desktop {
                 && self.refresh_id <= fb.completed_refresh
                 && (same_picture
                     || fb.sparse.fits(
-                        now,
-                        self.source,
+                        MotionCheck {
+                            now,
+                            source: self.source,
+                            changed,
+                        },
                         generation,
                         scale::even_size(native),
                         fb.rate,
@@ -822,6 +852,7 @@ impl peerdesk_rtc::Encoder for Encoder {
                     generation,
                     size,
                     bytes: handoff.bytes,
+                    synchronous_software: frame.timing.is_some() && !frame.hardware,
                 });
             }
             _ => fb.sparse.pictures.clear(),

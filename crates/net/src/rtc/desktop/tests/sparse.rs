@@ -1,6 +1,14 @@
 use super::*;
 
 const SIZE: (u16, u16) = (2240, 1400);
+fn change(now: Time, source: u64) -> MotionCheck {
+    MotionCheck {
+        now,
+        source,
+        changed: true,
+    }
+}
+
 fn delta(ms: u64, source: u64, bytes: u32) -> MotionPicture {
     MotionPicture {
         at: Time(ms * 1000),
@@ -8,6 +16,7 @@ fn delta(ms: u64, source: u64, bytes: u32) -> MotionPicture {
         generation: 1,
         size: SIZE,
         bytes,
+        synchronous_software: true,
     }
 }
 
@@ -17,14 +26,20 @@ fn typing_can_preserve_native_until_busy_or_budget_limited() {
     for (i, b) in [5111, 136, 201, 168, 657].into_iter().enumerate() {
         m.observe(delta(i as u64 * 50, i as u64 + 1, b));
     }
-    assert!(m.fits(Time(250_000), 6, 1, SIZE, Some(1_142_500), 60));
-    assert!(!m.fits(Time(250_000), 7, 1, SIZE, Some(1_142_500), 60));
-    assert!(!m.fits(Time(250_000), 6, 2, SIZE, Some(1_142_500), 60));
-    assert!(!m.fits(Time(250_000), 6, 1, (1280, 720), Some(1_142_500), 60));
-    assert!(!m.fits(Time(250_000), 6, 1, SIZE, None, 60));
-    assert!(!m.fits(Time(450_000), 6, 1, SIZE, Some(1_142_500), 60));
+    assert!(m.fits(change(Time(250_000), 6), 1, SIZE, Some(1_142_500), 60));
+    assert!(!m.fits(change(Time(250_000), 7), 1, SIZE, Some(1_142_500), 60));
+    assert!(!m.fits(change(Time(250_000), 6), 2, SIZE, Some(1_142_500), 60));
+    assert!(!m.fits(
+        change(Time(250_000), 6),
+        1,
+        (1280, 720),
+        Some(1_142_500),
+        60
+    ));
+    assert!(!m.fits(change(Time(250_000), 6), 1, SIZE, None, 60));
+    assert!(!m.fits(change(Time(450_000), 6), 1, SIZE, Some(1_142_500), 60));
     m.observe(delta(250, 6, 17000));
-    assert!(!m.fits(Time(270_000), 7, 1, SIZE, Some(1_142_500), 60));
+    assert!(!m.fits(change(Time(270_000), 7), 1, SIZE, Some(1_142_500), 60));
 }
 
 #[test]
@@ -38,7 +53,7 @@ fn skipped_captures_and_costly_continuous_changes_revoke_native() {
         }
         // Same accepted source. With a missing delta the five remaining
         // samples pass the density gate; only continuity can reject them.
-        assert!(!m.fits(Time(140_000), 6, 1, SIZE, Some(1_142_500), 60));
+        assert!(!m.fits(change(Time(140_000), 6), 1, SIZE, Some(1_142_500), 60));
     }
 }
 
@@ -64,8 +79,8 @@ fn current_picture_counts_for_thirty_hz_and_the_last_sparse_burst_must_fit() {
             ..delta(0, i, 1500)
         });
     }
-    assert!(m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 60));
-    assert!(!m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 30));
+    assert!(m.fits(change(Time(200_000), 6), 1, SIZE, Some(1_142_500), 60));
+    assert!(!m.fits(change(Time(200_000), 6), 1, SIZE, Some(1_142_500), 30));
     // At 260 ms there are five deltas in the window. Both series
     // fit on average, only the final picture exceeds a single slot.
     for bytes in [100, 9_500] {
@@ -75,7 +90,7 @@ fn current_picture_counts_for_thirty_hz_and_the_last_sparse_burst_must_fit() {
         }
         window.observe(delta(200, 6, bytes));
         assert_eq!(
-            window.fits(Time(260_000), 6, 1, SIZE, Some(1_142_500), 60),
+            window.fits(change(Time(260_000), 6), 1, SIZE, Some(1_142_500), 60),
             bytes == 100
         );
     }
@@ -124,15 +139,15 @@ fn dense_small_deltas_preserve_native_when_the_full_window_fits() {
             ..delta(0, i as u64 + 1, bytes)
         });
     }
-    let fits = |bps| m.fits(Time(199_999), 13, 1, SIZE, Some(bps), 60);
+    let fits = |bps| m.fits(change(Time(199_999), 13), 1, SIZE, Some(bps), 60);
     let at_budget = sizes.iter().sum::<u32>() * 8 * 60 / 12;
     assert!(fits(1_489_000));
     assert!(fits(at_budget));
     assert!(!fits(at_budget - 1));
-    assert!(!m.fits(Time(199_999), 14, 1, SIZE, Some(1_489_000), 60));
-    assert!(!m.fits(Time(199_999), 13, 1, SIZE, Some(1_489_000), 30));
+    assert!(!m.fits(change(Time(199_999), 14), 1, SIZE, Some(1_489_000), 60));
+    assert!(!m.fits(change(Time(199_999), 13), 1, SIZE, Some(1_489_000), 30));
     m.observe(delta(199, 13, 100));
-    assert!(!m.fits(Time(199_999), 13, 1, SIZE, Some(1_489_000), 60));
+    assert!(!m.fits(change(Time(199_999), 13), 1, SIZE, Some(1_489_000), 60));
 }
 
 #[test]
@@ -143,7 +158,13 @@ fn dense_motion_can_borrow_one_slot_only_when_the_window_has_paid_for_it() {
         for (i, bytes) in sizes.iter().enumerate() {
             m.observe(delta(16 * i as u64, i as u64 + 1, *bytes));
         }
-        m.fits(Time(100_000), sizes.len() as u64, 1, SIZE, Some(bps), 60)
+        m.fits(
+            change(Time(100_000), sizes.len() as u64),
+            1,
+            SIZE,
+            Some(bps),
+            60,
+        )
     };
     assert!(fits(&[800, 800, 800, 800, 800, 2000], 480_000));
     assert!(!fits(&[800, 800, 800, 800, 800, 2000], 479_999));
@@ -160,7 +181,7 @@ fn two_typing_intervals_can_cross_the_window_by_less_than_one_tick() {
     let mut m = SparseMotion::default();
     m.observe(delta(0, 1, 1000));
     m.observe(delta(104, 2, 1000));
-    let fits = |us, source, rate, fps| m.fits(Time(us), source, 1, SIZE, rate, fps);
+    let fits = |us, source, rate, fps| m.fits(change(Time(us), source), 1, SIZE, rate, fps);
     for us in [199_999, 200_000, 202_083, 233_333] {
         assert!(fits(us, 3, Some(240_000), 30), "{us}");
     }
@@ -168,7 +189,7 @@ fn two_typing_intervals_can_cross_the_window_by_less_than_one_tick() {
     assert!(!fits(216_667, 3, Some(480_000), 60));
     assert!(!fits(202_083, 2, Some(240_000), 30));
     assert!(!fits(202_083, 4, Some(240_000), 30));
-    assert!(!fits(202_083, 3, Some(239_999), 30));
+    assert!(!fits(202_083, 3, Some(119_999), 30));
     assert!(!fits(202_083, 3, None, 30));
     assert!(!fits(202_083, 3, Some(240_000), 0));
     for hz in [5, 8, 10, 15, 20, 30, 60] {
@@ -177,18 +198,18 @@ fn two_typing_intervals_can_cross_the_window_by_less_than_one_tick() {
 }
 
 #[test]
-fn a_boundary_pair_never_borrows_or_bridges_a_discontinuity() {
+fn a_boundary_pair_never_pools_slots_or_bridges_a_discontinuity() {
     let fits = |prev: MotionPicture, latest: MotionPicture| {
         let mut m = SparseMotion::default();
         m.observe(prev);
         m.observe(latest);
-        m.fits(Time(202_083), 3, 1, SIZE, Some(240_000), 30)
+        m.fits(change(Time(202_083), 3), 1, SIZE, Some(240_000), 30)
     };
     let older = || delta(0, 1, 100);
     let latest = || delta(104, 2, 100);
     assert!(fits(older(), latest()));
-    assert!(!fits(delta(0, 1, 1001), latest()));
-    assert!(!fits(older(), delta(104, 2, 1001)));
+    assert!(!fits(delta(0, 1, 2001), latest()));
+    assert!(!fits(older(), delta(104, 2, 2001)));
     assert!(!fits(older(), delta(200, 2, 100)));
     assert!(!fits(delta(0, 0, 100), latest()));
     assert!(!fits(
@@ -207,7 +228,7 @@ fn a_boundary_pair_never_borrows_or_bridges_a_discontinuity() {
     ));
     let mut single = SparseMotion::default();
     single.observe(latest());
-    assert!(!single.fits(Time(202_083), 3, 1, SIZE, Some(240_000), 30));
+    assert!(!single.fits(change(Time(202_083), 3), 1, SIZE, Some(240_000), 30));
 }
 
 #[test]
@@ -219,8 +240,9 @@ fn sparse_typing_preserves_resolution_but_expensive_content_revokes_it() {
         (0, 1, 0),
         (100, 2, 539),
         (204, 3, 512),
-        (302, 4, 3000),
-        (402, 5, 0),
+        (302, 4, 3736),
+        (402, 5, 5000),
+        (502, 6, 0),
     ] {
         let sample = d
             .offer(
@@ -235,7 +257,7 @@ fn sparse_typing_preserves_resolution_but_expensive_content_revokes_it() {
             .unwrap();
         assert_eq!(
             sample.scale_permille,
-            if seq == 5 { TEXT_SCALE } else { FULL_PERMILLE }
+            if seq == 6 { TEXT_SCALE } else { FULL_PERMILLE }
         );
         acknowledge(&d, &sample);
         let mut fb = feedback(&d.feedback);
@@ -247,4 +269,36 @@ fn sparse_typing_preserves_resolution_but_expensive_content_revokes_it() {
             });
         }
     }
+}
+
+#[test]
+fn elapsed_sparse_cost_is_bounded_by_each_following_interval() {
+    let fits = |a: u32, b: u32, last: u64, now: u64, sync: bool, changed: bool| {
+        let mut m = SparseMotion::default();
+        m.observe(delta(0, 1, a));
+        m.observe(MotionPicture {
+            synchronous_software: sync,
+            ..delta(last, 2, b)
+        });
+        m.fits(
+            MotionCheck {
+                now: Time(now),
+                source: 3,
+                changed,
+            },
+            1,
+            SIZE,
+            Some(240_000),
+            30,
+        )
+    };
+    // A nominal slot buys 1000 B. 50 ms buys exactly 1500 B.
+    assert!(fits(1500, 1500, 50, 100_000, true, true));
+    assert!(!fits(1500, 1500, 50, 99_999, true, true));
+    assert!(!fits(1501, 1500, 50, 170_000, true, true));
+    assert!(!fits(100, 1500, 120, 125_000, true, true));
+    assert!(fits(2000, 2000, 100, 202_083, true, true));
+    assert!(!fits(2001, 2000, 100, 202_083, true, true));
+    assert!(!fits(2000, 2000, 100, 202_083, false, true));
+    assert!(!fits(2000, 2000, 100, 202_083, true, false));
 }
