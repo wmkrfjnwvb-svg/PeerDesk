@@ -4,6 +4,8 @@
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "modules/congestion_controller/goog_cc/loss_based_bwe_v2.h"
+#include "modules/congestion_controller/goog_cc/trendline_estimator.h"
+#include "test/create_test_field_trials.h"
 #include "test/gtest.h"
 
 namespace webrtc {
@@ -15,6 +17,16 @@ constexpr auto kBound = DataRate::KilobitsPerSec(800);
 constexpr auto kLow = TimeDelta::Millis(100);
 constexpr auto kHigh = TimeDelta::Millis(150);
 constexpr auto kStart = Timestamp::Millis(2000);
+
+TEST(DesktopPaddingRttTest, PinnedTrendlineParserHonorsTenSamples) {
+  const TrendlineEstimatorSettings stock{CreateTestFieldTrials()};
+  const TrendlineEstimatorSettings shorter(CreateTestFieldTrials(
+      "WebRTC-Bwe-TrendlineEstimatorSettings/window_size:10/"));
+  EXPECT_EQ(stock.window_size, 20u);
+  EXPECT_EQ(shorter.window_size, 10u);
+  EXPECT_EQ(shorter.enable_sort, stock.enable_sort);
+  EXPECT_EQ(shorter.enable_cap, stock.enable_cap);
+}
 
 TEST(DesktopPaddingRttTest, OnlyExtraRecoveryPaddingChanges) {
   DesktopPaddingRtt rtt;

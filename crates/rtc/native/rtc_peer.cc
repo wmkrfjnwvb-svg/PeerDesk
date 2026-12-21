@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -174,6 +175,14 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (!viewer_ && key == "PeerDesk-MediaSsrcSenderReport")
       return "Enabled";
+    // M159 measures groups of packets, not milliseconds. Shorten only
+    // the sender's delay regression, leaving ACK throughput and loss intact.
+    if (!viewer_ && key == "WebRTC-Bwe-TrendlineEstimatorSettings") {
+#if defined(PEERDESK_SIMULATION)
+      std::fprintf(stderr, "sim_trendline_lookup window_size=10\n");
+#endif
+      return "window_size:10";
+    }
     if (!viewer_ && key == "PeerDesk-PaddingRtt")
       return "Enabled";
 #if defined(PEERDESK_SIMULATION)

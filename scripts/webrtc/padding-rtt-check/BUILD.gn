@@ -12,6 +12,7 @@ rtc_executable("padding_rtt_checks") {
     "//api/units:data_size",
     "//api/units:time_delta",
     "//api/units:timestamp",
+    "//modules/congestion_controller/goog_cc:estimators",
     "//modules/congestion_controller/goog_cc:loss_based_bwe_v2",
     "//modules/congestion_controller/goog_cc:goog_cc",
     "//modules/rtp_rtcp:rtp_rtcp_format",
