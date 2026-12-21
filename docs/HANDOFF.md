@@ -4,7 +4,9 @@
 
 **尚未通过验收。** 新桌面产品首个源码节点为 `27784dd0d9cfb4b6cbd6958d320c15ff5aae4f56`，从 `refactor/office30-control` 的 `a96e048cc40df116fff6169a3b83eb5e5d4b522c` 分出，画质参照 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。产品首版已做多方静态复审，随后才接仿真。历史 0/258 是旧版 R2 的结果。新版本首批实测微软、4G 和 5G 均失败，全量验收尚未完成。沿用已有 v1 原始日志，严禁挪用旧引擎结果或用缺项抵消失败。
 
-**最新已测版本** 为 `8ccd2a3038ee45ce6e55ceb09c90a7dd506deba8`。Linux 仿真和产品 SDK 均已构建。全量清单 48,186 项另有 923 条独立要求。[首批结果和压缩日志](../benchmarks/office/webrtc-8ccd2a3/README.md)已核验 24 场，均未通过。先查静止补清挤占滚动、降速后反馈滞后、局域网切换超时，保留原始失败和各显示相位。不要用回放平均帧率代替输入可见性。
+[延迟、帧率、码率对照](../benchmarks/office/webrtc-8ccd2a3/FLOW.md)包含每版各 24 场及额外 14 场复现。试验 `1d7ef12` 在 4G 滚动有收益，微软出现回退，留在独立分支。先解决持续运动开编不足和同槽覆盖，检查输入可见率及 P99，暂不调画质。
+
+**产品已测版本** 为 `8ccd2a3038ee45ce6e55ceb09c90a7dd506deba8`。Linux 仿真和产品 SDK 均已构建。全量清单 48,186 项另有 923 条独立要求。[首批结果和压缩日志](../benchmarks/office/webrtc-8ccd2a3/README.md)已核验 24 场，均未通过。先查静止补清挤占滚动、降速后反馈滞后、局域网切换超时，保留原始失败和各显示相位。不要用回放平均帧率代替输入可见性。
 
 入口为[计划和验收口径](webrtc/PLAN.md)、[上游范围矩阵](webrtc/network-matrix.tsv)、[版本升级](webrtc/UPGRADE.md)、[仿真与归档](webrtc/SIMULATION.md)与[构建锁](../crates/rtc/WEBRTC.lock)。三端使用同一 WebRTC M159 Stable 提交 e4a7ca72，控制与输入用 QUIC，视频由原生 WebRTC 调度，继续使用 H.264 和自建中继。服务与桌面双端成套升级。优先真实交互、显示节奏和可读性，保留原始严格门槛单列。正式 SDK 和仿真 SDK 隔离，混用必须报错。
 
