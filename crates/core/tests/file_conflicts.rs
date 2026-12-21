@@ -916,6 +916,7 @@ fn every_failure_explains_cause_and_fix() {
         Error::TrailingBytes(1),
         Error::BadMagic(1),
         Error::UnsupportedVersion(1),
+        Error::LegacyRelayGrant,
         Error::UnknownChannel(1),
         Error::UnknownMessage(1),
         Error::UnknownSuite(1),

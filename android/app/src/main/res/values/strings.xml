@@ -89,6 +89,8 @@
     <string name="reason_host_permission_fix">Ask them to grant the permissions in PeerDesk or unlock the screen, then try again.</string>
     <string name="reason_version_cause">The two PeerDesk versions are not compatible.</string>
     <string name="reason_version_fix">Update PeerDesk on both devices to the latest version.</string>
+    <string name="reason_legacy_relay_grant_cause">The server used an outdated relay authorization format.</string>
+    <string name="reason_legacy_relay_grant_fix">Ask the administrator to update the signaling and relay services, or select an updated server in settings.</string>
     <string name="reason_identity_mismatch_cause">The other device\'s identity does not match the one on record: it may be the wrong device, or someone may be impersonating it.</string>
     <string name="reason_identity_mismatch_fix">Do not continue. Check the device code or fingerprint with them.</string>
     <string name="reason_peer_closed_cause">The other side ended the session.</string>

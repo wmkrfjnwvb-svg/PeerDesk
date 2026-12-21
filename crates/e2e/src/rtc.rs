@@ -441,7 +441,9 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
     } = event_list(s, mode);
     let end = duration + 2 * SECOND;
     let mut scene = Scene::new(s, mode, 1)?;
-    let (mut desktop, encoder) = Desktop::new(s.fps, s.max_bps, s.policy.clone());
+    let mut policy = s.policy.clone();
+    policy.start_bps = s.start_bps;
+    let (mut desktop, encoder) = Desktop::new(s.fps, s.max_bps, policy);
     let mut connection = Connection::open(s, out, relay, ipv6, Codec::Send(Box::new(encoder)))?;
     let base = connection.establish(s, &mut desktop)?;
     let r = connection.fabric.initial_rtt_us()?;

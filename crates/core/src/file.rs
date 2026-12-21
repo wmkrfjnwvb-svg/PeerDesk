@@ -71,6 +71,7 @@ pub fn fit_reason(reason: &str, limit: usize) -> String {
 #[must_use]
 pub fn explain(e: &Error) -> String {
     match e {
+        Error::LegacyRelayGrant => e.to_string(),
         Error::UnsafePath(path) => format!(
             "对方给出的文件路径不安全（含 ..、绝对路径、反斜杠或控制字符）：{path}。传输已中止，没有写入任何文件。请把两边的 PeerDesk 都升级到最新版再试。"
         ),

@@ -516,7 +516,7 @@ fn put_grant(w: &mut Writer, grant: Option<&RelayGrant>) {
 fn get_grant(r: &mut Reader<'_>) -> Result<Option<RelayGrant>, Error> {
     match r.u8()? {
         0 => Ok(None),
-        kind @ (2 | 3) => {
+        kind @ 1..=3 => {
             let addr = get_addr(r)?;
             let mut session = [0u8; 16];
             session.copy_from_slice(r.take(16)?);
@@ -526,6 +526,11 @@ fn get_grant(r: &mut Reader<'_>) -> Result<Option<RelayGrant>, Error> {
             }
             let mut ticket = [0u8; TICKET_LEN];
             ticket.copy_from_slice(r.take(TICKET_LEN)?);
+            // 旧格式的单张票据也有地址、方向和固定长度。先排除截断或损坏，
+            // 再报告旧格式，绝不把它当作独立的控制授权交给调用方。
+            if kind == 1 {
+                return Err(Error::LegacyRelayGrant);
+            }
             let media = if kind == 3 {
                 Some(get_media(r, session, &ticket)?)
             } else {
@@ -1436,6 +1441,23 @@ mod tests {
         let mut unsupported = incoming.encode();
         unsupported[33] = 1;
         assert!(SignalMsg::decode(&unsupported).is_err());
+        // 还原真正的旧式单票消息，不携带上面的媒体票据。
+        let mut legacy = SignalMsg::RelayIncoming {
+            peer: id,
+            relay: RelayGrant {
+                media: None,
+                ..host
+            },
+        }
+        .encode();
+        assert_eq!(legacy[33], 2);
+        legacy[33] = 1;
+        assert_eq!(SignalMsg::decode(&legacy), Err(Error::LegacyRelayGrant));
+        legacy.pop();
+        assert!(matches!(
+            SignalMsg::decode(&legacy),
+            Err(Error::Truncated { .. })
+        ));
         let mut data = incoming.encode();
         data.pop();
         assert!(SignalMsg::decode(&data).is_err());
@@ -1688,6 +1710,16 @@ mod tests {
         .encode();
         // 方向后面是票据（65 字节）和说明的长度（2 字节）
         let side = bad_side.len() - 3 - TICKET_LEN;
+        // 普通寻址的备用中继授权也可能来自旧服务器。
+        let mut legacy = bad_side.clone();
+        assert_eq!(legacy[flag], 2);
+        legacy[flag] = 1;
+        assert_eq!(SignalMsg::decode(&legacy), Err(Error::LegacyRelayGrant));
+        legacy[side] = 2;
+        assert_eq!(
+            SignalMsg::decode(&legacy),
+            Err(Error::Inconsistent("中继方向只能是 0 或 1"))
+        );
         bad_side[side] = 2;
         assert_eq!(
             SignalMsg::decode(&bad_side),

@@ -19,6 +19,7 @@ enum class Reason(val code: String, val cause: Int, val fix: Int, val actions: L
     Declined("declined", R.string.reason_declined_cause, R.string.reason_declined_fix, listOf(ReasonAction.Retry)),
     HostPermission("host_permission", R.string.reason_host_permission_cause, R.string.reason_host_permission_fix, listOf(ReasonAction.Retry)),
     Version("version", R.string.reason_version_cause, R.string.reason_version_fix, listOf()),
+    LegacyRelayGrant("legacy_relay_grant", R.string.reason_legacy_relay_grant_cause, R.string.reason_legacy_relay_grant_fix, listOf(ReasonAction.ServerSettings, ReasonAction.Diagnostics)),
     IdentityMismatch("identity_mismatch", R.string.reason_identity_mismatch_cause, R.string.reason_identity_mismatch_fix, listOf(ReasonAction.Diagnostics)),
     PeerClosed("peer_closed", R.string.reason_peer_closed_cause, R.string.reason_peer_closed_fix, listOf(ReasonAction.Retry)),
     PeerQuit("peer_quit", R.string.reason_peer_quit_cause, R.string.reason_peer_quit_fix, listOf(ReasonAction.Retry)),

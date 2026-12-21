@@ -1,0 +1,33 @@
+--- a/modules/congestion_controller/goog_cc/probe_controller.h
++++ b/modules/congestion_controller/goog_cc/probe_controller.h
+@@ -203,0 +204,3 @@
++  // PeerDesk permits one early ALR request per controller, never per route.
++  bool startup_alr_allowed_;
++  Timestamp startup_alr_deadline_ = Timestamp::MinusInfinity();
+--- a/modules/congestion_controller/goog_cc/probe_controller.cc
++++ b/modules/congestion_controller/goog_cc/probe_controller.cc
+@@ -171,0 +172 @@
++      startup_alr_allowed_(key_value_config->IsEnabled("PeerDesk-StartupAlr")),
+@@ -273,0 +275,2 @@
++  if (!network_available_ && startup_alr_deadline_.IsFinite())
++    startup_alr_allowed_ = false;
+@@ -304,0 +308,2 @@
++  if (startup_alr_allowed_)
++    startup_alr_deadline_ = at_time + TimeDelta::Seconds(5);
+@@ -425,0 +431,2 @@
++  if (startup_alr_deadline_.IsFinite())
++    startup_alr_allowed_ = false;
+@@ -512,0 +520 @@
++    startup_alr_allowed_ = false;
+@@ -516,0 +525,11 @@
++  // GoogCC only supplies ALR here after transport feedback. Give ordinary
++  // probing priority and leave delivery and expiry to the native pacer.
++  if (startup_alr_allowed_ && at_time < startup_alr_deadline_ &&
++      network_available_ && enable_periodic_alr_probing_ && alr_start_time_ &&
++      at_time >= time_last_probing_initiated_ + TimeDelta::Millis(1250) &&
++      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited &&
++      estimated_bitrate_ >= start_bitrate_ && estimated_bitrate_ < max_bitrate_ &&
++      estimated_bitrate_ < DataRate::KilobitsPerSec(3000)) {
++    startup_alr_allowed_ = false;
++    return InitiateProbing(at_time, std::array{estimated_bitrate_ * 2}, false);
++  }

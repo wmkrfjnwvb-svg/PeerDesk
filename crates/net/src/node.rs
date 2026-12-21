@@ -620,6 +620,12 @@ pub struct Link {
     pub(crate) relay: Option<RelayGrant>,
     #[cfg(any(feature = "webrtc", test))]
     pub(crate) stun: Option<SocketAddr>,
+    /// 普通牵线时服务端也给过独立媒体票据。直连不保留备用票据本身。
+    #[cfg(any(feature = "webrtc", test))]
+    pub(crate) media_relay_offered: bool,
+    /// 仅供首次直连等待策略使用。实际切路仍须由控制端确认并重新申请授权。
+    #[cfg(feature = "webrtc")]
+    pub(crate) media_fallback_available: bool,
     /// 每个通道各自的序号：接收端按通道统计丢包，不同通道的包不能共用一个序号。
     seq: [AtomicU32; 7],
     started: Instant,
@@ -679,6 +685,10 @@ impl Link {
             relay: None,
             #[cfg(any(feature = "webrtc", test))]
             stun: None,
+            #[cfg(any(feature = "webrtc", test))]
+            media_relay_offered: false,
+            #[cfg(feature = "webrtc")]
+            media_fallback_available: false,
             seq: Default::default(),
             started: Instant::now(),
             #[cfg(feature = "webrtc")]
@@ -720,8 +730,14 @@ impl Link {
     }
 
     #[cfg(any(feature = "webrtc", test))]
-    pub(crate) fn with_stun(mut self, server: Option<SocketAddr>) -> Self {
+    pub(crate) fn with_direct_candidates(
+        mut self,
+        server: Option<SocketAddr>,
+        relay: Option<&RelayGrant>,
+    ) -> Self {
         self.stun = server;
+        self.media_relay_offered =
+            relay.is_some_and(|grant| grant.side == 0 && grant.media_grant().is_some());
         self
     }
 

@@ -4,6 +4,7 @@ pub(crate) mod bulk;
 pub mod desktop;
 mod signaling;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,12 +30,17 @@ pub fn quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetE
 }
 
 pub(crate) const MEDIA_LOST: &str = "connection lost：WebRTC 媒体路径失联";
+const DIRECT_STALLED: &str = "首次媒体直连未取得进展";
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
+const PATH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn path_failed(error: &NetError) -> bool {
     matches!(error, NetError::Closed(reason) if reason == MEDIA_LOST)
         || matches!(
             error,
-            NetError::Timeout("媒体路径失联" | "WebRTC 控制端建连" | "WebRTC 被控端建连")
+            NetError::Timeout(
+                DIRECT_STALLED | "媒体路径失联" | "WebRTC 控制端建连" | "WebRTC 被控端建连"
+            )
         )
 }
 
@@ -131,6 +137,62 @@ impl Stats {
     }
 }
 
+/// Only the viewer that can offer a relay may shorten its first direct ICE
+/// attempt. An ICE check need not appear in the transport byte counts, so
+/// require candidates in both directions and several fresh observations.
+#[derive(Default)]
+struct DirectStartup {
+    local: Arc<AtomicU32>,
+    sampled_local: u32,
+    remote: u32,
+    quiet: Option<(Instant, Instant)>,
+    progress: bool,
+    longest_rtt: Duration,
+}
+
+impl DirectStartup {
+    fn for_route(sender: bool, fallback_available: bool, route: &Route) -> Option<Self> {
+        (!sender && fallback_available && matches!(route, Route::Direct { .. })).then(Self::default)
+    }
+
+    fn remote_candidate(&mut self) {
+        self.remote += 1;
+        self.quiet = None;
+    }
+
+    fn stalled(&mut self, now: Instant, rtt: Duration, stats: Option<Stats>) -> bool {
+        self.longest_rtt = self.longest_rtt.max(rtt);
+        let Some(s) = stats else {
+            // Missing transport counters are not measurements of zero traffic.
+            self.quiet = None;
+            return false;
+        };
+        if s.tx_bytes != 0 || s.rx_bytes != 0 || s.rtt_ms.is_some() || s.available_bps.is_some() {
+            // Selected pair or DTLS traffic: give the original deadline even
+            // if the next stats snapshot loses the pair or resets counters.
+            self.progress = true;
+        }
+        let local = self.local.load(Ordering::Acquire);
+        if self.progress || local == 0 || self.remote == 0 {
+            return false;
+        }
+        if self.sampled_local != local
+            || self
+                .quiet
+                .is_some_and(|(_, last)| now.duration_since(last) > 2 * STATS_INTERVAL)
+        {
+            self.sampled_local = local;
+            self.quiet = None;
+        }
+        let (since, last) = self.quiet.get_or_insert((now, now));
+        *last = now;
+        // Allow several ICE retransmissions, longer on slow QUIC paths.
+        // The normal ten-second timeout remains the upper bound.
+        let wait = Duration::from_secs(4).max(self.longest_rtt.saturating_mul(8));
+        now.duration_since(*since) >= wait
+    }
+}
+
 enum Notice {
     Remote(Signal, Vec<u8>),
     Connected(bool),
@@ -209,6 +271,7 @@ struct Connection {
     stats: Stats,
     link: Arc<Link>,
     traffic: bulk::Active,
+    startup: Option<DirectStartup>,
     lost_at: Option<Instant>,
 }
 
@@ -231,8 +294,11 @@ impl Connection {
                 let _ = error_read.try_send(e);
             }
         });
+        let startup =
+            DirectStartup::for_route(sender, link.media_fallback_available, &config.route);
+        let local_candidates = startup.as_ref().map(|s| Arc::clone(&s.local));
         io.spawn(async move {
-            if let Err(e) = signaling::write_loop(send, sender, rx).await {
+            if let Err(e) = signaling::write_loop(send, sender, rx, local_candidates).await {
                 let _ = error_write.try_send(e);
             }
         });
@@ -248,7 +314,7 @@ impl Connection {
             frames,
         });
         let peer = Peer::open(config, codec, callbacks).map_err(|e| NetError::Connect(e.into()))?;
-        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        let mut timer = tokio::time::interval(STATS_INTERVAL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut driver = Self {
             signaling,
@@ -258,6 +324,7 @@ impl Connection {
             stats: Stats::default(),
             link: Arc::clone(link),
             traffic: bulk::Active::register(*link.peer_fingerprint(), sender),
+            startup,
             lost_at: Some(Instant::now()),
         };
         while driver.lost_at.is_some() {
@@ -277,30 +344,51 @@ impl Connection {
             next = self.signaling.inbox.recv() => match next {
                 Some(Notice::Remote(ty, payload)) => {
                     if self.peer.signal(ty, &payload) {
+                        if ty == Signal::Candidate {
+                            if let Some(startup) = &mut self.startup {
+                                startup.remote_candidate();
+                            }
+                        }
                         Ok(false)
                     } else {
                         Err(NetError::Protocol("原生媒体拒绝信令"))
                     }
                 }
-                Some(Notice::Connected(true)) => Ok(self.lost_at.take().is_some()),
+                Some(Notice::Connected(true)) => {
+                    self.startup = None;
+                    Ok(self.lost_at.take().is_some())
+                }
                 Some(Notice::Connected(false)) => {
                     self.lost_at.get_or_insert_with(Instant::now);
                     Ok(false)
                 }
                 Some(Notice::Stats(summary)) => {
-                    if let Some(s) = Stats::parse(&summary, self.stats) {
+                    let parsed = Stats::parse(&summary, self.stats);
+                    if let Some(s) = parsed {
                         self.stats = s;
                         self.link.record_rtc_bytes(s.tx_bytes, s.rx_bytes);
                         self.traffic.update(s.available_bps);
                     }
                     crate::note!(info, target: "peerdesk::stats", "rtc {summary}");
+                    if let Some(startup) = &mut self.startup {
+                        let rtt = self.link.rtt();
+                        if startup.stalled(Instant::now(), rtt, parsed)
+                            && self.signaling.inbox.is_empty()
+                            && self.errors.is_empty()
+                            && !self.link.is_closed()
+                        {
+                            crate::note!(info, "媒体直连未取得进展，候选本地 {} 对端 {}，QUIC 最长往返 {}ms",
+                                startup.sampled_local, startup.remote, startup.longest_rtt.as_millis());
+                            return Err(NetError::Timeout(DIRECT_STALLED));
+                        }
+                    }
                     Ok(false)
                 }
                 Some(Notice::Refresh) => Ok(true),
                 None => Err(NetError::Closed("媒体线程已结束".into())),
             },
             _ = self.next_stats.tick() => {
-                if self.lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                if self.lost_at.is_some_and(|t| t.elapsed() >= PATH_TIMEOUT) {
                     return Err(NetError::Timeout("媒体路径失联"));
                 }
                 self.peer.request_stats();
@@ -365,7 +453,9 @@ pub(crate) async fn start_host(link: &Arc<Link>, opts: &HostOptions) -> Result<H
             .unwrap_or(max_bps)
             .clamp(1, max_bps),
     };
-    let (desktop, encoder) = desktop::Desktop::new(fps, opts.max_bps, opts.policy);
+    let mut policy = opts.policy;
+    policy.start_bps = u64::from(config.start_bps);
+    let (desktop, encoder) = desktop::Desktop::new(fps, opts.max_bps, policy);
     let (session, _) = timeout(
         Duration::from_secs(15),
         Connection::start(link, config, Codec::Send(Box::new(encoder))),
@@ -436,6 +526,100 @@ mod view_only;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_direct_viewer_with_a_relay_alternative_shortens_startup() {
+        let direct = Route::Direct { stun: None };
+        let relay = Route::Relay(Relay {
+            addr: ([127, 0, 0, 1], 3478).into(),
+            session: [1; 16],
+            side: 0,
+            ticket: [0; peerdesk_core::relay::TICKET_LEN],
+        });
+        assert!(DirectStartup::for_route(false, true, &direct).is_some());
+        assert!(DirectStartup::for_route(true, true, &direct).is_none());
+        assert!(DirectStartup::for_route(false, false, &direct).is_none());
+        assert!(DirectStartup::for_route(false, true, &relay).is_none());
+        assert!(path_failed(&NetError::Timeout(DIRECT_STALLED)));
+        assert!(!path_failed(&NetError::Protocol("原生媒体拒绝信令")));
+    }
+
+    #[test]
+    fn wait_for_both_directions_and_restart_after_late_candidates() {
+        let origin = Instant::now();
+        let silent = Stats::parse("path=direct tx_bytes=0 rx_bytes=0", Stats::default());
+        let stalled = |attempt: &mut DirectStartup, seconds| {
+            attempt.stalled(
+                origin + Duration::from_secs(seconds),
+                Duration::from_millis(105),
+                silent,
+            )
+        };
+        for local in [true, false] {
+            let mut one_side = DirectStartup::default();
+            let mut both = DirectStartup::default();
+            both.remote_candidate();
+            both.local.store(1, Ordering::Release);
+            if local {
+                one_side.local.store(1, Ordering::Release);
+            } else {
+                one_side.remote_candidate();
+            }
+            for t in 1..=9 {
+                if t == 5 {
+                    if local {
+                        both.local.store(2, Ordering::Release);
+                    } else {
+                        both.remote_candidate();
+                    }
+                }
+                assert!(!stalled(&mut one_side, t));
+                assert_eq!(stalled(&mut both, t), t == 9);
+            }
+        }
+    }
+
+    #[test]
+    fn initial_direct_wait_preserves_slow_progress_and_unknown_transport() {
+        let origin = Instant::now();
+        let silent = Stats::parse("path=direct tx_bytes=0 rx_bytes=0", Stats::default());
+        for sample in [
+            "path=direct",
+            "tx_bytes=0",
+            "rx_bytes=0",
+            "tx_bytes=1 rx_bytes=0",
+            "tx_bytes=0 rx_bytes=1",
+            "tx_bytes=0 rx_bytes=0 rtt_ms=0",
+            "tx_bytes=0 rx_bytes=0 available_bps=300000",
+        ] {
+            let mut attempt = DirectStartup::default();
+            attempt.remote_candidate();
+            attempt.local.store(1, Ordering::Release);
+            let observation = Stats::parse(sample, Stats::default());
+            for second in 1..=9 {
+                let now = origin + Duration::from_secs(second);
+                let report = if second == 5 { observation } else { silent };
+                assert!(
+                    !attempt.stalled(now, Duration::from_millis(89), report),
+                    "{sample}"
+                );
+            }
+        }
+        let mut attempt = DirectStartup::default();
+        attempt.remote_candidate();
+        attempt.local.store(1, Ordering::Release);
+        for second in 1..=7 {
+            let now = origin + Duration::from_secs(second);
+            let rtt = Duration::from_millis(if second == 2 { 750 } else { 50 });
+            assert_eq!(attempt.stalled(now, rtt, silent), second == 7);
+        }
+        // Two snapshots separated by a blocked stats callback are insufficient.
+        let mut gap = DirectStartup::default();
+        gap.remote_candidate();
+        gap.local.store(1, Ordering::Release);
+        assert!(!gap.stalled(origin, Duration::ZERO, silent));
+        assert!(!gap.stalled(origin + Duration::from_secs(5), Duration::ZERO, silent));
+    }
 
     #[test]
     fn loss_is_measured_in_rtp_intervals() {

@@ -61,6 +61,10 @@ const fn zh(reason: Reason) -> ReasonText {
             "对方电脑现在打不开屏幕或键鼠：可能缺少屏幕录制、辅助功能权限，或者正在锁屏。",
             "请对方在 PeerDesk 里按提示开启权限，或者先解锁屏幕，再重试。",
         ),
+        Reason::LegacyRelayGrant => t(
+            "服务器使用了旧版中继授权格式。",
+            "请联系管理员升级信令和中继服务，或在设置中选择已升级的服务器。",
+        ),
         Reason::Version => t("双方的 PeerDesk 版本不兼容。", "把两边都升级到最新版本。"),
         Reason::IdentityMismatch => t(
             "对方的身份和记录的不一致：可能连错了设备，也可能有人冒充。",
@@ -125,6 +129,10 @@ const fn en(reason: Reason) -> ReasonText {
         Reason::HostPermission => t(
             "The other computer cannot share its screen or keyboard and mouse right now: a permission (screen recording, accessibility) may be missing, or it is locked.",
             "Ask them to grant the permissions in PeerDesk or unlock the screen, then try again.",
+        ),
+        Reason::LegacyRelayGrant => t(
+            "The server used an outdated relay authorization format.",
+            "Ask the administrator to update the signaling and relay services, or select an updated server in settings.",
         ),
         Reason::Version => t(
             "The two PeerDesk versions are not compatible.",

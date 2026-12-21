@@ -159,8 +159,8 @@ class DesktopRepairFactory final : public webrtc::FecControllerFactoryInterface 
 // Keep every other trial, including the simulation environment's test flag.
 class FeedbackTrials final : public webrtc::FieldTrialsView {
  public:
-  FeedbackTrials(const webrtc::FieldTrialsView& base, bool viewer)
-      : base_(base.CreateCopy()), viewer_(viewer) {}
+  FeedbackTrials(const webrtc::FieldTrialsView& base, bool viewer, bool relay)
+      : base_(base.CreateCopy()), viewer_(viewer), relay_(relay) {}
 
   std::string Lookup(absl::string_view key) const override {
     // M159 gates negotiation and repair generation separately.
@@ -176,6 +176,8 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (!viewer_ && key == "PeerDesk-ActiveVideoPadding")
       return "Enabled";
+    if (key == "PeerDesk-StartupAlr")
+      return !viewer_ && !relay_ ? "Enabled" : "Disabled";
     if (viewer_ && key == "PeerDesk-VerifiedDesktopIdle")
       return "Enabled";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
@@ -186,12 +188,13 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
   bool IsTest() const override { return base_->IsTest(); }
 
   std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
-    return std::make_unique<FeedbackTrials>(*base_, viewer_);
+    return std::make_unique<FeedbackTrials>(*base_, viewer_, relay_);
   }
 
  private:
   const std::unique_ptr<webrtc::FieldTrialsView> base_;
   const bool viewer_;
+  const bool relay_;
 };
 
 // No media, addresses, credentials, fingerprints or remote error strings go
@@ -403,8 +406,8 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     if (!deps.env) return Fail("missing_environment");
     // Both peers negotiate RFC 8888. Preserve the injected environment.
     webrtc::EnvironmentFactory environment(*deps.env);
-    environment.Set(
-        std::make_unique<FeedbackTrials>(deps.env->field_trials(), !sender_));
+    environment.Set(std::make_unique<FeedbackTrials>(
+        deps.env->field_trials(), !sender_, config.relay != nullptr));
     deps.env = environment.Create();
     if (sender_) {
       repair_ = std::make_shared<RepairCounters>();

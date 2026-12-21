@@ -580,7 +580,21 @@ pub async fn register_with(
     let task = tokio::spawn(async move {
         // send 留在这里：流的发送端被丢弃会让服务器认为我们下线了。
         let _keep = send;
-        while let Ok(msg) = read_signal(&mut recv).await {
+        let mut warned_legacy = false;
+        loop {
+            let msg = match read_signal(&mut recv).await {
+                Ok(msg) => msg,
+                Err(e @ NetError::Core(peerdesk_core::Error::LegacyRelayGrant)) => {
+                    // read_signal 已读完整条消息。拒绝这次请求，其他请求仍可使用
+                    // 当前登记，避免反复重新登记。仅在客户端记录一次，不输出授权内容。
+                    if !warned_legacy {
+                        crate::note!(warn, "被控端：已拒绝连接请求，{e}");
+                        warned_legacy = true;
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            };
             let incoming = if let SignalMsg::Incoming {
                 peer,
                 addr,
@@ -1251,7 +1265,7 @@ async fn dial_on(
         match link {
             Ok(link) => {
                 #[cfg(any(feature = "webrtc", test))]
-                let link = link.with_stun(stun);
+                let link = link.with_direct_candidates(stun, relay.as_ref());
                 return Ok(Dialed {
                     link,
                     path: Path::Direct,
@@ -1297,7 +1311,7 @@ async fn dial_on(
                     link.rtt().as_secs_f64() * 1000.0
                 );
                 #[cfg(any(feature = "webrtc", test))]
-                let link = link.with_stun(stun);
+                let link = link.with_direct_candidates(stun, relay.as_ref());
                 return Ok(Dialed {
                     link,
                     path: Path::Direct,
@@ -1452,6 +1466,82 @@ async fn birthday(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_relay_requests_are_rejected_without_losing_registration() {
+        use crate::stream::read_kind;
+        use crate::Identity;
+        use peerdesk_core::crypto::Policy;
+
+        let bind = || {
+            let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+            Node::bind(addr, &Identity::generate().unwrap(), &Policy::recommended()).unwrap()
+        };
+        let (signaler, host) = (bind(), bind());
+        let server = Server {
+            addr: signaler.local_addr().unwrap(),
+            pin: Some(*signaler.fingerprint()),
+        };
+        let serve = async {
+            let link = signaler.accept().await.unwrap().unwrap();
+            let (mut send, mut recv) = link.accept_stream().await.unwrap();
+            assert_eq!(read_kind(&mut recv).await.unwrap(), StreamKind::Signal);
+            assert!(matches!(
+                read_signal(&mut recv).await.unwrap(),
+                SignalMsg::Register { .. }
+            ));
+            let registered = SignalMsg::Registered {
+                observed: link.remote_addr(),
+                probe: None,
+                code: 123_456_789,
+            };
+            write_signal(&mut send, &registered).await.unwrap();
+            let mut old = SignalMsg::RelayIncoming {
+                peer: [7; 32],
+                relay: RelayGrant {
+                    addr: server.addr,
+                    session: [1; 16],
+                    side: 1,
+                    ticket: [2; peerdesk_core::relay::TICKET_LEN],
+                    media: None,
+                },
+            }
+            .encode();
+            assert_eq!(old[33], 2);
+            old[33] = 1;
+            let len = u16::try_from(old.len()).unwrap().to_be_bytes();
+            for _ in 0..2 {
+                send.write_all(&len).await.unwrap();
+                send.write_all(&old).await.unwrap();
+            }
+            let next = SignalMsg::Incoming {
+                peer: [8; 32],
+                addr: server.addr,
+                locals: vec![],
+                punch: PunchInfo {
+                    nonce: [3; 16],
+                    me: Nat::Unknown,
+                    peer: Nat::Unknown,
+                },
+                relay: None,
+            };
+            write_signal(&mut send, &next).await.unwrap();
+            (link, send, recv)
+        };
+        let receive = async {
+            let mut registration = register(&host, &server).await.unwrap();
+            let request = registration.incoming.recv().await.unwrap();
+            assert!(matches!(
+                request,
+                Incoming::Peer { peer, relay: None, .. } if peer == [8; 32]
+            ));
+        };
+        let _streams = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, receive)
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn media_uses_only_the_authenticated_relay_and_a_separate_grant() {

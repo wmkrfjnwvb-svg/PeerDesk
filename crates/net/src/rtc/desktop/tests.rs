@@ -2,6 +2,9 @@ use super::*;
 use peerdesk_core::screen::Screen;
 use peerdesk_rtc::{Decoder as _, Encoder as _};
 
+mod office;
+mod refresh;
+
 fn screen() -> Frame {
     Frame::rgb(Screen::new(320, 192, 0x00af_33ff))
 }
@@ -17,8 +20,8 @@ fn offer(d: &mut Desktop, now: u64, seq: u64, inputs: u32) -> Option<Sample> {
 fn acknowledge(d: &Desktop, s: &Sample) {
     let mut fb = feedback(&d.feedback);
     fb.emitted_source = s.source;
-    if s.force_key {
-        fb.last_key = Some(s.offered_at);
+    if let Some(id) = s.refresh_id {
+        fb.completed_refresh = fb.completed_refresh.max(id);
     }
 }
 
@@ -47,7 +50,7 @@ fn absolute_slots_skip_overruns_without_losing_phase() {
 fn latest_source_keeps_first_observed_input_and_retries_until_encoded() {
     let (mut d, _) = session();
     let first = offer(&mut d, 0, 10, 3).unwrap();
-    assert!(first.changed && first.force_key);
+    assert!(first.changed && first.refresh_id.is_some());
     acknowledge(&d, &first);
     assert!(offer(&mut d, 2_000, 11, 4).is_none());
     assert!(offer(&mut d, 9_000, 12, 5).is_none());
@@ -57,14 +60,14 @@ fn latest_source_keeps_first_observed_input_and_retries_until_encoded() {
         (second.source, second.inputs, second.captured_at),
         (3, 5, Time(9_000))
     );
-    assert!(second.changed && !second.force_key);
+    assert!(second.changed && second.refresh_id.is_none());
     let retry = offer(&mut d, 66_667, 12, 7).unwrap();
     assert_eq!((retry.source, retry.inputs), (3, 5));
     acknowledge(&d, &retry);
     assert!(offer(&mut d, 100_000, 12, 8).is_none());
     let still = offer(&mut d, 300_000, 12, 9).unwrap();
     assert_eq!((still.source, still.inputs), (3, 5));
-    assert!(!still.changed && !still.force_key);
+    assert!(!still.changed && still.refresh_id.is_none());
     let resumed = offer(&mut d, 300_001, 14, 10).unwrap();
     assert_eq!((resumed.source, resumed.inputs), (4, 10));
     assert_eq!(d.next_due(), Time(333_335));
@@ -137,7 +140,7 @@ fn refinement_deadline_does_not_block_a_refresh_or_expire_early() {
     feedback(&d.feedback).poll_at = Some(Time(200_000));
     d.refresh();
     let repair = offer(&mut d, 33_334, 1, 0).unwrap();
-    assert!(repair.force_key);
+    assert!(repair.refresh_id.is_some());
     acknowledge(&d, &repair);
     assert!(offer(&mut d, 166_667, 1, 0).is_none());
     assert!(!offer(&mut d, 200_000, 1, 0).unwrap().changed);
@@ -150,13 +153,13 @@ fn unchanged_refresh_and_capture_replacement_have_different_identities() {
     acknowledge(&d, &first);
     d.refresh();
     let repair = offer(&mut d, 33_334, 1, 22).unwrap();
-    assert!(!repair.changed && repair.force_key);
+    assert!(!repair.changed && repair.refresh_id.is_some());
     assert_eq!((repair.source, repair.inputs), (first.source, 21));
     acknowledge(&d, &repair);
     let next = d
         .offer(Time(33_335), screen(), Some(1), 2, None, None, 23)
         .unwrap();
-    assert!(next.changed && next.force_key);
+    assert!(next.changed && next.refresh_id.is_some());
     assert_eq!((next.source, next.inputs), (2, 23));
 }
 
@@ -268,7 +271,7 @@ fn rejected_handoff_does_not_consume_a_frame_id_or_allow_a_delta() {
         .unwrap()
         .unwrap();
     let retry = offer(&mut d, 33_334, 1, 4).unwrap();
-    assert!(retry.changed && retry.force_key);
+    assert!(retry.changed && retry.refresh_id.is_some());
     let repaired = e
         .encode(&retry, 20, 33_334, false, 6_000_000, 30.0, 6_000_000)
         .unwrap()

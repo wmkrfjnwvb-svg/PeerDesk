@@ -19,7 +19,10 @@ pub struct Sample {
     pub fps: u32,
     pub changed: bool,
     pub stale: bool,
-    pub force_key: bool,
+    /// Source refresh outstanding when this sample was queued. A successful
+    /// IDR may have served it by the time Encode runs. Native key requests
+    /// arrive separately on the encoder callback.
+    pub refresh_id: Option<u64>,
 }
 
 impl Sample {

@@ -13,6 +13,8 @@ pub enum Error {
     BadMagic(u8),
     /// 协议版本不支持。
     UnsupportedVersion(u8),
+    /// 旧信令用单张票据同时授权控制和媒体，不能转换为新授权。
+    LegacyRelayGrant,
     /// 未知通道号。
     UnknownChannel(u8),
     /// 未知消息类型。
@@ -69,6 +71,10 @@ impl fmt::Display for Error {
             Error::TrailingBytes(n) => write!(f, "解码后剩余 {n} 个多余字节"),
             Error::BadMagic(b) => write!(f, "包头魔数错误：0x{b:02x}"),
             Error::UnsupportedVersion(v) => write!(f, "不支持的协议版本：{v}"),
+            Error::LegacyRelayGrant => write!(
+                f,
+                "收到旧版中继授权（标志 1），请联系管理员升级 PeerDesk 信令和中继服务"
+            ),
             Error::UnknownChannel(c) => write!(f, "未知通道：{c}"),
             Error::UnknownMessage(m) => write!(f, "未知消息类型：{m}"),
             Error::UnknownSuite(s) => write!(f, "未知加密套件编号：{s}"),
@@ -123,6 +129,7 @@ mod tests {
             Error::UnknownReason(9),
             Error::PayloadTooLarge { len: 2, max: 1 },
             Error::StringTooLong { len: 2, max: 1 },
+            Error::LegacyRelayGrant,
             Error::BadUtf8,
             Error::TooManyItems { len: 2, max: 1 },
             Error::InvalidFragment { index: 2, count: 1 },

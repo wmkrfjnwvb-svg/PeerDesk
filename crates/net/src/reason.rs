@@ -37,6 +37,8 @@ pub enum Reason {
     HostPermission,
     /// 双方的 PeerDesk 版本不兼容。
     Version,
+    /// 信令服务发送旧版中继凭据，须由服务端管理员处理。
+    LegacyRelayGrant,
     /// 对方的身份（证书指纹）和预期的不一致：可能连错了设备，也可能有人冒充。
     IdentityMismatch,
     /// 对方结束了会话。
@@ -114,7 +116,7 @@ const NETWORK_LOST: [&str; 5] = [
 
 impl Reason {
     /// 全部原因（测试、界面文字表逐个核对用）。
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::NoRoute,
         Self::DeviceOffline,
         Self::ServerUnreachable,
@@ -124,6 +126,7 @@ impl Reason {
         Self::Declined,
         Self::HostPermission,
         Self::Version,
+        Self::LegacyRelayGrant,
         Self::IdentityMismatch,
         Self::PeerClosed,
         Self::PeerQuit,
@@ -148,6 +151,7 @@ impl Reason {
             Self::Declined => "declined",
             Self::HostPermission => "host_permission",
             Self::Version => "version",
+            Self::LegacyRelayGrant => "legacy_relay_grant",
             Self::IdentityMismatch => "identity_mismatch",
             Self::PeerClosed => "peer_closed",
             Self::PeerQuit => "peer_quit",
@@ -176,6 +180,7 @@ impl Reason {
             }
             // 服务器连不上：可能是地址填错了
             Self::ServerUnreachable => &[Action::Retry, Action::ServerSettings],
+            Self::LegacyRelayGrant => &[Action::ServerSettings, Action::Diagnostics],
             // 改了密码、对方处理好了、等一会儿，再试
             Self::DeviceOffline
             | Self::WrongPassword
@@ -202,6 +207,7 @@ impl Reason {
             NetError::Unreachable(_) => Self::ServerUnreachable,
             NetError::RelayDeclined(_) => Self::RelayDeclined,
             NetError::PinMismatch { .. } => Self::IdentityMismatch,
+            NetError::Core(peerdesk_core::Error::LegacyRelayGrant) => Self::LegacyRelayGrant,
             NetError::Core(
                 peerdesk_core::Error::UnsupportedVersion(_)
                 | peerdesk_core::Error::NoCommonSuite
@@ -254,6 +260,8 @@ impl Reason {
             Self::Locked
         } else if has(&["其他设备"]) {
             Self::Busy
+        } else if text.starts_with("收到旧版中继授权（标志 1）") {
+            Self::LegacyRelayGrant
         } else if has(&["版本"]) {
             Self::Version
         } else if has(&["权限", "permission", "屏幕", "screen", "键鼠"]) {
@@ -410,6 +418,25 @@ mod tests {
             assert_eq!(Reason::of_text(text), reason, "{text}");
             assert_eq!(Failure::of_text(text).details, text);
         }
+    }
+
+    #[test]
+    fn obsolete_relay_grant_is_not_a_peer_version_or_network_failure() {
+        let e = NetError::Core(peerdesk_core::Error::LegacyRelayGrant);
+        let failure = Failure::of_error(&e);
+        assert_eq!(failure.reason, Reason::LegacyRelayGrant);
+        assert_eq!(Failure::of_text(&failure.details), failure);
+        assert_eq!(
+            failure.reason.actions(),
+            &[Action::ServerSettings, Action::Diagnostics]
+        );
+        assert!(!network_lost(&failure.details));
+        let unknown = NetError::Core(peerdesk_core::Error::Inconsistent("中继凭据标志不合法"));
+        assert_eq!(Reason::of_error(&unknown), Reason::Other);
+        assert_ne!(
+            Reason::of_text(&unknown.to_string()),
+            Reason::LegacyRelayGrant
+        );
     }
 
     #[test]

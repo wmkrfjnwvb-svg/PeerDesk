@@ -455,6 +455,14 @@ const fn reconnect_policy(policy: PathPolicy, relay_chosen: bool) -> PathPolicy 
     }
 }
 
+/// 再次拨号既不能改变用户的中继选择，也不能升级服务器的授权格式。
+fn can_redial(error: &NetError) -> bool {
+    !matches!(
+        error,
+        NetError::RelayDeclined(_) | NetError::Core(peerdesk_core::Error::LegacyRelayGrant)
+    )
+}
+
 /// 用户要换的路径怎么拨：改用中继只走中继（用户自己选的，不用再问），改回直连只走直连。
 const fn switch_policy(to: Route) -> PathPolicy {
     match to {
@@ -505,6 +513,21 @@ async fn switch_on_request(
             }
         }
     }
+}
+
+#[cfg(feature = "webrtc")]
+fn media_fallback_available(
+    first_dial: bool,
+    policy: PathPolicy,
+    relay_rtt_us: Option<u64>,
+    offered: bool,
+    consent: &RelayConsent,
+) -> bool {
+    first_dial
+        && policy == PathPolicy::Auto
+        && relay_rtt_us.is_some()
+        && offered
+        && matches!(consent, RelayConsent::Allow | RelayConsent::Ask(_))
 }
 
 #[cfg(feature = "webrtc")]
@@ -561,6 +584,11 @@ async fn find_direct(
                     dialed.route.label()
                 );
                 return dialed;
+            }
+            Err(e) if !can_redial(&e) => {
+                crate::note!(warn, "控制：停止后台直连尝试（{e}），继续走中继");
+                // 保持当前会话；用户仍可主动换路径或结束访问。
+                return std::future::pending().await;
             }
             Err(e) => crate::note!(info, "控制：试直连没通（{e}），继续走中继"),
         }
@@ -633,6 +661,8 @@ pub async fn drive_with(
     let result = loop {
         let (tx, rx) = mpsc::channel(256);
         *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        #[cfg(feature = "webrtc")]
+        let first_dial = attempt == 0 && upgraded.is_none();
         let outcome = one_session(
             node,
             identity,
@@ -641,6 +671,8 @@ pub async fn drive_with(
             &auth,
             &env,
             rx,
+            #[cfg(feature = "webrtc")]
+            first_dial,
             upgraded.take(),
             &state,
         )
@@ -728,12 +760,7 @@ pub async fn drive_with(
             }
             Ok(Outcome::Lost(why)) => break Err(NetError::Closed(why)),
             // 第一次就连不上：直接报错；重连时连不上：再试，用完次数再报错。
-            // 用户没同意用中继也直接结束：再试只会再问一遍。
-            Err(e)
-                if attempt > 0
-                    && attempt < RECONNECT_TRIES
-                    && !matches!(e, NetError::RelayDeclined(_)) =>
-            {
+            Err(e) if attempt > 0 && attempt < RECONNECT_TRIES && can_redial(&e) => {
                 attempt += 1;
                 env.event(ViewEvent::Reconnecting {
                     attempt,
@@ -784,6 +811,7 @@ async fn one_session(
     auth: &Auth,
     env: &Arc<dyn ViewEnv>,
     input: mpsc::Receiver<InputEvent>,
+    #[cfg(feature = "webrtc")] first_dial: bool,
     upgraded: Option<Box<Dialed>>,
     state: &VisitState,
 ) -> Result<Outcome, NetError> {
@@ -832,11 +860,22 @@ async fn one_session(
             remember_consent(&state.consent, dialed.path);
             let verified = Lookup::Device(*dialed.link.peer_fingerprint());
             #[cfg(feature = "webrtc")]
+            let mut dialed = dialed;
+            #[cfg(feature = "webrtc")]
             if dialed.path == Route::Direct
                 && policy.upgrades()
                 && !relay_chosen
                 && env.purpose().picture()
             {
+                // A measured relay is only a potential alternative. It does
+                // not authorize use or replace the media retry consent step.
+                dialed.link.media_fallback_available = media_fallback_available(
+                    first_dial,
+                    *policy,
+                    dialed.rtts.relay_us,
+                    dialed.link.media_relay_offered,
+                    &state.consent.lock().unwrap_or_else(PoisonError::into_inner),
+                );
                 media_retry = Some(RelayQuestion {
                     device: *dialed.link.peer_fingerprint(),
                     direct_error: String::new(),
@@ -1022,6 +1061,45 @@ mod tests {
             assert_eq!(reconnect_policy(policy, true), PathPolicy::RelayOnly);
             assert_eq!(reconnect_policy(policy, false), policy);
         }
+    }
+
+    #[cfg(feature = "webrtc")]
+    #[test]
+    fn only_initial_auto_with_a_measured_paired_relay_can_shorten_ice() {
+        let eligible = |first, policy, rtt, offered, consent| {
+            media_fallback_available(first, policy, rtt, offered, &consent)
+        };
+        let auto = PathPolicy::Auto;
+        let rtt = Some(22_100);
+        let ask = crate::rendezvous::AskRelay(Arc::new(|_| tokio::sync::oneshot::channel().1));
+        assert!(eligible(true, auto, rtt, true, RelayConsent::Ask(ask)));
+        assert!(eligible(true, auto, rtt, true, RelayConsent::Allow));
+        assert!(!eligible(
+            true,
+            auto,
+            rtt,
+            true,
+            RelayConsent::Deny("no".into())
+        ));
+        assert!(!eligible(false, auto, rtt, true, RelayConsent::Allow));
+        assert!(!eligible(true, auto, None, true, RelayConsent::Allow));
+        assert!(!eligible(true, auto, rtt, false, RelayConsent::Allow));
+        for policy in [
+            PathPolicy::DirectOnly,
+            PathPolicy::RelayOnly,
+            PathPolicy::RelayFirst,
+        ] {
+            assert!(!eligible(true, policy, rtt, true, RelayConsent::Allow));
+        }
+    }
+
+    #[test]
+    fn obsolete_relay_authorization_stops_automatic_redials() {
+        let error = NetError::Core(peerdesk_core::Error::LegacyRelayGrant);
+        assert!(!can_redial(&error));
+        assert_eq!(visit_failure(&Err(error)).reason, Reason::LegacyRelayGrant);
+        assert!(!can_redial(&NetError::RelayDeclined("不同意".into())));
+        assert!(can_redial(&NetError::Timeout("握手")));
     }
 
     #[test]

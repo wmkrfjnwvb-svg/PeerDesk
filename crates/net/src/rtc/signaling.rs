@@ -7,6 +7,8 @@ use quinn::{
     ApplicationClose, ConnectionError, ReadError, ReadExactError, RecvStream, SendStream,
     WriteError,
 };
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub(super) struct Message(pub Signal, pub Vec<u8>);
@@ -158,6 +160,7 @@ pub(super) async fn write_loop(
     mut tx: SendStream,
     host: bool,
     mut rx: mpsc::Receiver<Message>,
+    local_candidates: Option<Arc<AtomicU32>>,
 ) -> Result<(), NetError> {
     let mut sequence = Sequence::new(host);
     while let Some(Message(kind, payload)) = rx.recv().await {
@@ -174,6 +177,11 @@ pub(super) async fn write_loop(
             .await
             .map_err(write_closed)?;
         tx.write_all(&payload).await.map_err(write_closed)?;
+        // A queued candidate can still be blocked on QUIC flow control.
+        // Count it only once the entire message has entered the stream.
+        if let (Signal::Candidate, Some(count)) = (kind, &local_candidates) {
+            count.fetch_add(1, Ordering::Release);
+        }
     }
     Ok(())
 }

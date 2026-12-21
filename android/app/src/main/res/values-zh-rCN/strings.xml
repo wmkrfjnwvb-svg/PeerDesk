@@ -85,6 +85,8 @@
     <string name="reason_host_permission_fix">请对方在 PeerDesk 里按提示开启权限，或者先解锁屏幕，再重试。</string>
     <string name="reason_version_cause">双方的 PeerDesk 版本不兼容。</string>
     <string name="reason_version_fix">把两边都升级到最新版本。</string>
+    <string name="reason_legacy_relay_grant_cause">服务器使用了旧版中继授权格式。</string>
+    <string name="reason_legacy_relay_grant_fix">请联系管理员升级信令和中继服务，或在设置中选择已升级的服务器。</string>
     <string name="reason_identity_mismatch_cause">对方的身份和记录的不一致：可能连错了设备，也可能有人冒充。</string>
     <string name="reason_identity_mismatch_fix">先不要继续，和对方核对设备码或指纹。</string>
     <string name="reason_peer_closed_cause">对方结束了这次会话。</string>
