@@ -88,7 +88,7 @@ fn unchanged_refresh_and_capture_replacement_have_different_identities() {
 }
 
 #[test]
-fn text_floor_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() {
+fn motion_scale_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() {
     let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
     let native = (1920, 1080);
     for at in [0, STILL_US] {
@@ -98,9 +98,9 @@ fn text_floor_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() {
     for at in [400_000, 400_000 + STILL_US] {
         a.update(Time(at), true, 0, native, None, Some(150_000));
     }
-    assert_eq!((a.fps, a.scale), (5, TEXT_SCALE));
+    assert_eq!((a.fps, a.scale), (10, scale::START_PERMILLE));
     a.update(Time(1_000_000), false, 400_000, native, None, Some(150_000));
-    assert_eq!(a.scale, TEXT_SCALE);
+    assert_eq!(a.scale, scale::START_PERMILLE);
     a.update(
         Time(4_000_000),
         false,
@@ -260,4 +260,45 @@ fn refinement_uses_observed_rates_without_banking_or_backdating() {
     assert_eq!(r.debt, 5 * 8_000_000);
     r.observe(Time(6_000_005), 8_000_000);
     assert_eq!(r.debt, 0);
+}
+
+#[test]
+fn motion_tier_uses_exact_cost_and_recovers_only_after_sustained_capacity() {
+    let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+    let native = (1280, 720);
+    let (w, h) = scale::encode_size(native, TEXT_SCALE, None);
+    let threshold = u32::try_from(
+        (u64::from(w) * u64::from(h) * scale::UP_MIN_BPS_PER_MEGAPIXEL).div_ceil(1_000_000),
+    )
+    .unwrap();
+    let step =
+        |a: &mut Adaptation, time, bps| a.update(Time(time), true, 0, native, None, Some(bps));
+    step(&mut a, 0, threshold);
+    step(&mut a, STILL_US, threshold);
+    assert_eq!((a.scale, a.fps), (TEXT_SCALE, 30));
+    step(&mut a, 300_000, threshold - 1);
+    step(&mut a, 500_000, threshold - 1);
+    assert_eq!((a.scale, a.fps), (scale::START_PERMILLE, 30));
+    step(&mut a, 600_000, threshold);
+    step(&mut a, 1_599_999, threshold);
+    assert_eq!(a.scale, scale::START_PERMILLE);
+    step(&mut a, 1_600_000, threshold);
+    assert_eq!(a.scale, TEXT_SCALE);
+}
+
+#[test]
+fn viewer_limited_motion_never_selects_a_redundant_resize() {
+    let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+    for at in [0, STILL_US] {
+        a.update(
+            Time(at),
+            true,
+            0,
+            (1280, 720),
+            Some((320, 180)),
+            Some(20_000),
+        );
+    }
+    assert_eq!(a.scale, TEXT_SCALE);
+    assert!(a.fps < 30);
 }

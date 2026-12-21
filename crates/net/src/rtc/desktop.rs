@@ -143,7 +143,21 @@ impl Adaptation {
         };
         // Size can also be constrained by the viewer window. Charging for
         // invisible pixels would unnecessarily reduce the refresh rate.
-        let scaled = floor(scale::encode_size(native, scale, view));
+        let size = scale::encode_size(native, scale, view);
+        // Keep the motion cadence before reducing it. Estimate the same cost
+        // for the actual viewer-constrained size on every route. Do not pay
+        // for a resize that would produce the same pixels.
+        let (scale, scaled) =
+            if scale == TEXT_SCALE && rate * 30 < floor(size) * u64::from(self.ceiling) {
+                let smaller = scale::encode_size(native, scale::START_PERMILLE, view);
+                if smaller != size && floor(smaller) < floor(size) {
+                    (scale::START_PERMILLE, floor(smaller))
+                } else {
+                    (scale, floor(size))
+                }
+            } else {
+                (scale, floor(size))
+            };
         let sustainable = rate.saturating_mul(30) / scaled.max(1);
         let fps = if sustainable >= u64::from(self.ceiling) {
             self.ceiling
@@ -168,7 +182,9 @@ impl Adaptation {
         self.candidate = Some((since, scale, fps));
         // Falling capacity affects the codec immediately through SetRates.
         // Only sustained changes may rebuild a scaler or change source cadence.
-        let wait = if fps > self.fps || scale > self.scale {
+        // A lower resolution can restore cadence in the same transition.
+        // Reserve the slow recovery timer for upgrades at equal/larger size.
+        let wait = if scale > self.scale || (scale == self.scale && fps > self.fps) {
             SECOND
         } else {
             STILL_US
