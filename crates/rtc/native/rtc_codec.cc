@@ -25,6 +25,7 @@
 #include "api/video/video_frame_type.h"
 #include "api/video/video_timing.h"
 #include "api/video_codecs/h264_profile_level_id.h"
+#include "api/video_codecs/scalability_mode.h"
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_decoder.h"
@@ -35,6 +36,7 @@
 #include "modules/video_coding/codecs/interface/common_constants.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
+#include "modules/video_coding/svc/scalable_video_controller_no_layering.h"
 #include "system_wrappers/include/clock.h"
 
 namespace peerdesk {
@@ -294,6 +296,18 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
     h264.temporal_idx = webrtc::kNoTemporalIdx;
     h264.idr_frame = out.key != 0;
     h264.base_layer_sync = false;
+    // Match M159's single-layer H.264 controller. Advance on a real AU only,
+    // never on a poll, skipped submission or an outstanding key request.
+    // Every delta conservatively depends on the last frame. Only a verified
+    // IDR (including the first output after recovery) starts a new chain.
+    const auto layers = dependencies_.NextFrameConfig(out.key != 0);
+    if (layers.size() != 1 || layers.front().IsKeyframe() != (out.key != 0)) {
+      Error(cb_, "h264-dependency");
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    info.generic_frame_info = dependencies_.OnEncodeDone(layers.front());
+    if (out.key) info.template_structure = dependencies_.DependencyStructure();
+    info.scalability_mode = webrtc::ScalabilityMode::kL1T1;
     const auto result = callback_->OnEncodedImage(image, &info);
     if (result.error != webrtc::EncodedImageCallback::Result::OK) {
       RecoverReference(frame.timestamp_us());
@@ -327,6 +341,7 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
   }
 
   const PdrCallbacks cb_;
+  webrtc::ScalableVideoControllerNoLayering dependencies_;
   webrtc::EncodedImageCallback* callback_ = nullptr;
   double max_fps_ = 0;
   double fps_ = 0;
