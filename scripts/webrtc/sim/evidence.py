@@ -66,6 +66,7 @@ def validate_connection(folder, needs_input, ipv6):
     connected = set()
     started = decoded = moved = False
     origin = None
+    last_rejection = last_push = None
     previous = bound
     last_action = rejected = 0
     for row in read(folder / "rtc.tsv", "\t"):
@@ -99,8 +100,17 @@ def validate_connection(folder, needs_input, ipv6):
                 value)
             check(started and side == "true" and side in connected and push
                   and int(push[1]) == at - origin
-                  and (push[2] is None or origin <= int(push[2]) <= at),
+                  and (last_rejection is None or last_rejection < at),
                   "invalid pre-broadcast rejection")
+            # The simulator submits at most one sample per clock tick.
+            # Repeated rejections can refer to the same successful push.
+            # Reconnection does not clear that timestamp.
+            prior = int(push[2]) if push[2] is not None else None
+            if prior != last_push:
+                check(prior is not None and origin <= prior < at
+                      and (last_rejection is None or last_rejection < prior),
+                      "invalid previous successful submission")
+            last_rejection, last_push = at, prior
         elif event == "decoded":
             check(started and side == "false" and re.fullmatch(
                 r"frame=[0-9]+ source=(?:None|Some\([0-9]+\)) rtp=[0-9]+ bytes=[1-9][0-9]* "

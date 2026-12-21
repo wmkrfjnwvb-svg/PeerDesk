@@ -121,9 +121,29 @@ class Tests(unittest.TestCase):
             (6001, "true", "unconnected", "source=3"),
             (6100, "true", "state", "connected"),
             (6200, "true", "push_rejected",
-             "trace_us=2200 source=3 changed=false refresh=Some(2) previous_us=None"),
+             "trace_us=2200 source=3 changed=false refresh=Some(2) previous_us=Some(5959)"),
         ])
         self.assertEqual(self.validate(), 0)
+
+    def test_previous_push_survives_consecutive_rejections_and_reconnection(self):
+        def rejected(at, prior):
+            return (at, "true", "push_rejected",
+                    f"trace_us={at - 4000} source=3 changed=true refresh=None previous_us={prior}")
+        self.events.insert(3, rejected(4000, "None"))
+        self.events.extend([rejected(6000, "Some(5959)"),
+                            (6010, "true", "state", "disconnected"),
+                            (6100, "true", "state", "connected"),
+                            rejected(6200, "Some(5959)")])
+        for prior in ("None", "Some(4900)", "Some(6000)", "Some(6200)", "Some(6300)"):
+            self.events.append(rejected(6300, prior))
+            with self.subTest(prior=prior), self.assertRaises(ValueError):
+                self.validate()
+            self.events.pop()
+        self.events.append(rejected(6300, "Some(6201)"))
+        self.assertEqual(self.validate(), 0)
+        self.events.append(rejected(6300, "Some(6201)"))
+        with self.assertRaises(ValueError):
+            self.validate()
 
     def test_malformed_or_misattributed_offers_are_rejected(self):
         offer = "trace_us=2000 source=3 changed=true refresh=None previous_us=Some(5959)"
