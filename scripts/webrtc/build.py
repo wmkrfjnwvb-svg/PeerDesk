@@ -186,6 +186,18 @@ def receiver_experiment(src: Path):
             raise SystemExit(f"concurrent change in WebRTC work tree {conflicts}")
 
 
+def stage_native(native: Path, destination: Path) -> None:
+    # Ninja compares mtimes with existing objects. An older source checkout
+    # can still be different from the previous build, especially when switching
+    # experiments. Give each installed input its staging time, not checkout time.
+    with tempfile.TemporaryDirectory(dir=destination) as temp:
+        for file in sorted(native.iterdir()):
+            if file.suffix in {".cc", ".h", ".gn", ".gni"}:
+                staged = Path(temp) / file.name
+                shutil.copyfile(file, staged)
+                staged.replace(destination / file.name)
+
+
 def overlay(src: Path, target: str) -> None:
     # A direct GN driver must never stamp a patched SDK identity on stock M159.
     for name, (_, after) in REORDER.items():
@@ -197,9 +209,7 @@ def overlay(src: Path, target: str) -> None:
         raise SystemExit("upstream/local directory conflicts with the PeerDesk overlay")
     destination.mkdir(exist_ok=True)
     (destination / ".pdr-overlay").touch()
-    for file in sorted(NATIVE.iterdir()):
-        if file.suffix in {".cc", ".h", ".gn", ".gni"}:
-            shutil.copy2(file, destination / file.name)
+    stage_native(NATIVE, destination)
     (destination / "pdr_build_id.cc").write_text(
         '#include "peerdesk/peerdesk_rtc.h"\n'
         'extern "C" PDR_API const char* pdr_build_id(void) {\n'
