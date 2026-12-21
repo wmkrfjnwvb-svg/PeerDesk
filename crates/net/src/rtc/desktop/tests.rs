@@ -314,11 +314,44 @@ fn delayed_picture_selects_its_original_au_or_reports_untrusted_identity() {
 }
 
 #[test]
+fn only_same_source_refinement_excess_costs_extra_time() {
+    for (new, class, bytes, expected) in [
+        (false, FrameClass::Refine, 999, 999u128),
+        (false, FrameClass::Refine, 1000, 1000),
+        (false, FrameClass::Refine, 1001, 1002),
+        (true, FrameClass::Refine, 1001, 1001),
+        (false, FrameClass::Key, 1001, 1001),
+        (false, FrameClass::Content, 1001, 1001),
+    ] {
+        let mut r = RefinementBudget::default();
+        r.accepted(new, class, bytes, 1000);
+        assert_eq!(r.debt, expected * 8_000_000);
+    }
+}
+
+#[test]
+fn delayed_refinement_uses_submission_allocation_and_current_repayment_rate() {
+    let mut r = RefinementBudget::default();
+    r.observe(Time(0), 240_000);
+    r.observe(Time(33_334), 480_000);
+    // At 30 Hz the old allocation is 1,000 bytes, the new one 2,000.
+    r.accepted(false, FrameClass::Refine, 1600, 1000);
+    assert_eq!(r.debt, 2200 * 8_000_000);
+    r.observe(Time(43_334), 480_000);
+    assert_eq!(r.debt, 1600 * 8_000_000);
+    r.observe(Time(53_334), 0);
+    r.observe(Time(63_334), 480_000);
+    assert_eq!(r.debt, 1600 * 8_000_000);
+    r.accepted(true, FrameClass::Content, 80, 2000);
+    assert_eq!(r.debt, 80 * 8_000_000);
+}
+
+#[test]
 fn refinement_uses_observed_rates_without_banking_or_backdating() {
     let mut r = RefinementBudget::default();
     r.observe(Time(0), 16_000_000);
     r.observe(Time(4_000_000), 16_000_000);
-    r.accepted(true, 1000);
+    r.accepted(true, FrameClass::Key, 1000, 100);
     r.observe(Time(4_000_100), 8_000_000);
     assert_eq!(r.debt, 900 * 8_000_000);
     r.observe(Time(3_000_000), 0);
@@ -327,9 +360,9 @@ fn refinement_uses_observed_rates_without_banking_or_backdating() {
     r.observe(Time(4_000_201), 0);
     r.observe(Time(6_000_000), 8_000_000);
     assert_eq!(r.debt, 800 * 8_000_000);
-    r.accepted(false, 300);
+    r.accepted(false, FrameClass::Refine, 300, 300);
     assert_eq!(r.debt, 1100 * 8_000_000);
-    r.accepted(true, 5);
+    r.accepted(true, FrameClass::Content, 5, 3);
     assert_eq!(r.debt, 5 * 8_000_000);
     r.observe(Time(6_000_005), 8_000_000);
     assert_eq!(r.debt, 0);

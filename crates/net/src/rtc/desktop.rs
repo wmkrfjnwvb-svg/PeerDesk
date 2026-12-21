@@ -415,6 +415,7 @@ struct Submission {
     changed: bool,
     requested_key: bool,
     budget: u32,
+    allocation_bytes: u64,
     rate: u64,
     bandwidth: u32,
     scale: u16,
@@ -429,6 +430,7 @@ struct Handoff {
     offered_at: Time,
     requested_key: bool,
     bytes: u32,
+    allocation_bytes: u64,
     record: SendRecord,
 }
 
@@ -456,13 +458,21 @@ impl RefinementBudget {
         self.rate = rate;
     }
 
-    fn accepted(&mut self, new_source: bool, bytes: u32) {
+    fn accepted(&mut self, new_source: bool, class: FrameClass, bytes: u32, allocation_bytes: u64) {
         if new_source {
             self.debt = 0;
         }
-        self.debt = self
-            .debt
-            .saturating_add(u128::from(bytes) * 8 * u128::from(SECOND));
+        // Only the portion above a frame's media allocation uses half the
+        // rate for further optional refinement. Never charge this allowance
+        // to WebRTC or to the actual byte counters. The source can change
+        // immediately even while the previous image owes time.
+        let excess = if !new_source && class == FrameClass::Refine {
+            u64::from(bytes).saturating_sub(allocation_bytes)
+        } else {
+            0
+        };
+        let cost = (u128::from(bytes) + u128::from(excess)) * 8 * u128::from(SECOND);
+        self.debt = self.debt.saturating_add(cost);
     }
 }
 
@@ -581,6 +591,7 @@ impl Encoder {
             offered_at: input.offered_at,
             requested_key: input.requested_key,
             bytes: u32::try_from(annex_b.len()).unwrap_or(u32::MAX),
+            allocation_bytes: input.allocation_bytes,
             record,
         });
         Ok(Encoded {
@@ -614,8 +625,12 @@ impl peerdesk_rtc::Encoder for Encoder {
         };
         // Asynchronous output A may be collected during B. Charge its full
         // access unit (including SEI) at this observation, never backdate to A.
-        self.refinement
-            .accepted(self.last_source != handoff.record.source, handoff.bytes);
+        self.refinement.accepted(
+            self.last_source != handoff.record.source,
+            frame.class,
+            handoff.bytes,
+            handoff.allocation_bytes,
+        );
         self.emitted = frame.frame_id;
         self.last_source = handoff.record.source;
         fb.emitted_source = self.last_source;
@@ -671,7 +686,10 @@ impl peerdesk_rtc::Encoder for Encoder {
         let hz = u64::from(sample.fps.clamp(1, self.fps));
         let interval = SECOND.div_ceil(hz);
         // The SEI bytes consume the same media allocation as video.
-        let budget = u32::try_from((rate / 8 / hz).saturating_sub(stamp::MAX_BYTES).max(1))
+        // Save the allocation including SEI with this token. An async
+        // result can surface after the rate or frame cadence has changed.
+        let allocation_bytes = rate / 8 / hz;
+        let budget = u32::try_from(allocation_bytes.saturating_sub(stamp::MAX_BYTES).max(1))
             .unwrap_or(u32::MAX);
         let changed = self.last_source != sample.source
             && !self
@@ -730,6 +748,7 @@ impl peerdesk_rtc::Encoder for Encoder {
             changed,
             requested_key,
             budget,
+            allocation_bytes,
             rate,
             bandwidth,
             scale: sample.scale_permille,
