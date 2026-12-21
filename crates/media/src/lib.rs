@@ -4235,6 +4235,36 @@ mod tests {
         assert!(encoder.hw.is_none());
         assert_eq!(encoder.outstanding_frames().count(), 0);
         assert_eq!(encoder.hw_failures, 1);
+        let (_, data) = FrameHeader::parse(&out.payload).unwrap();
+        let sps = sps::find_sps(data).unwrap();
+        assert_eq!(sps.profile_idc, 66);
+        assert!(sps.constraint_set(1), "{}", sps.describe());
+    }
+
+    fn assert_rtc_high_sps(data: &[u8]) {
+        let sps = sps::find_sps(data).unwrap();
+        // M159 对 640034 接受 High（6400）和 Constrained High（640c）。
+        assert_eq!(sps.profile_idc, 100, "{}", sps.describe());
+        assert!(
+            matches!(sps.constraint_flags, 0 | 0x0c),
+            "{}",
+            sps.describe()
+        );
+        assert!(
+            matches!(sps.level_idc, 10..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52),
+            "{}",
+            sps.describe()
+        );
+        assert_eq!(sps::check_for_receivers(&sps), sps::ProfileCheck::Fine);
+        let mut encoder = H264Encoder::new(30).with_external_rate_control();
+        assert_eq!(encoder.check_hardware_profile(data), None);
+        assert!(encoder.hw_profile_checked);
+    }
+
+    #[test]
+    fn external_rate_accepts_a_real_high_profile_sps() {
+        // 非 Mac 的 CI 也要用真实码流经过外部码控的档次检查。
+        assert_rtc_high_sps(include_bytes!("../testdata/h264/64x64-I-P-B-P-high.h264"));
     }
 
     #[test]
@@ -6043,7 +6073,7 @@ mod tests {
     }
 
     /// macOS 实机：VideoToolbox 解 OpenH264 的码流（验证格式转换、颜色）；有硬件编码器时
-    /// 编几帧并用 OpenH264 解出来（验证是 Baseline，接收端解得了）。
+    /// 检查实际交付的 High SPS，并用 OpenH264 解出关键帧和后续画面。
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_videotoolbox_decode_and_encode() {
@@ -6084,6 +6114,7 @@ mod tests {
                     }
                 };
                 assert!(key && annexb::has_idr(&bytes));
+                assert_rtc_high_sps(&bytes);
                 let header = FrameHeader {
                     codec: Codec::H264,
                     key,
@@ -6097,7 +6128,20 @@ mod tests {
                 );
                 // 画面一直在变（模拟鼠标移动）：之后必须是增量帧，并且软件解码器接得上。
                 // 以前每帧都调 CompleteFrames，Intel Mac 上每帧都成了关键帧。
+                let mut deltas = 0;
                 let mut keys = 0;
+                let mut check = |bytes: &[u8], key: bool| {
+                    keys += u32::from(key);
+                    let packet = FrameHeader {
+                        codec: Codec::H264,
+                        key,
+                        width: 640,
+                        height: 360,
+                    };
+                    if dec.decode(&packet, bytes).unwrap().is_some() && !key {
+                        deltas += 1;
+                    }
+                };
                 for i in 1..10u16 {
                     // 一个小方块（光标）每帧挪一点
                     let mut px = screen.pixels().to_vec();
@@ -6109,26 +6153,28 @@ mod tests {
                     }
                     color::rgb_to_i420(&px, 640, &mut y, &mut u, &mut v);
                     color::i420_to_nv12(&y, &u, &v, &mut nv12);
-                    let (bytes, key) = enc
-                        .encode(&nv12, 2_000_000, false)
-                        .unwrap()
-                        .unwrap_or_default();
-                    keys += u32::from(key);
-                    if !bytes.is_empty() {
-                        let header = FrameHeader {
-                            codec: Codec::H264,
-                            key,
-                            width: 640,
-                            height: 360,
-                        };
-                        assert!(dec.decode(&header, &bytes).is_ok(), "第 {i} 帧软件解不了");
+                    if let Some((bytes, key)) = enc.encode(&nv12, 2_000_000, false).unwrap() {
+                        check(&bytes, key);
                     }
                 }
+                enc.drain().unwrap();
+                while let Some((bytes, key)) = enc.poll().unwrap() {
+                    check(&bytes, key);
+                }
+                assert!(deltas > 0, "硬件编码没有产生可解码的变化帧");
                 eprintln!("硬件编码器 {}：9 个变化帧里关键帧 {keys} 个", enc.name());
                 assert!(keys <= 1, "没要求却出了 {keys} 个关键帧");
                 log::info!("硬件编码器可用：{}", enc.name());
             }
-            Err(why) => assert!(!why.is_empty()),
+            Err(why) => {
+                assert!(!why.is_empty());
+                // 能创建硬件会话却无法完成配置，不能当成没有硬件而放过。
+                assert!(
+                    hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref())
+                        || !vt::VtEncoder::can_create(640, 360, 30),
+                    "{why}"
+                );
+            }
         }
     }
 

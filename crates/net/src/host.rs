@@ -621,7 +621,6 @@ impl Accepted {
 
 /// 文件、文件管理、终端、电源这几种流的服务所需：都不依赖画面，画面会话和不要画面的会话共用。
 struct ToolContext {
-    remote: Fingerprint,
     /// 收到的文件放哪。
     root: PathBuf,
     /// 是否允许文件传输和文件管理（两者共用一个开关）。
@@ -645,7 +644,6 @@ impl ToolContext {
     fn new(opts: &HostOptions, link: &Link, caps: Caps) -> Self {
         // 没有终端功能的构建里这个参数没有用到
         Self {
-            remote: *link.peer_fingerprint(),
             root: opts.recv_root.clone(),
             files: opts.permissions.files,
             #[cfg(feature = "terminal")]
@@ -669,6 +667,7 @@ async fn serve_tool_stream(
     mut send: quinn::SendStream,
     recv: quinn::RecvStream,
     tools: &ToolContext,
+    link: &Link,
 ) -> Result<Vec<FileResult>, NetError> {
     match kind {
         StreamKind::File if !tools.files => {
@@ -688,7 +687,7 @@ async fn serve_tool_stream(
                 tools.files,
                 &crate::files::Progress::default(),
                 tools.caps,
-                Some(tools.remote),
+                Some(link),
             )
             .await
         }
@@ -826,7 +825,7 @@ impl Accepted {
                             };
                             match wanted {
                                 Some(need) if purpose.has(need) => {
-                                    serve_tool_stream(kind, send, recv, &tools).await
+                                    serve_tool_stream(kind, send, recv, &tools, &data_link).await
                                 }
                                 Some(_) => Err(NetError::Protocol("这次会话没有要这项功能")),
                                 None => Err(NetError::Protocol("这次会话没有画面，不提供画面、声音、剪贴板、重启和关机")),

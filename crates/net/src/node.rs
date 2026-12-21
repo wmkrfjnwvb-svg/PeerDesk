@@ -577,6 +577,21 @@ struct MediaCounts {
 
 #[cfg(feature = "media")]
 impl LinkTap {
+    /// 只采本条 QUIC 连接的传输进展，不把旁路以外的 RTC 媒体计入。
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn sample(&self) -> crate::rtc::bulk::Sample {
+        let stats = self.0.stats();
+        crate::rtc::bulk::Sample {
+            id: self.0.stable_id(),
+            rtt: stats.path.rtt,
+            minimum: stats.path.min_rtt,
+            cwnd: stats.path.cwnd,
+            acks: stats.frame_rx.acks,
+            streamed: stats.frame_tx.stream,
+            congestion: stats.path.congestion_events,
+        }
+    }
+
     /// 网络上实际发出和收到的字节数之和（同 [`Link::wire_bytes`]）。
     pub(crate) fn wire_bytes(&self) -> u64 {
         let stats = self.0.stats();
@@ -690,6 +705,12 @@ impl Link {
     #[must_use]
     pub const fn peer_fingerprint(&self) -> &Fingerprint {
         &self.peer
+    }
+
+    /// 每条旁路流取一次。额度按对端共享，进展按实际写入的连接采样。
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn bulk_path(&self) -> (Fingerprint, LinkTap) {
+        (self.peer, self.tap())
     }
 
     /// 对端地址。

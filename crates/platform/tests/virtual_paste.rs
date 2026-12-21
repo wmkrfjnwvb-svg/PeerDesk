@@ -33,6 +33,7 @@ use tokio::sync::{mpsc, Notify};
 struct Board {
     version: AtomicU64,
     polls: AtomicU64,
+    polling: Notify,
     reads: AtomicU64,
     unsupported: Notify,
     cancel: AtomicBool,
@@ -62,8 +63,11 @@ impl Board {
 }
 impl SystemClipboard for Board {
     fn change_count(&self) -> u64 {
-        self.polls.fetch_add(1, Ordering::SeqCst);
-        self.version.load(Ordering::SeqCst)
+        let version = self.version.load(Ordering::SeqCst);
+        if self.polls.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.polling.notify_one();
+        }
+        version
     }
     fn file_paths(&self) -> Vec<PathBuf> {
         self.paths.lock().unwrap().clone()
@@ -108,6 +112,7 @@ fn session(id: &Identity) -> SessionConfig {
         caps: Caps::CLIPBOARD
             .with(Caps::CLIPBOARD_FILES)
             .with(Caps::CLIPBOARD_PULL)
+            .with(Caps::H264)
             .with(Caps::TRANSPORT_CC)
             .with(Caps::FILE_BROWSE)
             .with(Caps::FILE_CONFLICT)
@@ -165,6 +170,8 @@ async fn with_connections<F: std::future::Future<Output = ()>>(
     ));
     let (_tx, rx) = mpsc::channel(4);
     let files = Files::new(&host_id, &ctrl_id);
+    let established = Arc::new(Notify::new());
+    let ready = established.clone();
     let ctrl_task = tokio::spawn(controller::run(
         client.unwrap(),
         ControllerOptions {
@@ -174,7 +181,9 @@ async fn with_connections<F: std::future::Future<Output = ()>>(
             decoder: None,
             record: None,
             duration: None,
-            on_established: None,
+            on_established: Some(controller::EstablishedHook(Arc::new(move |_, _| {
+                ready.notify_one();
+            }))),
             on_link: None,
             view: None,
             on_quality: None,
@@ -184,7 +193,13 @@ async fn with_connections<F: std::future::Future<Output = ()>>(
         rx,
         None,
     ));
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // 第一次读取保存本地基线，收到被控端取完基线后发的票据才会轮询第二次。
+    tokio::time::timeout(Duration::from_secs(5), async {
+        established.notified().await;
+        c.polling.notified().await;
+    })
+    .await
+    .expect("画面或剪贴板双端基线未就绪");
     assert_eq!((files.requests(), files.connections()), (0, 0));
     assert!(files.link().is_none());
     script(files.clone()).await;

@@ -305,7 +305,9 @@ pub(super) async fn serve(
                         source.inner.set_target_size(size);
                     }
                 }
-                io.video_share.set(host.desktop.busy());
+                let busy = host.desktop.busy();
+                host.video_busy(busy);
+                io.video_share.set(busy);
                 if let Some(sample) = sample {
                     if !source.current() {
                         break STOPPED_BY_HOST.to_owned();
@@ -325,16 +327,19 @@ pub(super) async fn serve(
     };
     // 不等文件完成再释放视频。旧授权下的排队任务和引用必须一起终止。
     drop(io.input);
+    let _ = io.stop_clip.send(true);
     counts.collect(&mut host, link.now(), journal.as_ref(), &mut frames);
     let sent = host.stats().frames_sent;
     crate::note!(info, target: "peerdesk::stats",
         "rtc_host_end accepted_frames={} accepted_bytes={} rtp_frames_sent_last_sample={sent:?}",
         counts.accepted_frames, counts.accepted_bytes);
-    drop(host);
+    let signaling = host.stop();
+    // 此时已不再取图、注入或发包。系统采集器析构需要 join 采集线程，
+    // 与控制流告别并行，不占用运行时线程，也不阻塞对端收到 Bye。
+    let capture = tokio::task::spawn_blocking(move || drop(source));
     if let Some(task) = router {
         task.abort();
     }
-    let _ = io.stop_clip.send(true);
     let end = if link.peer_quit() {
         crate::node::END_PEER_QUIT.to_owned()
     } else {
@@ -351,13 +356,28 @@ pub(super) async fn serve(
     }
     frames.flush();
     let bye = session.close(link.now(), &mut tracer);
-    let _ = outgoing.try_send(bye);
-    drop(outgoing);
-    drop(source);
-    let _ = tokio::time::timeout(Duration::from_millis(500), control.join_next()).await;
+    // 与 Pong 共用唯一的写任务。排队、完整写出 Bye 和 FIN、等待对端确认
+    // 共用原有的 500 ms。若主循环已经收到 Bye，控制端随后的 FIN 也会结束等待。
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        let queued = outgoing.send(bye).await.is_ok();
+        drop(outgoing);
+        if queued && matches!(control.join_next().await, Some(Ok(Ok(())))) {
+            while let Some(message) = ctrl_rx.recv().await {
+                if matches!(message, Control::Bye) {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
     drop(control);
+    drop(signaling);
     let files = drain_file_tasks(io.file_tasks).await;
     link.close("bye");
+    // 先让对端结束。主机必须回收旧采集器之后才能交还画面会话。
+    capture
+        .await
+        .map_err(|e| NetError::Io(format!("结束画面采集失败：{e}")))?;
     Ok(HostReport {
         peer_stage: None,
         last_decode: LastDecode::NotNegotiated,

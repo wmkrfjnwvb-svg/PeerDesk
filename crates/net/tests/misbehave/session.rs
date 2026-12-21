@@ -7,41 +7,19 @@ use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-fn options(caps: Caps) -> ControllerOptions {
-    ControllerOptions {
-        session: SessionConfig { caps, ..cfg() },
-        deadline_us: host::FRAME_DEADLINE_US,
-        duration: None,
-        clipboard: None,
-        on_established: None,
-        audio: None,
-        on_quality: None,
-        on_link: None,
-        view: None,
-        record: None,
-        decoder: None,
-    }
-}
-
-fn accept(purpose: Purpose, caps: Caps) -> Control {
-    Control::Accept {
-        suite: Suite::Aes256Gcm,
-        session_id: 1,
-        caps,
-        name: String::new(),
-        purpose,
-    }
-}
-
 async fn request(link: &Link, purpose: Purpose) -> (SendStream, RecvStream) {
     let (mut send, recv) = link.open_stream().await.unwrap();
     write_kind(&mut send, StreamKind::Control).await.unwrap();
     let mut msg = hello();
     if let Control::Hello {
-        purpose: requested, ..
+        purpose: requested,
+        caps,
+        ..
     } = &mut msg
     {
         *requested = purpose;
+        // File-only use must still work with no RTC capability.
+        *caps = Caps::H264.with(Caps::TRANSPORT_CC);
     }
     write_control(&mut send, &msg).await.unwrap();
     (send, recv)
@@ -139,7 +117,7 @@ async fn quiet_host_refuses_side_streams_and_preserves_the_exit_reason() {
 fn quiet(purpose: Purpose) -> QuietOptions {
     QuietOptions {
         session: SessionConfig {
-            caps: cfg().caps.with(Caps::FILE_BROWSE),
+            caps: Caps::FILE_BROWSE,
             ..cfg()
         },
         purpose,
@@ -150,7 +128,7 @@ fn quiet(purpose: Purpose) -> QuietOptions {
 
 #[tokio::test]
 async fn restricted_or_downgraded_handshake_never_exposes_a_file_link() {
-    let browse = cfg().caps.with(Caps::FILE_BROWSE);
+    let browse = Caps::FILE_BROWSE;
     for request in [Purpose::FILES, Purpose::TERMINAL] {
         let reply = Purpose::VIEW_ONLY;
         let caps = browse.with(Caps::TERMINAL);
@@ -217,7 +195,7 @@ async fn truncated_handshake_is_a_closed_stream_not_an_access_denial() {
 }
 
 #[tokio::test]
-async fn decoder_setup_failure_revokes_the_published_file_link() {
+async fn decoder_setup_failure_never_publishes_the_file_link() {
     let (_nodes, host, client) = links().await;
     let caps = cfg().caps.with(Caps::FILE_BROWSE);
     let mut opts = options(caps);
@@ -235,9 +213,12 @@ async fn decoder_setup_failure_revokes_the_published_file_link() {
         timeout(WAIT, task).await.unwrap().unwrap(),
         Err(NetError::Protocol("解码器不可用"))
     );
-    assert_eq!(events.try_recv(), Ok(true));
-    assert_eq!(events.try_recv(), Ok(false));
-    assert!(events.try_recv().is_err());
+    // Opening media precedes LinkHook. An unusable decoder must not let a
+    // concurrent file operation see even a transient authorization.
+    assert_eq!(
+        events.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
 }
 
 /// 旧端可能同时声称允许文件浏览与仅观看。只读限制应当优先于能力位。
@@ -266,19 +247,40 @@ async fn view_only_answer_blocks_an_already_queued_upload() {
     );
 }
 
+#[cfg(feature = "webrtc")]
 #[tokio::test]
-async fn view_only_answer_drains_queued_input_without_publishing_a_link() {
+async fn legacy_picture_peer_is_rejected_before_any_business_access() {
+    let legacy = Caps::H264.with(Caps::TRANSPORT_CC).with(Caps::FILE_BROWSE);
     let (_nodes, host, client) = links().await;
-    let caps = cfg().caps.with(Caps::FILE_BROWSE);
-    let mut opts = options(caps);
-    opts.on_link = Some(LinkHook(Arc::new(|_| panic!("不能分发文件连接"))));
-    let (tx, rx) = mpsc::channel(1);
-    tx.send(InputEvent::ReleaseAll).await.unwrap();
+    let opts = HostOptions::new(cfg(), 30, temp_dir("legacy"));
+    let (mut send, _recv) = client.open_stream().await.unwrap();
+    write_kind(&mut send, StreamKind::Control).await.unwrap();
+    let mut request = hello();
+    if let Control::Hello { caps, .. } = &mut request {
+        *caps = legacy;
+    }
+    write_control(&mut send, &request).await.unwrap();
+    let admitted = timeout(
+        WAIT,
+        host::admit::<(), _>(host, opts, |_| async {
+            panic!("未协商 RTC 就分配了桌面")
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(admitted, Err(NetError::Connect(reason)) if reason == host::PEER_TOO_OLD));
+
+    let (_nodes, host, client) = links().await;
+    let mut opts = options(cfg().caps.with(Caps::FILE_BROWSE));
+    opts.on_link = Some(LinkHook(Arc::new(|_| panic!("不能交出文件连接"))));
+    opts.decoder = Some(controller::DecoderFactory(Arc::new(|| {
+        panic!("不能回退解码器")
+    })));
+    let (_tx, rx) = mpsc::channel(1);
     let task = tokio::spawn(controller::run(client, opts, Box::new(Null), rx, None));
-    let (mut send, _recv) = raw_host_handshake(&host, &accept(Purpose::VIEW_ONLY, caps)).await;
-    // 队列仅容纳一项。等待原事件已处理，避免先断开造成假阳性。
-    let _slot = timeout(WAIT, tx.reserve()).await.unwrap().unwrap();
-    write_control(&mut send, &Control::Bye).await.unwrap();
-    let report = timeout(WAIT, task).await.unwrap().unwrap().unwrap();
-    assert_eq!(report.input_sent, 0);
+    let _streams = raw_host_handshake(&host, &accept(Purpose::PICTURE, legacy)).await;
+    assert_eq!(
+        timeout(WAIT, task).await.unwrap().unwrap(),
+        Err(NetError::Connect(host::PEER_TOO_OLD.into()))
+    );
 }

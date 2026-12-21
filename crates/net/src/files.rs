@@ -105,6 +105,20 @@ impl Progress {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+
+    /// 整条清单共用一轮取消监视。分段取得额度和写入流都不重置计时。
+    async fn until_cancelled<T>(&self, write: impl std::future::Future<Output = T>) -> Option<T> {
+        let cancelled = async {
+            while !self.is_cancelled() {
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => None,
+            result = write => Some(result),
+        }
+    }
 }
 
 /// 冲突怎么交给应用：每次发来（冲突列表，回答的通道）。回答里每个冲突一个选择，顺序同列表。
@@ -115,7 +129,7 @@ pub type ConflictAsk = mpsc::Sender<(Vec<Conflict>, oneshot::Sender<Vec<Choice>>
 #[derive(Debug, Clone, Copy)]
 pub struct TransferOpts<'a> {
     #[cfg(feature = "webrtc")]
-    pub(crate) remote: Option<crate::Fingerprint>,
+    pub(crate) remote: Option<&'a Link>,
     /// 进度和取消。
     pub progress: &'a Progress,
     /// 会话协商出的能力（只看 `FILE_CONFLICT`）。没有时线上的字节和老版本完全一样。
@@ -146,14 +160,14 @@ impl<'a> TransferOpts<'a> {
 
     /// 用连接上协商出的能力（见 [`Link::peer_caps`]）。
     #[must_use]
-    pub fn for_link(progress: &'a Progress, link: &Link) -> Self {
+    pub fn for_link(progress: &'a Progress, link: &'a Link) -> Self {
         let caps = link.peer_caps();
         Self {
             progress,
             caps,
             peer_os: caps.os(),
             #[cfg(feature = "webrtc")]
-            remote: Some(*link.peer_fingerprint()),
+            remote: Some(link),
             ask: None,
             skipped: &[],
         }
@@ -563,15 +577,42 @@ async fn collect_results_after_cancel(
     .await;
 }
 
+struct Bulk<'a> {
+    progress: &'a Progress,
+    #[cfg(feature = "webrtc")]
+    path: Option<(crate::Fingerprint, crate::node::LinkTap)>,
+}
+
+async fn write_bulk(send: &mut SendStream, msg: &FileMsg, bulk: &Bulk<'_>) -> Result<(), NetError> {
+    let write = write_frame(send, msg, bulk);
+    // Start/Data/End 的写入由发送循环持有，取消时要给正在写的帧留出 GRACE。
+    if !matches!(
+        msg,
+        FileMsg::Offer { .. } | FileMsg::Skipped { .. } | FileMsg::Resolve { .. }
+    ) {
+        return write.await;
+    }
+    if let Some(result) = bulk.progress.until_cancelled(write).await {
+        return result;
+    }
+    // 清单可能只写出了前缀，不能在后面追加 Cancel 或重试写入。
+    let _ = send.reset(quinn::VarInt::from_u32(0));
+    Err(NetError::Closed("文件传输已取消".into()))
+}
+
 // Bulk traffic across both the picture stream and stand-alone FILES
 // connections uses one direction's allowance. Tiny control messages bypass it.
-async fn write_bulk(
+async fn write_frame(
     send: &mut SendStream,
     msg: &FileMsg,
-    _opts: &TransferOpts<'_>,
+    _bulk: &Bulk<'_>,
 ) -> Result<(), NetError> {
     #[cfg(feature = "webrtc")]
-    if let Some(peer) = _opts.remote.filter(crate::rtc::bulk::active) {
+    if let Some((peer, tap)) = _bulk
+        .path
+        .as_ref()
+        .filter(|(peer, _)| crate::rtc::bulk::active(peer))
+    {
         let data = msg.frame()?;
         if data.len() > crate::rtc::bulk::CHUNK || matches!(msg, FileMsg::Data { .. }) {
             send.set_priority(-1)
@@ -579,19 +620,7 @@ async fn write_bulk(
             for chunk in data.chunks(crate::rtc::bulk::CHUNK) {
                 let len =
                     u32::try_from(chunk.len()).map_err(|_| NetError::Protocol("文件分段过长"))?;
-                let credit = crate::rtc::bulk::acquire(&peer, len);
-                tokio::pin!(credit);
-                loop {
-                    tokio::select! {
-                        _ = &mut credit => break,
-                        _ = tokio::time::sleep(POLL) => {
-                            if _opts.progress.is_cancelled() && !matches!(msg, FileMsg::Data { .. }) {
-                                let _ = send.reset(quinn::VarInt::from_u32(0));
-                                return Err(NetError::Closed("文件传输已取消".into()));
-                            }
-                        }
-                    }
-                }
+                crate::rtc::bulk::acquire(peer, len, tap).await;
                 send.write_all(chunk)
                     .await
                     .map_err(|e| NetError::Closed(e.to_string()))?;
@@ -615,7 +644,12 @@ pub async fn send_checked(
     opts: &TransferOpts<'_>,
     wrote: Result<(), NetError>,
 ) -> Result<(Vec<FileResult>, u64, Option<String>), NetError> {
-    let progress = opts.progress;
+    let bulk = Bulk {
+        progress: opts.progress,
+        #[cfg(feature = "webrtc")]
+        path: opts.remote.map(Link::bulk_path),
+    };
+    let progress = bulk.progress;
     let new_peer = opts.new_peer();
     let (files, mut unsent) = partition(files, new_peer);
     let skipped_msg = (new_peer && !opts.skipped.is_empty()).then(|| FileMsg::Skipped {
@@ -634,7 +668,7 @@ pub async fn send_checked(
     if files.is_empty() {
         // 没有能发的：不开始传输，对端读到流结束就正常返回（但跳过了什么还是要告诉它）
         if let Some(msg) = &skipped_msg {
-            let _ = write_bulk(&mut send, msg, opts).await;
+            let _ = write_bulk(&mut send, msg, &bulk).await;
         }
         let _ = send.finish();
         return Ok((unsent, 0, None));
@@ -646,9 +680,9 @@ pub async fn send_checked(
     let wrote = async {
         wrote?;
         if let Some(msg) = &skipped_msg {
-            write_bulk(&mut send, msg, opts).await?;
+            write_bulk(&mut send, msg, &bulk).await?;
         }
-        write_bulk(&mut send, &offer, opts).await
+        write_bulk(&mut send, &offer, &bulk).await
     }
     .await;
 
@@ -660,7 +694,7 @@ pub async fn send_checked(
             match ask_user(opts, conflicts).await? {
                 Asked::Choices(choices) => {
                     let resolve = sender.resolve(choices)?;
-                    write_bulk(&mut send, &resolve, opts).await?;
+                    write_bulk(&mut send, &resolve, &bulk).await?;
                 }
                 Asked::Cancelled => {
                     cancelled_here = true;
@@ -708,7 +742,7 @@ pub async fn send_checked(
                 return Err(e.into());
             }
         };
-        let write = write_bulk(&mut send, &msg, opts);
+        let write = write_bulk(&mut send, &msg, &bulk);
         tokio::pin!(write);
         loop {
             tokio::select! {
@@ -1042,6 +1076,96 @@ pub(super) mod tests {
             path: path.into(),
             size: 3,
             mtime: 1,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_credit_waits_do_not_restart_the_metadata_cancellation_timer() {
+        let progress = Progress::default();
+        let started = tokio::time::Instant::now();
+        let mut written = 0;
+        let write = async {
+            for _ in 0..32 {
+                tokio::time::sleep(POLL / 5).await;
+                written += 1;
+                if written == 1 {
+                    progress.cancel();
+                }
+            }
+        };
+        assert!(progress.until_cancelled(write).await.is_none());
+        assert!((1..5).contains(&written));
+        assert!((POLL..POLL * 2).contains(&started.elapsed()));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_backpressured_manifest_resets_the_partial_frame() {
+        let (ctrl, host, _c, _h) = loopback().await;
+        let (mut send, _recv) = ctrl.open_stream().await.unwrap();
+        let progress = Progress::default();
+        let bulk = Bulk {
+            progress: &progress,
+            #[cfg(feature = "webrtc")]
+            path: None,
+        };
+        // 比 QUIC 的单流接收窗口大。对端只等到第一批数据就取消，不读出任何字节。
+        let offer = FileMsg::Offer {
+            files: vec![meta(&"a".repeat(1000)); 1800],
+        };
+        let cancel = async {
+            let (_back, mut incoming) = host.accept_stream().await.unwrap();
+            progress.cancel();
+            assert_eq!(
+                incoming.received_reset().await.unwrap(),
+                Some(quinn::VarInt::from_u32(0))
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(write_bulk(&mut send, &offer, &bulk), cancel)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(NetError::Closed("文件传输已取消".into())));
+    }
+
+    #[tokio::test]
+    async fn only_metadata_can_be_interrupted_inside_write_bulk() {
+        let (ctrl, host, _c, _h) = loopback().await;
+        let progress = Progress::default();
+        progress.cancel();
+        let bulk = Bulk {
+            progress: &progress,
+            #[cfg(feature = "webrtc")]
+            path: None,
+        };
+        // 正在写的 Data 仍能由发送循环在 GRACE 内完整交付。
+        let (mut send, _recv) = ctrl.open_stream().await.unwrap();
+        let data = FileMsg::Data {
+            index: 0,
+            data: vec![7; 4096],
+        };
+        write_bulk(&mut send, &data, &bulk).await.unwrap();
+        send.finish().unwrap();
+        let (_back, mut incoming) = host.accept_stream().await.unwrap();
+        assert_eq!(
+            read_file_msgs(&mut incoming, &mut Deframer::new())
+                .await
+                .unwrap(),
+            [data]
+        );
+        for msg in [
+            FileMsg::Skipped {
+                items: vec![("pipe".into(), 5); 1024],
+            },
+            FileMsg::Resolve {
+                choices: vec![Choice::KeepBoth; 2048],
+            },
+        ] {
+            let (mut send, _recv) = ctrl.open_stream().await.unwrap();
+            assert_eq!(
+                write_bulk(&mut send, &msg, &bulk).await,
+                Err(NetError::Closed("文件传输已取消".into()))
+            );
         }
     }
 

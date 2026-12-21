@@ -1,4 +1,5 @@
-//! 真实 QUIC/H264 的接收阶段反馈。40ms 是显式线程压力，不是设备性能声明。
+//! 真实 H.264 接收阶段。旧协议核对远端阶段回执；WebRTC 核对本地解码和末帧像素。
+//! 40ms 是显式线程压力，不是设备性能声明。
 #![cfg(all(feature = "media", feature = "soft"))]
 
 use peerdesk_core::{
@@ -18,14 +19,110 @@ use peerdesk_net::{
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+const SERVICE: Duration = Duration::from_millis(40);
+const PAUSE: Duration = Duration::from_millis(1200);
+
+// One monotonic clock for the in-process peers. The source index denotes a
+// pixel state, not an encoder submission: RTC may coalesce or refine it.
+#[derive(Debug, Default)]
+struct Timeline {
+    captured: Vec<Duration>,
+    pause: Option<(Duration, Duration)>,
+    decoded: Vec<(Duration, Option<u32>)>,
+    shown: Vec<(Duration, u32, Option<u32>)>,
+}
+
+impl Timeline {
+    fn check(
+        &self,
+        end: u32,
+        deadline: Duration,
+        paused: bool,
+    ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let mut decoded = self.decoded.iter().copied();
+        let mut visible = Vec::new();
+        let mut previous = 0;
+        let mut first_end = None;
+        for &(shown_at, id, pixels) in &self.shown {
+            assert!(id > previous, "受理帧号缺失、重复或倒退 {self:?}");
+            previous = id;
+            let state = pixels.ok_or_else(|| format!("运动像素不可辨认 {self:?}"))?;
+            let captured_at = *self
+                .captured
+                .get(usize::try_from(state)?)
+                .ok_or_else(|| format!("画面没有对应采集 {self:?}"))?;
+            // A decoded picture can be skipped but cannot be reused to
+            // account for two submissions, even for a same-source refresh.
+            assert!(
+                decoded
+                    .any(|(at, value)| { value == pixels && captured_at <= at && at <= shown_at }),
+                "画面没有对应解码 {self:?}"
+            );
+            visible.push(state);
+            if state == end && first_end.is_none() {
+                first_end = Some((captured_at, shown_at, id, visible.len()));
+            }
+        }
+        visible.dedup();
+        assert!(visible.is_sorted(), "画面倒退 {self:?}");
+        assert_eq!(visible.last(), Some(&end), "末态错误 {self:?}");
+        let (captured, shown, accepted, delivered) =
+            first_end.ok_or_else(|| format!("未呈现末态 {self:?}"))?;
+        assert!(shown <= deadline, "末态超过会话期限 {deadline:?} {self:?}");
+        if paused {
+            let (start, resumed) = self.pause.ok_or("未观测到设备暂停")?;
+            assert!(resumed - start >= PAUSE);
+            assert!(
+                self.captured
+                    .iter()
+                    .filter(|&&t| start <= t && t <= resumed)
+                    .count()
+                    >= 2,
+                "暂停期间未形成连续运动 {self:?}"
+            );
+            // Sender IDs start at one and advance only on native acceptance.
+            // Compare the same prefix through the first real final picture;
+            // a later refresh or a stale RTP sample cannot manufacture a gap.
+            assert!(
+                delivered < usize::try_from(accepted)?,
+                "设备暂停后逐帧回放了所有已受理画面 {self:?}"
+            );
+            // Skipping one frame is insufficient if a full legacy queue's
+            // worth of work is still played out once the final state is ready.
+            let limit = SERVICE * u32::try_from(peerdesk_core::media::DECODE_QUEUE_CAPACITY)?;
+            let wait = shown
+                .checked_sub(resumed.max(captured))
+                .ok_or("末态早于恢复")?;
+            assert!(
+                wait < limit,
+                "恢复后末态等待 {wait:?} 达到 {limit:?} {self:?}"
+            );
+        }
+        Ok(visible)
+    }
+}
+
+struct Motion {
+    origin: Instant,
+    events: Mutex<Timeline>,
+}
+impl Motion {
+    fn events(&self) -> std::sync::MutexGuard<'_, Timeline> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 struct Source {
     ticks: u32,
     burst: u32,
+    motion: Arc<Motion>,
 }
 impl ScreenSource for Source {
     fn frame(&mut self) -> Option<Frame> {
@@ -40,6 +137,30 @@ impl ScreenSource for Source {
                 0x000d_0703
             };
             s.fill(20, 40, 50, 50, self.ticks.min(self.burst) * step);
+            // Only the final desktop state has white on the left and black
+            // on the right. A replayed predecessor cannot pass this check.
+            if cfg!(feature = "webrtc") {
+                let (left, right) = if self.ticks >= self.burst {
+                    (0x00ff_ffff, 0)
+                } else {
+                    (0, 0x00ff_ffff)
+                };
+                s.fill(80, 96, 64, 48, left);
+                s.fill(176, 96, 64, 48, right);
+                // The six high-contrast squares encode the actual state
+                // (0..=60); a quality-only refresh keeps the same value.
+                let state = self.ticks.min(self.burst);
+                for bit in 0..6 {
+                    let on = state & (1 << bit) != 0;
+                    s.fill(64 + 32 * bit, 164, 32, 32, if on { 0x00ff_ffff } else { 0 });
+                }
+                if self.ticks <= self.burst {
+                    self.motion
+                        .events()
+                        .captured
+                        .push(self.motion.origin.elapsed());
+                }
+            }
             self.ticks = self.ticks.saturating_add(1);
         }
         Some(Frame::rgb(s))
@@ -49,18 +170,77 @@ struct Input;
 impl InputSink for Input {
     fn inject(&mut self, _: &InputEvent) {}
 }
-struct Sink(Arc<AtomicUsize>);
+struct Sink {
+    shows: Arc<AtomicUsize>,
+    motion: Arc<Motion>,
+}
 impl ScreenSink for Sink {
+    fn deliver(&mut self, id: u32, _ready: bool, picture: &Picture) {
+        self.present(picture);
+        if cfg!(feature = "webrtc") {
+            let at = self.motion.origin.elapsed();
+            self.motion
+                .events()
+                .shown
+                .push((at, id, motion_state(picture)));
+        }
+    }
+
     fn present(&mut self, picture: &Picture) {
         assert!(picture.size().0 > 0);
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.shows.fetch_add(1, Ordering::SeqCst);
     }
 }
+
+fn motion_state(picture: &Picture) -> Option<u32> {
+    // Read six luma samples without converting the whole desktop. Ambiguous
+    // tones and surfaces without actual pixels cannot count as progress.
+    let (w, h) = picture.size();
+    let w = usize::from(w);
+    let row = (usize::from(h) * 3 / 4) * w;
+    let mut state = 0;
+    for bit in 0..6 {
+        let index = row + (5 + 2 * bit) * w / 20;
+        let level = match picture {
+            Picture::Nv12(image) => *image.planes().0.get(index)?,
+            Picture::Rgb(image) => {
+                let [_, _, green, _] = image.pixels().get(index)?.to_be_bytes();
+                green
+            }
+            Picture::Described(_) | Picture::Presented { .. } => return None,
+        };
+        match level {
+            0..=64 => {}
+            192..=255 => state |= 1 << bit,
+            _ => return None,
+        }
+    }
+    Some(state)
+}
+
+fn final_marker(screen: &Screen) -> bool {
+    let tone = |x| {
+        screen.row(x, screen.height() / 2, 1).first().map(|pixel| {
+            let [_, r, g, b] = pixel.to_be_bytes();
+            (u16::from(r) + u16::from(g) + u16::from(b)) / 3
+        })
+    };
+    let third = screen.width() / 3;
+    tone(third).is_some_and(|left| left > 210) && tone(2 * third).is_some_and(|right| right < 45)
+}
+
+struct Completion {
+    at: Instant,
+    service: Duration,
+    outcome: DecodeResult,
+}
+
 struct ActualDecoder {
     inner: peerdesk_media::H264Decoder,
     calls: Arc<AtomicUsize>,
     pictures: Arc<AtomicUsize>,
-    last: Arc<Mutex<Option<Instant>>>,
+    last: Arc<Mutex<Option<Completion>>>,
+    motion: Arc<Motion>,
     mode: usize,
 }
 impl VideoDecoder for ActualDecoder {
@@ -79,32 +259,49 @@ impl VideoDecoder for ActualDecoder {
         h: &FrameHeader,
         d: &[u8],
     ) -> Result<Option<Picture>, peerdesk_core::Error> {
+        let start = Instant::now();
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        // 30 fps 输入、40 ms 服务的一秒突发不足以填满 16 槽。
-        // 首次完成前模拟一次设备暂停，确实触发旧链保护。常规慢解码另测。
-        let pause = if self.mode == 3 && call == 0 {
-            1200
-        } else {
-            40
-        };
-        std::thread::sleep(Duration::from_millis(pause));
+        let paused = self.mode == 3 && call == 0;
+        std::thread::sleep(if paused { PAUSE } else { SERVICE });
+        if paused && cfg!(feature = "webrtc") {
+            let resumed = self.motion.origin.elapsed();
+            self.motion.events().pause = Some((start - self.motion.origin, resumed));
+        }
         let picture = self.inner.decode_picture(h, d)?;
-        if picture.is_some() {
-            self.pictures.fetch_add(1, Ordering::SeqCst);
-            let mut last = self
-                .last
-                .lock()
-                .map_err(|_| peerdesk_core::Error::Inconsistent("测试解码观测锁损坏"))?;
-            *last = Some(Instant::now());
+        let Some(picture) = picture else {
+            return Ok(None);
+        };
+        self.pictures.fetch_add(1, Ordering::SeqCst);
+        if cfg!(feature = "webrtc") {
+            let at = self.motion.origin.elapsed();
+            self.motion
+                .events()
+                .decoded
+                .push((at, motion_state(&picture)));
         }
         // 真码流成功解码后显式注入 NoPicture/Failed；不是声称 OpenH264 自然产生了它们。
-        match self.mode {
+        let result = match self.mode {
             1 => Ok(None),
             2 => Err(peerdesk_core::Error::Inconsistent(
                 "真实解码后的测试故障注入",
             )),
-            _ => Ok(picture),
-        }
+            _ => Ok(Some(picture)),
+        };
+        let mut last = self
+            .last
+            .lock()
+            .map_err(|_| peerdesk_core::Error::Inconsistent("测试解码观测锁损坏"))?;
+        let at = Instant::now();
+        *last = Some(Completion {
+            at,
+            service: at.duration_since(start),
+            outcome: match &result {
+                Ok(Some(_)) => DecodeResult::Picture,
+                Ok(None) => DecodeResult::NoPicture,
+                Err(_) => DecodeResult::Failed,
+            },
+        });
+        result
     }
     fn synchronous_pixels(&self) -> bool {
         self.inner.synchronous_pixels()
@@ -158,6 +355,11 @@ async fn with_proof_support(
     let calls = Arc::new(AtomicUsize::new(0));
     let pictures = Arc::new(AtomicUsize::new(0));
     let shows = Arc::new(AtomicUsize::new(0));
+    let motion = Arc::new(Motion {
+        origin: Instant::now(),
+        events: Mutex::new(Timeline::default()),
+    });
+    let decoder_motion = Arc::clone(&motion);
     let last = Arc::new(Mutex::new(None));
     let c1 = Arc::clone(&calls);
     let p1 = Arc::clone(&pictures);
@@ -175,6 +377,7 @@ async fn with_proof_support(
         options,
         Box::new(Source {
             ticks: 0,
+            motion: Arc::clone(&motion),
             burst: match mode {
                 0 => 12,
                 3 | 4 => 60,
@@ -185,13 +388,28 @@ async fn with_proof_support(
     ));
     let (_input_tx, input_rx) = tokio::sync::mpsc::channel(8);
     let duration = Duration::from_millis(if overload { 3500 } else { 1800 });
+    let established = Arc::new(OnceLock::new());
+    let started = Arc::clone(&established);
     let options = ControllerOptions {
         session: config(&cid, &policy, advertised(viewer_new)),
         deadline_us: 250_000,
         duration: Some(duration),
         clipboard: None,
         on_established: Some(controller::EstablishedHook(Arc::new(move |common, _| {
-            assert_eq!(common.h264_proof().is_some(), host_new && viewer_new);
+            assert!(started.set(Instant::now()).is_ok());
+            if cfg!(feature = "webrtc") {
+                assert!(common.rtc_h264());
+                assert!(common.h264_proof().is_none());
+                for retired in [
+                    Caps::STAGE_TIMING,
+                    Caps::H264_SAME_SOURCE,
+                    Caps::TRANSPORT_CC,
+                ] {
+                    assert!(!common.has(retired));
+                }
+            } else {
+                assert_eq!(common.h264_proof().is_some(), host_new && viewer_new);
+            }
         }))),
         audio: None,
         on_quality: None,
@@ -204,15 +422,18 @@ async fn with_proof_support(
                 calls: Arc::clone(&c1),
                 pictures: Arc::clone(&p1),
                 last: Arc::clone(&l1),
+                motion: Arc::clone(&decoder_motion),
                 mode,
             }))
         }))),
     };
-    let earliest_end = Instant::now() + duration;
     let cr = controller::run(
         cl,
         options,
-        Box::new(Sink(Arc::clone(&shows))),
+        Box::new(Sink {
+            shows: Arc::clone(&shows),
+            motion: Arc::clone(&motion),
+        }),
         input_rx,
         None,
     )
@@ -223,18 +444,77 @@ async fn with_proof_support(
         "前置：必须真的解码原生H264"
     );
     assert!(hr.frames_sent > 0);
+    let earliest_end = *established.get().ok_or("缺少建连通知")? + duration;
+    let completed = last
+        .lock()
+        .map_err(|_| "测试观测锁损坏")?
+        .take()
+        .ok_or("没有原生解码完成")?;
+    assert!(completed.service >= SERVICE);
+    assert_eq!(
+        completed.outcome,
+        match mode {
+            1 => DecodeResult::NoPicture,
+            2 => DecodeResult::Failed,
+            _ => DecodeResult::Picture,
+        }
+    );
     if mode == 0 {
         assert!(shows.load(Ordering::SeqCst) > 0 && cr.screen.is_some());
-        let last_at = (*last.lock().map_err(|_| "测试观测锁损坏")?).ok_or("没有原生解码完成")?;
         let idle = earliest_end
-            .checked_duration_since(last_at)
+            .checked_duration_since(completed.at)
             .unwrap_or_default();
         assert!(
             idle >= Duration::from_millis(200),
             "前置：实际原生工作之后必须有无新帧的静止区间"
         );
     }
-    if !stage_enabled {
+    if cfg!(feature = "webrtc") {
+        // Native frames_sent is a sampled RTP count. The viewer hands off
+        // the newest decoded image, so exact delivery is checked against
+        // actual sink callbacks and the final desktop pixels.
+        assert_eq!(hr.profile, "webrtc");
+        assert!(hr.video_bytes > 0);
+        assert_eq!(
+            cr.frames_delivered,
+            u64::try_from(shows.load(Ordering::SeqCst))?
+        );
+        assert!(cr.frames_delivered <= u64::try_from(pictures.load(Ordering::SeqCst))?);
+        if matches!(mode, 1 | 2) {
+            assert_eq!(cr.frames_delivered, 0);
+            assert!(cr.screen.is_none());
+        } else {
+            assert_eq!(cr.bad_frames, 0);
+            assert!(cr.video_bytes > 0);
+            let events = motion.events();
+            assert!(
+                cr.screen.as_ref().is_some_and(final_marker),
+                "未追上停手后的最后一帧 {events:?}"
+            );
+            assert_eq!(u64::try_from(events.shown.len())?, cr.frames_delivered);
+            let end = if overload { 60 } else { 12 };
+            let visible = events.check(end, earliest_end - motion.origin, mode == 3)?;
+            if overload {
+                assert!(hr.frames_sent >= 10, "持续滚动不能只发送首尾帧");
+            }
+            if mode == 4 {
+                assert!(cr.frames_delivered >= 10, "普通慢解码必须保持运动画面");
+                assert!(visible.len() >= 10, "不能用同源补清代替动作 {visible:?}");
+                for band in [0..20, 20..40, 40..60] {
+                    assert!(
+                        visible.iter().any(|state| band.contains(state)),
+                        "缺少运动阶段 {band:?}，实见 {visible:?}"
+                    );
+                }
+            } else if mode == 3 {
+                assert!(visible.len() < 61, "暂停后应跳过部分源状态 {visible:?}");
+            } else if mode == 0 {
+                assert!(cr.frames_delivered >= 2, "短突发必须产生多帧");
+                assert!(visible.len() >= 2, "短突发没有可见变化 {visible:?}");
+            }
+        }
+    }
+    if cfg!(feature = "webrtc") || !stage_enabled {
         assert!(hr.peer_stage.is_none());
         assert_eq!(hr.last_decode, LastDecode::NotNegotiated);
         assert_eq!(cr.stage_added_wire_bytes, 0);
@@ -335,7 +615,7 @@ async fn slow_decoder_catches_up_after_scrolling_stops() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn office_burst_to_40ms_decoder_preserves_all_frames() -> TestResult {
+async fn office_burst_to_40ms_decoder_keeps_motion_and_final_picture() -> TestResult {
     actual_session(4, true).await
 }
 

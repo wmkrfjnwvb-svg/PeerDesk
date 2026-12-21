@@ -1,6 +1,9 @@
 //! 声音：真实 QUIC 会话，被控端用合成的声音，控制端用录音器（测试不碰开发者电脑的声卡）。
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+#[path = "support/picture.rs"]
+mod picture;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +29,7 @@ fn session(id: &Identity, caps: Caps) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: caps.with(Caps::TRANSPORT_CC),
+        caps: picture::caps(caps),
         policy: Policy::recommended(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
@@ -85,6 +88,7 @@ async fn session_with_capture(
     let recorder = Arc::new(Recorder::default());
     let (switch, on) = watch::channel(false);
     let (tx, rx) = mpsc::channel(4);
+    let (ready, mut established) = mpsc::unbounded_channel();
     let ctrl = tokio::spawn(controller::run(
         ctrl_link,
         ControllerOptions {
@@ -94,7 +98,9 @@ async fn session_with_capture(
             deadline_us: 200_000,
             duration: None,
             clipboard: None,
-            on_established: None,
+            on_established: Some(controller::EstablishedHook(Arc::new(move |caps, _| {
+                let _ = ready.send(caps);
+            }))),
             on_link: None,
             view: None,
             on_quality: None,
@@ -107,7 +113,17 @@ async fn session_with_capture(
         rx,
         None,
     ));
+    // 未协商声音时也要确认画面会话已建立，避免把握手失败当成静音。
+    let negotiated = tokio::time::timeout(Duration::from_secs(5), established.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(negotiated.has(Caps::AUDIO), host_caps.has(Caps::AUDIO));
     let stop = move || {
+        assert!(
+            !ctrl.is_finished() && !host_task.is_finished(),
+            "画面会话提前结束"
+        );
         drop(tx);
         ctrl.abort();
         host_task.abort();
@@ -164,7 +180,8 @@ async fn old_host_without_sound_support_plays_nothing() {
     let (recorder, switch, stop) = session_with(Caps::AUDIO, false).await;
     switch.send(true).unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(recorder.frames().iter().all(|f| energy(f) < 1.0));
+    let frames = recorder.frames();
+    assert!(!frames.is_empty() && frames.iter().all(|f| energy(f) < 1.0));
     // 远程窗口关掉、开关被丢弃：会话照常，不再理会开关
     drop(switch);
     tokio::time::sleep(Duration::from_millis(200)).await;

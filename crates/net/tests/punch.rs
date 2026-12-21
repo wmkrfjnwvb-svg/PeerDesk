@@ -425,7 +425,21 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
         ticket,
         media: None,
     };
-    let ctrl_public = UdpSocket::bind(any()).await.unwrap();
+    // Both NATs are simulated on one machine. The host binds wildcard UDP
+    // ports and accepts a matching nonce from the advertised controller IP.
+    // With the same address on both sides a real random spray can hit one
+    // of those ports before its first send and cancel the other 127 sockets,
+    // bypassing our public observer. Keep the random ports and actual nonce.
+    let coordinated = matches!(scenario, Scenario::Public | Scenario::LateLan);
+    let ctrl_public = if coordinated {
+        let alias = SocketAddr::from(([127, 0, 0, 2], 0));
+        match UdpSocket::bind(alias).await {
+            Ok(socket) => socket,
+            Err(_) => UdpSocket::bind(any()).await.unwrap(),
+        }
+    } else {
+        UdpSocket::bind(any()).await.unwrap()
+    };
     let host_public = UdpSocket::bind(any()).await.unwrap();
     let lan = UdpSocket::bind(any()).await.unwrap();
     let lan_addr = if scenario == Scenario::FastLan {
@@ -463,20 +477,56 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
     } else {
         (answer(&host, &incoming).await.unwrap(), None)
     };
+    let controller = ctrl.local_addr().unwrap();
+    let same_ip = coordinated && ctrl_public.local_addr().unwrap().ip() == controller.ip();
+    let ready = tokio::sync::Notify::new();
     let started = std::time::Instant::now();
     let lookup = Lookup::Device(host_fp);
-    let dialing = dial(&ctrl, &server, &lookup, PathPolicy::Auto);
-    let first_probe = async |s: &UdpSocket| {
-        tokio::time::timeout(Duration::from_millis(1250), recv_probe(s, &nonce))
-            .await
-            .ok()
-            .map(|_| started.elapsed())
+    let dialing = async {
+        if same_ip {
+            // On systems without an extra IPv4 loopback address, wait for
+            // the first genuine host ICE ping to give its socket pool a head
+            // start. This wait counts towards all the original deadlines.
+            ready.notified().await;
+        }
+        dial(&ctrl, &server, &lookup, PathPolicy::Auto).await
+    };
+    let first_probe = async |s: &UdpSocket, from_controller: bool| {
+        tokio::time::timeout(Duration::from_millis(1250), async {
+            if same_ip && !from_controller {
+                let mut buf = [0; 128];
+                loop {
+                    let (len, from) = s.recv_from(&mut buf).await.unwrap();
+                    if from == host.local_addr().unwrap()
+                        && peerdesk_core::paths::Ping::decode(&buf[..len])
+                            .is_some_and(|ping| !ping.pong && ping.nonce == nonce)
+                    {
+                        ready.notify_one();
+                        break;
+                    }
+                }
+            }
+            loop {
+                let (port, from) = recv_probe(s, &nonce).await;
+                // A spray hitting the controller's own public observer
+                // cannot stand in for a probe from the host's socket pool.
+                if port == s.local_addr().unwrap().port() && (from == controller) == from_controller
+                {
+                    break started.elapsed();
+                }
+            }
+        })
+        .await
+        .ok()
     };
     let public = async {
         let (ctrl_at, host_at) = if scenario == Scenario::LegacyHost {
-            (first_probe(&host_public).await, None)
+            (first_probe(&host_public, true).await, None)
         } else {
-            tokio::join!(first_probe(&host_public), first_probe(&ctrl_public))
+            tokio::join!(
+                first_probe(&host_public, true),
+                first_probe(&ctrl_public, false)
+            )
         };
         let link = if matches!(scenario, Scenario::LateLan | Scenario::FastLan) {
             None

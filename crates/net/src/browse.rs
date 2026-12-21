@@ -484,7 +484,7 @@ pub(crate) async fn serve_for(
     allowed: bool,
     progress: &Progress,
     caps: Caps,
-    _remote: Option<crate::Fingerprint>,
+    _remote: Option<&Link>,
 ) -> Result<Vec<FileResult>, NetError> {
     let request = Request::decode(&read_body(&mut recv).await?)?;
     let reply = |r: Reply| r.frame().map_err(NetError::from);

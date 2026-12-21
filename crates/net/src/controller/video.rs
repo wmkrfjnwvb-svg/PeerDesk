@@ -156,9 +156,9 @@ impl Video {
         (quality, reactions)
     }
 
-    pub fn finish(mut self, now: Time) -> Totals {
+    pub fn finish(mut self, now: Time) -> (Totals, crate::rtc::Signaling) {
         self.totals.reactions = self.inputs.finish_window(now, true);
-        self.totals
+        (self.totals, self.viewer.stop())
     }
 }
 

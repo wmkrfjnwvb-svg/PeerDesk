@@ -9,6 +9,12 @@
     clippy::panic
 )]
 
+#[path = "support/picture.rs"]
+mod picture;
+#[cfg(not(feature = "webrtc"))]
+#[path = "support/view_only.rs"]
+mod view_only;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -689,7 +695,7 @@ fn hello_with(purpose: Purpose) -> Control {
     Control::Hello {
         version: peerdesk_core::proto::VERSION,
         device_id: 7,
-        caps: Caps::ALL,
+        caps: picture::caps(Caps::ALL),
         region: String::new(),
         suites: vec![peerdesk_core::crypto::Suite::Aes256Gcm],
         purpose,
@@ -724,93 +730,4 @@ async fn host_view_only_rejects_tools_before_open_even_for_trusted_devices() {
             .unwrap();
         assert!(matches!(result, Admission::Refused(why) if why.contains("仅允许观看")));
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_view_only_keeps_picture_and_rejects_raw_input_and_side_streams() {
-    use peerdesk_net::clipsync::{ClipboardHandle, MemClipboard};
-    use peerdesk_net::stream::write_kind;
-    let rig = rig().await;
-    let dst = temp_dir("read-only");
-    let mut opts = HostOptions::new(config(&rig.host_id), 30, dst.clone());
-    opts.view_only = true;
-    opts.session.caps = Caps::ALL;
-    opts.permissions.terminal = true;
-    opts.clipboard = Some(ClipboardHandle(Arc::new(MemClipboard::default())));
-    let input = Recorder::default();
-    let host = tokio::spawn(host::serve(
-        rig.host_link,
-        opts,
-        Box::new(peerdesk_net::demo::DemoDesktop::new(320, 180, 1)),
-        Box::new(input.clone()),
-    ));
-    // 模拟旧端或自行打开旁路的控制端，绕开控制端 UI，直接走 QUIC。
-    let link = rig.ctrl_link;
-    let (mut send, mut recv) = link.open_stream().await.unwrap();
-    write_kind(&mut send, StreamKind::Control).await.unwrap();
-    write_control(&mut send, &hello_with(Purpose::PICTURE))
-        .await
-        .unwrap();
-    let Control::Accept { caps, purpose, .. } = read_control(&mut recv).await.unwrap() else {
-        panic!("画面握手被拒绝")
-    };
-    assert_eq!(purpose, Purpose::VIEW_ONLY);
-    for forbidden in [
-        Caps::POWER,
-        Caps::CLIPBOARD,
-        Caps::CLIPBOARD_FILES,
-        Caps::CLIPBOARD_PULL,
-        Caps::AUDIO,
-        Caps::TERMINAL,
-        Caps::FILE_BROWSE,
-        Caps::FILE_OPS,
-        Caps::FILE_DIRS,
-        Caps::INPUT_STAMP,
-    ] {
-        assert!(!caps.has(forbidden));
-    }
-    let mut sender = InputSender::new();
-    sender.push(InputEvent::MouseMove { x: 100, y: 200 });
-    sender.push(InputEvent::Key {
-        code: 4,
-        down: true,
-    });
-    link.send(Channel::Input, &sender.packet().unwrap().unwrap())
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (mut ack, mut video) = (false, false);
-        while !(ack && video) {
-            let (header, _) = link.recv().await.unwrap();
-            ack |= header.channel == Channel::Input;
-            video |= header.channel == Channel::Video;
-        }
-        // 旁路流在读取种类后即关闭，不等待文件名、剪贴板或指令。
-        for kind in [
-            StreamKind::File,
-            StreamKind::Browse,
-            StreamKind::Terminal,
-            StreamKind::Power,
-            StreamKind::Clipboard,
-            StreamKind::Audio,
-        ] {
-            let (mut tx, mut rx) = link.open_stream().await.unwrap();
-            write_kind(&mut tx, kind).await.unwrap();
-            assert!(
-                !matches!(rx.read(&mut [0; 1]).await, Ok(Some(_))),
-                "{kind:?}"
-            );
-        }
-    })
-    .await
-    .unwrap();
-    link.close("done");
-    let report = tokio::time::timeout(Duration::from_secs(5), host)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.input_events, 0);
-    assert_eq!(report.input_denied, 2);
-    assert!(input.0.lock().unwrap().is_empty());
-    assert_eq!(std::fs::read_dir(dst).unwrap().count(), 0);
 }

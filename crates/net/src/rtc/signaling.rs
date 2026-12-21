@@ -139,6 +139,59 @@ pub(super) async fn write_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn signaling_fin_without_control_bye_is_an_error_on_a_live_link() {
+        use crate::stream::{read_control, write_control};
+        use crate::{Identity, Node};
+        use peerdesk_core::crypto::Policy;
+        use peerdesk_core::proto::Control;
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let policy = Policy::recommended();
+            let addr = ([127, 0, 0, 1], 0).into();
+            let id = Identity::generate().unwrap();
+            let host = Node::bind(addr, &id, &policy).unwrap();
+            let viewer = Node::bind(addr, &Identity::generate().unwrap(), &policy).unwrap();
+            let pin = id.fingerprint();
+            let (client, server) = tokio::join!(
+                viewer.connect(host.local_addr().unwrap(), Some(&pin)),
+                host.accept()
+            );
+            let (host, viewer) = (server.unwrap().unwrap(), client.unwrap());
+            let (mut request, mut response) = viewer.open_stream().await.unwrap();
+            let ping = Control::Ping { nonce: 7 };
+            write_control(&mut request, &ping).await.unwrap();
+            let (mut reply, mut incoming) = host.accept_stream().await.unwrap();
+            assert_eq!(read_control(&mut incoming).await.unwrap(), ping);
+
+            let route = Route::Direct { stun: None };
+            let (h, v) = tokio::join!(bind(&host, true, &route), bind(&viewer, false, &route));
+            let (_h_tx, h_rx) = h.unwrap();
+            let (mut v_tx, _v_rx) = v.unwrap();
+            // A complete Answer followed by FIN at a message boundary is still
+            // unexpected during a live session. Control remains usable.
+            v_tx.write_all(&[2, 0, 0, 0, 1, b'a']).await.unwrap();
+            v_tx.finish().unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            assert!(matches!(
+                read_loop(h_rx, true, tx).await,
+                Err(NetError::Closed(_))
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Notice::Remote(Signal::Answer, _))
+            ));
+            let pong = Control::Pong { nonce: 7 };
+            write_control(&mut reply, &pong).await.unwrap();
+            assert_eq!(read_control(&mut response).await.unwrap(), pong);
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn one_description_then_bounded_trickle_per_generation() {
         for host in [false, true] {

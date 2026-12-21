@@ -3,6 +3,8 @@
 
 #[path = "support/clipboard.rs"]
 mod clipboard_fixture;
+#[path = "support/picture.rs"]
+mod picture;
 
 use clipboard_fixture::Files;
 use std::net::SocketAddr;
@@ -13,23 +15,50 @@ use peerdesk_core::clipboard::{pack_files, Clip, ClipKind, Limits, PackedFile};
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::proto::Caps;
 use peerdesk_core::session::SessionConfig;
-use peerdesk_net::clipsync::{ClipNote, ClipboardHandle, MemClipboard};
+use peerdesk_net::clipsync::{ClipNote, ClipboardHandle, Copied, MemClipboard, SystemClipboard};
 use peerdesk_net::controller::{self, ControllerOptions};
 use peerdesk_net::demo::{CountSink, DemoDesktop};
 use peerdesk_net::host::{self, HostOptions, InputSink};
 use peerdesk_net::{Identity, Node};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 struct NoInput;
 impl InputSink for NoInput {
     fn inject(&mut self, _: &peerdesk_core::input::InputEvent) {}
 }
 
+/// 只观察同步任务的真实版本读取。测试自己查询内存剪贴板不会触发就绪。
+#[derive(Default)]
+struct Observed {
+    inner: Arc<MemClipboard>,
+    baseline: Notify,
+}
+
+impl SystemClipboard for Observed {
+    fn change_count(&self) -> u64 {
+        let version = self.inner.change_count();
+        self.baseline.notify_one();
+        version
+    }
+
+    fn read(&self) -> Option<Copied> {
+        self.inner.read()
+    }
+
+    fn write(&self, clip: &Clip) -> Result<u64, String> {
+        self.inner.write(clip)
+    }
+
+    fn note(&self, note: ClipNote) {
+        self.inner.note(note);
+    }
+}
+
 fn session(id: &Identity, caps: Caps) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: caps.with(Caps::TRANSPORT_CC).with(Caps::FILE_BROWSE),
+        caps: picture::caps(caps).with(Caps::FILE_BROWSE),
         policy: Policy::recommended(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
@@ -42,7 +71,9 @@ async fn arrives(clip: &MemClipboard, want: &Clip) -> Duration {
     while clip.get().as_ref() != Some(want) {
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "剪贴板内容没有到达"
+            "剪贴板内容没有到达，类型 {:?}，大小 {} 字节",
+            want.kind,
+            want.data.len()
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -70,10 +101,8 @@ async fn session_with<F, Fut>(
     let (host_link, ctrl_link) = (h.unwrap().unwrap(), c.unwrap());
 
     let files = Files::new(&host_id, &ctrl_id);
-    let (host_clip, ctrl_clip) = (
-        Arc::new(MemClipboard::default()),
-        Arc::new(MemClipboard::default()),
-    );
+    let host_clip = Arc::new(Observed::default());
+    let ctrl_clip = Arc::new(Observed::default());
     let mut opts = HostOptions::new(session(&host_id, host_caps), 30, std::env::temp_dir());
     opts.clipboard = host_has_clipboard.then(|| ClipboardHandle(host_clip.clone()));
     opts.permissions.clipboard = host_allows;
@@ -84,10 +113,11 @@ async fn session_with<F, Fut>(
         Box::new(DemoDesktop::new(320, 180, 1)),
         Box::new(NoInput),
     ));
-    let os_report = Arc::new(std::sync::Mutex::new(None));
-    let probe = controller::EstablishedHook(Arc::new(|_, _| {}));
+    let (seen_os, mut os_report) = mpsc::channel(1);
+    let probe = controller::EstablishedHook(Arc::new(move |caps: Caps, name: &str| {
+        seen_os.try_send((caps.os(), name.to_owned())).unwrap();
+    }));
     assert_eq!(format!("{probe:?}"), "EstablishedHook");
-    let seen_os = Arc::clone(&os_report);
     let (tx, rx) = mpsc::channel(4);
     let ctrl = tokio::spawn(controller::run(
         ctrl_link,
@@ -103,11 +133,7 @@ async fn session_with<F, Fut>(
             deadline_us: 200_000,
             duration: None,
             clipboard: Some(files.wrap(ClipboardHandle(ctrl_clip.clone()))),
-            on_established: Some(controller::EstablishedHook(Arc::new(
-                move |caps: Caps, name: &str| {
-                    *seen_os.lock().unwrap() = Some((caps.os(), name.to_owned()));
-                },
-            ))),
+            on_established: Some(probe),
             on_link: None,
             view: None,
             on_quality: None,
@@ -117,19 +143,29 @@ async fn session_with<F, Fut>(
         rx,
         None,
     ));
-    // 只建立画面会话和剪贴板基线。没有复制就不能预先建立文件连接。
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // 握手完成时控制端得知了被控端的系统和电脑名（新版本被控端在 Accept 里带上）
+    // 画面就绪后才启动剪贴板。未授权、未协商或无设备时不能等不存在的基线。
+    let peer = tokio::time::timeout(Duration::from_secs(5), os_report.recv())
+        .await
+        .unwrap();
     assert_eq!(
-        *os_report.lock().unwrap(),
+        peer,
         Some((
             peerdesk_core::proto::PeerOs::current(),
             "测试电脑 01".into()
         ))
     );
+    if host_caps.has(Caps::CLIPBOARD) && host_allows && host_has_clipboard {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            ctrl_clip.baseline.notified().await;
+            host_clip.baseline.notified().await;
+        })
+        .await
+        .unwrap();
+    }
+    // 没有复制就不能预先建立文件连接。
     assert_eq!((files.requests(), files.connections()), (0, 0));
     assert!(files.link().is_none());
-    script(host_clip, ctrl_clip, files).await;
+    script(host_clip.inner.clone(), ctrl_clip.inner.clone(), files).await;
     drop(tx);
     ctrl.abort();
     let _ = ctrl.await;

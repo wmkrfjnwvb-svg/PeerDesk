@@ -1791,6 +1791,7 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
         }
 
         fn write(&self, _: &Clip) -> Result<u64, String> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
             Err("虚拟文件不应直接写入剪贴板".into())
         }
 
@@ -1821,7 +1822,8 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     let (_host, _viewer, server, client) = loopback_links(&server_id, &client_id, &policy).await;
     let config = |id: &Identity| {
         let mut cfg = session(id, &policy, Auth::Password("test-paste".into()));
-        cfg.caps = Caps::TRANSPORT_CC
+        cfg.caps = Caps::H264
+            .with(Caps::TRANSPORT_CC)
             .with(Caps::CLIPBOARD)
             .with(Caps::CLIPBOARD_FILES)
             .with(Caps::CLIPBOARD_PULL)
@@ -1902,6 +1904,8 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     assert_eq!(clip.change_count(), paused);
     assert!(clip.publish(offer.clone()).is_err());
     assert!(clip.write(&Clip::text("late")).is_err());
+    assert_eq!(local.writes.load(Ordering::Relaxed), 0);
+    assert!(local.offer.lock().unwrap().is_none());
     assert_eq!((files.requests(), files.connections()), (1, 1));
     assert!(files.link().is_some());
     clip.note(ClipNote::Transfer(task.clone()));
@@ -1911,9 +1915,11 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     mode.toggle(|| {});
     assert!(!offer.current(), "重新控制不能复活旧的文件清单");
     assert!(clip.publish(offer).is_err());
+    assert!(local.offer.lock().unwrap().is_none());
     viewer_task.abort();
     host_task.abort();
     let _ = tokio::join!(viewer_task, host_task);
+    assert_eq!(local.writes.load(Ordering::Relaxed), 0);
     assert!(local.offer.lock().unwrap().is_none());
     assert_ne!(clip.change_count(), paused);
     std::fs::remove_file(pasted).unwrap();

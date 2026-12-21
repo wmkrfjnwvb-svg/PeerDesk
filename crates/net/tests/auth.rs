@@ -1,6 +1,9 @@
 //! 真实连接上的访问授权：密码、锁定、受信任设备、权限。
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+#[path = "support/picture.rs"]
+mod picture;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -11,8 +14,8 @@ use peerdesk_core::crypto::Policy;
 use peerdesk_core::input::InputEvent;
 use peerdesk_core::proto::Caps;
 use peerdesk_core::session::SessionConfig;
-use peerdesk_net::controller::{self, ControllerOptions, ControllerReport, ScreenSink, Upload};
-use peerdesk_net::demo::DemoDesktop;
+use peerdesk_net::controller::{self, ControllerOptions, ControllerReport, Upload};
+use peerdesk_net::demo::{CountSink, DemoDesktop};
 use peerdesk_net::host::{self, HostOptions, HostReport, InputSink, Permissions};
 use peerdesk_net::reason::Reason;
 use peerdesk_net::{Identity, NetError, Node};
@@ -39,17 +42,12 @@ impl InputSink for Count {
         *self.0.lock().unwrap() += 1;
     }
 }
-struct Null;
-impl ScreenSink for Null {
-    fn present(&mut self, _: &peerdesk_core::frame::Picture) {}
-}
 
 fn cfg(id: &Identity, auth: Auth) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "t".into(),
-        // 这组测试用块编码：两种编码路径都要有会话级的测试。
-        caps: Caps(0).with(Caps::TRANSPORT_CC),
+        caps: picture::caps(Caps(0)),
         policy: Policy::recommended(),
         auth,
         binding: Vec::new(),
@@ -104,7 +102,7 @@ async fn attempt(
     let host_task = tokio::spawn(host::serve(
         host_link,
         opts,
-        Box::new(DemoDesktop::new(320, 240, 1).with_limit(10_000)),
+        Box::new(DemoDesktop::new(320, 240, 1)),
         Box::new(count.clone()),
     ));
     let (tx, rx) = mpsc::channel(8);
@@ -120,6 +118,7 @@ async fn attempt(
     })
     .await
     .unwrap();
+    let sink = CountSink::new();
     let result = controller::run(
         ctrl_link,
         ControllerOptions {
@@ -127,7 +126,12 @@ async fn attempt(
             record: None,
             session: cfg(&w.ctrl_id, ctrl_auth),
             deadline_us: host::FRAME_DEADLINE_US,
-            duration: Some(Duration::from_millis(200)),
+            // 实时首图经过编码、原生播放时钟、解码和界面交付。
+            duration: Some(if cfg!(feature = "webrtc") {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(200)
+            }),
             clipboard: None,
             on_established: None,
             on_link: None,
@@ -135,7 +139,7 @@ async fn attempt(
             on_quality: None,
             audio: None,
         },
-        Box::new(Null),
+        Box::new(sink.clone()),
         rx,
         upload,
     )
@@ -145,6 +149,13 @@ async fn attempt(
         .unwrap()
         .unwrap();
     let injected = *count.0.lock().unwrap();
+    match &result {
+        Ok(report) => {
+            assert!(sink.count() > 0, "认证后未收到画面：{report:?}");
+            assert_eq!(sink.count(), report.frames_delivered);
+        }
+        Err(_) => assert_eq!(sink.count(), 0, "拒绝的会话不能出图"),
+    }
     (result, host_result, injected)
 }
 
@@ -272,6 +283,7 @@ async fn view_only_and_no_files_permissions_are_enforced() {
     assert!(h.files.is_empty());
     // 上传被被控端中止：控制端看到的是没有结果的文件
     let c = c.unwrap();
+    assert_eq!(c.files.len(), 1);
     assert!(c.files.iter().all(|f| f.outcome.is_none()), "{:?}", c.files);
     assert_eq!(c.input_unacked, 0, "被拒绝的输入仍然被确认，不会无限重发");
     assert!(c.frames_delivered > 0, "仍然可以观看");

@@ -1,261 +1,38 @@
 //! 对端行为异常时的健壮性：畸形数据报、乱序的控制消息、中途消失、文件传输中止。
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::time::Duration;
 
-use peerdesk_core::crypto::{Policy, Suite};
 use peerdesk_core::file::{Deframer, FileMeta, FileMsg};
-use peerdesk_core::input::InputEvent;
-use peerdesk_core::proto::{Caps, Channel, Control, VERSION};
+use peerdesk_core::proto::{Caps, Channel, Control};
 use peerdesk_core::session::SessionConfig;
-use peerdesk_net::controller::{self, ControllerOptions, ScreenSink, Upload};
+use peerdesk_net as net;
+use peerdesk_net::controller::{self, ControllerOptions, Upload};
 use peerdesk_net::demo::DemoDesktop;
 use peerdesk_net::files::{receive_files, send_files};
-use peerdesk_net::host::{self, HostOptions, InputSink};
+use peerdesk_net::host::{self, HostOptions};
 use peerdesk_net::reason::Reason;
 use peerdesk_net::stream::{
     read_control, read_file_msgs, read_kind, write_control, write_file_msg, write_kind, StreamKind,
 };
-use peerdesk_net::{Identity, Link, NetError, Node};
+use peerdesk_net::{Link, NetError};
 use quinn::{RecvStream, SendStream};
 use tokio::sync::mpsc;
 
-fn any() -> SocketAddr {
-    ([127, 0, 0, 1], 0).into()
-}
+#[path = "misbehave/fixture.rs"]
+mod fixture;
+#[path = "support/picture.rs"]
+mod picture;
+use fixture::*;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("peerdesk-mis-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn cfg() -> SessionConfig {
-    SessionConfig {
-        device_id: 7,
-        region: "t".into(),
-        caps: Caps::H264.with(Caps::TRANSPORT_CC),
-        policy: Policy::recommended(),
-        auth: peerdesk_core::auth::Auth::Open,
-        binding: Vec::new(),
-    }
-}
-
-struct Null;
-impl InputSink for Null {
-    fn inject(&mut self, _: &InputEvent) {}
-}
-impl ScreenSink for Null {
-    fn present(&mut self, _: &peerdesk_core::frame::Picture) {}
-}
-
-/// 持有两个端点，保证测试期间它们不被关闭。
-struct Nodes(#[allow(dead_code)] Node, #[allow(dead_code)] Node);
-
-/// 返回 (接受方的连接, 发起方的连接)。
-async fn links() -> (Nodes, Link, Link) {
-    let policy = Policy::recommended();
-    let a = Node::bind(any(), &Identity::generate().unwrap(), &policy).unwrap();
-    let b = Node::bind(any(), &Identity::generate().unwrap(), &policy).unwrap();
-    let addr = a.local_addr().unwrap();
-    let (out, inc) = tokio::join!(b.connect(addr, None), a.accept());
-    (Nodes(a, b), inc.unwrap().unwrap(), out.unwrap())
-}
-
-fn hello() -> Control {
-    Control::Hello {
-        version: VERSION,
-        device_id: 9,
-        caps: Caps::H264.with(Caps::TRANSPORT_CC),
-        region: "t".into(),
-        suites: vec![Suite::Aes256Gcm],
-        purpose: peerdesk_core::proto::Purpose::PICTURE,
-    }
-}
-
-/// 手工完成控制端一侧的握手。
-async fn raw_controller_handshake(link: &Link) -> (SendStream, RecvStream) {
-    let (mut send, mut recv) = link.open_stream().await.unwrap();
-    write_kind(&mut send, StreamKind::Control).await.unwrap();
-    write_control(&mut send, &hello()).await.unwrap();
-    assert!(matches!(
-        read_control(&mut recv).await.unwrap(),
-        Control::Accept { .. }
-    ));
-    (send, recv)
-}
-
-/// 手工完成被控端一侧的握手，用 `answer` 作为应答。
-async fn raw_host_handshake(link: &Link, answer: &Control) -> (SendStream, RecvStream) {
-    let (mut send, mut recv) = link.accept_stream().await.unwrap();
-    assert_eq!(read_kind(&mut recv).await.unwrap(), StreamKind::Control);
-    assert!(matches!(
-        read_control(&mut recv).await.unwrap(),
-        Control::Hello { .. }
-    ));
-    write_control(&mut send, answer).await.unwrap();
-    (send, recv)
-}
-
-const ACCEPT: Control = Control::Accept {
-    suite: Suite::Aes256Gcm,
-    session_id: 1,
-    caps: Caps::H264.with(Caps::TRANSPORT_CC),
-    name: String::new(),
-    purpose: peerdesk_core::proto::Purpose::PICTURE,
-};
+// With WebRTC the same picture cases are registered inside rtc.rs so they can
+// bind the real private media endpoint without making it part of the public API.
+#[cfg(not(feature = "webrtc"))]
+#[path = "misbehave/established.rs"]
+mod established;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn host_survives_a_hostile_controller() {
-    let (_nodes, host_link, raw) = links().await;
-    let host_task = tokio::spawn(host::serve(
-        host_link,
-        HostOptions::new(cfg(), 50, temp_dir("h1")),
-        Box::new(DemoDesktop::new(320, 240, 1)),
-        Box::new(Null),
-    ));
-    let (mut send, mut recv) = raw_controller_handshake(&raw).await;
-
-    // 四个畸形或不该出现的数据报
-    raw.send(Channel::Video, b"controller must not send video")
-        .unwrap();
-    raw.send(Channel::Cursor, b"x").unwrap();
-    raw.send(Channel::Input, &[0xff; 9]).unwrap();
-    raw.send_raw(vec![0u8; 30]).unwrap(); // 魔数不对
-    raw.send(Channel::Control, b"not a feedback message")
-        .unwrap();
-    // 超过当前路径允许的数据报长度：本地丢掉这一片（相当于丢包），不当作错误、不断开会话
-    // （窄带宽上路径 MTU 会被 QUIC 调小，原来当错误处理时会话直接断开）
-    assert_eq!(raw.send_raw(vec![0u8; 60_000]), Ok(()));
-
-    // 第二条控制流：被拒绝但不影响会话
-    let (mut dup, _dup_recv) = raw.open_stream().await.unwrap();
-    write_kind(&mut dup, StreamKind::Control).await.unwrap();
-    // 未知类型的流
-    let (mut unknown, _unknown_recv) = raw.open_stream().await.unwrap();
-    unknown.write_all(&[77]).await.unwrap();
-
-    // 控制流上：Ping 得到 Pong；其他消息被忽略
-    write_control(&mut send, &Control::Pong { nonce: 5 })
-        .await
-        .unwrap();
-    write_control(&mut send, &hello()).await.unwrap();
-    write_control(&mut send, &Control::Ping { nonce: 42 })
-        .await
-        .unwrap();
-    assert_eq!(
-        read_control(&mut recv).await.unwrap(),
-        Control::Pong { nonce: 42 }
-    );
-
-    // 会话还活着：画面照常到达
-    let (header, _) = raw.recv().await.unwrap();
-    assert_eq!(header.channel, Channel::Video);
-
-    // 数据报和控制流是两条独立的路：先给被控端留出时间把上面的数据报处理完，再结束会话。
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    // 声称长度超限的控制消息：被控端结束会话，而不是去分配内存
-    send.write_all(&5000u16.to_be_bytes()).await.unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(10), host_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.end, "对端结束会话");
-    assert_eq!(report.bad_datagrams, 5);
-    assert_eq!(report.input_events, 0);
-    assert!(report.frames_sent > 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn controller_survives_a_hostile_host() {
-    let (_nodes, raw, ctrl_link) = links().await;
-    let (tx, rx) = mpsc::channel(8);
-    let ctrl_task = tokio::spawn(controller::run(
-        ctrl_link,
-        ControllerOptions {
-            decoder: None,
-            record: None,
-            session: cfg(),
-            deadline_us: 30_000,
-            duration: None,
-            clipboard: None,
-            on_established: None,
-            on_link: None,
-            view: None,
-            on_quality: None,
-            audio: None,
-        },
-        Box::new(Null),
-        rx,
-        None,
-    ));
-    let (mut send, _recv) = raw_host_handshake(&raw, &ACCEPT).await;
-
-    // 分片头非法（总数为 0）
-    raw.send(Channel::Video, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
-        .unwrap();
-    // 视频头被截断
-    raw.send(Channel::Video, &[1, 2, 3]).unwrap();
-    // 输入确认长度不对
-    raw.send(Channel::Input, &[1, 2, 3]).unwrap();
-    // 不该出现的通道
-    raw.send(Channel::File, b"x").unwrap();
-    // 魔数不对
-    raw.send_raw(vec![9u8; 40]).unwrap();
-    // 帧上带输入序号的戳被截断
-    raw.send(Channel::Control, &[peerdesk_core::reaction::TAG, 1, 0])
-        .unwrap();
-    // 只发一帧的前半：超过截止时间后作废
-    raw.send(Channel::Video, &[0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0, 4, 1, 1])
-        .unwrap();
-    // 一帧完整送达，但内容不是合法的码流：解码失败，不影响会话
-    let mut junk_frame = vec![0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 3];
-    junk_frame.extend_from_slice(b"this is not a tile stream");
-    raw.send(Channel::Video, &junk_frame).unwrap();
-    // 控制流上不相关的消息被忽略
-    write_control(&mut send, &Control::Ping { nonce: 1 })
-        .await
-        .unwrap();
-    write_control(&mut send, &ACCEPT).await.unwrap();
-
-    // 控制端的输入仍然能发出来
-    tx.send(InputEvent::Key {
-        code: 4,
-        down: true,
-    })
-    .await
-    .unwrap();
-    loop {
-        let (header, _) = raw.recv().await.unwrap();
-        if header.channel == Channel::Input {
-            break;
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    write_control(&mut send, &Control::Bye).await.unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(10), ctrl_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.end, "对端结束会话");
-    assert_eq!(report.bad_datagrams, 6);
-    assert_eq!(report.frames_delivered, 0);
-    assert_eq!(report.bad_frames, 1);
-    assert!(report.screen.is_none());
-    // 半帧（帧 5）超时作废；它参考的帧 4 一个分片都没来，请求整帧重传等不到，也算作废一次
-    assert_eq!(report.frames_expired, 2);
-    assert!(report.trace.contains("frame_expired"));
-    assert_eq!(report.input_sent, 1);
-    assert_eq!(report.input_unacked, 1, "对端从不确认");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn controller_handles_bad_handshake_answers_and_vanishing_host() {
+async fn controller_handles_bad_handshake_answers_and_timeout() {
     // 应答既不是 Accept 也不是 Reject
     let (_n1, raw, ctrl_link) = links().await;
     let (_tx, rx) = mpsc::channel(1);
@@ -332,42 +109,6 @@ async fn controller_handles_bad_handshake_answers_and_vanishing_host() {
             other => panic!("{other:?}"),
         }
     }
-
-    // 握手后对端直接消失
-    let (_n2, raw, ctrl_link) = links().await;
-    let (_tx, rx) = mpsc::channel(1);
-    let task = tokio::spawn(controller::run(
-        ctrl_link,
-        ControllerOptions {
-            decoder: None,
-            record: None,
-            session: cfg(),
-            deadline_us: 1,
-            duration: None,
-            clipboard: None,
-            on_established: None,
-            on_link: None,
-            view: None,
-            on_quality: None,
-            audio: None,
-        },
-        Box::new(Null),
-        rx,
-        None,
-    ));
-    let _streams = raw_host_handshake(&raw, &ACCEPT).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    raw.close("gone");
-    let report = tokio::time::timeout(Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(
-        report.end.contains("gone") || report.end == "对端结束会话",
-        "{}",
-        report.end
-    );
 
     // 对端一直不应答：超时
     let (_n3, raw, ctrl_link) = links().await;
@@ -464,50 +205,6 @@ async fn upload_of_a_missing_file_fails_the_session_cleanly() {
         report.files
     );
     assert!(!recv_root.join("ghost.bin").exists());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn upload_is_abandoned_when_host_disappears_mid_transfer() {
-    let (_nodes, raw, ctrl_link) = links().await;
-    let src = temp_dir("big-src");
-    std::fs::write(src.join("big.bin"), vec![3u8; 8 * 1024 * 1024]).unwrap();
-    let files = peerdesk_net::fs_store::scan(&src, "big.bin").unwrap();
-    let (_tx, rx) = mpsc::channel(1);
-    let task = tokio::spawn(controller::run(
-        ctrl_link,
-        ControllerOptions {
-            decoder: None,
-            record: None,
-            session: cfg(),
-            deadline_us: host::FRAME_DEADLINE_US,
-            duration: None,
-            clipboard: None,
-            on_established: None,
-            on_link: None,
-            view: None,
-            on_quality: None,
-            audio: None,
-        },
-        Box::new(Null),
-        rx,
-        Some(Upload {
-            root: src.clone(),
-            files,
-        }),
-    ));
-    let (mut ctrl_send, _ctrl_recv) = raw_host_handshake(&raw, &ACCEPT).await;
-    // 接下文件流但一直不答复，然后让会话结束
-    let (_file_send, mut file_recv) = raw.accept_stream().await.unwrap();
-    assert_eq!(read_kind(&mut file_recv).await.unwrap(), StreamKind::File);
-    write_control(&mut ctrl_send, &Control::Bye).await.unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.end, "对端结束会话");
-    assert!(report.files.is_empty());
-    let _ = std::fs::remove_dir_all(src);
 }
 
 #[tokio::test(flavor = "multi_thread")]

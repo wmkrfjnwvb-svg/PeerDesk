@@ -126,9 +126,11 @@ fn run(
                 frame = Some(source.frame(desk.screen()).unwrap());
             }
             let current = frame.as_ref().unwrap();
-            let got = enc
-                .encode_frame(id + 1, current, changed, step.budget)
-                .unwrap();
+            let call_started = Instant::now();
+            let result = enc.encode_frame(id + 1, current, changed, step.budget);
+            let call_wall_us =
+                u64::try_from(call_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let got = result.unwrap();
             // 只取了硬件攒着的帧的那几次没有准备画面、没有编码（宽为 0），不算编码任务
             let timing = enc.timing();
             if timing.width > 0 {
@@ -145,6 +147,8 @@ fn run(
                     filler: 0,
                     payload: f.payload,
                     psnr: (0.0, 0.0),
+                    timing,
+                    call_wall_us,
                 });
             }
             tick += 1;

@@ -810,6 +810,9 @@ pub async fn run(
             },
         }
     };
+    #[cfg(feature = "webrtc")]
+    let (totals, signaling) = media.finish(link.now());
+    #[cfg(not(feature = "webrtc"))]
     let totals = media.finish(link.now());
     // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
     let end = if link.peer_quit() {
@@ -838,6 +841,11 @@ pub async fn run(
     }
 
     let bye = session.close(link.now(), &mut tracer);
+    #[cfg(feature = "webrtc")]
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    #[cfg(feature = "webrtc")]
+    let _ = tokio::time::timeout_at(deadline, write_control(&mut ctrl_send, &bye)).await;
+    #[cfg(not(feature = "webrtc"))]
     let _ = write_control(&mut ctrl_send, &bye).await;
     let _ = ctrl_send.finish();
     if let Some(task) = upload_task {
@@ -846,9 +854,13 @@ pub async fn run(
     clip_tasks.shutdown().await;
     let rtt = link.rtt();
     let wire_bytes = link.wire_bytes();
-    // 给对端一点时间读到 Bye，再关闭连接。
-    let _ = tokio::time::timeout(Duration::from_millis(500), link.closed()).await;
+    // 被控端读到 Bye 后关闭连接。原生媒体的信令不能抢在它前面送出 FIN。
+    #[cfg(not(feature = "webrtc"))]
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let _ = tokio::time::timeout_at(deadline, link.closed()).await;
     link.close("bye");
+    #[cfg(feature = "webrtc")]
+    drop(signaling);
 
     let (files, file_bytes) = match upload_result {
         Some(Ok(done)) => done,

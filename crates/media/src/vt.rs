@@ -1,8 +1,8 @@
 //! macOS 硬件 H.264 编解码（系统胶水）：VideoToolbox。
 //!
-//! - 编码：`VTCompressionSession`，要求硬件编码器（没有就失败，交回 OpenH264）；Baseline、实时、
+//! - 编码：`VTCompressionSession`，要求硬件编码器（没有就失败，交回 OpenH264）；High、实时、
 //!   不重排帧、按预算调平均码率；需要时强制关键帧。输出是 AVCC，转成 Annex B，关键帧前补 SPS、PPS
-//!   （接收端是 OpenH264 时也解得了）。每帧编完立即 `CompleteFrames`，输出回调在返回前执行，按帧同步。
+//!   （接收端是 OpenH264 时也解得了）。异步回调按输出顺序入队，排空时才调用 `CompleteFrames`。
 //! - 解码：`VTDecompressionSession`，同步解码。默认取原样的 NV12（IOSurface 缓冲），
 //!   回调只拷两个平面，界面在显卡上转颜色（见 `docs/research/M-mac-decode.md`）。
 //!   `PEERDESK_VT_NV12_POOL=1` 试验复用已释放的内存画面，尚待实机对照读锁、拷贝与缺页。
@@ -182,10 +182,9 @@ extern "C" {
     static kVTCompressionPropertyKey_AverageBitRate: CFTypeRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFTypeRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFTypeRef;
-    static kVTProfileLevel_H264_Baseline_AutoLevel: CFTypeRef;
+    static kVTProfileLevel_H264_High_AutoLevel: CFTypeRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFTypeRef;
     static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: CFTypeRef;
-    static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFTypeRef;
     static kVTCompressionPropertyKey_MaxFrameDelayCount: CFTypeRef;
     static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFTypeRef;
     static kVTCompressionPropertyKey_DataRateLimits: CFTypeRef;
@@ -323,6 +322,20 @@ fn check(status: OSStatus, what: &str) -> Result<(), String> {
 
 // ───────────────────────────── 编码 ─────────────────────────────
 
+/// 这个键从 macOS 11.3 才导出。11.0～11.2 也要能加载程序并创建普通硬件会话。
+fn low_latency_key() -> Option<CFTypeRef> {
+    // SAFETY: 已链接 VideoToolbox。dlsym 返回 CFStringRef 全局常量的地址，
+    // 解引用一次取得系统持有的字符串，缺少符号时不解引用。
+    unsafe {
+        let symbol = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"kVTVideoEncoderSpecification_EnableLowLatencyRateControl".as_ptr(),
+        );
+        let key = *symbol.cast::<CFTypeRef>().as_ref()?;
+        (!key.is_null()).then_some(key)
+    }
+}
+
 /// 编码回调放结果的地方（编码器自己持有，地址固定）。
 /// 一帧的编码结果：Annex B 码流和是否关键帧。
 type Encoded = Result<(Vec<u8>, bool), String>;
@@ -378,8 +391,8 @@ pub struct VtOptions {
     pub max_key_interval: Option<i32>,
     /// 每帧编完都强制完成（旧做法；怀疑会让下一帧变成关键帧）。
     pub complete_each_frame: bool,
-    /// 要求 Baseline 档次（OpenH264 解得了）；否则由编码器选。
-    pub baseline: bool,
+    /// 产品要求 H.264 High；只有体检的对照组由编码器自行选择。
+    pub high_profile: bool,
     /// 最多攒几帧才交出（`None` 不设）。
     pub max_frame_delay: Option<i32>,
     /// 低延迟码控（编码器规格里打开）。
@@ -394,7 +407,7 @@ impl VtOptions {
         // 和 WebRTC 一样：最多 7200 帧或 240 秒一个关键帧（实际上关键帧由我们按需要求）
         max_key_interval: Some(7200),
         complete_each_frame: false,
-        baseline: true,
+        high_profile: true,
         max_frame_delay: None,
         // 苹果给实时场景的低延迟模式（WWDC21），去掉编码器攒的那一帧；系统不支持时 open 退回普通模式
         low_latency: true,
@@ -415,9 +428,9 @@ impl VtOptions {
             },
         ),
         (
-            "低延迟码控、不限 Baseline",
+            "低延迟码控、由系统选择档次",
             Self {
-                baseline: false,
+                high_profile: false,
                 ..Self::DEFAULT
             },
         ),
@@ -633,14 +646,8 @@ impl VtEncoder {
         })
     }
 
-    /// 按指定的设置打开（`peerdesk hw-check` 用它对比几种设置）。
-    pub fn open_with(
-        width: u32,
-        height: u32,
-        fps: u32,
-        bps: u64,
-        opts: VtOptions,
-    ) -> Result<Self, String> {
+    /// 只创建硬件会话。测试需要区分设备不可用和随后设置档次失败。
+    fn create(width: u32, height: u32, fps: u32, opts: VtOptions) -> Result<Self, String> {
         let w = i32::try_from(width).map_err(|_| "画面太大".to_owned())?;
         let h = i32::try_from(height).map_err(|_| "画面太大".to_owned())?;
         let slot: Box<EncodeSlot> = Box::default();
@@ -652,10 +659,8 @@ impl VtEncoder {
             )];
             // 低延迟码控（macOS 11.3+，系统不支持时打开会话会失败，由调用方回退）
             if opts.low_latency {
-                pairs.push((
-                    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
-                    kCFBooleanTrue,
-                ));
+                let key = low_latency_key().ok_or_else(|| "系统没有低延迟码控".to_owned())?;
+                pairs.push((key, kCFBooleanTrue));
             }
             dict(&pairs)
         };
@@ -679,7 +684,7 @@ impl VtEncoder {
             status,
             "创建硬件编码会话（这台 Mac 可能没有 H.264 硬件编码器）",
         )?;
-        let mut enc = Self {
+        Ok(Self {
             session,
             slot,
             width,
@@ -691,27 +696,57 @@ impl VtEncoder {
             bps: 0,
             opts,
             limits_status: 0,
-        };
+        })
+    }
+
+    #[cfg(all(test, feature = "soft"))]
+    pub(super) fn can_create(width: u32, height: u32, fps: u32) -> bool {
+        [true, false].into_iter().any(|low_latency| {
+            let opts = VtOptions {
+                low_latency,
+                ..VtOptions::DEFAULT
+            };
+            Self::create(width, height, fps, opts).is_ok()
+        })
+    }
+
+    /// 按指定的设置打开（`peerdesk hw-check` 用它对比几种设置）。
+    pub fn open_with(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bps: u64,
+        opts: VtOptions,
+    ) -> Result<Self, String> {
+        let mut enc = Self::create(width, height, fps, opts)?;
+        let session = enc.session;
         // SAFETY: 会话有效；键和值都是系统常量或刚创建的数字。
         unsafe {
-            let _ =
-                VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-            if opts.baseline {
+            check(
+                VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
+                "设置实时编码",
+            )?;
+            // Apple 的低延迟码控只支持 High、自动选级别。普通模式也请求相同档次，
+            // 与 WebRTC 协商的 640034 一致。仍以输出的真实 SPS 做兼容性检查。
+            if opts.high_profile {
                 check(
                     VTSessionSetProperty(
                         session,
                         kVTCompressionPropertyKey_ProfileLevel,
-                        kVTProfileLevel_H264_Baseline_AutoLevel,
+                        kVTProfileLevel_H264_High_AutoLevel,
                     ),
-                    "设置 Baseline 档次",
+                    "设置 H.264 High 档次",
                 )?;
             }
             // 不重排帧（不要 B 帧）：低延迟
-            let _ = VTSessionSetProperty(
-                session,
-                kVTCompressionPropertyKey_AllowFrameReordering,
-                kCFBooleanFalse,
-            );
+            check(
+                VTSessionSetProperty(
+                    session,
+                    kVTCompressionPropertyKey_AllowFrameReordering,
+                    kCFBooleanFalse,
+                ),
+                "禁止帧重排",
+            )?;
             // 最多攒几帧才交出：0 = 每收一帧就交出一帧（Intel Mac 默认要攒，等不到就只能强制完成，
             // 强制完成又让下一帧变成关键帧，hw-check 实测每帧 310 ms、全是关键帧）
             if let Some(frames) = opts.max_frame_delay {
@@ -756,7 +791,10 @@ impl VtEncoder {
             let rate = number_i32(enc.fps);
             let _ =
                 VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, rate.0);
-            let _ = VTCompressionSessionPrepareToEncodeFrames(session);
+            check(
+                VTCompressionSessionPrepareToEncodeFrames(session),
+                "准备编码",
+            )?;
         }
         enc.set_bitrate(bps);
         Ok(enc)

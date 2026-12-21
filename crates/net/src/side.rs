@@ -41,14 +41,19 @@ pub trait PathClock: Send + Sync {
     fn rtt_us(&self) -> u64;
     #[cfg(feature = "webrtc")]
     fn peer(&self) -> Option<crate::Fingerprint> {
+        self.link().map(|link| *link.peer_fingerprint())
+    }
+    /// 真实旁路使用的连接。模拟时钟不用提供。
+    #[cfg(feature = "webrtc")]
+    fn link(&self) -> Option<&Link> {
         None
     }
 }
 
 impl PathClock for Link {
     #[cfg(feature = "webrtc")]
-    fn peer(&self) -> Option<crate::Fingerprint> {
-        Some(*self.peer_fingerprint())
+    fn link(&self) -> Option<&Link> {
+        Some(self)
     }
     fn now(&self) -> Time {
         Link::now(self)
@@ -58,9 +63,11 @@ impl PathClock for Link {
     }
 }
 
-/// 一条旁路流的闸门（每条流一个，状态不共享）。
+/// 每条旁路流一个闸门。WebRTC 会话的同向流按对端共享额度。
 pub struct SideGate {
     path: Arc<dyn PathClock>,
+    #[cfg(feature = "webrtc")]
+    bulk: Option<(crate::Fingerprint, crate::node::LinkTap)>,
     video: Option<Arc<VideoShare>>,
     rate: SideRate,
 }
@@ -79,6 +86,8 @@ impl SideGate {
     #[must_use]
     pub fn new(path: Arc<dyn PathClock>, video: Option<Arc<VideoShare>>) -> Self {
         Self {
+            #[cfg(feature = "webrtc")]
+            bulk: path.link().map(Link::bulk_path),
             path,
             video,
             rate: SideRate::new(),
@@ -91,13 +100,17 @@ impl SideGate {
         if want == 0 {
             return 0;
         }
-        #[cfg(feature = "webrtc")]
-        if let Some(peer) = self.path.peer().filter(crate::rtc::bulk::active) {
-            let size = want.min(crate::rtc::bulk::CHUNK);
-            crate::rtc::bulk::acquire(&peer, u32::try_from(size).unwrap_or(u32::MAX)).await;
-            return size;
-        }
         loop {
+            #[cfg(feature = "webrtc")]
+            if let Some((peer, tap)) = self
+                .bulk
+                .as_ref()
+                .filter(|(peer, _)| crate::rtc::bulk::active(peer))
+            {
+                let size = want.min(crate::rtc::bulk::CHUNK);
+                crate::rtc::bulk::acquire(peer, u32::try_from(size).unwrap_or(u32::MAX), tap).await;
+                return size;
+            }
             let video = self.video.as_ref().map(|v| v.get());
             self.rate.update(self.path.now(), self.path.rtt_us(), video);
             let n = self.rate.take(want);

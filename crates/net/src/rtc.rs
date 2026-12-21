@@ -177,12 +177,19 @@ impl Events for Callbacks {
     }
 }
 
-struct Connection {
-    // Drop the task set and discard all old-generation signalling before closing the peer.
+/// Keep both halves of the signaling stream alive until the control Bye exchange
+/// finishes. Neither the native media peer nor its authorization outlives stop().
+pub(crate) struct Signaling {
     _io: JoinSet<()>,
+    // Closing either channel also ends its I/O loop, independently of JoinSet.
+    _local: mpsc::Sender<Message>,
+    inbox: mpsc::Receiver<Notice>,
+}
+
+struct Connection {
+    signaling: Signaling,
     peer: Peer,
     errors: mpsc::Receiver<NetError>,
-    inbox: mpsc::Receiver<Notice>,
     next_stats: Interval,
     stats: Stats,
     link: Arc<Link>,
@@ -214,6 +221,11 @@ impl Connection {
                 let _ = error_write.try_send(e);
             }
         });
+        let signaling = Signaling {
+            _io: io,
+            _local: local.clone(),
+            inbox,
+        };
         let callbacks = Box::new(Callbacks {
             local,
             inbox: tx,
@@ -224,14 +236,13 @@ impl Connection {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut driver = Self {
-            _io: io,
+            signaling,
             peer,
             errors,
-            inbox,
             next_stats: timer,
             stats: Stats::default(),
             link: Arc::clone(link),
-            traffic: bulk::Active::register(*link.peer_fingerprint()),
+            traffic: bulk::Active::register(*link.peer_fingerprint(), sender),
             lost_at: Some(Instant::now()),
         };
         while driver.lost_at.is_some() {
@@ -248,7 +259,7 @@ impl Connection {
             failure = self.errors.recv() => {
                 Err(failure.unwrap_or_else(|| NetError::Closed("媒体回调已结束".into())))
             }
-            next = self.inbox.recv() => match next {
+            next = self.signaling.inbox.recv() => match next {
                 Some(Notice::Remote(ty, payload)) => {
                     if self.peer.signal(ty, &payload) {
                         Ok(false)
@@ -265,7 +276,7 @@ impl Connection {
                     if let Some(s) = Stats::parse(&summary, self.stats) {
                         self.stats = s;
                         self.link.record_rtc_bytes(s.tx_bytes, s.rx_bytes);
-                        self.traffic.update(s.available_bps, self.link.quic_stats().cwnd, self.link.rtt());
+                        self.traffic.update(s.available_bps);
                     }
                     crate::note!(info, target: "peerdesk::stats", "rtc {summary}");
                     Ok(false)
@@ -290,6 +301,14 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    pub(crate) fn video_busy(&self, busy: bool) {
+        self.session.traffic.video(busy);
+    }
+
+    pub(crate) fn stop(self) -> Signaling {
+        self.session.signaling
+    }
+
     pub(crate) fn submit(&mut self, sample: Sample) -> Result<(), NetError> {
         if self.session.lost_at.is_some() {
             return Ok(());
@@ -347,6 +366,10 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
+    pub(crate) fn stop(self) -> Signaling {
+        self.session.signaling
+    }
+
     pub(crate) fn stats(&self) -> Stats {
         self.session.stats
     }
@@ -388,6 +411,14 @@ pub(crate) async fn start_viewer(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/picture.rs"]
+mod picture;
+
+#[cfg(test)]
+#[path = "../tests/support/view_only.rs"]
+mod view_only;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -406,3 +437,7 @@ mod tests {
         assert_eq!(sample(first, 400, 3).loss_permille, Some(1000));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/misbehave/established.rs"]
+mod misbehave_rtc;

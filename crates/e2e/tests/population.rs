@@ -5,7 +5,7 @@
 //! `finished in` 秒数。本地 4 线程先量，CI 机器按本地的 2 倍估；超了就减格子或减时长，不砍别的测试。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use peerdesk_e2e::population::{parse, scenario, Source, MANIFEST, STRESS};
 use peerdesk_e2e::{run, Action, Phase};
@@ -23,7 +23,7 @@ pub(crate) fn short_workload() -> Vec<Phase> {
     ]
 }
 
-pub(crate) fn smoke_cells() -> Vec<peerdesk_e2e::population::Cell> {
+pub(crate) fn smoke_cells() -> Result<Vec<peerdesk_e2e::population::Cell>, String> {
     // 网络类型的格子全跑；轨迹成员只挑 6 条（微软换参数最多的两通、UCC 车上和火车上波动最大的各一条、Starlink 一次、5Gophers 步行：有切换和毫米波延迟）：
     // 全跑 63 格本地 4 线程 78 秒，按 CI 是本地的 2 倍估超过 2 分钟的预算。全部成员在本地的总体里跑
     let keep = [
@@ -36,21 +36,19 @@ pub(crate) fn smoke_cells() -> Vec<peerdesk_e2e::population::Cell> {
         "starlink-2025-04-11-15-16-16",
         "5gophers-walking",
     ];
-    let cells: Vec<_> = parse(MANIFEST)
-        .unwrap()
+    let mut cells: Vec<_> = parse(MANIFEST)?
         .into_iter()
         .filter(|c| matches!(c.source, Source::Type(_)) || keep.contains(&c.name.as_str()))
         .collect();
     assert_eq!(cells.len(), 26 + keep.len(), "清单里的格子或成员名变了");
     // 压力格子（a3-plan 第 18 节）也跑一遍：7 格
-    let mut cells = cells;
-    cells.extend(parse(STRESS).unwrap());
-    cells
+    cells.extend(parse(STRESS)?);
+    Ok(cells)
 }
 
 #[test]
-fn every_cell_of_the_population_runs() {
-    let cells = smoke_cells();
+fn every_cell_of_the_population_runs() -> Result<(), String> {
+    let cells = smoke_cells()?;
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let jobs = std::thread::available_parallelism()
@@ -72,11 +70,17 @@ fn every_cell_of_the_population_runs() {
                     Err(_) => false,
                 };
                 if !ok {
-                    failures.lock().unwrap().push(c.name.clone());
+                    failures
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(c.name.clone());
                 }
             });
         }
     });
-    let failures = failures.into_inner().unwrap();
+    let failures = failures
+        .into_inner()
+        .map_err(|_| "仿真失败清单的互斥锁已中毒".to_owned())?;
     assert!(failures.is_empty(), "没过的格子：{failures:?}");
+    Ok(())
 }

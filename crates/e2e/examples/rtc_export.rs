@@ -20,7 +20,6 @@ mod office;
 #[path = "../tests/record.rs"]
 mod record;
 #[path = "../tests/population.rs"]
-#[allow(clippy::unwrap_used)]
 mod smoke;
 
 use std::error::Error;
@@ -127,7 +126,7 @@ impl Inventory {
                 )?;
             }
         }
-        for c in smoke::smoke_cells() {
+        for c in smoke::smoke_cells()? {
             self.single("a3-ci", &c.name, &scenario(&c, 0, smoke::short_workload()))?;
         }
         for (suite, manifest) in [("a3", MANIFEST), ("a3-stress", STRESS)] {

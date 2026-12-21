@@ -148,7 +148,7 @@ impl PictureIo {
                 kind @ (StreamKind::File
                 | StreamKind::Browse
                 | StreamKind::Terminal
-                | StreamKind::Power) => serve_tool_stream(kind, send, recv, &tools).await,
+                | StreamKind::Power) => serve_tool_stream(kind, send, recv, &tools, &link).await,
                 StreamKind::Clipboard => {
                     let Some(clipboard) = clipboard else {
                         return Err(NetError::Protocol("没有协商剪贴板，或者本机不允许"));

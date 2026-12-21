@@ -4,6 +4,9 @@
 //! （`peerdesk_platform::SystemPower`）只在随发布的客户端启动被控端的代码里构造。
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+#[path = "support/picture.rs"]
+mod picture;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,7 +54,7 @@ fn session(id: &Identity, caps: Caps) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: caps.with(Caps::TRANSPORT_CC).with(Caps::FILE_BROWSE),
+        caps: picture::caps(caps).with(Caps::FILE_BROWSE),
         policy: Policy::recommended(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
@@ -126,8 +129,7 @@ async fn rig_with(
         )
         .await;
     });
-    let slot: Arc<Mutex<Option<Arc<Link>>>> = Arc::new(Mutex::new(None));
-    let put = Arc::clone(&slot);
+    let (publish, mut published) = mpsc::unbounded_channel();
     let (tx, rx) = mpsc::channel(4);
     let ctrl_task = tokio::spawn(async move {
         let _ = controller::run(
@@ -142,7 +144,7 @@ async fn rig_with(
                 on_established: None,
                 on_link: Some(LinkHook(Arc::new(move |l| {
                     if let Some(l) = l {
-                        *put.lock().unwrap() = Some(l);
+                        let _ = publish.send(l);
                     }
                 }))),
                 view: None,
@@ -155,14 +157,14 @@ async fn rig_with(
         )
         .await;
     });
-    let start = Instant::now();
-    let link = loop {
-        if let Some(l) = slot.lock().unwrap().clone() {
-            break l;
-        }
-        assert!(start.elapsed() < Duration::from_secs(5), "会话没有建立");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let link = tokio::time::timeout(Duration::from_secs(5), published.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        link.peer_caps().has(Caps::POWER),
+        with_power && ctrl_caps.has(Caps::POWER)
+    );
     Rig {
         link,
         fake,

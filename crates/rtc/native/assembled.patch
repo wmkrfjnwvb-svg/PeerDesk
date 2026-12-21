@@ -1,0 +1,36 @@
+--- a/modules/video_coding/h26x_packet_buffer.h
++++ b/modules/video_coding/h26x_packet_buffer.h
+@@ -94,0 +95,11 @@
++  // Payload padding can replay an already assembled packet through RTX.
++  // Cover M159's inclusive 8192-packet recent-large history, even after the
++  // 2048 packet assembly slots have been reused. Never retain payload data.
++  struct Assembled {
++    int64_t sequence = 0;
++    uint32_t timestamp = 0;
++    bool valid = false;
++  };
++  static constexpr int64_t kAssembledHistory = (1 << 13) + 1;
++  std::array<Assembled, kAssembledHistory> assembled_;
++
+--- a/modules/video_coding/h26x_packet_buffer.cc
++++ b/modules/video_coding/h26x_packet_buffer.cc
+@@ -135,0 +136,8 @@
++  const auto& prior =
++      assembled_[EuclideanMod(unwrapped_seq_num, kAssembledHistory)];
++  // A late copy can arrive after a newer frame has reused the history
++  // slot. Do not replace that newer entry with stale media.
++  if (prior.valid && prior.sequence >= unwrapped_seq_num &&
++      AheadOrAt(prior.timestamp, packet->timestamp)) {
++    return result;
++  }
+@@ -289,0 +298 @@
++  const size_t first_packet = result.packets.size();
+@@ -321,0 +331,8 @@
++  }
++
++  // Only remember a complete frame. Missing packets and failed assembly must
++  // still accept the first successful retransmission or FEC reconstruction.
++  for (size_t i = first_packet; i < result.packets.size(); ++i) {
++    const auto& packet = *result.packets[i];
++    assembled_[EuclideanMod(packet.sequence_number, kAssembledHistory)] =
++        {packet.sequence_number, packet.timestamp, true};

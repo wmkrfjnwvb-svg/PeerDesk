@@ -143,7 +143,15 @@ def checkout(work: Path) -> Path:
 
 # Checked preimages and postimages keep the experiment tied to the reviewed
 # WebRTC files. Apply in a scratch tree before touching the SDK work copy.
+RECEIVER_PATCHES = ("reorder.patch", "feedback.patch", "assembled.patch")
+
 REORDER = {
+    "video_coding/h26x_packet_buffer.h": (
+        "2f5ca9d6a840a435296d9b70292615a5c9adcce47e5fb9c9570ac786b4269588",
+        "d83e0dc89cfae9423801a4cc61f592960ee3d36bdd6f1185843ba4e0dec2cabe"),
+    "video_coding/h26x_packet_buffer.cc": (
+        "75155a7d94606c8b1234d135a36f176c8feccac30e062218a0fb49bb3fd96bc5",
+        "37991f9581f7fe84c3e12a18be2b8fb1e46366c794aea6eb6f8f784429154d6a"),
     "remote_bitrate_estimator/BUILD.gn": (
         "ec9b39ce236c19a2584ed959f41305209320ea0eaa23c0c9dcfa54825915f686",
         "bc4a64b3506f753db119b8bc08d45c72bd661cb19ac6ca8698a4301aa9ac32ae"),
@@ -200,7 +208,7 @@ def receiver_experiment(src: Path):
                 (base / relative / name).write_bytes(plain)
             # The temporary source and its patches must both use LF, even on a
             # CRLF checkout. Keep the original bytes for SDK identity and rollback.
-            patches = [base / name for name in ("reorder.patch", "feedback.patch")]
+            patches = [base / name for name in RECEIVER_PATCHES]
             for patch in patches:
                 patch.write_bytes((NATIVE / patch.name).read_bytes().replace(b"\r\n", b"\n"))
             invoke(base, "git", "-c", "core.autocrlf=false", "apply", "--no-index",
@@ -236,6 +244,18 @@ def receiver_experiment(src: Path):
             raise SystemExit(f"concurrent change in WebRTC work tree {conflicts}")
 
 
+def stage_native(native: Path, destination: Path) -> None:
+    # Ninja compares mtimes with existing objects. An older source checkout
+    # can still be different from the previous build, especially when switching
+    # experiments. Give each installed input its staging time, not checkout time.
+    with tempfile.TemporaryDirectory(dir=destination) as temp:
+        for file in sorted(native.iterdir()):
+            if file.suffix in {".cc", ".h", ".gn", ".gni"}:
+                staged = Path(temp) / file.name
+                shutil.copyfile(file, staged)
+                staged.replace(destination / file.name)
+
+
 def overlay(src: Path, target: str) -> None:
     # A direct GN driver must never stamp a patched SDK identity on stock M159.
     for name, (_, after) in REORDER.items():
@@ -247,9 +267,7 @@ def overlay(src: Path, target: str) -> None:
         raise SystemExit("upstream/local directory conflicts with the PeerDesk overlay")
     destination.mkdir(exist_ok=True)
     (destination / ".pdr-overlay").touch()
-    for file in sorted(NATIVE.iterdir()):
-        if file.suffix in {".cc", ".h", ".gn", ".gni"}:
-            shutil.copy2(file, destination / file.name)
+    stage_native(NATIVE, destination)
     (destination / "pdr_build_id.cc").write_text(
         '#include "peerdesk/peerdesk_rtc.h"\n'
         'extern "C" PDR_API const char* pdr_build_id(void) {\n'

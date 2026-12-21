@@ -3,6 +3,9 @@
 //! 和按画面内容量出来的时间对得上。旧算法（操作后的下一幅画面）在补清晰的帧在流时会算错，见断言处的说明。
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "support/picture.rs"]
+mod picture;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -148,7 +151,7 @@ fn config(id: &Identity, policy: &Policy, caps: Caps) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: caps.with(Caps::TRANSPORT_CC),
+        caps: picture::caps(caps),
         policy: policy.clone(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
@@ -197,6 +200,7 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
     let quality = Arc::new(Mutex::new(Vec::<LinkQuality>::new()));
     let hook = Arc::clone(&quality);
     let (tx, rx) = mpsc::channel(8);
+    let (ready, mut established) = mpsc::unbounded_channel();
     let total = Duration::from_millis(1500 + 1250 * u64::from(keys) + 1250 + 1200);
     let ctrl_task = tokio::spawn(controller::run(
         ctrl_link,
@@ -207,7 +211,9 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
             deadline_us: 200_000,
             duration: Some(total),
             clipboard: None,
-            on_established: None,
+            on_established: Some(controller::EstablishedHook(Arc::new(move |caps, _| {
+                let _ = ready.send(caps);
+            }))),
             on_link: None,
             view: None,
             on_quality: Some(QualityHook(Arc::new(move |q| hook.lock().unwrap().push(q)))),
@@ -218,6 +224,14 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
         None,
     ));
 
+    let negotiated = tokio::time::timeout(Duration::from_secs(5), established.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        negotiated.has(Caps::INPUT_STAMP),
+        ctrl_caps.has(Caps::INPUT_STAMP)
+    );
     // 等开头的画面稳定（起步的关键帧、补清晰都过去）
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let mut sent = Vec::new();
@@ -256,6 +270,9 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), sent.len(), "每次操作的字块都显示出来了");
     let quality = quality.lock().unwrap();
+    assert!(!quality.is_empty());
+    #[cfg(feature = "webrtc")]
+    assert!(quality.iter().all(|q| q.fec == "WebRTC"));
     Run {
         truth_ms: seen
             .iter()
@@ -299,6 +316,21 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
             "应用 {render} ms 才画出来，不可能更快：{got}"
         );
     }
+    // 没有协商输入戳时也必须看到按键和文本的实际像素。
+    let old = run(Caps::H264, 1).await;
+    #[cfg(feature = "webrtc")]
+    {
+        // 只有已确认的新源和输入戳可以结算 WebRTC 操作响应。禁止用下一帧代替。
+        assert!(new.next_frame_ms.is_empty());
+        assert!(old.reaction_ms.is_empty());
+        assert!(old.next_frame_ms.is_empty());
+    }
+    #[cfg(not(feature = "webrtc"))]
+    check_legacy(&new, &old, keys);
+}
+
+#[cfg(not(feature = "webrtc"))]
+fn check_legacy(new: &Run, old: &Run, keys: u16) {
     // 旧算法：只算按键（打字不算）；操作后的下一幅画面不会晚于第一幅带上这次操作的画面。
     // 以前这里还要求旧算法过半读得比应用画出来还短（操作时补清晰的帧在流）。编码器改成画面停 200 ms 才补清晰、
     // 只补比目标粗的块之后（`docs/research/V1-framecc.md` 5.1），提示标记在操作前 120–400 ms 变的几种安排下，
@@ -311,7 +343,6 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
     }
 
     // 老版本的控制端（不带输入序号）：被控端不发戳，控制端用旧算法，日志里写明
-    let old = run(Caps::H264, 1).await;
     assert_eq!(old.reaction_ms, old.next_frame_ms);
     assert_eq!(old.reaction_ms.len(), 1);
     let lines: Vec<String> = LINES.0.lock().unwrap().drain(..).collect();
