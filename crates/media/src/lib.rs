@@ -1860,6 +1860,23 @@ impl H264Encoder {
         }
     }
 
+    // Apply this ceiling only after rate control has made its choice. Feeding it
+    // into set_limits would also change the maximum step on a budget overrun.
+    fn software_qp_cap(&self, kind: qp::Kind, cap: Option<u8>) -> Option<u8> {
+        const HALF_SCALE_CHANGE_MAX_QP: u8 = 44;
+        if self.external_rate
+            && kind == qp::Kind::Change
+            && self.scale_permille == peerdesk_core::scale::START_PERMILLE
+        {
+            Some(
+                cap.unwrap_or(HALF_SCALE_CHANGE_MAX_QP)
+                    .min(HALF_SCALE_CHANGE_MAX_QP),
+            )
+        } else {
+            cap
+        }
+    }
+
     fn delayed_qp(&self, kind: qp::Kind, planned: u8, target: u64, key_allowed: u64) -> u8 {
         // 只解除卡在硬件最细档的状态，其他量化档位仍由常规反馈决定。
         // 硬件尚有输入未输出时，上一张输出未必属于刚才阻塞的参考帧。
@@ -2389,7 +2406,7 @@ impl H264Encoder {
         };
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
-        let choice = match self.coarse_qp.take() {
+        let mut choice = match self.coarse_qp.take() {
             Some(q) => qp::Choice {
                 source: "override",
                 candidate: q,
@@ -2400,6 +2417,10 @@ impl H264Encoder {
                 .qp
                 .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
         };
+        let cap = self.software_qp_cap(kind, cap);
+        if kind == qp::Kind::Change {
+            choice.qp = cap.map_or(choice.qp, |ceiling| choice.qp.min(ceiling));
+        }
         let plan = encode_log::Plan {
             kind,
             fresh,
@@ -2470,7 +2491,7 @@ impl H264Encoder {
             .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
             .flatten();
         let mut retry_us = None;
-        if let Some(q) = retry_qp.filter(|q| self.qp.allows(*q)) {
+        if let Some(q) = retry_qp.filter(|q| cap.is_none_or(|ceiling| *q <= ceiling)) {
             let again = self.submit_soft(source, budget, q, true).inspect_err(|_| {
                 encode_log::record(
                     self.frame_id,
@@ -4177,6 +4198,41 @@ mod tests {
         assert!(e.wants_refine());
         e.on_lost(1);
         assert_eq!(e.next_poll_at(), Some(Time::ZERO));
+    }
+
+    #[test]
+    fn software_half_scale_cap_only_affects_external_changes() {
+        use peerdesk_core::scale::{FULL_PERMILLE, START_PERMILLE};
+        use qp::Kind::{Change, Key, Refine};
+
+        let mut e = H264Encoder::new(30);
+        e.frame_id = STARTUP_FRAMES + 1;
+        e.set_scale(START_PERMILLE);
+        assert_eq!(e.software_qp_cap(Change, None), None);
+        let mut e = e.with_external_rate_control();
+        assert_eq!(e.software_qp_cap(Key, None), None);
+        assert_eq!(e.software_qp_cap(Refine, None), None);
+        let cap = e.frame_qp_cap(Change, 300_000);
+        e.qp.set_limits(cap, None);
+        let ceiling = e.software_qp_cap(Change, cap);
+        assert_eq!(ceiling, Some(44));
+        let pixels = 640 * 360;
+        e.qp.on_frame(Change, 3_000, 30, pixels, qp::Coded::Unknown);
+        let first = e.qp.next(Change, 1_000, 1_000, pixels, None, None);
+        assert_eq!(first, 40);
+        assert_eq!(first.min(ceiling.unwrap()), 40);
+        e.qp.on_frame(Change, 3_000, first, pixels, qp::Coded::Unknown);
+        let second = e.qp.next(Change, 1_000, 1_000, pixels, None, None);
+        assert_eq!(second, 50);
+        assert_eq!(second.min(ceiling.unwrap()), 44);
+        let retry = e.qp.overshoot_qp(100_000, 44, 1_000).unwrap();
+        assert!(retry > ceiling.unwrap());
+        let wide = e.frame_qp_cap(Change, WIDE_BPS);
+        assert_eq!(e.software_qp_cap(Change, wide), Some(qp::WIDE_MAX_QP));
+        for scale in [834, FULL_PERMILLE] {
+            e.set_scale(scale);
+            assert_eq!(e.software_qp_cap(Change, None), None);
+        }
     }
 
     #[test]
