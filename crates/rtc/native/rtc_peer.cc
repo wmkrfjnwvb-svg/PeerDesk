@@ -54,6 +54,7 @@
 #include "modules/video_coding/fec_controller_default.h"
 #include "pc/session_description.h"
 #include "peerdesk/rtc_codec.h"
+#include "peerdesk/rtc_frame_repair.h"
 #include "peerdesk/rtc_relay.h"
 #include "peerdesk/rtc_repair_budget.h"
 #include "rtc_base/socket_address.h"
@@ -87,6 +88,17 @@ class DesktopRepairController final : public webrtc::FecControllerDefault {
   DesktopRepairController(const webrtc::Environment& env,
                           std::shared_ptr<RepairCounters> counters)
       : FecControllerDefault(env), env_(env), counters_(std::move(counters)) {}
+
+  // RtpVideoSender owns this controller and installs its callback at
+  // construction. The adapter has the same lifetime as the registration.
+  void SetProtectionCallback(webrtc::VCMProtectionCallback* sender) override {
+    if (sender) {
+      FecControllerDefault::SetProtectionCallback(&frame_repair_.emplace(*sender));
+    } else {
+      FecControllerDefault::SetProtectionCallback(nullptr);
+      frame_repair_.reset();
+    }
+  }
 
   void SetProtectionMethod(bool fec, bool nack) override {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -139,6 +151,7 @@ class DesktopRepairController final : public webrtc::FecControllerDefault {
   bool adaptive_ = false;
   size_t packet_bytes_ = 0;
   RepairBudget budget_;
+  std::optional<FrameRepair> frame_repair_;
 };
 
 class DesktopRepairFactory final : public webrtc::FecControllerFactoryInterface {

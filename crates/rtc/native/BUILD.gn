@@ -12,6 +12,7 @@ rtc_shared_library("peerdesk_rtc") {
     "pdr_build_id.cc",  # Generated in the isolated checkout by build.py.
     "rtc_codec.cc",
     "rtc_codec.h",
+    "rtc_frame_repair.h",
     "rtc_peer.cc",
     "rtc_peer.h",
     "rtc_relay.cc",
