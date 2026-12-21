@@ -569,7 +569,10 @@ pub async fn run(
                 let Output { id, ready, result, decode_us, first_packet, receipt } = match output {
                     Ok(output) => output,
                     Err(e) => {
-                        failed = true;
+                        #[cfg(feature = "webrtc")]
+                        { failed = link.rtc_local_failure(&e); }
+                        #[cfg(not(feature = "webrtc"))]
+                        { failed = true; }
                         break e.to_string();
                     }
                 };

@@ -190,6 +190,35 @@ fn motion_scale_precedes_frame_rate_reduction_and_short_pauses_avoid_new_idrs() 
 }
 
 #[test]
+fn a_small_view_only_bounds_the_target_during_a_sustained_bandwidth_downgrade() {
+    let (mut d, _) = Desktop::new(60, 6_000_000, ContentPolicy::OFFICE);
+    let native = (1280, 720);
+    let frame = Frame::rgb(Screen::new(native.0, native.1, 0x00af_33ff));
+    // Keep the capture sequence moving at 60 Hz, including during recovery.
+    // Shrink the view before the allocation falls and leave it small throughout.
+    for tick in 0..=96_u64 {
+        let now = Time((tick * SECOND).div_ceil(60));
+        let view = (tick > 0).then_some((640, 360));
+        let low = (18..36).contains(&tick);
+        feedback(&d.feedback).rate = Some(if low { 1_000_000 } else { 2_000_000 });
+        let sample = d
+            .offer(now, frame.clone(), Some(tick), 1, None, view, 0)
+            .unwrap();
+        assert_eq!((sample.fps, sample.view), (60, view));
+        // 18 -> 30 is 200 ms. 36 -> 96 is one second. At 834 permille the
+        // 1066x600 picture fits the view at 638x360 after even rounding.
+        let (scale, target) = if (30..96).contains(&tick) {
+            (TEXT_SCALE, (638, 360))
+        } else {
+            (FULL_PERMILLE, native)
+        };
+        assert_eq!(sample.scale_permille, scale, "tick {tick}");
+        assert_eq!(d.target_size(), Some(target), "tick {tick}");
+        acknowledge(&d, &sample);
+    }
+}
+
+#[test]
 fn paused_allocations_emit_no_frame_and_the_first_real_output_carries_its_own_stamp() {
     let (mut d, mut e) = session();
     e.h264 = e

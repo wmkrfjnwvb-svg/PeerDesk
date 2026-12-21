@@ -178,7 +178,6 @@ fn route_report(seq: u32, count: usize, ack: bool) -> Vec<u8> {
         recv_bytes_per_s: 5_000_000,
         queue_delay_us: 50_000,
         loss_permille: 110,
-        ..Feedback::default()
     };
     let r = ArrivalReport {
         base_seq: seq,
@@ -273,7 +272,7 @@ fn path_queue_restarts_for_shorter_and_longer_routes_despite_a_late_packet() {
             rx.on_datagram(
                 Time(500_000 + sent + delay),
                 Time(sent),
-                i as u32,
+                u32::try_from(i).unwrap(),
                 out[i].flags,
                 &out[i].body,
             )
@@ -356,7 +355,10 @@ fn compressed_reports_preserve_accounting_without_inventing_a_rate_or_persistent
         )
         .unwrap();
         assert_eq!(tx.last_observation().unwrap().feedback.recv_bytes_per_s, 0);
-        assert!(tx.network.attempts.received((1, seq as u16)));
+        assert!(tx
+            .network
+            .attempts
+            .received((1, u16::try_from(seq).unwrap())));
         assert_eq!(tx.network.rate_age_us(Time(11_000)), None);
     }
     let data = encode_feedback_v2(
@@ -372,7 +374,7 @@ fn compressed_reports_preserve_accounting_without_inventing_a_rate_or_persistent
     assert_eq!(f.queue_delay_us, 20_000);
     assert_eq!(
         f.recv_bytes_per_s,
-        (out[3].body.len() + out[4].body.len()) as u32 * 25
+        u32::try_from(out[3].body.len() + out[4].body.len()).unwrap() * 25
     );
     assert_eq!(tx.resend_after_us(), tx.rtt_us + 20_000);
     tx.on_feedback_datagram(Time(200_000), &route_report(5, 0, false))
@@ -638,6 +640,9 @@ fn a_mixed_report_can_revoke_current_headroom_only_for_an_actual_current_gap() {
         tx.on_feedback_datagram(Time(22_000), &b).unwrap();
         assert_eq!(tx.last_observation(), before);
         assert_eq!(tx.network.queue_sampled(), lost == 0);
-        assert!(tx.network.attempts.received((1, 1 - lost as u16)));
+        assert!(tx
+            .network
+            .attempts
+            .received((1, u16::try_from(1 - lost).unwrap())));
     }
 }

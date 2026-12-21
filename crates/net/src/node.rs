@@ -961,6 +961,11 @@ impl Link {
         }
     }
 
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn rtc_local_failure(&self, error: &NetError) -> bool {
+        crate::rtc::local_failure(error, self.conn.close_reason().as_ref())
+    }
+
     /// 正常退出和网络异常都会使会话不可再用于新流。
     #[must_use]
     pub fn is_closed(&self) -> bool {

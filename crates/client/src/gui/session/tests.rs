@@ -64,13 +64,22 @@ fn wait_for<E: Clone + std::fmt::Debug>(
 }
 
 fn host(dir: &Path, password: &str, server: Option<Server>) -> (HostHandle, u16, Log<HostEvent>) {
+    host_at_fps(dir, password, server, 60)
+}
+
+fn host_at_fps(
+    dir: &Path,
+    password: &str,
+    server: Option<Server>,
+    fps: u32,
+) -> (HostHandle, u16, Log<HostEvent>) {
     let (repaint, _) = counter();
     let handle = start_host(
         HostConfig {
             port: 0,
             data_dir: dir.to_path_buf(),
             server,
-            fps: 60,
+            fps,
         },
         password,
         repaint,
@@ -115,7 +124,8 @@ fn ended(v: &ViewHandle, seen: &mut Log<ViewEvent>) -> Result<Summary, NetError>
 #[test]
 fn view_a_host_send_input_and_get_kicked() {
     let (host_dir, ctrl_dir) = (temp_dir("h1"), temp_dir("c1"));
-    let (h, port, _) = host(&host_dir, "secret-pw", None);
+    // 办公 30 FPS 下初始分配足够传原尺寸。60 FPS 的运动降档会与窗口变更重叠。
+    let (h, port, _) = host_at_fps(&host_dir, "secret-pw", None, 30);
     let host_fp = Identity::load_or_create(&host_dir).unwrap().fingerprint();
     h.set_password("right-pw");
 
@@ -173,26 +183,31 @@ fn view_a_host_send_input_and_get_kicked() {
         "{:?}",
         image.size()
     );
-    let full = loop {
-        if v.frames().size() == [1280, 720] {
-            break true;
+    let mut full = image.size() == (1280, 720);
+    while !full && Instant::now() < deadline {
+        if let Some(next) = v.frames().take() {
+            full = next.size() == (1280, 720);
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
         }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        let _ = v.frames().take();
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    }
     assert!(full, "回环上要升回原尺寸：{:?}", v.frames().size());
     // 控制端窗口变小：被控端照样按原尺寸编码（控制端显卡缩放；同一个值重复设不会再发）
     v.set_view((640, 360));
     v.set_view((640, 360));
+    // Clear any image already in the slot. The next take must observe a new put.
+    let _ = v.frames().take();
+    let mut updated = false;
     let until = Instant::now() + Duration::from_millis(500);
     while Instant::now() < until {
-        let _ = v.frames().take();
+        if let Some(next) = v.frames().take() {
+            assert_eq!(next.size(), (1280, 720), "缩窗后解码图仍须保持原尺寸");
+            updated = true;
+        }
         assert_eq!(v.frames().size(), [1280, 720], "原尺寸不随窗口变");
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(updated, "缩窗后 500 ms 内未取到新画面");
     assert!(v.frames().frames() >= 1);
     assert!(repaints.load(Ordering::Relaxed) >= 1);
 

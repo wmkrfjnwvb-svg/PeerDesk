@@ -38,6 +38,21 @@ pub(crate) fn path_failed(error: &NetError) -> bool {
         )
 }
 
+// The signaling or control task may report a closed stream before the
+// datagram reader observes the very same QUIC shutdown. Only use transport
+// provenance for stream closure. A protocol error or a lone FIN stays local.
+pub(crate) fn local_failure(error: &NetError, cause: Option<&quinn::ConnectionError>) -> bool {
+    use quinn::ConnectionError as E;
+    if !matches!(error, NetError::Closed(_)) || path_failed(error) {
+        return true;
+    }
+    match cause {
+        Some(E::ApplicationClosed(close)) => close.reason.as_ref() == MEDIA_LOST.as_bytes(),
+        Some(E::TimedOut | E::Reset | E::TransportError(_) | E::ConnectionClosed(_)) => false,
+        None | Some(E::LocallyClosed | E::VersionMismatch | E::CidsExhausted) => true,
+    }
+}
+
 fn route(link: &Link) -> Result<Route, NetError> {
     if !link.peer_caps().rtc_h264() {
         return Err(NetError::Protocol("未协商 WebRTC H.264"));

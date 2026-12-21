@@ -244,14 +244,15 @@ pub(super) async fn serve(
         let due = Duration::from_micros(host.desktop.next_due().since(now));
         tokio::select! {
             result = control.join_next() => {
+                if let Some(Ok(Err(e))) = result {
+                    failed = link.rtc_local_failure(&e);
+                    break e.to_string();
+                }
                 failed = true;
-                break match result {
-                    Some(Ok(Err(e))) => e.to_string(),
-                    _ => "控制流写入已结束".to_owned(),
-                };
+                break "控制流写入已结束".to_owned();
             }
             error = host.failed() => {
-                failed = true;
+                failed = link.rtc_local_failure(&error);
                 break error.to_string();
             }
             event = io.next(&link, &opts, caps, &mut ctrl_rx) => match event {
