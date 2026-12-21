@@ -630,6 +630,19 @@ impl QpControl {
         step
     }
 
+    /// 静止时最小一步补清的预计字节。零常规预算只允许第一笔有成本的降级；
+    /// 不使用上次设置的链路限额，避免把暂时买不起的一步误判成已补完。
+    pub(crate) fn minimum_refine_bytes(&self, pixels: u64) -> Option<u64> {
+        self.refine_floor(
+            self.qp?,
+            0,
+            pixels,
+            Some(u64::MAX),
+            self.map.statics(None).as_ref(),
+        )
+        .accepted_bytes
+    }
+
     /// 这一帧用的 QP。`target` 是这一帧的目标字节数；`key_allowed` 是大帧最多多大（大帧规则的时限
     /// 按目标码率换算的字节数）；`pixels` 是画面像素数；`changed_permille` 是画面变了多少（千分比，不知道为
     /// `None`）；`changed` 是这一帧变了的抽样点（和 [`Coded::Changed`] 同一套点，`None` 表示没有变的点或者不知道）。
