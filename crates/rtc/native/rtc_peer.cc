@@ -168,6 +168,10 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (key == "WebRTC-RFC8888CongestionControlFeedback")
       return "Enabled,offer:true";
+    // At the send/allocation ceiling there is little useful headroom for
+    // a probe. Let M159 resume normal probing below its native threshold.
+    if (!viewer_ && key == "WebRTC-Bwe-ProbingConfiguration")
+      return "skip_if_est_larger_than_fraction_of_max:0.95";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
       return "Enabled";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
