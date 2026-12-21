@@ -73,6 +73,9 @@ constexpr size_t kMaxCandidates = 128;
 
 struct RepairCounters {
   std::atomic<uint32_t> samples{0};
+  std::atomic<uint64_t> warmup_reports{0};
+  std::atomic<uint64_t> warmup_missing{0};
+  std::atomic<uint32_t> warmup_enabled{0};
   std::atomic<uint64_t> reports{0};
   std::atomic<uint64_t> missing{0};
   std::atomic<uint32_t> allocation{0};
@@ -92,6 +95,8 @@ class DesktopRepairController final : public webrtc::FecControllerDefault {
     std::lock_guard<std::mutex> lock(mutex_);
     adaptive_ = fec && nack;
     budget_ = {};
+    counters_->warmup_reports = 0;
+    counters_->warmup_missing = 0;
     FecControllerDefault::SetProtectionMethod(fec && !nack, nack);
   }
 
@@ -111,8 +116,15 @@ class DesktopRepairController final : public webrtc::FecControllerDefault {
       if (adaptive_) {
         ++counters_->samples;
         const bool before = budget_.enabled();
+        const bool waiting = budget_.waiting_for_rtt();
         budget_.Observe(env_.clock().TimeInMilliseconds(), bps, rtt_ms, mask,
                         packet_bytes_);
+        if (waiting && rtt_ms == 0) {
+          counters_->warmup_reports = budget_.reports();
+          counters_->warmup_missing = budget_.missing();
+        }
+        if (waiting && rtt_ms > 0 && budget_.enabled())
+          ++counters_->warmup_enabled;
         counters_->reports = budget_.reports();
         counters_->missing = budget_.missing();
         counters_->allocation = bps;
@@ -528,6 +540,9 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
               AddCounter(line, "repair_allocation", self->repair_->allocation.load());
               AddCounter(line, "repair_on", self->repair_->on.load());
               AddCounter(line, "repair_off", self->repair_->off.load());
+              AddCounter(line, "repair_pre_rtt", self->repair_->warmup_reports.load());
+              AddCounter(line, "repair_pre_missing", self->repair_->warmup_missing.load());
+              AddCounter(line, "repair_first_on", self->repair_->warmup_enabled.load());
             }
             Emit(self->cb_, PDR_STATS, line);
           }

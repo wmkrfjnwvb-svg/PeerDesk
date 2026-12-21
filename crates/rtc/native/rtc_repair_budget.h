@@ -16,13 +16,19 @@ namespace peerdesk {
 class RepairBudget {
  public:
   bool enabled() const { return enabled_; }
+  bool waiting_for_rtt() const { return !rtt_seen_; }
   size_t reports() const { return window_.size(); }
   size_t missing() const { return missing_; }
 
   void Observe(int64_t now_ms, uint32_t bps, int64_t rtt_ms,
                const std::vector<bool>& mask, size_t packet_bytes) {
-    if (!bps || packet_bytes == 0 || packet_bytes > 65535 || rtt_ms <= 0 ||
-        (last_ms_ && now_ms < *last_ms_)) {
+    // WebRTC consumes each loss vector once. At startup those reports can
+    // precede the first RTT estimate. Collect them without allowing repair.
+    // Once RTT has been observed, a later zero is a reset, not a warmup.
+    const bool first_rtt = !rtt_seen_ && rtt_ms > 0;
+    if (rtt_ms > 0) rtt_seen_ = true;
+    if (!bps || packet_bytes == 0 || packet_bytes > 65535 || rtt_ms < 0 ||
+        (!rtt_ms && rtt_seen_) || (last_ms_ && now_ms < *last_ms_)) {
       Clear();
       last_ms_.reset();
       return;
@@ -42,14 +48,15 @@ class RepairBudget {
       window_.push_back({now_ms, lost});
       if (lost) ++missing_;
     }
+    if (!rtt_ms) return;
     // The controller's input is a pre-protection allocation. Compare it
     // against a 30 Hz media budget even immediately after a static pause.
     const uint64_t one = packet_bytes * 8ULL * 30;
     if (bps < one * 3 / 2 || reports() < 20 ||
         missing_ * 100 <= 2 * reports()) {
       enabled_ = false;
-    } else if (!mask.empty() && bps >= 2 * one && reports() >= 40 &&
-               missing_ >= 3 && missing_ * 100 >= 5 * reports()) {
+    } else if ((first_rtt || !mask.empty()) && bps >= 2 * one &&
+               reports() >= 40 && missing_ >= 3 && missing_ * 100 >= 5 * reports()) {
       enabled_ = true;
     }
   }
@@ -80,6 +87,7 @@ class RepairBudget {
   std::deque<Report> window_;
   std::optional<int64_t> last_ms_;
   size_t missing_ = 0;
+  bool rtt_seen_ = false;
   bool enabled_ = false;
 };
 

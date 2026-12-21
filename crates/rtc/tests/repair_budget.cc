@@ -55,4 +55,39 @@ int main() {
   assert(budget.reports() == 0 && !budget.enabled());
   budget.Observe(60, 1000000, 100, {true}, 0);
   assert(budget.reports() == 0 && !budget.enabled());
+
+  // Only the first usable RTT may activate protection from an earlier batch.
+  std::vector<bool> loss(60);
+  loss[0] = loss[1] = loss[2] = true;
+  RepairBudget warm;
+  warm.Observe(0, 576000, 0, loss, 1200);
+  assert(!warm.enabled() && warm.waiting_for_rtt());
+  assert(warm.reports() == 60 && warm.missing() == 3);
+  warm.Observe(1000, 576000, 100, {}, 1200);
+  assert(warm.enabled() && !warm.waiting_for_rtt());
+  warm.Observe(1010, 576000, 0, loss, 1200);
+  warm.Observe(1011, 576000, 0, loss, 1200);
+  warm.Observe(1012, 576000, 100, {}, 1200);
+  assert(!warm.enabled() && !warm.reports());
+
+  RepairBudget weak;
+  weak.Observe(0, 576000, 0, loss, 1200);
+  weak.Observe(100, 575999, 100, {}, 1200);
+  weak.Observe(200, 576000, 100, {}, 1200);
+  assert(!weak.enabled());
+  weak.Observe(250, 576000, 100, {true}, 1200);
+  assert(weak.enabled());
+
+  RepairBudget stale;
+  stale.Observe(0, 576000, 0, loss, 1200);
+  stale.Observe(3000, 576000, 100, loss, 1200);
+  assert(!stale.enabled() && !stale.reports());
+
+  RepairBudget reset;
+  reset.Observe(500, 576000, 0, loss, 1200);
+  reset.Observe(501, 0, 0, loss, 1200);
+  assert(!reset.reports());
+  reset.Observe(600, 576000, 0, loss, 1200);
+  reset.Observe(599, 576000, 100, {}, 1200);
+  assert(!reset.enabled() && !reset.reports());
 }
