@@ -39,12 +39,11 @@ def check(src: Path) -> None:
     with tempfile.TemporaryDirectory() as temp:
         check_branch_switch(Path(temp))
         work = Path(temp) / "src"
-        relative = Path("modules")
-        folder = work / relative
+        folder = work
         folder.mkdir(parents=True)
         for name in build.REORDER:
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src / relative / name, folder / name)
+            shutil.copyfile(src / name, folder / name)
         original = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
         try:
             build.overlay(work, "x86_64-unknown-linux-gnu")
@@ -62,7 +61,7 @@ def check(src: Path) -> None:
                 if not failed:
                     raise
             assert all(p.read_bytes() == content for p, content in original.items())
-        modified = folder / "video_coding/nack_requester.cc"
+        modified = folder / "modules/video_coding/nack_requester.cc"
         modified.write_bytes(b"foreign version")
         try:
             with build.receiver_experiment(work):

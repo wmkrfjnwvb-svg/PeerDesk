@@ -113,7 +113,7 @@ class NativeBootstrap(unittest.TestCase):
 
         hashes = [build.hashlib.sha256(data).hexdigest() for data in (b"before\n", b"after\n")]
         with patch.object(build, "invoke", side_effect=stage), patch.object(build, "NATIVE", self.depot), \
-                patch.object(build, "REORDER", {"example.cc": hashes}):
+                patch.object(build, "REORDER", {"modules/example.cc": hashes}):
             with build.receiver_experiment(src):
                 self.assertEqual(original.read_bytes(), b"after\n")
             hashes[1] = "wrong"

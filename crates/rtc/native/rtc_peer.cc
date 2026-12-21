@@ -172,6 +172,8 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
       return "Enabled";
+    if (viewer_ && key == "PeerDesk-VerifiedDesktopIdle")
+      return "Enabled";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
       return "Enabled";
     return base_->Lookup(key);

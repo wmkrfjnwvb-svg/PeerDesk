@@ -1,0 +1,12 @@
+import("//webrtc.gni")
+
+rtc_executable("checks") {
+  testonly = true
+  sources = [ "idle.cc" ]
+  deps = [
+    "//api/units:timestamp",
+    "//test:test_support",
+    "//testing/gtest:gtest_main",
+    "//video:video",
+  ]
+}
