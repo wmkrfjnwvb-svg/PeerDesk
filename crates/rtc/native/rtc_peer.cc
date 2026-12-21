@@ -172,6 +172,10 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
       return "Enabled";
+    // An IDR without its in-band SPS and PPS may still be waiting for
+    // the first packet after a desktop size change.
+    if (viewer_ && key == "WebRTC-SpsPpsIdrIsH264Keyframe")
+      return "Enabled";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
       return "Enabled";
     return base_->Lookup(key);

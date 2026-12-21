@@ -30,11 +30,12 @@ constexpr auto kKeyFrame = VideoFrameType::kVideoFrameKey;
 constexpr auto kDeltaFrame = VideoFrameType::kVideoFrameDelta;
 using Result = H26xPacketBuffer::InsertResult;
 
-std::vector<uint8_t> StapIdr() {
+std::vector<uint8_t> StapIdr(bool include_idr = true) {
   std::vector<uint8_t> payload{0x78};
   for (auto nal : {std::span<const uint8_t>(kSps),
                    std::span<const uint8_t>(kPps),
                    std::span<const uint8_t>(kIdr)}) {
+    if (!include_idr && nal.front() == kIdr[0]) continue;
     payload.push_back(0);
     payload.push_back(static_cast<uint8_t>(nal.size()));
     payload.insert(payload.end(), nal.begin(), nal.end());
@@ -92,6 +93,56 @@ class DuplicatePacketTest : public ::testing::Test {
   VideoRtpDepacketizerH264 depacketizer_;
   H26xPacketBuffer buffer_{/*h264_idr_only_keyframes_allowed=*/false};
 };
+
+// Match the sequence numbers of the failing office capture. The original
+// wire log records lengths, not NALs. Exercise one valid packetization with
+// fragmented slices and an in-band STAP-A carrying both parameter sets.
+constexpr uint8_t kFuFirst[] = {0x7c, 0x85, 0x88, 0x84, 0x00, 0x67};
+constexpr uint8_t kFuNext[] = {0x7c, 0x05, 0x56, 0x12};
+constexpr uint8_t kFuLast[] = {0x7c, 0x45, 0xff};
+
+TEST_F(DuplicatePacketTest, LateStapRestoresWholeFragmentedIdr) {
+  ExpectFrame(Push(2402, 3000, idr_), 2402, 3000, kKeyFrame);
+  ExpectEmpty(Push(2404, 6000, kFuFirst, false));
+  for (uint16_t seq = 2405; seq < 2413; ++seq)
+    ExpectEmpty(Push(seq, 6000, kFuNext, false));
+  ExpectEmpty(Push(2413, 6000, kFuLast));
+  ExpectFrame(Push(2403, 6000, StapIdr(false), false), 2403, 6000, kKeyFrame, 11);
+  ExpectEmpty(Push(2403, 6000, StapIdr(false), false));
+  ExpectFrame(Push(2414, 9000, kDelta), 2414, 9000, kDeltaFrame);
+}
+
+TEST_F(DuplicatePacketTest, PreviousModeReleasesOrphanUsingCachedParameters) {
+  buffer_.SetH264IdrOnlyKeyframesAllowed(true);
+  ExpectFrame(Push(2402, 3000, idr_), 2402, 3000, kKeyFrame);
+  ExpectEmpty(Push(2404, 6000, kFuFirst, false));
+  ExpectFrame(Push(2405, 6000, kFuLast), 2404, 6000, kKeyFrame, 2);
+}
+
+TEST_F(DuplicatePacketTest, WholeKeyframeDoesNotWaitForPreviousPicture) {
+  ExpectFrame(Push(100, 3000, idr_), 100, 3000, kKeyFrame);
+  ExpectEmpty(Push(101, 6000, kDelta, false));
+  // The missing packet 102 belongs to the older picture.
+  ExpectEmpty(Push(103, 9000, StapIdr(false), false));
+  ExpectEmpty(Push(104, 9000, kFuFirst, false));
+  ExpectFrame(Push(105, 9000, kFuLast), 103, 9000, kKeyFrame, 3);
+}
+
+TEST_F(DuplicatePacketTest, WholeKeyframeReplacesUnrecoverablePrefix) {
+  ExpectFrame(Push(100, 3000, idr_), 100, 3000, kKeyFrame);
+  ExpectEmpty(Push(102, 6000, kFuFirst, false));
+  ExpectEmpty(Push(103, 6000, kFuLast));
+  ExpectFrame(Push(104, 9000, idr_), 104, 9000, kKeyFrame);
+  ExpectFrame(Push(105, 12000, kDelta), 105, 12000, kDeltaFrame);
+}
+
+TEST_F(DuplicatePacketTest, ParameterSetsRecoveredAcrossSequenceWrap) {
+  ExpectFrame(Push(65534, 3000, idr_), 65534, 3000, kKeyFrame);
+  ExpectEmpty(Push(0, 6000, kFuFirst, false));
+  ExpectEmpty(Push(1, 6000, kFuLast));
+  ExpectFrame(Push(65535, 6000, StapIdr(false), false), 65535, 6000, kKeyFrame, 3);
+  ExpectFrame(Push(2, 9000, kDelta), 65538, 9000, kDeltaFrame);
+}
 
 TEST_F(DuplicatePacketTest, NoReplayControl) {
   ExpectFrame(Push(100, 3000, idr_), 100, 3000, kKeyFrame);
