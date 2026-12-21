@@ -90,6 +90,7 @@ rtc_shared_library("peerdesk_rtc") {
       "//api/units:timestamp",
       "//api:network_emulation_manager_api",
       "//api:peer_network_dependencies",
+      "//api:rtp_packet_info",
       "//api:simulated_network_api",
       "//api:time_controller",
       "//rtc_base:copy_on_write_buffer",

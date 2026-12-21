@@ -10,10 +10,15 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "api/make_ref_counted.h"
+#if defined(PEERDESK_SIMULATION)
+#include "api/rtp_packet_info.h"
+#include "api/rtp_packet_infos.h"
+#endif
 #include "api/units/time_delta.h"
 #include "api/video/encoded_image.h"
 #include "api/video/video_frame_buffer.h"
@@ -334,9 +339,43 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
   std::optional<int64_t> previous_us_;
 };
 
+#if defined(PEERDESK_SIMULATION)
+// M159 records receiver payload processing, including any recovery, on
+// this peer's clock. Missing metadata must not look like zero wait.
+std::string PacketTiming(const webrtc::EncodedImage& input, int64_t entry_us) {
+  const auto& infos = input.PacketInfos();
+  size_t valid = 0;
+  int64_t first = std::numeric_limits<int64_t>::max();
+  int64_t last = std::numeric_limits<int64_t>::min();
+  for (const auto& packet : infos) {
+    if (packet.rtp_timestamp() != input.RtpTimestamp() ||
+        !packet.receive_time().IsFinite())
+      continue;
+    const int64_t t = packet.receive_time().us();
+    if (t > entry_us) continue;
+    ++valid;
+    first = std::min(first, t);
+    last = std::max(last, t);
+  }
+  std::string fields = " decode_in_us=" + std::to_string(entry_us) +
+                       " packet_infos=" + std::to_string(infos.size()) +
+                       " packet_valid=" + std::to_string(valid);
+  if (valid > 0 && valid == infos.size()) {
+    fields += " rx_first_us=" + std::to_string(first) +
+              " rx_last_us=" + std::to_string(last);
+  }
+  return fields;
+}
+#endif
+
 class DesktopDecoder final : public webrtc::VideoDecoder {
  public:
+#if defined(PEERDESK_SIMULATION)
+  DesktopDecoder(const PdrCallbacks& cb, const webrtc::Environment& env)
+      : cb_(cb), env_(env) {}
+#else
   explicit DesktopDecoder(const PdrCallbacks& cb) : cb_(cb) {}
+#endif
 
   bool Configure(const Settings& settings) override {
     size_.reset();
@@ -365,6 +404,9 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
 
   int32_t Decode(const webrtc::EncodedImage& input,
                  int64_t render_time_ms) override {
+#if defined(PEERDESK_SIMULATION)
+    const int64_t entry_us = env_.clock().TimeInMicroseconds();
+#endif
     const int32_t status = DecodeFrame(input, render_time_ms);
 #if defined(PEERDESK_SIMULATION)
     // Observe the actual received header extension independently of SDP.
@@ -374,7 +416,8 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
         "sim_playout=" + std::to_string(input.RtpTimestamp()) +
         " min_ms=" + std::to_string(hint ? hint->min().ms() : -1) +
         " max_ms=" + std::to_string(hint ? hint->max().ms() : -1) +
-        " render_ms=" + std::to_string(render_time_ms);
+        " render_ms=" + std::to_string(render_time_ms) +
+        " decode_status=" + std::to_string(status) + PacketTiming(input, entry_us);
     cb_.event(cb_.ctx, PDR_STATS,
               reinterpret_cast<const uint8_t*>(observation.data()),
               observation.size());
@@ -435,6 +478,9 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
   }
 
   const PdrCallbacks cb_;
+#if defined(PEERDESK_SIMULATION)
+  const webrtc::Environment env_;
+#endif
   webrtc::DecodedImageCallback* callback_ = nullptr;
   bool configured_ = false;
   std::optional<Resolution> size_;
@@ -447,11 +493,18 @@ class DesktopFactory final : public Factory {
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     return {DesktopFormat()};
   }
-  std::unique_ptr<Codec> Create(const webrtc::Environment&,
+  std::unique_ptr<Codec> Create(const webrtc::Environment& env,
                                 const webrtc::SdpVideoFormat& format) override {
     if (!SupportsDesktopFormat(format))
       return nullptr;
-    return std::make_unique<Adapter>(cb_);
+#if defined(PEERDESK_SIMULATION)
+    if constexpr (std::is_same_v<Adapter, DesktopDecoder>) {
+      return std::make_unique<Adapter>(cb_, env);
+    } else
+#endif
+    {
+      return std::make_unique<Adapter>(cb_);
+    }
   }
 
  private:
