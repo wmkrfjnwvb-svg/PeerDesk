@@ -167,7 +167,7 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
     if (key == "WebRTC-FlexFEC-03-Advertised" || key == "WebRTC-FlexFEC-03")
       return "Enabled";
     if (key == "WebRTC-RFC8888CongestionControlFeedback")
-      return "Enabled,offer:true";
+      return "Enabled,offer:false";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
       return "Enabled";
     return base_->Lookup(key);
@@ -391,7 +391,8 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
   bool Start(const PdrConfig& config, PeerRuntime& runtime) {
     auto& deps = runtime.factory;
     if (!deps.env) return Fail("missing_environment");
-    // Both peers negotiate RFC 8888. Preserve the injected environment.
+    // Offer transport-cc alone. Keep the RFC 8888 trial enabled so this
+    // pair changes the negotiated feedback without changing trial defaults.
     webrtc::EnvironmentFactory environment(*deps.env);
     environment.Set(
         std::make_unique<FeedbackTrials>(deps.env->field_trials(), !sender_));
