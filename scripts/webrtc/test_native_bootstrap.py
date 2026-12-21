@@ -100,12 +100,12 @@ class NativeBootstrap(unittest.TestCase):
         original = src / "modules/example.cc"
         original.parent.mkdir(parents=True)
         original.write_bytes(b"before\r\n")
-        patches = [self.depot / name for name in ("reorder.patch", "feedback.patch")]
+        patches = [self.depot / name for name in build.RECEIVER_PATCHES]
         for path in patches:
             path.write_bytes(b"patch\r\n")
 
         def stage(base, *args):
-            for name in args[-2:]:
+            for name in args[-len(patches):]:
                 self.assertEqual(Path(name).read_bytes(), b"patch\n")
             staged = base / "modules/example.cc"
             self.assertEqual(staged.read_bytes(), b"before\n")
