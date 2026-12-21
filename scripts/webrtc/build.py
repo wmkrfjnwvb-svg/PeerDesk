@@ -20,6 +20,7 @@ UPSTREAM = "https://webrtc.googlesource.com/src.git"
 TOOLS = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
 NATIVE = BRIDGE / "native"
 ABI, = re.findall(r"\bPDR_ABI = (\d+)", (NATIVE / "peerdesk_rtc.h").read_text())
+SIM = False
 GN_LABEL = "//peerdesk:peerdesk_rtc"
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("linux", "x64", "libpeerdesk_rtc.so"),
@@ -52,7 +53,7 @@ def inputs() -> str:
 
 
 def identity(target: str) -> str:
-    return f"{REV} {target} {ABI} {hashlib.sha256(inputs().encode()).hexdigest()}"
+    return f"{REV} {target} {ABI} {'sim' if SIM else 'desktop'} {hashlib.sha256(inputs().encode()).hexdigest()}"
 
 
 def checkout(work: Path) -> Path:
@@ -155,13 +156,15 @@ def build(src: Path, destination: Path, target: str, jobs: int | None) -> None:
     if os_name != sys.platform:
         raise SystemExit(f"build {target} on {os_name}")
     overlay(src, target)
-    out = "out/peerdesk-" + cpu
+    out = "out/peerdesk-" + cpu + ("-sim" if SIM else "")
     args = [
         f'target_cpu="{cpu}"', 'is_debug=false', 'is_component_build=false',
         'symbol_level=0', 'rtc_build_examples=false', 'rtc_build_tools=false',
         'rtc_use_h264=false', 'rtc_include_internal_audio_device=true',
         'rtc_include_tests=false', 'rtc_enable_protobuf=false',
     ]
+    if SIM:
+        args.append("peerdesk_simulation=true")
     if sys.platform == "linux":
         args += ["rtc_use_pipewire=false", "rtc_include_pulse_audio=false"]
     invoke(src, "gn", "gen", out, "--root-target=" + GN_LABEL, "--args=" + " ".join(args))
@@ -182,7 +185,8 @@ def build(src: Path, destination: Path, target: str, jobs: int | None) -> None:
     files = [directory / name for name in artifacts(target)] + [directory / "build.txt"]
     (directory / "SHA256SUMS").write_text("".join(f"{digest(f)}  {f.name}\n" for f in files))
     verify_sdk(directory, target)
-    print(f"PEERDESK_RTC_DIR={destination}")
+    print(f"PEERDESK_RTC_DIR={destination.parent if SIM else destination}")
+    print(f"Runtime search path: {directory}")
 
 
 def main() -> None:
@@ -192,7 +196,15 @@ def main() -> None:
     parser.add_argument("--verify-sdk", type=Path)
     parser.add_argument("--target", action="append", choices=TARGETS)
     parser.add_argument("--jobs", type=int)
+    parser.add_argument("--simulation", action="store_true", help="test-only SDK in OUT/simulation")
     opts = parser.parse_args()
+    global SIM
+    SIM = opts.simulation
+    if SIM:
+        if opts.out:
+            opts.out /= "simulation"
+        if opts.verify_sdk:
+            opts.verify_sdk /= "simulation"
     targets = opts.target or [next(line.split()[1] for line in invoke(ROOT, "rustc", "-vV", output=True).splitlines()
                                    if line.startswith("host:"))]
     if opts.verify_sdk:

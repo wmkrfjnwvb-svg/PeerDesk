@@ -67,7 +67,7 @@ fn workload() -> Vec<Phase> {
     ]
 }
 
-fn scenario(seed: u64, cross: bool, bytes: u64) -> Scenario {
+pub(crate) fn scenario(seed: u64, cross: bool, bytes: u64) -> Scenario {
     let mut s = Scenario::fixed("lan-replica", workload());
     s.width = 1920;
     s.height = 1080;

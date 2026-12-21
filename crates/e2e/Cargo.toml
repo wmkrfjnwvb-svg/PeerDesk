@@ -7,7 +7,13 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[[bin]]
+name = "rtc-world"
+path = "src/bin/rtc-world.rs"
+required-features = ["rtc-sim"]
+
 [features]
+rtc-sim = ["dep:ab_glyph", "dep:bytes", "dep:quinn-proto", "dep:peerdesk-rtc", "dep:peerdesk-net", "peerdesk-net/rtc-sim"]
 # 实验：有排队时限制超出 RS 保护范围的 H.264 大帧出队速率。
 h264-large-frame-pacing = ["peerdesk-core/h264-large-frame-pacing"]
 # 仅用于两端明确开启 --temporal 的 H.264 仿真。
@@ -23,6 +29,11 @@ h264-link-service = ["peerdesk-core/h264-link-service"]
 h264-retract-queued = ["peerdesk-core/h264-retract-queued"]
 
 [dependencies]
+ab_glyph = { version = "0.2.32", optional = true }
+bytes = { version = "1", optional = true }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"], optional = true }
+peerdesk-rtc = { path = "../rtc", features = ["simulation"], optional = true }
+peerdesk-net = { workspace = true, optional = true }
 peerdesk-core = { workspace = true, features = ["network-trace"] }
 peerdesk-media = { workspace = true, features = ["source"] }
 png = "0.18.1"

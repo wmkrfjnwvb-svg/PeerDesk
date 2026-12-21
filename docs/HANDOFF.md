@@ -1,6 +1,12 @@
 # PeerDesk 开发交接
 
-## 当前重构分支 · 办公 H.264 与全网验收
+## refactor/webrtc-desktop · 桌面实时媒体
+
+**尚未通过验收。** 新桌面产品首个源码节点为 `27784dd0d9cfb4b6cbd6958d320c15ff5aae4f56`，从 `refactor/office30-control` 的 `a96e048cc40df116fff6169a3b83eb5e5d4b522c` 分出，画质参照 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。产品首版已做多方静态复审，随后才接仿真。历史 0/258 是旧版 R2 的结果。新版本的微软、4G 和 5G 均须重新按全量清单验收。沿用已有 v1 原始日志，严禁挪用旧引擎结果或用缺项抵消失败。
+
+入口为[计划和验收口径](webrtc/PLAN.md)、[上游范围矩阵](webrtc/network-matrix.tsv)、[版本升级](webrtc/UPGRADE.md)、[仿真与归档](webrtc/SIMULATION.md)与[构建锁](../crates/rtc/WEBRTC.lock)。三端使用同一 WebRTC M159 Stable 提交 e4a7ca72，控制与输入用 QUIC，视频由原生 WebRTC 调度，继续使用 H.264 和自建中继。服务与桌面双端成套升级。优先真实交互、显示节奏和可读性，保留原始严格门槛单列。正式 SDK 和仿真 SDK 隔离，混用必须报错。
+
+## 历史分支 refactor/office30-control · 办公 H.264 与全网验收
 
 [30 Hz 影子调度和首显归因](../benchmarks/office/office30-networks/SHADOW.md)已在 `799426f16b633ada0f287c1995d49b9e1662cf80` 接入。仅观测，默认不启用主机日志。14 场 238 项基线记录一致，原有唤醒点上没有可提前开编的不同拍。干净场稳态 89.71%，微软、4G、两类 5G 七条选测 0/7。先查编码长尾与刷新边界，以及首次缺片证据和修复反馈，重排已经获准的补片几乎没有收益。复算用 shadow36、routes30 分卷，无需重跑旧版。画质目标仍是 v1-codex `98a4470c342ea6c07c428c08ea153a5b886dea65`，本轮未做新的同口径 v1 比较。
 

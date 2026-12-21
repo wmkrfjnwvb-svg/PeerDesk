@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -269,7 +270,8 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     auto& deps = runtime.factory;
     if (!deps.env) return Fail("missing_environment");
     const auto env = *deps.env;
-    deps.network_thread = runtime.network.get();
+    auto* network = runtime.network_thread();
+    deps.network_thread = network;
     deps.signaling_thread = runtime.signaling.get();
     // EnableMedia constructs WebRtcVoiceEngine even when no audio transceiver
     // exists. Keep it disconnected from hardware. System audio stays on QUIC.
@@ -290,12 +292,17 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     rtc.rtcp_mux_policy = PC::kRtcpMuxPolicyRequire;
     rtc.ice_candidate_pool_size = 0;
     rtc.continual_gathering_policy = PC::GATHER_ONCE;
+#if defined(PEERDESK_SIMULATION)
+    // M159 FakeNetworkSocketServer implements UDP only.
+    rtc.tcp_candidate_policy = PC::kTcpCandidatePolicyDisabled;
+    remote_ip_ = runtime.remote_ip;
+#endif
     webrtc::PeerConnectionDependencies pc_deps(this);
     if (config.relay) {
       relay_ = std::make_shared<RelayCounters>();
       side_ = config.relay->side;
-      if (!ConfigureRelay(env, runtime.network.get(), *config.relay, cb_, rtc,
-                          pc_deps, relay_) || !pc_deps.allocator) {
+      if (!ConfigureRelay(env, network, *config.relay, cb_, rtc, pc_deps,
+                          relay_, runtime.relay_bind) || !pc_deps.allocator) {
         return Fail("relay_allocator");
       }
     } else if (config.stun_uri && *config.stun_uri) {
@@ -461,6 +468,13 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     if (!candidate || !AllowedCandidate(candidate->candidate(), remote_side) ||
         candidate->candidate().username() != remote_ufrag_)
       return Fail("invalid_remote_candidate");
+#if defined(PEERDESK_SIMULATION)
+    // No DNS lookups or destinations outside the emulated endpoint pair.
+    if (!remote_side &&
+        (candidate->candidate().protocol() != "udp" ||
+         candidate->candidate().address().ipaddr() != remote_ip_))
+      return Fail("non_emulated_candidate");
+#endif
     if (!remote_ready_) {
       pending_.push_back(std::move(candidate));
     } else {
@@ -504,9 +518,18 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
   void OnConnectionChange(State state) override {
     if (ended_) return;
     connected_.store(state == State::kConnected);
+    // M159 publishes standardized ICE before the combined state on the same
+    // signaling queue. The legacy ice_connection_state() also covers DTLS.
+    // Only an actual network failure may trigger the caller's relay retry.
+    if (state == State::kFailed &&
+        (!pc_ || pc_->standardized_ice_connection_state() !=
+                     PC::kIceConnectionFailed)) {
+      Fail("dtls_or_transport_failure");
+      return;
+    }
+    if (state == State::kFailed || state == State::kClosed) ended_ = true;
     const auto name = PC::AsString(state);
     Emit(cb_, PDR_STATE, std::string_view(name.data(), name.size()));
-    if (state == State::kFailed || state == State::kClosed) Fail("connection_ended");
   }
   void OnTrack(scoped_refptr<webrtc::RtpTransceiverInterface> transceiver) override {
     if (ended_) return;
@@ -529,6 +552,9 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
   scoped_refptr<webrtc::VideoTrackInterface> remote_track_;
   std::unique_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink_;
   std::optional<uint8_t> side_;
+#if defined(PEERDESK_SIMULATION)
+  webrtc::IPAddress remote_ip_;
+#endif
   std::shared_ptr<RelayCounters> relay_;
   bool ended_ = false;
   bool local_ready_ = false;
@@ -546,8 +572,13 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
 
 struct PdrPeer {
   std::unique_ptr<webrtc::Thread> network;
+  webrtc::Thread* worker = nullptr;
   std::unique_ptr<webrtc::Thread> signaling;
   std::shared_ptr<peerdesk::DesktopPeer> session;
+#if defined(PEERDESK_SIMULATION)
+  peerdesk::SimulationGate* gate = nullptr;
+  void (*free_sample)(void*) = nullptr;
+#endif
 
   ~PdrPeer() {
     // No Rust callbacks can outlive their context. Withdraw observers and
@@ -557,9 +588,12 @@ struct PdrPeer {
       session->Shutdown();
       session.reset();
     });
-    network->BlockingCall([] {});
+    worker->BlockingCall([] {});
     signaling->Stop();
-    network->Stop();
+    if (network) network->Stop();
+#if defined(PEERDESK_SIMULATION)
+    --gate->peers;
+#endif
   }
 };
 
@@ -570,13 +604,16 @@ PdrPeer* CreatePeer(const PdrConfig& config, const PdrCallbacks& callbacks,
   // SSL setup is process-wide in this WebRTC revision. It must not be torn
   // down when just one of several remote desktops disconnects.
   static const bool ssl = webrtc::InitializeSSL();
-  if (!ssl || !runtime.network || !runtime.signaling ||
+  if (!ssl || !runtime.network_thread() || !runtime.signaling ||
       config.abi != PDR_ABI || config.sender > 1 || !callbacks.ctx ||
       !callbacks.event || !callbacks.encode || !callbacks.decode ||
       !callbacks.present || !callbacks.free_sample || !callbacks.free_encoded ||
       !callbacks.free_picture) {
     return nullptr;
   }
+#if defined(PEERDESK_SIMULATION)
+  if (!runtime.gate || runtime.network || config.stun_uri) return nullptr;
+#endif
   if (config.sender && (!config.fps || config.fps > 60 || !config.start_bps ||
                         config.start_bps > config.max_bps ||
                         config.max_bps >
@@ -584,6 +621,12 @@ PdrPeer* CreatePeer(const PdrConfig& config, const PdrCallbacks& callbacks,
     return nullptr;
   }
   auto peer = std::make_unique<PdrPeer>();
+  peer->worker = runtime.network_thread();
+#if defined(PEERDESK_SIMULATION)
+  peer->gate = runtime.gate;
+  ++peer->gate->peers;
+  peer->free_sample = callbacks.free_sample;
+#endif
   peer->session = std::make_shared<DesktopPeer>(callbacks, config.sender != 0);
   const bool started = runtime.signaling->BlockingCall(
       [&] { return peer->session->Start(config, runtime); });
@@ -598,6 +641,10 @@ extern "C" {
 
 PdrPeer* pdr_create(const PdrConfig* config, const PdrCallbacks* callbacks) {
   if (!config || !callbacks) return nullptr;
+#if defined(PEERDESK_SIMULATION)
+  // Never allow a real socket or a real task queue to share the fake clock.
+  return nullptr;
+#else
   peerdesk::PeerRuntime runtime;
   runtime.network = webrtc::Thread::CreateWithSocketServer();
   runtime.signaling = webrtc::Thread::Create();
@@ -607,6 +654,7 @@ PdrPeer* pdr_create(const PdrConfig* config, const PdrCallbacks* callbacks) {
   }
   runtime.factory.env = webrtc::CreateEnvironment();
   return peerdesk::CreatePeer(*config, *callbacks, std::move(runtime));
+#endif
 }
 
 int32_t pdr_signal(PdrPeer* peer, uint32_t type, const uint8_t* data, size_t len) {
@@ -617,6 +665,10 @@ int32_t pdr_signal(PdrPeer* peer, uint32_t type, const uint8_t* data, size_t len
   }
   // Synchronous admission bounds foreign input. WebRTC's asynchronous
   // completion errors are separately delivered to the consumer as PDR_ERROR.
+#if defined(PEERDESK_SIMULATION)
+  peerdesk::SimulationCall call(peer->gate);
+  if (!call) return 0;
+#endif
   const std::string body(reinterpret_cast<const char*>(data), len);
   return peer->signaling->BlockingCall([&] {
     return peer->session->Signal(type, body);
@@ -624,14 +676,34 @@ int32_t pdr_signal(PdrPeer* peer, uint32_t type, const uint8_t* data, size_t len
 }
 
 int32_t pdr_push(PdrPeer* peer, void* sample, uint16_t width, uint16_t height) {
+#if defined(PEERDESK_SIMULATION)
+  if (!peer) return 0;
+  peerdesk::SimulationCall call(peer->gate);
+  if (!call) {
+    if (sample) peer->free_sample(sample);
+    return 0;
+  }
+#endif
   return peer && peer->session->Push(sample, width, height) ? 1 : 0;
 }
 
 void pdr_stats(PdrPeer* peer) {
-  if (peer) peer->signaling->BlockingCall([peer] { peer->session->Stats(); });
+  if (!peer) return;
+#if defined(PEERDESK_SIMULATION)
+  peerdesk::SimulationCall call(peer->gate);
+  if (!call) return;
+#endif
+  peer->signaling->BlockingCall([peer] { peer->session->Stats(); });
 }
 
 void pdr_close(PdrPeer* peer) {
+#if defined(PEERDESK_SIMULATION)
+  if (!peer) return;
+  peerdesk::SimulationCall call(peer->gate);
+  // A void close cannot report rejection. Returning to the owner here would
+  // free Rust's callback context while the simulated peer still refers to it.
+  if (!call) std::abort();
+#endif
   delete peer;
 }
 

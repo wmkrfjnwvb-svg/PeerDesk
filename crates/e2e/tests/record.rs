@@ -33,7 +33,7 @@ fn office() -> Vec<Phase> {
     ]
 }
 
-fn scenarios() -> Vec<Scenario> {
+pub(crate) fn scenarios() -> Vec<Scenario> {
     let steady = |mbps: u64| Link {
         rate_bps: Some(mbps * 1_000_000),
         ..Link::lan()

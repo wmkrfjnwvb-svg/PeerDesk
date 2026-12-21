@@ -1,6 +1,8 @@
 //! Locks protect the thread-affine codec calls only. Events are delivered without
 //! the codec lock, including during teardown. See native/peerdesk_rtc.h.
 use super::*;
+#[cfg(feature = "simulation")]
+pub mod simulation;
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -238,19 +240,36 @@ pub struct Peer {
 // always has exclusive access. No Sync impl, and no callbacks can access Peer.
 unsafe impl Send for Peer {}
 
+fn check_identity() -> Result<(), &'static str> {
+    // SAFETY: pdr_build_id returns a process-lifetime NUL-terminated string.
+    let actual = unsafe { pdr_build_id() };
+    if actual.is_null()
+        || unsafe { CStr::from_ptr(actual) }.to_bytes() != env!("PDR_BUILD_ID").as_bytes()
+    {
+        return Err("加载的 WebRTC 动态库与此客户端版本不匹配");
+    }
+    Ok(())
+}
+
 impl Peer {
     pub fn open(
         config: Config,
         codec: Codec,
         events: Box<dyn Events>,
     ) -> Result<Self, &'static str> {
-        // SAFETY: pdr_build_id returns a process-lifetime NUL-terminated string.
-        let actual = unsafe { pdr_build_id() };
-        if actual.is_null()
-            || unsafe { CStr::from_ptr(actual) }.to_bytes() != env!("PDR_BUILD_ID").as_bytes()
-        {
-            return Err("加载的 WebRTC 动态库与此客户端版本不匹配");
-        }
+        Self::create(config, codec, events, |options, callbacks| {
+            // SAFETY: the call borrows both arguments and copies the callbacks.
+            unsafe { pdr_create(options, callbacks) }
+        })
+    }
+
+    fn create(
+        config: Config,
+        codec: Codec,
+        events: Box<dyn Events>,
+        open: impl FnOnce(&Options, &Callbacks) -> Handle,
+    ) -> Result<Self, &'static str> {
+        check_identity()?;
         if !(1..=60).contains(&config.fps)
             || !(1..=config.max_bps).contains(&config.start_bps)
             || config.max_bps > i32::MAX as u32
@@ -321,7 +340,7 @@ impl Peer {
         };
         // SAFETY: config and callbacks are copied before return. On failure the
         // native side also joins any threads it started before returning null.
-        let Some(handle) = NonNull::new(unsafe { pdr_create(&options, &callbacks) }) else {
+        let Some(handle) = NonNull::new(open(&options, &callbacks)) else {
             drop(unsafe { Box::from_raw(context.as_ptr()) });
             return Err("无法创建原生 WebRTC 连接");
         };

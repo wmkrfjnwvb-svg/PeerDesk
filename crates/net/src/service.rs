@@ -25,6 +25,8 @@ use crate::identity::to_hex;
 use crate::stream::{read_kind, read_signal, write_signal, StreamKind};
 use crate::{Link, NetError, Node};
 
+#[cfg(feature = "rtc-sim")]
+pub mod sim;
 mod stun;
 
 /// 中继会话空闲多久后作废（微秒）。
@@ -115,13 +117,14 @@ fn handle(
     now: Time,
     from: SocketAddr,
     packet: &[u8],
+    unix_ms: impl FnOnce() -> u64,
 ) -> Option<SocketAddr> {
     let ticket = unwrap(packet).filter(|(_, _, payload)| payload.starts_with(TICKET_MAGIC));
     let Some((session, _, payload)) = ticket else {
         return relay.on_packet(now, from, packet);
     };
     if !relay.knows(&session) {
-        let valid = Ticket::open(key, payload, wall_ms()).filter(|t| t.session == session)?;
+        let valid = Ticket::open(key, payload, unix_ms()).filter(|t| t.session == session)?;
         if !relay.admit(now, &valid) {
             return None;
         }
@@ -245,7 +248,7 @@ impl RelayService {
                         }
                         let (to, notices) = {
                             let mut relay = lock(&relay2);
-                            (handle(&mut relay, &key, now(), from, packet), relay.take_notices())
+                            (handle(&mut relay, &key, now(), from, packet, wall_ms), relay.take_notices())
                         };
                         if let Some(to) = to {
                             let _ = socket.send_to(packet, to).await;

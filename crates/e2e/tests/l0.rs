@@ -30,7 +30,7 @@ fn mixed() -> Vec<Phase> {
     ]
 }
 
-fn scenarios() -> Vec<Scenario> {
+pub(crate) fn scenarios() -> Vec<Scenario> {
     let narrow = Link {
         rate_bps: Some(600_000),
         delay_us: 40_000,

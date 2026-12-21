@@ -18,6 +18,16 @@ use crate::host::HostOptions;
 use crate::rendezvous::{media_route, MediaRoute};
 use crate::{Link, NetError};
 
+/// Virtual UDP sockets run the normal TLS, datagram and congestion configuration.
+/// Use separate ephemeral identities, as two real endpoints would.
+#[cfg(feature = "rtc-sim")]
+pub fn quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
+    let policy = peerdesk_core::crypto::Policy::recommended();
+    let (server, _) = crate::tls::configs(&crate::Identity::generate()?, &policy)?;
+    let (_, client) = crate::tls::configs(&crate::Identity::generate()?, &policy)?;
+    Ok((server, client))
+}
+
 pub(crate) const MEDIA_LOST: &str = "connection lost：WebRTC 媒体路径失联";
 
 pub(crate) fn path_failed(error: &NetError) -> bool {

@@ -1,7 +1,12 @@
 # Installed in the pinned standalone checkout at //peerdesk.
 import("//webrtc.gni")
 
+declare_args() {
+  peerdesk_simulation = false
+}
+
 rtc_shared_library("peerdesk_rtc") {
+  testonly = peerdesk_simulation
   sources = [
     "peerdesk_rtc.h",
     "pdr_build_id.cc",  # Generated in the isolated checkout by build.py.
@@ -70,4 +75,26 @@ rtc_shared_library("peerdesk_rtc") {
     "//system_wrappers:system_wrappers",
     "//third_party/abseil-cpp/absl/strings:string_view",
   ]
+  if (peerdesk_simulation) {
+    defines = [ "PEERDESK_SIMULATION=1" ]
+    sources += [
+      "pdr_sim.h",
+      "pdr_sim_network.h",
+      "rtc_sim.cc",
+      "rtc_sim_network.cc",
+      "rtc_sim_network.h",
+    ]
+    deps += [
+      "//api/test/network_emulation",
+      "//api/units:timestamp",
+      "//api:network_emulation_manager_api",
+      "//api:peer_network_dependencies",
+      "//api:simulated_network_api",
+      "//api:time_controller",
+      "//rtc_base:copy_on_write_buffer",
+      "//test/network:emulated_network",
+      "//test:create_test_environment",
+      "//third_party/abseil-cpp/absl/functional:any_invocable",
+    ]
+  }
 }

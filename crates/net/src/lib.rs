@@ -61,8 +61,12 @@ pub mod punch;
 pub mod reason;
 pub mod recorder;
 pub mod rendezvous;
-#[cfg(feature = "webrtc")]
+#[cfg(all(feature = "webrtc", not(feature = "rtc-sim")))]
 mod rtc;
+#[cfg(feature = "rtc-sim")]
+pub mod rtc;
+#[cfg(feature = "rtc-sim")]
+pub use rtc::desktop as rtc_desktop;
 pub mod safety;
 pub mod service;
 pub mod side;

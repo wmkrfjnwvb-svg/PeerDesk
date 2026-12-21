@@ -6,6 +6,8 @@ pub use codec::*;
 #[cfg(feature = "native")]
 #[allow(unsafe_code)]
 mod native;
+#[cfg(feature = "simulation")]
+pub use native::simulation;
 #[cfg(feature = "native")]
 pub use native::Peer;
 

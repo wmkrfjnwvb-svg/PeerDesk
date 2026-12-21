@@ -11,7 +11,7 @@ use peerdesk_e2e::population::{parse, scenario, Source, MANIFEST, STRESS};
 use peerdesk_e2e::{run, Action, Phase};
 
 /// 10 秒：打字、停、滚动、停、视频、停。
-fn short_workload() -> Vec<Phase> {
+pub(crate) fn short_workload() -> Vec<Phase> {
     let p = |action, frames| Phase { action, frames };
     vec![
         p(Action::Typing, 90),
@@ -23,8 +23,7 @@ fn short_workload() -> Vec<Phase> {
     ]
 }
 
-#[test]
-fn every_cell_of_the_population_runs() {
+pub(crate) fn smoke_cells() -> Vec<peerdesk_e2e::population::Cell> {
     // 网络类型的格子全跑；轨迹成员只挑 6 条（微软换参数最多的两通、UCC 车上和火车上波动最大的各一条、Starlink 一次、5Gophers 步行：有切换和毫米波延迟）：
     // 全跑 63 格本地 4 线程 78 秒，按 CI 是本地的 2 倍估超过 2 分钟的预算。全部成员在本地的总体里跑
     let keep = [
@@ -46,6 +45,12 @@ fn every_cell_of_the_population_runs() {
     // 压力格子（a3-plan 第 18 节）也跑一遍：7 格
     let mut cells = cells;
     cells.extend(parse(STRESS).unwrap());
+    cells
+}
+
+#[test]
+fn every_cell_of_the_population_runs() {
+    let cells = smoke_cells();
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let jobs = std::thread::available_parallelism()

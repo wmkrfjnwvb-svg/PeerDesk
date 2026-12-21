@@ -1,0 +1,171 @@
+use super::{baseline_us, wrap, Fabric, Link, NetworkPlan, Route, SHIM_KEEPALIVE_US};
+use crate::{Layout2, SegmentedPlan};
+use peerdesk_core::path::{segments::Segment, Delay, Loss};
+use peerdesk_rtc::simulation::Network;
+
+#[test]
+fn bootstrap_accepts_first_datagram_and_waits_for_native_consumer() -> Result<(), String> {
+    let (mut f, _) = Fabric::new(false, false);
+    let plan = NetworkPlan::Layout1(vec![(0, Link::ideal())]);
+    assert!(f.enqueue(0, 0, 0, 82, 0));
+    assert_eq!(f.next(0), Some(0));
+    assert!(!f.idle());
+    assert!(f.begin(0, &plan, 1).is_err());
+    let packet = f.poll(0, 0).ok_or("missing first packet")?;
+    assert_eq!(packet.received_us, Some(0));
+    assert!(f.idle());
+    f.begin(0, &plan, 1)?;
+    assert!(f.begin(0, &plan, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn earlier_arrival_replaces_deadline_without_losing_old_packet() -> Result<(), String> {
+    let (mut f, _) = Fabric::new(false, false);
+    let plan = NetworkPlan::Layout1(vec![
+        (
+            0,
+            Link {
+                delay_us: 10_000,
+                ..Link::ideal()
+            },
+        ),
+        (
+            100,
+            Link {
+                delay_us: 1_000,
+                ..Link::ideal()
+            },
+        ),
+    ]);
+    f.begin(10_000, &plan, 99)?;
+    assert!(f.enqueue(0, 10, 10_000, 200, 0));
+    assert_eq!(f.next(0), Some(20_000));
+    assert!(f.enqueue(0, 11, 10_100, 200, 0));
+    assert_eq!(f.next(0), Some(11_100));
+    assert!(f.poll(0, 11_099).is_none());
+    assert_eq!(f.poll(0, 11_100).map(|p| p.id), Some(11));
+    assert_eq!(f.next(0), Some(20_000));
+    assert_eq!(f.poll(0, 20_000).map(|p| p.id), Some(10));
+    assert_eq!(f.next(0), None);
+    Ok(())
+}
+
+#[test]
+fn quic_shares_only_its_own_direction_and_ip_overhead_is_charged_once() -> Result<(), String> {
+    for ipv6 in [false, true] {
+        let (mut f, _) = Fabric::new(false, ipv6);
+        let link = Link {
+            rate_bps: Some(8_000_000),
+            ..Link::ideal()
+        };
+        f.begin(0, &NetworkPlan::Layout1(vec![(0, link)]), 2)?;
+        let payload = vec![42; if ipv6 { 952 } else { 972 }];
+        f.send(true, payload.clone());
+        // 1 byte per microsecond. The reverse route may use the same native id.
+        assert!(f.enqueue(0, 7, 0, 1_000, 1));
+        assert!(f.enqueue(1, 7, 0, 1_000, 0));
+        assert!(f.poll(0, 1_000).is_none());
+        assert_eq!(f.incoming(1_000)?, [(true, payload)]);
+        assert_eq!(f.poll(1, 1_000).and_then(|p| p.received_us), Some(1_000));
+        assert_eq!(f.next(0), Some(2_000));
+        assert_eq!(f.poll(0, 2_000).and_then(|p| p.received_us), Some(2_000));
+        let mut report = Vec::new();
+        f.write(&mut report).map_err(|e| e.to_string())?;
+        let text = String::from_utf8(report).map_err(|e| e.to_string())?;
+        assert!(text
+            .lines()
+            .any(|row| row == "0\t2000\t2\t2\t0\t0\t1000\t1000\t0"));
+    }
+    Ok(())
+}
+
+#[test]
+fn later_segment_loss_retires_native_id_exactly_once() -> Result<(), String> {
+    let mut plan = SegmentedPlan::default();
+    plan.start.segment_mut(Segment::ALan).forward.delay = Delay::Fixed(125);
+    plan.start.segment_mut(Segment::BEgress).forward.loss = Loss::Independent { ppm: 1_000_000 };
+    let (mut f, _) = Fabric::new(false, false);
+    f.begin(50, &NetworkPlan::Segmented(Box::new(plan)), 90)?;
+    assert!(f.enqueue(0, 42, 50, 100, 0));
+    assert_eq!(f.next(0), Some(175));
+    assert!(f.poll(0, 174).is_none());
+    let dropped = f.poll(0, 175).ok_or("missing retirement")?;
+    assert_eq!(dropped.id, 42);
+    assert_eq!(dropped.received_us, None);
+    assert!(f.poll(0, 175).is_none());
+    assert_eq!(f.next(0), None);
+    Ok(())
+}
+
+fn compare_paths(plan: &NetworkPlan, forward: u64, reverse: u64) -> Result<(), String> {
+    const START: u64 = 100_000;
+    assert_eq!(baseline_us(plan), forward + reverse);
+    for relay in [false, true] {
+        let (f, _) = Fabric::new(relay, false);
+        f.register();
+        f.begin(START, plan, 1)?;
+        f.send(true, vec![11]);
+        f.send(false, vec![12]);
+        assert!(f.incoming(START + forward - 1)?.is_empty());
+        assert_eq!(f.incoming(START + forward)?, [(true, vec![11])]);
+        assert!(f.incoming(START + reverse - 1)?.is_empty());
+        assert_eq!(f.incoming(START + reverse)?, [(false, vec![12])]);
+        assert!(f.idle());
+    }
+    Ok(())
+}
+
+#[test]
+fn physical_segments_and_reverse_path_are_never_applied_twice() -> Result<(), String> {
+    let mut layers = Layout2::default();
+    layers.start.forward.delay = Delay::Fixed(2_000);
+    layers.start.reverse.delay = Delay::Fixed(9_000);
+    compare_paths(&NetworkPlan::Layout2(Box::new(layers)), 2_000, 9_000)?;
+    let mut divided = SegmentedPlan::default();
+    divided.start.segment_mut(Segment::ALan).forward.delay = Delay::Fixed(2_000);
+    divided.start.segment_mut(Segment::AEgress).reverse.delay = Delay::Fixed(2_500);
+    divided.start.segment_mut(Segment::BEgress).forward.delay = Delay::Fixed(7_000);
+    divided.start.segment_mut(Segment::BLan).reverse.delay = Delay::Fixed(11_000);
+    compare_paths(&NetworkPlan::Segmented(Box::new(divided)), 9_000, 13_500)
+}
+
+#[test]
+fn independent_media_ticket_and_control_keepalive() -> Result<(), String> {
+    for ipv6 in [false, true] {
+        let (mut f, grants) = Fabric::new(true, ipv6);
+        let [Route::Relay(h), Route::Relay(v)] = grants else {
+            return Err("missing relay grants".into());
+        };
+        f.register();
+        assert!(f.incoming(0)?.is_empty());
+        let data = wrap(&h.session, h.side, b"packet");
+        assert!(f.relay(0, 0, 49_152, &data).is_empty());
+        for (role, g) in [(0, &h), (1, &v)] {
+            let registration = wrap(&g.session, g.side, &g.ticket);
+            assert!(f.relay(0, role, 49_152, &registration).is_empty());
+        }
+        assert!(f.relay(10, 0, 49_153, &data).is_empty());
+        let packets = f.relay(11, 0, 49_152, &data);
+        assert_eq!(packets.len(), 1);
+        let out = packets.first().ok_or("missing forwarded media")?;
+        assert_eq!((out.peer, out.port, &out.data), (1, 49_152, &data));
+        // The control lease survives the 30s idle timeout and the 60s ticket.
+        let t = SHIM_KEEPALIVE_US * 15;
+        assert!(f.incoming(t)?.is_empty());
+        f.send(true, vec![42]);
+        assert_eq!(f.incoming(t)?, [(true, vec![42])]);
+        assert!(f.relay(t, 0, 49_152, &data).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn relay_never_falls_back_and_time_cannot_regress() {
+    let (mut f, _) = Fabric::new(true, false);
+    assert!(!f.enqueue(0, 0, 0, 1_200, 0));
+    assert!(f.incoming(1).is_err());
+    let (f, _) = Fabric::new(false, false);
+    assert!(f.incoming(20).is_ok());
+    assert!(f.incoming(19).is_err());
+}

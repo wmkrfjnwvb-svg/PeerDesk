@@ -158,10 +158,14 @@ fn compare(s: &Scenario) {
     finish(&o);
 }
 
+fn input_office_on_lan() -> Scenario {
+    Scenario::new("office-lan", office())
+}
+
 /// 局域网上的办公操作：两种编码器对比。
 #[test]
 fn office_on_lan() {
-    compare(&Scenario::new("office-lan", office()));
+    compare(&input_office_on_lan());
     let tile = run(&Scenario {
         codec: CodecKind::Tile,
         ..Scenario::new("office-lan", office())
@@ -170,14 +174,12 @@ fn office_on_lan() {
     finish(&tile);
 }
 
-/// 带宽阶梯：20 → 3 → 20 Mbps（ToDesk 切清晰度时卡几秒的场景）。
-#[test]
-fn bandwidth_steps() {
+fn input_bandwidth_steps() -> Scenario {
     let at = |mbps: u64| Link {
         rate_bps: Some(mbps * 1_000_000),
         ..Link::lan()
     };
-    let s = Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(0, at(20)), (4_000_000, at(3)), (8_000_000, at(20))]),
         ..Scenario::new(
             "bandwidth-steps",
@@ -188,13 +190,16 @@ fn bandwidth_steps() {
                 phase(Action::Idle, 30),
             ],
         )
-    };
-    compare(&s);
+    }
 }
 
-/// 突然掉 90% 的带宽，持续 2 秒，再恢复。
+/// 带宽阶梯：20 → 3 → 20 Mbps（ToDesk 切清晰度时卡几秒的场景）。
 #[test]
-fn sudden_drop() {
+fn bandwidth_steps() {
+    compare(&input_bandwidth_steps());
+}
+
+fn input_sudden_drop() -> Scenario {
     let full = Link {
         rate_bps: Some(20_000_000),
         ..Link::wifi()
@@ -203,32 +208,39 @@ fn sudden_drop() {
         rate_bps: Some(2_000_000),
         ..full
     };
-    let s = Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(0, full), (3_000_000, low), (5_000_000, full)]),
         profile: Profile::WIRELESS,
         ..Scenario::new(
             "sudden-drop",
             vec![phase(Action::Dragging, 240), phase(Action::Idle, 45)],
         )
-    };
-    compare(&s);
+    }
+}
+
+/// 突然掉 90% 的带宽，持续 2 秒，再恢复。
+#[test]
+fn sudden_drop() {
+    compare(&input_sudden_drop());
+}
+
+fn input_office_on_cellular() -> Scenario {
+    Scenario {
+        network: NetworkPlan::Layout1(vec![(0, Link::cellular())]),
+        profile: Profile::CELLULAR,
+        start_bps: 2_000_000,
+        ..Scenario::new("office-cellular", office())
+    }
 }
 
 /// 蜂窝网络上的办公操作。
 #[test]
 fn office_on_cellular() {
-    compare(&Scenario {
-        network: NetworkPlan::Layout1(vec![(0, Link::cellular())]),
-        profile: Profile::CELLULAR,
-        start_bps: 2_000_000,
-        ..Scenario::new("office-cellular", office())
-    });
+    compare(&input_office_on_cellular());
 }
 
-/// 起步码率很低、链路很宽：估计器多快把码率提上去（画面多快变清楚）。
-#[test]
-fn fast_ramp_on_a_fat_link() {
-    compare(&Scenario {
+fn input_fast_ramp_on_a_fat_link() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(
             0,
             Link {
@@ -241,14 +253,17 @@ fn fast_ramp_on_a_fat_link() {
             "fast-ramp",
             vec![phase(Action::Scrolling, 90), phase(Action::Idle, 30)],
         )
-    });
+    }
 }
 
-/// 用户实测（2026-11-26，Mac 2880×1800 被控、Windows 控制）：会话开头画面很糊，要过好几秒才清楚。
-/// 宽链路（30 Mbps、往返 30 ms、Wi-Fi 抖动）、Retina 大屏、产品默认的起步码率，开头停着的画面要尽快变清晰。
+/// 起步码率很低、链路很宽：估计器多快把码率提上去（画面多快变清楚）。
 #[test]
-fn start_is_sharp_quickly_on_a_fat_link_with_a_big_screen() {
-    let o = run(&Scenario {
+fn fast_ramp_on_a_fat_link() {
+    compare(&input_fast_ramp_on_a_fat_link());
+}
+
+fn input_start_is_sharp_quickly_on_a_fat_link_with_a_big_screen() -> Scenario {
+    Scenario {
         width: 2880,
         height: 1800,
         network: NetworkPlan::Layout1(vec![(
@@ -286,8 +301,14 @@ fn start_is_sharp_quickly_on_a_fat_link_with_a_big_screen() {
                 phase(Action::Idle, 30),
             ],
         )
-    })
-    .unwrap();
+    }
+}
+
+/// 用户实测（2026-11-26，Mac 2880×1800 被控、Windows 控制）：会话开头画面很糊，要过好几秒才清楚。
+/// 宽链路（30 Mbps、往返 30 ms、Wi-Fi 抖动）、Retina 大屏、产品默认的起步码率，开头停着的画面要尽快变清晰。
+#[test]
+fn start_is_sharp_quickly_on_a_fat_link_with_a_big_screen() {
+    let o = run(&input_start_is_sharp_quickly_on_a_fat_link_with_a_big_screen()).unwrap();
     finish(&o);
     if std::env::var_os("PEERDESK_EVENTS").is_some() {
         for line in o.trace.iter().filter(|l| !l.contains("大帧")).take(40) {
@@ -374,13 +395,17 @@ fn wifi_light_activity(name: &str) -> Scenario {
     }
 }
 
+fn input_light_activity_on_wifi_keeps_the_rate() -> Scenario {
+    wifi_light_activity("wifi-light")
+}
+
 #[test]
 // 2880×1800 一分多钟，CI 额度有限，不进 CI（调试构建插桩后更要一个小时以上）。改了传输、码率控制或编码之后，
 // 合并前在本地手动跑（和 microsoft_traces 的 144 次一样）：
 // cargo test -p peerdesk-e2e --release --test e2e light_activity_on_wifi_keeps_the_rate -- --ignored
 #[ignore = "大屏场景耗时长，不进 CI；改传输后本地手动跑（见上面的注释）"]
 fn light_activity_on_wifi_keeps_the_rate() {
-    let o = run(&wifi_light_activity("wifi-light")).unwrap();
+    let o = run(&input_light_activity_on_wifi_keeps_the_rate()).unwrap();
     finish(&o);
     if std::env::var_os("PEERDESK_EVENTS").is_some() {
         for line in o
@@ -480,9 +505,13 @@ fn cut_of(line: &str) -> Option<(u64, u64)> {
     Some((from, to))
 }
 
+fn input_real_log_rhythm_keeps_the_rate_and_the_frame_rate() -> Scenario {
+    real_log_rhythm("real-log-rhythm")
+}
+
 #[test]
 fn real_log_rhythm_keeps_the_rate_and_the_frame_rate() {
-    let o = run(&real_log_rhythm("real-log-rhythm")).unwrap();
+    let o = run(&input_real_log_rhythm_keeps_the_rate_and_the_frame_rate()).unwrap();
     finish(&o);
     gates(&o);
     // 链路没有拥塞：不该有“趋势正常”却把码率砍掉一半以上的降码率（修之前这个场景里有十几次）
@@ -566,12 +595,8 @@ fn rate_at(o: &Outcome, t_ms: u64) -> u64 {
         .map_or(0, |f| f.rate_bps)
 }
 
-/// 轻操作中链路真的从 30 降到 3 Mbps。轻操作每秒只发一两百 kbps，3 Mbps 也装得下，所以变窄的那一刻没有任何
-/// 证据；证据在下一次有真实流量时（这里是切窗口）才出现。要求：那之后 300 ms 内码率降到链路以下，之后不反弹
-/// （没有一轮探测被“证实”）。
-#[test]
-fn a_real_drop_during_light_activity_is_followed_without_bouncing_back() {
-    let o = run(&Scenario {
+fn input_a_real_drop_during_light_activity_is_followed_without_bouncing_back() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![
             (0, steady_link(30_000_000)),
             (6_000_000, steady_link(3_000_000)),
@@ -589,8 +614,16 @@ fn a_real_drop_during_light_activity_is_followed_without_bouncing_back() {
                 phase(Action::Pointer, 300),
             ],
         )
-    })
-    .unwrap();
+    }
+}
+
+/// 轻操作中链路真的从 30 降到 3 Mbps。轻操作每秒只发一两百 kbps，3 Mbps 也装得下，所以变窄的那一刻没有任何
+/// 证据；证据在下一次有真实流量时（这里是切窗口）才出现。要求：那之后 300 ms 内码率降到链路以下，之后不反弹
+/// （没有一轮探测被“证实”）。
+#[test]
+fn a_real_drop_during_light_activity_is_followed_without_bouncing_back() {
+    let o =
+        run(&input_a_real_drop_during_light_activity_is_followed_without_bouncing_back()).unwrap();
     finish(&o);
     let switch_ms = 9_000;
     let soon = rate_at(&o, switch_ms + 300);
@@ -614,17 +647,20 @@ fn a_real_drop_during_light_activity_is_followed_without_bouncing_back() {
     );
 }
 
-/// 1 Mbps 的链路上指针轻操作：运行中探测一个字节都不发（窄带保护）。
-#[test]
-fn no_run_probes_on_a_narrow_link() {
-    let o = run(&Scenario {
+fn input_no_run_probes_on_a_narrow_link() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(0, steady_link(1_000_000))]),
         ..Scenario::new(
             "narrow-light",
             vec![phase(Action::Idle, 30), phase(Action::Pointer, 600)],
         )
-    })
-    .unwrap();
+    }
+}
+
+/// 1 Mbps 的链路上指针轻操作：运行中探测一个字节都不发（窄带保护）。
+#[test]
+fn no_run_probes_on_a_narrow_link() {
+    let o = run(&input_no_run_probes_on_a_narrow_link()).unwrap();
     finish(&o);
     gate(
         &o,
@@ -639,11 +675,8 @@ fn no_run_probes_on_a_narrow_link() {
     );
 }
 
-/// 持续小动静 60 秒、码率起步很低（没做起步探测）、链路 30 Mbps：应用受限时码率自己不升，靠周期探测探上去；
-/// 每一轮都有结论；探到已知链路能力的七成以上就不再探。对端是老版本时不探，行为和以前一样。
-#[test]
-fn periodic_probes_climb_during_a_minute_of_light_activity() {
-    let scenario = Scenario {
+fn input_periodic_probes_climb_during_a_minute_of_light_activity() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(0, steady_link(30_000_000))]),
         start_probe: false,
         trace: true,
@@ -651,7 +684,14 @@ fn periodic_probes_climb_during_a_minute_of_light_activity() {
             "light-minute",
             vec![phase(Action::Idle, 30), phase(Action::Pointer, 1_800)],
         )
-    };
+    }
+}
+
+/// 持续小动静 60 秒、码率起步很低（没做起步探测）、链路 30 Mbps：应用受限时码率自己不升，靠周期探测探上去；
+/// 每一轮都有结论；探到已知链路能力的七成以上就不再探。对端是老版本时不探，行为和以前一样。
+#[test]
+fn periodic_probes_climb_during_a_minute_of_light_activity() {
+    let scenario = input_periodic_probes_climb_during_a_minute_of_light_activity();
     let o = run(&scenario).unwrap();
     finish(&o);
     let p = o.probes;
@@ -707,10 +747,8 @@ fn periodic_probes_climb_during_a_minute_of_light_activity() {
     );
 }
 
-/// Wi-Fi 上 3% 的随机丢包，但链路并不拥塞：估计器不该因此降码率。
-#[test]
-fn random_loss_without_congestion() {
-    compare(&Scenario {
+fn input_random_loss_without_congestion() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(
             0,
             Link {
@@ -726,14 +764,17 @@ fn random_loss_without_congestion() {
             "random-loss",
             vec![phase(Action::Dragging, 150), phase(Action::Idle, 30)],
         )
-    });
+    }
 }
 
-/// 往返短的 Wi-Fi：会话开始按往返选了“稳定”画像（不带纠错），实际有 5% 随机丢包。
-/// 应当自动加纠错、换成“无线”画像（2026-11-23 用户日志：原来丢一个包就等一个往返重传、重发关键帧）。
+/// Wi-Fi 上 3% 的随机丢包，但链路并不拥塞：估计器不该因此降码率。
 #[test]
-fn random_loss_on_a_link_that_looked_stable() {
-    compare(&Scenario {
+fn random_loss_without_congestion() {
+    compare(&input_random_loss_without_congestion());
+}
+
+fn input_random_loss_on_a_link_that_looked_stable() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(
             0,
             Link {
@@ -753,13 +794,18 @@ fn random_loss_on_a_link_that_looked_stable() {
                 phase(Action::Idle, 30),
             ],
         )
-    });
+    }
 }
 
-/// 窄带宽上播放视频：每帧都装不进预算。应当降帧率保住画面，而不是每帧都超预算、排长队卡住。
+/// 往返短的 Wi-Fi：会话开始按往返选了“稳定”画像（不带纠错），实际有 5% 随机丢包。
+/// 应当自动加纠错、换成“无线”画像（2026-11-23 用户日志：原来丢一个包就等一个往返重传、重发关键帧）。
 #[test]
-fn video_on_a_narrow_link() {
-    compare(&Scenario {
+fn random_loss_on_a_link_that_looked_stable() {
+    compare(&input_random_loss_on_a_link_that_looked_stable());
+}
+
+fn input_video_on_a_narrow_link() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(
             0,
             Link {
@@ -773,13 +819,16 @@ fn video_on_a_narrow_link() {
             "narrow-video",
             vec![phase(Action::Video, 150), phase(Action::Idle, 30)],
         )
-    });
+    }
 }
 
-/// 带宽随时间变化的蜂窝网络（合成的，不是录下来的真实轨迹）：每半秒在 2–12 Mbps 之间随机游走，
-/// 40 ms 延迟、抖动、1% 丢包，跑一整段办公操作。种子固定，结果可复现。
+/// 窄带宽上播放视频：每帧都装不进预算。应当降帧率保住画面，而不是每帧都超预算、排长队卡住。
 #[test]
-fn office_on_a_varying_cellular_link() {
+fn video_on_a_narrow_link() {
+    compare(&input_video_on_a_narrow_link());
+}
+
+fn input_office_on_a_varying_cellular_link() -> Scenario {
     let mut seed = 7u64;
     let mut mbps = 6i64;
     let network: Vec<(u64, Link)> = (0..36u64)
@@ -801,20 +850,23 @@ fn office_on_a_varying_cellular_link() {
             (i * 500_000, link)
         })
         .collect();
-    compare(&Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(network),
         profile: Profile::CELLULAR,
         start_bps: 2_000_000,
         ..Scenario::new("varying-cellular", office())
-    });
+    }
 }
 
-/// 很窄的链路（400 kbps，排队上限 200 ms，像差的蜂窝网或限速的公司网络）上打字：
-/// 真实二进制在这样的限速上曾经 8 秒 0 帧（720p 满屏文字的关键帧约 150 KB，光传就要 3 秒，
-/// 浅缓冲又让突发大量丢包）。第一幅画面必须 2 秒内出来，之后不能长时间冻结。
+/// 带宽随时间变化的蜂窝网络（合成的，不是录下来的真实轨迹）：每半秒在 2–12 Mbps 之间随机游走，
+/// 40 ms 延迟、抖动、1% 丢包，跑一整段办公操作。种子固定，结果可复现。
 #[test]
-fn typing_on_a_very_narrow_link() {
-    compare(&Scenario {
+fn office_on_a_varying_cellular_link() {
+    compare(&input_office_on_a_varying_cellular_link());
+}
+
+fn input_typing_on_a_very_narrow_link() -> Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(
             0,
             Link {
@@ -828,14 +880,18 @@ fn typing_on_a_very_narrow_link() {
             "very-narrow",
             vec![phase(Action::Typing, 120), phase(Action::Idle, 60)],
         )
-    });
+    }
 }
 
-/// 停着的时候网络变了：空闲时没有数据，带宽估计冻结在旧值上。
-/// 先在 20 Mbps 上打字，停 3 秒（期间掉到 2 Mbps），然后切换窗口（大面积突变）：
-/// 按旧的估计一下子发出去会把瓶颈塞满、长时间冻结。
+/// 很窄的链路（400 kbps，排队上限 200 ms，像差的蜂窝网或限速的公司网络）上打字：
+/// 真实二进制在这样的限速上曾经 8 秒 0 帧（720p 满屏文字的关键帧约 150 KB，光传就要 3 秒，
+/// 浅缓冲又让突发大量丢包）。第一幅画面必须 2 秒内出来，之后不能长时间冻结。
 #[test]
-fn link_drops_while_idle() {
+fn typing_on_a_very_narrow_link() {
+    compare(&input_typing_on_a_very_narrow_link());
+}
+
+fn input_link_drops_while_idle() -> Scenario {
     let fast = Link {
         rate_bps: Some(20_000_000),
         delay_us: 20_000,
@@ -845,7 +901,7 @@ fn link_drops_while_idle() {
         rate_bps: Some(2_000_000),
         ..fast
     };
-    compare(&Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(0, fast), (3_500_000, slow)]),
         ..Scenario::new(
             "drop-while-idle",
@@ -857,12 +913,18 @@ fn link_drops_while_idle() {
                 phase(Action::Idle, 30),
             ],
         )
-    });
+    }
 }
 
-/// 停着的时候网络变好了（2 → 20 Mbps）：之后滚动，要很快用上新带宽（画质跟上）。
+/// 停着的时候网络变了：空闲时没有数据，带宽估计冻结在旧值上。
+/// 先在 20 Mbps 上打字，停 3 秒（期间掉到 2 Mbps），然后切换窗口（大面积突变）：
+/// 按旧的估计一下子发出去会把瓶颈塞满、长时间冻结。
 #[test]
-fn link_improves_while_idle() {
+fn link_drops_while_idle() {
+    compare(&input_link_drops_while_idle());
+}
+
+fn input_link_improves_while_idle() -> Scenario {
     let slow = Link {
         rate_bps: Some(2_000_000),
         delay_us: 20_000,
@@ -872,7 +934,7 @@ fn link_improves_while_idle() {
         rate_bps: Some(20_000_000),
         ..slow
     };
-    compare(&Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(0, slow), (3_500_000, fast)]),
         start_bps: 1_000_000,
         ..Scenario::new(
@@ -884,5 +946,66 @@ fn link_improves_while_idle() {
                 phase(Action::Idle, 30),
             ],
         )
-    });
+    }
+}
+
+/// 停着的时候网络变好了（2 → 20 Mbps）：之后滚动，要很快用上新带宽（画质跟上）。
+#[test]
+fn link_improves_while_idle() {
+    compare(&input_link_improves_while_idle());
+}
+
+// Export only the inputs. Existing assertions remain in the original test harness.
+#[cfg(not(test))]
+pub(crate) fn scenarios() -> Vec<(&'static str, Scenario)> {
+    vec![
+        ("office_on_lan", input_office_on_lan()),
+        ("bandwidth_steps", input_bandwidth_steps()),
+        ("sudden_drop", input_sudden_drop()),
+        ("office_on_cellular", input_office_on_cellular()),
+        ("fast_ramp_on_a_fat_link", input_fast_ramp_on_a_fat_link()),
+        (
+            "start_is_sharp_quickly_on_a_fat_link_with_a_big_screen",
+            input_start_is_sharp_quickly_on_a_fat_link_with_a_big_screen(),
+        ),
+        (
+            "light_activity_on_wifi_keeps_the_rate",
+            input_light_activity_on_wifi_keeps_the_rate(),
+        ),
+        (
+            "real_log_rhythm_keeps_the_rate_and_the_frame_rate",
+            input_real_log_rhythm_keeps_the_rate_and_the_frame_rate(),
+        ),
+        (
+            "a_real_drop_during_light_activity_is_followed_without_bouncing_back",
+            input_a_real_drop_during_light_activity_is_followed_without_bouncing_back(),
+        ),
+        (
+            "no_run_probes_on_a_narrow_link",
+            input_no_run_probes_on_a_narrow_link(),
+        ),
+        (
+            "periodic_probes_climb_during_a_minute_of_light_activity",
+            input_periodic_probes_climb_during_a_minute_of_light_activity(),
+        ),
+        (
+            "random_loss_without_congestion",
+            input_random_loss_without_congestion(),
+        ),
+        (
+            "random_loss_on_a_link_that_looked_stable",
+            input_random_loss_on_a_link_that_looked_stable(),
+        ),
+        ("video_on_a_narrow_link", input_video_on_a_narrow_link()),
+        (
+            "office_on_a_varying_cellular_link",
+            input_office_on_a_varying_cellular_link(),
+        ),
+        (
+            "typing_on_a_very_narrow_link",
+            input_typing_on_a_very_narrow_link(),
+        ),
+        ("link_drops_while_idle", input_link_drops_while_idle()),
+        ("link_improves_while_idle", input_link_improves_while_idle()),
+    ]
 }

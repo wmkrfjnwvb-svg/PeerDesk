@@ -3470,13 +3470,17 @@ dependencies = [
 name = "peerdesk-e2e"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
+ "bytes",
  "flate2",
  "log",
  "peerdesk-core",
  "peerdesk-media",
  "peerdesk-net",
  "peerdesk-platform",
+ "peerdesk-rtc",
  "png",
+ "quinn-proto",
  "quinn-udp",
  "socket2",
  "tokio",

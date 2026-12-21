@@ -37,11 +37,22 @@ fn main() {
     sources.sort();
     let inputs = sources.concat();
     let version = format!("{revision} {target} 2");
-    let identity = format!("{version} {:x}", Sha256::digest(inputs.as_bytes()));
+    let simulated = env::var_os("CARGO_FEATURE_SIMULATION").is_some();
+    let flavor = if simulated { "sim" } else { "desktop" };
+    let identity = format!("{version} {flavor} {:x}", Sha256::digest(inputs.as_bytes()));
     println!("cargo:rustc-env=PDR_BUILD_ID={identity}");
+    println!("cargo:rerun-if-env-changed=PEERDESK_RTC_TYPECHECK");
+    // Metadata-only checks may run on a machine without the native SDK.
+    // Force a link error if this setting ever leaks into a build or test.
+    if env::var_os("PEERDESK_RTC_TYPECHECK").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        println!("cargo:warning=WebRTC Rust typecheck only, native SDK not verified");
+        println!("cargo:rustc-link-lib=dylib=peerdesk_typecheck_no_link");
+        return;
+    }
     let sdk = env::var_os("PEERDESK_RTC_DIR")
         .expect("先运行 scripts/webrtc/build.py 并设置 PEERDESK_RTC_DIR");
-    let prefix = Path::new(&sdk)
+    let sdk = Path::new(&sdk).join(if simulated { "simulation" } else { "" });
+    let prefix = sdk
         .join(&target)
         .canonicalize()
         .expect("找不到目标平台的 SDK");

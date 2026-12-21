@@ -4,10 +4,12 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "api/environment/environment.h"
 #include "api/peer_connection_interface.h"
 #include "peerdesk/peerdesk_rtc.h"
+#include "rtc_base/ip_address.h"
 #include "rtc_base/thread.h"
 
 namespace peerdesk {
@@ -30,7 +32,8 @@ bool ConfigureRelay(const webrtc::Environment& env,
                     const PdrCallbacks& callbacks,
                     webrtc::PeerConnectionInterface::RTCConfiguration& config,
                     webrtc::PeerConnectionDependencies& deps,
-                    std::shared_ptr<RelayCounters> counters);
+                    std::shared_ptr<RelayCounters> counters,
+                    std::optional<webrtc::IPAddress> local_ip = std::nullopt);
 
 }  // namespace peerdesk
 #endif  // PEERDESK_RTC_RELAY_H_

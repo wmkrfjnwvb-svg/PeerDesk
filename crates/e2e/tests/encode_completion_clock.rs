@@ -6,8 +6,7 @@ use peerdesk_core::sim::Link;
 use peerdesk_e2e::encode_time::{EncodeTime, Sampler};
 use peerdesk_e2e::{run_recorded, Action, NetworkPlan, Phase, Scenario};
 
-#[test]
-fn modeled_encoding_publishes_completion_when_the_job_is_ready() {
+pub(crate) fn scenario() -> Scenario {
     let mut s = Scenario::fixed(
         "modeled-encode-completion",
         vec![Phase {
@@ -28,6 +27,12 @@ fn modeled_encoding_publishes_completion_when_the_job_is_ready() {
         },
     )]);
     s.trace = true;
+    s
+}
+
+#[test]
+fn modeled_encoding_publishes_completion_when_the_job_is_ready() {
+    let s = scenario();
     let expected_ready = Sampler::new(s.encode_time, s.seed, 0).unwrap().next_us();
     assert_eq!(
         expected_ready, 112_650,

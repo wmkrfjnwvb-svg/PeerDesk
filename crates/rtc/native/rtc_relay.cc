@@ -69,6 +69,7 @@ struct Binding {
   PdrCallbacks callbacks;
   SocketAddress server;
   std::shared_ptr<RelayCounters> counters;
+  IPAddress local_ip;
 
   void Error(const std::string& text) const {
     callbacks.event(callbacks.ctx, PDR_ERROR,
@@ -360,7 +361,9 @@ class MediaSession final : public webrtc::PortAllocatorSession {
       Abort("relay-requires-new-grant");
       return;
     }
-    const SocketAddress local(webrtc::GetAnyIP(binding_->server.family()), 0);
+    // Real UDP uses the system route. The emulated socket server needs its
+    // actual local endpoint address, separate from the virtual ICE candidate.
+    const SocketAddress local(binding_->local_ip, 0);
     auto socket = sockets_.CreateUdpSocket(binding_->env, local, 0, 0);
     if (!socket) {
       Abort("relay-bind");
@@ -483,11 +486,13 @@ bool ConfigureRelay(const webrtc::Environment& env,
                     const PdrCallbacks& callbacks,
                     webrtc::PeerConnectionInterface::RTCConfiguration& config,
                     webrtc::PeerConnectionDependencies& deps,
-                    std::shared_ptr<RelayCounters> counters) {
+                    std::shared_ptr<RelayCounters> counters,
+                    std::optional<webrtc::IPAddress> local_ip) {
   using PC = webrtc::PeerConnectionInterface;
   auto ip = ServerIP(relay);
   if (!network || !network->socketserver() || !callbacks.event || !counters ||
-      !ip || relay.port == 0 || relay.side > 1 ||
+      !ip || (local_ip && local_ip->family() != ip->family()) ||
+      relay.port == 0 || relay.side > 1 ||
       std::memcmp(relay.ticket, "PDTKT001", 8) != 0 ||
       !std::equal(std::begin(relay.session), std::end(relay.session),
                   std::begin(relay.ticket) + 8)) {
@@ -504,7 +509,7 @@ bool ConfigureRelay(const webrtc::Environment& env,
   config.servers.clear();
   auto binding = std::make_shared<Binding>(Binding{
       env, network, relay, callbacks, SocketAddress(*ip, relay.port),
-      std::move(counters)});
+      std::move(counters), local_ip.value_or(webrtc::GetAnyIP(ip->family()))});
   deps.allocator = std::make_unique<MediaAllocator>(std::move(binding));
   return true;
 }
