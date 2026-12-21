@@ -36,7 +36,9 @@ fn skipped_captures_and_continuous_changes_cannot_buy_full_size() {
                 m.observe(delta(20 * i, i, 80));
             }
         }
-        assert!(!m.fits(Time(140_000), 7, 1, SIZE, Some(1_142_500), 60));
+        // Same accepted source. With a missing delta the five remaining
+        // samples pass the density gate; only continuity can reject them.
+        assert!(!m.fits(Time(140_000), 6, 1, SIZE, Some(1_142_500), 60));
     }
 }
 
@@ -63,8 +65,19 @@ fn current_picture_counts_for_thirty_hz_and_the_last_burst_must_fit() {
         });
     }
     assert!(!m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 60));
-    m.observe(delta(200, 6, 9_500));
-    assert!(!m.fits(Time(260_000), 7, 1, SIZE, Some(1_142_500), 60));
+    // At 260 ms there are five deltas in the window. Both series
+    // fit on average, only the final picture exceeds a single slot.
+    for bytes in [100, 9_500] {
+        let mut window = SparseMotion::default();
+        for i in 2..=5 {
+            window.observe(delta(i * 33, i, 100));
+        }
+        window.observe(delta(200, 6, bytes));
+        assert_eq!(
+            window.fits(Time(260_000), 6, 1, SIZE, Some(1_142_500), 60),
+            bytes == 100
+        );
+    }
 }
 
 #[test]
