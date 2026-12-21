@@ -1,0 +1,25 @@
+import("//webrtc.gni")
+
+rtc_executable("checks") {
+  testonly = true
+  sources = [
+    "//modules/remote_bitrate_estimator/congestion_control_feedback_generator_unittest.cc",
+    "//modules/remote_bitrate_estimator/congestion_control_feedback_tracker_unittest.cc",
+    "feedback_test.cc",
+  ]
+  deps = [
+    "//api/transport:ecn_marking",
+    "//api/units:data_rate",
+    "//api/units:data_size",
+    "//api/units:time_delta",
+    "//api/units:timestamp",
+    "//modules/remote_bitrate_estimator:congestion_control_feedback_generator",
+    "//modules/rtp_rtcp:rtp_rtcp_format",
+    "//rtc_base:buffer",
+    "//system_wrappers",
+    "//test:create_test_environment",
+    "//test:test_support",
+    "//test/time_controller",
+    "//testing/gtest:gtest_main",
+  ]
+}
