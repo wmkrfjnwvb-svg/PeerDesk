@@ -1,0 +1,12 @@
+{
+  "parts": [
+    {
+      "name": "logs.tar.zst.part000001",
+      "bytes": 6390010,
+      "sha256": "009839dedd32e13f66259f262b9ac6fd41def680933ff4c9581ec7a10909c3b3"
+    }
+  ],
+  "sha256": "009839dedd32e13f66259f262b9ac6fd41def680933ff4c9581ec7a10909c3b3",
+  "compression": "zstd -15",
+  "volume_bytes": 12582912
+}

@@ -53,7 +53,7 @@ def chosen(row, version):
         version in ("K12", "G17") and path == ("4G", "direct", "marker"))
 
 
-def last_page(folder, ids, data, deadline):
+def last_page(folder, ids, data, deadline, *, terminal_slot=False):
     src, _, _, _, accepted, decoded, _ = data
     scene = max(src)
     page = src[scene]
@@ -62,7 +62,7 @@ def last_page(folder, ids, data, deadline):
     check(int(page["receipt"]) == scene and generated >= issued, "last text action")
     for phase in range(16):
         path = folder / f"phase-{phase:02}"
-        picked, visible, _, _ = a.scanout(path, phase, src, accepted, decoded)
+        picked, visible, last_slot, _ = a.scanout(path, phase, src, accepted, decoded)
         ledger = [r for r in read(path/"display.csv", ",") if int(r["expected"]) == scene]
         verify_ocr(path, scene, ledger)
         final_id = max(int(parse(line)["id"]) for line in (path/"timing.txt").read_text().splitlines()
@@ -78,8 +78,19 @@ def last_page(folder, ids, data, deadline):
         readable, relapse, errors = None, False, None
         known = False
         one_second = []
-        for r in ledger:
+        for index, r in enumerate(ledger):
             held = int(r["held_us"])
+            # A replacement exactly at end of trace has no exposure interval.
+            # Verify its frame and already-audited OCR. It cannot earn readability.
+            if terminal_slot and held == 0:
+                check(index == len(ledger)-1 and at == last_slot == int(r["at_us"])
+                      and at-generated == int(r["elapsed_us"]) and r["checkpoint"] == "0"
+                      and int(r["phase_us"]) == a.frame_clock(0, phase)
+                      and int(r["critical_digits"]) == 48 and following is not None
+                      and following["frame_id"] == r["frame_id"]
+                      and int(following["at_us"]) == at and not following["action_id"]
+                      and next(updates, None) is None, "invalid terminal display slot")
+                continue
             check(int(r["phase_us"]) == a.frame_clock(0, phase) and int(r["at_us"]) == at
                   and at-generated == int(r["elapsed_us"]) and held > 0
                   and int(r["critical_digits"]) == 48, "text timeline")
