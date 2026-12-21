@@ -47,10 +47,10 @@ class SimulationEvents final : public webrtc::RtcEventLog {
         Rtp("rx", static_cast<const RtcEventRtpPacketIncoming&>(*event), -1);
         break;
       case RtcEventRtcpPacketOutgoing::kType:
-        Feedback("nack_tx", static_cast<const RtcEventRtcpPacketOutgoing&>(*event));
+        Feedback(true, static_cast<const RtcEventRtcpPacketOutgoing&>(*event));
         break;
       case RtcEventRtcpPacketIncoming::kType:
-        Feedback("nack_rx", static_cast<const RtcEventRtcpPacketIncoming&>(*event));
+        Feedback(false, static_cast<const RtcEventRtcpPacketIncoming&>(*event));
         break;
       default:
         break;
@@ -82,7 +82,7 @@ class SimulationEvents final : public webrtc::RtcEventLog {
   }
 
   template <typename Event>
-  void Feedback(const char* direction, const Event& event) const {
+  void Feedback(bool outgoing, const Event& event) const {
     const auto& packet = event.packet();
     const uint8_t* block = packet.data();
     size_t remaining = packet.size();
@@ -96,16 +96,23 @@ class SimulationEvents final : public webrtc::RtcEventLog {
       remaining -= header.packet_size();
       block = header.NextPacket();
       using Nack = webrtc::rtcp::Nack;
-      if (header.type() != Nack::kPacketType ||
-          header.fmt() != Nack::kFeedbackMessageType)
+      if (header.type() != Nack::kPacketType) continue;
+      // RTPFB FMT 11 (RFC 8888) and 15 (transport-wide feedback).
+      // Observe header dispatch only, without retaining feedback contents.
+      if (header.fmt() == 11 || header.fmt() == 15) {
+        const std::string kind = header.fmt() == 11 ? "ccfb" : "twcc";
+        Emit(kind + (outgoing ? "_tx" : "_rx") +
+             " rtcp_bytes=" + std::to_string(header.packet_size()));
         continue;
+      }
+      if (header.fmt() != Nack::kFeedbackMessageType) continue;
       Nack nack;
       if (!nack.Parse(header)) {
         Emit("invalid_nack");
         return;
       }
       // One event per RTCP NACK block. Bounded by the received RTCP packet.
-      std::string line = std::string(direction) +
+      std::string line = std::string(outgoing ? "nack_tx" : "nack_rx") +
                          " ssrc=" + std::to_string(nack.media_ssrc()) + " ids=";
       for (uint16_t seq : nack.packet_ids()) {
         if (line.back() != '=') line.push_back(',');

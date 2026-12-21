@@ -77,6 +77,39 @@ fn has_playout_extension(sdp: &[u8]) -> bool {
     })
 }
 
+// Presence on the single non-rejected video m-line is diagnostic. The
+// simulation also observes actual RTCP block types in both directions.
+fn video_feedback(sdp: &[u8], expected: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(sdp) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(video) = lines.find_map(|line| line.strip_prefix("m=video ")) else {
+        return false;
+    };
+    if video
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0)
+        == 0
+    {
+        return false;
+    }
+    lines
+        .take_while(|line| !line.starts_with("m="))
+        .any(|line| {
+            let Some((pt, feedback)) = line
+                .strip_prefix("a=rtcp-fb:")
+                .and_then(|v| v.split_once(' '))
+            else {
+                return false;
+            };
+            (pt == "*" || video.split_ascii_whitespace().skip(2).any(|p| p == pt))
+                && feedback == expected
+        })
+}
+
 struct Connection {
     native: World,
     fabric: Fabric,
@@ -200,6 +233,13 @@ impl Connection {
                             "{at}\t{kind:?}\t{}",
                             has_playout_extension(&bytes)
                         )?;
+                        for (label, name) in [("ccfb", "ack ccfb"), ("twcc", "transport-cc")] {
+                            writeln!(
+                                self.playout,
+                                "{at}\t{label}_{kind:?}\t{}",
+                                video_feedback(&bytes, name)
+                            )?;
+                        }
                     }
                     self.control.signal(host, kind, bytes)?;
                 }
@@ -583,6 +623,22 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
 #[cfg(test)]
 mod playout_tests {
     use super::*;
+
+    #[test]
+    fn feedback_matches_only_the_active_video_section() {
+        let sdp = b"m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtcp-fb:* ack ccfb\r\na=rtcp-fb:97 transport-cc\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-fb:* transport-cc\r\n";
+        assert!(video_feedback(sdp, "ack ccfb"));
+        assert!(!video_feedback(sdp, "transport-cc"));
+        assert!(video_feedback(
+            b"m=video 9 X 96\na=rtcp-fb:96 transport-cc\n",
+            "transport-cc"
+        ));
+        assert!(!video_feedback(
+            b"m=video 0 X 96\na=rtcp-fb:* ack ccfb\n",
+            "ack ccfb"
+        ));
+        assert!(!video_feedback(&[0xff], "ack ccfb"));
+    }
 
     #[test]
     fn playout_observation_uses_negotiated_uri_without_exposing_sdp() {
