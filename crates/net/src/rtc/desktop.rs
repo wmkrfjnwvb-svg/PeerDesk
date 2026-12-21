@@ -88,8 +88,12 @@ impl SparseMotion {
         let Some(bps) = rate.filter(|r| *r > 0) else {
             return false;
         };
-        let mut sum = 0u64;
+        let hz = u64::from(fps);
+        let rate = u64::from(bps);
+        let mut demand = 0u64;
         let mut n = 0u64;
+        let mut latest_fits = false;
+        let mut burst_fits = true;
         let mut expected = None;
         let mut current = 0;
         for p in self
@@ -106,28 +110,31 @@ impl SparseMotion {
                     return false;
                 }
             } else {
-                if !(p.source..=p.source.saturating_add(1)).contains(&source)
-                    || u64::from(p.bytes) * 8 * u64::from(fps) > u64::from(bps)
-                {
+                if !(p.source..=p.source.saturating_add(1)).contains(&source) {
                     return false;
                 }
+                latest_fits = u64::from(p.bytes) * 8 * hz <= rate;
                 // The current source counts toward cadence even if the
                 // encoder has not yet accepted a picture for it.
                 current = source - p.source;
             }
             expected = Some(p.source);
-            sum += u64::from(p.bytes);
+            demand += u64::from(p.bytes) * 8 * hz;
             n += 1;
+            // Newest first. Any burst ending at the latest accepted AU can
+            // exceed its allocation by at most one slot. Reprice the entire
+            // history on a rate cut. This does not estimate the pacer queue.
+            burst_fits &= demand <= rate * (n + 1);
         }
-        let hz = u64::from(fps);
-        let demand = sum * 8 * hz;
-        let budget = u64::from(bps) * n;
-        // Sparse typing can use a whole slot per change. During a dense
-        // burst retain native size only when extrapolated demand fits the
-        // same 30 slots/s at the selected cadence (half the rate at 60 Hz).
-        let sparse = (n + current) * SECOND < hz.min(30) * STILL_US;
-        let cheap = fps > 30 && n * SECOND <= hz * STILL_US && demand * hz < budget * 30;
-        n >= 2 && demand <= budget && (sparse || cheap)
+        if n < 2 || demand > rate * n {
+            return false;
+        }
+        if (n + current) * SECOND < hz.min(30) * STILL_US {
+            return latest_fits;
+        }
+        // Only dense high-cadence motion may span two slots for one AU.
+        // The pending source adds no credit to either cost check.
+        fps > 30 && n * SECOND <= hz * STILL_US && burst_fits
     }
 }
 

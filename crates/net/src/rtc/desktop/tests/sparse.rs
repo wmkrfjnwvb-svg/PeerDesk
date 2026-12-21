@@ -33,7 +33,7 @@ fn skipped_captures_and_costly_continuous_changes_revoke_native() {
         let mut m = SparseMotion::default();
         for i in 1..=6 {
             if !missing || i != 4 {
-                m.observe(delta(20 * i, i, if missing { 80 } else { 1500 }));
+                m.observe(delta(20 * i, i, if missing { 80 } else { 2500 }));
             }
         }
         // Same accepted source. With a missing delta the five remaining
@@ -56,7 +56,7 @@ fn revoking_sparse_evidence_preserves_the_original_downgrade_clock() {
 }
 
 #[test]
-fn current_picture_counts_for_thirty_hz_and_the_last_burst_must_fit() {
+fn current_picture_counts_for_thirty_hz_and_the_last_sparse_burst_must_fit() {
     let mut m = SparseMotion::default();
     for i in 1..=5 {
         m.observe(MotionPicture {
@@ -64,7 +64,8 @@ fn current_picture_counts_for_thirty_hz_and_the_last_burst_must_fit() {
             ..delta(0, i, 1500)
         });
     }
-    assert!(!m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 60));
+    assert!(m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 60));
+    assert!(!m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 30));
     // At 260 ms there are five deltas in the window. Both series
     // fit on average, only the final picture exceeds a single slot.
     for bytes in [100, 9_500] {
@@ -112,7 +113,7 @@ fn poll_after_last_key_keeps_the_reference_but_a_capture_gap_revokes_it() {
 }
 
 #[test]
-fn dense_small_deltas_preserve_native_only_with_measured_headroom() {
+fn dense_small_deltas_preserve_native_when_the_full_window_fits() {
     let mut m = SparseMotion::default();
     let sizes = [
         542, 774, 975, 1148, 1186, 1241, 893, 1026, 1252, 670, 1135, 697,
@@ -124,12 +125,31 @@ fn dense_small_deltas_preserve_native_only_with_measured_headroom() {
         });
     }
     let fits = |bps| m.fits(Time(199_999), 13, 1, SIZE, Some(bps), 60);
-    let at_half = sizes.iter().sum::<u32>() * 8 * 60 * 2 / 12;
+    let at_budget = sizes.iter().sum::<u32>() * 8 * 60 / 12;
     assert!(fits(1_489_000));
-    assert!(fits(at_half + 1));
-    assert!(!fits(at_half));
+    assert!(fits(at_budget));
+    assert!(!fits(at_budget - 1));
     assert!(!m.fits(Time(199_999), 14, 1, SIZE, Some(1_489_000), 60));
     assert!(!m.fits(Time(199_999), 13, 1, SIZE, Some(1_489_000), 30));
     m.observe(delta(199, 13, 100));
     assert!(!m.fits(Time(199_999), 13, 1, SIZE, Some(1_489_000), 60));
+}
+
+#[test]
+fn dense_motion_can_borrow_one_slot_only_when_the_window_has_paid_for_it() {
+    // 480 kbps at 60 Hz buys 1,000 bytes per picture including SEI.
+    let fits = |sizes: &[u32], bps| {
+        let mut m = SparseMotion::default();
+        for (i, bytes) in sizes.iter().enumerate() {
+            m.observe(delta(16 * i as u64, i as u64 + 1, *bytes));
+        }
+        m.fits(Time(100_000), sizes.len() as u64, 1, SIZE, Some(bps), 60)
+    };
+    assert!(fits(&[800, 800, 800, 800, 800, 2000], 480_000));
+    assert!(!fits(&[800, 800, 800, 800, 800, 2000], 479_999));
+    assert!(!fits(&[400, 400, 400, 400, 400, 2001], 480_000));
+    assert!(fits(&[400, 400, 400, 400, 1500, 1500], 480_000));
+    assert!(!fits(&[400, 400, 400, 400, 1501, 1500], 480_000));
+    assert!(fits(&[1501, 1500, 400, 400, 400, 400], 480_000));
+    assert!(!fits(&[400, 400, 400, 400, 1500], 480_000));
 }
