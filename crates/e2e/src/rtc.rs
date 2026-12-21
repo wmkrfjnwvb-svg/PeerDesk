@@ -342,10 +342,12 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
             })
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut waits = BufWriter::new(File::create(out.join("refine-waits.tsv"))?);
+    writeln!(waits, "offered_us\tsource\tdebt_bit_us\trate_bps")?;
     let mut accepted = BufWriter::new(File::create(out.join("accepted.tsv"))?);
     writeln!(
         accepted,
-        "observed_us\tsource\tframe\tbackend\tencode_wall_us\tbudget\tsize\tscale"
+        "observed_us\tsource\tframe\tbackend\tencode_wall_us\tbudget\tsize\tscale\tclass\tau_bytes\trate_bps\tqp"
     )?;
     let mut events = timeline.into_iter().peekable();
     let mut now = 0;
@@ -421,17 +423,26 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
                 }
             }
         }
+        for (offered, source, debt, rate) in desktop.take_refine_waits() {
+            writeln!(waits, "{}\t{source}\t{debt}\t{rate}", offered.0)?;
+        }
         for record in desktop.take_records() {
+            let peerdesk_core::record::FrameOutcome::Sent { bytes } = record.frame.outcome else {
+                return Err("unaccepted access unit in sent records".into());
+            };
             writeln!(
                 accepted,
-                "{now}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}",
+                "{now}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{:?}\t{bytes}\t{:?}\t{:?}",
                 record.source,
                 record.frame.frame_id,
                 record.backend,
                 record.took_us,
                 record.frame.budget_bytes,
                 record.frame.size,
-                record.frame.scale_permille
+                record.frame.scale_permille,
+                record.frame.class,
+                record.frame.rate_bps,
+                record.frame.qp
             )?;
         }
         let mut next = (now + 1000).min(stats).min(end).min(desktop.next_due().0);
@@ -456,6 +467,7 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         }
         now = next;
     }
+    waits.flush()?;
     accepted.flush()?;
     connection
         .control

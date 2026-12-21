@@ -2087,12 +2087,30 @@ impl H264Encoder {
         Ok((w, h))
     }
 
+    /// 仅控制可选的原图补清。新画面、关键帧、尺寸恢复和硬件取回仍按正常流程处理。
+    pub fn encode_scheduled_frame(
+        &mut self,
+        frame_id: u32,
+        frame: &Frame,
+        changed: bool,
+        budget: usize,
+        allow_refine: bool,
+    ) -> Result<Option<EncodedFrame>, Error> {
+        self.frame_id = frame_id;
+        let input = match frame {
+            Frame::Rgb(screen) => Input::Rgb(screen),
+            Frame::Gpu(gpu) => Input::Gpu(gpu.as_ref()),
+        };
+        self.encode_input(input, changed, budget, allow_refine)
+    }
+
     /// 编一帧（CPU 画面或显卡画面）。
     fn encode_input(
         &mut self,
         input: Input<'_>,
         changed: bool,
         budget: usize,
+        allow_refine: bool,
     ) -> Result<Option<EncodedFrame>, Error> {
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
@@ -2166,6 +2184,10 @@ impl H264Encoder {
                         format_args!("outcome={outcome}"),
                     );
                 }
+                return Ok(None);
+            }
+            if !allow_refine {
+                self.deferred = true;
                 return Ok(None);
             }
         } else {
@@ -2859,7 +2881,7 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Rgb(screen), changed, budget)
+        self.encode_input(Input::Rgb(screen), changed, budget, true)
     }
 
     fn encode_frame(
@@ -2869,11 +2891,7 @@ impl VideoEncoder for H264Encoder {
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
-        self.frame_id = frame_id;
-        match frame {
-            Frame::Rgb(screen) => self.encode_input(Input::Rgb(screen), changed, budget),
-            Frame::Gpu(gpu) => self.encode_input(Input::Gpu(gpu.as_ref()), changed, budget),
-        }
+        self.encode_scheduled_frame(frame_id, frame, changed, budget, true)
     }
 
     fn encode_described(
@@ -2884,7 +2902,7 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Described(content), changed, budget)
+        self.encode_input(Input::Described(content), changed, budget, true)
     }
 
     fn on_feedback(&mut self, _floor: u32, _mask: u32) {}
@@ -3232,6 +3250,51 @@ mod tests {
             ..quote
         };
         assert!(enc.defer_refine(too_large));
+    }
+
+    #[test]
+    fn optional_refinement_gate_preserves_work_and_bypasses_new_content_and_idr() {
+        for (changed, force_key, allow) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let mut enc = H264Encoder::new(30)
+                .with_hardware(fake_none)
+                .with_external_rate_control();
+            let frame = Frame::rgb(picture(320, 192));
+            let pace = |t| Pace {
+                at: Time(t),
+                rate_bps: 128_000,
+                link_bps: 128_000,
+            };
+            enc.set_pace(pace(0));
+            enc.coarse_next(40);
+            assert!(enc
+                .encode_scheduled_frame(1, &frame, true, 500, false)
+                .unwrap()
+                .is_some());
+            let remaining = enc.refine_left;
+            assert!(remaining > 0);
+            enc.set_pace(pace(240_000));
+            assert!(enc
+                .encode_scheduled_frame(2, &frame, false, 500, false)
+                .unwrap()
+                .is_none());
+            assert_eq!(remaining, enc.refine_left);
+            assert_eq!(
+                enc.refine_status(),
+                peerdesk_core::video::RefineStatus::Deferred
+            );
+            if force_key {
+                enc.on_lost(1);
+            }
+            enc.set_pace(pace(280_000));
+            assert!(enc
+                .encode_scheduled_frame(3, &frame, changed, 500, allow)
+                .unwrap()
+                .is_some());
+        }
     }
 
     #[test]

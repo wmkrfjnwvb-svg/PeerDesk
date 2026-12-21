@@ -44,6 +44,8 @@ struct Feedback {
     needs_poll: bool,
     rate: Option<u32>,
     records: VecDeque<SendRecord>,
+    #[cfg(feature = "rtc-sim")]
+    waits: Vec<(Time, u64, u128, u64)>,
 }
 
 type Shared = Arc<Mutex<Feedback>>;
@@ -268,6 +270,12 @@ impl Desktop {
         feedback(&self.feedback).records.drain(..).collect()
     }
 
+    /// Offer time, source, unpaid bit-microseconds and media allocation.
+    #[cfg(feature = "rtc-sim")]
+    pub fn take_refine_waits(&mut self) -> Vec<(Time, u64, u128, u64)> {
+        std::mem::take(&mut feedback(&self.feedback).waits)
+    }
+
     /// frame, seq and generation must come from one successful screen read.
     /// `None` skips this opportunity. The next one samples the latest image.
     #[allow(clippy::too_many_arguments)]
@@ -400,8 +408,43 @@ struct Handoff {
     record: SendRecord,
 }
 
+/// Spending for optional updates of one static image, in bit-microseconds.
+/// A new source replaces the old account. Only WebRTC manages the send queue.
+#[derive(Debug, Default)]
+struct RefinementBudget {
+    debt: u128,
+    last: Option<Time>,
+    rate: u64,
+}
+
+impl RefinementBudget {
+    fn observe(&mut self, now: Time, rate: u64) {
+        if let Some(last) = self.last {
+            if now < last {
+                return;
+            }
+            // Use the lower observed allocation across a rate change. A pause
+            // hidden upstream between Encode calls is not observable here.
+            let spent = u128::from(now.since(last)) * u128::from(self.rate.min(rate));
+            self.debt = self.debt.saturating_sub(spent);
+        }
+        self.last = Some(now);
+        self.rate = rate;
+    }
+
+    fn accepted(&mut self, new_source: bool, bytes: u32) {
+        if new_source {
+            self.debt = 0;
+        }
+        self.debt = self
+            .debt
+            .saturating_add(u128::from(bytes) * 8 * u128::from(SECOND));
+    }
+}
+
 #[derive(Debug)]
 pub struct Encoder {
+    refinement: RefinementBudget,
     h264: H264Encoder,
     feedback: Shared,
     fps: u32,
@@ -429,6 +472,7 @@ fn elapsed_us(started: Instant) -> u64 {
 impl Encoder {
     fn new(fps: u32, max_bps: u64, policy: ContentPolicy, feedback: Shared) -> Self {
         Self {
+            refinement: RefinementBudget::default(),
             h264: h264(fps, max_bps, &policy),
             feedback,
             fps,
@@ -536,6 +580,10 @@ impl peerdesk_rtc::Encoder for Encoder {
         frame.outcome = FrameOutcome::Sent {
             bytes: handoff.bytes,
         };
+        // Asynchronous output A may be collected during B. Charge its full
+        // access unit (including SEI) at this observation, never backdate to A.
+        self.refinement
+            .accepted(self.last_source != handoff.record.source, handoff.bytes);
         self.emitted = frame.frame_id;
         self.last_source = handoff.record.source;
         fb.emitted_source = self.last_source;
@@ -575,11 +623,13 @@ impl peerdesk_rtc::Encoder for Encoder {
                 self.h264 = h264(self.fps, self.max_bps, &self.policy);
                 self.pending.clear();
             }
+            self.refinement = RefinementBudget::default();
             self.generation = Some(sample.generation);
             self.request_key = true;
         }
         self.request_key |= force_key || sample.force_key;
         let rate = u64::from(bps).min(self.max_bps);
+        self.refinement.observe(sample.offered_at, rate);
         feedback(&self.feedback).rate = Some(u32::try_from(rate).unwrap_or(u32::MAX));
         if rate == 0 {
             return Ok(None);
@@ -618,12 +668,24 @@ impl peerdesk_rtc::Encoder for Encoder {
         self.token = self.token.wrapping_add(1);
         let token = self.token;
         let started = Instant::now();
-        let result = self.h264.encode_frame(
+        let result = self.h264.encode_scheduled_frame(
             token,
             &sample.frame,
             changed,
             usize::try_from(budget).unwrap_or(usize::MAX),
+            self.refinement.debt == 0,
         )?;
+        #[cfg(feature = "rtc-sim")]
+        if self.refinement.debt > 0
+            && self.h264.refine_status() == peerdesk_core::video::RefineStatus::Deferred
+        {
+            feedback(&self.feedback).waits.push((
+                sample.offered_at,
+                sample.source,
+                self.refinement.debt,
+                rate,
+            ));
+        }
         self.pending.push_back(Submission {
             token,
             source: sample.source,

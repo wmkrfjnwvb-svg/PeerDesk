@@ -141,10 +141,12 @@ fn paused_allocations_emit_no_frame_and_the_first_real_output_carries_its_own_st
         })
     );
     e.accepted(19);
+    assert_eq!(e.refinement.debt, 0);
     assert!(d.take_records().is_empty());
     assert_eq!(feedback(&d.feedback).emitted_source, 0);
     e.accepted(20);
     e.accepted(20);
+    assert_eq!(e.refinement.debt, out.annex_b.len() as u128 * 8_000_000);
     assert_eq!(feedback(&d.feedback).emitted_source, 2);
     let records = d.take_records();
     assert_eq!(records.len(), 1);
@@ -172,6 +174,7 @@ fn rejected_handoff_does_not_consume_a_frame_id_or_allow_a_delta() {
     assert!(repaired.key);
     assert_eq!(Stamp::find(&lost.annex_b), Stamp::find(&repaired.annex_b));
     e.accepted(10);
+    assert_eq!(e.refinement.debt, 0);
     assert!(d.take_records().is_empty());
     e.accepted(20);
     assert_eq!(d.take_records()[0].frame.frame_id, 1);
@@ -235,4 +238,26 @@ fn delayed_picture_selects_its_original_au_or_reports_untrusted_identity() {
             assert_eq!((out.frame_id, out.source, out.inputs), (0, None, None));
         }
     }
+}
+
+#[test]
+fn refinement_uses_observed_rates_without_banking_or_backdating() {
+    let mut r = RefinementBudget::default();
+    r.observe(Time(0), 16_000_000);
+    r.observe(Time(4_000_000), 16_000_000);
+    r.accepted(true, 1000);
+    r.observe(Time(4_000_100), 8_000_000);
+    assert_eq!(r.debt, 900 * 8_000_000);
+    r.observe(Time(3_000_000), 0);
+    r.observe(Time(4_000_200), 16_000_000);
+    assert_eq!(r.debt, 800 * 8_000_000);
+    r.observe(Time(4_000_201), 0);
+    r.observe(Time(6_000_000), 8_000_000);
+    assert_eq!(r.debt, 800 * 8_000_000);
+    r.accepted(false, 300);
+    assert_eq!(r.debt, 1100 * 8_000_000);
+    r.accepted(true, 5);
+    assert_eq!(r.debt, 5 * 8_000_000);
+    r.observe(Time(6_000_005), 8_000_000);
+    assert_eq!(r.debt, 0);
 }
