@@ -486,6 +486,7 @@ pub struct Encoder {
 fn h264(fps: u32, max_bps: u64, policy: &ContentPolicy) -> H264Encoder {
     H264Encoder::with_max_bps(fps, max_bps)
         .with_policy(policy)
+        .with_soft_backend(Box::new(peerdesk_media::soft::OpenH264Backend::l1t2()))
         .with_external_rate_control()
 }
 
@@ -588,6 +589,7 @@ impl Encoder {
             width,
             height,
             key,
+            temporal_id: self.h264.temporal_id(),
             qp,
             rtp_timestamp: input.rtp_timestamp,
             capture_us: input.capture_us,

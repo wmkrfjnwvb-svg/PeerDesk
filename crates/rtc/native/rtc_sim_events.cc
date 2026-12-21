@@ -1,13 +1,16 @@
 #include "peerdesk/rtc_sim_events.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 
 #include "api/environment/environment.h"
 #include "api/rtc_event_log/rtc_event.h"
 #include "api/rtc_event_log/rtc_event_log.h"
+#include "api/transport/rtp/dependency_descriptor.h"
 #include "logging/rtc_event_log/events/rtc_event_bwe_update_delay_based.h"
 #include "logging/rtc_event_log/events/rtc_event_bwe_update_loss_based.h"
 #include "logging/rtc_event_log/events/rtc_event_rtcp_packet_incoming.h"
@@ -17,6 +20,7 @@
 #include "modules/rtp_rtcp/source/rtcp_packet/common_header.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/congestion_control_feedback.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/nack.h"
+#include "modules/rtp_rtcp/source/rtp_dependency_descriptor_extension.h"
 #include "system_wrappers/include/clock.h"
 
 namespace peerdesk {
@@ -86,7 +90,7 @@ class SimulationEvents final : public webrtc::RtcEventLog {
       }
       case RtcEventRtpPacketOutgoing::kType: {
         const auto& packet = static_cast<const RtcEventRtpPacketOutgoing&>(*event);
-        Rtp("tx", packet, packet.probe_cluster_id());
+        Rtp("tx", packet, packet.probe_cluster_id(), Descriptor(packet));
         break;
       }
       case RtcEventRtpPacketIncoming::kType:
@@ -111,8 +115,48 @@ class SimulationEvents final : public webrtc::RtcEventLog {
               reinterpret_cast<const uint8_t*>(line.data()), line.size());
   }
 
+  // Only report descriptors actually carried on outgoing RTP. Never infer
+  // dependencies from SDP, the encoder's intent, sequence numbers or timing.
+  // RTX can copy a descriptor without having sent the original template on
+  // that SSRC. Keep its context separate from the single media stream.
+  std::string Descriptor(const webrtc::RtcEventRtpPacketOutgoing& packet) {
+    using Extension = webrtc::RtpDependencyDescriptorExtension;
+    if (!packet.HasExtension<Extension>()) return " dd=none";
+    webrtc::DependencyDescriptor dd;
+    const auto ssrc = packet.Ssrc();
+    bool attached = false;
+    {
+      std::lock_guard<std::mutex> lock(dd_mutex_);
+      const auto it = structures_.find(ssrc);
+      const auto* structure = it == structures_.end() ? nullptr : it->second.get();
+      if (!packet.GetExtension<Extension>(structure, &dd)) return " dd=unresolved";
+      if (dd.attached_structure) {
+        if (!dd.first_packet_in_frame) return " dd=invalid";
+        if (!structure && structures_.size() >= 2) return " dd=unresolved";
+        attached = true;
+        structures_[ssrc] = std::move(dd.attached_structure);
+      }
+    }
+    std::string fields = " dd=ok dd_frame=" + std::to_string(dd.frame_number) +
+                         " dd_first=" + std::to_string(dd.first_packet_in_frame) +
+                         " dd_last=" + std::to_string(dd.last_packet_in_frame);
+    if (!dd.first_packet_in_frame) return fields;
+    const auto& frame = dd.frame_dependencies;
+    fields += " dd_structure=" + std::to_string(attached) +
+              " dd_tid=" + std::to_string(frame.temporal_id) +
+              " dd_targets=" + std::to_string(frame.decode_target_indications.size()) +
+              " dd_diffs=";
+    if (frame.frame_diffs.empty()) fields += '-';
+    for (int diff : frame.frame_diffs) {
+      if (fields.back() != '=') fields += ',';
+      fields += std::to_string(diff);
+    }
+    return fields;
+  }
+
   template <typename Event>
-  void Rtp(const char* direction, const Event& packet, int probe) const {
+  void Rtp(const char* direction, const Event& packet, int probe,
+           const std::string& extra = {}) const {
     // M159 generally knows the original sequence only on received RTX.
     // RTX may also be padding, so an OSN alone does not prove a repair.
     const auto osn = packet.rtx_original_sequence_number();
@@ -124,7 +168,7 @@ class SimulationEvents final : public webrtc::RtcEventLog {
          " payload=" + std::to_string(packet.payload_length()) +
          " pad=" + std::to_string(packet.padding_length()) +
          " osn=" + (osn ? std::to_string(*osn) : "-") +
-         " probe=" + std::to_string(probe));
+         " probe=" + std::to_string(probe) + extra);
   }
 
   template <typename Event>
@@ -172,6 +216,8 @@ class SimulationEvents final : public webrtc::RtcEventLog {
   const webrtc::Environment env_;
   const PdrCallbacks cb_;
   const int64_t epoch_us_;
+  std::mutex dd_mutex_;
+  std::map<uint32_t, std::unique_ptr<webrtc::FrameDependencyStructure>> structures_;
 };
 
 class Factory final : public webrtc::RtcEventLogFactoryInterface {

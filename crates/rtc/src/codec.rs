@@ -46,6 +46,9 @@ pub struct Encoded {
     pub rtp_timestamp: u32,
     pub capture_us: i64,
     pub key: bool,
+    /// Verified L1T2 dependency for this exact access unit. No inference from
+    /// capture order, submission count or hardware backend name.
+    pub temporal_id: Option<u8>,
     pub qp: Option<u8>,
 }
 

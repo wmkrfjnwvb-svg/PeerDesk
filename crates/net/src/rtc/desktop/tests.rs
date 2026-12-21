@@ -228,6 +228,48 @@ fn paused_allocations_emit_no_frame_and_the_first_real_output_carries_its_own_st
 }
 
 #[test]
+fn software_time_layers_follow_outputs_across_unfunded_slots_and_key_requests() {
+    let (mut d, mut e) = session();
+    e.h264 = e
+        .h264
+        .with_hardware(|_, _, _, _| Err("软编测试".to_owned()));
+    let mut sample = offer(&mut d, 0, 1, 0).unwrap();
+    for (n, tid) in [
+        (1_u32, Some(0)),
+        (2, None),
+        (3, Some(1)),
+        (4, Some(0)),
+        (5, Some(1)),
+    ] {
+        let us = u64::from(n) * 33_334;
+        sample.source = u64::from(n);
+        sample.offered_at = Time(us);
+        sample.captured_at = Time(us);
+        sample.force_key = n == 1;
+        let bps = if n == 2 { 0 } else { 6_000_000 };
+        let output = e
+            .encode(
+                &sample,
+                n,
+                i64::try_from(us).unwrap(),
+                n == 4,
+                bps,
+                30.0,
+                bps,
+            )
+            .unwrap();
+        if tid.is_none() {
+            assert!(output.is_none());
+            continue;
+        }
+        let output = output.unwrap();
+        assert_eq!(output.temporal_id, tid);
+        assert_eq!(output.key, matches!(n, 1 | 4));
+        e.accepted(n);
+    }
+}
+
+#[test]
 fn rejected_handoff_does_not_consume_a_frame_id_or_allow_a_delta() {
     let (mut d, mut e) = session();
     e.h264 = e
@@ -245,6 +287,7 @@ fn rejected_handoff_does_not_consume_a_frame_id_or_allow_a_delta() {
         .unwrap()
         .unwrap();
     assert!(repaired.key);
+    assert_eq!(repaired.temporal_id, Some(0));
     assert_eq!(Stamp::find(&lost.annex_b), Stamp::find(&repaired.annex_b));
     e.accepted(10);
     assert_eq!(e.refinement.debt, 0);

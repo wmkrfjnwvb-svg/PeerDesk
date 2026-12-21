@@ -1245,6 +1245,8 @@ pub struct H264Encoder {
     soft: Box<dyn EncoderBackend>,
     /// 交给软件后端的帧的编号（对号用）。
     soft_token: u64,
+    /// 本次实际交出的软件帧的时间层，硬件或无输出时为空。
+    temporal_id: Option<u8>,
     bps: u64,
     force_key: bool,
     refine_left: u8,
@@ -1430,6 +1432,7 @@ impl H264Encoder {
             max_bps: max_bps.clamp(MIN_BPS, u64::from(u32::MAX)),
             soft: Box::new(soft::OpenH264Backend::new()),
             soft_token: 0,
+            temporal_id: None,
             bps: 0,
             force_key: false,
             refine_left: 0,
@@ -1551,6 +1554,12 @@ impl H264Encoder {
     pub fn with_hardware(mut self, open: HardwareOpener) -> Self {
         self.hw_open = open;
         self
+    }
+
+    /// 最近一次编码输出的 L1T2 时间层。只有确认过引用关系的码流才带时间层。
+    #[must_use]
+    pub const fn temporal_id(&self) -> Option<u8> {
+        self.temporal_id
     }
 
     /// 现在用的是哪个编码器（日志、统计用）。
@@ -2132,6 +2141,7 @@ impl H264Encoder {
         self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
+        self.temporal_id = None;
         self.hw_completed = None;
         self.submitting_change = changed;
         self.last_budget = budget;
@@ -2458,7 +2468,8 @@ impl H264Encoder {
         let primed = first.timing.setup_us > 0;
         let mut computed = first.timing.compute_us;
         let (mut key, mut data) = (first.key, first.data);
-        let mut qp = qp;
+        let mut temporal_id = first.temporal_id;
+        let mut qp = first.qp.unwrap_or(qp);
         // 整屏变化（切换窗口这类“场景切换”）编出来远超大帧时限：上一帧的大小推算不出这种帧。按它的实际大小
         // 推一个装得进的 QP 重编（照 libvpx 屏幕内容实时模式的 vp9_encodedframe_overshoot）。openh264 编完
         // 参考帧就更新了，不能原样重编，只能重编成关键帧——整屏都换了，关键帧和增量帧差不多大。openh264 自己
@@ -2483,9 +2494,11 @@ impl H264Encoder {
             retry_us = Some(again.timing.compute_us);
             computed = computed.saturating_add(again.timing.compute_us);
             (key, data) = (again.key, again.data);
-            qp = q;
+            temporal_id = again.temporal_id;
+            qp = again.qp.unwrap_or(q);
             self.key_reason = "整屏变化编出来远超大帧时限，按实际大小重编成关键帧";
         }
+        self.temporal_id = temporal_id;
         self.timing.encode_us = if primed {
             computed
         } else {

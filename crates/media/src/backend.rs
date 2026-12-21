@@ -211,6 +211,8 @@ pub struct EncodedOut {
     pub data: Vec<u8>,
     /// 是不是关键帧。
     pub key: bool,
+    /// 后端验证过的 L1T2 时间层。没有明确依赖关系的码流不标层。
+    pub temporal_id: Option<u8>,
     /// 按哪个 QP 编的（后端知道的话）。
     pub qp: Option<u8>,
     /// 各段时间。
@@ -363,6 +365,7 @@ mod tests {
             token: 7,
             data: vec![1],
             key: true,
+            temporal_id: None,
             qp: Some(26),
             timing: Timing::default(),
         });

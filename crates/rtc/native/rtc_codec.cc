@@ -25,6 +25,7 @@
 #include "api/video/video_frame_type.h"
 #include "api/video/video_timing.h"
 #include "api/video_codecs/h264_profile_level_id.h"
+#include "api/video_codecs/scalability_mode.h"
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_decoder.h"
@@ -35,6 +36,9 @@
 #include "modules/video_coding/codecs/interface/common_constants.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
+#include "modules/video_coding/svc/scalability_structure_full_svc.h"
+#include "modules/video_coding/svc/scalable_video_controller.h"
+#include "modules/video_coding/svc/scalable_video_controller_no_layering.h"
 #include "system_wrappers/include/clock.h"
 
 namespace peerdesk {
@@ -189,6 +193,7 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
     previous_us_.reset();
     key_request_us_.reset();
     has_reference_ = false;
+    layered_ = false;
     drop_next_ = false;
     return WEBRTC_VIDEO_CODEC_OK;
   }
@@ -258,13 +263,20 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
       RecoverReference(frame.timestamp_us());
       return WEBRTC_VIDEO_CODEC_OK;
     }
+    if (out.temporal_id < -1 || out.temporal_id > 1 ||
+        (out.key && out.temporal_id == 1)) {
+      Error(cb_, "h264-temporal-layer");
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    const bool layered = out.temporal_id >= 0;
     if (out.key) {
       const auto size = KeyResolution({out.data, out.len});
       if (!size || size->width != out.width || size->height != out.height) {
         Error(cb_, "h264-sps");
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
-    } else if (!has_reference_) {
+    } else if (!has_reference_ || layered != layered_) {
+      // A backend transition must establish its own T0 with an accepted IDR.
       RecoverReference(frame.timestamp_us());
       return WEBRTC_VIDEO_CODEC_OK;
     }
@@ -291,9 +303,28 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
     info.codecType = webrtc::kVideoCodecH264;
     auto& h264 = info.codecSpecific.H264;
     h264.packetization_mode = webrtc::H264PacketizationMode::NonInterleaved;
-    h264.temporal_idx = webrtc::kNoTemporalIdx;
+    h264.temporal_idx = layered ? static_cast<uint8_t>(out.temporal_id)
+                                : webrtc::kNoTemporalIdx;
     h264.idr_frame = out.key != 0;
-    h264.base_layer_sync = false;
+    // Each non-reference T1 uses only the most recent T0.
+    h264.base_layer_sync = out.temporal_id == 1;
+    // Advance exactly one M159 controller for the completed AU. IDR restarts
+    // its pattern, including an IDR produced by scene detection or re-encode.
+    webrtc::ScalableVideoController* dependencies = &single_dependencies_;
+    if (layered) {
+      image.SetTemporalIndex(out.temporal_id);
+      dependencies = &temporal_dependencies_;
+    }
+    const auto layers = dependencies->NextFrameConfig(out.key != 0);
+    if (layers.size() != 1 || layers.front().IsKeyframe() != (out.key != 0) ||
+        (layered && layers.front().TemporalId() != out.temporal_id)) {
+      Error(cb_, "h264-dependency");
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    info.generic_frame_info = dependencies->OnEncodeDone(layers.front());
+    if (out.key) info.template_structure = dependencies->DependencyStructure();
+    info.scalability_mode = layered ? webrtc::ScalabilityMode::kL1T2
+                                    : webrtc::ScalabilityMode::kL1T1;
     const auto result = callback_->OnEncodedImage(image, &info);
     if (result.error != webrtc::EncodedImageCallback::Result::OK) {
       RecoverReference(frame.timestamp_us());
@@ -307,6 +338,7 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
       cb_.event(cb_.ctx, PDR_ACCEPTED, accepted, sizeof(accepted));
       previous_us_ = out.capture_us;
       has_reference_ = true;
+      layered_ = layered;
       // A request received while an earlier IDR is in flight must survive
       // that completion. Rust merges requests for the same pending IDR.
       if (out.key && key_request_us_ && out.capture_us >= *key_request_us_)
@@ -327,12 +359,15 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
   }
 
   const PdrCallbacks cb_;
+  webrtc::ScalableVideoControllerNoLayering single_dependencies_;
+  webrtc::ScalabilityStructureL1T2 temporal_dependencies_;
   webrtc::EncodedImageCallback* callback_ = nullptr;
   double max_fps_ = 0;
   double fps_ = 0;
   uint32_t bps_ = 0;
   uint32_t bandwidth_ = 0;
   bool has_reference_ = false;
+  bool layered_ = false;
   bool drop_next_ = false;
   std::optional<int64_t> key_request_us_;
   std::optional<int64_t> first_us_;

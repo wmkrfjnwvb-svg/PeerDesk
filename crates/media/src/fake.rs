@@ -1001,6 +1001,7 @@ impl EncoderBackend for FakeBackend {
                     token: ask.token,
                     data: Vec::new(),
                     key: false,
+                    temporal_id: None,
                     qp: None,
                     timing: self.timing(false, gap, false),
                 })
@@ -1056,6 +1057,7 @@ impl EncoderBackend for FakeBackend {
             token: ask.token,
             data: fake_stream(bytes, head, seed),
             key,
+            temporal_id: None,
             qp: Some(qp),
             timing,
         });

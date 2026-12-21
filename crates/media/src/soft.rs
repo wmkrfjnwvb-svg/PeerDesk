@@ -14,8 +14,8 @@
 use std::time::Instant;
 
 use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Level,
-    QpRange, RateControlMode, UsageType,
+    BitRate, Complexity, EncodedBitStream, Encoder, EncoderConfig, FrameRate, FrameType,
+    IntraFramePeriod, Level, QpRange, RateControlMode, UsageType,
 };
 use openh264::formats::YUVSlices;
 use openh264::OpenH264API;
@@ -28,6 +28,9 @@ use crate::qp;
 
 pub use crate::qp::DEFAULT_LAYER_QP;
 
+// OpenH264 的 RcCalculateCascadingQp 在 L1T2 的 T0 减 3，T1 不变。
+const BASE_QP_DELTA: u8 = 3;
+
 /// openh264 软件编码后端。
 pub struct OpenH264Backend {
     info: BackendInfo,
@@ -37,6 +40,9 @@ pub struct OpenH264Backend {
     first: bool,
     /// 编码器现在用的每层固定 QP（没变就不再设，省一次取参数、设参数）。
     layer_qp: Option<u8>,
+    l1t2: bool,
+    /// 只用来预补偿下一帧的 QP。传给 RTP 的层号一律取实际输出。
+    previous_tid: Option<u8>,
     rates: Rates,
     /// 测试只替换本实例的 QP 设置步骤，真实编码和 submit 路径照常执行。
     #[cfg(test)]
@@ -86,9 +92,20 @@ impl OpenH264Backend {
             enc: None,
             first: true,
             layer_qp: None,
+            l1t2: false,
+            previous_tid: None,
             rates: Rates { bps: 0, fps: 1 },
             #[cfg(test)]
             qp_setter: None,
+        }
+    }
+
+    /// RTC 软件编码专用。T0 更新唯一的短期参考，T1 只读取它。
+    #[must_use]
+    pub fn l1t2() -> Self {
+        Self {
+            l1t2: true,
+            ..Self::new()
         }
     }
 
@@ -97,7 +114,7 @@ impl OpenH264Backend {
         if let Some(setter) = self.qp_setter {
             return setter(enc, qp);
         }
-        set_layer_qp(enc, qp)
+        set_layer_qp(enc, qp, self.first && self.l1t2)
     }
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
@@ -144,6 +161,7 @@ impl EncoderBackend for OpenH264Backend {
         self.enc = None;
         self.first = true;
         self.layer_qp = None;
+        self.previous_tid = None;
         self.rates = rates;
         self.enc = Some((size.0, size.1, Self::open(rates)?));
         Ok(Reconfigured {
@@ -182,27 +200,36 @@ impl EncoderBackend for OpenH264Backend {
         let failed = |e: openh264::Error| BackendError::Failed(format!("H.264 编码失败：{e}"));
         let yuv = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
         let first = self.first;
-        // 新开的编码器第一帧本来就是关键帧，不用另外要
-        if ask.keyframe && !first {
+        if !self.l1t2 && ask.keyframe && !first {
             enc.force_intra_frame();
         }
         let mut timing = Timing::default();
-        if first && want != DEFAULT_LAYER_QP {
-            // 这里只需要初始化，不能把复杂桌面白编两次。随后强制 IDR，黑帧不进入对外参考链。
+        // Rust 封装首次 encode 时强制单时间层。先用黑帧初始化，调好层数后
+        // 再强制 IDR，不能让第一幅实际画面引用黑帧。
+        let prime = first && (self.l1t2 || want != DEFAULT_LAYER_QP);
+        if prime {
             let setup = Instant::now();
             let black_y = vec![16u8; w * h];
             let black_c = vec![128u8; w / 2 * (h / 2)];
             let blank = YUVSlices::new((&black_y, &black_c, &black_c), (w, h), (w, w / 2, w / 2));
             enc.encode(&blank).map_err(failed)?;
-            enc.force_intra_frame();
+            if !self.l1t2 {
+                enc.force_intra_frame();
+            }
             timing.setup_us = micros_since(setup);
         }
         let computing = Instant::now();
         if first {
-            self.layer_qp = Some(DEFAULT_LAYER_QP);
+            self.layer_qp = (!self.l1t2).then_some(DEFAULT_LAYER_QP);
         }
-        if self.layer_qp != Some(want) {
-            if !self.apply_layer_qp(&mut enc, want) {
+        // iDLayerQp 是分层偏移前的值。OpenH264 在减去偏移后将片 QP 限在 1..=51。
+        let layer_qp = if self.l1t2 && (ask.keyframe || self.previous_tid != Some(0)) {
+            want.saturating_add(BASE_QP_DELTA)
+        } else {
+            want
+        };
+        if self.layer_qp != Some(layer_qp) {
+            if !self.apply_layer_qp(&mut enc, layer_qp) {
                 // enc 已从本实例取出：设置失败时直接丢弃，不能按旧 QP 编帧却报告 want。
                 self.first = true;
                 self.layer_qp = None;
@@ -210,25 +237,40 @@ impl EncoderBackend for OpenH264Backend {
                     "设置 H.264 编码器的 QP {want} 失败"
                 )));
             }
-            self.layer_qp = Some(want);
+            self.layer_qp = Some(layer_qp);
         }
-        let (key, data) = enc
-            .encode(&yuv)
-            .map(|stream| {
-                (
-                    matches!(stream.frame_type(), FrameType::IDR | FrameType::I),
-                    stream.to_vec(),
-                )
-            })
-            .map_err(failed)?;
+        if self.l1t2 && (first || ask.keyframe) {
+            enc.force_intra_frame();
+        }
+        let stream = enc.encode(&yuv).map_err(failed)?;
+        let key = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
+        let temporal_id = if self.l1t2 {
+            let tid = checked_temporal_id(&stream)
+                .ok_or_else(|| BackendError::Failed("H.264 时间层与参考标记不一致".into()))?;
+            if (first || ask.keyframe) && !key {
+                return Err(BackendError::Failed("H.264 缺少要求的 IDR".into()));
+            }
+            Some(tid)
+        } else {
+            None
+        };
+        // 场景切换可让原定的 T1 变为 T0。按实际输出结算并从新 IDR 重新起算。
+        let actual_qp = match temporal_id {
+            Some(0) => layer_qp.saturating_sub(BASE_QP_DELTA).clamp(1, qp::MAX_QP),
+            Some(_) => layer_qp.clamp(1, qp::MAX_QP),
+            None => want,
+        };
+        let data = stream.to_vec();
         timing.compute_us = micros_since(computing);
+        self.previous_tid = temporal_id;
         self.first = false;
         self.enc = Some((width, height, enc));
         Ok(Submitted::Ready(Finished::Frame(EncodedOut {
             token: ask.token,
             data,
             key,
-            qp: Some(want),
+            temporal_id,
+            qp: Some(actual_qp),
             timing,
         })))
     }
@@ -238,10 +280,53 @@ fn micros_since(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-/// 码控关掉时每层用的固定 QP 改成 `qp`（运行中可改、不重建编码器、不出额外的关键帧：
-/// `WelsEncoderParamAdjust` 不重置时会拷贝 `iDLayerQp`）。返回是否生效。
+/// 在实际视频层上读取 OpenH264 的时间层，逐片校验 nal_ref_idc。
+/// SPS/PPS 可能单独占用第一个输出层，不含图像的层不参与判断。
+fn checked_temporal_id(stream: &EncodedBitStream<'_>) -> Option<u8> {
+    let idr = match stream.frame_type() {
+        FrameType::IDR => true,
+        FrameType::P => false,
+        FrameType::Invalid | FrameType::I | FrameType::Skip | FrameType::IPMixed => return None,
+    };
+    let mut result = None;
+    for i in 0..stream.num_layers() {
+        let layer = stream.layer(i)?;
+        if !layer.is_video() {
+            continue;
+        }
+        let info = layer.raw_info();
+        let tid = info.uiTemporalId;
+        if info.uiSpatialId != 0 || result.is_some_and(|previous| previous != tid) {
+            return None;
+        }
+        for n in 0..layer.nal_count() {
+            let nal = layer.nal_unit(n)?;
+            let header = *nal
+                .strip_prefix(&[0, 0, 0, 1])
+                .or_else(|| nal.strip_prefix(&[0, 0, 1]))?
+                .first()?;
+            match header & 0x1f {
+                1 | 5 if valid_slice(header, tid, idr) => result = Some(tid),
+                6..=9 | 12 => {}
+                _ => return None,
+            }
+        }
+    }
+    result
+}
+
+fn valid_slice(header: u8, tid: u8, idr: bool) -> bool {
+    let reference = header & 0x60 != 0;
+    header & 0x80 == 0
+        && matches!(
+            (header & 0x1f, tid, idr, reference),
+            (5, 0, true, true) | (1, 0, false, true) | (1, 1, false, false)
+        )
+}
+
+/// 初始化分层或改变固定 QP。运行中只改 QP，不重建编码器。
 #[allow(unsafe_code)]
-fn set_layer_qp(enc: &mut Encoder, qp: u8) -> bool {
+fn set_layer_qp(enc: &mut Encoder, qp: u8, init_l1t2: bool) -> bool {
     let mut param = std::mem::MaybeUninit::<openh264_sys2::SEncParamExt>::zeroed();
     // SAFETY: 编码器已经初始化（编过一帧）；ENCODER_OPTION_SVC_ENCODE_PARAM_EXT 的参数就是 SEncParamExt，
     // 指针指向本函数里全零初始化的局部变量（纯 C 结构），调用期间有效，GetOption 只往里写。
@@ -256,10 +341,17 @@ fn set_layer_qp(enc: &mut Encoder, qp: u8) -> bool {
     }
     // SAFETY: 全零对这个纯 C 结构是合法值；GetOption 成功时填好了当前参数。
     let mut param = unsafe { param.assume_init() };
+    if init_l1t2 {
+        param.iTemporalLayerNum = 2;
+        param.iNumRefFrame = 1;
+        param.bEnableLongTermReference = false;
+        param.bPrefixNalAddingCtrl = false;
+        param.uiIntraPeriod = 0;
+    }
     for layer in &mut param.sSpatialLayers {
         layer.iDLayerQp = i32::from(qp);
     }
-    // SAFETY: 参数是刚取回的当前参数，只改了每层的固定 QP（不重建编码器的那一类参数）；指针指向局部变量。
+    // SAFETY: 在刚读出的参数上调整值，不更改缓冲区指针，局部变量在调用期间有效。
     let set = unsafe {
         enc.raw_api().set_option(
             openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
@@ -312,6 +404,57 @@ mod tests {
         out.unwrap()
     }
 
+    #[test]
+    fn l1t2_validates_slice_reference_and_idr_flags() {
+        assert!(valid_slice(0x65, 0, true));
+        assert!(valid_slice(0x61, 0, false));
+        assert!(valid_slice(0x01, 1, false));
+        assert!(!valid_slice(0x61, 1, false));
+        assert!(!valid_slice(0x01, 0, false));
+        assert!(!valid_slice(0x65, 1, true));
+        assert!(!valid_slice(0x01, 1, true));
+        assert!(!valid_slice(0x01, 2, false));
+        assert!(!valid_slice(0x81, 1, false));
+    }
+
+    #[test]
+    fn l1t2_base_pixels_survive_every_enhancement_loss_and_idr_restart() {
+        use openh264::decoder::Decoder;
+
+        let mut backend = OpenH264Backend::l1t2();
+        backend.reconfigure((64, 64), RATES).unwrap();
+        let mut full = Decoder::new().unwrap();
+        let mut base = Decoder::new().unwrap();
+        let mut reader = crate::slice_qp::SliceQp::new();
+        // 第四帧本应是 T1，在这里强制 IDR，之后依赖关系须从这次输出重新起算。
+        for (index, (qp, tid)) in [(26, 0), (30, 1), (51, 0), (48, 0), (33, 1), (28, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let (y, u, v) = planes(40 + u8::try_from(index).unwrap() * 25);
+            let input = FrameInput::I420 {
+                y: &y,
+                u: &u,
+                v: &v,
+            };
+            let force = index == 3;
+            let out = frame(backend.submit(input, ask(u64::try_from(index).unwrap(), qp, force)));
+            assert_eq!(out.key, index == 0 || force);
+            assert_eq!(out.temporal_id, Some(tid));
+            assert_eq!(out.qp, Some(qp));
+            assert_eq!(reader.frame(&out.data).qp, out.qp);
+            let all = full.decode(&out.data).unwrap().unwrap();
+            if tid == 0 {
+                let stripped = base.decode(&out.data).unwrap().unwrap();
+                let mut a = vec![0; 64 * 64 * 3];
+                let mut b = vec![0; a.len()];
+                all.write_rgb8(&mut a);
+                stripped.write_rgb8(&mut b);
+                assert_eq!(a, b, "跳过全部 T1 之后 T0 像素仍应相同");
+            }
+        }
+    }
+
     /// 契约逐条：每帧有下落并带回编号、同步不攒帧、要关键帧就给、改码率不重建不出关键帧、
     /// 换尺寸说明代价、时间分开报、用法不对不改变状态。
     #[test]
@@ -345,6 +488,7 @@ mod tests {
         // 第一帧没要关键帧也是关键帧；按默认 QP 编不用初始化
         let first = frame(b.submit(input, ask(10, DEFAULT_LAYER_QP, false)));
         assert!(first.key && !first.data.is_empty());
+        assert_eq!(first.temporal_id, None);
         assert_eq!((first.token, first.qp), (10, Some(DEFAULT_LAYER_QP)));
         assert_eq!(first.timing.setup_us, 0);
         assert_eq!(first.timing.wait_us, 0, "软件编码没有等待");
@@ -500,7 +644,7 @@ mod tests {
                 if qp != DEFAULT_LAYER_QP {
                     legacy.encode(&initial).unwrap();
                     legacy.force_intra_frame();
-                    assert!(set_layer_qp(&mut legacy, qp));
+                    assert!(set_layer_qp(&mut legacy, qp, false));
                 }
                 backend.reconfigure((width, height), RATES).unwrap();
                 let mut decoder = H264Decoder::new().unwrap();

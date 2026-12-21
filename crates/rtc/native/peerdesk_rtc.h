@@ -39,6 +39,8 @@ typedef struct {
   uint16_t height;
   int32_t key;
   int32_t qp;
+  // -1 for single-layer output. In L1T2 only T0 updates the reference.
+  int32_t temporal_id;
 } PdrEncoded;
 typedef struct {
   void* owner;
@@ -47,7 +49,7 @@ typedef struct {
   uint16_t height;
 } PdrDecoded;
 enum {
-  PDR_ABI = 2, PDR_OFFER = 1, PDR_ANSWER = 2, PDR_ICE = 3,
+  PDR_ABI = 3, PDR_OFFER = 1, PDR_ANSWER = 2, PDR_ICE = 3,
   PDR_STATE = 4, PDR_STATS = 5, PDR_ERROR = 6, PDR_REFRESH = 7,
   // Synchronous OnEncodedImage success. Four big-endian bytes carry the
   // encoder's RTP timestamp before the outgoing stream's random offset.

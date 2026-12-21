@@ -10,7 +10,7 @@ use std::{
     sync::Mutex,
 };
 
-const ABI: u32 = 2;
+const ABI: u32 = 3;
 type Handle = *mut c_void;
 type Borrowed = *const c_void;
 
@@ -44,6 +44,7 @@ struct Packet {
     height: u16,
     key: i32,
     qp: i32,
+    temporal_id: i32,
 }
 #[repr(C)]
 struct Image {
@@ -158,6 +159,7 @@ unsafe extern "C" fn encode(
             height: packet.height,
             key: i32::from(packet.key),
             qp: packet.qp.map(i32::from).unwrap_or(-1),
+            temporal_id: packet.temporal_id.map(i32::from).unwrap_or(-1),
             owner: Box::into_raw(packet).cast(),
         };
         // SAFETY: Caller supplies unique output storage. free_encoded consumes owner.

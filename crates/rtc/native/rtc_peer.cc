@@ -155,7 +155,8 @@ class DesktopRepairFactory final : public webrtc::FecControllerFactoryInterface 
   const std::shared_ptr<RepairCounters> counters_;
 };
 
-// Assemble H.264 parameter sets with their frame before deciding on repair.
+// Negotiate frame dependencies in both directions. H.264 uses the default
+// PacketBuffer, which can use descriptor boundaries across sequence gaps.
 // Keep every other trial, including the simulation environment's test flag.
 class FeedbackTrials final : public webrtc::FieldTrialsView {
  public:
@@ -172,8 +173,10 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
       return "Enabled";
-    if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
+    if (key == "WebRTC-DependencyDescriptorAdvertised")
       return "Enabled";
+    if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
+      return "Disabled";
     return base_->Lookup(key);
   }
 
@@ -247,6 +250,21 @@ uint32_t FeedbackModes(const webrtc::MediaContentDescription& media) {
   }
   return modes;
 }
+
+#if defined(PEERDESK_SIMULATION)
+// Only inspect an already validated SDP. Log the negotiated mappings, never
+// the SDP itself. Zero means absent or ambiguous, not proof of DD on packets.
+int DescriptorId(const webrtc::SessionDescriptionInterface& sdp) {
+  const auto* media = sdp.description()->contents().front().media_description();
+  int id = 0;
+  for (const auto& extension : media->rtp_header_extensions()) {
+    if (extension.uri != webrtc::RtpExtension::kDependencyDescriptorUri) continue;
+    if (id != 0 || !extension.id.value()) return 0;
+    id = extension.id.value();
+  }
+  return id;
+}
+#endif
 
 // Require the same offer/answer contract on both sides. This also prevents an
 // embedded candidate from bypassing the policy checks on the trickle channel.
@@ -501,6 +519,9 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
         sender_ ? webrtc::SdpType::kAnswer : webrtc::SdpType::kOffer, body);
     if (!sdp || !ValidDescription(*sdp, !sender_, offered_feedback_))
       return Fail("invalid_remote_description");
+#if defined(PEERDESK_SIMULATION)
+    remote_dd_id_ = DescriptorId(*sdp);
+#endif
     remote_started_ = true;
     remote_ufrag_ = sdp->description()->transport_infos().front()
                         .description.ice_ufrag;
@@ -521,6 +542,14 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
           if (auto self = weak.lock(); self && !self->ended_) {
             self->stats_pending_ = false;
             auto line = Summarize(report, self->relay_.get());
+#if defined(PEERDESK_SIMULATION)
+            if (self->local_ready_ && self->remote_ready_) {
+              AddCounter(line, "dd_offer_id", self->sender_ ? self->local_dd_id_
+                                                            : self->remote_dd_id_);
+              AddCounter(line, "dd_answer_id", self->sender_ ? self->remote_dd_id_
+                                                             : self->local_dd_id_);
+            }
+#endif
             if (self->repair_) {
               AddCounter(line, "repair_samples", self->repair_->samples.load());
               AddCounter(line, "repair_reports", self->repair_->reports.load());
@@ -575,6 +604,9 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
             self->Fail("local_sdp_length");
             return;
           }
+#if defined(PEERDESK_SIMULATION)
+          self->local_dd_id_ = DescriptorId(*sdp);
+#endif
           self->local_ready_ = true;
           Emit(self->cb_, self->sender_ ? PDR_OFFER : PDR_ANSWER, text);
         }));
@@ -698,6 +730,8 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
   std::optional<uint8_t> side_;
 #if defined(PEERDESK_SIMULATION)
   webrtc::IPAddress remote_ip_;
+  int local_dd_id_ = 0;
+  int remote_dd_id_ = 0;
 #endif
   std::shared_ptr<RelayCounters> relay_;
   std::shared_ptr<RepairCounters> repair_;
