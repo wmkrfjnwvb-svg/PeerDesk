@@ -349,7 +349,9 @@ impl Desktop {
             view,
             rate,
         );
-        let scale = self.adaptation.scale;
+        // Isolation experiment only. Keep the exact same cadence controller
+        // and WebRTC allocation, overriding only the final spatial output.
+        let scale = FULL_PERMILLE;
         self.target = Some(scale::even_size(scale::encode_size(native, scale, view)));
         // An empty wake advances the timer, but consumes no submission.
         // When a new capture arrives just after it, reuse at most one slot.
