@@ -589,6 +589,9 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
     connection
         .fabric
         .write(File::create(out.join("network.tsv"))?)?;
+    connection
+        .fabric
+        .write_datagrams(BufWriter::new(File::create(out.join("datagrams.tsv"))?))?;
     scene.write(File::create(out.join("sources.csv"))?)?;
     if mode == Mode::Text {
         scene.write_reference(File::create(out.join("text-reference.csv"))?)?;

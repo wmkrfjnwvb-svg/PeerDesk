@@ -30,13 +30,35 @@ const SHIM_KEEPALIVE_US: u64 = 5_000_000;
 type Incoming = (bool, Vec<u8>);
 type Dropped = Rc<RefCell<Vec<(usize, Option<u64>)>>>;
 
+// One row per physical leg. Media IDs belong to the simulation interface,
+// not RTP. Control includes relay registration and keepalives. Never retain
+// a packet body, address, grant, or application input in this trace.
+struct Observation {
+    measured: bool,
+    route: usize,
+    ordinal: u64,
+    media_id: Option<u64>,
+    bytes: u32,
+    sent: u64,
+    result: Outcome,
+    retired: Option<u64>,
+}
+
+enum Outcome {
+    Pending,
+    Delivered(u64),
+    // The model reports loss through Drop. Only the first drain time is
+    // observable here, not the instant or internal hop of the loss.
+    DropObserved(u64),
+}
+
 enum Data {
     Media(u64),
     Control(Vec<u8>),
 }
 
 struct Packet {
-    route: usize,
+    trace: usize,
     data: Option<Data>,
     lost: Dropped,
 }
@@ -50,7 +72,7 @@ impl Drop for Packet {
             Some(Data::Control(_)) => None,
             None => return,
         };
-        self.lost.borrow_mut().push((self.route, id));
+        self.lost.borrow_mut().push((self.trace, id));
     }
 }
 
@@ -209,7 +231,7 @@ struct Counter {
     media_bytes: u64,
     control_bytes: u64,
     pending: u64,
-    ready: VecDeque<Delivery>,
+    ready: VecDeque<(usize, Delivery)>,
 }
 
 struct State {
@@ -222,7 +244,8 @@ struct State {
     ipv6: bool,
     dropped: Dropped,
     counts: [Counter; 6],
-    incoming: VecDeque<Incoming>,
+    incoming: VecDeque<(usize, Incoming)>,
+    trace: Vec<Observation>,
     fault: Option<&'static str>,
 }
 
@@ -278,8 +301,22 @@ impl State {
         }
         totals.bytes += u64::from(bytes);
         totals.datagrams += 1;
-        let pkt = Packet {
+        let trace = self.trace.len();
+        self.trace.push(Observation {
+            measured: self.base.is_some(),
             route,
+            ordinal: totals.datagrams,
+            media_id: match &data {
+                Data::Media(id) => Some(*id),
+                Data::Control(_) => None,
+            },
+            bytes,
+            sent: self.now,
+            result: Outcome::Pending,
+            retired: None,
+        });
+        let pkt = Packet {
+            trace,
             data: Some(data),
             lost: self.dropped.clone(),
         };
@@ -300,10 +337,11 @@ impl State {
         }
     }
 
-    fn route_control(&mut self, route: usize, payload: Vec<u8>) {
+    fn route_control(&mut self, trace: usize, route: usize, payload: Vec<u8>) {
         match route {
-            0 | 1 => self.incoming.push_back((route == 0, payload)),
+            0 | 1 => self.incoming.push_back((trace, (route == 0, payload))),
             2 | 4 => {
+                self.trace[trace].retired = Some(self.now);
                 let Some(src) = address(u32::from(route == 4), QUIC_PORT, self.ipv6) else {
                     self.fault = Some("unknown QUIC endpoint");
                     return;
@@ -334,7 +372,8 @@ impl State {
                         if relay::parse_notice(bytes).is_some() {
                             self.fault = Some("relay rejected session");
                         } else {
-                            self.incoming.push_back((route == 5, bytes.to_vec()));
+                            self.incoming
+                                .push_back((trace, (route == 5, bytes.to_vec())));
                         }
                     }
                 }
@@ -344,7 +383,10 @@ impl State {
     }
 
     fn deliver(&mut self, mut d: peerdesk_core::sim::Delivery<Packet>, base: u64) {
-        let route = d.payload.route;
+        let trace = d.payload.trace;
+        let route = self.trace[trace].route;
+        let delivered = base.saturating_add(d.at.0);
+        self.trace[trace].result = Outcome::Delivered(delivered);
         let Some(count) = self.counts.get_mut(route) else {
             self.fault = Some("invalid delivery route");
             return;
@@ -354,14 +396,17 @@ impl State {
         match d.payload.data.take() {
             Some(Data::Media(id)) => {
                 count.media_delivered += 1;
-                count.ready.push_back(Delivery {
-                    id,
-                    received_us: Some(base.saturating_add(d.at.0)),
-                });
+                count.ready.push_back((
+                    trace,
+                    Delivery {
+                        id,
+                        received_us: Some(delivered),
+                    },
+                ));
             }
             Some(Data::Control(data)) => {
                 count.quic_delivered += 1;
-                self.route_control(route, data);
+                self.route_control(trace, route, data);
             }
             None => self.fault = Some("network delivered the same packet twice"),
         }
@@ -402,17 +447,22 @@ impl State {
         for model in &mut self.legs {
             model.advance(to);
         }
-        for (route, id) in self.dropped.borrow_mut().drain(..) {
+        for (trace, id) in self.dropped.borrow_mut().drain(..) {
+            let route = self.trace[trace].route;
+            self.trace[trace].result = Outcome::DropObserved(us);
             let Some(count) = self.counts.get_mut(route) else {
                 self.fault = Some("invalid loss route");
                 return;
             };
             if let Some(id) = id {
                 count.media_drops += 1;
-                count.ready.push_back(Delivery {
-                    id,
-                    received_us: None,
-                });
+                count.ready.push_back((
+                    trace,
+                    Delivery {
+                        id,
+                        received_us: None,
+                    },
+                ));
             } else {
                 count.control_drops += 1;
             }
@@ -446,6 +496,7 @@ impl Fabric {
             counts: Default::default(),
             dropped: Default::default(),
             incoming: VecDeque::new(),
+            trace: Vec::new(),
             fault: None,
         };
         // Bind the initial links before either endpoint can submit a datagram.
@@ -517,7 +568,16 @@ impl Fabric {
         if let Some(reason) = s.fault {
             return Err(reason.into());
         }
-        Ok(s.incoming.drain(..).collect())
+        let State {
+            trace, incoming, ..
+        } = &mut *s;
+        Ok(incoming
+            .drain(..)
+            .map(|(index, data)| {
+                trace[index].retired = Some(now);
+                data
+            })
+            .collect())
     }
 
     pub fn register(&self) {
@@ -542,6 +602,45 @@ impl Fabric {
         } else {
             s.quic(role, bytes);
         }
+    }
+
+    // Snapshot after write() accounts for pending drops. Do not drive time,
+    // dequeue extra packets or touch the network's random streams here.
+    pub fn write_datagrams(&self, mut out: impl Write) -> io::Result<()> {
+        let s = self.0.borrow();
+        writeln!(out, "seq\tmeasured\troute\tordinal\tkind\tmedia_id\tbytes\tsend_us\tresult\tobserved_us\tretired_us")?;
+        for (seq, o) in s.trace.iter().enumerate() {
+            let kind = if o.media_id.is_some() {
+                "media"
+            } else {
+                "control"
+            };
+            let (status, observed) = match o.result {
+                Outcome::Delivered(at) => ("delivered", Some(at)),
+                Outcome::DropObserved(at) => ("drop", Some(at)),
+                Outcome::Pending => ("pending", None),
+            };
+            write!(
+                out,
+                "{seq}\t{}\t{}\t{}\t{kind}\t",
+                u8::from(o.measured),
+                o.route,
+                o.ordinal
+            )?;
+            if let Some(id) = o.media_id {
+                write!(out, "{id}")?;
+            }
+            write!(out, "\t{}\t{}\t{status}\t", o.bytes, o.sent)?;
+            if let Some(at) = observed {
+                write!(out, "{at}")?;
+            }
+            write!(out, "\t")?;
+            if let Some(at) = o.retired {
+                write!(out, "{at}")?;
+            }
+            writeln!(out)?;
+        }
+        out.flush()
     }
 
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
@@ -596,7 +695,7 @@ impl simulation::Network for Fabric {
         if count.pending == 0 || s.fault.is_some() {
             return None;
         }
-        if let Some(d) = count.ready.front() {
+        if let Some((_, d)) = count.ready.front() {
             return Some(d.received_us.unwrap_or(s.now));
         }
         // A shared leg may have an earlier event on its other direction.
@@ -609,8 +708,9 @@ impl simulation::Network for Fabric {
         let mut s = self.0.borrow_mut();
         s.advance(us);
         let count = s.counts.get_mut(usize::try_from(route).ok()?)?;
-        let ready = count.ready.pop_front()?;
+        let (index, ready) = count.ready.pop_front()?;
         count.pending -= 1;
+        s.trace[index].retired = Some(us);
         Some(ready)
     }
 

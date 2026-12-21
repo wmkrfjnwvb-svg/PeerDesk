@@ -245,3 +245,68 @@ fn initial_budget_includes_steps_at_zero() -> Result<(), String> {
     ));
     compare_paths(&NetworkPlan::Segmented(Box::new(segments)), 2_000, 7_000)
 }
+
+fn trace_report(f: &Fabric) -> Result<String, String> {
+    let mut out = Vec::new();
+    f.write_datagrams(&mut out).map_err(|e| e.to_string())?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+#[test]
+fn datagram_observation_separates_epoch_loss_and_retirement() -> Result<(), String> {
+    let (mut f, _) = Fabric::new(false, false);
+    assert!(f.enqueue(1, 0, 0, 72, 0));
+    assert_eq!(f.poll(1, 1).map(|p| p.id), Some(0));
+    let down = Link {
+        up: false,
+        ..Link::ideal()
+    };
+    f.begin(
+        10,
+        &NetworkPlan::Layout1(vec![(0, down), (1, Link::ideal())]),
+        11,
+    )?;
+    assert!(f.enqueue(1, 9, 10, 87, 0));
+    f.send(false, vec![1]);
+    assert!(f.incoming(20)?.is_empty());
+    f.send(false, vec![2, 3]);
+    assert_eq!(f.incoming(22)?, [(false, vec![2, 3])]);
+    let totals = wire_report(&f)?;
+    let before = trace_report(&f)?;
+    assert_eq!(trace_report(&f)?, before);
+    assert_eq!(wire_report(&f)?, totals);
+    assert_eq!(f.poll(1, 23).map(|p| p.received_us), Some(None));
+    let after = trace_report(&f)?;
+    assert_eq!(
+        after.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "0\t0\t1\t1\tmedia\t0\t72\t0\tdelivered\t0\t1",
+            "1\t1\t1\t1\tmedia\t9\t87\t10\tdrop\t10\t23",
+            "2\t1\t1\t2\tcontrol\t\t29\t10\tdrop\t20\t",
+            "3\t1\t1\t3\tcontrol\t\t30\t20\tdelivered\t20\t22",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn observation_keeps_inflight_and_distinguishes_relay_legs() -> Result<(), String> {
+    let (mut f, _) = Fabric::new(true, true);
+    let slow = Link {
+        delay_us: 500,
+        ..Link::ideal()
+    };
+    f.begin(0, &NetworkPlan::Layout1(vec![(0, slow)]), 11)?;
+    assert!(f.enqueue(2, 1, 4, 80, 0));
+    assert!(f.enqueue(5, 1, 4, 80, 0));
+    assert_eq!(f.poll(5, 4).map(|d| d.id), Some(1));
+    let snap = trace_report(&f)?;
+    assert!(snap
+        .lines()
+        .any(|r| r == "0\t1\t2\t1\tmedia\t1\t80\t4\tpending\t\t"));
+    assert!(snap
+        .lines()
+        .any(|r| r == "1\t1\t5\t1\tmedia\t1\t80\t4\tdelivered\t4\t4"));
+    assert_eq!(f.poll(2, 504).and_then(|d| d.received_us), Some(504));
+    Ok(())
+}
