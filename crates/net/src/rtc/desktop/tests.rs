@@ -3,6 +3,7 @@ use peerdesk_core::screen::Screen;
 use peerdesk_rtc::{Decoder as _, Encoder as _};
 
 mod refresh;
+mod sparse;
 
 fn screen() -> Frame {
     Frame::rgb(Screen::new(320, 192, 0x00af_33ff))

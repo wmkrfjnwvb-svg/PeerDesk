@@ -40,12 +40,83 @@ pub struct SendRecord {
 #[derive(Debug, Default)]
 struct Feedback {
     emitted_source: u64,
+    sparse: SparseMotion,
     completed_refresh: u64,
     poll_at: Option<Time>,
     rate: Option<u32>,
     records: VecDeque<SendRecord>,
     #[cfg(feature = "rtc-sim")]
     waits: Vec<(Time, u64, u128, u64)>,
+}
+
+// Full-resolution P pictures are often cheaper than restarting H.264 at
+// half size. Bound that exception by the *captured* change rate. If frames
+// were skipped, delivery alone must not make a busy desktop look sparse.
+#[derive(Debug, Default)]
+struct SparseMotion {
+    pictures: VecDeque<MotionPicture>,
+}
+
+#[derive(Debug)]
+struct MotionPicture {
+    at: Time,
+    source: u64,
+    generation: u64,
+    size: (u16, u16),
+    bytes: u32,
+}
+
+impl SparseMotion {
+    fn observe(&mut self, picture: MotionPicture) {
+        // One more than the maximum allowed count proves dense motion.
+        if self.pictures.len() >= 7 {
+            self.pictures.pop_front();
+        }
+        self.pictures.push_back(picture);
+    }
+
+    fn fits(
+        &self,
+        now: Time,
+        source: u64,
+        generation: u64,
+        size: (u16, u16),
+        rate: Option<u32>,
+        fps: u32,
+    ) -> bool {
+        let Some(bps) = rate.filter(|r| *r > 0) else {
+            return false;
+        };
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        let mut expected = None;
+        for p in self
+            .pictures
+            .iter()
+            .rev()
+            .take_while(|p| now.since(p.at) < STILL_US)
+        {
+            if p.generation != generation || p.size != size || p.at > now {
+                return false;
+            }
+            if let Some(id) = expected {
+                if p.source.checked_add(1) != Some(id) {
+                    return false;
+                }
+            } else if !(p.source..=p.source.saturating_add(1)).contains(&source) {
+                return false;
+            }
+            expected = Some(p.source);
+            sum += u64::from(p.bytes);
+            n += 1;
+        }
+        // Reserve the rest of the media allocation for recovery. Even if
+        // every accepted delta had to repeat at the selected cadence, it
+        // must fit at today's rate, without borrowing idle-time credit.
+        n >= 2
+            && n * SECOND < u64::from(fps.min(30)) * STILL_US
+            && sum * 8 * u64::from(fps) <= u64::from(bps) * n
+    }
 }
 
 type Shared = Arc<Mutex<Feedback>>;
@@ -83,6 +154,7 @@ struct Adaptation {
     fps: u32,
     scale: u16,
     candidate: Option<(Time, u16, u32)>,
+    keep_native: bool,
 }
 
 impl Adaptation {
@@ -94,6 +166,7 @@ impl Adaptation {
             fps: ceiling,
             scale: FULL_PERMILLE,
             candidate: None,
+            keep_native: false,
         }
     }
 
@@ -189,6 +262,12 @@ impl Adaptation {
         } else {
             STILL_US
         };
+        // Do not reset the candidate. Dense motion, a price increase or
+        // missing output revokes the exception at the next opportunity.
+        if self.keep_native && self.scale == FULL_PERMILLE && scale < self.scale && fps == self.fps
+        {
+            return;
+        }
         if now.since(since) >= wait {
             self.fps = fps;
             self.scale = scale;
@@ -332,6 +411,18 @@ impl Desktop {
         }
         let (emitted, completed_refresh, poll_at, rate) = {
             let fb = feedback(&self.feedback);
+            self.adaptation.keep_native = self.motion
+                && !self.stale
+                && !self.refresh_pending
+                && self.refresh_id <= fb.completed_refresh
+                && fb.sparse.fits(
+                    now,
+                    self.source,
+                    generation,
+                    scale::even_size(native),
+                    fb.rate,
+                    self.adaptation.fps,
+                );
             (fb.emitted_source, fb.completed_refresh, fb.poll_at, fb.rate)
         };
         if self.refresh_pending || new_capture {
@@ -401,6 +492,7 @@ impl Desktop {
 /// happens to return its bytes. No video surfaces are retained in this queue.
 #[derive(Debug)]
 struct Submission {
+    offered_at: Time,
     token: u32,
     source: u64,
     inputs: u32,
@@ -422,6 +514,7 @@ struct Submission {
 /// 一个原生 Encode 调用至多产生一个待交接的输出，确认发生在同一调用返回前。
 #[derive(Debug)]
 struct Handoff {
+    offered_at: Time,
     rtp_timestamp: u32,
     refresh_id: Option<u64>,
     requested_key: bool,
@@ -574,6 +667,7 @@ impl Encoder {
             },
         };
         self.handoff = Some(Handoff {
+            offered_at: input.offered_at,
             rtp_timestamp: input.rtp_timestamp,
             refresh_id: input.refresh_id,
             requested_key: input.requested_key,
@@ -616,6 +710,23 @@ impl peerdesk_rtc::Encoder for Encoder {
         self.emitted = frame.frame_id;
         self.last_source = handoff.record.source;
         fb.emitted_source = self.last_source;
+        match (
+            frame.class,
+            frame.scale_permille,
+            frame.size,
+            self.generation,
+        ) {
+            (FrameClass::Content, Some(FULL_PERMILLE), Some(size), Some(generation)) => {
+                fb.sparse.observe(MotionPicture {
+                    at: handoff.offered_at,
+                    source: self.last_source,
+                    generation,
+                    size,
+                    bytes: handoff.bytes,
+                });
+            }
+            _ => fb.sparse.pictures.clear(),
+        }
         if frame.class == FrameClass::Key {
             if let Some(id) = handoff.refresh_id {
                 fb.completed_refresh = fb.completed_refresh.max(id);
@@ -725,6 +836,7 @@ impl peerdesk_rtc::Encoder for Encoder {
             ));
         }
         self.pending.push_back(Submission {
+            offered_at: sample.offered_at,
             token,
             source: sample.source,
             inputs: sample.inputs,
