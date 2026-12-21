@@ -2,6 +2,7 @@ PeerDesk Linux 客户端（测试版）
 
 安装（Debian / Ubuntu 推荐）：sudo apt install ./peerdesk_*.deb（自动装好依赖，应用菜单里出现 PeerDesk）。
 其他发行版：解压 tar.gz 后双击 peerdesk，或在终端运行 ./peerdesk。想加到应用菜单：./install.sh（装到 ~/.local，不需要 root）。
+请保留与客户端同目录的 libpeerdesk_rtc.so，更新时一起替换。视频运行库的版本和许可文件在 webrtc 目录中。
 
 系统要求：
 - x86_64，glibc 2.35 及以上（Ubuntu 22.04、Debian 12、Fedora 36 及更新）。

@@ -5,19 +5,25 @@
 # 在 Windows 的 Git Bash 里运行。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/webrtc/package.sh
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 name=$2
 server_out=$(mkdir -p "${3:-$1-server}" && cd "${3:-$1-server}" && pwd)
 server_name=${name/peerdesk-/peerdesk-server-}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
-cargo build --release -p peerdesk -p peerdesk-server
+target=x86_64-pc-windows-msvc
+cargo build --locked --release --target "$target" -p peerdesk-server
+cargo build --locked --release --target "$target" -p peerdesk
 stage="target/package/$name"
 rm -rf "$stage" && mkdir -p "$stage"
-cp target/release/peerdesk.exe "$stage/"
+cp "target/$target/release/peerdesk.exe" "$stage/"
+rtc_stage_runtime "$target" "$stage"
 cp "packaging/windows/测试说明.txt" "$stage/"
 ls -l "$stage"
 
+# 7z a 会保留旧 ZIP 中的额外文件，每次均从当前暂存目录生成。
+rm -f "$out/$name.zip"
 (cd target/package && 7z a -tzip -bso0 "$out/$name.zip" "$name")
 
 iscc=$(command -v iscc || true)
@@ -38,7 +44,8 @@ ls -l "$out"
 # 服务端：单独一个 ZIP
 server_stage="target/package/$server_name"
 rm -rf "$server_stage" && mkdir -p "$server_stage"
-cp target/release/peerdesk-server.exe "$server_stage/"
+cp "target/$target/release/peerdesk-server.exe" "$server_stage/"
 cp packaging/server-README.txt "$server_stage/README.txt"
+rm -f "$server_out/$server_name.zip"
 (cd target/package && 7z a -tzip -bso0 "$server_out/$server_name.zip" "$server_name")
 ls -l "$server_out"

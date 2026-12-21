@@ -1,0 +1,638 @@
+// One authenticated QUIC picture session, one generation of a single video
+// transceiver. The host offers. Changing path policy or relay ticket
+// requires a new peer, so a delayed answer can never rebind an old transport.
+#include "peerdesk/rtc_peer.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "api/audio/audio_device.h"
+#include "api/audio/create_audio_device_module.h"
+#include "api/audio_codecs/builtin_audio_decoder_factory.h"
+#include "api/audio_codecs/builtin_audio_encoder_factory.h"
+#include "api/candidate.h"
+#include "api/create_modular_peer_connection_factory.h"
+#include "api/data_channel_interface.h"
+#include "api/enable_media.h"
+#include "api/environment/environment.h"
+#include "api/environment/environment_factory.h"
+#include "api/jsep.h"
+#include "api/make_ref_counted.h"
+#include "api/media_stream_interface.h"
+#include "api/rtc_error.h"
+#include "api/rtp_parameters.h"
+#include "api/rtp_receiver_interface.h"
+#include "api/rtp_sender_interface.h"
+#include "api/rtp_transceiver_direction.h"
+#include "api/rtp_transceiver_interface.h"
+#include "api/scoped_refptr.h"
+#include "api/set_local_description_observer_interface.h"
+#include "api/set_remote_description_observer_interface.h"
+#include "api/stats/rtc_stats_collector_callback.h"
+#include "api/stats/rtc_stats_report.h"
+#include "api/stats/rtcstats_objects.h"
+#include "api/transport/bitrate_settings.h"
+#include "api/video/video_frame.h"
+#include "api/video/video_sink_interface.h"
+#include "api/video/video_source_interface.h"
+#include "api/video_codecs/sdp_video_format.h"
+#include "pc/session_description.h"
+#include "peerdesk/rtc_codec.h"
+#include "peerdesk/rtc_relay.h"
+#include "rtc_base/socket_address.h"
+#include "rtc_base/ssl_adapter.h"
+
+namespace peerdesk {
+namespace {
+
+using PC = webrtc::PeerConnectionInterface;
+using State = PC::PeerConnectionState;
+using Direction = webrtc::RtpTransceiverDirection;
+using webrtc::scoped_refptr;
+constexpr size_t kMaxSdp = 65536;
+constexpr size_t kMaxCandidate = 2048;
+constexpr size_t kMaxCandidates = 128;
+
+// No media, addresses, credentials, fingerprints or remote error strings go
+// into local status events. SDP and candidates are solely for authenticated
+// signaling and must not be logged by the consumer.
+void Emit(const PdrCallbacks& cb, uint32_t kind, std::string_view msg) {
+  cb.event(cb.ctx, kind, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+}
+
+class LocalObserver : public webrtc::SetLocalDescriptionObserverInterface {
+ public:
+  explicit LocalObserver(std::function<void(bool)> done)
+      : done_(std::move(done)) {}
+  void OnSetLocalDescriptionComplete(webrtc::RTCError result) override {
+    done_(result.ok());
+  }
+ private:
+  const std::function<void(bool)> done_;
+};
+
+class RemoteObserver : public webrtc::SetRemoteDescriptionObserverInterface {
+ public:
+  explicit RemoteObserver(std::function<void(bool)> done)
+      : done_(std::move(done)) {}
+  void OnSetRemoteDescriptionComplete(webrtc::RTCError result) override {
+    done_(result.ok());
+  }
+ private:
+  const std::function<void(bool)> done_;
+};
+
+class StatsObserver : public webrtc::RTCStatsCollectorCallback {
+ public:
+  explicit StatsObserver(std::function<void(const webrtc::RTCStatsReport&)> done)
+      : done_(std::move(done)) {}
+  void OnStatsDelivered(
+      const scoped_refptr<const webrtc::RTCStatsReport>& report) override {
+    done_(*report);
+  }
+ private:
+  const std::function<void(const webrtc::RTCStatsReport&)> done_;
+};
+
+// M159's RTCP transport-cc attribute alone
+// is unusable without a matching transport-wide sequence-number extension.
+// Extension IDs are assigned during SDP negotiation and are not fixed.
+uint32_t FeedbackModes(const webrtc::MediaContentDescription& media) {
+  constexpr uint32_t kRfc8888 = 1;
+  constexpr uint32_t kTransportCc = 2;
+  constexpr uint32_t kTransportCcV2 = 4;
+  uint32_t modes = media.rtcp_fb_ack_ccfb() ? kRfc8888 : 0;
+  if (media.rtcp_fb_ack_transport_cc()) {
+    for (const auto& extension : media.rtp_header_extensions()) {
+      if (extension.uri == webrtc::RtpExtension::kTransportSequenceNumberUri)
+        modes |= kTransportCc;
+      if (extension.uri == webrtc::RtpExtension::kTransportSequenceNumberV2Uri)
+        modes |= kTransportCcV2;
+    }
+  }
+  return modes;
+}
+
+// Require the same offer/answer contract on both sides. This also prevents an
+// embedded candidate from bypassing the policy checks on the trickle channel.
+bool ValidDescription(const webrtc::SessionDescriptionInterface& sdp,
+                      bool offer, uint32_t& offered_feedback) {
+  if (sdp.GetType() != (offer ? webrtc::SdpType::kOffer
+                              : webrtc::SdpType::kAnswer) ||
+      sdp.number_of_mediasections() != 1 || !sdp.candidates(0) ||
+      !sdp.candidates(0)->empty()) {
+    return false;
+  }
+  const auto& description = *sdp.description();
+  if (description.transport_infos().size() != 1) return false;
+  const auto& transport = description.transport_infos().front();
+  const auto& content = description.contents().front();
+  const auto* media = content.media_description();
+  if (content.rejected || content.mid() != "0" || transport.content_name != "0" ||
+      !transport.description.secure() || transport.description.ice_ufrag.empty() ||
+      transport.description.ice_pwd.empty() || !media || !media->as_video() ||
+      media->protocol() != "UDP/TLS/RTP/SAVPF" || !media->rtcp_mux() ||
+      media->direction() != (offer ? Direction::kSendOnly : Direction::kRecvOnly)) {
+    return false;
+  }
+  // WebRTC can add constrained baseline to a decoder's list. Require our
+  // actual profile and packetization mode, not just the H264 codec name.
+  bool compatible = false;
+  for (const auto& codec : media->codecs()) {
+    if (codec.IsResiliencyCodec()) continue;
+    if (codec.name != "H264" || codec.clockrate != 90000) return false;
+    compatible = compatible || SupportsDesktopFormat(
+        webrtc::SdpVideoFormat(codec.name, codec.params));
+  }
+  if (!compatible) return false;
+  // M159 may offer both formats, but selects just one in an answer.
+  // A mixed answer would prefer RFC 8888 even to a TWCC-only offer.
+  if (!offer && media->rtcp_fb_ack_ccfb() && media->rtcp_fb_ack_transport_cc())
+    return false;
+  const uint32_t feedback = FeedbackModes(*media);
+  if (offer) offered_feedback = feedback;
+  return (offered_feedback & feedback) != 0;
+}
+
+bool AllowedCandidate(const webrtc::Candidate& c, std::optional<uint8_t> side) {
+  if (c.component() != 1 || c.generation() != 0 || c.address().port() == 0)
+    return false;
+  if (!side) return c.is_local() || c.is_stun();
+  // The private relay allocator exposes synthetic endpoints only. In
+  // particular, a related address must never expose an actual interface.
+  return c.is_relay() && c.protocol() == "udp" &&
+         c.address() == webrtc::SocketAddress(
+             *side == 0 ? "192.0.2.1" : "192.0.2.2", 49152) &&
+         (c.related_address().IsNil() ||
+          (c.related_address().IsAnyIP() && !c.related_address().port()));
+}
+
+template <typename Integer>
+void AddCounter(std::string& line, const char* key, Integer value) {
+  if (!line.empty()) line += ' ';
+  line += key;
+  line += '=';
+  line += std::to_string(value);
+}
+
+void AddMeasurement(std::string& line, const char* key, double value) {
+  if (value >= 0 && value < static_cast<double>(std::numeric_limits<int64_t>::max()))
+    AddCounter(line, key, static_cast<uint64_t>(std::llround(value)));
+}
+
+// Direct counts come from ICE transport stats including SRTP/SRTCP/DTLS.
+// Relay counts measure actual UDP payloads including the 17 byte shim. Relay
+// registrations are separate. Neither accounting domain includes IP/UDP.
+std::string Summarize(const webrtc::RTCStatsReport& report,
+                      const RelayCounters* relay) {
+  std::string line = relay ? "path=relay" : "path=direct";
+  for (const auto* s : report.GetStatsOfType<webrtc::RTCTransportStats>()) {
+    if (!relay) {
+      if (s->bytes_sent) AddCounter(line, "tx_bytes", *s->bytes_sent);
+      if (s->bytes_received) AddCounter(line, "rx_bytes", *s->bytes_received);
+      if (s->packets_sent) AddCounter(line, "tx_packets", *s->packets_sent);
+      if (s->packets_received) AddCounter(line, "rx_packets", *s->packets_received);
+    }
+    if (!s->selected_candidate_pair_id) continue;
+    const auto* pair = report.GetAs<webrtc::RTCIceCandidatePairStats>(
+        *s->selected_candidate_pair_id);
+    if (!pair) continue;
+    if (pair->current_round_trip_time) {
+      AddMeasurement(line, "rtt_ms", *pair->current_round_trip_time * 1000);
+    }
+    if (pair->available_outgoing_bitrate) {
+      AddMeasurement(line, "available_bps", *pair->available_outgoing_bitrate);
+    }
+  }
+  if (relay) {
+    AddCounter(line, "tx_bytes", relay->tx_bytes.load());
+    AddCounter(line, "rx_bytes", relay->rx_bytes.load());
+    AddCounter(line, "tx_packets", relay->tx_packets.load());
+    AddCounter(line, "rx_packets", relay->rx_packets.load());
+    AddCounter(line, "registration_bytes", relay->registration_bytes.load());
+  }
+  for (const auto* s : report.GetStatsOfType<webrtc::RTCOutboundRtpStreamStats>()) {
+    if (s->frames_sent) AddCounter(line, "frames_sent", *s->frames_sent);
+    if (s->nack_count) AddCounter(line, "nacks_rx", *s->nack_count);
+    if (s->pli_count) AddCounter(line, "pli_rx", *s->pli_count);
+    if (s->retransmitted_packets_sent)
+      AddCounter(line, "rtx_sent", *s->retransmitted_packets_sent);
+    if (s->total_packet_send_delay)
+      AddMeasurement(line, "total_send_delay_us",
+                     *s->total_packet_send_delay * 1000000);
+  }
+  for (const auto* s : report.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>()) {
+    // These counters are for the inbound RTP stream, not ICE datagrams.
+    // RFC 3550 cumulative lost is signed: duplicates can make it negative.
+    if (s->packets_lost) AddCounter(line, "packets_lost", *s->packets_lost);
+    if (s->packets_received)
+      AddCounter(line, "packets_received", *s->packets_received);
+    if (s->frames_decoded) AddCounter(line, "frames_decoded", *s->frames_decoded);
+    if (s->frames_dropped) AddCounter(line, "frames_dropped", *s->frames_dropped);
+    if (s->nack_count) AddCounter(line, "nacks_tx", *s->nack_count);
+    if (s->pli_count) AddCounter(line, "pli_tx", *s->pli_count);
+    if (s->retransmitted_packets_received)
+      AddCounter(line, "rtx_received", *s->retransmitted_packets_received);
+    if (s->fec_packets_received)
+      AddCounter(line, "fec_received", *s->fec_packets_received);
+    if (s->jitter_buffer_delay)
+      AddMeasurement(line, "total_jitter_buffer_us",
+                     *s->jitter_buffer_delay * 1000000);
+    if (s->jitter_buffer_emitted_count)
+      AddCounter(line, "jitter_buffer_emitted", *s->jitter_buffer_emitted_count);
+  }
+  return line;
+}
+
+}  // namespace
+
+// All operations except Push are serialized on the signaling thread. Observer
+// completions keep a weak reference only: Close may run while creation of an
+// answer, a pending stats request or a candidate is still in flight.
+class DesktopPeer final : public webrtc::PeerConnectionObserver,
+                          public std::enable_shared_from_this<DesktopPeer> {
+ public:
+  DesktopPeer(const PdrCallbacks& callbacks, bool sender)
+      : cb_(callbacks), sender_(sender) {}
+
+  bool Start(const PdrConfig& config, PeerRuntime& runtime) {
+    auto& deps = runtime.factory;
+    if (!deps.env) return Fail("missing_environment");
+    const auto env = *deps.env;
+    deps.network_thread = runtime.network.get();
+    deps.signaling_thread = runtime.signaling.get();
+    // EnableMedia constructs WebRtcVoiceEngine even when no audio transceiver
+    // exists. Keep it disconnected from hardware. System audio stays on QUIC.
+    deps.adm = webrtc::CreateAudioDeviceModule(
+        env, webrtc::AudioDeviceModule::kDummyAudio);
+    if (!deps.adm) return Fail("dummy_audio_device");
+    deps.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
+    deps.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
+    deps.video_encoder_factory = MakeEncoders(env, cb_);
+    deps.video_decoder_factory = MakeDecoders(env, cb_);
+    webrtc::EnableMedia(deps);
+    factory_ = webrtc::CreateModularPeerConnectionFactory(std::move(deps));
+    if (!factory_) return Fail("pc_factory");
+
+    PC::RTCConfiguration rtc;
+    rtc.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
+    rtc.bundle_policy = PC::kBundlePolicyMaxBundle;
+    rtc.rtcp_mux_policy = PC::kRtcpMuxPolicyRequire;
+    rtc.ice_candidate_pool_size = 0;
+    rtc.continual_gathering_policy = PC::GATHER_ONCE;
+    webrtc::PeerConnectionDependencies pc_deps(this);
+    if (config.relay) {
+      relay_ = std::make_shared<RelayCounters>();
+      side_ = config.relay->side;
+      if (!ConfigureRelay(env, runtime.network.get(), *config.relay, cb_, rtc,
+                          pc_deps, relay_) || !pc_deps.allocator) {
+        return Fail("relay_allocator");
+      }
+    } else if (config.stun_uri && *config.stun_uri) {
+      // No implicit public STUN and no TURN credentials on direct sessions.
+      const std::string_view uri(config.stun_uri);
+      if (uri.size() > 512 || uri.size() <= 5 || uri.substr(0, 5) != "stun:")
+        return Fail("stun_uri");
+      rtc.servers.emplace_back().urls.emplace_back(uri);
+    }
+
+    auto created = factory_->CreatePeerConnectionOrError(rtc, std::move(pc_deps));
+    if (!created.ok()) return Fail("create_pc");
+    pc_ = created.MoveValue();
+    if (!sender_) {
+      sink_ = MakeSink(env, cb_);
+      return sink_ || Fail("video_sink");
+    }
+    webrtc::BitrateSettings limits;
+    limits.start_bitrate_bps = static_cast<int>(config.start_bps);
+    limits.max_bitrate_bps = static_cast<int>(config.max_bps);
+    if (!pc_->SetBitrate(limits).ok()) return Fail("bandwidth_limits");
+    source_ = MakeSource(env, cb_);
+    if (!source_) return Fail("video_source");
+    auto track = factory_->CreateVideoTrack(source_, "desktop");
+    if (!track) return Fail("video_track");
+    webrtc::RtpTransceiverInit init;
+    init.direction = Direction::kSendOnly;
+    init.stream_ids.emplace_back("peerdesk");
+    auto& encoding = init.send_encodings.emplace_back();
+    encoding.max_framerate = static_cast<double>(config.fps);
+    encoding.max_bitrate_bps = *limits.max_bitrate_bps;
+    auto added = pc_->AddTransceiver(track, init);
+    if (!added.ok()) return Fail("add_video");
+    auto sender = added.value()->sender();
+    auto parameters = sender->GetParameters();
+    parameters.degradation_preference =
+        webrtc::DegradationPreference::MAINTAIN_FRAMERATE;
+    if (!sender->SetParameters(parameters).ok()) return Fail("video_policy");
+    SetLocal();
+    return !ended_;
+  }
+
+  bool Push(void* sample, uint16_t width, uint16_t height) {
+    // The ABI requires an exclusive close and a single ordered producer.
+    // source_ is immutable between creation and close.
+    if (!sample) return false;
+    if (!connected_.load() || !source_ || !width || !height) {
+      cb_.free_sample(sample);
+      return false;
+    }
+    return source_->Push(sample, width, height);
+  }
+
+  bool Signal(uint32_t kind, const std::string& body) {
+    if (ended_) return false;
+    if (body.find('\0') != std::string::npos) return Fail("invalid_signal");
+    if (kind == PDR_ICE) return Candidate(body);
+    if (remote_started_ || kind != (sender_ ? PDR_ANSWER : PDR_OFFER) ||
+        (sender_ && !local_ready_)) return Fail("unexpected_sdp");
+    auto sdp = webrtc::CreateSessionDescription(
+        sender_ ? webrtc::SdpType::kAnswer : webrtc::SdpType::kOffer, body);
+    if (!sdp || !ValidDescription(*sdp, !sender_, offered_feedback_))
+      return Fail("invalid_remote_description");
+    remote_started_ = true;
+    remote_ufrag_ = sdp->description()->transport_infos().front()
+                        .description.ice_ufrag;
+    pc_->SetRemoteDescription(
+        std::move(sdp),
+        webrtc::make_ref_counted<RemoteObserver>([weak = weak_from_this()](bool ok) {
+          if (auto self = weak.lock(); self && !self->ended_)
+            self->RemoteInstalled(ok);
+        }));
+    return !ended_;
+  }
+
+  void Stats() {
+    if (ended_ || stats_pending_) return;
+    stats_pending_ = true;
+    auto observer = webrtc::make_ref_counted<StatsObserver>(
+        [weak = weak_from_this()](const webrtc::RTCStatsReport& report) {
+          if (auto self = weak.lock(); self && !self->ended_) {
+            self->stats_pending_ = false;
+            Emit(self->cb_, PDR_STATS, Summarize(report, self->relay_.get()));
+          }
+        });
+    pc_->GetStats(observer.get());
+  }
+
+  void Shutdown() {
+    ended_ = true;
+    connected_.store(false);
+    if (remote_track_) remote_track_->RemoveSink(sink_.get());
+    remote_track_ = nullptr;
+    if (pc_) pc_->Close();
+    pc_ = nullptr;
+    source_ = nullptr;
+    sink_.reset();
+    factory_ = nullptr;
+  }
+
+ private:
+  bool Fail(const char* reason) {
+    if (!ended_) {
+      ended_ = true;
+      connected_.store(false);
+      Emit(cb_, PDR_ERROR, reason);
+    }
+    return false;
+  }
+
+  void SetLocal() {
+    // In this revision the modern observer runs before MaybeStartGathering.
+    // Thus a local candidate can never precede its SDP on the reliable stream.
+    pc_->SetLocalDescription(webrtc::make_ref_counted<LocalObserver>(
+        [weak = weak_from_this()](bool ok) {
+          auto self = weak.lock();
+          if (!self || self->ended_) return;
+          const auto* sdp = self->pc_->local_description();
+          if (!ok || !sdp ||
+              !ValidDescription(*sdp, self->sender_, self->offered_feedback_)) {
+            self->Fail("invalid_local_description");
+            return;
+          }
+          const std::string text = sdp->ToString();
+          if (text.empty() || text.size() > kMaxSdp) {
+            self->Fail("local_sdp_length");
+            return;
+          }
+          self->local_ready_ = true;
+          Emit(self->cb_, self->sender_ ? PDR_OFFER : PDR_ANSWER, text);
+        }));
+  }
+
+  void RemoteInstalled(bool ok) {
+    if (!ok) {
+      Fail("set_remote_description");
+      return;
+    }
+    remote_ready_ = true;
+    if (!sender_) {
+      const auto transceivers = pc_->GetTransceivers();
+      if (transceivers.size() != 1 ||
+          !transceivers.front()->SetDirectionWithError(Direction::kRecvOnly).ok()) {
+        Fail("receive_direction");
+        return;
+      }
+      SetLocal();
+    }
+    for (auto& candidate : pending_) {
+      if (ended_) break;
+      Add(std::move(candidate));
+    }
+    pending_.clear();
+  }
+
+  bool Candidate(const std::string& body) {
+    if (!remote_started_ || ++remote_candidates_ > kMaxCandidates ||
+        body.find_first_of("\r\n") != std::string::npos)
+      return Fail("unexpected_candidate");
+    auto candidate = webrtc::IceCandidate::Create("0", 0, body);
+    std::optional<uint8_t> remote_side;
+    if (side_) remote_side = *side_ == 0 ? 1 : 0;
+    if (!candidate || !AllowedCandidate(candidate->candidate(), remote_side) ||
+        candidate->candidate().username() != remote_ufrag_)
+      return Fail("invalid_remote_candidate");
+    if (!remote_ready_) {
+      pending_.push_back(std::move(candidate));
+    } else {
+      Add(std::move(candidate));
+    }
+    return !ended_;
+  }
+
+  void Add(std::unique_ptr<webrtc::IceCandidate> candidate) {
+    pc_->AddIceCandidate(std::move(candidate), [weak = weak_from_this()](
+                                                   webrtc::RTCError result) {
+      if (auto self = weak.lock(); self && !result.ok())
+        self->Fail("add_candidate");
+    });
+  }
+
+  void OnSignalingChange(PC::SignalingState) override {}
+  void OnDataChannel(scoped_refptr<webrtc::DataChannelInterface>) override {
+    Fail("unexpected_data_channel");
+  }
+  void OnIceGatheringChange(PC::IceGatheringState state) override {
+    if (state == PC::kIceGatheringComplete && !local_candidates_)
+      Fail("no_local_candidates");
+  }
+  void OnIceCandidate(const webrtc::IceCandidate* candidate) override {
+    if (ended_) return;
+    if (!local_ready_ || !candidate || candidate->sdp_mline_index() != 0 ||
+        ++local_candidates_ > kMaxCandidates ||
+        !AllowedCandidate(candidate->candidate(), side_)) {
+      Fail("invalid_local_candidate");
+      return;
+    }
+    const std::string text = candidate->ToString();
+    if (text.empty() || text.size() > kMaxCandidate) {
+      Fail("candidate_length");
+      return;
+    }
+    Emit(cb_, PDR_ICE, text);
+  }
+
+  void OnConnectionChange(State state) override {
+    if (ended_) return;
+    connected_.store(state == State::kConnected);
+    const auto name = PC::AsString(state);
+    Emit(cb_, PDR_STATE, std::string_view(name.data(), name.size()));
+    if (state == State::kFailed || state == State::kClosed) Fail("connection_ended");
+  }
+  void OnTrack(scoped_refptr<webrtc::RtpTransceiverInterface> transceiver) override {
+    if (ended_) return;
+    auto track = transceiver->receiver()->track();
+    if (sender_ || remote_track_ || !track ||
+        track->kind() != webrtc::MediaStreamTrackInterface::kVideoKind) {
+      Fail("unexpected_track");
+      return;
+    }
+    remote_track_ = static_cast<webrtc::VideoTrackInterface*>(track.get());
+    remote_track_->AddOrUpdateSink(sink_.get(), webrtc::VideoSinkWants{});
+  }
+
+  const PdrCallbacks cb_;
+  const bool sender_;
+  std::atomic<bool> connected_{false};
+  scoped_refptr<DesktopVideoSource> source_;
+  scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory_;
+  scoped_refptr<PC> pc_;
+  scoped_refptr<webrtc::VideoTrackInterface> remote_track_;
+  std::unique_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink_;
+  std::optional<uint8_t> side_;
+  std::shared_ptr<RelayCounters> relay_;
+  bool ended_ = false;
+  bool local_ready_ = false;
+  bool remote_started_ = false;
+  bool remote_ready_ = false;
+  bool stats_pending_ = false;
+  uint32_t offered_feedback_ = 0;
+  size_t local_candidates_ = 0;
+  size_t remote_candidates_ = 0;
+  std::string remote_ufrag_;
+  std::vector<std::unique_ptr<webrtc::IceCandidate>> pending_;
+};
+
+}  // namespace peerdesk
+
+struct PdrPeer {
+  std::unique_ptr<webrtc::Thread> network;
+  std::unique_ptr<webrtc::Thread> signaling;
+  std::shared_ptr<peerdesk::DesktopPeer> session;
+
+  ~PdrPeer() {
+    // No Rust callbacks can outlive their context. Withdraw observers and
+    // release thread-affine objects first, then drain the posted destruction
+    // of the media engine on the combined network/worker thread.
+    signaling->BlockingCall([this] {
+      session->Shutdown();
+      session.reset();
+    });
+    network->BlockingCall([] {});
+    signaling->Stop();
+    network->Stop();
+  }
+};
+
+namespace peerdesk {
+
+PdrPeer* CreatePeer(const PdrConfig& config, const PdrCallbacks& callbacks,
+                    PeerRuntime runtime) {
+  // SSL setup is process-wide in this WebRTC revision. It must not be torn
+  // down when just one of several remote desktops disconnects.
+  static const bool ssl = webrtc::InitializeSSL();
+  if (!ssl || !runtime.network || !runtime.signaling ||
+      config.abi != PDR_ABI || config.sender > 1 || !callbacks.ctx ||
+      !callbacks.event || !callbacks.encode || !callbacks.decode ||
+      !callbacks.present || !callbacks.free_sample || !callbacks.free_encoded ||
+      !callbacks.free_picture) {
+    return nullptr;
+  }
+  if (config.sender && (!config.fps || config.fps > 60 || !config.start_bps ||
+                        config.start_bps > config.max_bps ||
+                        config.max_bps >
+                            static_cast<uint32_t>(std::numeric_limits<int>::max()))) {
+    return nullptr;
+  }
+  auto peer = std::make_unique<PdrPeer>();
+  peer->session = std::make_shared<DesktopPeer>(callbacks, config.sender != 0);
+  const bool started = runtime.signaling->BlockingCall(
+      [&] { return peer->session->Start(config, runtime); });
+  peer->signaling = std::move(runtime.signaling);
+  peer->network = std::move(runtime.network);
+  return started ? peer.release() : nullptr;
+}
+
+}  // namespace peerdesk
+
+extern "C" {
+
+PdrPeer* pdr_create(const PdrConfig* config, const PdrCallbacks* callbacks) {
+  if (!config || !callbacks) return nullptr;
+  peerdesk::PeerRuntime runtime;
+  runtime.network = webrtc::Thread::CreateWithSocketServer();
+  runtime.signaling = webrtc::Thread::Create();
+  if (!runtime.network || !runtime.signaling || !runtime.network->Start() ||
+      !runtime.signaling->Start()) {
+    return nullptr;
+  }
+  runtime.factory.env = webrtc::CreateEnvironment();
+  return peerdesk::CreatePeer(*config, *callbacks, std::move(runtime));
+}
+
+int32_t pdr_signal(PdrPeer* peer, uint32_t type, const uint8_t* data, size_t len) {
+  if (!peer || !data || !len ||
+      (type != PDR_OFFER && type != PDR_ANSWER && type != PDR_ICE) ||
+      len > (type == PDR_ICE ? peerdesk::kMaxCandidate : peerdesk::kMaxSdp)) {
+    return 0;
+  }
+  // Synchronous admission bounds foreign input. WebRTC's asynchronous
+  // completion errors are separately delivered to the consumer as PDR_ERROR.
+  const std::string body(reinterpret_cast<const char*>(data), len);
+  return peer->signaling->BlockingCall([&] {
+    return peer->session->Signal(type, body);
+  }) ? 1 : 0;
+}
+
+int32_t pdr_push(PdrPeer* peer, void* sample, uint16_t width, uint16_t height) {
+  return peer && peer->session->Push(sample, width, height) ? 1 : 0;
+}
+
+void pdr_stats(PdrPeer* peer) {
+  if (peer) peer->signaling->BlockingCall([peer] { peer->session->Stats(); });
+}
+
+void pdr_close(PdrPeer* peer) {
+  delete peer;
+}
+
+}  // extern "C"

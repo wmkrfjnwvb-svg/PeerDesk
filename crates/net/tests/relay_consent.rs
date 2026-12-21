@@ -34,7 +34,7 @@ fn any() -> SocketAddr {
 /// 服务器对中继的说明（原样交给问题）。
 const NOTE: &str = "免费通道";
 
-/// 一个假信令服务器：对每个请求都回 `reply`。
+/// 一个支持仅中继的信令服务器。普通请求按原样回 `reply`。
 fn fake_server(reply: SignalMsg) -> Server {
     let id = Identity::generate().unwrap();
     let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
@@ -48,8 +48,26 @@ fn fake_server(reply: SignalMsg) -> Server {
             tokio::spawn(async move {
                 let (mut send, mut recv) = link.accept_stream().await.unwrap();
                 read_kind(&mut recv).await.unwrap();
-                while read_signal(&mut recv).await.is_ok() {
-                    write_signal(&mut send, &reply).await.unwrap();
+                while let Ok(request) = read_signal(&mut recv).await {
+                    let response = if matches!(request, SignalMsg::RelayConnect { .. }) {
+                        let SignalMsg::Peer {
+                            device,
+                            relay,
+                            note,
+                            ..
+                        } = &reply
+                        else {
+                            panic!("仅中继的模拟服务缺少设备信息");
+                        };
+                        SignalMsg::RelayPeer {
+                            device: *device,
+                            relay: *relay,
+                            note: note.clone(),
+                        }
+                    } else {
+                        reply.clone()
+                    };
+                    write_signal(&mut send, &response).await.unwrap();
                 }
             });
         }
@@ -87,6 +105,7 @@ async fn lab(nonce: [u8; 16]) -> Lab {
         session,
         side,
         ticket,
+        media: None,
     };
     let host_id = Identity::generate().unwrap();
     let host = Arc::new(Node::bind(any(), &host_id, &policy).unwrap());

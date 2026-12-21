@@ -335,6 +335,12 @@ impl EncodeTiming {
 
 /// 视频解码器。
 pub trait VideoDecoder: Send {
+    /// 最近一次 decode_picture 返回的图像对应多少次输入之前的画面。0 代表本次。
+    /// 仅在返回 Some(Picture) 后调用。未知时不要将其用于操作延迟或帧序号归因。
+    fn output_input_age(&self) -> Option<u64> {
+        self.synchronous_pixels().then_some(0)
+    }
+
     /// 输出像素确定属于本次输入的帧。异步、平台直显和无法核对归属时不得沿用旧图。
     fn synchronous_pixels(&self) -> bool {
         false
@@ -359,6 +365,16 @@ pub trait VideoDecoder: Send {
         Ok(self
             .decode(header, data)?
             .map(|s| Picture::Rgb(std::sync::Arc::new(s.clone()))))
+    }
+
+    /// 实时桌面交来一个完整的、无帧重排的访问单元。静止后未必再有输入，
+    /// 选择硬件后端时须考虑末帧能否独立交出。默认沿用普通的解码行为。
+    fn decode_realtime_picture(
+        &mut self,
+        header: &FrameHeader,
+        data: &[u8],
+    ) -> Result<Option<Picture>, Error> {
+        self.decode_picture(header, data)
     }
 
     /// 现在用的解码器（“详情”面板、日志用）。

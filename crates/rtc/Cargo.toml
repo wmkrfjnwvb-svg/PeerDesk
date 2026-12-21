@@ -1,0 +1,20 @@
+[package]
+name = "peerdesk-rtc"
+description = "线程安全的桌面视频回调与原生 WebRTC 句柄"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+peerdesk-core.workspace = true
+
+[build-dependencies]
+sha2 = "0.10"
+
+[features]
+native = []
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"

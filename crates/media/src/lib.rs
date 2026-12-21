@@ -306,6 +306,11 @@ impl std::fmt::Display for HwError {
 
 /// 硬件解码器（系统胶水实现，例如 macOS 的 VideoToolbox）。输入 Annex B 码流。
 pub trait HardwareDecoder: Send + std::fmt::Debug {
+    /// 成功出图后，按解码器返回的时间戳核对输入归属。没有依据时不猜测。
+    fn output_input_age(&self) -> Option<u64> {
+        None
+    }
+
     /// 名称（日志、详情面板用）。
     fn name(&self) -> &str;
     /// 解一帧，返回（宽, 高, `0x00RRGGBB` 像素）；还没收到关键帧时返回 `None`。
@@ -349,6 +354,11 @@ pub trait HardwareDecoder: Send + std::fmt::Debug {
 
 #[cfg(target_os = "macos")]
 impl HardwareDecoder for vt::VtDecoder {
+    fn output_input_age(&self) -> Option<u64> {
+        // VtDecoder::run 同步解码，本次回调在返回之前已完成。
+        Some(0)
+    }
+
     fn name(&self) -> &str {
         "VideoToolbox"
     }
@@ -369,6 +379,10 @@ impl HardwareDecoder for vt::VtDecoder {
 
 #[cfg(windows)]
 impl HardwareDecoder for mf::MfDecoder {
+    fn output_input_age(&self) -> Option<u64> {
+        self.output_age
+    }
+
     fn name(&self) -> &str {
         mf::MfDecoder::name(self)
     }
@@ -385,6 +399,10 @@ impl HardwareDecoder for mf::MfDecoder {
 
 #[cfg(windows)]
 impl HardwareDecoder for d3d11dec::D3d11Decoder {
+    fn output_input_age(&self) -> Option<u64> {
+        self.output_age
+    }
+
     fn name(&self) -> &str {
         d3d11dec::D3d11Decoder::name(self)
     }
@@ -499,6 +517,13 @@ impl AutoH264Decoder {
 
 #[cfg(feature = "soft")]
 impl VideoDecoder for AutoH264Decoder {
+    fn output_input_age(&self) -> Option<u64> {
+        self.hw.as_ref().map_or_else(
+            || self.soft.output_input_age(),
+            |hardware| hardware.output_input_age(),
+        )
+    }
+
     fn synchronous_pixels(&self) -> bool {
         self.hw.is_none()
     }
@@ -577,6 +602,40 @@ impl VideoDecoder for AutoH264Decoder {
                 .map(|s| Picture::Rgb(std::sync::Arc::new(s.clone()))));
         }
         self.soft.decode_picture(header, data)
+    }
+
+    fn decode_realtime_picture(
+        &mut self,
+        header: &FrameHeader,
+        data: &[u8],
+    ) -> Result<Option<Picture>, Error> {
+        let was_hardware = self.hw.is_some();
+        let mut output = self.decode_picture(header, data)?;
+        if was_hardware && self.hw.is_none() && !header.key {
+            return Err(Error::Inconsistent("解码器已变更，等待独立关键帧"));
+        }
+        // MFT 等硬件可能需要下一次输入才肯交出本次画面。RTC 稀疏桌面没有
+        // 下一帧承诺，也不能 DRAIN 后继续沿用同一条解码参考链。设备确实
+        // 蓄帧时改用能立即出图的解码器，只有 IDR 可以在新设备上直接重解。
+        if self.hw.is_some()
+            && (output.is_none() || self.output_input_age().is_some_and(|age| age != 0))
+        {
+            log::warn!(
+                "实时桌面解码：{} 需要后续输入才能出图，切换 OpenH264",
+                self.backend()
+            );
+            self.hw = None;
+            self.screen = None;
+            if !header.key {
+                return Err(Error::Inconsistent("等待可独立解码的 H.264 关键帧"));
+            }
+            output = self.soft.decode_picture(header, data)?;
+        }
+        // 完整访问单元在同步后端也无输出，通知原生接收器请求关键帧。
+        if output.is_none() {
+            return Err(Error::Inconsistent("同步解码器未交出最新画面"));
+        }
+        Ok(output)
     }
 
     fn backend(&self) -> String {
@@ -725,6 +784,16 @@ pub trait HardwareEncoder: Send + std::fmt::Debug {
         false
     }
 
+    /// 能回传输入时间戳的硬件可据此验证顺序，防止设备内部静默跳过一帧。
+    fn submitted_time(&self) -> Option<i64> {
+        None
+    }
+
+    /// 仅在提交或轮询已交出输出时读取。
+    fn output_time(&self) -> Option<i64> {
+        None
+    }
+
     /// 这个编码器的码控关掉了、由调用方逐帧给 QP（Media Foundation 的质量模式）：返回它能用的最小 QP。
     /// 用编码器自己的码控时为 `None`（默认）。
     fn qp_floor(&self) -> Option<u8> {
@@ -787,6 +856,12 @@ impl HardwareEncoder for mf::MfEncoder {
     }
     fn last_rejected(&self) -> bool {
         mf::MfEncoder::last_rejected(self)
+    }
+    fn submitted_time(&self) -> Option<i64> {
+        mf::MfEncoder::last_submitted(self)
+    }
+    fn output_time(&self) -> Option<i64> {
+        self.output_time
     }
     fn qp_floor(&self) -> Option<u8> {
         mf::MfEncoder::qp_floor(self)
@@ -1220,6 +1295,11 @@ pub struct H264Encoder {
     timing: EncodeTiming,
     /// 只记录硬件已接收的输入。异步回调按提交顺序返回，可能滞后多个任务。
     hw_sent: std::collections::VecDeque<HwSubmission>,
+    /// 原生媒体链由外部控制器分配净视频码率，编码器不得自行抬高。
+    external_rate: bool,
+    /// 硬件完成任务的序号。软件同步输出沿用当前序号。
+    hw_completed: Option<HwSubmission>,
+    submitting_change: bool,
     /// 刚取回的这一帧交的时候要的 QP（交给 `finish`）。
     hw_out_qp: Option<(qp::Kind, u8, Option<QpAdjustment>)>,
     /// 当前输入的试算。提交之后随硬件队列走，不能在异步返回时拿新任务的参数对账。
@@ -1285,6 +1365,10 @@ struct QpAdjustment {
 
 #[derive(Debug, Clone, Copy)]
 struct HwSubmission {
+    frame_id: u32,
+    device_time: Option<i64>,
+    changed: bool,
+    budget: usize,
     adjustment: Option<QpAdjustment>,
     force_key: bool,
     plan: Option<(qp::Kind, u8)>,
@@ -1373,6 +1457,9 @@ impl H264Encoder {
             resize_reason: None,
             timing: EncodeTiming::default(),
             hw_sent: std::collections::VecDeque::new(),
+            external_rate: false,
+            hw_completed: None,
+            submitting_change: false,
             hw_out_qp: None,
             qp_adjustment: None,
             hw_out_was_own_rc: false,
@@ -1441,6 +1528,24 @@ impl H264Encoder {
             .with_big_frame_us(policy.big_frame_us)
     }
 
+    /// SetRates 已经扣除了音频、纠错和传输消耗。仅用于外部独占码控的媒体链。
+    #[must_use]
+    pub const fn with_external_rate_control(mut self) -> Self {
+        self.external_rate = true;
+        self
+    }
+
+    /// 仅在本次 encode_frame 返回 Some 时读取。异步输出可能来自之前的一次调用。
+    #[must_use]
+    pub fn output_frame_id(&self) -> u32 {
+        self.hw_completed.map_or(self.frame_id, |s| s.frame_id)
+    }
+
+    /// 只列出硬件已接收且尚未完成的输入。设备被重建时自动移除旧任务。
+    pub fn outstanding_frames(&self) -> impl Iterator<Item = u32> + '_ {
+        self.hw_sent.iter().map(|s| s.frame_id)
+    }
+
     /// 指定打开硬件编码器的函数（测试用假的编码器）。
     #[must_use]
     pub fn with_hardware(mut self, open: HardwareOpener) -> Self {
@@ -1460,7 +1565,11 @@ impl H264Encoder {
 
     /// 交给硬件编码器的码率：不低于“放得下一帧”的下限（按尺寸算的，和丢过帧之后学到的，取大的）。
     fn hw_bps(&self, bps: u64, w: usize, h: usize) -> u64 {
-        bps.max(hw_floor_bps(w, h)).max(self.hw_floor)
+        if self.external_rate {
+            bps
+        } else {
+            bps.max(hw_floor_bps(w, h)).max(self.hw_floor)
+        }
     }
 
     /// 硬件出错：改用软件编码（从关键帧开始）；过一阵再试硬件，试够了次数就一直用软件。
@@ -1498,6 +1607,11 @@ impl H264Encoder {
         let sps = sps::find_sps(data)?;
         self.hw_profile_checked = true;
         let name = self.hw.as_ref().map_or("硬件编码器", |e| e.name());
+        if self.external_rate && sps.profile_idc == 66 && !sps.constraint_set(1) {
+            return Some(format!(
+                "{name} 的 Baseline 未带 constraint_set1，不能用于协商的 H.264 档次"
+            ));
+        }
         match sps::check_for_receivers(&sps) {
             sps::ProfileCheck::Fine => {
                 log::info!(
@@ -1532,12 +1646,26 @@ impl H264Encoder {
             }
         }
         let submitted = self.hw_sent.pop_front();
+        if self.external_rate {
+            let actual = self.hw.as_ref().and_then(|h| h.output_time());
+            if submitted.is_none_or(|s| s.device_time != actual) {
+                self.hardware_failed("硬件返回了无法核对来源的画面");
+                return Hw::Off;
+            }
+        }
+        if self.external_rate && data.is_empty() && submitted.is_some_and(|s| s.force_key) {
+            // 硬件明确拒绝在分配内交出 IDR。不能自行翻倍码率或无限
+            // 重试同一张首屏。保持预算，软件端从本次输入独立重建参考。
+            self.hardware_failed("当前分配码率下硬件丢弃强制关键帧");
+            return Hw::Off;
+        }
+        self.hw_completed = submitted;
         let asked = submitted.is_none_or(|s| s.force_key);
         self.hw_out_qp =
             submitted.and_then(|s| s.plan.map(|(kind, asked)| (kind, asked, s.adjustment)));
         // 同一档位已经排队的多个空帧只算一次失败。新档也实际丢帧才能再翻倍。
         self.timing.dropped = data.is_empty();
-        if let Some(s) = submitted.filter(|_| data.is_empty()) {
+        if let Some(s) = submitted.filter(|_| data.is_empty() && !self.external_rate) {
             let raised = s.base_bps.saturating_mul(2).min(self.max_bps);
             if s.base_bps >= self.hw_floor && raised > self.hw_floor {
                 log::info!(
@@ -1610,7 +1738,7 @@ impl H264Encoder {
                     }
                     // 画质由谁管（见 docs/research/H-hw-encoder-quality.md）：写明走的是哪条路
                     let boost = converge::BOOST_MAX_PERMILLE / 1000;
-                    let helped = e.own_rate_control_needs_help();
+                    let helped = !self.external_rate && e.own_rate_control_needs_help();
                     match e.qp_floor() {
                         Some(floor) => log::info!(
                             "视频编码：硬件编码器的码控关掉，由我们逐帧给 QP（和软件编码同一个控制器，最小 QP {floor}）"
@@ -1660,6 +1788,10 @@ impl H264Encoder {
                     self.force_key = force_key;
                 } else {
                     self.hw_sent.push_back(HwSubmission {
+                        frame_id: self.frame_id,
+                        device_time: self.hw.as_ref().and_then(|h| h.submitted_time()),
+                        changed: self.submitting_change,
+                        budget: self.last_budget,
                         adjustment: self.qp_adjustment.take(),
                         force_key,
                         plan,
@@ -1967,6 +2099,8 @@ impl H264Encoder {
         self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
+        self.hw_completed = None;
+        self.submitting_change = changed;
         self.last_budget = budget;
         let size = match input {
             // CPU 画面：按发送端定的比例和控制端窗口算编码尺寸（见 peerdesk_core::scale::encode_size）
@@ -1988,7 +2122,26 @@ impl H264Encoder {
                 self.key_reason = why;
             }
         }
-        if !fresh && !changed && !self.force_key {
+        // 第一帧被异步接收但还没输出时，encoded_size 仍为空。对未变的同尺寸
+        // 输入只轮询，避免每个轮询都意外再提交一次完整首帧。
+        let same_size = if self.external_rate && !self.hw_sent.is_empty() {
+            let padded = (
+                u32::from(size.0).next_multiple_of(2),
+                u32::from(size.1).next_multiple_of(2),
+            );
+            self.hw.as_ref().is_some_and(|hw| hw.size() == padded)
+        } else {
+            !fresh
+        };
+        // 外部调度只允许硬件并行处理一个大帧时间窗的任务。达到上限时先取回
+        // 已交的帧，未提交的源仍是 dirty，下一时隙直接采最新图，不在这里排队。
+        let capacity = u64::from(self.fps)
+            .saturating_mul(BIG_FRAME_US)
+            .div_ceil(1_000_000)
+            .max(2);
+        let full =
+            self.external_rate && u64::try_from(self.hw_sent.len()).unwrap_or(u64::MAX) >= capacity;
+        if same_size && (full || (!changed && !self.force_key)) {
             // 画面停下了：先等一会儿，确认真的停了再补清晰。
             self.still = self.still.saturating_add(1);
             // 硬件编码器还攒着之前交的帧：先把它们取回来
@@ -2352,6 +2505,12 @@ impl H264Encoder {
         }
         match got {
             Ok(Some((data, key))) => self.hardware_output(data, key, false),
+            Ok(None) if self.external_rate && idle => {
+                // 已经等待静止窗口并执行过 drain，仍无对应输出的设备不能
+                // 保证末帧交付。清除未决任务，交给下一拍的同源关键帧恢复。
+                self.hardware_failed("硬件排空后仍未交出末帧");
+                Hw::Off
+            }
             Ok(None) => Hw::Pending,
             Err(why) => {
                 self.hardware_failed(&why);
@@ -2370,6 +2529,13 @@ impl H264Encoder {
         fresh: bool,
         qp: Option<u8>,
     ) -> EncodedFrame {
+        let changed = if let Some(input) = self.hw_completed.filter(|_| self.external_rate) {
+            self.last_budget = input.budget;
+            self.timing.hardware = true;
+            input.changed
+        } else {
+            changed
+        };
         if key {
             // 为什么出了关键帧：要求的原因，或者第一帧 / 尺寸变了，或者编码器自己出的
             self.timing.key_reason = if !self.key_reason.is_empty() {
@@ -2658,7 +2824,7 @@ impl H264Encoder {
                     .saturating_mul(8)
                     .saturating_mul(u64::from(self.fps))
             })
-            .clamp(MIN_BPS, self.max_bps)
+            .clamp(if self.external_rate { 1 } else { MIN_BPS }, self.max_bps)
     }
 }
 
@@ -3900,6 +4066,70 @@ mod tests {
         assert_eq!(e.drain(), Ok(()));
         assert_eq!(e.encode(&[], 0, true), Ok(Some((vec![1], true))));
         assert_eq!((e.name(), e.size()), ("同步", (2, 2)));
+    }
+
+    #[test]
+    fn external_rate_does_not_emit_unconstrained_baseline() {
+        let mut encoder = H264Encoder::new(30)
+            .with_hardware(fake_baseline_no_set1)
+            .with_external_rate_control();
+        let out = encoder
+            .encode(41, &picture(320, 192), true, 50_000)
+            .unwrap()
+            .unwrap();
+        assert!(out.key);
+        assert_eq!(encoder.output_frame_id(), 41);
+        assert!(encoder.hw.is_none());
+        assert_eq!(encoder.outstanding_frames().count(), 0);
+        assert_eq!(encoder.hw_failures, 1);
+    }
+
+    #[test]
+    fn external_rate_rejects_an_unmatched_device_timestamp() {
+        let mut encoder = H264Encoder::new(30)
+            .with_hardware(fake_holds_back)
+            .with_external_rate_control();
+        let screen = picture(320, 192);
+        assert!(encoder.encode(41, &screen, true, 50_000).unwrap().is_none());
+        // 模拟必须带戳的设备返回了没有时间戳的输出。
+        encoder.hw_sent.front_mut().unwrap().device_time = Some(123);
+        assert!(
+            encoder
+                .encode(42, &screen, true, 50_000)
+                .unwrap()
+                .unwrap()
+                .key
+        );
+        assert_eq!(encoder.output_frame_id(), 42);
+        assert!(encoder.hw.is_none());
+        assert_eq!(encoder.outstanding_frames().count(), 0);
+    }
+
+    #[test]
+    fn external_rate_tracks_accepted_frames_across_idle_polls() {
+        let mut encoder = H264Encoder::new(30)
+            .with_hardware(fake_holds_back)
+            .with_external_rate_control();
+        let screen = picture(320, 192);
+        assert!(encoder.encode(41, &screen, true, 50_000).unwrap().is_none());
+        assert!(encoder
+            .encode(42, &screen, false, 50_000)
+            .unwrap()
+            .is_none());
+        assert_eq!(encoder.outstanding_frames().collect::<Vec<_>>(), [41]);
+        assert!(
+            encoder
+                .encode(43, &screen, true, 50_000)
+                .unwrap()
+                .unwrap()
+                .key
+        );
+        assert_eq!(encoder.output_frame_id(), 41);
+        assert_eq!(encoder.outstanding_frames().collect::<Vec<_>>(), [43]);
+        let drain = (44..70).find_map(|id| encoder.encode(id, &screen, false, 50_000).unwrap());
+        assert!(!drain.unwrap().key);
+        assert_eq!(encoder.output_frame_id(), 43);
+        assert_eq!(encoder.outstanding_frames().count(), 0);
     }
 
     /// 异步编码器攒一帧（像 Intel Mac）：每次取回上一帧，只有第一帧是关键帧，软件解码接得上；
@@ -5437,6 +5667,35 @@ mod tests {
         assert!(FakeNv12Dec(0).decode(b"x").is_err());
     }
 
+    #[test]
+    fn realtime_decode_never_depends_on_a_following_access_unit() {
+        let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        let frame = enc
+            .encode(1, &picture(320, 192), true, 50_000)
+            .unwrap()
+            .unwrap();
+        let (key, payload) = FrameHeader::parse(&frame.payload).unwrap();
+        let new = || AutoH264Decoder::with_hardware(Some(Box::new(FakeNv12Dec(0)))).unwrap();
+        // 完整 IDR 是静止桌面的唯一一张图，必须能当场交给显示端。
+        let mut decoder = new();
+        let shown = decoder
+            .decode_realtime_picture(&key, payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.size(), (320, 192));
+        assert_eq!(decoder.output_input_age(), Some(0));
+        assert_eq!(decoder.backend(), "软件 OpenH264");
+        // P 帧不能在没有参考图的新后端上试解。原生接收器从错误得知应发 PLI。
+        let mut decoder = new();
+        let delta = FrameHeader { key: false, ..key };
+        assert!(decoder.decode_realtime_picture(&delta, b"p").is_err());
+        assert_eq!(decoder.backend(), "软件 OpenH264");
+        assert!(decoder
+            .decode_realtime_picture(&key, payload)
+            .unwrap()
+            .is_some());
+    }
+
     /// 会分类的硬件解码器：按剧本出结果。
     #[derive(Debug)]
     struct ClassifiedDec(Vec<Result<Option<Nv12>, HwError>>);
@@ -6299,6 +6558,21 @@ mod tests {
         assert!(enc.encode(2, &screen, false, 10_000).unwrap().is_none());
         let third = enc.encode(3, &screen, false, 10_000).unwrap().unwrap();
         assert!(third.key);
+
+        // 外部码控时保持原分配，不借抬高链路码率来满足硬件的最低窗口。
+        let mut rtc = H264Encoder::new(30)
+            .with_hardware(dropping)
+            .with_external_rate_control();
+        rtc.set_pace(Pace {
+            at: Time::ZERO,
+            rate_bps: 150_000,
+            link_bps: 150_000,
+        });
+        assert!(rtc.encode(9, &screen, true, 625).unwrap().unwrap().key);
+        assert_eq!(rtc.hw_floor, 0);
+        assert_eq!(rtc.bps, 150_000);
+        assert_eq!(rtc.output_frame_id(), 9);
+        assert!(rtc.hw.is_none());
     }
 
     /// 720p 连续编码几帧：不能卡住，也不能 panic。在单独的线程里跑，10 秒没结束就判失败，

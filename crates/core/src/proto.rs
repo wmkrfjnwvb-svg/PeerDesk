@@ -271,6 +271,37 @@ impl Caps {
     /// 4:4:4 色度。
     pub const YUV444: Caps = Caps(1 << 3);
 
+    /// 独立 WebRTC H.264 视频轨。只在原生媒体构建启用 H.264 时声明，不加入 ALL。
+    /// 业务 QUIC 上的 TRANSPORT_CC 是旧协议的到达报告，与 WebRTC 传输反馈无关。
+    pub const RTC_H264: Caps = Caps(1 << 5);
+
+    /// 桌面媒体构建排除旧视频协议，保留输入、权限及业务能力。调用前尚未添加系统位。
+    #[must_use]
+    pub const fn advertise_rtc(self, enabled: bool) -> Self {
+        if !enabled {
+            return Self(self.0 & !Self::RTC_H264.0);
+        }
+        let remove = Self::TRANSPORT_CC.0
+            | Self::PROBE_ID.0
+            | Self::PROBE_TRAIN.0
+            | Self::FEC_RS.0
+            | Self::STAGE_TIMING.0
+            | Self::H264_SAME_SOURCE.0
+            | Self::RTC_H264.0;
+        let caps = Self(self.0 & !remove);
+        if caps.has(Self::H264) {
+            caps.with(Self::RTC_H264)
+        } else {
+            caps
+        }
+    }
+
+    /// 握手交集是唯一选择依据，未协商时不会在旧客户端上打开额外流。
+    #[must_use]
+    pub const fn rtc_h264(self) -> bool {
+        self.has(Self::H264.with(Self::RTC_H264))
+    }
+
     /// 软件 H.264 的同源证据帧头，含位移与静止横带。仅按握手交集启用。
     pub const H264_SAME_SOURCE: Caps = Caps(1 << 6);
 
@@ -908,6 +939,35 @@ impl Control {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rtc_requires_both_opt_ins_and_h264_and_survives_the_os_bits() {
+        let legacy = Caps::ALL;
+        let active = legacy.advertise_rtc(true);
+        assert!(!legacy.rtc_h264());
+        for bit in [
+            Caps::TRANSPORT_CC,
+            Caps::FEC_RS,
+            Caps::STAGE_TIMING,
+            Caps::PROBE_ID,
+            Caps::PROBE_TRAIN,
+            Caps::H264_SAME_SOURCE,
+        ] {
+            assert!(!active.has(bit));
+        }
+        assert!(active.has(Caps::CLIPBOARD.with(Caps::AUDIO).with(Caps::INPUT_STAMP)));
+        assert!(!Caps::RTC_H264.advertise_rtc(true).has(Caps::RTC_H264));
+        assert!(!active.advertise_rtc(false).rtc_h264());
+        assert!(!active.common(legacy).rtc_h264());
+        assert!(!legacy.common(active).rtc_h264());
+        for os in [PeerOs::Windows, PeerOs::Mac, PeerOs::Linux] {
+            let answer = active.common(active).with_os(os);
+            assert!(active.common(answer).rtc_h264());
+            assert_eq!(answer.os(), os);
+        }
+        assert!(Caps::H264.with(Caps::RTC_H264).rtc_h264());
+        assert!(!Caps::H264.with(Caps::TRANSPORT_CC).rtc_h264());
+    }
+
+    #[test]
     fn h264_same_source_requires_two_capable_endpoints() {
         let old = Caps(Caps::ALL.0 & !(1 << 6));
         assert_eq!(Caps::H264_SAME_SOURCE, Caps(1 << 6));
@@ -928,6 +988,7 @@ mod tests {
         // 新增能力位时必须加进这个列表：两个分支各自选了同一位（第 14 位）的事故不能再发生。
         let all = [
             ("H264", Caps::H264),
+            ("RTC_H264", Caps::RTC_H264),
             ("H264_SAME_SOURCE", Caps::H264_SAME_SOURCE),
             ("H265", Caps::H265),
             ("AV1", Caps::AV1),
@@ -965,7 +1026,7 @@ mod tests {
         // ALL 里的每一位都在上面的列表里，不多不少。
         assert_eq!(Caps::ALL.0 & !seen, 0, "ALL 里有没登记的位");
         assert_eq!(
-            seen & !Caps::ALL.0 & !(Caps::H265.0 | Caps::AV1.0 | Caps::YUV444.0),
+            seen & !Caps::ALL.0 & !(Caps::H265.0 | Caps::AV1.0 | Caps::YUV444.0 | Caps::RTC_H264.0),
             0,
             "列表里有不在 ALL 的位"
         );

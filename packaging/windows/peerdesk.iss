@@ -40,6 +40,12 @@ Name: "unattended"; Description: "无人值守：注册系统服务，锁屏、�
 
 [Files]
 Source: "{#SourceDir}\peerdesk.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\peerdesk_rtc.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\webrtc\WEBRTC.lock"; DestDir: "{app}\webrtc"; Flags: ignoreversion
+Source: "{#SourceDir}\webrtc\peerdesk_rtc.version"; DestDir: "{app}\webrtc"; Flags: ignoreversion
+Source: "{#SourceDir}\webrtc\WEBRTC_LICENSE"; DestDir: "{app}\webrtc"; Flags: ignoreversion
+Source: "{#SourceDir}\webrtc\WEBRTC_PATENTS"; DestDir: "{app}\webrtc"; Flags: ignoreversion
+Source: "{#SourceDir}\webrtc\WEBRTC_THIRD_PARTY_NOTICES"; DestDir: "{app}\webrtc"; Flags: ignoreversion
 Source: "{#SourceDir}\测试说明.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
 [Icons]

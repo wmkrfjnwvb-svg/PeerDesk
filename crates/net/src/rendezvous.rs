@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use peerdesk_core::paths::{Candidate, Limits, PathKind, NAT_PENALTY_US};
 use peerdesk_core::relay::{parse_notice, unwrap, wrap, SessionId, RELAY_HEADER};
+pub use peerdesk_core::signal::RelayTarget as Lookup;
 use peerdesk_core::signal::{
     format_code, observe_packet, Nat, PunchInfo, PunchPlan, RelayGrant, SignalMsg,
 };
@@ -95,6 +96,26 @@ pub enum Path {
     Direct,
     /// 经中继转发。
     Relay,
+}
+
+/// 媒体必须服从已经建立的 QUIC 路径。中继缺少独立媒体票据时拒绝开启画面。
+#[cfg(any(feature = "webrtc", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaRoute {
+    Direct,
+    Relay(RelayGrant),
+    RelayUnavailable,
+}
+
+/// 只在会话认证和画面授权完成后交给媒体层，不按回环地址猜测路由。
+#[cfg(any(feature = "webrtc", test))]
+pub(crate) fn media_route(link: &Link) -> MediaRoute {
+    match link.relay {
+        None => MediaRoute::Direct,
+        Some(grant) => grant
+            .media_grant()
+            .map_or(MediaRoute::RelayUnavailable, MediaRoute::Relay),
+    }
 }
 
 /// 允许走哪些路。
@@ -185,7 +206,11 @@ async fn hear(answer: oneshot::Receiver<RelayAnswer>, wait: Duration) -> Option<
 }
 
 /// 问用户要不要用中继；同意时 `Ok`，拒绝、不答时是 [`NetError::RelayDeclined`]（原因写清楚）。
-async fn ask_user(ask: &AskRelay, question: RelayQuestion, wait: Duration) -> Result<(), NetError> {
+pub(crate) async fn ask_user(
+    ask: &AskRelay,
+    question: RelayQuestion,
+    wait: Duration,
+) -> Result<(), NetError> {
     let direct = question.direct_error.clone();
     crate::note!(info, "直连不通（{direct}），问用户要不要用中继");
     match hear((ask.0)(question), wait).await {
@@ -250,18 +275,58 @@ pub struct Shim {
 }
 
 impl Shim {
-    /// 启动。`endpoint` 是本机 QUIC 端点的地址：被控端要给（中继来的包交给它），
-    /// 控制端传 `None`（由第一个从本机发来的包确定）。
+    /// 本机 QUIC 到转发器和转发器到中继分别使用独立套接字。
+    /// 生产拨号两端均提供 endpoint。没有端点时只学习首个回环来源。
     pub async fn start(grant: RelayGrant, endpoint: Option<SocketAddr>) -> Result<Self, NetError> {
+        Self::start_bound(grant, endpoint, None).await
+    }
+
+    async fn start_bound(
+        grant: RelayGrant,
+        endpoint: Option<SocketAddr>,
+        bind: Option<(&Node, Fingerprint)>,
+    ) -> Result<Self, NetError> {
         let io = |e: std::io::Error| NetError::Io(format!("启动中继转发失败：{e}"));
+        let grant = RelayGrant {
+            addr: crate::sidechannel::canonical(grant.addr),
+            ..grant
+        };
+        if grant.side > 1
+            || grant.addr.port() == 0
+            || grant.addr.ip().is_unspecified()
+            || grant.addr.ip().is_multicast()
+            || matches!(grant.addr.ip(), std::net::IpAddr::V4(v4) if v4.is_broadcast())
+        {
+            return Err(NetError::Protocol("中继端点或方向无效"));
+        }
         let v6 = grant.addr.is_ipv6();
-        let socket = UdpSocket::bind((local_ip(v6, false), 0))
+        let relay = UdpSocket::bind((local_ip(v6, false), 0))
             .await
             .map_err(io)?;
-        let port = socket.local_addr().map_err(io)?.port();
-        let local = SocketAddr::new(local_ip(v6, true), port);
+        // 真实来源必须可确定。显式单网卡绑定也不能依赖系统为通配 socket 选出的 IP。
+        let endpoint = endpoint.map(|mut addr| {
+            if addr.ip().is_unspecified() {
+                addr.set_ip(local_ip(addr.is_ipv6() && v6, true));
+            }
+            crate::sidechannel::canonical(addr)
+        });
+        let ip = endpoint.map_or_else(|| local_ip(v6, true), |to| to.ip());
+        let internal = UdpSocket::bind((ip, 0)).await.map_err(io)?;
+        let local = internal.local_addr().map_err(io)?;
+        let lease = match (bind, endpoint) {
+            (Some((node, peer)), Some(_)) => Some(node.register_relay(local, peer, grant)?),
+            (Some(_), None) => return Err(NetError::Protocol("中继登记缺少本地端点")),
+            (None, _) => None,
+        };
         let notice = Arc::new(std::sync::Mutex::new(None));
-        let task = tokio::spawn(run_shim(socket, grant, endpoint, Arc::clone(&notice)));
+        let task = tokio::spawn(run_shim(
+            relay,
+            internal,
+            grant,
+            endpoint,
+            Arc::clone(&notice),
+            lease,
+        ));
         Ok(Self {
             local,
             task,
@@ -292,61 +357,68 @@ impl Drop for Shim {
 }
 
 async fn run_shim(
-    socket: UdpSocket,
+    relay: UdpSocket,
+    internal: UdpSocket,
     grant: RelayGrant,
     mut endpoint: Option<SocketAddr>,
     notice: Arc<std::sync::Mutex<Option<(u8, u32)>>>,
+    _lease: Option<crate::node::RelayLease>,
 ) {
     // 登记和保活的包里带着票据：中继凭它开通道（只认集群签发的票据）。
     let hello = wrap(&grant.session, grant.side, &grant.ticket);
     let mut keepalive = tokio::time::interval(SHIM_KEEPALIVE);
-    let mut buf = vec![0u8; 2048];
+    let mut outer = vec![0u8; 2048];
+    let mut inner = vec![0u8; 2048];
     loop {
         tokio::select! {
-            // 带票据的包只用来开通道、让中继记住本端的地址，中继不转发。
-            _ = keepalive.tick() => { let _ = socket.send_to(&hello, grant.addr).await; }
-            received = socket.recv_from(&mut buf) => {
+            // 允许备用中继暂时不可达，直连仍可独立探测。只取精确匹配的源地址。
+            _ = keepalive.tick() => { let _ = relay.send_to(&hello, grant.addr).await; }
+            received = relay.recv_from(&mut outer) => {
                 let Ok((len, from)) = received else { continue };
-                let packet = buf.get(..len).unwrap_or_default();
-                if from == grant.addr {
-                    // 中继来的：只接受本会话、对方方向的包。
-                    let Some((session, side, payload)) = unwrap(packet) else { continue };
-                    if session != grant.session || side == grant.side || payload.is_empty() {
-                        continue;
-                    }
-                    if let Some(n) = parse_notice(payload) {
-                        crate::note!(warn, "中继通知：类别 {}，建议 {} 秒后重试", n.0, n.1);
-                        *notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(n);
-                        continue;
-                    }
-                    if let Some(to) = endpoint {
-                        let _ = socket.send_to(payload, to).await;
-                    }
-                } else if from.ip().is_loopback() || endpoint == Some(from) {
-                    // 本机端点发来的。
-                    endpoint.get_or_insert(from);
-                    if len + RELAY_HEADER <= buf.len() {
-                        let _ = socket.send_to(&wrap(&grant.session, grant.side, packet), grant.addr).await;
-                    }
+                if from != grant.addr { continue; }
+                let packet = outer.get(..len).unwrap_or_default();
+                let Some((session, side, payload)) = unwrap(packet) else { continue };
+                if session != grant.session || side != (grant.side ^ 1) || payload.is_empty() {
+                    continue;
                 }
+                if let Some(n) = parse_notice(payload) {
+                    crate::note!(warn, "中继通知：类别 {}，建议 {} 秒后重试", n.0, n.1);
+                    *notice.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(n);
+                    continue;
+                }
+                if let Some(to) = endpoint {
+                    let _ = internal.send_to(payload, to).await;
+                }
+            }
+            received = internal.recv_from(&mut inner) => {
+                let Ok((len, from)) = received else { continue };
+                if len == 0 || len + RELAY_HEADER > inner.len()
+                    || !endpoint.map_or_else(|| from.ip().is_loopback(), |to| to == from)
+                {
+                    continue;
+                }
+                endpoint.get_or_insert(from);
+                let packet = inner.get(..len).unwrap_or_default();
+                let _ = relay.send_to(&wrap(&grant.session, grant.side, packet), grant.addr).await;
             }
         }
     }
 }
 
-/// 被控端收到的一次连接请求。
+/// 被控端收到的一次连接请求。仅中继分支不携带可用于直连的地址或暗号。
 #[derive(Debug)]
-pub struct Incoming {
-    /// 控制端的指纹。
-    pub peer: Fingerprint,
-    /// 控制端的公网地址。
-    pub addr: SocketAddr,
-    /// 控制端的候选地址。
-    pub locals: Vec<Candidate>,
-    /// 打洞方式。
-    pub punch: PunchInfo,
-    /// 备用的中继通道。
-    pub relay: Option<RelayGrant>,
+pub enum Incoming {
+    Peer {
+        peer: Fingerprint,
+        addr: SocketAddr,
+        locals: Vec<Candidate>,
+        punch: PunchInfo,
+        relay: Option<RelayGrant>,
+    },
+    RelayOnly {
+        peer: Fingerprint,
+        relay: RelayGrant,
+    },
 }
 
 /// 被控端在服务器上的登记。保持它存活，设备才算在线。
@@ -486,6 +558,7 @@ pub async fn register_with(
     else {
         return Err(NetError::Protocol("服务器没有确认登记"));
     };
+    let probe = probe_address(server, probe);
     if let Some(probe) = probe {
         observe(node, probe);
     }
@@ -502,11 +575,13 @@ pub async fn register_with(
         ),
     );
     let (tx, incoming) = mpsc::channel(8);
+    #[cfg(any(feature = "webrtc", test))]
+    let stun_peers = node.stun_peers.clone();
     let task = tokio::spawn(async move {
         // send 留在这里：流的发送端被丢弃会让服务器认为我们下线了。
         let _keep = send;
         while let Ok(msg) = read_signal(&mut recv).await {
-            if let SignalMsg::Incoming {
+            let incoming = if let SignalMsg::Incoming {
                 peer,
                 addr,
                 locals,
@@ -514,16 +589,24 @@ pub async fn register_with(
                 relay,
             } = msg
             {
-                let incoming = Incoming {
+                #[cfg(any(feature = "webrtc", test))]
+                stun_peers.remember(peer, probe);
+                Incoming::Peer {
                     peer,
                     addr,
                     locals,
                     punch,
                     relay,
-                };
-                if tx.send(incoming).await.is_err() {
-                    break;
                 }
+            } else if let SignalMsg::RelayIncoming { peer, relay } = msg {
+                #[cfg(any(feature = "webrtc", test))]
+                stun_peers.remember(peer, None);
+                Incoming::RelayOnly { peer, relay }
+            } else {
+                continue;
+            };
+            if tx.send(incoming).await.is_err() {
+                break;
             }
         }
     });
@@ -533,6 +616,17 @@ pub async fn register_with(
         incoming,
         _link: link,
         task,
+    })
+}
+
+/// 只允许本机已选的信令节点提供其 UDP 探测端口，绝不从对端候选或媒体描述取地址。
+fn probe_address(server: &Server, probe: Option<SocketAddr>) -> Option<SocketAddr> {
+    probe.map(crate::sidechannel::canonical).filter(|addr| {
+        addr.ip() == server.addr.ip().to_canonical()
+            && addr.port() != 0
+            && !addr.ip().is_unspecified()
+            && !addr.ip().is_multicast()
+            && !matches!(addr.ip(), std::net::IpAddr::V4(v4) if v4.is_broadcast())
     })
 }
 
@@ -580,13 +674,20 @@ fn plan_reason(me: Nat, peer: Nat) -> &'static str {
     }
 }
 
-/// 被控端看到的一条连进来的连接走的是哪种路径（写日志用）：回环地址是本机的中继转发器，
-/// 全局 IPv6 是 IPv6 直连，私网 IPv4 和 IPv6 唯一本地地址是局域网，其余是公网直连（打洞）。
+/// 被控端日志与媒体层使用同一条连接的中继登记。普通回环连接仍然是本机直连。
 #[must_use]
-pub fn inbound_route(addr: SocketAddr) -> PathKind {
+pub fn inbound_link_route(link: &Link) -> PathKind {
+    if link.relay.is_some() {
+        PathKind::Relay
+    } else {
+        direct_route(link.remote_addr())
+    }
+}
+
+fn direct_route(addr: SocketAddr) -> PathKind {
     let ip = addr.ip().to_canonical();
     if ip.is_loopback() {
-        return PathKind::Relay;
+        return PathKind::Lan;
     }
     match ip {
         // 私网（RFC 1918）、运营商级 NAT（100.64.0.0/10）、链路本地
@@ -608,40 +709,48 @@ pub fn inbound_route(addr: SocketAddr) -> PathKind {
 /// 本端是难打洞的一端时，在后台开很多端口找通路，找到后主动连接控制端，这条连接和普通接受到的
 /// 连接一样从 [`Node::accept`] 出来。
 pub async fn answer(node: &Arc<Node>, incoming: &Incoming) -> Result<Option<Shim>, NetError> {
-    let shim = match incoming.relay {
+    let (peer, grant) = match incoming {
+        Incoming::RelayOnly { peer, relay } => (*peer, Some(*relay)),
+        Incoming::Peer { peer, relay, .. } => (*peer, *relay),
+    };
+    let shim = match grant {
         Some(grant) => {
-            let mut endpoint = node.local_addr()?;
-            if endpoint.ip().is_unspecified() {
-                // 转发器和中继是同一地址族。双栈的 IPv6 端点也收 IPv4，所以中继是 IPv4 时
-                // 用 IPv4 回环地址把包交给它。
-                endpoint.set_ip(local_ip(endpoint.is_ipv6() && grant.addr.is_ipv6(), true));
-            }
-            Some(Shim::start(grant, Some(endpoint)).await?)
+            Some(Shim::start_bound(grant, Some(node.local_addr()?), Some((node, peer))).await?)
         }
         None => None,
     };
-    let plan = incoming.punch.plan();
+    let Incoming::Peer {
+        addr,
+        locals,
+        punch,
+        ..
+    } = incoming
+    else {
+        // 仅中继不注册打洞暗号，也不会启动任何后台直连或多端口尝试。
+        return Ok(shim);
+    };
+    let plan = punch.plan();
     crate::note!(
         info,
         "被控：{} 要连本机，打洞方式 {plan:?}（本机 NAT {:?}，对方 {:?}，{}）；对方候选：{}（{}）；中继{}",
-        incoming.addr,
-        incoming.punch.me,
-        incoming.punch.peer,
-        plan_reason(incoming.punch.me, incoming.punch.peer),
-        list_candidates(&incoming.locals),
-        v6_note("对方", &incoming.locals),
-        if incoming.relay.is_some() { "已分配" } else { "没有" },
+        addr,
+        punch.me,
+        punch.peer,
+        plan_reason(punch.me, punch.peer),
+        list_candidates(locals),
+        v6_note("对方", locals),
+        if grant.is_some() { "已分配" } else { "没有" },
     );
     // 两端同时互相探测：向控制端的每个候选地址不停发 ping，让本机的 NAT 为它开门；
     // 控制端发来的 ping 由端口自动回 pong，控制端据此测每条路径并选路。
-    let nonce = incoming.punch.nonce;
+    let nonce = punch.nonce;
     let sub = node.subscribe(nonce);
-    let mut remotes = incoming.locals.clone();
+    let mut remotes = locals.clone();
     remotes.push(Candidate {
-        addr: incoming.addr,
+        addr: *addr,
         kind: PathKind::Public,
     });
-    let (pinger, peer) = (Arc::clone(node), incoming.peer);
+    let pinger = Arc::clone(node);
     let (tx, rx) = oneshot::channel();
     let early = shim
         .as_ref()
@@ -653,7 +762,7 @@ pub async fn answer(node: &Arc<Node>, incoming: &Incoming) -> Result<Option<Shim
     });
     // 本端难且双方都确认支持并行，才提前开端口。否则照旧等快路径，
     // 期间控制端已经连上来的话就不必了。
-    let (node, addr) = (Arc::clone(node), incoming.addr);
+    let (node, addr) = (Arc::clone(node), *addr);
     match plan {
         PunchPlan::Skip => {}
         // 普通打洞没通（例如本端路由器把外网先到的包记了一笔，给本机换了端口，对控制端来说
@@ -683,17 +792,7 @@ pub async fn answer(node: &Arc<Node>, incoming: &Incoming) -> Result<Option<Shim
     Ok(shim)
 }
 
-/// 要连哪台设备。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lookup {
-    /// 按指纹。
-    Device(Fingerprint),
-    /// 按服务器分配的设备码。
-    Code(u32),
-}
-
 /// 一条已经连到目标设备的连接。
-#[derive(Debug)]
 pub struct Dialed {
     /// 连接。
     pub link: Link,
@@ -723,11 +822,25 @@ pub struct Dialed {
     pub shim: Option<Shim>,
 }
 
+impl std::fmt::Debug for Dialed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dialed")
+            .field("path", &self.path)
+            .field("route", &self.route)
+            .field("rtts", &self.rtts)
+            .field("plan", &self.plan)
+            .field("timing", &self.timing)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 等目标设备从它撞上的端口连过来（对方是难打洞的一端时）。连过来的不是它就断开，继续等。
 async fn accept_from(node: &Node, device: &Fingerprint) -> Result<Link, NetError> {
     while let Some(next) = node.accept().await {
         match next {
-            Ok(link) if link.peer_fingerprint() == device => return Ok(link),
+            Ok(link) if link.peer_fingerprint() == device && link.relay.is_none() => {
+                return Ok(link)
+            }
             // 别的设备连过来、握手失败：都不是要等的那条，继续等。
             Ok(other) => other.close("unexpected peer"),
             Err(_) => {}
@@ -861,6 +974,75 @@ fn without_relay(
     }
 }
 
+/// 仅中继拨号不收集候选，也不发起打洞或探测。
+async fn dial_private(
+    node: &Node,
+    signal: Link,
+    mut timing: DialTiming,
+    lookup: Lookup,
+    account: &str,
+) -> Result<Dialed, NetError> {
+    let asked = Instant::now();
+    let (mut send, mut recv) = signal.open_stream().await?;
+    write_kind(&mut send, StreamKind::Signal).await?;
+    let request = SignalMsg::RelayConnect {
+        target: lookup,
+        account: account.to_owned(),
+    };
+    write_signal(&mut send, &request).await?;
+    let reply = read_signal(&mut recv).await?;
+    signal.close("done");
+    timing.lookup = asked.elapsed();
+    if reply == SignalMsg::NotFound {
+        return Err(NetError::Connect(match lookup {
+            Lookup::Device(_) => "设备不在线".into(),
+            Lookup::Code(code) => format!("设备码 {} 不存在或设备不在线", format_code(code)),
+        }));
+    }
+    let SignalMsg::RelayPeer {
+        device,
+        relay,
+        note,
+    } = reply
+    else {
+        return Err(NetError::Protocol("仅中继模式不接受普通寻址或打洞请求"));
+    };
+    if matches!(lookup, Lookup::Device(expected) if expected != device) {
+        return Err(NetError::Protocol("服务器给的设备不是要连的那台"));
+    }
+    let Some(grant) = relay else {
+        return Err(NetError::Connect(if note.is_empty() {
+            "服务器没有提供中继".into()
+        } else {
+            note
+        }));
+    };
+    let tried = Instant::now();
+    let shim = Shim::start(grant, Some(node.local_addr()?)).await?;
+    let mut link = node.connect(shim.local_addr(), Some(&device)).await?;
+    link.relay = Some(grant);
+    timing.relay = tried.elapsed();
+    let relay_us = Some(u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX));
+    Ok(Dialed {
+        link,
+        path: Path::Relay,
+        route: PathKind::Relay,
+        rtt_us: relay_us,
+        rtts: Rtts {
+            direct_us: None,
+            relay_us,
+        },
+        report: "已按仅中继策略连接，未交换直连地址".to_owned(),
+        relay_note: note,
+        device,
+        plan: PunchPlan::Skip,
+        timing,
+        direct_error: Some("要求只走中继".to_owned()),
+        relay_session: Some(grant.session),
+        shim: Some(shim),
+    })
+}
+
 /// 在已经连上的信令连接上完成一次连接。
 #[allow(clippy::too_many_lines)]
 async fn dial_on(
@@ -876,6 +1058,9 @@ async fn dial_on(
         account,
         consent,
     } = wants;
+    if policy == PathPolicy::RelayOnly {
+        return dial_private(node, signal, timing, *lookup, account).await;
+    }
     let (mut send, mut recv) = signal.open_stream().await?;
     write_kind(&mut send, StreamKind::Signal).await?;
     let mine = crate::candidates::local_candidates(
@@ -899,12 +1084,20 @@ async fn dial_on(
     let asked = Instant::now();
     write_signal(&mut send, &ask).await?;
     let mut reply = read_signal(&mut recv).await?;
-    if let SignalMsg::Probe { relay } = reply {
-        // 服务器要先判断本端的 NAT 类型：探测一下，再问一次。
-        observe(node, relay);
+    let stun = if let SignalMsg::Probe { relay } = reply {
+        // 即使探测不可用也完成第二次寻址。绝不向未选择的地址发送带设备指纹的探测。
+        let probe = probe_address(server, Some(relay));
+        if let Some(probe) = probe {
+            observe(node, probe);
+        }
         write_signal(&mut send, &ask).await?;
         reply = read_signal(&mut recv).await?;
-    }
+        probe
+    } else {
+        None
+    };
+    #[cfg(not(any(feature = "webrtc", test)))]
+    let _ = stun;
     let (device, addr, locals, you, punch_info, relay, relay_note) = match reply {
         SignalMsg::Peer {
             device,
@@ -922,6 +1115,9 @@ async fn dial_on(
             }));
         }
         SignalMsg::Register { .. }
+        | SignalMsg::RelayConnect { .. }
+        | SignalMsg::RelayPeer { .. }
+        | SignalMsg::RelayIncoming { .. }
         | SignalMsg::Probe { .. }
         | SignalMsg::Check
         | SignalMsg::Nodes
@@ -988,7 +1184,7 @@ async fn dial_on(
         (PathPolicy::DirectOnly, _) | (_, None) => None,
         (PathPolicy::Auto, Some(_)) if deny => None,
         (PathPolicy::Auto | PathPolicy::RelayOnly | PathPolicy::RelayFirst, Some(grant)) => {
-            Some(Shim::start(grant, None).await?)
+            Some(Shim::start(grant, Some(node.local_addr()?)).await?)
         }
     };
     if let Some(shim) = &shim {
@@ -1054,6 +1250,8 @@ async fn dial_on(
         timing.direct = tried.elapsed();
         match link {
             Ok(link) => {
+                #[cfg(any(feature = "webrtc", test))]
+                let link = link.with_stun(stun);
                 return Ok(Dialed {
                     link,
                     path: Path::Direct,
@@ -1098,6 +1296,8 @@ async fn dial_on(
                     timing.direct,
                     link.rtt().as_secs_f64() * 1000.0
                 );
+                #[cfg(any(feature = "webrtc", test))]
+                let link = link.with_stun(stun);
                 return Ok(Dialed {
                     link,
                     path: Path::Direct,
@@ -1147,7 +1347,8 @@ async fn dial_on(
         ask_user(asker, question, RELAY_ASK_WAIT).await?;
     }
     let tried = Instant::now();
-    let link = node.connect(shim.local_addr(), Some(target)).await?;
+    let mut link = node.connect(shim.local_addr(), Some(target)).await?;
+    link.relay = Some(grant);
     timing.relay = tried.elapsed();
     crate::note!(
         info,
@@ -1249,8 +1450,155 @@ async fn birthday(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
+
+    #[tokio::test]
+    async fn media_uses_only_the_authenticated_relay_and_a_separate_grant() {
+        use crate::service::{RelayService, SignalService};
+        use crate::Identity;
+        use peerdesk_core::crypto::Policy;
+        use peerdesk_core::relay::Ticket;
+
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let bind = || {
+            Arc::new(
+                Node::bind(any, &Identity::generate().unwrap(), &Policy::recommended()).unwrap(),
+            )
+        };
+        let (signaler, host, ctrl) = (bind(), bind(), bind());
+        let relay = Arc::new(RelayService::start(any, None).await.unwrap());
+        let server = Server {
+            addr: signaler.local_addr().unwrap(),
+            pin: Some(*signaler.fingerprint()),
+        };
+        let _signal = SignalService::start(signaler, Some(Arc::clone(&relay)));
+        let mut registration = register(&host, &server).await.unwrap();
+        let lookup = Lookup::Code(registration.code);
+        let mut previous = None;
+        for _ in 0..2 {
+            let accepted = async {
+                let request = registration.incoming.recv().await.unwrap();
+                assert!(matches!(request, Incoming::RelayOnly { .. }));
+                let shim = answer(&host, &request).await.unwrap().unwrap();
+                (host.accept().await.unwrap().unwrap(), shim)
+            };
+            let ((host_link, _shim), dialed) =
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    tokio::join!(
+                        accepted,
+                        dial(&ctrl, &server, &lookup, PathPolicy::RelayOnly)
+                    )
+                })
+                .await
+                .unwrap();
+            let dialed = dialed.unwrap();
+            let (MediaRoute::Relay(tx), MediaRoute::Relay(rx)) =
+                (media_route(&host_link), media_route(&dialed.link))
+            else {
+                panic!("两端必须拿到同一条媒体通道");
+            };
+            assert!(host_link.stun_server().is_none());
+            assert!(dialed.link.stun_server().is_none());
+            assert_eq!(inbound_link_route(&host_link), PathKind::Relay);
+            let control = dialed.link.relay.unwrap();
+            assert_eq!((tx.side, rx.side), (1, 0));
+            assert_eq!(tx.session, rx.session);
+            assert_ne!(Some(tx.session), previous);
+            previous = Some(tx.session);
+            assert_ne!(tx.session, control.session);
+            assert_eq!(tx.addr, control.addr);
+            let first = Ticket::open(relay.key(), &control.ticket, 0).unwrap();
+            let second = Ticket::open(relay.key(), &tx.ticket, 0).unwrap();
+            assert_eq!(first.account, second.account);
+            assert_eq!(first.subject, second.subject);
+            assert_eq!(first.vip, second.vip);
+            assert!(second.expires_ms >= first.expires_ms);
+            assert!(
+                relay.usage(&tx.session).is_none(),
+                "认证前不得发送媒体登记包"
+            );
+        }
+        // 同一主机的普通本机连接不能因为来自回环地址而拿到别人的中继票据。
+        host.stun_peers
+            .remember(*ctrl.fingerprint(), Some(relay.addr()));
+        let direct = ctrl
+            .connect(host.local_addr().unwrap(), Some(host.fingerprint()))
+            .await
+            .unwrap();
+        let mut inbound = host.accept().await.unwrap().unwrap();
+        assert_eq!(media_route(&inbound), MediaRoute::Direct);
+        assert_eq!(inbound_link_route(&inbound), PathKind::Lan);
+        assert_eq!(media_route(&direct), MediaRoute::Direct);
+        assert_eq!(inbound.stun_server(), Some(relay.addr()));
+        assert!(direct.stun_server().is_none());
+        inbound.relay = Some(RelayGrant {
+            addr: relay.addr(),
+            session: [1; 16],
+            ticket: [2; 65],
+            side: 1,
+            media: None,
+        });
+        assert_eq!(media_route(&inbound), MediaRoute::RelayUnavailable);
+        assert!(inbound.stun_server().is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_registration_rejects_an_unexpected_quic_identity() {
+        use crate::Identity;
+        use peerdesk_core::crypto::Policy;
+
+        let bind = || {
+            let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+            Node::bind(addr, &Identity::generate().unwrap(), &Policy::recommended()).unwrap()
+        };
+        let (host, ctrl) = (bind(), bind());
+        let grant = RelayGrant {
+            addr: ([127, 0, 0, 1], 3478).into(),
+            session: [1; 16],
+            ticket: [2; 65],
+            side: 1,
+            media: None,
+        };
+        let source = ctrl.local_addr().unwrap();
+        let lease = host.register_relay(source, [42; 32], grant).unwrap();
+        assert!(host
+            .register_relay(source, *ctrl.fingerprint(), grant)
+            .is_err());
+        let (_, accepted) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(
+                ctrl.connect(host.local_addr().unwrap(), Some(host.fingerprint())),
+                host.accept()
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(accepted, Some(Err(NetError::Protocol(_)))));
+        drop(lease);
+        assert!(host
+            .register_relay(source, *ctrl.fingerprint(), grant)
+            .is_ok());
+    }
+
+    #[test]
+    fn stun_is_restricted_to_the_locally_selected_server() {
+        let server = Server {
+            addr: ([192, 0, 2, 1], 4433).into(),
+            pin: None,
+        };
+        let valid = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let mapped = "[::ffff:192.0.2.1]:3478".parse().unwrap();
+        assert_eq!(probe_address(&server, Some(mapped)), Some(valid));
+        assert_eq!(probe_address(&server, None), None);
+        assert_eq!(
+            probe_address(&server, Some(([192, 0, 2, 2], 3478).into())),
+            None
+        );
+        assert_eq!(
+            probe_address(&server, Some(([192, 0, 2, 1], 0).into())),
+            None
+        );
+    }
 
     #[test]
     fn ipv6_preference_defaults_on() {
@@ -1364,12 +1712,12 @@ mod tests {
         assert!(plan_reason(Nat::Hard, Nat::Unknown).contains("本端开很多端口"));
         assert!(plan_reason(Nat::Easy, Nat::Hard).contains("本端撒包"));
         assert!(plan_reason(Nat::Unknown, Nat::Easy).contains("普通打洞"));
-        let route = |a: &str| inbound_route(a.parse().unwrap());
-        assert_eq!(route("127.0.0.1:5000"), PathKind::Relay);
-        assert_eq!(route("[::1]:5000"), PathKind::Relay);
+        let route = |a: &str| direct_route(a.parse().unwrap());
+        assert_eq!(route("127.0.0.1:5000"), PathKind::Lan);
+        assert_eq!(route("[::1]:5000"), PathKind::Lan);
         assert_eq!(
             route("[::ffff:127.0.0.1]:5000"),
-            PathKind::Relay,
+            PathKind::Lan,
             "双栈端口看到的 IPv4"
         );
         assert_eq!(route("192.168.1.9:5000"), PathKind::Lan);
@@ -1403,12 +1751,14 @@ mod tests {
             session: [3; 16],
             side: 0,
             ticket: [5; peerdesk_core::relay::TICKET_LEN],
+            media: None,
         };
         let shim = Shim::start(grant, None).await.unwrap();
         let mut buf = [0u8; 4096];
         // 第一个包是登记用的，带着票据
         let (len, shim_addr) = relay.recv_from(&mut buf).await.unwrap();
         assert_eq!(len, RELAY_HEADER + peerdesk_core::relay::TICKET_LEN);
+        assert_ne!(shim_addr, shim.local_addr());
         assert_eq!(
             &buf[RELAY_HEADER..len],
             &[5; peerdesk_core::relay::TICKET_LEN]
@@ -1443,6 +1793,22 @@ mod tests {
         endpoint.send_to(b"hello", shim.local_addr()).await.unwrap();
         let (len, _) = relay.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..len], wrap(&[3; 16], 0, b"hello").as_slice());
+        // 陌生本地端口既不能接管内部端点，也不能向外部端口伪装成中继。
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        other
+            .send_to(b"injection", shim.local_addr())
+            .await
+            .unwrap();
+        other
+            .send_to(&wrap(&[3; 16], 1, b"fake"), shim_addr)
+            .await
+            .unwrap();
+        endpoint
+            .send_to(b"still mine", shim.local_addr())
+            .await
+            .unwrap();
+        let (len, _) = relay.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], wrap(&[3; 16], 0, b"still mine").as_slice());
         // 现在中继来的包能交到端点；别的会话、自己方向、空载荷的都不交
         relay
             .send_to(&wrap(&[9; 16], 1, b"other"), shim_addr)

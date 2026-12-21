@@ -1,6 +1,6 @@
 # PeerDesk 桌面实时媒体重构计划
 
-从 `refactor/office30-control` 的 `a96e048cc40df116fff6169a3b83eb5e5d4b522c` 分出 `refactor/webrtc-desktop`。画质参照 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。原生 [WebRTC 917de3a](https://webrtc.googlesource.com/src/+/917de3aeca54792bbc0be23c62380c5c7696cf4f/) 固定版本，依赖跟随该提交的 DEPS。范围见[网络模块矩阵](network-matrix.tsv)，每行的“参考”保留对照理由，“协商”须以协议和实包证明启用。目录存在本身不能作为验收证据。
+从 `refactor/office30-control` 的 `a96e048cc40df116fff6169a3b83eb5e5d4b522c` 分出 `refactor/webrtc-desktop`。画质参照 `v1-codex` 的 `98a4470c342ea6c07c428c08ea153a5b886dea65`。原生 WebRTC 使用三平台共同的 Chrome Stable [锁定版本](../../crates/rtc/WEBRTC.lock)，依赖跟随该提交的 DEPS。[升级与部署](UPGRADE.md)覆盖版本核对和替换步骤。范围见[网络模块矩阵](network-matrix.tsv)，每行的“参考”保留对照理由，“协商”须以协议和实包证明启用。目录存在本身不能作为验收证据。
 
 ## 决策与顺序
 

@@ -76,7 +76,6 @@ pub struct Viewer {
     input: InputState,
     overlay: bool,
     fps: FpsMeter,
-    frames_seen: u64,
     started: Instant,
     /// 通知弹框里展开了升级说明。
     show_upgrade: bool,
@@ -310,7 +309,6 @@ impl Viewer {
             // 截图用：PEERDESK_GUI_DETAILS=1 一打开就显示详情面板
             overlay: std::env::var_os("PEERDESK_GUI_DETAILS").is_some(),
             fps: FpsMeter::default(),
-            frames_seen: 0,
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
@@ -772,13 +770,7 @@ impl Viewer {
         let latest = if self.phase.is_ended() {
             None
         } else {
-            match self.handle.frames().display(Instant::now()) {
-                Ok(frame) => frame,
-                Err(wait) => {
-                    ctx.request_repaint_after(wait);
-                    None
-                }
-            }
+            self.handle.frames().display(Instant::now())
         };
         let new_frame = latest.is_some();
         // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。
@@ -830,10 +822,8 @@ impl Viewer {
             log::info!("{line}");
         }
         let now = self.started.elapsed();
-        let frames = self.handle.frames().frames();
-        self.fps
-            .record(now, frames.saturating_sub(self.frames_seen));
-        self.frames_seen = frames;
+        // 同一次重绘前排队的图像最多取走一幅，不能把已经被覆盖的帧计入窗口 FPS。
+        self.fps.record(now, u64::from(new_frame));
 
         let p = Palette::of(ctx);
         let mut picture = None;

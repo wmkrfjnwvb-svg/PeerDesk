@@ -61,6 +61,8 @@ pub mod punch;
 pub mod reason;
 pub mod recorder;
 pub mod rendezvous;
+#[cfg(feature = "webrtc")]
+mod rtc;
 pub mod safety;
 pub mod service;
 pub mod side;

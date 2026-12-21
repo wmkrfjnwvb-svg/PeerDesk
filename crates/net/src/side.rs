@@ -39,9 +39,17 @@ pub trait PathClock: Send + Sync {
     fn now(&self) -> Time;
     /// 当前往返（微秒，含排队）。
     fn rtt_us(&self) -> u64;
+    #[cfg(feature = "webrtc")]
+    fn peer(&self) -> Option<crate::Fingerprint> {
+        None
+    }
 }
 
 impl PathClock for Link {
+    #[cfg(feature = "webrtc")]
+    fn peer(&self) -> Option<crate::Fingerprint> {
+        Some(*self.peer_fingerprint())
+    }
     fn now(&self) -> Time {
         Link::now(self)
     }
@@ -82,6 +90,12 @@ impl SideGate {
     pub async fn grant(&mut self, want: usize) -> usize {
         if want == 0 {
             return 0;
+        }
+        #[cfg(feature = "webrtc")]
+        if let Some(peer) = self.path.peer().filter(crate::rtc::bulk::active) {
+            let size = want.min(crate::rtc::bulk::CHUNK);
+            crate::rtc::bulk::acquire(&peer, u32::try_from(size).unwrap_or(u32::MAX)).await;
+            return size;
         }
         loop {
             let video = self.video.as_ref().map(|v| v.get());

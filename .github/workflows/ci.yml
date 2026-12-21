@@ -36,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # 版本由 rust-toolchain.toml 固定。
+      - uses: ./.github/actions/webrtc
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
@@ -67,6 +68,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/webrtc
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       # 一个测试程序失败也接着跑完其他的：一次运行看到所有平台问题，不用反复重跑。
@@ -90,7 +92,8 @@ jobs:
         run: |
           cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture 2>&1 \
             | grep -v -E "^(running|test |$)|Compiling|Finished|Running" | tee -a "$GITHUB_STEP_SUMMARY" || true
-      - run: cargo build --release -p peerdesk -p peerdesk-server
+      - run: cargo build --release -p peerdesk
+      - run: cargo build --release -p peerdesk-server
         if: ${{ !cancelled() }}
       - name: Smoke test the binaries
         if: ${{ !cancelled() }}
@@ -256,7 +259,7 @@ jobs:
             changed=$(git diff --name-only "$from" "$GITHUB_SHA")
             echo "改动的文件："
             echo "$changed"
-            if echo "$changed" | grep -Eq '^(crates/(core|media|net|e2e|server|platform)/|scripts/(e2e-live|nat-lab)\.sh$|Cargo\.lock$|\.github/workflows/)'; then
+            if echo "$changed" | grep -Eq '^(crates/(core|media|net|rtc|e2e|server|platform)/|scripts/(e2e-live|nat-lab)\.sh$|Cargo\.lock$|\.github/workflows/)'; then
               run=true
             else
               run=false
@@ -415,6 +418,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/webrtc
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       # 声卡（cpal）在 Linux 上要 ALSA 的开发库
@@ -435,7 +439,10 @@ jobs:
         run: |
           sudo apt-get install -y -qq nftables iproute2
           sudo modprobe sch_netem 2>/dev/null || true
-          cargo build --release -p peerdesk -p peerdesk-server
+          cargo build --release -p peerdesk
+          cargo build --release -p peerdesk-server
+          source scripts/webrtc/package.sh
+          rtc_stage_runtime "$PDR_HOST" target/release
           sudo ./scripts/nat-lab.sh target/release 3
       - name: Summary
         if: always()
@@ -495,6 +502,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/webrtc
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - name: Start a virtual X11 display
@@ -536,6 +544,9 @@ jobs:
         shell: bash
         run: |
           cargo build --release -p peerdesk
+          # Windows 服务由 SCM 启动，不能依赖当前用户的 PATH。
+          source scripts/webrtc/package.sh
+          rtc_stage_runtime "$PDR_HOST" target/release
           set +e
           ./target/release/peerdesk screen-check --out screen.bmp | tee check.txt
           code=${PIPESTATUS[0]}
@@ -595,6 +606,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/webrtc
+        with:
+          universal: 'true'
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
@@ -667,6 +681,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/webrtc
       - run: rustup show
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev nasm
       - uses: Swatinem/rust-cache@v2
@@ -761,6 +776,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/webrtc
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - run: |

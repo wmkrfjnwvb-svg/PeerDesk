@@ -743,6 +743,7 @@ pub struct MfEncoder {
     ready: std::collections::VecDeque<EncodedSample>,
     /// 上一次交给编码器的那一帧的样本时间（编码器没收时为 `None`）：测量编码延迟时拿它对输出（见 [`EncodedSample::time`]）。
     submitted: Option<i64>,
+    pub(super) output_time: Option<i64>,
     /// 交了活之后多久没动静（见 [`crate::stall`]）：超过 [`STALL`] 才算编码器卡住。
     stall: crate::stall::StallClock,
     bps: u64,
@@ -1323,6 +1324,7 @@ impl MfEncoder {
                 rejected: false,
                 ready: std::collections::VecDeque::new(),
                 submitted: None,
+                output_time: None,
                 stall: crate::stall::StallClock::new(STALL, Instant::now()),
                 bps,
                 quality,
@@ -1869,7 +1871,7 @@ impl MfEncoder {
         if self.events.is_none() {
             self.submit(picture)?;
             self.take_sync_outputs()?;
-            return Ok(self.ready.pop_front());
+            return Ok(self.take_ready());
         }
         // 从现在开始等它：之前画面静止、没人交帧的那段时间不算“没有进展”
         self.stall.asked(Instant::now());
@@ -1882,7 +1884,13 @@ impl MfEncoder {
         self.submit(picture)?;
         // 编好的帧一般马上就到：等一小会儿（低延迟），等不到下次再取
         self.pump_until(OUTPUT_WAIT, |e| !e.ready.is_empty())?;
-        Ok(self.ready.pop_front())
+        Ok(self.take_ready())
+    }
+
+    fn take_ready(&mut self) -> Option<EncodedSample> {
+        let sample = self.ready.pop_front();
+        self.output_time = sample.as_ref().and_then(|s| s.time);
+        sample
     }
 
     /// 把这一帧交给编码器（异步 MFT 要等它要输入之后再调）。显卡画面这条路失败时记下原因，编码器的状态
@@ -1948,7 +1956,7 @@ impl MfEncoder {
     /// 同 [`Self::poll`]。
     pub fn poll_sample(&mut self) -> Result<Option<EncodedSample>, String> {
         let _ = self.pump()?;
-        Ok(self.ready.pop_front())
+        Ok(self.take_ready())
     }
 
     /// 让编码器交出攒着的帧（画面停下后用；和 FFmpeg 结束时一样发 DRAIN，等 DrainComplete）。
@@ -1997,6 +2005,8 @@ pub struct MfDecoder {
     /// 每行字节数（没有 2D 缓冲区接口时用）。
     stride: usize,
     frame: i64,
+    pub(super) output_age: Option<u64>,
+    valid_time_from: i64,
     /// 测量用：读回（取画面、Lock2D、拷进内存）累计用的时间，见 [`Self::take_read_time`]。
     read_time: Duration,
     /// 显卡画面怎么读回（默认暂存纹理，`PEERDESK_MF_READBACK=lock2d` 退回旧路径）。
@@ -2136,6 +2146,8 @@ impl MfDecoder {
                 shown: (0, 0),
                 stride: 0,
                 frame: 0,
+                output_age: None,
+                valid_time_from: 0,
                 read_time: Duration::ZERO,
                 readback,
                 staging: StagingReader::new(readback),
@@ -2307,6 +2319,7 @@ impl MfDecoder {
     /// 解一帧（Annex B），交出 NV12：显卡解出的画面拷回内存一次（只拷贝，不转颜色）。
     /// 还没有画面时为 `None`。
     pub fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
+        self.output_age = None;
         let len = u32::try_from(data.len()).map_err(|_| "数据太大".to_owned())?;
         // SAFETY: 缓冲区按长度创建；Lock 的指针在 Unlock 之前有效，拷贝长度不超过缓冲区。
         let sample = unsafe {
@@ -2322,7 +2335,13 @@ impl MfDecoder {
                 .map_err(|e| err("缓冲区长度", &e))?;
             let sample = MFCreateSample().map_err(|e| err("建样本", &e))?;
             sample.AddBuffer(&buffer).map_err(|e| err("样本", &e))?;
-            let _ = sample.SetSampleTime(self.frame.saturating_mul(166_666));
+            if sample
+                .SetSampleTime(self.frame.saturating_mul(166_666))
+                .is_err()
+            {
+                // 有像素仍可显示，但不得把驱动推算的时间当作鼠标事件响应的依据。
+                self.valid_time_from = self.frame.saturating_add(1);
+            }
             self.frame = self.frame.saturating_add(1);
             sample
         };
@@ -2375,6 +2394,14 @@ impl MfDecoder {
         match result {
             Ok(()) => {
                 let sample = sample.ok_or_else(|| "解码器没有给出样本".to_owned())?;
+                // SAFETY: ProcessOutput 已交出当前有效样本。只接受与送入时相同的
+                // 166666 单位时间网格，设备未提供时间戳时保持未知。
+                self.output_age = unsafe { sample.GetSampleTime() }
+                    .ok()
+                    .filter(|t| *t >= 0 && *t % 166_666 == 0)
+                    .map(|t| t / 166_666)
+                    .filter(|frame| *frame >= self.valid_time_from)
+                    .and_then(|frame| u64::try_from(self.frame - 1 - frame).ok());
                 self.read(&sample).map(Step::Frame)
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Step::NeedInput),

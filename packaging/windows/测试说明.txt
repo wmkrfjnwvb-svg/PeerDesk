@@ -8,6 +8,8 @@ PeerDesk 测试版（Windows）
 
 文件
   peerdesk.exe          客户端。双击打开图形界面；带参数运行是命令行（peerdesk help）。
+  peerdesk_rtc.dll      桌面视频运行库。解压和更新时请将它和同版客户端保存在一起。
+  webrtc                视频运行库的版本和许可文件。
 
 使用（同一局域网）
   1. 两台机器都运行 peerdesk.exe。第一次运行时 Windows 防火墙会询问，请允许“专用网络”。
@@ -43,6 +45,8 @@ input injection land, the same UI shows the real desktop.
 
 Files
   peerdesk.exe          The client. Double-click for the GUI; with arguments it is the CLI (peerdesk help).
+  peerdesk_rtc.dll      Keep the matching desktop video library next to the executable when extracting or updating.
+  webrtc                Version and license notices for the video library.
 
 Usage (same LAN)
   1. Run peerdesk.exe on both machines. Allow it on "Private networks" when the firewall asks.

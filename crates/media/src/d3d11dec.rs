@@ -654,6 +654,7 @@ pub struct D3d11Decoder {
     inner: H264Decoder<D3d11Backend>,
     staging: StagingReader,
     next_timestamp: u64,
+    pub(super) output_age: Option<u64>,
     /// 连续没解成的帧数（到 [`crate::dec_surface::HARDWARE_FAULT_LIMIT`] 算硬件故障）。
     faults: FaultCounter,
     /// 测量用：读回累计用的时间。
@@ -686,6 +687,7 @@ impl D3d11Decoder {
             )?),
             staging: StagingReader::new(ReadbackMode::Staging),
             next_timestamp: 0,
+            output_age: None,
             faults: FaultCounter::default(),
             read_time: Duration::ZERO,
         })
@@ -707,6 +709,7 @@ impl D3d11Decoder {
     /// 见上。
     pub fn decode_classified(&mut self, data: &[u8]) -> Result<Option<Nv12>, HwError> {
         let timestamp = self.next_timestamp;
+        self.output_age = None;
         self.next_timestamp += 1;
         let mut rest = data;
         let mut latest = None;
@@ -725,6 +728,7 @@ impl D3d11Decoder {
                     .map_err(|why| HwError::Hardware(format!("读回解出的画面失败：{why}")))?;
                 self.read_time += started.elapsed();
                 self.faults.frame_ok();
+                self.output_age = timestamp.checked_sub(decoded.timestamp);
                 latest = Some(nv12);
             }
             let Some(error) = outcome.error else {

@@ -3522,6 +3522,7 @@ dependencies = [
  "log",
  "peerdesk-core",
  "peerdesk-media",
+ "peerdesk-rtc",
  "peerdesk-term",
  "quinn",
  "quinn-proto",
@@ -3560,6 +3561,14 @@ dependencies = [
  "windows 0.62.2",
  "x11rb",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "peerdesk-rtc"
+version = "0.1.0"
+dependencies = [
+ "peerdesk-core",
+ "sha2",
 ]
 
 [[package]]

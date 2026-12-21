@@ -34,7 +34,7 @@
 use crate::annexb;
 
 /// OpenH264 解码器每帧最多这么多宏块（5.2 级的 `MaxFS`，36864）。
-const MAX_MACROBLOCKS: u64 = 36_864;
+pub const MAX_MACROBLOCKS: u64 = 36_864;
 
 /// 从比特流里按位读的读取器（H.264 的 `u(n)`、`ue(v)`、`se(v)`）。读到头返回 `None`。
 struct Bits<'a> {

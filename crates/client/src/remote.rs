@@ -397,7 +397,7 @@ async fn host_async(args: HostArgs, out: &mut dyn Write) -> Result<u8, NetError>
             out,
             "已连接 {}（{}），对端指纹 {}",
             link.remote_addr(),
-            peerdesk_net::rendezvous::inbound_route(link.remote_addr()).label(),
+            peerdesk_net::rendezvous::inbound_link_route(&link).label(),
             to_hex(link.peer_fingerprint())
         );
         let _ = out.flush();

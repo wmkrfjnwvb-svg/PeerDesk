@@ -230,7 +230,11 @@ impl Reason {
         let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
         if has(&[crate::node::END_PEER_QUIT, crate::node::QUIT_REASON]) {
             Self::PeerQuit
-        } else if text.starts_with(FREE_LIMIT) {
+        } else if text
+            .strip_prefix("连接失败：")
+            .unwrap_or(text)
+            .starts_with(FREE_LIMIT)
+        {
             Self::RelayQuota
         } else if has(&[RELAY_DECLINED]) {
             // 先认它：原文里带着直连失败的原因（超时、NAT……），不能被后面的关键词认成别的
@@ -349,6 +353,10 @@ mod tests {
             (crate::node::END_PEER_QUIT, Reason::PeerQuit),
             ("closed by peer: 3 (peerdesk-quit)", Reason::PeerQuit),
             ("免费服务器拥挤，请约 2 分钟后重试", Reason::RelayQuota),
+            (
+                "连接失败：免费服务器拥挤，请约 2 分钟后重试",
+                Reason::RelayQuota,
+            ),
             (
                 "连接失败：没有用中继：60 秒没有回答；直连不通：超时：多端口打洞没有撞上",
                 Reason::RelayDeclined,

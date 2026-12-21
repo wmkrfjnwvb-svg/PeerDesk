@@ -297,13 +297,26 @@ mod windows_tests {
 mod mac_tests {
     use super::*;
 
-    /// 在临时目录里装一个最小的 .app（二进制 + Info.plist），让系统把它当成真正的应用：
+    /// 在临时目录里装一个最小的 .app（二进制、运行库和 Info.plist），让系统把它当成真正的应用：
     /// 只有这样 `open -a` 才会像点程序坞图标那样给它发“重新打开”事件。
     fn install_bundle(dir: &Path) -> PathBuf {
         let app = dir.join("PeerDesk.app");
         let macos = app.join("Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
         std::fs::copy(BIN, macos.join("peerdesk")).unwrap();
+        {
+            // Launch Services 不保证传递 DYLD_LIBRARY_PATH。复用正式 .app 的相对路径。
+            let sdk = std::env::var_os("PEERDESK_RTC_DIR").expect("缺少 WebRTC SDK");
+            let target = format!("{}-apple-darwin", std::env::consts::ARCH);
+            let library = "libpeerdesk_rtc.dylib";
+            let frameworks = app.join("Contents/Frameworks");
+            std::fs::create_dir_all(&frameworks).unwrap();
+            std::fs::copy(
+                PathBuf::from(sdk).join(target).join(library),
+                frameworks.join(library),
+            )
+            .unwrap();
+        }
         std::fs::write(
             app.join("Contents/Info.plist"),
             r#"<?xml version="1.0" encoding="UTF-8"?>

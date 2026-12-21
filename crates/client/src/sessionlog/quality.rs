@@ -30,25 +30,25 @@ impl Symptom {
 #[derive(Default, Clone, Copy)]
 struct Sample {
     scale: u16,
-    rtt: u32,
+    rtt: Option<u32>,
     fps: u32,
-    queue: u32,
+    queue: Option<u32>,
     reaction: Option<u32>,
     kbps: u32,
     decode: u32,
-    loss: u16,
+    loss: Option<u16>,
 }
 
 impl Sample {
     fn received(q: &LinkQuality) -> Self {
         Self {
-            rtt: q.rtt_ms,
+            rtt: q.measured_rtt_ms(),
             fps: q.fps,
-            queue: q.queue_ms,
+            queue: q.measured_queue_ms(),
             reaction: q.reaction_ms,
             kbps: q.recv_kbps,
             decode: q.decode_ms,
-            loss: q.loss_permille,
+            loss: q.measured_loss_permille(),
             ..Self::default()
         }
     }
@@ -62,8 +62,9 @@ impl Sample {
                 self.reaction.is_some_and(|ms| ms >= 350)
                     || (self.fps > 0
                         && self.kbps > 0
-                        && (self.rtt >= 350
-                            || (self.fps <= 5 && (self.queue >= 150 || self.decode >= 200))))
+                        && (self.rtt.is_some_and(|ms| ms >= 350)
+                            || (self.fps <= 5
+                                && (self.queue.is_some_and(|ms| ms >= 150) || self.decode >= 200))))
             }
         }
     }
@@ -107,14 +108,15 @@ fn summary(symptom: Symptom, seconds: u64, s: Sample) -> Upload {
         end: now,
     }
     .id(role);
-    let reaction = s
-        .reaction
-        .map_or_else(|| "na".to_owned(), |ms| ms.to_string());
+    let metric = |value: Option<u32>| value.map_or_else(|| "na".to_owned(), |v| v.to_string());
+    let reaction = metric(s.reaction);
     let measurement = match symptom {
         Symptom::Blur => format!("visible_scale_permille={}", s.scale),
         Symptom::Lag => format!(
             "reaction_ms={reaction} queue_ms={} decode_ms={} loss_permille={}",
-            s.queue, s.decode, s.loss
+            metric(s.queue),
+            s.decode,
+            metric(s.loss.map(u32::from))
         ),
     };
     let text = format!(
@@ -122,7 +124,7 @@ fn summary(symptom: Symptom, seconds: u64, s: Sample) -> Upload {
         tag.to_ascii_uppercase(),
         crate::crashreport::build_info(),
         role.name(),
-        s.rtt,
+        metric(s.rtt),
         s.fps,
         s.kbps,
     );
@@ -161,7 +163,7 @@ pub(crate) fn picture_hook(dir: PathBuf) -> PictureHook {
         let s = Sample {
             scale,
             fps,
-            rtt,
+            rtt: (rtt != u32::MAX).then_some(rtt),
             kbps,
             ..Sample::default()
         };
@@ -229,6 +231,24 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_metrics_do_not_create_a_quality_report() {
+        let q = LinkQuality {
+            rtt_ms: u32::MAX,
+            loss_permille: u16::MAX,
+            queue_ms: u32::MAX,
+            fps: 1,
+            recv_kbps: 100,
+            ..LinkQuality::default()
+        };
+        let sample = Sample::received(&q);
+        assert!(!sample.severe(Symptom::Lag));
+        let report = text(&summary(Symptom::Lag, 3, sample));
+        for field in ["rtt_ms=na", "queue_ms=na", "loss_permille=na"] {
+            assert!(report.contains(field));
+        }
+    }
+
+    #[test]
     fn lag_needs_continuous_evidence_and_uses_only_numeric_measurements() {
         let start = Instant::now();
         let mut d = Detector::default();
@@ -239,7 +259,7 @@ mod tests {
         };
         let lag = Sample::received(&q);
         assert!(!Sample {
-            rtt: 999,
+            rtt: Some(999),
             ..Sample::default()
         }
         .severe(Symptom::Lag));

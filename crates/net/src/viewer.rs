@@ -35,6 +35,8 @@ use crate::identity::to_hex;
 use crate::meter::{Counts, VisitMeter};
 use crate::reason::{Failure, Reason};
 use crate::recorder::{new_visit_id, RecordSetup, ViewRecordSetup};
+#[cfg(feature = "webrtc")]
+use crate::rendezvous::{ask_user, RelayQuestion, RELAY_ASK_WAIT};
 use crate::rendezvous::{
     dial_via, dial_with, fetch_nodes, Dialed, Lookup, Path as Route, PathPolicy, RelayConsent,
     Rtts, Server, Shim,
@@ -418,12 +420,19 @@ struct VisitState {
     switch: Arc<PathSwitch>,
     /// 用户主动改用了中继：这次访问不再自动升级回直连，断线重连也只走中继；改回直连后清掉。
     relay_chosen: AtomicBool,
+    /// 业务 QUIC 能直连但媒体 ICE 不通。只在本次访问保持已授权的中继，
+    /// 固定失败连接认证过的指纹，不能在恢复时重新解析临时设备码。
+    #[cfg(feature = "webrtc")]
+    media_relay: Option<Fingerprint>,
 }
 
 /// 一次会话的结果：正常结束（结束原因）、网络断了（可以重连）、服务器通知（例如免费额度用完）。
 enum Outcome {
     Done(String),
     Lost(String),
+    /// 已认证的直连会话仅在 ICE 建连失败时才可询问是否改走中继。
+    #[cfg(feature = "webrtc")]
+    MediaUnreachable(RelayQuestion),
     Notice(String),
     /// 在后台建好了另一条路径的连接（自动升级到直连，或者用户换路径）：结束这一次会话，在新连接上重新开始。
     Moved(Box<Dialed>, PreviousReason),
@@ -495,6 +504,21 @@ async fn switch_on_request(
                 env.event(ViewEvent::SwitchFailed { to, why, reason });
             }
         }
+    }
+}
+
+#[cfg(feature = "webrtc")]
+async fn authorize_media_relay(
+    consent: RelayConsent,
+    question: RelayQuestion,
+) -> Result<(), NetError> {
+    match consent {
+        RelayConsent::Allow => Ok(()),
+        RelayConsent::Ask(ask) => ask_user(&ask, question, RELAY_ASK_WAIT).await,
+        RelayConsent::Deny(hint) => Err(NetError::RelayDeclined(format!(
+            "{hint}；直连不通：{}",
+            question.direct_error
+        ))),
     }
 }
 
@@ -601,7 +625,11 @@ pub async fn drive_with(
         meter: options.meter,
         switch: options.switch,
         relay_chosen: AtomicBool::new(false),
+        #[cfg(feature = "webrtc")]
+        media_relay: None,
     };
+    #[cfg(feature = "webrtc")]
+    let mut state = state;
     let result = loop {
         let (tx, rx) = mpsc::channel(256);
         *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
@@ -630,6 +658,10 @@ pub async fn drive_with(
             Ok(Outcome::Moved(dialed, why)) => {
                 let mut visit = state.visit.lock().unwrap_or_else(PoisonError::into_inner);
                 if why == PreviousReason::Switched {
+                    #[cfg(feature = "webrtc")]
+                    {
+                        state.media_relay = None;
+                    }
                     visit.note_switch();
                     state
                         .relay_chosen
@@ -647,6 +679,37 @@ pub async fn drive_with(
                     false,
                     started.elapsed(),
                 ));
+            }
+            #[cfg(feature = "webrtc")]
+            Ok(Outcome::MediaUnreachable(question)) => {
+                if attempt >= RECONNECT_TRIES {
+                    break Err(NetError::Closed(question.direct_error));
+                }
+                let consent = state
+                    .consent
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let device = question.device;
+                let why = question.direct_error.clone();
+                if let Err(e) = authorize_media_relay(consent, question).await {
+                    break Err(e);
+                }
+                // 不再发起仅验证了 QUIC 的自动直连升级。用户手动改回直连仍可重新选择。
+                state.media_relay = Some(device);
+                remember_consent(&state.consent, Route::Relay);
+                attempt += 1;
+                state
+                    .visit
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .note_lost();
+                crate::note!(warn, "媒体直连失败，按已授权的中继策略重连，尝试 {attempt}");
+                env.event(ViewEvent::Reconnecting {
+                    attempt,
+                    why,
+                    reason: Reason::NetworkLost,
+                });
             }
             Ok(Outcome::Lost(why)) if attempt < RECONNECT_TRIES => {
                 attempt += 1;
@@ -728,6 +791,10 @@ async fn one_session(
     // 走中继时，会话中在后台试直连（用户没要求只走中继、也没主动改用中继时）
     let mut direct_search = None;
     let relay_chosen = state.relay_chosen.load(Ordering::Relaxed);
+    #[cfg(feature = "webrtc")]
+    let relay_chosen = relay_chosen || state.media_relay.is_some();
+    #[cfg(feature = "webrtc")]
+    let mut media_retry = None;
     // 通过服务器连接时换路径要用的
     let mut via = None;
     // 走中继时的本机转发器要保持到会话结束。
@@ -755,20 +822,39 @@ async fn one_session(
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
                     let policy = reconnect_policy(*policy, relay_chosen);
+                    #[cfg(feature = "webrtc")]
+                    let pinned = state.media_relay.map(Lookup::Device);
+                    #[cfg(feature = "webrtc")]
+                    let device = pinned.as_ref().unwrap_or(device);
                     dial_with(node, &servers, device, policy, account, &consent).await?
                 }
             };
             remember_consent(&state.consent, dialed.path);
+            let verified = Lookup::Device(*dialed.link.peer_fingerprint());
+            #[cfg(feature = "webrtc")]
+            if dialed.path == Route::Direct
+                && policy.upgrades()
+                && !relay_chosen
+                && env.purpose().picture()
+            {
+                media_retry = Some(RelayQuestion {
+                    device: *dialed.link.peer_fingerprint(),
+                    direct_error: String::new(),
+                    plan: dialed.plan,
+                    relay_rtt_us: dialed.rtts.relay_us,
+                    relay_note: dialed.relay_note.clone(),
+                });
+            }
             if dialed.shim.is_some()
                 && policy.upgrades()
                 && !relay_chosen
                 && env.allow_direct_upgrade()
             {
-                direct_search = Some((servers.clone(), *device, *policy, account.clone()));
+                direct_search = Some((servers.clone(), verified, *policy, account.clone()));
             }
             via = Some(Via {
                 servers: servers.clone(),
-                device: *device,
+                device: verified,
                 account: account.clone(),
             });
             let rtt = dialed.rtt_us.map_or_else(String::new, |us| {
@@ -902,6 +988,15 @@ async fn one_session(
     // 会话结束（不论原因）：最后量一次，这次会话的数并入整次访问
     state.meter.sample(&tap, route);
     state.meter.end();
+    // 仅在最初建连时的确定性路径错误重拨。密码、协议、权限、编解码等
+    // 失败直接向上层报告。已建立连接的丢失沿用正常的有限重连。
+    #[cfg(feature = "webrtc")]
+    if let (Some(mut question), Err(error)) = (media_retry, &outcome) {
+        if crate::rtc::path_failed(error) {
+            question.direct_error = error.to_string();
+            return Ok(Outcome::MediaUnreachable(question));
+        }
+    }
     outcome
 }
 
@@ -979,6 +1074,42 @@ mod tests {
     }
 
     /// 同一次访问里同意过一次（走了中继），之后断线重连时不再问；还没走过中继时照样问。
+    #[cfg(feature = "webrtc")]
+    #[tokio::test]
+    async fn failed_direct_media_obeys_consent_and_reuses_authenticated_identity() {
+        use crate::rendezvous::{AskRelay, RelayAnswer};
+        let question = RelayQuestion {
+            device: [7; 32],
+            direct_error: crate::rtc::MEDIA_LOST.into(),
+            plan: peerdesk_core::signal::PunchPlan::Skip,
+            relay_rtt_us: None,
+            relay_note: String::new(),
+        };
+        let denied =
+            authorize_media_relay(RelayConsent::Deny("未授权".into()), question.clone()).await;
+        assert!(matches!(denied, Err(NetError::RelayDeclined(_))));
+        for answer in [RelayAnswer::Use, RelayAnswer::Decline] {
+            let ask = RelayConsent::Ask(AskRelay(Arc::new(move |q| {
+                assert_eq!(q.device, [7; 32]);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(answer);
+                rx
+            })));
+            let allowed = authorize_media_relay(ask, question.clone()).await;
+            assert_eq!(allowed.is_ok(), answer == RelayAnswer::Use);
+        }
+        assert!(authorize_media_relay(RelayConsent::Allow, question)
+            .await
+            .is_ok());
+        assert!(!crate::rtc::path_failed(&NetError::Protocol("SDP")));
+        assert!(!crate::rtc::path_failed(&NetError::Connect(
+            "认证失败".into()
+        )));
+        assert!(crate::rtc::path_failed(&NetError::Closed(
+            crate::rtc::MEDIA_LOST.into()
+        )));
+    }
+
     #[test]
     fn consent_is_asked_once_per_visit() {
         let ask = crate::rendezvous::AskRelay(Arc::new(|_| tokio::sync::oneshot::channel().1));

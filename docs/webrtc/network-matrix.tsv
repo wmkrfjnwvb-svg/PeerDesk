@@ -1,6 +1,6 @@
-编号	范围	接入方式	WebRTC 917de3aeca54792bbc0be23c62380c5c7696cf4f	PeerDesk a96e048cc40df116fff6169a3b83eb5e5d4b522c	验收或对照重点	状态
+编号	范围	接入方式	WebRTC（crates/rtc/WEBRTC.lock）	PeerDesk a96e048cc40df116fff6169a3b83eb5e5d4b522c	验收或对照重点	状态
 1	环境与依赖	接入	DEPS BUILD.gn api/environment/ api/task_queue/ api/field_trials_registry.cc	Cargo.toml .github/workflows/ci.yml	三平台原生库、依赖、试验开关和仿真目标可追溯	待验证
-2	设备和信令	接入	api/peer_connection_interface.h api/jsep.cc pc/sdp_offer_answer.cc pc/rtp_transceiver.cc	crates/core/src/signal.rs crates/net/src/identity.rs crates/net/src/host.rs	身份与授权、协商冲突、旧端互通、撤权和重新协商	待验证
+2	设备和信令	接入	api/peer_connection_interface.h api/jsep.cc pc/sdp_offer_answer.cc pc/rtp_transceiver.cc	crates/core/src/signal.rs crates/net/src/identity.rs crates/net/src/host.rs	身份与授权、协商冲突、拒绝旧桌面端、撤权和重新协商	待验证
 3	传输协商	原生	pc/jsep_transport_controller.cc pc/rtcp_mux_filter.cc pc/rtp_transport.cc	crates/core/src/proto.rs crates/net/src/controller.rs	BUNDLE、RTCP复用、方向、负载类型和扩展编号	待验证
 4	网络与套接字	原生	rtc_base/async_dns_resolver.cc rtc_base/physical_socket_server.cc rtc_base/network/ rtc_base/socket_adapters.cc rtc_base/proxy_server.cc api/packet_socket_factory.h	crates/net/src/node.rs crates/net/src/candidates.rs	DNS、IPv4/6、多网卡、代理、UDP/TCP、实际收发时刻与包长	待验证
 5	设备网络变化	接入	rtc_base/network_monitor.cc rtc_base/network_route.cc sdk/android/src/jni/android_network_monitor.cc sdk/objc/native/src/objc_network_monitor.mm	crates/net/src/watch.rs crates/net/src/viewer.rs	断续、切换、唤醒候选和旧反馈隔离，移动平台只参考	待验证
@@ -13,7 +13,7 @@
 12	传输反馈接入	原生	call/rtp_transport_controller_send.cc modules/congestion_controller/rtp/ api/transport/network_control.h	crates/core/src/framecc.rs crates/core/src/cc/report.rs	发包历史、包级回报、反馈乱序和路由标识	待验证
 13	带宽与拥塞	原生	modules/congestion_controller/goog_cc/ api/transport/goog_cc_factory.cc	crates/core/src/framecc.rs crates/core/src/estimator.rs	ACK吞吐、趋势、延迟、丢包、窗口回压、ALR、探测与恢复	待验证
 14	候选控制算法	参考	modules/congestion_controller/pcc/ modules/congestion_controller/scream/ api/network_state_predictor.h	crates/core/src/framecc.rs	PCC、SCReAM与可选预测只做原理对比，媒体只启一个控制器	待验证
-15	接收反馈	协商	modules/remote_bitrate_estimator/ modules/congestion_controller/receive_side_congestion_controller.cc modules/congestion_controller/remb_throttler.cc modules/congestion_controller/ect1_policy.cc pc/congestion_control_feedback_reporter.cc	crates/core/src/cc/report.rs crates/core/src/stage_feedback.rs	TWCC、RFC8888、REMB、ECN、反馈丢失，核实协商及收发实包	待验证
+15	接收反馈	协商	modules/remote_bitrate_estimator/ modules/congestion_controller/receive_side_congestion_controller.cc modules/congestion_controller/remb_throttler.cc modules/congestion_controller/ect1_policy.cc modules/remote_bitrate_estimator/congestion_control_feedback_generator.cc	crates/core/src/cc/report.rs crates/core/src/stage_feedback.rs	TWCC、RFC8888、REMB、ECN、反馈丢失，核实协商及收发实包	待验证
 16	码率分配	原生	call/bitrate_allocator.cc call/rtp_bitrate_configurator.cc video/adaptation/ call/adaptation/	crates/core/src/governor.rs crates/core/src/policy.rs	音频与视频共享预算、上下限、资源适配与升降迟滞	待验证
 17	节奏与突发	原生	modules/pacing/ modules/rtp_rtcp/source/rtp_sender_egress.cc	crates/core/src/pacer.rs crates/net/src/node.rs	优先级队列、探测、填充、突发与实际出网偏差	待验证
 18	RTP 音视频	原生	modules/rtp_rtcp/source/rtp_format_h264.cc modules/rtp_rtcp/source/rtp_sender_video.cc modules/rtp_rtcp/source/rtp_sender_audio.cc call/rtp_demuxer.cc	crates/core/src/video.rs crates/core/src/audio.rs crates/core/src/temporal.rs	RFC6184、MTU、SSRC、MID、RID、时间戳、扩展与分流	待验证

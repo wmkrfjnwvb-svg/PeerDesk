@@ -67,6 +67,10 @@ impl HardwareChain {
 }
 
 impl HardwareDecoder for HardwareChain {
+    fn output_input_age(&self) -> Option<u64> {
+        self.current.output_input_age()
+    }
+
     fn name(&self) -> &str {
         &self.label
     }

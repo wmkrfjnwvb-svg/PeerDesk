@@ -397,6 +397,35 @@ fn fake_server(reply: impl Fn(SignalMsg) -> SignalMsg + Send + Sync + 'static) -
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn strict_relay_does_not_fall_back_or_send_candidates() {
+    let ctrl = Node::bind(
+        any(),
+        &Identity::generate().unwrap(),
+        &Policy::recommended(),
+    )
+    .unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&requests);
+    let server = fake_server(move |msg| {
+        observed.lock().unwrap().push(msg);
+        // 故意要求退回普通探测，严格模式必须拒绝。
+        SignalMsg::Probe { relay: any() }
+    });
+    let target = Lookup::Device([31; 32]);
+    assert!(matches!(
+        dial(&ctrl, &server, &target, PathPolicy::RelayOnly).await,
+        Err(NetError::Protocol(_))
+    ));
+    assert_eq!(
+        *requests.lock().unwrap(),
+        vec![SignalMsg::RelayConnect {
+            target,
+            account: String::new()
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lying_server_cannot_misdirect_us() {
     let policy = Policy::recommended();
     let (me_id, other_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());

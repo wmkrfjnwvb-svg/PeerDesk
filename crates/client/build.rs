@@ -2,6 +2,14 @@
 //! Windows 上还把图标编进 exe（资源管理器、任务栏、开始菜单、卸载列表都用它），图标由
 //! `scripts/make-icons.py` 生成，见 `packaging/icons/README.md`。
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN"),
+        Ok("macos") => {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+        }
+        _ => {}
+    }
     // 提交号：先问 git；打包机上拿不到 git（或不是仓库）时用 CI 的 GITHUB_SHA，最后才是 "dev"
     let commit = git_output(&["rev-parse", "--short=7", "HEAD"])
         .or_else(|| {

@@ -103,6 +103,11 @@ fn congestion(name: Option<&str>) -> Arc<dyn quinn::congestion::ControllerFactor
         Some("bbr") => Arc::new(quinn::congestion::BbrConfig::default()),
         Some("cubic") => Arc::new(quinn::congestion::CubicConfig::default()),
         Some("newreno") => Arc::new(quinn::congestion::NewRenoConfig::default()),
+        // The business connection no longer carries a paced QUIC media stream.
+        // Bulk streams and input share a normal congestion-controlled connection.
+        #[cfg(feature = "webrtc")]
+        Some(_) | None => Arc::new(quinn::congestion::CubicConfig::default()),
+        #[cfg(not(feature = "webrtc"))]
         Some(_) | None => Arc::new(crate::safety::SafetyNetConfig),
     }
 }

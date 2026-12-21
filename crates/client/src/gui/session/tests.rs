@@ -1992,42 +1992,25 @@ async fn aborted_picture_task_releases_the_host_for_another_controller() {
 }
 
 #[test]
-fn startup_latest_preview_expires_without_another_decode() {
+fn first_realtime_picture_is_ready_without_a_second_frame() {
     let slot = FrameSlot::default();
-    let now = Instant::now();
-    let deadline = now + startup::LIMIT;
-    let put = |w, until| {
-        slot.put(
-            u32::from(w),
-            Picture::Rgb(Arc::new(Screen::new(w, 16, 0))),
-            until,
-        )
-    };
-    assert!(slot.begin_stream());
-    assert!(put(16, Some(deadline)));
-    assert_eq!(slot.display(now).err(), Some(startup::LIMIT));
-    assert!(!put(32, Some(deadline)));
-    assert_eq!(slot.frames(), 0, "等待中的候选不能算已放行");
-    assert_eq!(slot.display(deadline).unwrap().unwrap().size(), (32, 16));
-    assert!(slot.display(deadline).unwrap().is_none());
-    assert_eq!(slot.frames(), 1, "只放行最后一幅候选");
-    assert!(!slot.begin_stream());
-    let next = FrameSlot::default();
-    next.put(
-        0,
-        Picture::Rgb(Arc::new(Screen::new(16, 16, 0))),
-        Some(deadline),
-    );
-    assert!(next.begin_stream());
-    assert!(next.display(deadline).unwrap().is_none());
-    next.put(
-        0,
-        Picture::Rgb(Arc::new(Screen::new(32, 16, 0))),
-        Some(deadline),
-    );
-    next.put(0, Picture::Rgb(Arc::new(Screen::new(64, 16, 0))), None);
-    assert_eq!(next.display(now).unwrap().unwrap().size(), (64, 16));
-    assert_eq!(next.frames(), 1, "切路和被替代的预览都不能虚增帧数");
+    slot.put(1, Picture::Rgb(Arc::new(Screen::new(16, 16, 0))));
+    assert_eq!(slot.display(Instant::now()).unwrap().size(), (16, 16));
+    assert!(slot.display(Instant::now()).is_none());
+}
+
+#[test]
+fn realtime_display_replaces_queued_frames_and_discards_old_sessions() {
+    let slot = FrameSlot::default();
+    slot.put(1, Picture::Rgb(Arc::new(Screen::new(16, 16, 0))));
+    slot.put(2, Picture::Rgb(Arc::new(Screen::new(32, 16, 0))));
+    assert_eq!(slot.display(Instant::now()).unwrap().size(), (32, 16));
+    assert!(slot.display(Instant::now()).is_none());
+    slot.put(3, Picture::Rgb(Arc::new(Screen::new(48, 16, 0))));
+    slot.begin_realtime();
+    assert!(slot.display(Instant::now()).is_none());
+    slot.put(1, Picture::Rgb(Arc::new(Screen::new(64, 16, 0))));
+    assert_eq!(slot.display(Instant::now()).unwrap().size(), (64, 16));
 }
 
 #[test]
@@ -2035,17 +2018,15 @@ fn display_trace_keeps_only_pulled_frames_and_measures_queue_time() {
     let now = Instant::now();
     let mut pulls = startup::Pulls::default();
     let queued = Duration::from_micros(123);
-    let first = pulls.push(7, now, now + queued, true).unwrap();
-    assert!(first.contains("timeout=true") && first.contains("pull_frame_gap_wait_us=7/0/123"));
+    let first = pulls.push(7, now, now + queued).unwrap();
+    assert!(first.contains("timeout=false") && first.contains("pull_frame_gap_wait_us=7/0/123"));
     assert!(pulls
-        .push(9, now, now + queued + Duration::from_millis(20), false)
+        .push(9, now, now + queued + Duration::from_millis(20))
         .is_none());
     let line = pulls.take_line().unwrap();
     assert!(line.contains("9/20000/20123"));
     assert!(pulls.take_line().is_none());
-    assert!(pulls
-        .push(12, now, now + Duration::from_secs(2), false)
-        .is_some());
+    assert!(pulls.push(12, now, now + Duration::from_secs(2)).is_some());
 }
 
 #[test]
@@ -2068,7 +2049,7 @@ fn server_receives_matching_real_records_after_viewer_closes() {
     let (h, port, mut seen) = host(&host_dir, "secret-pw", None);
     let v = start_view(local(port, None), "secret-pw", ctrl_dir, counter().0);
     let deadline = Instant::now() + WAIT;
-    while !matches!(v.frames().display(Instant::now()), Ok(Some(_))) {
+    while v.frames().display(Instant::now()).is_none() {
         assert!(Instant::now() < deadline, "没有取到首图");
         std::thread::sleep(Duration::from_millis(10));
     }

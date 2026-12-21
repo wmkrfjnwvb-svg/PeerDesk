@@ -192,7 +192,7 @@ async fn host_answers_according_to_the_plan() {
     let host = Arc::new(Node::bind(any(), &Identity::generate().unwrap(), &policy).unwrap());
     let host_addr = host.local_addr().unwrap();
     let ctrl_id = Identity::generate().unwrap();
-    let incoming = |addr, punch| Incoming {
+    let incoming = |addr, punch| Incoming::Peer {
         peer: ctrl_id.fingerprint(),
         addr,
         locals: vec![],
@@ -423,6 +423,7 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
         session,
         side,
         ticket,
+        media: None,
     };
     let ctrl_public = UdpSocket::bind(any()).await.unwrap();
     let host_public = UdpSocket::bind(any()).await.unwrap();
@@ -445,7 +446,7 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
         note: String::new(),
     };
     let server = fake_server(move |_| reply.clone());
-    let incoming = Incoming {
+    let incoming = Incoming::Peer {
         peer: *ctrl.fingerprint(),
         addr: ctrl_public.local_addr().unwrap(),
         locals: vec![],

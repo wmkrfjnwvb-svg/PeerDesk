@@ -6,17 +6,22 @@
 //! 这里只读会话状态、把它们变成记录交给记录线程；不影响会话怎么走。每个记录的构造都是纯函数，单独测。
 //! 时间是从会话开始（握手完成、循环开始）算起的微秒。
 
+#[cfg(any(test, not(feature = "webrtc")))]
 use std::borrow::Cow;
 
+#[cfg(any(test, not(feature = "webrtc")))]
 use peerdesk_core::estimator::FrameMeasure;
-use peerdesk_core::media::{FrameJob, MediaSender, SenderStats};
+#[cfg(any(test, not(feature = "webrtc")))]
+use peerdesk_core::media::{FrameJob, SenderStats};
 use peerdesk_core::proto::PeerOs;
-use peerdesk_core::record::{
-    Decision, EndReason, Feedback, Frame, FrameClass, FrameOutcome, InputLevel, Measure, Meta,
-    Record, Retransmit, Role, Timing, Transport,
-};
+#[cfg(any(test, not(feature = "webrtc")))]
+use peerdesk_core::record::{Decision, FrameClass, FrameOutcome, Measure, Retransmit, Timing};
+use peerdesk_core::record::{EndReason, Frame, InputLevel, Meta, Record, Role, Transport};
 use peerdesk_core::time::Time;
+#[cfg(any(test, not(feature = "webrtc")))]
 use peerdesk_core::video::{EncodeTiming, EncodedFrame};
+#[cfg(not(feature = "webrtc"))]
+use peerdesk_core::{media::MediaSender, record::Feedback};
 
 use crate::node::QuicStats;
 use crate::recorder::{Finishing, RecordSetup, Recorder};
@@ -49,6 +54,7 @@ pub(crate) struct Params<'a> {
 pub(crate) struct HostJournal {
     rec: Recorder,
     t0: Time,
+    #[cfg(not(feature = "webrtc"))]
     last_sender: SenderStats,
     last_quic: QuicStats,
     last_input: u64,
@@ -78,6 +84,7 @@ impl HostJournal {
             Ok(rec) => Some(Self {
                 rec,
                 t0: now,
+                #[cfg(not(feature = "webrtc"))]
                 last_sender: SenderStats::default(),
                 last_quic: quic,
                 last_input: 0,
@@ -98,6 +105,7 @@ impl HostJournal {
     }
 
     /// 处理完一份反馈：发送端看到的和算出的。发送端还没有观测时不记。
+    #[cfg(not(feature = "webrtc"))]
     pub(crate) fn feedback(&self, now: Time, media: &MediaSender) {
         if let Some(obs) = media.last_observation() {
             let f = Feedback::from_observation(&obs, media.rate_bps(), media.rate_state());
@@ -111,6 +119,7 @@ impl HostJournal {
     }
 
     /// 取走码率控制测完的帧和探测组，各记一条测量。时间是对账完成的时刻（记在测量自己带的时间上）。
+    #[cfg(not(feature = "webrtc"))]
     pub(crate) fn measures(&self, media: &mut MediaSender) {
         for m in media.take_measures() {
             self.rec
@@ -119,6 +128,7 @@ impl HostJournal {
     }
 
     /// 一批决定（见 `MediaSender::take_timed_events`），各记一条，时间是它们发生的时刻。
+    #[cfg(not(feature = "webrtc"))]
     pub(crate) fn decisions(&self, events: &[(Time, String)]) {
         for (at, text) in events {
             self.rec
@@ -126,19 +136,22 @@ impl HostJournal {
         }
     }
 
-    /// 每秒汇总（也在结束时调用，把最后不足一秒的写进去）：重传、传输、输入。
+    /// 每秒记录业务 QUIC 和输入。WebRTC 的重传由 RTP 引擎处理，
+    /// 不为旧协议生成虚构的全零重传记录。
     pub(crate) fn second(
         &mut self,
         now: Time,
-        sender: SenderStats,
+        #[cfg(not(feature = "webrtc"))] sender: SenderStats,
         quic: QuicStats,
         input_total: u64,
     ) {
         let at = self.at(now);
+        #[cfg(not(feature = "webrtc"))]
         let last_sender = std::mem::replace(&mut self.last_sender, sender);
         let last_quic = std::mem::replace(&mut self.last_quic, quic);
         let input =
             input_total.saturating_sub(std::mem::replace(&mut self.last_input, input_total));
+        #[cfg(not(feature = "webrtc"))]
         self.rec.record(
             at,
             Record::Retransmit(retransmit_delta(&last_sender, &sender)),
@@ -152,23 +165,28 @@ impl HostJournal {
     pub(crate) fn finish(
         mut self,
         now: Time,
-        sender: SenderStats,
+        #[cfg(not(feature = "webrtc"))] sender: SenderStats,
         quic: QuicStats,
         input_total: u64,
         reason: EndReason,
     ) -> Finishing {
+        #[cfg(not(feature = "webrtc"))]
         self.second(now, sender, quic, input_total);
+        #[cfg(feature = "webrtc")]
+        self.second(now, quic, input_total);
         let at = self.at(now);
         self.rec.finish(at, reason)
     }
 }
 
 /// 码率控制的一次测量换成记录（换算见 [`Measure::from_frame`]）。
+#[cfg(any(test, not(feature = "webrtc")))]
 pub(crate) fn measure_record(m: &FrameMeasure) -> Measure {
     Measure::from_frame(m)
 }
 
 /// 一条决定的记录：文字原文，和文字日志里 `决定 …` 后面的一样。
+#[cfg(any(test, not(feature = "webrtc")))]
 pub(crate) fn decision_record(text: &str) -> Decision {
     Decision {
         text: text.to_owned(),
@@ -176,6 +194,7 @@ pub(crate) fn decision_record(text: &str) -> Decision {
 }
 
 /// 这一秒里发送端的重传计数（两次累计值的差）。
+#[cfg(any(test, not(feature = "webrtc")))]
 pub(crate) fn retransmit_delta(last: &SenderStats, now: &SenderStats) -> Retransmit {
     Retransmit {
         requested: now.nack_requests.saturating_sub(last.nack_requests),
@@ -201,9 +220,11 @@ pub(crate) fn transport_delta(last: &QuicStats, now: &QuicStats) -> Transport {
 }
 
 /// 编出的帧的信息：（码流字节数，是不是关键帧，QP）。
+#[cfg(any(test, not(feature = "webrtc")))]
 pub(crate) type EncodedInfo = (usize, bool, Option<u8>);
 
 /// 编码结果里出了帧的话，是它的信息；没出帧或编码出错为 `None`。
+#[cfg(any(test, not(feature = "webrtc")))]
 pub(crate) fn encoded_info(
     result: &Result<
         (Option<EncodedFrame>, peerdesk_core::video::RefineStatus),
@@ -216,6 +237,7 @@ pub(crate) fn encoded_info(
 
 /// 一个编码任务结束时的帧记录。`encoded` 见 [`encoded_info`]；`changed` 是交任务时画面变没变；
 /// `captured_ago_us` 是采集时间在现在之前多少微秒。
+#[cfg(any(test, not(feature = "webrtc")))]
 pub(crate) fn frame_record(
     job: &FrameJob,
     took_us: u64,

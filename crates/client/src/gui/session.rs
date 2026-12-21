@@ -660,7 +660,7 @@ impl Serving<'_> {
                     info,
                     "被控：{} 连上来（{short}，{}，握手往返 {:.1} ms）",
                     link.remote_addr(),
-                    peerdesk_net::rendezvous::inbound_route(link.remote_addr()).label(),
+                    peerdesk_net::rendezvous::inbound_link_route(&link).label(),
                     link.rtt().as_secs_f64() * 1000.0
                 );
                 self.ev.send(HostEvent::Peer {
@@ -676,7 +676,7 @@ impl Serving<'_> {
                     info,
                     "被控：{short} 又连上来一条（{}，{}），和已有的连接同时服务",
                     link.remote_addr(),
-                    peerdesk_net::rendezvous::inbound_route(link.remote_addr()).label()
+                    peerdesk_net::rendezvous::inbound_link_route(&link).label()
                 );
                 id
             }
@@ -879,7 +879,6 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
 #[derive(Debug)]
 struct QueuedPicture {
     picture: Picture,
-    deadline: Option<Instant>,
     frame_id: u32,
     queued: Instant,
 }
@@ -895,31 +894,20 @@ pub struct FrameSlot {
 }
 
 impl FrameSlot {
-    /// 到期前只保留最新候选；没有后续帧时，窗口按返回的时长自行唤醒。
-    pub(super) fn display(&self, now: Instant) -> Result<Option<Picture>, Duration> {
+    /// 原生媒体已经按播放时钟释放。每次重绘只取最新一幅，记录实际取图而非入队次数。
+    pub(super) fn display(&self, now: Instant) -> Option<Picture> {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(deadline) = image.as_ref().and_then(|p| p.deadline) {
-            if let Some(wait) = startup::remaining(deadline, now) {
-                return Err(wait);
-            }
-        }
-        let Some(frame) = image.take() else {
-            return Ok(None);
-        };
-        let timeout = frame.deadline.is_some();
-        if timeout {
-            self.frames.fetch_add(1, Ordering::Relaxed);
-        }
-        drop(image);
+        let frame = image.take()?;
         let line = self
             .pulls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(frame.frame_id, frame.queued, now, timeout);
+            .push(frame.frame_id, frame.queued, now);
+        drop(image);
         if let Some(line) = line {
             log::info!("{line}");
         }
-        Ok(Some(frame.picture))
+        Some(frame.picture)
     }
 
     fn flush_pulls(&self) {
@@ -933,7 +921,7 @@ impl FrameSlot {
         }
     }
 
-    /// 取走最新的解码输出（包括未放行的候选），窗口显示用 display。
+    /// 取走最新的解码输出，窗口显示用 display。
     pub fn take(&self) -> Option<Picture> {
         self.image
             .lock()
@@ -942,17 +930,20 @@ impl FrameSlot {
             .map(|frame| frame.picture)
     }
 
-    /// 自动切路时废弃旧连接未展示的候选。已经放行的窗口无需再等。
-    fn begin_stream(&self) -> bool {
+    /// 新 RTC 会话的帧号会从头开始。在同一临界区清旧图和取图统计，避免跨连接关联。
+    fn begin_realtime(&self) {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        if image.as_ref().is_some_and(|frame| frame.deadline.is_some()) {
-            *image = None;
-            return true;
+        *image = None;
+        let mut previous =
+            std::mem::take(&mut *self.pulls.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(image);
+        if let Some(line) = previous.take_line() {
+            log::info!("{line}");
         }
-        self.frames() == 0
+        log::info!("rtc_gui_stream_begin");
     }
 
-    /// 已放行的画面数，未达首屏条件且被替代的候选不计入。
+    /// 已入队的画面总数。窗口每秒取走的帧数另计。
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
@@ -963,28 +954,19 @@ impl FrameSlot {
         [u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1])]
     }
 
-    /// 返回是否需要立即唤醒。相同截止时间的候选复用第一次设置的窗口定时器。
-    fn put(&self, frame_id: u32, picture: Picture, deadline: Option<Instant>) -> bool {
+    fn put(&self, frame_id: u32, picture: Picture) {
         let (w, h) = picture.size();
         let [w0, w1] = w.to_be_bytes();
         let [h0, h1] = h.to_be_bytes();
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
-        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        let wake = deadline.is_none()
-            || image
-                .as_ref()
-                .is_none_or(|frame| frame.deadline != deadline);
         *image = Some(QueuedPicture {
             frame_id,
             picture,
-            deadline,
             queued: Instant::now(),
         });
-        if deadline.is_none() {
-            self.frames.fetch_add(1, Ordering::Relaxed);
-        }
-        wake
+        self.frames.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1007,7 +989,7 @@ pub fn to_color_image(screen: &Screen) -> ColorImage {
 
 #[derive(Clone)]
 struct GuiSink {
-    deadline: Instant,
+    started: Instant,
     mode: ViewMode,
     slot: Arc<FrameSlot>,
     repaint: Repaint,
@@ -1030,49 +1012,15 @@ impl ScreenSink for GuiSink {
         (self.repaint)();
     }
 
-    fn startup_probe(&self) -> Option<controller::StartupProbe> {
-        let deadline = self.deadline;
-        self.slot.flush_pulls();
-        if !self.slot.begin_stream() || Instant::now() >= deadline {
-            return None;
-        }
-        let mut reader = peerdesk_media::slice_qp::SliceQp::new();
-        let mut quality = startup::Quality::default();
-        let mut first = true;
-        Some(Box::new(move |job| {
-            let now = Instant::now();
-            let expired = now >= deadline;
-            let tile = job.header.codec == peerdesk_core::video::Codec::Tile;
-            let size = (job.header.width, job.header.height);
-            let qp = if expired || tile {
-                None
-            } else {
-                reader.frame(&job.data).qp
-            };
-            let ready = expired || tile || quality.clear(size, qp);
-            if first || ready {
-                let elapsed = now
-                    .saturating_duration_since(deadline - startup::LIMIT)
-                    .as_millis();
-                log::info!("startup_probe frame={} elapsed_ms={elapsed} size={}x{} qp={qp:?} expired={expired} ready={ready}", job.frame_id, size.0, size.1);
-                first = false;
-            }
-            ready
-        }))
+    fn begin_realtime(&mut self) {
+        self.slot.begin_realtime();
     }
 
     fn deliver(&mut self, frame_id: u32, ready: bool, picture: &Picture) {
-        // 只复制引用，过渡候选复用同一个唤醒定时器。
-        if self
-            .slot
-            .put(frame_id, picture.clone(), (!ready).then_some(self.deadline))
-        {
+        if ready {
+            self.slot.put(frame_id, picture.clone());
             (self.repaint)();
         }
-    }
-
-    fn preview(&mut self, picture: &Picture) {
-        self.deliver(0, false, picture);
     }
 
     fn present(&mut self, picture: &Picture) {
@@ -1407,7 +1355,7 @@ pub(super) fn start_view_in_mode(
         switch: Arc::clone(&switch),
     };
     let sink = GuiSink {
-        deadline: Instant::now() + startup::LIMIT,
+        started: Instant::now(),
         mode: mode.clone(),
         slot: Arc::clone(&slot),
         repaint: Arc::clone(&emitter.repaint),
@@ -1538,7 +1486,7 @@ impl ViewEnv for GuiEnv {
     fn event(&self, event: viewer::ViewEvent) {
         if let viewer::ViewEvent::Connected { route, rtts, .. } = &event {
             let elapsed = Instant::now()
-                .saturating_duration_since(self.sink.deadline - startup::LIMIT)
+                .saturating_duration_since(self.sink.started)
                 .as_millis();
             log::info!(
                 "visit_path elapsed_ms={elapsed} route={route:?} direct_us={:?} relay_us={:?}",
@@ -1599,7 +1547,7 @@ impl ViewHandle {
     /// 走正常放行路径。只有完成首屏的夹具才允许使用远端操作。
     pub(super) fn offline_picture(&self) {
         self.slot
-            .put(0, Picture::Rgb(Arc::new(Screen::new(320, 192, 0))), None);
+            .put(0, Picture::Rgb(Arc::new(Screen::new(320, 192, 0))));
     }
 
     pub(super) fn offline_sound(&self) -> watch::Receiver<bool> {

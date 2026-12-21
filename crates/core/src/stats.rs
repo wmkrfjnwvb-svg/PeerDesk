@@ -22,7 +22,7 @@ pub struct HostStats {
     pub width: u16,
     /// 采集的分辨率。
     pub height: u16,
-    /// 这一秒发出的帧数。
+    /// 每秒帧数。RTC 统计交给引擎的新源，排除同源补清。
     pub fps: u16,
     /// 帧率上限（帧率调节给的）。
     pub fps_cap: u16,
@@ -30,9 +30,9 @@ pub struct HostStats {
     pub encode_ms: u16,
     /// 目标码率（kbps）。
     pub target_kbps: u32,
-    /// 这一秒实际发出的画面码率（kbps）。
+    /// 画面码率（kbps），RTC 统计交给原生引擎的编码数据。
     pub sent_kbps: u32,
-    /// 纠错比例（千分比）。
+    /// 纠错比例（千分比），未测量时为 [`UNKNOWN`]。
     pub fec_permille: u16,
     /// 码率控制画像（stable、wireless 等）。
     pub profile: String,
@@ -79,8 +79,18 @@ impl HostStats {
         } else {
             format!("{} ms", self.router_ms)
         };
+        let fec = if self.fec_permille == UNKNOWN {
+            "没测到".to_owned()
+        } else {
+            format!("{}‰", self.fec_permille)
+        };
+        let (frames, bitrate) = if self.profile == "webrtc" {
+            ("新源", "交给媒体引擎")
+        } else {
+            ("发出", "实发")
+        };
         format!(
-            "被控端 发出 {} 帧（上限 {}）目标 {} kbps 实发 {} kbps 编码 {} ms 采集 {}×{} 纠错 {}‰ 画像 {} 编码器 {} 到路由器 {}",
+            "被控端 {frames} {} 帧（上限 {}）目标 {} kbps {bitrate} {} kbps 编码 {} ms 采集 {}×{} 纠错 {} 画像 {} 编码器 {} 到路由器 {}",
             self.fps,
             self.fps_cap,
             self.target_kbps,
@@ -88,7 +98,7 @@ impl HostStats {
             self.encode_ms,
             self.width,
             self.height,
-            self.fec_permille,
+            fec,
             self.profile,
             self.encoder,
             router,

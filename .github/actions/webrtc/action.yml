@@ -1,0 +1,40 @@
+name: Build pinned WebRTC desktop bridge
+description: Build and stage native SDK for the active Rust target
+inputs:
+  universal:
+    description: Build both macOS architectures
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Locate native SDK
+      shell: bash
+      run: |
+        echo "PDR_IMAGE=${ImageOS:-$RUNNER_OS}" >> "$GITHUB_ENV"
+        echo "PEERDESK_RTC_DIR=$RUNNER_TEMP/pdr-sdk" >> "$GITHUB_ENV"
+        echo "PDR_HOST=$(rustc -vV | tr -d '\r' | awk '/^host:/ {print $2}')" >> "$GITHUB_ENV"
+    - uses: actions/cache@v4
+      id: sdk
+      with:
+        path: ${{ runner.temp }}/pdr-sdk
+        key: pdr-${{ env.PDR_IMAGE }}-${{ runner.arch }}-${{ inputs.universal }}-${{ hashFiles('crates/rtc/native/**', 'crates/rtc/WEBRTC.lock', 'scripts/webrtc/*.py') }}
+    - name: Build native media libraries
+      if: steps.sdk.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        UNIVERSAL: ${{ inputs.universal }}
+      run: |
+        flags=()
+        if [[ "$RUNNER_OS" = macOS && "$UNIVERSAL" = true ]]; then
+          flags=(--target aarch64-apple-darwin --target x86_64-apple-darwin)
+        fi
+        python3 scripts/webrtc/build.py --work "$RUNNER_TEMP/pdr-src" --out "$PEERDESK_RTC_DIR" "${flags[@]}"
+    - name: Provide native libraries for binary and test execution
+      shell: bash
+      run: |
+        lib="$PEERDESK_RTC_DIR/$PDR_HOST"
+        case "$RUNNER_OS" in
+          Linux) echo "LD_LIBRARY_PATH=$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV" ;;
+          macOS) echo "DYLD_LIBRARY_PATH=$lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV" ;;
+          Windows) cygpath -w "$lib" >> "$GITHUB_PATH" ;;
+        esac

@@ -9,15 +9,14 @@ use peerdesk_core::crypto::Suite;
 use peerdesk_core::file::FileMeta;
 use peerdesk_core::frame::Picture;
 use peerdesk_core::input::{InputEvent, InputSender};
-use peerdesk_core::media::reports::Schedule;
-use peerdesk_core::media::{DecodeJob, DecodeWorker, MediaReceiver, DECODE_QUEUE_CAPACITY};
+use peerdesk_core::media::DecodeJob;
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose};
-use peerdesk_core::reaction::{FrameStamp, ReactionTracker, ReactionWindow, Shown};
 use peerdesk_core::record::ViewResult;
 use peerdesk_core::screen::Screen;
 use peerdesk_core::session::{Session, SessionConfig, State};
 use peerdesk_core::trace::{Stage, TraceId, Tracer};
-use peerdesk_core::video::{Codec, TileDecoder, VideoDecoder};
+use peerdesk_core::video::VideoDecoder;
+use peerdesk_core::Time;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -29,7 +28,16 @@ use crate::stream::{
 use crate::view_record::{view_frame, ViewJournal, ViewParams};
 use crate::{Fingerprint, Link, NetError};
 
-mod stages;
+#[cfg(not(feature = "webrtc"))]
+#[path = "controller/legacy.rs"]
+mod video;
+#[cfg(feature = "webrtc")]
+mod video;
+
+/// 只声明当前构建使用的媒体协议。音频、剪贴板和文件等业务能力保持独立。
+pub(crate) fn picture_caps(caps: Caps) -> Caps {
+    caps.advertise_rtc(cfg!(feature = "webrtc"))
+}
 
 /// 输入包的重发间隔：有未确认的事件时按这个间隔重发。
 const INPUT_RESEND: Duration = Duration::from_millis(20);
@@ -44,6 +52,9 @@ pub type StartupProbe = Box<dyn FnMut(&DecodeJob) -> bool + Send>;
 pub trait ScreenSink: Send {
     /// 认证后由被控端声明的限制。每条新连接单独通知，独立于本地暂停输入。
     fn host_view_only(&mut self, _restricted: bool) {}
+
+    /// 新的实时播放会话。无须等待旧版首屏质量门槛，先清掉上一代的待显示帧。
+    fn begin_realtime(&mut self) {}
 
     /// 默认直接呈现。需要等待的窗口只缓存最新候选，不阻塞解码和反馈。
     fn startup_probe(&self) -> Option<StartupProbe> {
@@ -158,13 +169,13 @@ impl Drop for LinkGone {
 /// 每秒报告一次的链路质量和两端的状态（“详情”面板显示）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LinkQuality {
-    /// 往返时间（毫秒）。
+    /// 媒体往返时间（毫秒），不可测时为 u32::MAX。
     pub rtt_ms: u32,
-    /// 接收端测得的丢包率（千分比）。
+    /// 接收端测得的丢包率（千分比），不可测时为 u16::MAX。
     pub loss_permille: u16,
-    /// 排队延迟（毫秒）：链路被占满时变大。
+    /// 排队延迟（毫秒），不可测时为 u32::MAX。
     pub queue_ms: u32,
-    /// 这一秒显示的帧数。
+    /// RTC 为可证实的每秒新源帧数，其他构建为这一秒已提交的帧数。
     pub fps: u32,
     /// 这一秒“操作到画面”的中位数（毫秒）；没有操作时为 `None`。对方支持帧上带输入序号
     /// （[`Caps::INPUT_STAMP`]）时是“发出操作到显示第一幅带上它的画面”，否则是旧算法（见下一项）。
@@ -186,10 +197,30 @@ pub struct LinkQuality {
     pub router_ms: Option<u32>,
     /// 本机的解码器。
     pub decoder: String,
-    /// 纠错方式（"RS" 或 "XOR"）。
+    /// 媒体引擎或纠错方式（"WebRTC"、"RS" 或 "XOR"）。
     pub fec: &'static str,
     /// 被控端最近一次发来的状态（老版本不发）。
     pub host: Option<peerdesk_core::stats::HostStats>,
+}
+
+impl LinkQuality {
+    /// 有确切来源的媒体往返时间。
+    #[must_use]
+    pub fn measured_rtt_ms(&self) -> Option<u32> {
+        (self.rtt_ms != u32::MAX).then_some(self.rtt_ms)
+    }
+
+    /// 不用业务 QUIC 的丢包率代替媒体路径。
+    #[must_use]
+    pub fn measured_loss_permille(&self) -> Option<u16> {
+        (self.loss_permille <= 1000).then_some(self.loss_permille)
+    }
+
+    /// 不用业务 QUIC 的发送队列代替媒体路径。
+    #[must_use]
+    pub fn measured_queue_ms(&self) -> Option<u32> {
+        (self.queue_ms != u32::MAX).then_some(self.queue_ms)
+    }
 }
 
 /// 链路质量的回调。
@@ -215,33 +246,6 @@ impl std::fmt::Debug for EstablishedHook {
     }
 }
 
-/// 统计日志的一个窗口：上一次写日志时的累计值，以及这一秒里的帧数和最长间隔。
-#[derive(Debug, Default)]
-struct StatsWindow {
-    stages: stages::Window,
-    /// 这一秒最慢的一次解码（微秒）。
-    decode_us: u64,
-    /// 这一秒的操作到画面：新算法（帧上带输入序号）的各次和旧算法（操作后的下一幅画面）的各次。
-    reaction: ReactionWindow,
-    frames: u32,
-    max_gap_us: u64,
-    bytes: u64,
-    expired: u64,
-    recovered: u64,
-    bad: u32,
-    /// 这一秒的解码耗时（平均 / 最大）。
-    decode: crate::diag::Stat,
-    /// 这一秒交给界面显示的耗时（转成界面的图片格式等，平均 / 最大）。
-    present: crate::diag::Stat,
-    /// 上一秒末的累计值（算这一秒的增量）。
-    assembled: u32,
-    assembly_us: u64,
-    nacks: u32,
-    skipped: u32,
-    duplicates: u64,
-    stale: u64,
-}
-
 /// 按键或点击之后这么久还没有新画面，就不算这一次（多半是操作没有改变画面）。
 const REACTION_LIMIT_US: u64 = peerdesk_core::reaction::REACTION_LIMIT_US;
 
@@ -252,43 +256,6 @@ fn reaction_summary(v: &[u64]) -> (u64, u64) {
     let median = v.get(v.len() / 2).copied().unwrap_or(0);
     let max = v.last().copied().unwrap_or(0);
     (median / 1000, max / 1000)
-}
-
-/// 只有普通反馈能装进阶段信封。补确认保留独立标志，不作为一次网络测量。
-/// 返回阶段观测新增的线长，单发时包含自己的数据报头。
-fn send_feedback<E>(
-    now: peerdesk_core::Time,
-    report: Option<peerdesk_core::media::reports::Report>,
-    mut stage: Option<(&mut peerdesk_core::stage_feedback::Outbox, usize)>,
-    mut send: impl FnMut(u8, &[u8]) -> Result<(), E>,
-) -> Result<u64, E> {
-    use peerdesk_core::proto::HEADER_LEN;
-    use peerdesk_core::stage_feedback::CONTROL_FLAG;
-
-    if let Some(report) = report {
-        let flags = report.control_flags();
-        if let (0, Some((outbox, limit))) = (flags, stage.as_mut()) {
-            if let Some(bytes) = outbox
-                .envelope(now, Some(report.body.clone()))
-                .and_then(|e| e.encode(*limit))
-            {
-                send(CONTROL_FLAG, &bytes)?;
-                let added = bytes.len() - report.body.len();
-                outbox.submitted();
-                return Ok(u64::try_from(added).unwrap_or(u64::MAX));
-            }
-        }
-        // 装不下时也先发完整原反馈，不为阶段快照截短到达报告。
-        send(flags, &report.body)?;
-    }
-    if let Some((outbox, limit)) = stage {
-        if let Some(bytes) = outbox.envelope(now, None).and_then(|e| e.encode(limit)) {
-            send(CONTROL_FLAG, &bytes)?;
-            outbox.submitted();
-            return Ok(u64::try_from(bytes.len() + HEADER_LEN).unwrap_or(u64::MAX));
-        }
-    }
-    Ok(0)
 }
 
 /// 统计日志的间隔。
@@ -303,15 +270,15 @@ pub struct ControllerReport {
     pub peer: Fingerprint,
     /// 选中的加密套件。
     pub suite: Suite,
-    /// 完整收到的帧数。
+    /// 完整收到的帧数。RTC 统计交给界面的输出，包括同源补清。
     pub frames_delivered: u64,
-    /// 超时或被新帧取代而作废的帧数。
+    /// 旧 QUIC 重组中超时或被新帧取代而作废的帧数，RTC 不计。
     pub frames_expired: u64,
     /// 收到的画面字节数。
     pub video_bytes: u64,
-    /// 无法解码的帧数。
+    /// 旧解码线程的错误帧数，RTC 不计。
     pub bad_frames: u64,
-    /// 靠纠错恢复的分片数。
+    /// 旧 QUIC 分片纠错恢复计数，RTC 不计。
     pub recovered: u64,
     /// 会话结束时解码器里的画面；一帧都没收到时为 `None`。
     pub screen: Option<Screen>,
@@ -325,9 +292,9 @@ pub struct ControllerReport {
     pub files: Vec<FileResult>,
     /// 上传实际发送的字节数。
     pub file_bytes: u64,
-    /// 会话结束时的往返延迟估计。
+    /// 会话结束时业务 QUIC 的往返延迟估计。
     pub rtt: Duration,
-    /// 网络上实际发出和收到的字节数（含一切开销）。
+    /// 业务链路的字节数加上最近一次媒体统计值，媒体末尾可能尚未采样。
     pub wire_bytes: (u64, u64),
     /// 会话为什么结束。
     pub end: String,
@@ -339,132 +306,36 @@ pub struct ControllerReport {
     pub max_gap: Duration,
 }
 
-/// 解码线程交回的结果：帧号、画面、解码耗时（微秒）、收到这一帧第一个分片的时间。
-type Decoded = (
-    u32,
-    bool,
-    Result<Option<Picture>, peerdesk_core::Error>,
-    u64,
-    peerdesk_core::time::Time,
-    stages::Completion,
-);
-
-/// 入线程队列时冻结；不是first_seen到完成的混合延迟。
-struct DecodeTask {
-    job: DecodeJob,
-    dispatch_us: u64,
-    enqueued: std::time::Instant,
+/// 协议专属的投递证据跟随帧一起传递，避免取到上一次或未来的时间戳。
+struct Output {
+    id: u32,
+    ready: bool,
+    result: Result<Option<Picture>, peerdesk_core::Error>,
+    decode_us: u64,
+    first_packet: Option<Time>,
+    receipt: video::Receipt,
 }
 
-struct DecodeQueue {
-    jobs: mpsc::Sender<DecodeTask>,
-    recovering: bool,
-    resume_at: Arc<AtomicU32>,
+struct Submission {
+    id: u32,
+    #[cfg(not(feature = "webrtc"))]
+    at: Time,
+    submitted: Time,
+    decode_us: u64,
+    present_us: u64,
+    delivered: bool,
+    ready: bool,
 }
 
-impl DecodeQueue {
-    // 会话循环是唯一生产者，读取容量到入队期间可用槽只会增加。不能在此等解码，键鼠也走本循环。
-    fn submit(&mut self, jobs: Vec<DecodeJob>, overflow: bool, clock: &Link) -> Result<(), ()> {
-        for job in jobs {
-            let resume = self.recovering && job.header.codec == Codec::H264 && job.header.key;
-            let frame = job.frame_id;
-            self.jobs
-                .try_send(DecodeTask {
-                    // 包括收齐后等待参考帧补齐的时间，不混入解码线程的排队耗时。
-                    dispatch_us: clock.now().since(job.assembled_at),
-                    job,
-                    enqueued: std::time::Instant::now(),
-                })
-                .map_err(|_| ())?;
-            if resume {
-                // 直到独立帧确实入队才允许跳过旧链。普通补片、首屏切尺寸均不触发。
-                self.resume_at.store(frame, Ordering::Relaxed);
-                self.recovering = false;
-            }
-        }
-        self.recovering |= overflow;
-        Ok(())
-    }
-}
-
-/// 启动解码线程。解码一帧要好几毫秒到几十毫秒，放在会话循环里会让本地的键鼠输入排队等它。
-/// 任务通道关闭（会话结束）时线程退出。
-fn spawn_decoder(
-    decoder: Box<dyn VideoDecoder>,
-    backend: Arc<std::sync::Mutex<String>>,
-    clock: Arc<Link>,
-    mut probe: Option<StartupProbe>,
-) -> (DecodeQueue, mpsc::UnboundedReceiver<Decoded>) {
-    let (jobs, mut job_rx) = mpsc::channel::<DecodeTask>(DECODE_QUEUE_CAPACITY);
-    let resume_at = Arc::new(AtomicU32::new(0));
-    let queue = DecodeQueue {
-        jobs,
-        recovering: false,
-        resume_at: Arc::clone(&resume_at),
-    };
-    let (done_tx, done_rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        let mut worker = DecodeWorker::new(decoder);
-        while let Some(task) = job_rx.blocking_recv() {
-            if task.job.frame_id < resume_at.load(Ordering::Relaxed) {
-                continue;
-            }
-            let dequeued = std::time::Instant::now();
-            let queued = u64::try_from(dequeued.duration_since(task.enqueued).as_micros())
-                .unwrap_or(u64::MAX);
-            let job = task.job;
-            let started = std::time::Instant::now();
-            let result = worker.decode(&job);
-            let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            let completed = clock.now();
-            use peerdesk_core::stage_feedback::{DecodeResult, Identity, Record};
-            let outcome = match &result {
-                Ok(Some(_)) => DecodeResult::Picture,
-                Ok(None) => DecodeResult::NoPicture,
-                Err(_) => DecodeResult::Failed,
-            };
-            let snapshot = Record::receive_done(
-                Identity {
-                    frame: job.frame_id,
-                    reference: job.ref_frame,
-                    header: job.header,
-                },
-                outcome,
-                Some(job.assembled_at.since(job.first_seen)),
-                Some(queued),
-                Some(took),
-            );
-            // 解码器可能中途从硬件换成软件：每帧记下现在用的是哪个
-            let name = worker.backend();
-            if let Ok(mut b) = backend.lock() {
-                if *b != name {
-                    *b = name;
-                }
-            }
-            // 参数集可能在没有出图的任务里，仍然按解码顺序读取。
-            if probe.as_mut().is_some_and(|check| check(&job)) && matches!(result, Ok(Some(_))) {
-                probe = None;
-            }
-            if done_tx
-                .send((
-                    job.frame_id,
-                    probe.is_none(),
-                    result,
-                    took,
-                    job.first_seen,
-                    stages::Completion {
-                        stage: snapshot,
-                        dispatch_us: task.dispatch_us,
-                        completed,
-                    },
-                ))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    (queue, done_rx)
+#[derive(Default)]
+struct Totals {
+    stage_added_wire_bytes: u64,
+    frames_delivered: u64,
+    frames_expired: u64,
+    video_bytes: u64,
+    bad_frames: u64,
+    recovered: u64,
+    reactions: Vec<u64>,
 }
 
 /// 控制端的握手：开控制流、发 Hello、（密码交换）、等 Accept 或 Reject。
@@ -535,6 +406,7 @@ pub async fn run(
     // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
     let mut frame_log = crate::framelog::FrameLog::from_env();
     let mut config = opts.session.clone();
+    config.caps = picture_caps(config.caps);
     config.binding = link.channel_binding()?;
     let mut session = Session::controller(config, trace);
     let (mut ctrl_send, ctrl_recv, suite, caps) =
@@ -547,6 +419,46 @@ pub async fn run(
     let mut ctrl_rx = control_reader(ctrl_recv);
     // 文件传输的流不带能力：记在连接上，文件管理、上传按它决定用哪种线上格式
     link.set_peer_caps(caps);
+    let session_start = link.now();
+    // 信令绑定发生在业务并发流开放之前。桌面版缺少任一能力都拒绝，
+    // 不创建旧解码器、反馈线程或旧传输统计。
+    #[cfg(feature = "webrtc")]
+    if !caps.rtc_h264() {
+        link.close(crate::host::PEER_TOO_OLD);
+        return Err(NetError::Connect(crate::host::PEER_TOO_OLD.into()));
+    }
+    let h264 = || match &opts.decoder {
+        Some(make) => (make.0)(),
+        None => default_h264_decoder(),
+    };
+    #[cfg(feature = "webrtc")]
+    let opened = {
+        sink.begin_realtime();
+        video::Video::open(&link, caps, h264()?).await
+    };
+    #[cfg(not(feature = "webrtc"))]
+    let opened = {
+        let decoder: Box<dyn VideoDecoder> = if caps.has(Caps::H264) {
+            h264()?
+        } else {
+            Box::new(peerdesk_core::video::TileDecoder::new())
+        };
+        video::Video::open(&link, caps, opts.deadline_us, decoder, sink.startup_probe())
+    };
+    let mut media = match opened {
+        Ok(media) => media,
+        Err(e) => {
+            #[cfg(feature = "webrtc")]
+            if matches!(e, NetError::Closed(_))
+                && link.refused_reason().as_deref() == Some(crate::rtc::MEDIA_LOST)
+            {
+                return Err(NetError::Closed(crate::rtc::MEDIA_LOST.into()));
+            }
+            link.close("video-start");
+            return Err(e);
+        }
+    };
+
     if let Some(hook) = &opts.on_established {
         (hook.0)(caps, session.peer_name());
     }
@@ -609,27 +521,6 @@ pub async fn run(
 
     let mut sender = InputSender::new();
     let (mut bad_datagrams, mut input_sent) = (0u64, 0u64);
-    // 两端都支持 H.264 就用它，否则用块编码。
-    let decoder: Box<dyn VideoDecoder> = if caps.common(Caps::H264) == Caps::H264 {
-        match &opts.decoder {
-            Some(make) => (make.0)()?,
-            None => default_h264_decoder()?,
-        }
-    } else {
-        Box::new(TileDecoder::new())
-    };
-    let decoder_name = Arc::new(std::sync::Mutex::new(decoder.backend()));
-    let fec_name = if caps.has(Caps::FEC_RS) { "RS" } else { "XOR" };
-    let mut media = MediaReceiver::detached(link.now(), opts.deadline_us);
-    media.set_keyframe_grace(caps.common(Caps::H264) == Caps::H264);
-    if let Some(format) = caps.h264_proof() {
-        media.enable_rgb_format(format);
-    }
-    // 双方都支持时在反馈里带到达报告（发送端的网络控制器用）
-    media.set_reports(caps.has(Caps::TRANSPORT_CC));
-    // 只看 PROBE_ID：控制端拿到的能力里第 24–26 位是被控端的系统，PROBE_TRAIN（第 24 位）在这边读不准
-    // （被控端是 Mac 时是 0）。被控端只在自己也支持 PROBE_TRAIN 时才用新格式，见 host.rs
-    media.set_probe_ids(caps.has(Caps::PROBE_ID));
     // 详情面板：本机到路由器的往返在后台测；被控端的状态和画面尺寸随时更新
     let router_ms = Arc::new(AtomicU32::new(u32::MAX));
     let router_task = opts
@@ -640,36 +531,15 @@ pub async fn run(
     // 这一秒收到了新的被控端状态（没收到就不写日志，免得把上一秒的数当成这一秒的）
     let mut host_fresh = false;
     let mut shown_size = (0u16, 0u16);
-    media.set_fec(if caps.has(Caps::FEC_RS) {
-        peerdesk_core::transport::Fec::Rs
-    } else {
-        peerdesk_core::transport::Fec::Xor
-    });
-    let (mut decode_jobs, mut decoded_rx) = spawn_decoder(
-        decoder,
-        Arc::clone(&decoder_name),
-        Arc::clone(&link),
-        sink.startup_probe(),
-    );
-    let stage_on = caps.has(Caps::STAGE_TIMING);
-    let mut stage_outbox = peerdesk_core::stage_feedback::Outbox::default();
-    let mut stage_added_wire_bytes = 0u64;
     // 最后一幅画面（会话结束时转成 RGB 交给报告，测试据此核对内容）
     let mut last_picture: Option<Picture> = None;
-    // 反馈只在有新情况时发；什么都没发生时每秒一次，证明自己还在。
-    let mut feedback_schedule = Schedule::new(link.now());
 
     // 每秒一行统计：收到几帧、码率、两帧之间最长隔了多久（卡顿）、作废和纠错。
-    let mut stats_tick = tokio::time::interval(STATS_EVERY);
+    let mut stats_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + STATS_EVERY, STATS_EVERY);
     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut window = StatsWindow::default();
     let mut last_quic = link.quic_stats();
-    let mut waiting_input: Option<peerdesk_core::time::Time> = None;
-    // 操作到画面的新算法（见 peerdesk_core::reaction）：对方随帧发“包含到第几个输入”时才有
-    let stamped = caps.has(Caps::INPUT_STAMP);
-    let mut tracker = ReactionTracker::new();
     let mut last_shown = link.now();
-    let session_start = link.now();
     let mut first_frame: Option<u64> = None;
     let mut max_gap_us = 0u64;
     // 会话记录：握手完成、循环开始时打开（见 crate::view_record）。`failed` 是本端自己出的错，
@@ -695,81 +565,62 @@ pub async fn run(
         }
         tokio::select! {
             () = &mut time_limit, if !time_up => time_up = true,
-            // 解码线程交回一帧：显示。
-            done = decoded_rx.recv() => match done {
-                Some((frame_id, ready, Ok(Some(picture)), took, first_packet, completion)) => {
-                    if stage_on {
-                        stage_outbox.offer(completion.stage, completion.completed);
+            output = media.recv() => {
+                let Output { id, ready, result, decode_us, first_packet, receipt } = match output {
+                    Ok(output) => output,
+                    Err(e) => {
+                        failed = true;
+                        break e.to_string();
                     }
-                    window.decode_us = window.decode_us.max(took);
-                    window.decode.add(took);
-                    media.decode_succeeded();
-                    let now = link.now();
-                    if frame_log.enabled() {
+                };
+                let now = link.now();
+                let outcome = match &result {
+                    Ok(Some(_)) => ViewResult::Shown,
+                    Ok(None) => ViewResult::NoPicture,
+                    Err(_) => ViewResult::DecodeFailed,
+                };
+                let mut present_us = 0;
+                if let Ok(Some(picture)) = &result {
+                    if let Some(first_packet) = first_packet.filter(|_| frame_log.enabled()) {
                         let unix = crate::framelog::unix_us();
-                        frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
+                        frame_log.decoded(id, unix, decode_us, unix.saturating_sub(now.since(first_packet)));
                     }
-                    tracer.record(link.now(), trace, Stage::FrameDelivered, u64::from(frame_id));
+                    if id != 0 || first_packet.is_some() {
+                        tracer.record(now, trace, Stage::FrameDelivered, u64::from(id));
+                    }
                     let presenting = std::time::Instant::now();
-                    sink.deliver(frame_id, ready, &picture);
-                    let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    window.stages.add(completion, link.now(), Some((ready, present_us)));
-                    // 旧版 PDSR 的 Shown 记录解码交回（含预览），保持历史对照口径。
-                    if let Some(j) = &journal {
-                        j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us, now.since(first_packet)));
-                    }
-                    if !ready {
-                        continue;
-                    }
-                    shown_size = picture.size();
-                    window.frames = window.frames.saturating_add(1);
-                    window.max_gap_us = window.max_gap_us.max(now.since(last_shown));
-                    if first_frame.is_some() {
-                        max_gap_us = max_gap_us.max(now.since(last_shown));
-                    } else {
-                        first_frame = Some(now.since(session_start));
-                    }
-                    last_shown = now;
-                    if let Some(at) = waiting_input.take() {
-                        let took = now.since(at);
-                        if took <= REACTION_LIMIT_US {
-                            window.reaction.add_next_frame(took);
-                        }
-                    }
-                    frame_log.shown(frame_id, crate::framelog::unix_us());
-                    window.present.add(present_us);
-                    let shown = Shown { frame_id, first_packet, decoded: now, shown: link.now() };
-                    for r in tracker.shown(shown) {
-                        window.reaction.add(r);
-                    }
-                    last_picture = Some(picture);
+                    sink.deliver(id, ready, picture);
+                    present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
                 }
-                Some((frame_id, _, Ok(None), took, first_packet, completion)) => {
-                    if stage_on {
-                        stage_outbox.offer(completion.stage, completion.completed);
-                    }
-                    let now = link.now();
-                    window.stages.add(completion, now, None);
-                    if let Some(j) = &journal {
-                        j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)));
-                    }
+                let submitted = link.now();
+                media.submitted(receipt, Submission {
+                    id,
+                    #[cfg(not(feature = "webrtc"))]
+                    at: now,
+                    submitted, decode_us, present_us,
+                    delivered: matches!(result, Ok(Some(_))), ready,
+                });
+                if let Some(j) = &journal {
+                    let mut event = view_frame(id, outcome, decode_us, present_us, 0);
+                    event.first_packet_ago_us = first_packet.map(|at| now.since(at));
+                    j.frame(now, event);
                 }
-                Some((frame_id, _, Err(_), took, first_packet, completion)) => {
-                    if stage_on {
-                        stage_outbox.offer(completion.stage, completion.completed);
-                    }
-                    media.decode_failed();
-                    let now = link.now();
-                    window.stages.add(completion, now, None);
-                    if let Some(j) = &journal {
-                        j.frame(now, view_frame(frame_id, ViewResult::DecodeFailed, took, 0, now.since(first_packet)));
-                    }
+                let Ok(Some(picture)) = result else { continue };
+                if !ready {
+                    continue;
                 }
-                None => {
-                    failed = true;
-                    break "解码线程结束".to_owned();
+                shown_size = picture.size();
+                if first_frame.is_some() {
+                    max_gap_us = max_gap_us.max(submitted.since(last_shown));
+                } else {
+                    first_frame = Some(submitted.since(session_start));
                 }
-            },
+                last_shown = submitted;
+                if id != 0 || first_packet.is_some() {
+                    frame_log.shown(id, crate::framelog::unix_us());
+                }
+                last_picture = Some(picture);
+            }
             result = async {
                 match upload_task.as_mut() {
                     Some(task) => task.await,
@@ -854,34 +705,25 @@ pub async fn run(
                             rx.on_datagram(link.now().micros(), &payload);
                         }
                     }
-                    Channel::Video => {
-                        let now = link.now();
-                        feedback_schedule.received();
-                        match media.on_datagram_deferred_bounded(
-                            now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
-                        ) {
-                            Ok((jobs, overflow)) => {
-                                if decode_jobs.submit(jobs, overflow, &link).is_err() {
-                                    failed = true;
-                                    break "解码线程结束".to_owned();
-                                }
-                            }
-                            Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
+                    #[cfg(feature = "webrtc")]
+                    Channel::Video => bad_datagrams = bad_datagrams.saturating_add(1),
+                    #[cfg(not(feature = "webrtc"))]
+                    Channel::Video => match media.datagram(&link, &header, &payload) {
+                        Ok(true) => {}
+                        Ok(false) => bad_datagrams = bad_datagrams.saturating_add(1),
+                        Err(()) => {
+                            failed = true;
+                            break "解码线程结束".to_owned();
                         }
-                    }
+                    },
                     Channel::Input => match <[u8; 4]>::try_from(&payload[..]) {
                         Ok(ack) => sender.ack(u32::from_be_bytes(ack)),
                         Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                     },
-                    // 被控端随帧发的“包含到第几个输入”（操作到画面用）
-                    Channel::Control if payload.first() == Some(&peerdesk_core::reaction::TAG) => {
-                        match FrameStamp::decode(&payload) {
-                            Ok(stamp) => {
-                                for r in tracker.stamp(stamp) {
-                                    window.reaction.add(r);
-                                }
-                            }
-                            Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
+                    #[cfg(not(feature = "webrtc"))]
+                    Channel::Control if media.expects_stamp(&payload) => {
+                        if !media.stamp(&payload) {
+                            bad_datagrams = bad_datagrams.saturating_add(1);
                         }
                     }
                     // 被控端每秒的状态（详情面板）
@@ -902,75 +744,18 @@ pub async fn run(
             event = input.recv(), if input_open => match event {
                 Some(_) if view_only => continue,
                 Some(event) => {
-                    // 按下键或鼠标键：记下时间，等下一幅画面
-                    let press = matches!(
-                        event,
-                        InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. }
-                    );
-                    if press && waiting_input.is_none() {
-                        waiting_input = Some(link.now());
-                    }
-                    // 新算法：每次按键、点击、打的字都记序号，等第一幅带上它的画面
-                    let counted = peerdesk_core::reaction::counts(&event);
+                    // 只计按下和文本等事件。可合并的鼠标移动从不进入输入延迟样本。
+                    media.input(link.now(), sender.next_seq(), &event);
                     sender.push(event);
-                    if stamped && counted {
-                        tracker.sent(link.now(), sender.next_seq().wrapping_sub(1));
-                    }
                     input_sent = input_sent.saturating_add(1);
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
-             if let Some(e) = failed { break e.to_string(); }
+                    if let Some(e) = failed { break e.to_string(); }
                 }
                 None => input_open = false,
             },
             _ = stats_tick.tick() => {
                 let now = link.now();
-                // 这一秒一帧都没显示：从上一帧到现在都算等待。
-                let gap = window.max_gap_us.max(now.since(last_shown));
-                let reassembly = media.reassembly();
-                let stats = media.stats();
-                window.reaction.add_unanswered(tracker.expire(now));
-                // 对方随帧发输入序号时用新算法；老版本的对方只能用旧算法，日志里写明
-                let (reactions, reaction_label) = if stamped {
-                    (window.reaction.totals(), "操作到画面")
-                } else {
-                    (window.reaction.next_frame(), "操作到画面（旧算法：操作后的下一幅画面，对方版本不带输入序号）")
-                };
-                crate::note!(info, target: "peerdesk::stats",
-                    "接收 帧 {} 画面 {} kbps 最长间隔 {} ms 作废 {} 纠错恢复 {} 坏帧 {} RTT {} ms 输入未确认 {} {} {} 次 中位 {} ms 最大 {} ms",
-                    window.frames,
-                    stats.video_bytes.saturating_sub(window.bytes) * 8 / 1000,
-                    gap / 1000,
-                    reassembly.expired.saturating_sub(window.expired),
-                    reassembly.recovered.saturating_sub(window.recovered),
-                    stats.bad.saturating_sub(window.bad),
-                    link.rtt().as_millis(),
-                    sender.pending(),
-                    reaction_label,
-                    reactions.len(),
-                    reaction_summary(reactions).0,
-                    reaction_summary(reactions).1,
-                );
-                window.stages.log();
-                // 新算法的分段，和旧算法的数放在一起对照
-                if let Some(line) = window.reaction.line().filter(|_| stamped) {
-                    crate::note!(info, target: "peerdesk::stats", "{line}");
-                }
-                // 接收端各步骤（见 crate::diag）：收齐一帧用了多久、请求了多少重传、解码和显示各花多少
-                let assembled = stats.assembled.saturating_sub(window.assembled);
-                crate::note!(info, target: "peerdesk::stats",
-                    "接收端 收齐 {} 帧，收齐用时 平均 {} ms、最长 {} ms；发出重传请求 {} 片；重复分片 {}，过期分片 {}；\
-                     等关键帧跳过 {} 帧；解码 {} ms（{} 次）；交给界面显示 {} ms",
-                    assembled,
-                    crate::diag::tenth_ms(stats.assembly_us_sum.saturating_sub(window.assembly_us).checked_div(u64::from(assembled)).unwrap_or(0)),
-                    crate::diag::tenth_ms(media.take_assembly_max()),
-                    stats.nacks_sent.saturating_sub(window.nacks),
-                    reassembly.duplicates.saturating_sub(window.duplicates),
-                    reassembly.stale.saturating_sub(window.stale),
-                    stats.skipped.saturating_sub(window.skipped),
-                    window.decode.ms(),
-                    window.decode.count(),
-                    window.present.ms(),
-                );
+                let (mut quality, reactions) = media.snapshot(now, &link, sender.pending());
                 let quic = link.quic_stats();
                 crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
                 last_quic = quic;
@@ -978,43 +763,15 @@ pub async fn run(
                     crate::note!(info, target: "peerdesk::stats", "{}", host.line());
                 }
                 if let Some(hook) = &opts.on_quality {
-                    let fb = media.last_feedback().unwrap_or_default();
-                    (hook.0)(LinkQuality {
-                        rtt_ms: u32::try_from(link.rtt().as_millis()).unwrap_or(u32::MAX),
-                        loss_permille: fb.loss_permille,
-                        queue_ms: fb.queue_delay_us / 1000,
-                        fps: window.frames,
-                        reaction_ms: (!reactions.is_empty())
-                            .then(|| u32::try_from(reaction_summary(reactions).0).unwrap_or(u32::MAX)),
-                        reaction_next_frame_ms: (!window.reaction.next_frame().is_empty())
-                            .then(|| u32::try_from(reaction_summary(window.reaction.next_frame()).0).unwrap_or(u32::MAX)),
-                        recv_kbps: u32::try_from(stats.video_bytes.saturating_sub(window.bytes) * 8 / 1000).unwrap_or(u32::MAX),
-                        video_bytes: stats.video_bytes,
-                        decode_ms: u32::try_from(window.decode_us / 1000).unwrap_or(u32::MAX),
-                        width: shown_size.0,
-                        height: shown_size.1,
-                        router_ms: Some(router_ms.load(Ordering::Relaxed)).filter(|v| *v != u32::MAX),
-                        decoder: decoder_name.lock().map(|n| n.clone()).unwrap_or_default(),
-                        fec: fec_name,
-                        host: host_stats.clone(),
-                    });
+                    quality.width = shown_size.0;
+                    quality.height = shown_size.1;
+                    quality.router_ms = Some(router_ms.load(Ordering::Relaxed)).filter(|v| *v != u32::MAX);
+                    quality.host = host_stats.clone();
+                    (hook.0)(quality);
                 }
                 if let Some(j) = journal.as_mut() {
-                    j.second(now, quic, input_sent, reactions);
+                    j.second(now, quic, input_sent, &reactions);
                 }
-                window = StatsWindow {
-                    bytes: stats.video_bytes,
-                    expired: reassembly.expired,
-                    recovered: reassembly.recovered,
-                    bad: stats.bad,
-                    assembled: stats.assembled,
-                    assembly_us: stats.assembly_us_sum,
-                    nacks: stats.nacks_sent,
-                    skipped: stats.skipped,
-                    duplicates: reassembly.duplicates,
-                    stale: reassembly.stale,
-                    ..StatsWindow::default()
-                };
             }
             _ = resend.tick() => {
                 let now = link.now();
@@ -1026,25 +783,13 @@ pub async fn run(
                     silent = true;
                     break format!("connection lost：{} 秒没有收到对端的数据", SILENCE_LOST_US / 1_000_000);
                 }
-                // 反馈：哪些帧到了、排队延迟、丢包率、接收速率。
-                let check = feedback_schedule.poll(&mut media, now);
-                for frame_id in check.expired {
-                    tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
-                }
-                let stage = if stage_on && stage_outbox.dirty() {
-                    Some((&mut stage_outbox, link.max_payload()))
-                } else {
-                    None
-                };
-                match send_feedback(now, check.report, stage, |flags, body| {
-                    link.send_flags(Channel::Control, flags, body).map(drop)
-                }) {
-                    Ok(added) => stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added),
-                    Err(e) => break e.to_string(),
+                #[cfg(not(feature = "webrtc"))]
+                if let Err(e) = media.feedback(now, &link, &mut tracer, trace) {
+                    break e.to_string();
                 }
                 if sender.pending() > 0 {
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
-             if let Some(e) = failed { break e.to_string(); }
+                    if let Some(e) = failed { break e.to_string(); }
                 }
             }
             msg = ctrl_rx.recv() => match msg {
@@ -1065,6 +810,7 @@ pub async fn run(
             },
         }
     };
+    let totals = media.finish(link.now());
     // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
     let end = if link.peer_quit() {
         crate::node::END_PEER_QUIT.to_owned()
@@ -1075,7 +821,6 @@ pub async fn run(
         t.abort();
     }
     frame_log.flush();
-    window.stages.log();
     // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）
     if let Some(j) = journal.take() {
         let reason = end_reason(
@@ -1087,11 +832,7 @@ pub async fn run(
             link.now(),
             link.quic_stats(),
             input_sent,
-            if stamped {
-                window.reaction.totals()
-            } else {
-                window.reaction.next_frame()
-            },
+            &totals.reactions,
             reason,
         ));
     }
@@ -1109,21 +850,20 @@ pub async fn run(
     let _ = tokio::time::timeout(Duration::from_millis(500), link.closed()).await;
     link.close("bye");
 
-    let stats = media.reassembly();
     let (files, file_bytes) = match upload_result {
         Some(Ok(done)) => done,
         Some(Err(e)) => return Err(e),
         None => (Vec::new(), 0),
     };
     Ok(ControllerReport {
-        stage_added_wire_bytes,
+        stage_added_wire_bytes: totals.stage_added_wire_bytes,
         peer: *link.peer_fingerprint(),
         suite,
-        frames_delivered: u64::from(media.stats().decoded),
-        frames_expired: stats.expired,
-        video_bytes: media.stats().video_bytes,
-        bad_frames: u64::from(media.stats().bad),
-        recovered: stats.recovered,
+        frames_delivered: totals.frames_delivered,
+        frames_expired: totals.frames_expired,
+        video_bytes: totals.video_bytes,
+        bad_frames: totals.bad_frames,
+        recovered: totals.recovered,
         screen: last_picture.and_then(|p| p.to_screen().ok()),
         bad_datagrams,
         input_sent,
@@ -1164,9 +904,9 @@ pub struct QuietReport {
     pub honored: bool,
     /// 收到并丢掉的视频数据报数（被控端认下时应当是 0）。
     pub video_dropped: u64,
-    /// 会话结束时的往返延迟估计。
+    /// 会话结束时业务 QUIC 的往返延迟估计。
     pub rtt: Duration,
-    /// 网络上实际发出和收到的字节数（含一切开销）。
+    /// 业务链路的字节数加上最近一次媒体统计值，媒体末尾可能尚未采样。
     pub wire_bytes: (u64, u64),
     /// 会话为什么结束。
     pub end: String,
@@ -1289,85 +1029,6 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
 #[cfg(test)]
 mod tests {
     use super::reaction_summary;
-
-    #[test]
-    fn delivery_only_stays_separate_and_stage_pays_its_own_header() {
-        use peerdesk_core::adaptive::Feedback;
-        use peerdesk_core::media::reports::{Reason, Report, DELIVERY_ONLY};
-        use peerdesk_core::proto::HEADER_LEN;
-        use peerdesk_core::stage_feedback::{DecodeResult, Identity, Outbox, Record, CONTROL_FLAG};
-        use peerdesk_core::video::{Codec, FrameHeader};
-        use peerdesk_core::Time;
-
-        let identity = Identity {
-            frame: 2,
-            reference: 1,
-            header: FrameHeader {
-                codec: Codec::H264,
-                key: false,
-                width: 640,
-                height: 360,
-            },
-        };
-        let record = Record::receive_done(identity, DecodeResult::Picture, None, None, Some(42));
-        let now = Time(100);
-        let mut stage = Outbox::default();
-        stage.offer(record, now);
-        let separate = stage.envelope(now, None).unwrap().encode(1200).unwrap();
-        let body = peerdesk_core::media::encode_feedback_v2(
-            &Feedback {
-                floor: 2,
-                delivered: 3,
-                ..Feedback::default()
-            },
-            &[],
-            None,
-        );
-        let report = |reason| {
-            Some(Report {
-                reason,
-                body: body.clone(),
-            })
-        };
-        let combined = stage
-            .envelope(now, Some(body.clone()))
-            .unwrap()
-            .encode(1200)
-            .unwrap();
-        let split = |flags| vec![(flags, body.clone()), (CONTROL_FLAG, separate.clone())];
-        for (reason, limit, expected) in [
-            (Reason::Confirmation, 1200, split(DELIVERY_ONLY)),
-            (Reason::Settled, separate.len(), split(0)),
-            (Reason::Settled, 1200, vec![(CONTROL_FLAG, combined)]),
-        ] {
-            let mut outbox = Outbox::default();
-            outbox.offer(record, now);
-            let mut sent = Vec::new();
-            let added =
-                super::send_feedback(now, report(reason), Some((&mut outbox, limit)), |f, b| {
-                    sent.push((f, b.to_vec()));
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
-            assert!(!outbox.dirty());
-            assert_eq!(sent, expected);
-            let wire: usize = sent.iter().map(|(_, b)| HEADER_LEN + b.len()).sum();
-            assert_eq!(
-                usize::try_from(added).unwrap(),
-                wire - HEADER_LEN - body.len()
-            );
-        }
-        let confirmation = || report(Reason::Confirmation);
-        assert_eq!(
-            super::send_feedback(now, confirmation(), None, |f, _| Err(f)),
-            Err(DELIVERY_ONLY)
-        );
-        let failed = super::send_feedback(now, confirmation(), Some((&mut stage, 1200)), |f, _| {
-            (f != CONTROL_FLAG).then_some(()).ok_or(f)
-        });
-        assert_eq!(failed, Err(CONTROL_FLAG));
-        assert!(stage.dirty());
-    }
 
     #[test]
     fn reaction_summary_is_median_and_max_in_ms() {

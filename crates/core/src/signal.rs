@@ -15,8 +15,21 @@ use crate::Error;
 /// 设备指纹。
 pub type DeviceId = [u8; 32];
 
-/// 一条中继通道的使用凭据。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 同一中继节点、同一计费身份下的独立媒体通道。两条通道各自锁定 UDP 地址。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MediaTicket {
+    pub session: SessionId,
+    pub ticket: [u8; TICKET_LEN],
+}
+
+impl std::fmt::Debug for MediaTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaTicket").finish_non_exhaustive()
+    }
+}
+
+/// 一条中继通道的使用凭据。票据及会话号可用于接入，不能写到调试日志。
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RelayGrant {
     /// 中继的地址。
     pub addr: SocketAddr,
@@ -26,6 +39,40 @@ pub struct RelayGrant {
     pub side: u8,
     /// 中继票据（见 [`crate::relay::Ticket`]），转发器在第一个包里交给中继。
     pub ticket: [u8; TICKET_LEN],
+    /// 只在本次连接实际走中继且已授权画面后使用。
+    pub media: Option<MediaTicket>,
+}
+
+impl std::fmt::Debug for RelayGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayGrant")
+            .field("addr", &self.addr)
+            .field("side", &self.side)
+            .field("media", &self.media.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayGrant {
+    /// 只取媒体票据。控制通道的会话号不能再给另一只套接字使用。
+    #[must_use]
+    pub fn media_grant(&self) -> Option<Self> {
+        let media = self.media?;
+        (media.session != self.session && media.ticket != self.ticket).then_some(Self {
+            addr: self.addr,
+            session: media.session,
+            side: self.side,
+            ticket: media.ticket,
+            media: None,
+        })
+    }
+}
+
+/// 只走中继的寻址请求不带本机地址，也不协商打洞。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayTarget {
+    Device(DeviceId),
+    Code(u32),
 }
 
 /// 信令消息。
@@ -37,6 +84,19 @@ pub enum SignalMsg {
         /// 本机的候选地址（局域网、IPv6、路由器映射的端口），最多 [`MAX_LOCALS`] 个。
         locals: Vec<Candidate>,
     },
+    /// 仅中继拨号采用独立的消息类型，双方都不收发直连地址。
+    RelayConnect {
+        target: RelayTarget,
+        account: String,
+    },
+    /// 只返回目标身份、凭据和说明。没有可用中继时不通知主机。
+    RelayPeer {
+        device: DeviceId,
+        relay: Option<RelayGrant>,
+        note: String,
+    },
+    /// 仅中继模式，连入端不会得到候选、对端地址、打洞暗号。
+    RelayIncoming { peer: DeviceId, relay: RelayGrant },
     /// 服务器 → 设备：登记成功，这是我看到的你的公网地址和你的设备码。
     Registered {
         /// 服务器看到的设备地址。
@@ -442,9 +502,13 @@ fn put_grant(w: &mut Writer, grant: Option<&RelayGrant>) {
             w.u8(0);
         }
         Some(g) => {
-            w.u8(1);
+            // 2 是独立控制票据，3 是控制与媒体的成对票据。桌面中继必须有两张。
+            w.u8(if g.media.is_some() { 3 } else { 2 });
             put_addr(w, &g.addr);
             w.bytes(&g.session).u8(g.side).bytes(&g.ticket);
+            if let Some(media) = g.media {
+                w.bytes(&media.session).bytes(&media.ticket);
+            }
         }
     }
 }
@@ -452,7 +516,7 @@ fn put_grant(w: &mut Writer, grant: Option<&RelayGrant>) {
 fn get_grant(r: &mut Reader<'_>) -> Result<Option<RelayGrant>, Error> {
     match r.u8()? {
         0 => Ok(None),
-        1 => {
+        kind @ (2 | 3) => {
             let addr = get_addr(r)?;
             let mut session = [0u8; 16];
             session.copy_from_slice(r.take(16)?);
@@ -462,15 +526,47 @@ fn get_grant(r: &mut Reader<'_>) -> Result<Option<RelayGrant>, Error> {
             }
             let mut ticket = [0u8; TICKET_LEN];
             ticket.copy_from_slice(r.take(TICKET_LEN)?);
+            let media = if kind == 3 {
+                Some(get_media(r, session, &ticket)?)
+            } else {
+                None
+            };
             Ok(Some(RelayGrant {
                 addr,
                 session,
                 side,
                 ticket,
+                media,
             }))
         }
         _ => Err(Error::Inconsistent("中继凭据标志不合法")),
     }
+}
+
+fn get_media(
+    r: &mut Reader<'_>,
+    control: SessionId,
+    control_ticket: &[u8; TICKET_LEN],
+) -> Result<MediaTicket, Error> {
+    let mut session = [0; 16];
+    session.copy_from_slice(r.take(16)?);
+    let mut ticket = [0; TICKET_LEN];
+    ticket.copy_from_slice(r.take(TICKET_LEN)?);
+    // 实际签名由中继验证。客户端拒绝通道混用以及会话号与票据不符的消息。
+    let matches = |ticket: &[u8; TICKET_LEN], id: &SessionId| {
+        *id != [0; 16]
+            && ticket
+                .strip_prefix(crate::relay::TICKET_MAGIC.as_slice())
+                .is_some_and(|body| body.starts_with(id))
+    };
+    if session == control
+        || control_ticket == &ticket
+        || !matches(control_ticket, &control)
+        || !matches(&ticket, &session)
+    {
+        return Err(Error::Inconsistent("媒体中继会话不合法"));
+    }
+    Ok(MediaTicket { session, ticket })
 }
 
 fn get_id(r: &mut Reader<'_>) -> Result<DeviceId, Error> {
@@ -486,6 +582,9 @@ impl SignalMsg {
         match self {
             SignalMsg::Peer { punch, .. } | SignalMsg::Incoming { punch, .. } => Some(punch),
             SignalMsg::Register { .. }
+            | SignalMsg::RelayConnect { .. }
+            | SignalMsg::RelayPeer { .. }
+            | SignalMsg::RelayIncoming { .. }
             | SignalMsg::Registered { .. }
             | SignalMsg::Probe { .. }
             | SignalMsg::Connect { .. }
@@ -505,6 +604,9 @@ impl SignalMsg {
     pub const fn name(&self) -> &'static str {
         match self {
             SignalMsg::Register { .. } => "Register",
+            SignalMsg::RelayConnect { .. } => "RelayConnect",
+            SignalMsg::RelayPeer { .. } => "RelayPeer",
+            SignalMsg::RelayIncoming { .. } => "RelayIncoming",
             SignalMsg::Registered { .. } => "Registered",
             SignalMsg::Connect { .. } => "Connect",
             SignalMsg::ConnectCode { .. } => "ConnectCode",
@@ -529,6 +631,27 @@ impl SignalMsg {
             SignalMsg::Register { locals } => {
                 w.u8(1);
                 put_addrs(&mut w, locals);
+            }
+            SignalMsg::RelayConnect { target, account } => {
+                w.u8(15);
+                match target {
+                    RelayTarget::Device(id) => w.u8(0).bytes(id),
+                    RelayTarget::Code(code) => w.u8(1).u32(*code),
+                };
+                put_text(&mut w, account);
+            }
+            SignalMsg::RelayPeer {
+                device,
+                relay,
+                note,
+            } => {
+                w.u8(16).bytes(device);
+                put_grant(&mut w, relay.as_ref());
+                put_text(&mut w, note);
+            }
+            SignalMsg::RelayIncoming { peer, relay } => {
+                w.u8(17).bytes(peer);
+                put_grant(&mut w, Some(relay));
             }
             SignalMsg::Registered {
                 observed,
@@ -645,6 +768,37 @@ impl SignalMsg {
             1 => SignalMsg::Register {
                 locals: get_addrs(&mut r)?,
             },
+            15 => {
+                let target = match r.u8()? {
+                    0 => RelayTarget::Device(get_id(&mut r)?),
+                    1 => RelayTarget::Code(r.u32()?),
+                    _ => return Err(Error::Inconsistent("仅中继目标类型不合法")),
+                };
+                SignalMsg::RelayConnect {
+                    target,
+                    account: get_text(&mut r)?,
+                }
+            }
+            16 => {
+                let device = get_id(&mut r)?;
+                let relay = get_grant(&mut r)?;
+                let note = get_text(&mut r)?;
+                if relay.is_some_and(|g| g.side != 0) {
+                    return Err(Error::Inconsistent("仅中继控制端方向不合法"));
+                }
+                SignalMsg::RelayPeer {
+                    device,
+                    relay,
+                    note,
+                }
+            }
+            17 => {
+                let peer = get_id(&mut r)?;
+                let relay = get_grant(&mut r)?
+                    .filter(|g| g.side == 1)
+                    .ok_or(Error::Inconsistent("仅中继被控端凭据不合法"))?;
+                SignalMsg::RelayIncoming { peer, relay }
+            }
             2 => SignalMsg::Registered {
                 observed: get_addr(&mut r)?,
                 code: r.u32()?,
@@ -723,8 +877,17 @@ impl SignalMsg {
             },
             other => return Err(Error::UnknownMessage(other)),
         };
-        // 兼容：新版本可以在消息末尾追加字段，老版本读完认识的部分，忽略后面的。
-        let _ = r;
+        // 仅中继的协议没有地址扩展。不能在消息尾附带未协商的字段。
+        if r.remaining() != 0
+            && matches!(
+                msg,
+                SignalMsg::RelayConnect { .. }
+                    | SignalMsg::RelayPeer { .. }
+                    | SignalMsg::RelayIncoming { .. }
+            )
+        {
+            return Err(Error::Inconsistent("仅中继消息含未识别的字段"));
+        }
         Ok(msg)
     }
 }
@@ -919,6 +1082,40 @@ impl Registry {
         })
     }
 
+    /// 只建立中继。接口不接收发起方的地址，主机的地址也不进入任何应答。
+    #[must_use]
+    pub fn connect_private(
+        &self,
+        caller: DeviceId,
+        target: DeviceId,
+        relay: Option<RelayGrant>,
+        note: String,
+    ) -> Introduction {
+        let Some(host) = self.devices.get(&target) else {
+            return Introduction {
+                to_controller: SignalMsg::NotFound,
+                to_host: None,
+            };
+        };
+        let to_host = relay.map(|g| {
+            (
+                host.conn,
+                SignalMsg::RelayIncoming {
+                    peer: caller,
+                    relay: RelayGrant { side: 1, ..g },
+                },
+            )
+        });
+        Introduction {
+            to_controller: SignalMsg::RelayPeer {
+                device: target,
+                relay: relay.map(|g| RelayGrant { side: 0, ..g }),
+                note,
+            },
+            to_host,
+        }
+    }
+
     /// 记下设备登记时判出的 NAT 类型。只在 `conn` 仍是它当前的登记连接时记，返回是否记上
     /// （判的过程中设备换了连接重新登记，旧的结论不用，新登记会重新判）。
     pub fn set_nat(&mut self, device: &DeviceId, conn: u64, nat: Nat) -> bool {
@@ -1035,6 +1232,7 @@ impl Registry {
                 session,
                 side,
                 ticket,
+                media: None,
             })
         };
         let (controller, controller_addr) = (caller.device, caller.addr);
@@ -1123,7 +1321,149 @@ mod tests {
             session: [5; 16],
             side,
             ticket: [4; TICKET_LEN],
+            media: None,
         }
+    }
+
+    #[test]
+    fn private_registration_never_sends_addresses_to_either_peer() {
+        let mut registry = Registry::new();
+        let (caller, device) = ([71; 32], [72; 32]);
+        registry
+            .register(
+                1,
+                device,
+                addr("198.51.100.8:35500"),
+                &[lan("10.0.0.1:35500")],
+                None,
+                &mut || 17,
+            )
+            .unwrap();
+        let no_relay = registry.connect_private(caller, device, None, String::new());
+        assert!(no_relay.to_host.is_none());
+        assert!(matches!(
+            no_relay.to_controller,
+            SignalMsg::RelayPeer { relay: None, .. }
+        ));
+        let intro = registry.connect_private(caller, device, Some(grant(0)), "free".to_owned());
+        assert_eq!(
+            intro.to_controller,
+            SignalMsg::RelayPeer {
+                device,
+                relay: Some(grant(0)),
+                note: "free".to_owned()
+            }
+        );
+        assert_eq!(
+            intro.to_host,
+            Some((
+                1,
+                SignalMsg::RelayIncoming {
+                    peer: caller,
+                    relay: grant(1)
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn paired_relay_grants_fail_closed() {
+        let mut control = grant(0);
+        control.ticket[..8].copy_from_slice(crate::relay::TICKET_MAGIC);
+        control.ticket[8..24].copy_from_slice(&control.session);
+        let session = [13; 16];
+        let mut ticket = [0; TICKET_LEN];
+        ticket[..8].copy_from_slice(crate::relay::TICKET_MAGIC);
+        ticket[8..24].copy_from_slice(&session);
+        control.media = Some(MediaTicket { session, ticket });
+        let host = RelayGrant { side: 1, ..control };
+        let media = host.media_grant().unwrap();
+        assert_eq!(media.session, session);
+        assert_eq!(media.ticket, ticket);
+        assert_eq!(media.side, 1);
+        assert_eq!(media.addr, host.addr);
+        assert!(media.media.is_none());
+        let id = [42; 32];
+        let punch = PunchInfo {
+            nonce: [2; 16],
+            me: Nat::Easy,
+            peer: Nat::Hard,
+        };
+        for msg in [
+            SignalMsg::RelayConnect {
+                target: RelayTarget::Code(CODE_MIN),
+                account: "会员".into(),
+            },
+            SignalMsg::RelayConnect {
+                target: RelayTarget::Device(id),
+                account: String::new(),
+            },
+            SignalMsg::RelayPeer {
+                device: id,
+                relay: Some(control),
+                note: "会员".into(),
+            },
+            SignalMsg::RelayIncoming {
+                peer: id,
+                relay: host,
+            },
+            SignalMsg::Peer {
+                device: id,
+                addr: addr("10.1.1.1:1"),
+                locals: vec![],
+                you: addr("10.1.1.2:1"),
+                punch,
+                relay: Some(control),
+                note: "会员".into(),
+            },
+            SignalMsg::Incoming {
+                peer: id,
+                addr: addr("10.1.1.2:1"),
+                locals: vec![],
+                punch,
+                relay: Some(host),
+            },
+        ] {
+            assert_eq!(SignalMsg::decode(&msg.encode()).unwrap(), msg);
+        }
+        let incoming = SignalMsg::RelayIncoming {
+            peer: id,
+            relay: host,
+        };
+        let mut unexpected = incoming.encode();
+        unexpected.push(0);
+        assert!(SignalMsg::decode(&unexpected).is_err());
+        let mut unsupported = incoming.encode();
+        unsupported[33] = 1;
+        assert!(SignalMsg::decode(&unsupported).is_err());
+        let mut data = incoming.encode();
+        data.pop();
+        assert!(SignalMsg::decode(&data).is_err());
+        let bad = SignalMsg::RelayIncoming {
+            peer: id,
+            relay: control,
+        };
+        assert!(SignalMsg::decode(&bad.encode()).is_err());
+        let duplicate = RelayGrant { session, ..host };
+        assert!(duplicate.media_grant().is_none());
+        let bad = SignalMsg::RelayIncoming {
+            peer: id,
+            relay: duplicate,
+        };
+        assert!(SignalMsg::decode(&bad.encode()).is_err());
+        let mut mismatched = ticket;
+        mismatched[9] ^= 8;
+        control.media = Some(MediaTicket {
+            session,
+            ticket: mismatched,
+        });
+        let bad = SignalMsg::RelayPeer {
+            device: id,
+            relay: Some(control),
+            note: String::new(),
+        };
+        assert!(SignalMsg::decode(&bad.encode()).is_err());
+        assert!(SignalMsg::decode(&[15, 2]).is_err());
     }
 
     #[test]

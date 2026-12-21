@@ -114,6 +114,8 @@ pub type ConflictAsk = mpsc::Sender<(Vec<Conflict>, oneshot::Sender<Vec<Choice>>
 /// 一次传输的设置。
 #[derive(Debug, Clone, Copy)]
 pub struct TransferOpts<'a> {
+    #[cfg(feature = "webrtc")]
+    pub(crate) remote: Option<crate::Fingerprint>,
     /// 进度和取消。
     pub progress: &'a Progress,
     /// 会话协商出的能力（只看 `FILE_CONFLICT`）。没有时线上的字节和老版本完全一样。
@@ -133,6 +135,8 @@ impl<'a> TransferOpts<'a> {
     pub const fn new(progress: &'a Progress) -> Self {
         Self {
             progress,
+            #[cfg(feature = "webrtc")]
+            remote: None,
             caps: Caps(0),
             peer_os: PeerOs::Unknown,
             ask: None,
@@ -148,6 +152,8 @@ impl<'a> TransferOpts<'a> {
             progress,
             caps,
             peer_os: caps.os(),
+            #[cfg(feature = "webrtc")]
+            remote: Some(*link.peer_fingerprint()),
             ask: None,
             skipped: &[],
         }
@@ -557,6 +563,49 @@ async fn collect_results_after_cancel(
     .await;
 }
 
+// Bulk traffic across both the picture stream and stand-alone FILES
+// connections uses one direction's allowance. Tiny control messages bypass it.
+async fn write_bulk(
+    send: &mut SendStream,
+    msg: &FileMsg,
+    _opts: &TransferOpts<'_>,
+) -> Result<(), NetError> {
+    #[cfg(feature = "webrtc")]
+    if let Some(peer) = _opts.remote.filter(crate::rtc::bulk::active) {
+        let data = msg.frame()?;
+        if data.len() > crate::rtc::bulk::CHUNK || matches!(msg, FileMsg::Data { .. }) {
+            send.set_priority(-1)
+                .map_err(|e| NetError::Closed(e.to_string()))?;
+            for chunk in data.chunks(crate::rtc::bulk::CHUNK) {
+                let len =
+                    u32::try_from(chunk.len()).map_err(|_| NetError::Protocol("文件分段过长"))?;
+                let credit = crate::rtc::bulk::acquire(&peer, len);
+                tokio::pin!(credit);
+                loop {
+                    tokio::select! {
+                        _ = &mut credit => break,
+                        _ = tokio::time::sleep(POLL) => {
+                            if _opts.progress.is_cancelled() && !matches!(msg, FileMsg::Data { .. }) {
+                                let _ = send.reset(quinn::VarInt::from_u32(0));
+                                return Err(NetError::Closed("文件传输已取消".into()));
+                            }
+                        }
+                    }
+                }
+                send.write_all(chunk)
+                    .await
+                    .map_err(|e| NetError::Closed(e.to_string()))?;
+            }
+            return Ok(());
+        }
+        return send
+            .write_all(&data)
+            .await
+            .map_err(|e| NetError::Closed(e.to_string()));
+    }
+    write_file_msg(send, msg).await
+}
+
 /// 同 [`send_on`]，另外交出对方中止传输时给的原因（交给 [`finished`]，文件管理的上传用）。
 pub async fn send_checked(
     mut send: SendStream,
@@ -585,7 +634,7 @@ pub async fn send_checked(
     if files.is_empty() {
         // 没有能发的：不开始传输，对端读到流结束就正常返回（但跳过了什么还是要告诉它）
         if let Some(msg) = &skipped_msg {
-            let _ = write_file_msg(&mut send, msg).await;
+            let _ = write_bulk(&mut send, msg, opts).await;
         }
         let _ = send.finish();
         return Ok((unsent, 0, None));
@@ -597,9 +646,9 @@ pub async fn send_checked(
     let wrote = async {
         wrote?;
         if let Some(msg) = &skipped_msg {
-            write_file_msg(&mut send, msg).await?;
+            write_bulk(&mut send, msg, opts).await?;
         }
-        write_file_msg(&mut send, &offer).await
+        write_bulk(&mut send, &offer, opts).await
     }
     .await;
 
@@ -611,7 +660,7 @@ pub async fn send_checked(
             match ask_user(opts, conflicts).await? {
                 Asked::Choices(choices) => {
                     let resolve = sender.resolve(choices)?;
-                    write_file_msg(&mut send, &resolve).await?;
+                    write_bulk(&mut send, &resolve, opts).await?;
                 }
                 Asked::Cancelled => {
                     cancelled_here = true;
@@ -659,7 +708,7 @@ pub async fn send_checked(
                 return Err(e.into());
             }
         };
-        let write = write_file_msg(&mut send, &msg);
+        let write = write_bulk(&mut send, &msg, opts);
         tokio::pin!(write);
         loop {
             tokio::select! {

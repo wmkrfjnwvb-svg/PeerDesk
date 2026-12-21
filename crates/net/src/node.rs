@@ -1,7 +1,8 @@
 //! QUIC 端点与连接。
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use peerdesk_core::crypto::Policy;
 use peerdesk_core::proto::{
     decode_datagram, encode_datagram, Channel, Header, HEADER_LEN, MAX_DATAGRAM,
 };
+use peerdesk_core::signal::RelayGrant;
 use peerdesk_core::Time;
 use quinn::{RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc;
@@ -21,6 +23,66 @@ use crate::{Fingerprint, Identity, NetError};
 /// 握手的时间上限。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// 一个受信令约束的本机中继转发器只接受一次匹配的握手。
+#[derive(Debug)]
+struct RelayBinding {
+    peer: Fingerprint,
+    grant: RelayGrant,
+    claimed: AtomicBool,
+}
+
+type RelayBindings = Arc<Mutex<BTreeMap<SocketAddr, Arc<RelayBinding>>>>;
+
+#[cfg(any(feature = "webrtc", test))]
+type PendingStun = BTreeMap<Fingerprint, (SocketAddr, Instant)>;
+
+/// 只把普通信令牵线所用的探测节点交给指纹匹配的直连握手。过期或容量不足时不启用 STUN。
+#[cfg(any(feature = "webrtc", test))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StunPeers(Arc<Mutex<PendingStun>>);
+
+#[cfg(any(feature = "webrtc", test))]
+impl StunPeers {
+    pub(crate) fn remember(&self, peer: Fingerprint, server: Option<SocketAddr>) {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        pending.retain(|_, (_, until)| *until > now);
+        pending.remove(&peer);
+        if let Some(addr) = server.filter(|_| pending.len() < 256) {
+            pending.insert(peer, (addr, now + Duration::from_secs(120)));
+        }
+    }
+
+    fn bind(&self, mut link: Link) -> Link {
+        if link.relay.is_none() {
+            link.stun = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&link.peer)
+                .filter(|(_, until)| *until > Instant::now())
+                .map(|(addr, _)| addr);
+        }
+        link
+    }
+}
+
+/// 与转发器套接字同寿命。只移除本次登记，避免端口复用把上一代票据留给下一次会话。
+#[derive(Debug)]
+pub(crate) struct RelayLease {
+    addr: SocketAddr,
+    bindings: RelayBindings,
+}
+
+impl Drop for RelayLease {
+    fn drop(&mut self) {
+        self.bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.addr);
+    }
+}
+
 /// 在 `socket` 上开一个 QUIC 端点，接受到的连接在后台完成握手后放进 `tx`。
 /// 一个端点和它的兄弟端点共享的东西：接受队列、探测任务登记、最近接受过的对端。
 #[derive(Debug, Clone)]
@@ -28,6 +90,7 @@ struct Shared {
     tx: mpsc::Sender<Result<Link, NetError>>,
     listeners: Listeners,
     recent: Arc<Mutex<Vec<(Fingerprint, Instant)>>>,
+    relays: RelayBindings,
 }
 
 fn endpoint_on(
@@ -53,11 +116,31 @@ fn endpoint_on(
     tokio::spawn(async move {
         while let Some(incoming) = acceptor.accept().await {
             let shared = shared.clone();
+            // 以首包来源为准。若等握手完成后才查，转发器可能已退出、端口可能已复用。
+            let source = canonical(incoming.remote_address());
+            let relay = shared
+                .relays
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&source)
+                .cloned();
             tokio::spawn(async move {
                 let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
                     Err(_) => Err(NetError::Timeout("握手")),
                     Ok(Err(e)) => Err(NetError::Connect(e.to_string())),
-                    Ok(Ok(conn)) => Link::new(conn),
+                    Ok(Ok(conn)) => Link::new(conn).and_then(|mut link| {
+                        if let Some(binding) = relay {
+                            if binding.peer != link.peer
+                                || link.remote_addr() != source
+                                || binding.claimed.swap(true, Ordering::AcqRel)
+                            {
+                                link.close("invalid relay binding");
+                                return Err(NetError::Protocol("中继连接身份或绑定不符"));
+                            }
+                            link.relay = Some(binding.grant);
+                        }
+                        Ok(link)
+                    }),
                 };
                 if let Ok(link) = &result {
                     note_accepted(&shared.recent, link.peer);
@@ -150,6 +233,9 @@ fn open_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
 pub struct Node {
     endpoint: quinn::Endpoint,
     fingerprint: Fingerprint,
+    relays: RelayBindings,
+    #[cfg(any(feature = "webrtc", test))]
+    pub(crate) stun_peers: StunPeers,
     /// 本端的 TLS 配置，开新端口（打洞用）时沿用。
     server_config: quinn::ServerConfig,
     client_config: quinn::ClientConfig,
@@ -175,6 +261,29 @@ pub struct Node {
 }
 
 impl Node {
+    /// 转发器发出第一份登记包前调用。普通的回环连接没有这个登记。
+    pub(crate) fn register_relay(
+        &self,
+        addr: SocketAddr,
+        peer: Fingerprint,
+        grant: RelayGrant,
+    ) -> Result<RelayLease, NetError> {
+        let addr = canonical(addr);
+        let mut map = self.relays.lock().unwrap_or_else(PoisonError::into_inner);
+        let std::collections::btree_map::Entry::Vacant(slot) = map.entry(addr) else {
+            return Err(NetError::Protocol("中继转发端口已登记"));
+        };
+        slot.insert(Arc::new(RelayBinding {
+            peer,
+            grant,
+            claimed: AtomicBool::new(false),
+        }));
+        Ok(RelayLease {
+            addr,
+            bindings: Arc::clone(&self.relays),
+        })
+    }
+
     /// 绑定本地地址。必须在 tokio 运行时内调用。
     pub fn bind(addr: SocketAddr, identity: &Identity, policy: &Policy) -> Result<Self, NetError> {
         let bind_err = |e: std::io::Error| NetError::Io(format!("绑定 {addr} 失败：{e}"));
@@ -222,6 +331,7 @@ impl Node {
             tx,
             listeners: Arc::clone(&listeners),
             recent: Arc::clone(&recent),
+            relays: RelayBindings::default(),
         };
         let endpoint = endpoint_on(socket, &server, &client, &shared).map_err(bind_err)?;
         let live = register_live(identity.fingerprint(), &endpoint);
@@ -229,6 +339,9 @@ impl Node {
             live: Mutex::new(vec![live]),
             endpoint,
             fingerprint: identity.fingerprint(),
+            relays: Arc::clone(&shared.relays),
+            #[cfg(any(feature = "webrtc", test))]
+            stun_peers: StunPeers::default(),
             server_config: server,
             client_config: client,
             accepted_tx: shared.tx.downgrade(),
@@ -261,6 +374,8 @@ impl Node {
             tx,
             listeners: Arc::clone(&self.listeners),
             recent: Arc::clone(&self.recent),
+            // 打洞用的兄弟端口不接收登记在主端口的中继会话。
+            relays: RelayBindings::default(),
         };
         let endpoint =
             endpoint_on(socket, &self.server_config, &self.client_config, &shared).map_err(io)?;
@@ -377,7 +492,10 @@ impl Node {
     /// 等待并接受一个连接。端点关闭后返回 `None`；握手失败的连接返回 `Some(Err)`。
     /// 可以随时取消（例如放在 `select!` 里），不会丢连接。
     pub async fn accept(&self) -> Option<Result<Link, NetError>> {
-        self.accepted.lock().await.recv().await
+        let result = self.accepted.lock().await.recv().await;
+        #[cfg(any(feature = "webrtc", test))]
+        let result = result.map(|r| r.map(|link| self.stun_peers.bind(link)));
+        result
     }
 
     /// 关闭端点和它的所有连接。
@@ -445,14 +563,29 @@ pub async fn quit_matching(grace: Duration, mine: impl Fn(&Fingerprint) -> bool)
 /// （`viewer::one_session`），会话一结束就丢掉，不能存进长期存在的结构里。
 #[cfg(feature = "media")]
 #[derive(Debug, Clone)]
-pub(crate) struct LinkTap(quinn::Connection);
+pub(crate) struct LinkTap(
+    quinn::Connection,
+    #[cfg(feature = "webrtc")] Arc<MediaCounts>,
+);
+
+#[cfg(feature = "webrtc")]
+#[derive(Default, Debug)]
+struct MediaCounts {
+    sent: AtomicU64,
+    received: AtomicU64,
+}
 
 #[cfg(feature = "media")]
 impl LinkTap {
     /// 网络上实际发出和收到的字节数之和（同 [`Link::wire_bytes`]）。
     pub(crate) fn wire_bytes(&self) -> u64 {
         let stats = self.0.stats();
-        stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes)
+        let bytes = stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes);
+        #[cfg(feature = "webrtc")]
+        let bytes = bytes
+            .saturating_add(self.1.sent.load(Ordering::Relaxed))
+            .saturating_add(self.1.received.load(Ordering::Relaxed));
+        bytes
     }
 
     /// 当前估计的往返延迟。
@@ -464,8 +597,14 @@ impl LinkTap {
 /// 一条已建立的连接。
 #[derive(Debug)]
 pub struct Link {
+    #[cfg(feature = "webrtc")]
+    rtc_counts: Arc<MediaCounts>,
     conn: quinn::Connection,
     peer: Fingerprint,
+    /// 本条握手实际通过的中继。直连即使信令提供了备用票据也保持 None。
+    pub(crate) relay: Option<RelayGrant>,
+    #[cfg(any(feature = "webrtc", test))]
+    pub(crate) stun: Option<SocketAddr>,
     /// 每个通道各自的序号：接收端按通道统计丢包，不同通道的包不能共用一个序号。
     seq: [AtomicU32; 7],
     started: Instant,
@@ -522,8 +661,13 @@ impl Link {
         Ok(Self {
             conn,
             peer,
+            relay: None,
+            #[cfg(any(feature = "webrtc", test))]
+            stun: None,
             seq: Default::default(),
             started: Instant::now(),
+            #[cfg(feature = "webrtc")]
+            rtc_counts: Arc::default(),
             app_sent: AtomicU64::new(0),
             app_too_large: AtomicU64::new(0),
             app_read: AtomicU64::new(0),
@@ -554,6 +698,18 @@ impl Link {
         canonical(self.conn.remote_address())
     }
 
+    #[cfg(any(feature = "webrtc", test))]
+    pub(crate) fn with_stun(mut self, server: Option<SocketAddr>) -> Self {
+        self.stun = server;
+        self
+    }
+
+    /// 仅限本地已选信令节点的探测端口。中继连接不参与任何 STUN 直探。
+    #[cfg(any(feature = "webrtc", test))]
+    pub(crate) fn stun_server(&self) -> Option<SocketAddr> {
+        self.stun.filter(|_| self.relay.is_none())
+    }
+
     /// 通道绑定：由这条连接的 TLS 密钥导出的一段字节，两端相同，别的连接无法得到。
     /// 密码授权用它保证“证明”不能被中间人转用到另一条连接上。
     pub fn channel_binding(&self) -> Result<Vec<u8>, NetError> {
@@ -577,14 +733,37 @@ impl Link {
     /// 一个只读统计的句柄（往返、线上字节），会话交出连接之后还能读（见 [`LinkTap`]）。
     #[cfg(feature = "media")]
     pub(crate) fn tap(&self) -> LinkTap {
-        LinkTap(self.conn.clone())
+        LinkTap(
+            self.conn.clone(),
+            #[cfg(feature = "webrtc")]
+            Arc::clone(&self.rtc_counts),
+        )
     }
 
-    /// 这条连接在网络上实际发出和收到的字节数（含握手、保活、确认等一切开销）。
+    /// RTC 计数为最近一次原生采样值，关闭前的最后一个采样周期可能不完整。
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn record_rtc_bytes(&self, sent: u64, received: u64) {
+        self.rtc_counts.sent.fetch_max(sent, Ordering::Relaxed);
+        self.rtc_counts
+            .received
+            .fetch_max(received, Ordering::Relaxed);
+    }
+
+    /// 连接的 QUIC 字节和最近一次独立媒体采样。服务端独立计费，不能以此估算账单。
     #[must_use]
     pub fn wire_bytes(&self) -> (u64, u64) {
         let stats = self.conn.stats();
-        (stats.udp_tx.bytes, stats.udp_rx.bytes)
+        let bytes = (stats.udp_tx.bytes, stats.udp_rx.bytes);
+        #[cfg(feature = "webrtc")]
+        let bytes = (
+            bytes
+                .0
+                .saturating_add(self.rtc_counts.sent.load(Ordering::Relaxed)),
+            bytes
+                .1
+                .saturating_add(self.rtc_counts.received.load(Ordering::Relaxed)),
+        );
+        bytes
     }
 
     /// QUIC 层统计（累计值，见 [`QuicStats`]）。

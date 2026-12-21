@@ -440,21 +440,23 @@ pub fn classify(q: &peerdesk_net::controller::LinkQuality) -> (NetLevel, Option<
         }
     };
     let candidates = [
-        (
-            level(u32::from(q.loss_permille), 10, 50),
-            NetCause::Loss(q.loss_permille),
-        ),
-        (level(q.rtt_ms, 100, 200), NetCause::Latency(q.rtt_ms)),
-        (level(q.queue_ms, 60, 150), NetCause::Bandwidth(q.queue_ms)),
+        q.measured_loss_permille()
+            .map(|loss| (level(u32::from(loss), 10, 50), NetCause::Loss(loss))),
+        q.measured_rtt_ms()
+            .map(|rtt| (level(rtt, 100, 200), NetCause::Latency(rtt))),
+        q.measured_queue_ms()
+            .map(|queue| (level(queue, 60, 150), NetCause::Bandwidth(queue))),
     ];
     // 取最差的一项；一样差时按上面的顺序（丢包最常见、最好解释）
     let worst = candidates
         .iter()
+        .flatten()
         .map(|(l, _)| *l)
         .max()
         .unwrap_or(NetLevel::Good);
     let cause = candidates
         .iter()
+        .flatten()
         .find(|(l, _)| *l == worst && worst != NetLevel::Good)
         .map(|(_, c)| *c);
     (worst, cause)
@@ -472,6 +474,12 @@ impl NetMeter {
 
     /// 收到一秒的质量。
     pub fn push(&mut self, q: &peerdesk_net::controller::LinkQuality) {
+        if q.measured_loss_permille().is_none()
+            && q.measured_queue_ms().is_none()
+            && q.measured_rtt_ms().is_none()
+        {
+            return;
+        }
         self.recent.push_back(classify(q));
         while self.recent.len() > Self::RECOVER {
             self.recent.pop_front();
@@ -528,6 +536,13 @@ pub(super) fn detail_rows(
     let opt_ms = |v: Option<u32>| v.map_or_else(|| s.d_unknown.to_owned(), ms);
     let (level, cause) = meter.shown();
     let status = match level {
+        NetLevel::Good
+            if q.measured_loss_permille().is_none()
+                && q.measured_queue_ms().is_none()
+                && q.measured_rtt_ms().is_none() =>
+        {
+            s.d_unknown
+        }
         NetLevel::Good => s.d_good,
         NetLevel::Fair => s.d_fair,
         NetLevel::Poor => s.d_poor,
@@ -536,17 +551,20 @@ pub(super) fn detail_rows(
         .filter(|_| level != NetLevel::Good)
         .map(|c| net_texts(c, s).0);
     let metrics = [
-        (s.d_rtt, ms(q.rtt_ms)),
+        (s.d_rtt, opt_ms(q.measured_rtt_ms())),
         (s.d_fps, format!("{fps} fps")),
         (
             s.d_loss,
-            format!("{:.1}%", f64::from(q.loss_permille) / 10.0),
+            q.measured_loss_permille().map_or_else(
+                || s.d_unknown.to_owned(),
+                |p| format!("{:.1}%", f64::from(p) / 10.0),
+            ),
         ),
     ];
     let local = vec![
         (s.d_picture, format!("{}×{}", q.width, q.height)),
         (s.d_router, opt_ms(q.router_ms)),
-        (s.d_queue, ms(q.queue_ms)),
+        (s.d_queue, opt_ms(q.measured_queue_ms())),
         (s.d_recv, format!("{} kbps", q.recv_kbps)),
         (
             s.d_decoder,
@@ -577,7 +595,14 @@ pub(super) fn detail_rows(
                 format!("{} / {} kbps", h.sent_kbps, h.target_kbps),
             ),
             (s.d_capture, format!("{}×{}", h.width, h.height)),
-            (s.d_fec, format!("{:.1}%", f64::from(h.fec_permille) / 10.0)),
+            (
+                s.d_fec,
+                if h.fec_permille == peerdesk_core::stats::UNKNOWN {
+                    s.d_unknown.to_owned()
+                } else {
+                    format!("{:.1}%", f64::from(h.fec_permille) / 10.0)
+                },
+            ),
             (s.d_profile, h.profile.clone()),
             (s.d_router, opt_ms(router)),
         ]
@@ -595,6 +620,29 @@ pub(super) fn detail_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreported_media_metrics_are_neither_loss_nor_congestion() {
+        let mut q = peerdesk_net::controller::LinkQuality {
+            loss_permille: u16::MAX,
+            queue_ms: u32::MAX,
+            rtt_ms: u32::MAX,
+            fec: "WebRTC",
+            ..Default::default()
+        };
+        let mut meter = NetMeter::default();
+        meter.push(&q);
+        let rows = detail_rows(Some(&q), &meter, 30, &EN).expect("details");
+        assert_eq!(rows.metrics[0].1, EN.d_unknown);
+        assert_eq!(rows.metrics[2].1, EN.d_unknown);
+        assert_eq!(rows.status, EN.d_unknown);
+        assert!(rows
+            .local
+            .iter()
+            .any(|(k, v)| *k == EN.d_queue && v == EN.d_unknown));
+        q.rtt_ms = 150;
+        assert_eq!(classify(&q), (NetLevel::Fair, Some(NetCause::Latency(150))));
+    }
 
     #[test]
     fn detail_panel_rows() {

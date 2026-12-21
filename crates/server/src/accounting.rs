@@ -20,7 +20,7 @@ use peerdesk_core::billing::{
 };
 use peerdesk_core::cluster::{Cluster, Role};
 use peerdesk_core::relay::Record;
-use peerdesk_net::service::{member, sign_ticket, Directory, RelayPlan};
+use peerdesk_net::service::{member, Directory, RelayPlan};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -219,17 +219,18 @@ impl Directory for ClusterDirectory {
             };
             return RelayPlan {
                 relay: None,
+                media: None,
                 note: note.into(),
             };
         };
         let Ok(addr) = node.relay.parse::<SocketAddr>() else {
             return RelayPlan {
                 relay: None,
+                media: None,
                 note: format!("节点 {} 的中继地址不对：{}", node.id.0, node.relay),
             };
         };
         let id = member.map_or(PUBLIC_ACCOUNT, |m| m.id);
-        let (session, ticket) = sign_ticket(&self.key, caller, id, vip);
         let channel = match (member.is_some(), vip) {
             (true, true) => format!("会员通道（付费节点 {}）", node.id.0),
             (true, false) => format!("付费节点已满，改走免费通道（节点 {}）", node.id.0),
@@ -240,10 +241,7 @@ impl Directory for ClusterDirectory {
             (None, Some(_)) => format!("{channel}；本月会员中继额度已用完，按免费用户处理"),
             (None, None) => channel,
         };
-        RelayPlan {
-            relay: Some((addr, session, ticket)),
-            note,
-        }
+        RelayPlan::signed(addr, &self.key, caller, id, vip, note)
     }
 
     fn nodes(&self) -> Vec<(SocketAddr, [u8; 32], bool)> {

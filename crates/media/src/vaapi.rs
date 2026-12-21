@@ -396,12 +396,14 @@ use cros_codecs::decoder::{DecodedHandle, DecoderEvent};
 
 /// 解出的画面：宽、高、`0x00RRGGBB`。
 type Picture = (usize, usize, Vec<u32>);
+type TimedPicture = (Picture, Option<u64>);
 
 /// 一个 VA-API 硬件解码器（解码在自己的线程上：cros-codecs 的句柄不能跨线程）。
 pub struct VaapiDecoder {
     name: String,
     jobs: Sender<Vec<u8>>,
-    out: Receiver<Result<Option<Picture>, String>>,
+    out: Receiver<Result<Option<TimedPicture>, String>>,
+    output_age: Option<u64>,
 }
 
 impl std::fmt::Debug for VaapiDecoder {
@@ -415,7 +417,7 @@ impl std::fmt::Debug for VaapiDecoder {
 /// 解码线程：每收到一帧码流，解出最新的画面（NV12 读回来转成 RGB）送回去。
 fn decode_worker(
     jobs: &Receiver<Vec<u8>>,
-    out: &Sender<Result<Option<Picture>, String>>,
+    out: &Sender<Result<Option<TimedPicture>, String>>,
     ready: &Sender<Result<String, String>>,
 ) {
     let opened = (|| -> Result<_, String> {
@@ -517,7 +519,10 @@ fn decode_worker(
             );
             let mut rgb = Vec::new();
             crate::color::nv12_to_rgb(y, uv, *pitch, w, h, &mut rgb);
-            Ok(Some((w, h, rgb)))
+            Ok(Some((
+                (w, h, rgb),
+                timestamp.checked_sub(handle.timestamp()),
+            )))
         });
         if out.send(picture).is_err() {
             return;
@@ -539,11 +544,20 @@ impl VaapiDecoder {
         let name = ready
             .recv_timeout(OPEN_WAIT)
             .map_err(|_| "VA-API 解码器打开超时".to_owned())??;
-        Ok(Self { name, jobs, out })
+        Ok(Self {
+            name,
+            jobs,
+            out,
+            output_age: None,
+        })
     }
 }
 
 impl crate::HardwareDecoder for VaapiDecoder {
+    fn output_input_age(&self) -> Option<u64> {
+        self.output_age
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -552,8 +566,11 @@ impl crate::HardwareDecoder for VaapiDecoder {
         self.jobs
             .send(data.to_vec())
             .map_err(|_| "VA-API 解码线程已经退出".to_owned())?;
-        self.out
+        let picture = self
+            .out
             .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "VA-API 解码 2 秒没有结果".to_owned())?
+            .map_err(|_| "VA-API 解码 2 秒没有结果".to_owned())??;
+        self.output_age = picture.as_ref().and_then(|(_, age)| *age);
+        Ok(picture.map(|(picture, _)| picture))
     }
 }

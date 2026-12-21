@@ -13,8 +13,8 @@ use peerdesk_core::relay::{
     unwrap, FreePolicy, Record, Relay, SessionId, Ticket, Usage, TICKET_LEN, TICKET_MAGIC,
 };
 use peerdesk_core::signal::{
-    format_code, parse_observe, Caller, DeviceId, Nat, RegisterCheck, Registry, SignalMsg,
-    FEATURE_WATCH,
+    format_code, parse_observe, Caller, DeviceId, MediaTicket, Nat, RegisterCheck, Registry,
+    RelayGrant, RelayTarget, SignalMsg, FEATURE_WATCH,
 };
 use peerdesk_core::Time;
 use tokio::net::UdpSocket;
@@ -24,6 +24,8 @@ use tokio::task::JoinHandle;
 use crate::identity::to_hex;
 use crate::stream::{read_kind, read_signal, write_signal, StreamKind};
 use crate::{Link, NetError, Node};
+
+mod stun;
 
 /// 中继会话空闲多久后作废（微秒）。
 const RELAY_IDLE_US: u64 = 30_000_000;
@@ -35,7 +37,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// 中继服务：一个 UDP 端口，转发并计量。
-#[derive(Debug)]
 pub struct RelayService {
     addr: SocketAddr,
     relay: Arc<Mutex<Relay>>,
@@ -48,8 +49,16 @@ pub struct RelayService {
     task: JoinHandle<()>,
 }
 
+impl std::fmt::Debug for RelayService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayService")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 中继的设置。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayOptions {
     /// 签发和验证中继票据的密钥。集群里所有节点相同，信令节点签的票据其他节点才认。
     pub key: Vec<u8>,
@@ -59,6 +68,15 @@ pub struct RelayOptions {
     pub bill_every: Duration,
 }
 
+impl std::fmt::Debug for RelayOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayOptions")
+            .field("free", &self.free)
+            .field("bill_every", &self.bill_every)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RelayOptions {
     /// 单机用：随机密钥，免费通道不限额。
     #[must_use]
@@ -66,8 +84,10 @@ impl RelayOptions {
         let mut key = vec![0u8; 32];
         {
             use ring::rand::SecureRandom;
-            // 取随机数失败极少见；那样密钥全 0，票据仍然只在本进程内使用。
-            let _ = ring::rand::SystemRandom::new().fill(&mut key);
+            // 失败时不得使用可预测的密钥。start_with 会拒绝启动。
+            if ring::rand::SystemRandom::new().fill(&mut key).is_err() {
+                key.clear();
+            }
         }
         Self {
             key,
@@ -113,6 +133,8 @@ fn handle(
 /// NAT 探测的记录：每台设备最近一次的探测地址（控制端判 NAT 用），和正在判 NAT 的登记（被控端用）。
 #[derive(Debug, Default)]
 struct Probes {
+    /// 仅普通牵线授予的 WebRTC Binding 权限。UDP 探测记录不能授权。
+    bindings: stun::Bindings,
     /// 每台设备最近一次在探测端口上被看到的地址。
     last: BTreeMap<DeviceId, SocketAddr>,
     /// 正在判的登记：（设备，登记连接）→ 收到的探测包。
@@ -166,6 +188,9 @@ impl RelayService {
         advertise: Option<SocketAddr>,
         options: RelayOptions,
     ) -> Result<Self, NetError> {
+        if options.key.iter().all(|&byte| byte == 0) {
+            return Err(NetError::Protocol("未提供有效的中继票据密钥"));
+        }
         let io = |e: std::io::Error| NetError::Io(format!("启动中继失败：{e}"));
         let socket = UdpSocket::bind(bind).await.map_err(io)?;
         let addr = advertise.unwrap_or(socket.local_addr().map_err(io)?);
@@ -191,6 +216,7 @@ impl RelayService {
                     _ = sweep.tick() => {
                         let ended = lock(&relay2).expire(now());
                         lock(&records2).extend(ended);
+                        lock(&probes2).bindings.expire(now());
                     }
                     _ = bill.tick() => {
                         let deltas = lock(&relay2).bill();
@@ -205,6 +231,17 @@ impl RelayService {
                             let from = crate::sidechannel::canonical(from);
                             lock(&probes2).note(device, from, MAX_OBSERVED);
                             continue;
+                        }
+                        if let Some(transaction) = stun::transaction(packet) {
+                            // 已登记的中继会话优先，不能把它的数据当作无票据 Binding。
+                            let known = unwrap(packet).is_some_and(|(id, _, _)| lock(&relay2).knows(&id));
+                            if !known {
+                                let reply = lock(&probes2).bindings.reply(now(), from, transaction);
+                                if let Some(bytes) = reply {
+                                    let _ = socket.send_to(&bytes, from).await;
+                                }
+                                continue;
+                            }
                         }
                         let (to, notices) = {
                             let mut relay = lock(&relay2);
@@ -243,6 +280,17 @@ impl RelayService {
         let now = Time(u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX));
         let relay = lock(&self.relay);
         (relay.limited_now(now), relay.limited())
+    }
+
+    /// 只对普通牵线中两个经过 QUIC 验证的出口 IP 开放临时 STUN。
+    fn allow_binding(&self, msg: &SignalMsg) {
+        let SignalMsg::Peer { addr, you, .. } = msg else {
+            return;
+        };
+        let now = Time(u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let mut probes = lock(&self.probes);
+        probes.bindings.allow(now, *addr);
+        probes.bindings.allow(now, *you);
     }
 
     /// 设备 `device` 最近一次的 NAT 探测包是从哪个地址来的。
@@ -519,12 +567,54 @@ async fn serve_session_log(
 }
 
 /// 一次连接的中继安排。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RelayPlan {
     /// 中继地址、会话号和票据；`None` 表示没有中继可用。
     pub relay: Option<(SocketAddr, SessionId, [u8; TICKET_LEN])>,
+    /// 媒体占独立端口，签发时沿用控制连接的节点、会员身份和计费账户。
+    pub media: Option<MediaTicket>,
     /// 给用户看的说明：走会员通道还是免费通道，或者为什么没有中继。
     pub note: String,
+}
+
+impl std::fmt::Debug for RelayPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayPlan")
+            .field("addr", &self.relay.map(|(a, _, _)| a))
+            .field("media", &self.media.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayPlan {
+    /// 统一选点后签两张票据。只有实际发送登记包时才占用中继资源。
+    #[must_use]
+    pub fn signed(
+        addr: SocketAddr,
+        key: &[u8],
+        caller: &DeviceId,
+        account: AccountId,
+        vip: bool,
+        note: String,
+    ) -> Self {
+        let control = issue_ticket(key, caller, account, vip, TICKET_TTL_MS);
+        let media = issue_ticket(key, caller, account, vip, MEDIA_TICKET_TTL_MS);
+        match (control, media) {
+            (Some((id, ticket)), Some((session, media_ticket))) if id != session => Self {
+                relay: Some((addr, id, ticket)),
+                media: Some(MediaTicket {
+                    session,
+                    ticket: media_ticket,
+                }),
+                note,
+            },
+            _ => Self {
+                relay: None,
+                media: None,
+                note: "中继票据签发失败".to_owned(),
+            },
+        }
+    }
 }
 
 /// 信令服务向“目录”查询：这次连接的中继放在哪台节点上、集群里有哪些节点。
@@ -544,7 +634,21 @@ pub fn sign_ticket(
     account: AccountId,
     vip: bool,
 ) -> (SessionId, [u8; TICKET_LEN]) {
-    let session = new_session_id().unwrap_or_default();
+    // 历史调用方的接口不带错误。取随机数失败时返回无法登记的空凭据，不能签发固定的会话号。
+    issue_ticket(key, caller, account, vip, TICKET_TTL_MS).unwrap_or(([0; 16], [0; TICKET_LEN]))
+}
+
+fn issue_ticket(
+    key: &[u8],
+    caller: &DeviceId,
+    account: AccountId,
+    vip: bool,
+    ttl_ms: u64,
+) -> Option<(SessionId, [u8; TICKET_LEN])> {
+    if key.iter().all(|&byte| byte == 0) {
+        return None;
+    }
+    let session = new_session_id().filter(|id| *id != [0; 16])?;
     let mut subject = [0u8; 8];
     for (d, s) in subject.iter_mut().zip(caller.iter()) {
         *d = *s;
@@ -554,18 +658,20 @@ pub fn sign_ticket(
         account,
         vip,
         subject,
-        expires_ms: wall_ms().saturating_add(TICKET_TTL_MS),
+        expires_ms: wall_ms().saturating_add(ttl_ms),
     }
     .seal(key);
     let mut fixed = [0u8; TICKET_LEN];
     for (d, s) in fixed.iter_mut().zip(ticket.iter()) {
         *d = *s;
     }
-    (session, fixed)
+    Some((session, fixed))
 }
 
 /// 票据的有效期。
 const TICKET_TTL_MS: u64 = 60_000;
+// 媒体须等用户确认中继（最多 60 秒）及画面授权，再开始登记。过期或换端口时整条重拨。
+const MEDIA_TICKET_TTL_MS: u64 = TICKET_TTL_MS + 60_000;
 
 /// 单机部署的目录：中继就是本机的中继；会员令牌用本机的密钥验证；集群只有自己。
 pub struct LocalDirectory {
@@ -610,17 +716,15 @@ impl Directory for LocalDirectory {
         let Some(relay) = &self.relay else {
             return RelayPlan {
                 relay: None,
-                note: "服务器没有开中继".into(),
+                media: None,
+                note: "服务器没有提供中继".into(),
             };
         };
         let vip = member.is_some();
         let id = member.map_or(PUBLIC_ACCOUNT, |m| m.id);
-        let (session, ticket) = sign_ticket(relay.key(), caller, id, vip);
         let channel = if vip { "会员通道" } else { "免费通道" };
-        RelayPlan {
-            relay: Some((relay.addr(), session, ticket)),
-            note: why.map_or_else(|| channel.to_owned(), |w| format!("{channel}（{w}）")),
-        }
+        let note = why.map_or_else(|| channel.to_owned(), |w| format!("{channel}（{w}）"));
+        RelayPlan::signed(relay.addr(), relay.key(), caller, id, vip, note)
     }
 
     fn nodes(&self) -> Vec<(SocketAddr, DeviceId, bool)> {
@@ -669,6 +773,42 @@ fn new_session_id() -> Option<SessionId> {
     let mut id = [0u8; 16];
     ring::rand::SystemRandom::new().fill(&mut id).ok()?;
     Some(id)
+}
+
+// 与普通牵线分开，确保没有先发地址、再在拨号端过滤的时间窗口。
+async fn introduce_private(
+    state: &SignalState,
+    caller: DeviceId,
+    lookup: RelayTarget,
+    account: &str,
+    send: &mut quinn::SendStream,
+) -> Result<(), NetError> {
+    let target = match lookup {
+        RelayTarget::Device(id) => Some(id),
+        RelayTarget::Code(code) => lock(&state.registry).device_of(code),
+    };
+    let Some(target) = target.filter(|id| lock(&state.registry).is_online(id)) else {
+        return write_signal(send, &SignalMsg::NotFound).await;
+    };
+    let plan = state.directory.plan_relay(&caller, account);
+    let grant = plan.relay.map(|(addr, session, ticket)| RelayGrant {
+        addr,
+        session,
+        ticket,
+        side: 0,
+        media: plan.media,
+    });
+    let intro = lock(&state.registry).connect_private(caller, target, grant, plan.note);
+    if let Some((conn, msg)) = intro.to_host {
+        let host = lock(&state.outboxes).get(&conn).cloned();
+        let Some(host) = host else {
+            return write_signal(send, &SignalMsg::NotFound).await;
+        };
+        if host.send(msg).await.is_err() {
+            return write_signal(send, &SignalMsg::NotFound).await;
+        }
+    }
+    write_signal(send, &intro.to_controller).await
 }
 
 /// 控制端要连 `target`（`None` 表示找不到这台设备）：分配中继，通知被控端，回复控制端。
@@ -722,8 +862,20 @@ async fn introduce(
         let intro = registry.connect(&caller, &target, relay, nonce, &probe_of);
         (intro, registry.nat_of(&target).is_some())
     };
-    if let SignalMsg::Peer { note, .. } = &mut intro.to_controller {
+    if let SignalMsg::Peer { note, relay, .. } = &mut intro.to_controller {
         note.clone_from(&plan.note);
+        if let Some(grant) = relay {
+            grant.media = plan.media;
+        }
+    }
+    if let Some((
+        _,
+        SignalMsg::Incoming {
+            relay: Some(grant), ..
+        },
+    )) = &mut intro.to_host
+    {
+        grant.media = plan.media;
     }
     let plan = intro
         .to_controller
@@ -757,7 +909,9 @@ async fn introduce(
     if let Some((host_conn, msg)) = intro.to_host {
         let host = lock(&state.outboxes).get(&host_conn).cloned();
         if let Some(host) = host {
-            let _ = host.send(msg).await;
+            if let (Ok(()), Some(service)) = (host.send(msg).await, &state.relay) {
+                service.allow_binding(&intro.to_controller);
+            }
         }
     }
     write_signal(send, &intro.to_controller).await
@@ -934,6 +1088,9 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                     let list = SignalMsg::NodeList { nodes: state.directory.nodes(), features: FEATURE_WATCH };
                     if let Err(e) = write_signal(&mut send, &list).await { break Err(e); }
                 }
+                Ok(SignalMsg::RelayConnect { target, account }) => {
+                    if let Err(e) = introduce_private(&state, *link.peer_fingerprint(), target, &account, &mut send).await { break Err(e); }
+                }
                 Ok(SignalMsg::ConnectCode { code, locals, account }) => {
                     let target = lock(&state.registry).device_of(code);
                     if target.is_none() {
@@ -960,6 +1117,8 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                     | SignalMsg::Probe { .. }
                     | SignalMsg::Peer { .. }
                     | SignalMsg::Incoming { .. }
+                    | SignalMsg::RelayIncoming { .. }
+                    | SignalMsg::RelayPeer { .. }
                     | SignalMsg::Presence { .. }
                     | SignalMsg::NotFound,
                 ) => break Err(NetError::Protocol("设备不该发这种信令")),
@@ -1093,6 +1252,21 @@ impl Drop for SignalService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn uninitialized_ticket_key_neither_starts_nor_signs() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        for key in [vec![], vec![0; 32]] {
+            let plan =
+                RelayPlan::signed(addr, &key, &[8; 32], PUBLIC_ACCOUNT, false, String::new());
+            assert!(plan.relay.is_none() && plan.media.is_none());
+            let options = RelayOptions {
+                key,
+                ..RelayOptions::local()
+            };
+            assert!(RelayService::start_with(addr, None, options).await.is_err());
+        }
+    }
 
     #[test]
     fn codes_derive_from_the_fingerprint() {

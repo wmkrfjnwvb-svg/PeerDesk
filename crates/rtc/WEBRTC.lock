@@ -1,0 +1,10 @@
+channel=Stable
+milestone=159
+branch=refs/branch-heads/8154
+revision=e4a7ca72d35873b589b3b5cb85bb016c60b2534d
+tree=33f2e295dffc1b3664d07b7a53dfd5feb6b19521
+depot_tools=96a7c1418eedaa6bea333a8941e8a0078681b4d0
+deps_sha256=53b751c91be5edcac94dcbe4d089217d57f721585bf86a5d82d79193b8ea3d31
+Linux=159.0.8154.112
+Mac=159.0.8154.113
+Windows=159.0.8154.113
