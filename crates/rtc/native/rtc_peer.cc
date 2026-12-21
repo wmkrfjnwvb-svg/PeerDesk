@@ -74,6 +74,9 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       : base_(base.CreateCopy()), viewer_(viewer) {}
 
   std::string Lookup(absl::string_view key) const override {
+    // M159 gates negotiation and repair generation separately.
+    if (key == "WebRTC-FlexFEC-03-Advertised" || key == "WebRTC-FlexFEC-03")
+      return "Enabled";
     if (key == "WebRTC-RFC8888CongestionControlFeedback")
       return "Enabled,offer:true";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
@@ -274,6 +277,8 @@ std::string Summarize(const webrtc::RTCStatsReport& report,
       AddCounter(line, "rtx_received", *s->retransmitted_packets_received);
     if (s->fec_packets_received)
       AddCounter(line, "fec_received", *s->fec_packets_received);
+    if (s->fec_bytes_received)
+      AddCounter(line, "fec_payload_bytes", *s->fec_bytes_received);
     if (s->jitter_buffer_delay)
       AddMeasurement(line, "total_jitter_buffer_us",
                      *s->jitter_buffer_delay * 1000000);
