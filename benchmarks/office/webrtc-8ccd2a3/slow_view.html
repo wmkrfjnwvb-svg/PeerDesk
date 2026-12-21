@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PeerDesk · 输入到可见</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f9;color:#16253b;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1150px;margin:24px auto;padding:0 22px}header,nav,.line,.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between;padding:0 0 16px}b{font-weight:650}header b{letter-spacing:.7px}h1{margin:2px 0;font-size:27px;letter-spacing:-.6px}small,footer,.note{color:#5b687c;font-size:13px}.tab{color:#14534a;background:#daf2ea;border-radius:7px;padding:5px 9px}select,button{background:white;color:inherit;font:inherit;border-radius:7px;padding:6px 11px;border:1px solid #d5dde8;cursor:pointer}button:hover{background:#e4ecf8}button.primary{background:#194579;color:white;border-color:#194579}label{display:grid;gap:4px;color:#556279;font-size:12px}select{color:#16253b;font-size:14px}section{border-radius:14px;border:1px solid #dce1e9;background:white;margin:15px 0;padding:16px}#stats{display:flex;flex-wrap:wrap;gap:10px 36px}#stats b{display:block;font-size:22px}#stats span{color:#5b687c;font-size:12px}.controls{margin:16px 0 8px}.controls input{flex:1;min-width:120px;accent-color:#194579}.time{font:600 16px monospace}#graph{overflow-x:auto}svg{width:100%;display:block;min-width:700px}text{font-size:13px;font-family:inherit;fill:#334358}g.item{cursor:pointer}g.item:hover rect.bg{fill:#e3effe}.mark{display:inline-block;height:10px;width:10px;border-radius:3px;margin-right:5px}.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:12px}.details{background:#f1f5fa;padding:12px;border-radius:9px;margin-top:10px}.details b{margin-right:10px}footer{padding:2px 0 24px}a{color:#155385}.note{margin:4px 0}strong{font-weight:650}.badge{margin-left:auto}button:focus-visible,select:focus-visible{outline:solid 2px #35a5c2}
+@media(max-width:600px){main{margin:15px auto;padding:0 10px}section{padding:10px}#stats{gap:8px 18px}#stats b{font-size:18px}.controls input{order:2;flex-basis:100%}h1{font-size:23px}}
+</style>
+<main><header><div><small>PEERDESK　/　H.264　/　WebRTC M159</small><h1>每次输入，什么时候看得见？</h1><div class="note">按原始时钟重放交互日志　·　只用解码画面的像素标记确认可见</div></div><b class="tab">办公仿真　目标 30 FPS</b></header>
+<nav><label>编码与显示方案<select id="arm"><option value="F1">F1　乱序反馈</option><option value="U">U　双帧显示</option><option value="D">D　变化帧 QP 上限</option><option value="E">E　单次超支缓升</option></select></label><label>网络<select id="net"><option>4G</option><option>5G</option><option value="Microsoft">微软</option><option value="other">局域网</option></select></label><label>路径<select id="route"><option value="direct">直连</option><option value="relay">中继</option></select></label><label>刷新相位<select id="phase"></select></label>
+<small class="badge" id="key"></small></nav>
+<section><div id="stats"></div><div class="controls"><button id="play" class="primary">播放</button><select id="speed" aria-label="速度"><option value=".1">10 倍慢放</option><option value=".25">4 倍慢放</option><option value="1">原速</option></select><input id="slider" type="range" min="0" step="1" aria-label="重放时间"><span class="time" id="time"></span><button id="prev">上一次</button><button id="next">下一次</button><button id="miss">下个未达标</button></div>
+<div class="note">横轴从每次操作发出开始，单位为毫秒。蓝色游标标出当前选中的操作。点击任意一行查看对应帧。</div>
+<div id="graph"></div><div class="legend" id="legend"></div><div class="details" id="info"></div></section>
+<footer>同一路传输的 16 种刷新相位共用网络与解码结果。上方数字仅汇总所选相位的完整回放。P95 只统计像素已确认的输入。取图未识别表示无法从像素确认该次输入，不能据此判断文字可读性。条形图使用受理观察、解码输出和刷新时间。实际设备的编码耗时、界面合成和显示器延迟需另测。<br>首轮对照　F1 be9355b　·　U 818ce78　·　D 73ea7c7　·　E ef8a807</footer></main>
+<script>
+const data=/*DATA*/;
+const el=s=>document.getElementById(s),fmt=t=>t==null?'—':(t/1000).toFixed(1), colors=['#64779b','#a3c3dc','#5072c4','#c4d5f5'],names=['输入送达','等到编码受理观察','受理到解码输出','等刷新'];
+const outcomes={timely:['按时可见','#087961'],late:['迟到','#a74a00'],pixel_unknown:['取图未识别','#aa3e51'],overwritten:['已被覆盖','#6448a8'],no_offer:['未单独提交','#657084'],not_accepted:['未受理','#657084'],no_decode:['无解码输出','#657084'],end_pending:['结束时待显示','#657084']},kind={typing:'打字',scrolling:'滚动',dragging:'拖动',switching:'切换'};
+for(let n=0;n<16;n++)el('phase').add(new Option(n,n));
+el('legend').innerHTML=names.map((x,i)=>'<span><i class="mark" style="background:'+colors[i]+'"></i>'+x+'</span>').join('')+'<span>┊ 输入可见预算</span><span>● 像素确认</span>';
+let a,i,t,run=false,stamp=0,span,rendered=-1,handle;
+function load(){pause();a=data[['arm','net','route','phase'].map(x=>el(x).value).join('.')];let rows=a.rows,ok=rows.filter(x=>x[13]=='timely'),vis=rows.filter(x=>x[7]!=null).map(x=>x[7]-x[2]).sort((a,b)=>a-b);
+let vals=[['按时可见',ok.length+' / '+rows.length],['最终可见',vis.length+' / '+rows.length],['可见延迟 P95',fmt(vis[Math.ceil(.95*vis.length)-1])+' ms'],['可见预算',fmt(a.budget)+' ms'],['取图未识别',rows.filter(x=>x[13]=='pixel_unknown').length]];
+el('stats').innerHTML=vals.map(([k,v])=>'<div><span>'+k+'</span><b>'+v+'</b></div>').join('');
+el('key').textContent='任务 '+a.key;el('slider').min=rows[0][2]/1000;el('slider').max=Math.max(...rows.map(x=>Math.max(...x.slice(2,8).map(n=>n||0))))/1000;
+el('miss').disabled=ok.length===rows.length;let old=i===undefined?50:i;select(Math.min(old,rows.length-1))}
+function pause(){cancelAnimationFrame(handle);run=false;el('play').textContent='播放'}
+function select(n){pause();i=Math.max(0,Math.min(n,a.rows.length-1));t=a.rows[i][2];rendered=-1;render()}
+function render(){el('time').textContent=(t/1e6).toFixed(3)+' s';el('slider').value=t/1000;
+if(i===rendered)return;rendered=i;
+let start=Math.max(0,Math.min(i-4,a.rows.length-10)),r=a.rows.slice(start,start+10);
+span=Math.max(200,Math.ceil(Math.max(a.budget,...r.map(x=>Math.max(...x.slice(2,8).map(n=>n||0))-x[2]))/100000)*100);
+let pos=v=>143+Math.min(1,Math.max(0,v/(span*1000)))*523;
+let svg='<svg viewBox="0 0 1030 367"><text x="12" y="27">输入　/　操作</text><text x="702" y="27">帧号</text><text x="772" y="27">QP</text><text x="833" y="27">判定</text><text x="1016" text-anchor="end" y="27">可见 ms</text>';
+for(let n=0;n<=4;n++){let x=pos(n*span*250);svg+='<text text-anchor="middle" x="'+x+'" y="27">'+n*span/4+'</text>'}
+r.forEach((v,j)=>{let y=41+j*32,cur=i===start+j,c=outcomes[v[13]]||[v[13],'#666'];svg+='<g class="item" data-j="'+(start+j)+'"><rect class="bg" width="1030" height="31" rx="5" y="'+y+'" fill="'+(cur?'#e4efff':j%2?'#f7f9fc':'white')+'"/>';if(cur)svg+='<rect x="1" width="4" y="'+y+'" height="31" fill="#2259b0"/>';
+function label(x,str,color,align){svg+='<text x="'+x+'" y="'+(y+20)+'" style="fill:'+(color||'#344359')+'" text-anchor="'+(align||'start')+'">'+str+'</text>'}
+label(12,'#'+v[0]);label(63,kind[v[1]]);label(702,v[8]??'—');label(772,v[10]??'—');label(833,c[0],c[1]);label(1016,v[7]===null?'—':fmt(v[7]-v[2]),c[1],'end');
+for(let k=2;k<6;k++){if(v[k]==null||v[k+1]==null)continue;let x=pos(v[k]-v[2]),end=pos(v[k+1]-v[2]);svg+='<rect x="'+x+'" y="'+(y+10)+'" width="'+Math.max(0,end-x)+'" height="11" fill="'+colors[k-2]+'"/>'}
+if(v[7]!=null)svg+='<circle cx="'+pos(v[7]-v[2])+'" cy="'+(y+15.5)+'" r="4" fill="'+c[1]+'"/>';svg+='</g>'});
+let p=pos(a.budget);el('graph').innerHTML=svg+'<path pointer-events="none" d="M'+p+' 35V363" stroke="#be623d" stroke-dasharray="4 4"/></svg>';
+let v=a.rows[i],ms=n=>v[n]===null?'—':'+'+fmt(v[n]-v[2])+' ms';el('info').innerHTML='<b>输入 #'+v[0]+'　'+kind[v[1]]+'</b>发出 '+(v[2]/1e6).toFixed(3)+' s　·　注入 '+ms(3)+'　·　受理观察 '+ms(4)+'　·　解码输出 '+ms(5)+'　·　取图 '+ms(6)+'<br>选取帧 '+(v[8]??'—')+'　·　缩放 '+(v[9]===null?'—':v[9]/10+'%')+'　·　QP '+(v[10]??'—')+'　·　编码单元 '+(v[11]??'—')+' B　·　净预算 '+(v[12]??'—')+' B'}
+function seek(value){t=Math.min(value,Number(el('slider').max)*1000);i=a.rows.length-1;while(i>0&&a.rows[i][2]>t)i--;render()}
+function step(now){if(!run)return;seek(t+(now-stamp)*1000*Number(el('speed').value));stamp=now;if(t>=Number(el('slider').max)*1000)pause();else handle=requestAnimationFrame(step)}
+el('play').onclick=()=>{if(run)return pause();if(t>=Number(el('slider').max)*1000)seek(a.rows[0][2]);stamp=performance.now();run=true;el('play').textContent='暂停';handle=requestAnimationFrame(step)};
+el('slider').oninput=e=>{pause();seek(e.target.value*1000)};
+el('graph').onclick=e=>{const g=e.target.closest('g.item');if(g)select(Number(g.dataset.j))};
+el('prev').onclick=()=>select(i-1);el('next').onclick=()=>select(i+1);
+el('miss').onclick=()=>{for(let j=1;j<=a.rows.length;j++){let n=(i+j)%a.rows.length;if(a.rows[n][13]!='timely')return select(n)}};
+for(let k of ['arm','route','net','phase'])el(k).onchange=load;load();
+</script></html>
