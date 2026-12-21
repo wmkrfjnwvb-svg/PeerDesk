@@ -168,6 +168,10 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (key == "WebRTC-RFC8888CongestionControlFeedback")
       return "Enabled,offer:true";
+    // Recover from a loss limit without the extra padding state. This also
+    // changes the ACK candidate in ALR. Ordinary probing remains enabled.
+    if (!viewer_ && key == "WebRTC-Bwe-LossBasedBweV2")
+      return "PaddingDuration:0ms";
     if (viewer_ && key == "PeerDesk-CoalesceFeedback")
       return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
