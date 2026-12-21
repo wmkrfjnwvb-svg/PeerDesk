@@ -48,6 +48,18 @@ const SILENCE_LOST_US: u64 = 3_000_000;
 /// 仅首屏使用，在解码线程检查当前码流。放行后丢弃，后续不再检查。
 pub type StartupProbe = Box<dyn FnMut(&DecodeJob) -> bool + Send>;
 
+/// 一幅已解码的候选图。received 是原生回调的本地到达时间，尚未上屏。
+#[cfg(feature = "webrtc")]
+#[derive(Debug, Clone, Copy)]
+pub struct RealtimePicture<'a> {
+    pub frame_id: u32,
+    pub picture: &'a Picture,
+    pub source: Option<u64>,
+    pub inputs: Option<u32>,
+    pub received: std::time::Instant,
+    pub burst: bool,
+}
+
 /// 画面去向。窗口显示实现这个接口。
 pub trait ScreenSink: Send {
     /// 认证后由被控端声明的限制。每条新连接单独通知，独立于本地暂停输入。
@@ -55,6 +67,22 @@ pub trait ScreenSink: Send {
 
     /// 新的实时播放会话。无须等待旧版首屏质量门槛，先清掉上一代的待显示帧。
     fn begin_realtime(&mut self) {}
+
+    /// 本地刚发起输入。仅用于显示调度，重发和对端确认不重复通知。
+    #[cfg(feature = "webrtc")]
+    fn local_input(&mut self) {}
+
+    /// 在同一次调用中交出这次刷新可选的两张图。积压到三张时只保留最新图并设置 burst。
+    /// 没有刷新时钟的接收端直接使用最新图。
+    #[cfg(feature = "webrtc")]
+    fn deliver_realtime(
+        &mut self,
+        _older: Option<RealtimePicture<'_>>,
+        latest: RealtimePicture<'_>,
+        ready: bool,
+    ) {
+        self.deliver(latest.frame_id, ready, latest.picture);
+    }
 
     /// 默认直接呈现。需要等待的窗口只缓存最新候选，不阻塞解码和反馈。
     fn startup_probe(&self) -> Option<StartupProbe> {
@@ -589,6 +617,9 @@ pub async fn run(
                         tracer.record(now, trace, Stage::FrameDelivered, u64::from(id));
                     }
                     let presenting = std::time::Instant::now();
+                    #[cfg(feature = "webrtc")]
+                    receipt.deliver(&mut *sink, id, ready, picture);
+                    #[cfg(not(feature = "webrtc"))]
                     sink.deliver(id, ready, picture);
                     present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
                 }
@@ -744,6 +775,8 @@ pub async fn run(
             event = input.recv(), if input_open => match event {
                 Some(_) if view_only => continue,
                 Some(event) => {
+                    #[cfg(feature = "webrtc")]
+                    sink.local_input();
                     // 只计按下和文本等事件。可合并的鼠标移动从不进入输入延迟样本。
                     media.input(link.now(), sender.next_seq(), &event);
                     sender.push(event);

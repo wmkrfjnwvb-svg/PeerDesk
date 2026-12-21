@@ -2,19 +2,69 @@
 //! 输入到 GUI 提交在控制端同一时钟测量，与实际取图日志用 frame_id 对齐。
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use peerdesk_core::frame::Picture;
 use peerdesk_core::input::InputEvent;
 use peerdesk_core::proto::Caps;
 use peerdesk_core::video::VideoDecoder;
 use peerdesk_core::Time;
 
-use super::{reaction_summary, LinkQuality, Output, Submission, Totals};
+use super::{
+    reaction_summary, LinkQuality, Output, RealtimePicture, ScreenSink, Submission, Totals,
+};
+use crate::rtc::{FrameBatch, Received};
 use crate::{Link, NetError};
 
 pub(super) struct Receipt {
+    // Only the newest candidate contributes to submission statistics.
+    older: Option<Received>,
+    stamped: bool,
     source: Option<u64>,
     inputs: Option<u32>,
     bytes: u64,
+    received: Instant,
+    burst: bool,
+}
+
+impl Receipt {
+    pub(super) fn deliver(
+        &self,
+        sink: &mut dyn ScreenSink,
+        id: u32,
+        ready: bool,
+        picture: &Picture,
+    ) {
+        // 新源帧统计仍可独立使用 source。显示调度只采用协商过的完整水位。
+        let stamp = |id: u32, source: Option<u64>, inputs: Option<u32>| {
+            source
+                .zip(inputs)
+                .filter(|_| self.stamped && id != 0)
+                .unzip()
+        };
+        let older = self.older.as_ref().map(|old| {
+            let frame = &old.frame;
+            let (source, inputs) = stamp(frame.frame_id, frame.source, frame.inputs);
+            RealtimePicture {
+                frame_id: frame.frame_id,
+                picture: &frame.picture,
+                source,
+                inputs,
+                received: old.received,
+                burst: false,
+            }
+        });
+        let (source, inputs) = stamp(id, self.source, self.inputs);
+        let latest = RealtimePicture {
+            frame_id: id,
+            picture,
+            source,
+            inputs,
+            received: self.received,
+            burst: self.burst,
+        };
+        sink.deliver_realtime(older, latest, ready);
+    }
 }
 
 #[derive(Default)]
@@ -82,7 +132,11 @@ impl Video {
     }
 
     pub async fn recv(&mut self) -> Result<Output, NetError> {
-        let frame = self.viewer.recv().await?;
+        let FrameBatch {
+            older,
+            latest: Received { frame, received },
+            burst,
+        } = self.viewer.recv().await?;
         self.backend = frame.backend;
         Ok(Output {
             id: frame.frame_id,
@@ -91,9 +145,13 @@ impl Video {
             decode_us: frame.decode_us,
             first_packet: None,
             receipt: Receipt {
+                older,
+                stamped: self.stamped,
                 source: frame.source,
                 inputs: frame.inputs,
                 bytes: u64::try_from(frame.bytes).unwrap_or(u64::MAX),
+                received,
+                burst,
             },
         })
     }
@@ -223,7 +281,81 @@ impl InputTimes {
 
 #[cfg(test)]
 mod tests {
-    use super::{advance, per_second, InputTimes, Time};
+    use super::{
+        advance, per_second, InputTimes, Instant, Picture, RealtimePicture, Receipt, Received,
+        ScreenSink, Time,
+    };
+
+    #[test]
+    fn a_pair_is_offered_once_and_default_sinks_only_draw_the_latest() {
+        struct Latest(Vec<u32>);
+        impl ScreenSink for Latest {
+            fn present(&mut self, _: &Picture) {}
+            fn deliver(&mut self, id: u32, ready: bool, _: &Picture) {
+                assert!(ready);
+                self.0.push(id);
+            }
+        }
+        struct Display {
+            calls: usize,
+            stamped: bool,
+        }
+        impl ScreenSink for Display {
+            fn present(&mut self, _: &Picture) {}
+            fn deliver_realtime(
+                &mut self,
+                older: Option<RealtimePicture<'_>>,
+                latest: RealtimePicture<'_>,
+                ready: bool,
+            ) {
+                self.calls += 1;
+                assert!(ready && !latest.burst);
+                assert_eq!(latest.frame_id, 2);
+                assert_eq!(latest.source, self.stamped.then_some(12));
+                assert_eq!(latest.inputs, self.stamped.then_some(4));
+                assert!(older.is_some_and(|old| old.frame_id == 1
+                    && old.received < latest.received
+                    && old.source == self.stamped.then_some(11)
+                    && old.inputs == self.stamped.then_some(3)));
+            }
+        }
+        let at = Instant::now();
+        let picture = Picture::Presented {
+            width: 16,
+            height: 16,
+        };
+        let mut receipt = Receipt {
+            older: Some(Received {
+                frame: peerdesk_rtc::Decoded {
+                    rtp_timestamp: 10,
+                    picture: picture.clone(),
+                    frame_id: 1,
+                    source: Some(11),
+                    inputs: Some(3),
+                    decode_us: 1,
+                    bytes: 8,
+                    backend: String::new(),
+                    render_ms: 0,
+                },
+                received: at,
+            }),
+            stamped: true,
+            source: Some(12),
+            inputs: Some(4),
+            bytes: 8,
+            received: at + std::time::Duration::from_millis(1),
+            burst: false,
+        };
+        let mut latest = Latest(Vec::new());
+        receipt.deliver(&mut latest, 2, true, &picture);
+        assert_eq!(latest.0, [2]);
+        for stamped in [true, false] {
+            receipt.stamped = stamped;
+            let mut display = Display { calls: 0, stamped };
+            receipt.deliver(&mut display, 2, true, &picture);
+            assert_eq!(display.calls, 1);
+        }
+    }
 
     #[test]
     fn fresh_fps_excludes_unknown_duplicate_and_reordered_sources() {

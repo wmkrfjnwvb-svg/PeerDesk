@@ -6,6 +6,7 @@
 //! 做的时候再加字段，并在 e2e 里加对应的场景（例如 4K144、100 Mbps）守住。
 
 pub mod presentation;
+pub mod scanout;
 
 /// 一个模式的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

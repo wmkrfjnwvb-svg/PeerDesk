@@ -4,12 +4,12 @@ pub(crate) mod bulk;
 pub mod desktop;
 mod signaling;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant as Arrival};
 
 use peerdesk_core::video::VideoDecoder;
 use peerdesk_rtc::{Codec, Config, Decoded, Event, Events, Peer, Relay, Route, Sample, Signal};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant, Interval, MissedTickBehavior};
 
@@ -123,11 +123,107 @@ enum Notice {
     Stats(String),
 }
 
+#[derive(Debug)]
+pub(crate) struct Received {
+    pub(crate) frame: Decoded,
+    pub(crate) received: Arrival,
+}
+
+// Each peer owns a fresh mailbox. Only move values under the lock. In particular,
+// never run the sink, wake a task or release a displaced picture while holding it.
+#[derive(Debug)]
+pub(crate) struct FrameBatch {
+    pub(crate) older: Option<Received>,
+    pub(crate) latest: Received,
+    pub(crate) burst: bool,
+}
+
+struct FrameSender {
+    slots: Arc<Mutex<Option<FrameBatch>>>,
+    wake: mpsc::Sender<()>,
+}
+
+struct FrameReceiver {
+    slots: Arc<Mutex<Option<FrameBatch>>>,
+    wake: mpsc::Receiver<()>,
+}
+
+fn frame_channel() -> (FrameSender, FrameReceiver) {
+    let slots = Arc::new(Mutex::new(None));
+    let (wake, events) = mpsc::channel(1);
+    (
+        FrameSender {
+            slots: slots.clone(),
+            wake,
+        },
+        FrameReceiver {
+            slots,
+            wake: events,
+        },
+    )
+}
+
+impl FrameSender {
+    fn present(&self, picture: &Decoded) {
+        let received = Arrival::now();
+        let mut next = FrameBatch {
+            older: None,
+            latest: Received {
+                frame: picture.clone(),
+                received,
+            },
+            burst: false,
+        };
+        let displaced = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            // After a third arrival, keep only the newest until the consumer
+            // catches up. A fourth arrival must not resurrect the third.
+            let displaced = match slots.take() {
+                Some(prev) if prev.burst || prev.older.is_some() => {
+                    next.burst = true;
+                    Some(prev)
+                }
+                Some(prev) => {
+                    next.older = Some(prev.latest);
+                    None
+                }
+                None => None,
+            };
+            *slots = Some(next);
+            displaced
+        };
+        // Full means the receiver already has a wakeup. No frames reside in
+        // this channel and closure is local to this peer.
+        let _ = self.wake.try_send(());
+        drop(displaced);
+    }
+}
+
+impl FrameReceiver {
+    async fn recv(&mut self) -> Option<FrameBatch> {
+        loop {
+            // Hand off the complete batch. The UI must not see the first
+            // candidate before it learns that the second is already here.
+            let pending = self
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if pending.is_some() {
+                return pending;
+            }
+            // A notification may cover both arrivals or already be stale.
+            // The only await is cancellation-safe and never owns a picture.
+            self.wake.recv().await?;
+        }
+    }
+}
+
 struct Callbacks {
     local: mpsc::Sender<Message>,
     inbox: mpsc::Sender<Notice>,
     error: mpsc::Sender<NetError>,
-    frames: watch::Sender<Option<Decoded>>,
+    frames: FrameSender,
 }
 
 impl Events for Callbacks {
@@ -155,8 +251,7 @@ impl Events for Callbacks {
             }
             Event::State(_) => return,
             Event::Presented(picture) => {
-                // At most the latest image waits for the consumer. This is after decode.
-                self.frames.send_replace(Some(picture.clone()));
+                self.frames.present(picture);
                 return;
             }
             Event::Failed(reason) => {
@@ -195,13 +290,13 @@ impl Connection {
         link: &Arc<Link>,
         config: Config,
         codec: Codec,
-    ) -> Result<(Self, watch::Receiver<Option<Decoded>>), NetError> {
+    ) -> Result<(Self, FrameReceiver), NetError> {
         let sender = matches!(codec, Codec::Send(_));
         let (send, recv) = signaling::bind(link, sender, &config.route).await?;
         let (error, errors) = mpsc::channel(1);
         let (tx, inbox) = mpsc::channel(144);
         let (local, rx) = mpsc::channel(132);
-        let (frames, images) = watch::channel(None);
+        let (frames, images) = frame_channel();
         let mut io = JoinSet::new();
         let (tx_read, error_read, error_write) = (tx.clone(), error.clone(), error.clone());
         io.spawn(async move {
@@ -343,7 +438,7 @@ pub(crate) async fn start_host(link: &Arc<Link>, opts: &HostOptions) -> Result<H
 
 pub(crate) struct Viewer {
     session: Connection,
-    images: watch::Receiver<Option<Decoded>>,
+    images: FrameReceiver,
 }
 
 impl Viewer {
@@ -351,16 +446,13 @@ impl Viewer {
         self.session.stats
     }
 
-    pub(crate) async fn recv(&mut self) -> Result<Decoded, NetError> {
+    pub(crate) async fn recv(&mut self) -> Result<FrameBatch, NetError> {
         loop {
             tokio::select! {
                 biased;
                 event = self.session.service() => { event?; }
-                result = self.images.changed() => {
-                    result.map_err(|_| NetError::Closed("媒体接收已停止".into()))?;
-                    if let Some(frame) = self.images.borrow_and_update().as_ref() {
-                        return Ok(frame.clone());
-                    }
+                result = self.images.recv() => {
+                    return result.ok_or_else(|| NetError::Closed("媒体接收已停止".into()));
                 }
             }
         }
@@ -390,6 +482,82 @@ pub(crate) async fn start_viewer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn picture(id: u32) -> Decoded {
+        Decoded {
+            rtp_timestamp: id,
+            picture: peerdesk_core::frame::Picture::Presented {
+                width: 16,
+                height: 16,
+            },
+            frame_id: id,
+            source: Some(u64::from(id)),
+            inputs: Some(0),
+            decode_us: 1,
+            bytes: 8,
+            backend: String::new(),
+            render_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn two_arrivals_keep_order_and_the_original_callback_clock() {
+        let (tx, mut rx) = frame_channel();
+        let start = Arrival::now();
+        tx.present(&picture(1));
+        let between = Arrival::now();
+        tx.present(&picture(2));
+        let end = Arrival::now();
+        drop(tx);
+        assert!(rx.recv().await.is_some_and(|pair| {
+            !pair.burst
+                && pair.older.is_some_and(|old| {
+                    old.frame.frame_id == 1 && (start..=between).contains(&old.received)
+                })
+                && pair.latest.frame.frame_id == 2
+                && (between..=end).contains(&pair.latest.received)
+        }));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn backlog_collapses_until_consumed_then_accepts_a_new_pair() {
+        let (tx, mut rx) = frame_channel();
+        for id in 1..=4 {
+            tx.present(&picture(id));
+        }
+        assert!(rx
+            .recv()
+            .await
+            .is_some_and(|f| f.older.is_none() && f.latest.frame.frame_id == 4 && f.burst));
+        tx.present(&picture(5));
+        tx.present(&picture(6));
+        drop(tx);
+        assert!(rx.recv().await.is_some_and(|pair| {
+            !pair.burst
+                && pair.older.is_some_and(|old| old.frame.frame_id == 5)
+                && pair.latest.frame.frame_id == 6
+        }));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_receive_leaves_no_stale_picture_or_lost_wakeup() {
+        let (tx, mut rx) = frame_channel();
+        tx.present(&picture(1));
+        assert!(rx.recv().await.is_some());
+        let stale = tokio::select! {
+            biased;
+            _ = rx.recv() => true,
+            () = std::future::ready(()) => false,
+        };
+        assert!(!stale);
+        let (next, ()) = tokio::join!(rx.recv(), async {
+            tokio::task::yield_now().await;
+            tx.present(&picture(2));
+        });
+        assert!(next.is_some_and(|f| f.older.is_none() && f.latest.frame.frame_id == 2 && !f.burst));
+    }
 
     #[test]
     fn loss_is_measured_in_rtp_intervals() {

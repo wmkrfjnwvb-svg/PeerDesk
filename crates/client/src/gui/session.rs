@@ -15,17 +15,18 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Color32, ColorImage};
+use eframe::egui::{Color32, ColorImage, Context};
 use peerdesk_core::auth::{Auth, Limiter};
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::frame::{Frame, Picture};
 use peerdesk_core::input::InputEvent;
+use peerdesk_core::policy::scanout::{Meta, Scanout};
 use peerdesk_core::proto::{PeerOs, Purpose};
 use peerdesk_core::screen::Screen;
 use peerdesk_core::session::SessionConfig;
 use peerdesk_core::signal::format_code;
 use peerdesk_net::clipsync::{ClipNote, ClipboardHandle};
-use peerdesk_net::controller::{self, LinkHook, ScreenSink};
+use peerdesk_net::controller::{self, LinkHook, RealtimePicture, ScreenSink};
 use peerdesk_net::host::{self, HostOptions, ScreenSource};
 use peerdesk_net::identity::to_hex;
 use peerdesk_net::meter::{Counts, VisitMeter};
@@ -883,31 +884,60 @@ struct QueuedPicture {
     queued: Instant,
 }
 
-/// 最新一帧画面，界面取走后清空。存解码器给的格式（NV12 或 RGB），界面在显卡上转颜色。
-#[derive(Debug, Default)]
+/// 保留解码器交出的共享像素（NV12 或 RGB），只在界面选定画面后上传。
+#[derive(Debug)]
 pub struct FrameSlot {
     host_view_only: AtomicBool,
-    image: Mutex<Option<QueuedPicture>>,
+    origin: Instant,
+    images: Mutex<Scanout<QueuedPicture>>,
     pulls: Mutex<startup::Pulls>,
     frames: AtomicU64,
     size: AtomicU32,
 }
 
+impl Default for FrameSlot {
+    fn default() -> Self {
+        Self {
+            host_view_only: AtomicBool::default(),
+            origin: Instant::now(),
+            images: Mutex::default(),
+            pulls: Mutex::default(),
+            frames: AtomicU64::default(),
+            size: AtomicU32::default(),
+        }
+    }
+}
+
 impl FrameSlot {
-    /// 原生媒体已经按播放时钟释放。每次重绘只取最新一幅，记录实际取图而非入队次数。
-    pub(super) fn display(&self, now: Instant) -> Option<Picture> {
-        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        let frame = image.take()?;
-        let line = self
-            .pulls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(frame.frame_id, frame.queued, now);
-        drop(image);
+    fn micros(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.origin).as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// egui 在同一帧里可能重新布局。只在首轮取图，之后沿用相同的纹理或待上传像素。
+    pub(super) fn display(&self, ctx: &Context, now: Instant) -> Option<Picture> {
+        let first_pass = ctx.current_pass_index() == 0;
+        let mut images = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        let frame = if first_pass {
+            images.pop(self.micros(now))
+        } else {
+            None
+        };
+        let pending = images.has_pending();
+        let line = frame.as_ref().and_then(|frame| {
+            self.pulls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(frame.frame_id, frame.queued, now)
+        });
+        drop(images);
+        if pending {
+            // 即使桌面停下，也要显示保留的尾图或重排期间新到的画面。
+            ctx.request_repaint();
+        }
         if let Some(line) = line {
             log::info!("{line}");
         }
-        Some(frame.picture)
+        frame.map(|f| f.picture)
     }
 
     fn flush_pulls(&self) {
@@ -923,20 +953,20 @@ impl FrameSlot {
 
     /// 取走最新的解码输出，窗口显示用 display。
     pub fn take(&self) -> Option<Picture> {
-        self.image
+        self.images
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .take_latest()
             .map(|frame| frame.picture)
     }
 
     /// 新 RTC 会话的帧号会从头开始。在同一临界区清旧图和取图统计，避免跨连接关联。
     fn begin_realtime(&self) {
-        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        *image = None;
+        let mut images = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        *images = Scanout::default();
         let mut previous =
             std::mem::take(&mut *self.pulls.lock().unwrap_or_else(PoisonError::into_inner));
-        drop(image);
+        drop(images);
         if let Some(line) = previous.take_line() {
             log::info!("{line}");
         }
@@ -954,19 +984,49 @@ impl FrameSlot {
         [u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1])]
     }
 
-    fn put(&self, frame_id: u32, picture: Picture) {
-        let (w, h) = picture.size();
+    fn put(&self, frame_id: u32, picture: &Picture) {
+        self.enqueue(
+            None,
+            RealtimePicture {
+                frame_id,
+                picture,
+                source: None,
+                inputs: None,
+                received: Instant::now(),
+                burst: true,
+            },
+        );
+    }
+
+    fn enqueue<'a>(&self, older: Option<RealtimePicture<'a>>, latest: RealtimePicture<'a>) {
+        let count = 1 + u64::from(older.is_some());
+        let (w, h) = latest.picture.size();
         let [w0, w1] = w.to_be_bytes();
         let [h0, h1] = h.to_be_bytes();
-        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        // 一次接收的两幅图同时交给界面，避免重绘线程在中间取走旧图。
+        let mut images = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        let queued = Instant::now();
+        for frame in older.into_iter().chain([latest]) {
+            let meta = Meta {
+                source: frame.source,
+                inputs: frame.inputs,
+                size: frame.picture.size(),
+                burst: frame.burst,
+            };
+            // 调度按每幅图原生回调的时间判断帧龄。排队统计从整批实际入槽开始。
+            images.push(
+                self.micros(frame.received),
+                meta,
+                QueuedPicture {
+                    frame_id: frame.frame_id,
+                    picture: frame.picture.clone(),
+                    queued,
+                },
+            );
+        }
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
-        *image = Some(QueuedPicture {
-            frame_id,
-            picture,
-            queued: Instant::now(),
-        });
-        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.frames.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -1018,9 +1078,29 @@ impl ScreenSink for GuiSink {
 
     fn deliver(&mut self, frame_id: u32, ready: bool, picture: &Picture) {
         if ready {
-            self.slot.put(frame_id, picture.clone());
+            self.slot.put(frame_id, picture);
             (self.repaint)();
         }
+    }
+
+    fn deliver_realtime(
+        &mut self,
+        older: Option<RealtimePicture<'_>>,
+        latest: RealtimePicture<'_>,
+        ready: bool,
+    ) {
+        if ready {
+            self.slot.enqueue(older, latest);
+            (self.repaint)();
+        }
+    }
+
+    fn local_input(&mut self) {
+        self.slot
+            .images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .input(self.slot.micros(Instant::now()));
     }
 
     fn present(&mut self, picture: &Picture) {
@@ -1547,7 +1627,7 @@ impl ViewHandle {
     /// 走正常放行路径。只有完成首屏的夹具才允许使用远端操作。
     pub(super) fn offline_picture(&self) {
         self.slot
-            .put(0, Picture::Rgb(Arc::new(Screen::new(320, 192, 0))));
+            .put(0, &Picture::Rgb(Arc::new(Screen::new(320, 192, 0))));
     }
 
     pub(super) fn offline_sound(&self) -> watch::Receiver<bool> {

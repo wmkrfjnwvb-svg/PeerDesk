@@ -467,6 +467,7 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
     let mut minimizing = false;
     loop {
         let mut changed = false;
+        let mut local_input = false;
         while let Some((_, phase, i)) = events.next_if(|e| e.0 == now) {
             if i == 0 {
                 minimizing = false;
@@ -478,6 +479,7 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
                 changed |= scene.step(now, phase)?;
             } else if submit_input(phase, i) {
                 let id = connection.control.inject(base + now, phase.action)?;
+                local_input = true;
                 if phase.action == Action::Minimizing {
                     scene.animation(id, phase.frames);
                 }
@@ -491,6 +493,14 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
                 screen.display.present(at - base, d.clone());
             }
         })?;
+        // Drain callbacks up to this instant before notifying scanout. The
+        // viewer knows the local issue time, independent of remote delivery.
+        // Button transitions in the same control tick share this timestamp.
+        if local_input {
+            for screen in &mut screens {
+                screen.display.input(now);
+            }
+        }
         if connection.connected != [true; 2] {
             let lost = *lost_at.get_or_insert(now);
             if now - lost >= 10 * SECOND {

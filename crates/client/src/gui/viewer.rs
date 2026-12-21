@@ -770,7 +770,7 @@ impl Viewer {
         let latest = if self.phase.is_ended() {
             None
         } else {
-            self.handle.frames().display(Instant::now())
+            self.handle.frames().display(ctx, Instant::now())
         };
         let new_frame = latest.is_some();
         // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。

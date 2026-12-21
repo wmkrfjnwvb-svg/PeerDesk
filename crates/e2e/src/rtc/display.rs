@@ -1,10 +1,11 @@
 //! A receiver's simulated scanout. This is distinct from the WebRTC sink
-//! timestamp and does not claim to measure a physical display. Each phase owns
-//! one newest-only slot, but phases may share the same immutable decoded image.
+//! timestamp and does not claim to measure a physical display. Each phase runs
+//! its own copy of the GUI scanout policy over shared immutable decoded images.
 use super::desktop::{Mode, Produced, Scene};
 use super::marker::{self, Mark};
 use super::text::{TextPhase, TextProbe, TextScore};
 use peerdesk_core::frame::Picture;
+use peerdesk_core::policy::scanout::{Meta, Scanout};
 use peerdesk_core::Error;
 use peerdesk_rtc::Decoded;
 use std::collections::{BTreeSet, VecDeque};
@@ -70,12 +71,11 @@ pub struct Display {
     fraction: Option<(u64, u64)>,
     observed_until: u64,
     slot: u64,
-    pending: Option<Submitted>,
+    pending: Scanout<Submitted>,
     visible: Option<Visible>,
     startup: Startup,
     latest_source: u64,
     latest_action: u32,
-    superseded: u64,
     invalid: u64,
     disagreements: u64,
     regressions: u64,
@@ -99,12 +99,11 @@ impl Display {
             fraction: None,
             observed_until: 0,
             slot: 0,
-            pending: None,
+            pending: Scanout::default(),
             visible: None,
             startup: Startup::default(),
             latest_source: 0,
             latest_action: 0,
-            superseded: 0,
             invalid: 0,
             disagreements: 0,
             regressions: 0,
@@ -145,14 +144,27 @@ impl Display {
         base.saturating_add(u64::try_from(at).unwrap_or(u64::MAX))
     }
 
+    pub(super) fn input(&mut self, now_us: u64) {
+        self.pending.input(now_us);
+    }
+
     pub fn present(&mut self, now_us: u64, decoded: Decoded) {
-        let next = Submitted {
-            at_us: now_us,
-            decoded,
+        // Every native callback reaches each phase. The simulator has no
+        // upstream mailbox that can discard a burst before this handoff.
+        let meta = Meta {
+            source: decoded.source,
+            inputs: decoded.inputs,
+            size: decoded.picture.size(),
+            burst: false,
         };
-        if self.pending.replace(next).is_some() {
-            self.superseded += 1;
-        }
+        self.pending.push(
+            now_us,
+            meta,
+            Submitted {
+                at_us: now_us,
+                decoded,
+            },
+        );
     }
 
     fn identify<'a>(
@@ -227,14 +239,15 @@ impl Display {
     }
 
     pub fn tick(&mut self, now_us: u64, scene: &Scene) -> Result<Refresh, Error> {
-        if now_us != self.next_due() || self.pending.as_ref().is_some_and(|s| s.at_us > now_us) {
+        if now_us != self.next_due() || self.pending.newest_us().is_some_and(|at| at > now_us) {
             return Err(Error::Inconsistent("错过显示时钟或提前使用未来的画面"));
         }
         self.mode = Some(scene.mode);
         let mut fresh = false;
         let mut actions = Vec::new();
-        let replaced = self.pending.is_some();
-        if let Some(image) = self.pending.take() {
+        let selected = self.pending.pop(now_us);
+        let replaced = selected.is_some();
+        if let Some(image) = selected {
             self.changed = true;
             let (actual, mismatch) = self.identify(scene, &image.decoded);
             let source = actual.map(|row| u64::from(row.mark.scene));
@@ -290,7 +303,7 @@ impl Display {
             refresh.clone(),
             sei,
             visible.is_some_and(|v| v.mismatch),
-            self.superseded,
+            self.pending.superseded(),
         ));
         self.slot += 1;
         Ok(refresh)
@@ -814,6 +827,66 @@ mod tests {
     }
 
     #[test]
+    fn scanout_preserves_submission_times_and_local_input_prioritizes_latest() -> Result<(), Error>
+    {
+        let (mut scene, mut desktop) = scene(Mode::Marked)?;
+        let mut passive = Display::new(60, 0)?;
+        let mut active = Display::new(60, 0)?;
+        let first = pixels(
+            scene
+                .offer(&mut desktop, 0, None, 0)
+                .ok_or(Error::Inconsistent("缺少首图"))?,
+        )?;
+        for display in [&mut passive, &mut active] {
+            display.present(0, first.clone());
+            assert!(display.tick(0, &scene)?.fresh);
+            display.tick(16_667, &scene)?;
+        }
+
+        let mut arrivals = Vec::new();
+        for (frame, generated, received) in [(2, 33_334, 72_000), (3, 66_667, 80_000)] {
+            assert!(scene.video(generated, frame)?);
+            let mut decoded = pixels(
+                scene
+                    .offer(&mut desktop, generated, None, 0)
+                    .ok_or(Error::Inconsistent("缺少视频帧"))?,
+            )?;
+            decoded.frame_id = frame;
+            arrivals.push((received, decoded));
+            for display in [&mut passive, &mut active] {
+                display.tick(generated, &scene)?;
+                if frame == 2 {
+                    display.tick(50_000, &scene)?;
+                }
+            }
+        }
+        // An input is issued locally but has yet to reach the remote scene.
+        active.input(70_000);
+        for (received, decoded) in arrivals {
+            passive.present(received, decoded.clone());
+            active.present(received, decoded);
+        }
+        let earlier = passive.tick(83_334, &scene)?;
+        let latest = active.tick(83_334, &scene)?;
+        assert_eq!(
+            (earlier.source, earlier.submitted_us),
+            (Some(2), Some(72_000))
+        );
+        assert_eq!(
+            (latest.source, latest.submitted_us),
+            (Some(3), Some(80_000))
+        );
+        assert!(earlier.fresh && latest.fresh && latest.actions.is_empty());
+        let tail = passive.tick(100_000, &scene)?;
+        assert_eq!((tail.source, tail.submitted_us), (Some(3), Some(80_000)));
+        assert!(tail.fresh && tail.replaced);
+        assert!(!active.tick(100_000, &scene)?.replaced);
+        assert_eq!(passive.pending.superseded(), 0);
+        assert_eq!(active.pending.superseded(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn startup_records_the_first_blur_even_after_same_source_refinement() -> Result<(), Error> {
         let (mut scene, mut desktop) = scene(Mode::Original)?;
         let mut display = Display::new(60, 0)?;
@@ -892,7 +965,7 @@ mod tests {
         display.present(32_000, first);
         display.present(33_334, last.clone());
         let visible = display.tick(33_334, &scene)?;
-        assert_eq!(display.superseded, 1);
+        assert_eq!(display.pending.superseded(), 1);
         assert_eq!(visible.actions, vec![43]);
         assert_eq!(visible.source, Some(3));
         assert_eq!(visible.generated_us, Some(31_000));

@@ -1993,24 +1993,195 @@ async fn aborted_picture_task_releases_the_host_for_another_controller() {
 
 #[test]
 fn first_realtime_picture_is_ready_without_a_second_frame() {
+    let ctx = Context::default();
     let slot = FrameSlot::default();
-    slot.put(1, Picture::Rgb(Arc::new(Screen::new(16, 16, 0))));
-    assert_eq!(slot.display(Instant::now()).unwrap().size(), (16, 16));
-    assert!(slot.display(Instant::now()).is_none());
+    slot.put(1, &Picture::Rgb(Arc::new(Screen::new(16, 16, 0))));
+    assert_eq!(slot.display(&ctx, Instant::now()).unwrap().size(), (16, 16));
+    assert!(slot.display(&ctx, Instant::now()).is_none());
 }
 
 #[test]
 fn realtime_display_replaces_queued_frames_and_discards_old_sessions() {
+    let ctx = Context::default();
     let slot = FrameSlot::default();
-    slot.put(1, Picture::Rgb(Arc::new(Screen::new(16, 16, 0))));
-    slot.put(2, Picture::Rgb(Arc::new(Screen::new(32, 16, 0))));
-    assert_eq!(slot.display(Instant::now()).unwrap().size(), (32, 16));
-    assert!(slot.display(Instant::now()).is_none());
-    slot.put(3, Picture::Rgb(Arc::new(Screen::new(48, 16, 0))));
+    slot.put(1, &Picture::Rgb(Arc::new(Screen::new(16, 16, 0))));
+    slot.put(2, &Picture::Rgb(Arc::new(Screen::new(32, 16, 0))));
+    assert_eq!(slot.display(&ctx, Instant::now()).unwrap().size(), (32, 16));
+    assert!(slot.display(&ctx, Instant::now()).is_none());
+    slot.put(3, &Picture::Rgb(Arc::new(Screen::new(48, 16, 0))));
     slot.begin_realtime();
-    assert!(slot.display(Instant::now()).is_none());
-    slot.put(1, Picture::Rgb(Arc::new(Screen::new(64, 16, 0))));
-    assert_eq!(slot.display(Instant::now()).unwrap().size(), (64, 16));
+    assert!(slot.display(&ctx, Instant::now()).is_none());
+    slot.put(1, &Picture::Rgb(Arc::new(Screen::new(64, 16, 0))));
+    assert_eq!(slot.display(&ctx, Instant::now()).unwrap().size(), (64, 16));
+}
+
+fn realtime_sink() -> GuiSink {
+    GuiSink {
+        started: Instant::now(),
+        mode: ViewMode::default(),
+        slot: Arc::default(),
+        repaint: counter().0,
+        sound: watch::channel(false).1,
+        view: watch::channel((0, 0)).1,
+        files: FilesLink::default(),
+    }
+}
+
+fn realtime_picture(id: u32, picture: &Picture, received: Instant) -> RealtimePicture<'_> {
+    RealtimePicture {
+        frame_id: id,
+        picture,
+        source: Some(u64::from(id)),
+        inputs: Some(0),
+        received,
+        burst: false,
+    }
+}
+
+fn push_image(sink: &mut GuiSink, id: u32, received_us: u64) {
+    let picture = Picture::Rgb(Arc::new(Screen::new(16, 16, id)));
+    let received = sink.slot.origin + Duration::from_micros(received_us);
+    sink.deliver_realtime(None, realtime_picture(id, &picture, received), true);
+}
+
+fn push_pair(sink: &mut GuiSink, ready: bool, inputs: u32) {
+    let first = Picture::Rgb(Arc::new(Screen::new(16, 16, 2)));
+    let second = Picture::Rgb(Arc::new(Screen::new(16, 16, 3)));
+    let at = sink.slot.origin;
+    let older = realtime_picture(2, &first, at + Duration::from_millis(17));
+    let mut latest = realtime_picture(3, &second, at + Duration::from_millis(23));
+    latest.inputs = Some(inputs);
+    sink.deliver_realtime(Some(older), latest, ready);
+}
+
+fn pull_image(sink: &GuiSink, ctx: &Context, at_us: u64) -> Option<u32> {
+    let at = sink.slot.origin + Duration::from_micros(at_us);
+    let picture = sink.slot.display(ctx, at)?;
+    Some(picture.to_screen().unwrap().pixels()[0])
+}
+
+#[test]
+fn first_realtime_pair_wakes_once_with_both_images_already_queued() {
+    let mut sink = realtime_sink();
+    let ctx = Context::default();
+    let slot = Arc::clone(&sink.slot);
+    let (wake, count) = counter();
+    sink.repaint = Arc::new(move || {
+        assert!(slot.images.try_lock().is_ok());
+        assert_eq!(slot.frames(), 2);
+        wake();
+    });
+    push_pair(&mut sink, false, 0);
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert_eq!(sink.slot.frames(), 0);
+    push_pair(&mut sink, true, 0);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(pull_image(&sink, &ctx, 33_334), Some(3));
+    assert!(sink.slot.take().is_none());
+}
+
+#[test]
+fn paired_delivery_prioritizes_local_input_and_new_remote_input_watermarks() {
+    let ctx = Context::default();
+    for local in [false, true] {
+        let mut sink = realtime_sink();
+        push_image(&mut sink, 1, 0);
+        assert_eq!(pull_image(&sink, &ctx, 0), Some(1));
+        if local {
+            sink.local_input();
+        }
+        push_pair(&mut sink, true, u32::from(!local));
+        assert_eq!(pull_image(&sink, &ctx, 33_334), Some(3));
+        assert!(sink.slot.take().is_none());
+    }
+}
+
+#[test]
+fn repaint_drains_the_tail_once_even_after_egui_repeats_layout() {
+    let mut sink = realtime_sink();
+    let ctx = Context::default();
+    push_image(&mut sink, 1, 0);
+    let _ = ctx.run(Default::default(), |ctx| {
+        assert_eq!(pull_image(&sink, ctx, 0), Some(1));
+    });
+    push_pair(&mut sink, true, 0);
+    let mut picked = Vec::new();
+    let _ = ctx.run(Default::default(), |ctx| {
+        picked.push(pull_image(&sink, ctx, 33_334));
+        assert!(ctx.has_requested_repaint());
+        if ctx.current_pass_index() == 0 {
+            ctx.request_discard("relayout");
+        }
+    });
+    assert_eq!(picked, [Some(2), None]);
+    let _ = ctx.run(Default::default(), |ctx| {
+        assert_eq!(pull_image(&sink, ctx, 50_000), Some(3));
+    });
+    assert!(sink.slot.take().is_none());
+}
+
+#[test]
+fn repaint_wakes_for_a_picture_arriving_during_layout_with_no_first_pass_picture() {
+    let mut sink = realtime_sink();
+    let ctx = Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        if ctx.current_pass_index() == 0 {
+            ctx.request_discard("relayout");
+        } else {
+            push_image(&mut sink, 1, 1_000);
+        }
+        assert!(pull_image(&sink, ctx, 2_000).is_none());
+        if ctx.current_pass_index() != 0 {
+            assert!(ctx.has_requested_repaint());
+        }
+    });
+    let _ = ctx.run(Default::default(), |ctx| {
+        assert_eq!(pull_image(&sink, ctx, 16_667), Some(1));
+    });
+}
+
+#[test]
+fn viewer_input_and_reconnect_discard_deferred_images() {
+    let ctx = Context::default();
+    let mut sink = realtime_sink();
+    push_image(&mut sink, 1, 0);
+    assert_eq!(pull_image(&sink, &ctx, 0), Some(1));
+    push_image(&mut sink, 2, 17_000);
+    push_image(&mut sink, 3, 23_000);
+    sink.local_input();
+    assert_eq!(pull_image(&sink, &ctx, 33_334), Some(3));
+    assert!(sink.slot.take().is_none());
+    sink.begin_realtime();
+    push_image(&mut sink, 1, 40_000);
+    assert_eq!(pull_image(&sink, &ctx, 40_000), Some(1));
+    push_image(&mut sink, 2, 57_000);
+    push_image(&mut sink, 3, 63_000);
+    assert_eq!(pull_image(&sink, &ctx, 73_334), Some(2));
+    sink.begin_realtime();
+    assert!(sink.slot.take().is_none());
+}
+
+#[test]
+fn same_source_refinement_replaces_the_preview_without_copying_nv12() {
+    use peerdesk_core::frame::Nv12;
+
+    let ctx = Context::default();
+    let mut sink = realtime_sink();
+    push_image(&mut sink, 1, 0);
+    assert_eq!(pull_image(&sink, &ctx, 0), Some(1));
+    push_image(&mut sink, 2, 17_000);
+    let pixels = Arc::new(Nv12::new(16, 16, vec![128; 16 * 16 * 3 / 2]).unwrap());
+    let received = sink.slot.origin + Duration::from_micros(23_000);
+    let refined = Picture::Nv12(Arc::clone(&pixels));
+    let mut frame = realtime_picture(3, &refined, received);
+    frame.source = Some(2);
+    sink.deliver_realtime(None, frame, true);
+    let at = sink.slot.origin + Duration::from_micros(33_334);
+    let Some(Picture::Nv12(frame)) = sink.slot.display(&ctx, at) else {
+        panic!("补清图应立即覆盖同源预览图");
+    };
+    assert!(Arc::ptr_eq(&frame, &pixels));
+    assert!(sink.slot.take().is_none());
 }
 
 #[test]
@@ -2049,7 +2220,8 @@ fn server_receives_matching_real_records_after_viewer_closes() {
     let (h, port, mut seen) = host(&host_dir, "secret-pw", None);
     let v = start_view(local(port, None), "secret-pw", ctrl_dir, counter().0);
     let deadline = Instant::now() + WAIT;
-    while v.frames().display(Instant::now()).is_none() {
+    let ctx = Context::default();
+    while v.frames().display(&ctx, Instant::now()).is_none() {
         assert!(Instant::now() < deadline, "没有取到首图");
         std::thread::sleep(Duration::from_millis(10));
     }
