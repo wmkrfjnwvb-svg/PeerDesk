@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +29,7 @@
 #include "api/enable_media.h"
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
+#include "api/fec_controller.h"
 #include "api/field_trials_view.h"
 #include "api/jsep.h"
 #include "api/make_ref_counted.h"
@@ -49,11 +51,14 @@
 #include "api/video/video_sink_interface.h"
 #include "api/video/video_source_interface.h"
 #include "api/video_codecs/sdp_video_format.h"
+#include "modules/video_coding/fec_controller_default.h"
 #include "pc/session_description.h"
 #include "peerdesk/rtc_codec.h"
 #include "peerdesk/rtc_relay.h"
+#include "peerdesk/rtc_repair_budget.h"
 #include "rtc_base/socket_address.h"
 #include "rtc_base/ssl_adapter.h"
+#include "system_wrappers/include/clock.h"
 
 namespace peerdesk {
 namespace {
@@ -65,6 +70,90 @@ using webrtc::scoped_refptr;
 constexpr size_t kMaxSdp = 65536;
 constexpr size_t kMaxCandidate = 2048;
 constexpr size_t kMaxCandidates = 128;
+
+struct RepairCounters {
+  std::atomic<uint32_t> samples{0};
+  std::atomic<uint64_t> reports{0};
+  std::atomic<uint64_t> missing{0};
+  std::atomic<uint32_t> allocation{0};
+  std::atomic<uint32_t> on{0};
+  std::atomic<uint32_t> off{0};
+};
+
+// Let WebRTC own packet generation, RTX accounting and both protection
+// rates. Only choose between negotiated NACK and NACK + FlexFEC.
+class DesktopRepairController final : public webrtc::FecControllerDefault {
+ public:
+  DesktopRepairController(const webrtc::Environment& env,
+                          std::shared_ptr<RepairCounters> counters)
+      : FecControllerDefault(env), env_(env), counters_(std::move(counters)) {}
+
+  void SetProtectionMethod(bool fec, bool nack) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    adaptive_ = fec && nack;
+    budget_ = {};
+    FecControllerDefault::SetProtectionMethod(fec && !nack, nack);
+  }
+
+  void SetEncodingData(size_t width, size_t height, size_t layers,
+                       size_t max_payload_size) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    packet_bytes_ = max_payload_size;
+    FecControllerDefault::SetEncodingData(width, height, layers, max_payload_size);
+  }
+
+  bool UseLossVectorMask() override { return true; }
+
+  uint32_t UpdateFecRates(uint32_t bps, int fps, uint8_t loss,
+                          std::vector<bool> mask, int64_t rtt_ms) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (adaptive_) {
+        ++counters_->samples;
+        const bool before = budget_.enabled();
+        budget_.Observe(env_.clock().TimeInMilliseconds(), bps, rtt_ms, mask,
+                        packet_bytes_);
+        counters_->reports = budget_.reports();
+        counters_->missing = budget_.missing();
+        counters_->allocation = bps;
+        if (before != budget_.enabled()) {
+          FecControllerDefault::SetProtectionMethod(budget_.enabled(), true);
+          if (budget_.enabled()) {
+            ++counters_->on;
+          } else {
+            ++counters_->off;
+          }
+        }
+      }
+    }
+    // Even after disabling FEC, propagate zero rates to the RTP sender.
+    // Do not hold our lock across WebRTC's protection callback.
+    return FecControllerDefault::UpdateFecRates(bps, fps, loss, std::move(mask),
+                                                rtt_ms);
+  }
+
+ private:
+  const webrtc::Environment env_;
+  const std::shared_ptr<RepairCounters> counters_;
+  std::mutex mutex_;
+  bool adaptive_ = false;
+  size_t packet_bytes_ = 0;
+  RepairBudget budget_;
+};
+
+class DesktopRepairFactory final : public webrtc::FecControllerFactoryInterface {
+ public:
+  explicit DesktopRepairFactory(std::shared_ptr<RepairCounters> counters)
+      : counters_(std::move(counters)) {}
+
+  std::unique_ptr<webrtc::FecController> CreateFecController(
+      const webrtc::Environment& env) override {
+    return std::make_unique<DesktopRepairController>(env, counters_);
+  }
+
+ private:
+  const std::shared_ptr<RepairCounters> counters_;
+};
 
 // Assemble H.264 parameter sets with their frame before deciding on repair.
 // Keep every other trial, including the simulation environment's test flag.
@@ -307,6 +396,10 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     environment.Set(
         std::make_unique<FeedbackTrials>(deps.env->field_trials(), !sender_));
     deps.env = environment.Create();
+    if (sender_) {
+      repair_ = std::make_shared<RepairCounters>();
+      deps.fec_controller_factory = std::make_unique<DesktopRepairFactory>(repair_);
+    }
     const auto env = *deps.env;
     auto* network = runtime.network_thread();
     deps.network_thread = network;
@@ -423,7 +516,16 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
         [weak = weak_from_this()](const webrtc::RTCStatsReport& report) {
           if (auto self = weak.lock(); self && !self->ended_) {
             self->stats_pending_ = false;
-            Emit(self->cb_, PDR_STATS, Summarize(report, self->relay_.get()));
+            auto line = Summarize(report, self->relay_.get());
+            if (self->repair_) {
+              AddCounter(line, "repair_samples", self->repair_->samples.load());
+              AddCounter(line, "repair_reports", self->repair_->reports.load());
+              AddCounter(line, "repair_missing", self->repair_->missing.load());
+              AddCounter(line, "repair_allocation", self->repair_->allocation.load());
+              AddCounter(line, "repair_on", self->repair_->on.load());
+              AddCounter(line, "repair_off", self->repair_->off.load());
+            }
+            Emit(self->cb_, PDR_STATS, line);
           }
         });
     pc_->GetStats(observer.get());
@@ -594,6 +696,7 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
   webrtc::IPAddress remote_ip_;
 #endif
   std::shared_ptr<RelayCounters> relay_;
+  std::shared_ptr<RepairCounters> repair_;
   bool ended_ = false;
   bool local_ready_ = false;
   bool remote_started_ = false;
