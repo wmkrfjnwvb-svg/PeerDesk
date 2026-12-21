@@ -47,6 +47,7 @@
 #include "api/stats/rtc_stats_report.h"
 #include "api/stats/rtcstats_objects.h"
 #include "api/transport/bitrate_settings.h"
+#include "api/units/time_delta.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_sink_interface.h"
 #include "api/video/video_source_interface.h"
@@ -418,6 +419,9 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     if (!factory_) return Fail("pc_factory");
 
     PC::RTCConfiguration rtc;
+    // Limit regular media bursts via the native pacer. Leave its target
+    // bitrate, probing and congestion control under WebRTC ownership.
+    if (sender_) rtc.pacer_burst_interval = webrtc::TimeDelta::Millis(16);
     rtc.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
     rtc.bundle_policy = PC::kBundlePolicyMaxBundle;
     rtc.rtcp_mux_policy = PC::kRtcpMuxPolicyRequire;
