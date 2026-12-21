@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/string_view.h"
 #include "api/audio/audio_device.h"
 #include "api/audio/create_audio_device_module.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
@@ -27,6 +28,7 @@
 #include "api/enable_media.h"
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
+#include "api/field_trials_view.h"
 #include "api/jsep.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
@@ -63,6 +65,29 @@ using webrtc::scoped_refptr;
 constexpr size_t kMaxSdp = 65536;
 constexpr size_t kMaxCandidate = 2048;
 constexpr size_t kMaxCandidates = 128;
+
+// Assemble H.264 parameter sets with their frame before deciding on repair.
+// Keep every other trial, including the simulation environment's test flag.
+class H26xReceiveTrials final : public webrtc::FieldTrialsView {
+ public:
+  explicit H26xReceiveTrials(const webrtc::FieldTrialsView& base)
+      : base_(base.CreateCopy()) {}
+
+  std::string Lookup(absl::string_view key) const override {
+    if (key == "WebRTC-Video-H26xPacketBuffer")
+      return "Enabled";
+    return base_->Lookup(key);
+  }
+
+  bool IsTest() const override { return base_->IsTest(); }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<H26xReceiveTrials>(*base_);
+  }
+
+ private:
+  const std::unique_ptr<webrtc::FieldTrialsView> base_;
+};
 
 // No media, addresses, credentials, fingerprints or remote error strings go
 // into local status events. SDP and candidates are solely for authenticated
@@ -269,6 +294,12 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
   bool Start(const PdrConfig& config, PeerRuntime& runtime) {
     auto& deps = runtime.factory;
     if (!deps.env) return Fail("missing_environment");
+    if (!sender_) {
+      webrtc::EnvironmentFactory environment(*deps.env);
+      environment.Set(
+          std::make_unique<H26xReceiveTrials>(deps.env->field_trials()));
+      deps.env = environment.Create();
+    }
     const auto env = *deps.env;
     auto* network = runtime.network_thread();
     deps.network_thread = network;
