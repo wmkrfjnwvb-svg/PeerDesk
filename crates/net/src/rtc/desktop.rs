@@ -108,7 +108,7 @@ impl Adaptation {
     }
 
     /// Spare capacity is unknown, so ask only while the current allocation
-    /// pays for the requested motion cadence but not even 30 Hz text. A
+    /// pays for 30 Hz motion but not even 30 Hz text. A
     /// viewer-constrained half tier or a session cap is not network demand.
     fn needs_text(
         &self,
@@ -124,12 +124,12 @@ impl Adaptation {
         let text = scale::encode_size(native, TEXT_SCALE, view);
         let ceiling = u64::from(self.ceiling);
         self.ceiling > 30
-            && self.fps == self.ceiling
+            && self.fps >= 30
             && self.scale == scale::START_PERMILLE
             && actual == half
             && text.0 > half.0
             && text.1 > half.1
-            && bps * 30 >= Self::floor(half) * ceiling
+            && bps >= Self::floor(half)
             && bps < Self::floor(text)
             && self.policy.max_bps.saturating_mul(30) >= Self::floor(text) * ceiling
     }
@@ -244,6 +244,7 @@ pub struct Desktop {
     inputs: u32,
     previous_offer: Option<Time>,
     previous_target: Option<(u16, u16)>,
+    last_demand_source: Option<u64>,
     target: Option<(u16, u16)>,
     refresh_id: u64,
     refresh_pending: bool,
@@ -284,6 +285,7 @@ impl Desktop {
             inputs: 0,
             previous_offer: None,
             previous_target: None,
+            last_demand_source: None,
             target: None,
             refresh_id: 0,
             refresh_pending: false,
@@ -439,10 +441,19 @@ impl Desktop {
             refresh_id,
             text_demand: false,
         };
-        if dirty && self.motion && !self.stale && refresh_id.is_none() && half.is_some() {
+        if dirty
+            && self.motion
+            && !self.stale
+            && refresh_id.is_none()
+            && half.is_some()
+            && self.last_demand_source != Some(self.source)
+        {
             let actual = sample.size();
             sample.text_demand = half == Some((generation, actual))
                 && self.adaptation.needs_text(native, view, rate, actual);
+            if sample.text_demand {
+                self.last_demand_source = Some(self.source);
+            }
         }
         Some(sample)
     }

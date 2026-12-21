@@ -4,8 +4,8 @@ use super::*;
 #[cfg(feature = "simulation")]
 pub mod simulation;
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
-    panic::{AssertUnwindSafe, catch_unwind},
+    ffi::{c_char, c_void, CStr, CString},
+    panic::{catch_unwind, AssertUnwindSafe},
     ptr::{self, NonNull},
     sync::Mutex,
 };

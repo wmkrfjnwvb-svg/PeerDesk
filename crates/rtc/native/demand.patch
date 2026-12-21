@@ -20,7 +20,7 @@
 +    desktop_probe_end_ = Timestamp::MinusInfinity();
 @@ -304,0 +307,2 @@
 +  if (!desktop_probe_end_)
-+    desktop_probe_end_ = at_time + config_.alr_probing_interval;
++    desktop_probe_end_ = at_time + 2 * config_.alr_probing_interval.Get();
 @@ -425,0 +430,2 @@
 +  if (desktop_probe_end_)
 +    desktop_probe_end_ = Timestamp::MinusInfinity();
@@ -42,4 +42,4 @@
 +  }
 +  desktop_probe_end_ = Timestamp::MinusInfinity();
 +  return InitiateProbing(
-+      now, std::array{estimated_bitrate_ * config_.alr_probe_scale}, true);
++      now, std::array{estimated_bitrate_ * config_.alr_probe_scale}, false);

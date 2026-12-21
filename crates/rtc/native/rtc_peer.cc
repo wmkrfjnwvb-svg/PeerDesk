@@ -160,21 +160,30 @@ class DesktopRepairFactory final : public webrtc::FecControllerFactoryInterface 
 
 // The producer grants at most one controller tick per fresh picture. Later
 // offers overwrite the grant. No pointers into Rust cross the network queue.
-using TextDemand = std::shared_ptr<std::atomic<bool>>;
+struct DemandCounters {
+  std::atomic<bool> pulse{false};
+  std::atomic<uint32_t> controllers{0};
+  std::atomic<uint32_t> requests{0};
+  std::atomic<uint32_t> clusters{0};
+};
+using TextDemand = std::shared_ptr<DemandCounters>;
 
 class OfficeGoogCc final : public webrtc::GoogCcNetworkController {
  public:
   OfficeGoogCc(webrtc::NetworkControllerConfig config, TextDemand demand)
       : GoogCcNetworkController(std::move(config), webrtc::GoogCcConfig{}),
-        demand_(std::move(demand)) {}
+        demand_(std::move(demand)) {
+    ++demand_->controllers;
+  }
 
   webrtc::NetworkControlUpdate OnProcessInterval(
       webrtc::ProcessInterval msg) override {
-    const bool requested = demand_->exchange(false);
+    const bool requested = demand_->pulse.exchange(false);
     auto update = GoogCcNetworkController::OnProcessInterval(msg);
     if (requested && msg.pacer_queue && msg.pacer_queue->IsZero() &&
         update.probe_cluster_configs.empty()) {
       update.probe_cluster_configs = ProbeForDesktop(msg.at_time);
+      if (!update.probe_cluster_configs.empty()) ++demand_->clusters;
     }
     return update;
   }
@@ -201,10 +210,12 @@ class OfficeFactory final : public webrtc::GoogCcNetworkControllerFactory {
 // Keep every other trial, including the simulation environment's test flag.
 class FeedbackTrials final : public webrtc::FieldTrialsView {
  public:
-  FeedbackTrials(const webrtc::FieldTrialsView& base, bool viewer)
-      : base_(base.CreateCopy()), viewer_(viewer) {}
+  FeedbackTrials(const webrtc::FieldTrialsView& base, bool viewer, bool office)
+      : base_(base.CreateCopy()), viewer_(viewer), office_(office) {}
 
   std::string Lookup(absl::string_view key) const override {
+    if (office_ && key == "WebRTC-Bwe-InjectedCongestionController")
+      return "Enabled";
     // M159 gates negotiation and repair generation separately.
     if (key == "WebRTC-FlexFEC-03-Advertised" || key == "WebRTC-FlexFEC-03")
       return "Enabled";
@@ -228,12 +239,13 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
   bool IsTest() const override { return base_->IsTest(); }
 
   std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
-    return std::make_unique<FeedbackTrials>(*base_, viewer_);
+    return std::make_unique<FeedbackTrials>(*base_, viewer_, office_);
   }
 
  private:
   const std::unique_ptr<webrtc::FieldTrialsView> base_;
   const bool viewer_;
+  const bool office_;
 };
 
 // No media, addresses, credentials, fingerprints or remote error strings go
@@ -445,12 +457,13 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     if (!deps.env) return Fail("missing_environment");
     // Both peers negotiate RFC 8888. Preserve the injected environment.
     webrtc::EnvironmentFactory environment(*deps.env);
-    environment.Set(
-        std::make_unique<FeedbackTrials>(deps.env->field_trials(), !sender_));
+    const bool office = sender_ && !config.relay && config.fps > 30;
+    environment.Set(std::make_unique<FeedbackTrials>(
+        deps.env->field_trials(), !sender_, office));
     deps.env = environment.Create();
     if (sender_) {
-      if (!config.relay && config.fps > 30) {
-        demand_ = std::make_shared<std::atomic<bool>>(false);
+      if (office) {
+        demand_ = std::make_shared<DemandCounters>();
         deps.network_controller_factory = std::make_unique<OfficeFactory>(demand_);
       }
       repair_ = std::make_shared<RepairCounters>();
@@ -541,7 +554,10 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
       return false;
     }
     const bool pushed = source_->Push(sample, width, height);
-    if (demand_) demand_->store(pushed && demand);
+    if (demand_) {
+      if (pushed && demand) ++demand_->requests;
+      demand_->pulse.store(pushed && demand);
+    }
     return pushed;
   }
 
@@ -575,6 +591,11 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
           if (auto self = weak.lock(); self && !self->ended_) {
             self->stats_pending_ = false;
             auto line = Summarize(report, self->relay_.get());
+            if (self->demand_) {
+              AddCounter(line, "text_controllers", self->demand_->controllers.load());
+              AddCounter(line, "text_requests", self->demand_->requests.load());
+              AddCounter(line, "text_clusters", self->demand_->clusters.load());
+            }
             if (self->repair_) {
               AddCounter(line, "repair_samples", self->repair_->samples.load());
               AddCounter(line, "repair_reports", self->repair_->reports.load());
