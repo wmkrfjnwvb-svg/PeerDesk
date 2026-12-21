@@ -405,6 +405,8 @@ impl Desktop {
 #[derive(Debug)]
 struct Submission {
     token: u32,
+    #[cfg(debug_assertions)]
+    fixture: Option<(u8, bool)>,
     source: u64,
     inputs: u32,
     captured_at: Time,
@@ -425,6 +427,8 @@ struct Submission {
 /// 一个原生 Encode 调用至多产生一个待交接的输出，确认发生在同一调用返回前。
 #[derive(Debug)]
 struct Handoff {
+    #[cfg(debug_assertions)]
+    fixture_token: Option<u32>,
     rtp_timestamp: u32,
     offered_at: Time,
     requested_key: bool,
@@ -470,6 +474,8 @@ impl RefinementBudget {
 pub struct Encoder {
     refinement: RefinementBudget,
     h264: H264Encoder,
+    #[cfg(debug_assertions)]
+    shadow: Option<peerdesk_media::H264Decoder>,
     feedback: Shared,
     fps: u32,
     max_bps: u64,
@@ -506,6 +512,8 @@ impl Encoder {
         Self {
             refinement: RefinementBudget::default(),
             h264: h264(fps, max_bps, &policy),
+            #[cfg(debug_assertions)]
+            shadow: None,
             feedback,
             fps,
             max_bps,
@@ -576,7 +584,13 @@ impl Encoder {
                 interval_us: Some(input.interval),
             },
         };
+        #[cfg(debug_assertions)]
+        if let Some(fixture) = input.fixture {
+            diag::observe(&mut self.shadow, &input, fixture, &record, header, &annex_b);
+        }
         self.handoff = Some(Handoff {
+            #[cfg(debug_assertions)]
+            fixture_token: input.fixture.map(|_| input.token),
             rtp_timestamp: input.rtp_timestamp,
             offered_at: input.offered_at,
             requested_key: input.requested_key,
@@ -607,6 +621,8 @@ impl peerdesk_rtc::Encoder for Encoder {
         let Some(mut handoff) = self.handoff.take() else {
             return;
         };
+        #[cfg(debug_assertions)]
+        diag::handoff(&handoff, true);
         let mut fb = feedback(&self.feedback);
         let frame = &mut handoff.record.frame;
         frame.outcome = FrameOutcome::Sent {
@@ -645,6 +661,10 @@ impl peerdesk_rtc::Encoder for Encoder {
     ) -> Result<Option<Encoded>, Error> {
         // 在上次调用内未获接收确认，不能再用其参考链。源图和补清任务
         // 均需恢复。未交接的记录和帧号不能计入发送统计。
+        #[cfg(debug_assertions)]
+        if let Some(handoff) = &self.handoff {
+            diag::handoff(handoff, false);
+        }
         if self.handoff.take().is_some() {
             self.request_key = true;
         }
@@ -653,6 +673,10 @@ impl peerdesk_rtc::Encoder for Encoder {
                 // A restarted capture can own a different GPU device. Old
                 // references and outstanding outputs must not cross generations.
                 self.h264 = h264(self.fps, self.max_bps, &self.policy);
+                #[cfg(debug_assertions)]
+                {
+                    self.shadow = None;
+                }
                 self.pending.clear();
             }
             self.refinement = RefinementBudget::default();
@@ -720,6 +744,8 @@ impl peerdesk_rtc::Encoder for Encoder {
         }
         self.pending.push_back(Submission {
             token,
+            #[cfg(debug_assertions)]
+            fixture: diag::fixture(&sample.frame),
             source: sample.source,
             inputs: sample.inputs,
             captured_at: sample.captured_at,
@@ -812,6 +838,17 @@ impl peerdesk_rtc::Decoder for Decoder {
         // Match the native depacketizer's bounded parameter-set search.
         let prefix = annex_b.get(..65_536).unwrap_or(annex_b);
         let key = key && peerdesk_media::annexb::has_idr(prefix);
+        #[cfg(debug_assertions)]
+        if diag::enabled() && width <= 320 && height <= 240 {
+            diag::receive(
+                annex_b,
+                Stamp::find(prefix),
+                (width, height),
+                rtp_timestamp,
+                key,
+                self.broken,
+            );
+        }
         if self.broken && !key {
             return Err(Error::Inconsistent("等待 H.264 IDR"));
         }
@@ -875,5 +912,163 @@ impl peerdesk_rtc::Decoder for Decoder {
             bytes: matched.bytes,
             backend: self.codec.backend(),
         }))
+    }
+}
+
+// Opt-in peer_stage probe. Nothing in this module can request a frame,
+// invalidate a reference, acknowledge a handoff or change a test assertion.
+#[cfg(debug_assertions)]
+mod diag {
+    use super::{
+        Frame, FrameClass, FrameHeader, Handoff, SendRecord, Stamp, Submission, VideoDecoder,
+    };
+    use peerdesk_core::frame::Picture;
+    use peerdesk_media::{annexb, H264Decoder};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::io::Write;
+    use std::sync::OnceLock;
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PEERDESK_RTC_DIAG").as_deref() == Ok("1"))
+    }
+
+    fn emit(message: std::fmt::Arguments<'_>) {
+        let _ = std::io::stderr().write_all(format!("rtc_diag {message}\n").as_bytes());
+    }
+
+    // Save only the known synthetic source code and left/right polarity.
+    // Read it before scaling and keep it on the submitted token across polls.
+    pub(super) fn fixture(frame: &Frame) -> Option<(u8, bool)> {
+        if !enabled() || frame.size() != (320, 240) {
+            return None;
+        }
+        let Frame::Rgb(screen) = frame else {
+            return None;
+        };
+        let pixel = |x, y| screen.row(x, y, 1).first().copied();
+        if pixel(0, 16)? != 0x0010_2030 || pixel(8, 16)? != 0x00e0_e0e0 {
+            return None;
+        }
+        let white = |x, y| match pixel(x, y)? {
+            0 => Some(false),
+            0x00ff_ffff => Some(true),
+            _ => None,
+        };
+        let left = white(106, 120)?;
+        if white(212, 120)? == left {
+            return None;
+        }
+        let mut state = 0;
+        for bit in 0..6 {
+            state |= u8::from(white(80 + 32 * bit, 180)?) << bit;
+        }
+        Some((state, left))
+    }
+
+    // Same bit centres and thresholds as peer_stage. Keep the two polarity
+    // checks independent of the six-bit state, even for a damaged picture.
+    fn markers(image: &Picture) -> (Option<u8>, Option<bool>, Option<bool>) {
+        let Picture::Nv12(nv12) = image else {
+            return (None, None, None);
+        };
+        let (w, h) = (usize::from(nv12.width()), usize::from(nv12.height()));
+        let y_plane = nv12.planes().0;
+        let white = |x: usize, y: usize| match *y_plane.get(y * w + x)? {
+            0..=64 => Some(false),
+            192..=255 => Some(true),
+            _ => None,
+        };
+        let state = (0..6).try_fold(0u8, |bits, bit| {
+            Some(bits | (u8::from(white((5 + 2 * bit) * w / 20, h * 3 / 4)?) << bit))
+        });
+        (state, white(w / 3, h / 2), white(2 * (w / 3), h / 2))
+    }
+
+    // Exclude start codes and any SPS rewrite from the VCL comparison.
+    // The numeric fingerprint is for matching local test records only.
+    fn summary(au: &[u8]) -> String {
+        let mut vcl = DefaultHasher::new();
+        let nals = annexb::nal_units(au);
+        let mut types = Vec::new();
+        for nal in &nals {
+            let kind = annexb::nal_type(nal);
+            if (1..=5).contains(&kind) {
+                nal.hash(&mut vcl);
+            }
+            if types.len() < 16 {
+                types.push((kind, nal.len()));
+            }
+        }
+        format!(
+            "bytes={} nals={} type_len={types:?} vcl={:016x}",
+            au.len(),
+            nals.len(),
+            vcl.finish()
+        )
+    }
+
+    pub(super) fn observe(
+        shadow: &mut Option<H264Decoder>,
+        input: &Submission,
+        fixture: (u8, bool),
+        record: &SendRecord,
+        header: FrameHeader,
+        au: &[u8],
+    ) {
+        if shadow.is_none() {
+            *shadow = H264Decoder::new().ok();
+        }
+        // Decode every completed AU in codec output order, including an AU
+        // subsequently rejected by WebRTC. Its acceptance is logged separately.
+        let (result, pixels) = match shadow {
+            None => ("init_failed", None),
+            Some(decoder) => match decoder.decode_picture(&header, au) {
+                Err(_) => ("failed", None),
+                Ok(None) => ("no_output", None),
+                Ok(Some(image)) => ("picture", Some(markers(&image))),
+            },
+        };
+        let backend = if record.backend.starts_with("硬件 VideoToolbox") {
+            "VideoToolbox"
+        } else if record.backend.starts_with("软件 OpenH264") {
+            "OpenH264"
+        } else {
+            "other"
+        };
+        emit(format_args!(
+            "tx id={} source={} token={} rtp={} backend={backend} qp={:?} key={} size={:?} input_state_left={fixture:?} shadow={result} state_left_right={pixels:?} {}",
+            record.frame.frame_id,
+            input.source,
+            input.token,
+            input.rtp_timestamp,
+            record.frame.qp,
+            record.frame.class == FrameClass::Key,
+            input.size,
+            summary(au)
+        ));
+    }
+
+    pub(super) fn handoff(handoff: &Handoff, accepted: bool) {
+        if let Some(token) = handoff.fixture_token {
+            emit(format_args!(
+                "handoff id={} source={} token={token} rtp={} accepted={accepted}",
+                handoff.record.frame.frame_id, handoff.record.source, handoff.rtp_timestamp
+            ));
+        }
+    }
+
+    pub(super) fn receive(
+        au: &[u8],
+        stamp: Option<Stamp>,
+        size: (u16, u16),
+        rtp: u32,
+        key: bool,
+        broken: bool,
+    ) {
+        emit(format_args!(
+            "rx stamp={stamp:?} rtp={rtp} key={key} size={size:?} broken={broken} {}",
+            summary(au)
+        ));
     }
 }

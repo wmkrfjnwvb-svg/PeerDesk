@@ -16,6 +16,8 @@
 #![allow(unsafe_code, non_upper_case_globals, non_snake_case)]
 
 use std::ffi::c_void;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use peerdesk_core::frame::Nv12;
@@ -340,12 +342,74 @@ fn low_latency_key() -> Option<CFTypeRef> {
 /// 一帧的编码结果：Annex B 码流和是否关键帧。
 type Encoded = Result<(Vec<u8>, bool), String>;
 
+// Local counters only. In particular sourceFrameRefCon is a non-zero ordinal,
+// never an address, a borrowed object or a copy of any desktop content.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct EncodeTrace {
+    vt: usize,
+    submitted: AtomicUsize,
+    rejected: AtomicUsize,
+    entered: AtomicUsize,
+    queued: AtomicUsize,
+}
+
+#[cfg(debug_assertions)]
+impl EncodeTrace {
+    fn enabled() -> Option<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        (std::env::var_os("PEERDESK_RTC_DIAG").as_deref() == Some(std::ffi::OsStr::new("1"))).then(
+            || Self {
+                vt: NEXT.fetch_add(1, Relaxed),
+                ..Self::default()
+            },
+        )
+    }
+
+    fn log(vt: usize, event: &str, fields: std::fmt::Arguments<'_>) {
+        use std::io::Write as _;
+        // A closed log pipe must not unwind through the C callback.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "rtc_diag {event} vt={vt} {fields}"
+        );
+    }
+
+    fn submit(&self, pts_us: i64, force_key: bool) -> *mut c_void {
+        let seq = self.submitted.fetch_add(1, Relaxed).wrapping_add(1);
+        Self::log(
+            self.vt,
+            "vt_submit",
+            format_args!("seq={seq} pts_us={pts_us} force_key={force_key}"),
+        );
+        std::ptr::without_provenance_mut(seq)
+    }
+
+    fn finish(&self) {
+        let submitted = self.submitted.load(Relaxed);
+        let rejected = self.rejected.load(Relaxed);
+        let enter = self.entered.load(Relaxed);
+        let queue = self.queued.load(Relaxed);
+        // Outstanding callbacks at invalidation can also be cancelled by teardown.
+        let unmatched = submitted.saturating_sub(rejected).saturating_sub(enter);
+        Self::log(
+            self.vt,
+            "vt_end",
+            format_args!(
+                "submitted={submitted} rejected={rejected} enter={enter} queue={queue} unmatched={unmatched}"
+            ),
+        );
+    }
+}
+
 /// 编码输出回调把结果放进这里，编码线程等它（不调用 CompleteFrames，见 [`VtEncoder::encode`]）。
 #[derive(Default)]
 struct EncodeSlot {
     /// 按输出顺序排队（编码器可能攒几帧才一起交出）。
     result: Mutex<std::collections::VecDeque<Encoded>>,
     ready: std::sync::Condvar,
+    #[cfg(debug_assertions)]
+    trace: Option<EncodeTrace>,
 }
 
 /// 帧间隔的下限（微秒，1/120 秒）：间隔再短也按这么长分码率（Chrome 远程桌面 `kMinFrameDuration`）。
@@ -567,6 +631,20 @@ unsafe extern "C" fn on_encoded(
 ) {
     // SAFETY: refcon 是编码器里 Box<EncodeSlot> 的地址，编码器活着时一直有效。
     let slot = unsafe { &*refcon.cast::<EncodeSlot>() };
+    #[cfg(debug_assertions)]
+    let entry = slot.trace.as_ref().map(|trace| {
+        let enter = trace.entered.fetch_add(1, Relaxed).wrapping_add(1);
+        let seq = _frame.addr();
+        let seq = if seq <= trace.submitted.load(Relaxed) {
+            seq
+        } else {
+            0
+        };
+        // kVTEncodeInfo_FrameDropped is bit 1. A successful null sample is
+        // the existing encoder's other indication of a dropped input.
+        let dropped = _flags & 2 != 0 || (status == 0 && sample.is_null());
+        (trace.vt, seq, enter, dropped)
+    });
     let result = if status != 0 {
         Err(format!("编码失败（OSStatus {status}）"))
     } else if sample.is_null() {
@@ -576,10 +654,37 @@ unsafe extern "C" fn on_encoded(
         // SAFETY: sample 在回调期间有效；只读取其中的数据。
         unsafe { read_sample(sample) }
     };
+    // Record the enqueue order separately from entry: reading large samples
+    // takes time. Don't hold the output lock during I/O or look into sample again.
+    #[cfg(debug_assertions)]
+    let details = entry.map(|(vt, seq, enter, dropped)| {
+        let (bytes, key) = result
+            .as_ref()
+            .map_or((0, false), |(data, key)| (data.len(), *key));
+        (vt, seq, enter, dropped, bytes, key, result.is_ok())
+    });
+    #[cfg(debug_assertions)]
+    let mut queue = 0;
     if let Ok(mut s) = slot.result.lock() {
         s.push_back(result);
+        #[cfg(debug_assertions)]
+        if let Some(trace) = &slot.trace {
+            queue = trace.queued.fetch_add(1, Relaxed).wrapping_add(1);
+        }
     }
     slot.ready.notify_all();
+    #[cfg(debug_assertions)]
+    if let Some((vt, seq, enter, dropped, bytes, key, ok)) = details {
+        let flags = _flags;
+        let mismatch = seq != enter || seq != queue;
+        EncodeTrace::log(
+            vt,
+            "vt_callback",
+            format_args!(
+                "seq={seq} enter={enter} queue={queue} status={status} flags={flags} dropped={dropped} ok={ok} bytes={bytes} key={key} mismatch={mismatch}"
+            ),
+        );
+    }
 }
 
 /// 从编码输出里读出 Annex B 码流和关键帧标志。
@@ -650,7 +755,13 @@ impl VtEncoder {
     fn create(width: u32, height: u32, fps: u32, opts: VtOptions) -> Result<Self, String> {
         let w = i32::try_from(width).map_err(|_| "画面太大".to_owned())?;
         let h = i32::try_from(height).map_err(|_| "画面太大".to_owned())?;
+        #[cfg(not(debug_assertions))]
         let slot: Box<EncodeSlot> = Box::default();
+        #[cfg(debug_assertions)]
+        let slot = Box::new(EncodeSlot {
+            trace: EncodeTrace::enabled(),
+            ..EncodeSlot::default()
+        });
         // SAFETY: 键是系统常量；kCFBooleanTrue 是系统常量。
         let spec = unsafe {
             let mut pairs = vec![(
@@ -1019,23 +1130,43 @@ impl VtEncoder {
                 kCFBooleanTrue
             })
         });
+        // Register the input before EncodeFrame: a callback can also be synchronous.
+        #[cfg(not(debug_assertions))]
+        let frame_refcon = std::ptr::null_mut();
+        #[cfg(debug_assertions)]
+        let frame_refcon = self
+            .slot
+            .trace
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |trace| {
+                trace.submit(self.pts_us, force_key)
+            });
         // SAFETY: 会话、图像缓冲有效；属性字典在调用期间有效。
         unsafe {
             let pts = CMTimeMake(self.pts_us, 1_000_000);
             let duration = CMTimeMake(step_us, 1_000_000);
             let mut info = 0u32;
-            check(
-                VTCompressionSessionEncodeFrame(
-                    self.session,
-                    image,
-                    pts,
-                    duration,
-                    props.as_ref().map_or(std::ptr::null(), |p| p.0),
-                    std::ptr::null_mut(),
-                    &mut info,
-                ),
-                "编码",
-            )?;
+            let status = VTCompressionSessionEncodeFrame(
+                self.session,
+                image,
+                pts,
+                duration,
+                props.as_ref().map_or(std::ptr::null(), |p| p.0),
+                frame_refcon,
+                &mut info,
+            );
+            #[cfg(debug_assertions)]
+            if let Some(trace) = &self.slot.trace {
+                if status != 0 {
+                    trace.rejected.fetch_add(1, Relaxed);
+                }
+                EncodeTrace::log(
+                    trace.vt,
+                    "vt_return",
+                    format_args!("seq={} status={status} flags={info}", frame_refcon.addr()),
+                );
+            }
+            check(status, "编码")?;
         }
         Ok(())
     }
@@ -1125,6 +1256,10 @@ impl Drop for VtEncoder {
         unsafe {
             VTCompressionSessionInvalidate(self.session);
             CFRelease(self.session);
+        }
+        #[cfg(debug_assertions)]
+        if let Some(trace) = &self.slot.trace {
+            trace.finish();
         }
     }
 }

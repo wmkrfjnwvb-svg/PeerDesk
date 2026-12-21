@@ -6028,6 +6028,170 @@ mod tests {
         assert!(!hardware_disabled(Some(std::ffi::OsStr::new("1"))) && !hardware_disabled(None));
     }
 
+    /// Same motion pixels as net/tests/peer_stage.rs, without RTP or display.
+    /// Decode the exact same access units in the same order with both codecs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "macOS VideoToolbox diagnostic, run explicitly with --ignored --nocapture"]
+    #[allow(clippy::print_stderr)]
+    fn mac_marker_proof() {
+        use std::time::{Duration, Instant};
+
+        const BPS: u64 = 20_000_000;
+
+        fn source(state: u32, end: u32) -> Nv12 {
+            let mut s = Screen::new(320, 240, 0x00e0_e0e0);
+            for x in (0..320).step_by(16) {
+                s.fill(x, 16, 7, 200, 0x0010_2030);
+            }
+            let step = if end == 60 { 0x0003_0201 } else { 0x000d_0703 };
+            s.fill(20, 40, 50, 50, state * step);
+            let white = 0x00ff_ffff;
+            s.fill(80, 96, 64, 48, if state == end { white } else { 0 });
+            s.fill(176, 96, 64, 48, if state == end { 0 } else { white });
+            for bit in 0..6 {
+                let on = state & (1 << bit) != 0;
+                s.fill(64 + 32 * bit, 164, 32, 32, if on { white } else { 0 });
+            }
+            let (mut y, mut u, mut v, mut nv12) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (w, _, pixels) = even_pixels(&s);
+            color::rgb_to_i420(&pixels, w, &mut y, &mut u, &mut v);
+            color::i420_to_nv12(&y, &u, &v, &mut nv12);
+            Nv12::new(320, 240, nv12).unwrap()
+        }
+
+        // Keep the final white/black pair independent of the six state bits.
+        // Only the synthetic marker values are logged, never pictures or AUs.
+        fn marker(image: &Nv12) -> Result<(u32, bool), String> {
+            if (image.width(), image.height()) != (320, 240) {
+                return Err("wrong_size".into());
+            }
+            let white = |x: usize, y: usize| match image.planes().0[y * 320 + x] {
+                0..=64 => Ok(false),
+                192..=255 => Ok(true),
+                _ => Err("ambiguous_luma".to_owned()),
+            };
+            let mut state = 0;
+            for bit in 0..6 {
+                state |= u32::from(white(80 + 32 * bit, 180)?) << bit;
+            }
+            let left = white(320 / 3, 120)?;
+            if left == white(2 * (320 / 3), 120)? {
+                return Err(format!("ambiguous_pair_state_{state}"));
+            }
+            Ok((state, left))
+        }
+
+        fn compare(end: u32, low_latency: bool) -> Result<bool, String> {
+            let fps = if end == 60 { 60 } else { 30 };
+            let opts = vt::VtOptions {
+                high_profile: true,
+                low_latency,
+                ..vt::VtOptions::DEFAULT
+            };
+            let case =
+                format!("encoder=VideoToolbox end={end} fps={fps} low_latency={low_latency}");
+            eprintln!("mac_marker begin {case} bps={BPS} profile=High");
+            let mut enc = vt::VtEncoder::open_with(320, 240, fps, BPS, opts)?;
+            // open_with installs DataRateLimits only in ordinary mode. Clear
+            // those limits before the first input to isolate low-latency RC.
+            let clear = (!low_latency).then(|| enc.set_rate_limits(&[]));
+            eprintln!("mac_marker limits {case} clear_status={clear:?}");
+            let mut valid = clear.is_none_or(|status| status == 0);
+            let inputs: Vec<_> = (0..=end)
+                .step_by(if end == 60 { 1 } else { 2 })
+                .chain([end, end])
+                .collect();
+            let period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+            let mut due = Instant::now();
+            let mut outputs = Vec::new();
+            for (index, &state) in inputs.iter().enumerate() {
+                let input = source(state, end);
+                assert_eq!(marker(&input), Ok((state, state == end)));
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                due = Instant::now() + period;
+                let submit = index + 1;
+                eprintln!("mac_marker input {case} submit={submit} marker={state}");
+                match enc.encode(input.data(), BPS, index == 0)? {
+                    Some(output) => outputs.push((Some(submit), Ok(output))),
+                    None => eprintln!("mac_marker pending {case} submit={submit}"),
+                }
+            }
+            // Complete only once. Doing it per-frame changes the key schedule.
+            outputs.extend(enc.flush()?.into_iter().map(|output| (None, output)));
+            drop(enc);
+            let mut soft = H264Decoder::new().map_err(|e| e.to_string())?;
+            let mut vt = vt::VtDecoder::with_output(true);
+            let received = outputs.len();
+            let mut deltas = 0;
+            for (index, (taken_on, output)) in outputs.into_iter().enumerate() {
+                // Queue order is a FIFO hypothesis. Cross-check queue with
+                // callback seq and PTS in PEERDESK_RTC_DIAG before attribution.
+                let queue = index + 1;
+                let fifo_input = inputs.get(index).copied();
+                let tag =
+                    format!("{case} queue={queue} taken_on={taken_on:?} fifo_input={fifo_input:?}");
+                let (bytes, key) = match output {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        eprintln!("mac_marker callback_error {tag} error={error}");
+                        valid = false;
+                        continue;
+                    }
+                };
+                if bytes.is_empty() {
+                    eprintln!("mac_marker dropped {tag} bytes=0 key={key}");
+                    valid = false;
+                    continue;
+                }
+                let header = FrameHeader {
+                    codec: Codec::H264,
+                    key,
+                    width: 320,
+                    height: 240,
+                };
+                let profile = sps::find_sps(&bytes).map(|s| s.profile_idc);
+                let sw = match soft.decode_picture(&header, &bytes) {
+                    Ok(Some(Picture::Nv12(image))) => marker(&image),
+                    Ok(Some(_)) => Err("unexpected_format".into()),
+                    Ok(None) => Err("no_picture".into()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let hw = match vt.decode_nv12_shared(&bytes) {
+                    Ok(Some(image)) => marker(&image),
+                    Ok(None) => Err("no_picture".into()),
+                    Err(e) => Err(e),
+                };
+                let expected = fifo_input.map(|state| (state, state == end));
+                let matched = expected.is_some()
+                    && sw.as_ref().ok() == expected.as_ref()
+                    && hw.as_ref().ok() == expected.as_ref();
+                eprintln!(
+                    "mac_marker output {tag} bytes={} key={key} sps_profile={profile:?} OpenH264={sw:?} VideoToolbox={hw:?} matched_fifo={matched}",
+                    bytes.len()
+                );
+                valid &= matched && (index > 0 || key) && (!key || profile == Some(100));
+                deltas += usize::from(!key);
+            }
+            eprintln!(
+                "mac_marker end {case} submitted={} callbacks={received} deltas={deltas}",
+                inputs.len()
+            );
+            Ok(valid && received == inputs.len() && deltas > 0)
+        }
+
+        let mut failures = Vec::new();
+        for end in [12, 60] {
+            for low_latency in [true, false] {
+                let outcome = compare(end, low_latency);
+                if !matches!(outcome, Ok(true)) {
+                    failures.push((end, low_latency, outcome));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "mac_marker_proof {failures:?}");
+    }
+
     /// macOS 实机：VideoToolbox 设成出 NV12（IOSurface）时，经 `AutoH264Decoder` 直接交 NV12 给界面，
     /// 裁掉按 16 对齐多出的行（360 → 368），两个平面和 OpenH264 解出的一样（H.264 解码按标准是逐位确定的，
     /// 留 2 的余量）；仍是硬件解码，没有退回软件。

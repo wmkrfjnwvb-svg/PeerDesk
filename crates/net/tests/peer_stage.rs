@@ -110,12 +110,36 @@ impl Timeline {
 struct Motion {
     origin: Instant,
     events: Mutex<Timeline>,
+    diagnostics: Option<Mutex<Vec<String>>>,
 }
 impl Motion {
     fn events(&self) -> std::sync::MutexGuard<'_, Timeline> {
         self.events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Buffer in the test process. In particular, never write to CI's stderr
+    // on the capture or native decode worker while the session runs.
+    fn observe(&self, line: impl FnOnce() -> String) {
+        if let Some(lines) = &self.diagnostics {
+            let line = line();
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
+        }
+    }
+
+    #[allow(clippy::print_stderr)]
+    fn report(&self, case: &str) {
+        if let Some(lines) = &self.diagnostics {
+            let lines = lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prefix = format!("RTC_DIAG {case} ");
+            eprintln!("{prefix}{}", lines.join(&format!("\n{prefix}")));
+        }
     }
 }
 
@@ -126,6 +150,7 @@ struct Source {
 }
 impl ScreenSource for Source {
     fn frame(&mut self) -> Option<Frame> {
+        let tick = self.ticks;
         let mut s = Screen::new(320, 240, 0x00e0_e0e0);
         for x in (0..320).step_by(16) {
             s.fill(x, 16, 7, 200, 0x0010_2030);
@@ -163,7 +188,16 @@ impl ScreenSource for Source {
             }
             self.ticks = self.ticks.saturating_add(1);
         }
-        Some(Frame::rgb(s))
+        let frame = Frame::rgb(s);
+        self.motion.observe(|| {
+            let ns = self.motion.origin.elapsed().as_nanos();
+            let markers = match &frame {
+                Frame::Rgb(rgb) => pixel_report(&Picture::Rgb(Arc::clone(rgb))),
+                Frame::Gpu(_) => "unavailable".to_owned(),
+            };
+            format!("capture ns={ns} tick={tick} burst={} {markers}", self.burst)
+        });
+        Some(frame)
     }
 }
 struct Input;
@@ -192,6 +226,17 @@ impl ScreenSink for Sink {
     }
 }
 
+fn sample_level(picture: &Picture, index: usize) -> Option<u8> {
+    match picture {
+        Picture::Nv12(image) => image.planes().0.get(index).copied(),
+        Picture::Rgb(image) => {
+            let [_, _, green, _] = image.pixels().get(index)?.to_be_bytes();
+            Some(green)
+        }
+        Picture::Described(_) | Picture::Presented { .. } => None,
+    }
+}
+
 fn motion_state(picture: &Picture) -> Option<u32> {
     // Read six luma samples without converting the whole desktop. Ambiguous
     // tones and surfaces without actual pixels cannot count as progress.
@@ -201,14 +246,7 @@ fn motion_state(picture: &Picture) -> Option<u32> {
     let mut state = 0;
     for bit in 0..6 {
         let index = row + (5 + 2 * bit) * w / 20;
-        let level = match picture {
-            Picture::Nv12(image) => *image.planes().0.get(index)?,
-            Picture::Rgb(image) => {
-                let [_, _, green, _] = image.pixels().get(index)?.to_be_bytes();
-                green
-            }
-            Picture::Described(_) | Picture::Presented { .. } => return None,
-        };
+        let level = sample_level(picture, index)?;
         match level {
             0..=64 => {}
             192..=255 => state |= 1 << bit,
@@ -216,6 +254,19 @@ fn motion_state(picture: &Picture) -> Option<u32> {
         }
     }
     Some(state)
+}
+
+// Actual green (source RGB) or luma (decoded NV12), in low-to-high bit
+// order. Keep ambiguous values and the two independent final marks visible.
+fn pixel_report(picture: &Picture) -> String {
+    let (w, h) = picture.size();
+    let (w, h) = (usize::from(w), usize::from(h));
+    let bits: Option<Vec<_>> = (0..6)
+        .map(|bit| sample_level(picture, h * 3 / 4 * w + (5 + 2 * bit) * w / 20))
+        .collect();
+    let sides = [w / 3, 2 * (w / 3)].map(|x| sample_level(picture, h / 2 * w + x));
+    let state = motion_state(picture);
+    format!("size={w}x{h} state={state:?} bits={bits:?} left_right={sides:?}")
 }
 
 fn final_marker(screen: &Screen) -> bool {
@@ -267,8 +318,25 @@ impl VideoDecoder for ActualDecoder {
             let resumed = self.motion.origin.elapsed();
             self.motion.events().pause = Some((start - self.motion.origin, resumed));
         }
-        let picture = self.inner.decode_picture(h, d)?;
-        let Some(picture) = picture else {
+        let decoded = self.inner.decode_picture(h, d);
+        self.motion.observe(|| {
+            let ns = self.motion.origin.elapsed().as_nanos();
+            let enter = start.duration_since(self.motion.origin).as_nanos();
+            let markers = match &decoded {
+                Ok(Some(picture)) => pixel_report(picture),
+                Ok(None) => "no_picture".to_owned(),
+                Err(_) => "decoder_error".to_owned(),
+            };
+            let nals: Vec<_> = peerdesk_media::annexb::nal_units(d)
+                .into_iter()
+                .map(|nal| (peerdesk_media::annexb::nal_type(nal), nal.len()))
+                .collect();
+            format!(
+                "decoded ns={ns} entry_ns={enter} call={call} header={h:?} bytes={} nals={nals:?} {markers}",
+                d.len()
+            )
+        });
+        let Some(picture) = decoded? else {
             return Ok(None);
         };
         self.pictures.fetch_add(1, Ordering::SeqCst);
@@ -358,6 +426,8 @@ async fn with_proof_support(
     let motion = Arc::new(Motion {
         origin: Instant::now(),
         events: Mutex::new(Timeline::default()),
+        diagnostics: (std::env::var("PEERDESK_RTC_DIAG").as_deref() == Ok("1"))
+            .then(Mutex::default),
     });
     let decoder_motion = Arc::clone(&motion);
     let last = Arc::new(Mutex::new(None));
@@ -439,6 +509,21 @@ async fn with_proof_support(
     )
     .await?;
     let hr = ht.await??;
+    if motion.diagnostics.is_some() {
+        motion.observe(|| {
+            format!(
+                "end sent={} delivered={} bad={} final_marker={} shown={:?}",
+                hr.frames_sent,
+                cr.frames_delivered,
+                cr.bad_frames,
+                cr.screen.as_ref().is_some_and(final_marker),
+                motion.events().shown
+            )
+        });
+        motion.report(&format!(
+            "mode={mode} stage={stage_enabled} host_new={host_new} viewer_new={viewer_new}"
+        ));
+    }
     assert!(
         calls.load(Ordering::SeqCst) > 0 && pictures.load(Ordering::SeqCst) > 0,
         "前置：必须真的解码原生H264"
