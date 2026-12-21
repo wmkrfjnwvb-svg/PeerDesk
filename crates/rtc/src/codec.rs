@@ -23,6 +23,9 @@ pub struct Sample {
     /// IDR may have served it by the time Encode runs. Native key requests
     /// arrive separately on the encoder callback.
     pub refresh_id: Option<u64>,
+    /// Recent full-rate motion was forced to half size by insufficient media
+    /// allocation for readable text, even at the office cadence.
+    pub text_demand: bool,
 }
 
 impl Sample {

@@ -36,7 +36,7 @@ fn main() {
     }
     sources.sort();
     let inputs = sources.concat();
-    let version = format!("{revision} {target} 4");
+    let version = format!("{revision} {target} 5");
     let simulated = env::var_os("CARGO_FEATURE_SIMULATION").is_some();
     let flavor = if simulated { "sim" } else { "desktop" };
     let identity = format!("{version} {flavor} {:x}", Sha256::digest(inputs.as_bytes()));

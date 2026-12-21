@@ -1,0 +1,45 @@
+--- a/modules/congestion_controller/goog_cc/goog_cc_network_control.h
++++ b/modules/congestion_controller/goog_cc/goog_cc_network_control.h
+@@ -75,0 +76,5 @@
++ protected:
++  std::vector<ProbeClusterConfig> ProbeForDesktop(Timestamp now) {
++    return probe_controller_->ProbeForDesktop(now);
++  }
++
+--- a/modules/congestion_controller/goog_cc/probe_controller.h
++++ b/modules/congestion_controller/goog_cc/probe_controller.h
+@@ -164,0 +165,2 @@
++  [[nodiscard]] std::vector<ProbeClusterConfig> ProbeForDesktop(Timestamp now);
++
+@@ -165,0 +168 @@
++  std::optional<Timestamp> desktop_probe_end_;
+--- a/modules/congestion_controller/goog_cc/probe_controller.cc
++++ b/modules/congestion_controller/goog_cc/probe_controller.cc
+@@ -273,0 +274,2 @@
++  if (!network_available_ && desktop_probe_end_)
++    desktop_probe_end_ = Timestamp::MinusInfinity();
+@@ -304,0 +307,2 @@
++  if (!desktop_probe_end_)
++    desktop_probe_end_ = at_time + config_.alr_probing_interval;
+@@ -425,0 +430,2 @@
++  if (desktop_probe_end_)
++    desktop_probe_end_ = Timestamp::MinusInfinity();
+@@ -512,0 +519 @@
++    desktop_probe_end_ = Timestamp::MinusInfinity();
+@@ -517,0 +525,16 @@
++}
++
++// Called after the normal controller tick, with fresh media demand and no
++// queued traffic. Keep native probe IDs, feedback, loss guards and pacing.
++std::vector<ProbeClusterConfig> ProbeController::ProbeForDesktop(Timestamp now) {
++  if (!desktop_probe_end_ || now >= *desktop_probe_end_ ||
++      !network_available_ || !enable_periodic_alr_probing_ || !alr_start_time_ ||
++      state_ != State::kProbingComplete ||
++      now < time_last_probing_initiated_ + kMaxWaitingTimeForProbingResult ||
++      bandwidth_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimited ||
++      estimated_bitrate_ < start_bitrate_ || estimated_bitrate_ >= max_bitrate_) {
++    return {};
++  }
++  desktop_probe_end_ = Timestamp::MinusInfinity();
++  return InitiateProbing(
++      now, std::array{estimated_bitrate_ * config_.alr_probe_scale}, true);

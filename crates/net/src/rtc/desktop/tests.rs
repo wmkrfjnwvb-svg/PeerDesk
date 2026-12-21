@@ -2,6 +2,7 @@ use super::*;
 use peerdesk_core::screen::Screen;
 use peerdesk_rtc::{Decoder as _, Encoder as _};
 
+mod demand;
 mod refresh;
 
 fn screen() -> Frame {

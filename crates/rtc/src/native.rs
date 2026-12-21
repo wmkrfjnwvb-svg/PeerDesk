@@ -4,13 +4,13 @@ use super::*;
 #[cfg(feature = "simulation")]
 pub mod simulation;
 use std::{
-    ffi::{c_char, c_void, CStr, CString},
-    panic::{catch_unwind, AssertUnwindSafe},
+    ffi::{CStr, CString, c_char, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr::{self, NonNull},
     sync::Mutex,
 };
 
-const ABI: u32 = 4;
+const ABI: u32 = 5;
 type Handle = *mut c_void;
 type Borrowed = *const c_void;
 
@@ -71,7 +71,7 @@ extern "C" {
     fn pdr_build_id() -> *const c_char;
     fn pdr_create(config: *const Options, callbacks: *const Callbacks) -> Handle;
     fn pdr_signal(peer: Handle, ty: u32, data: *const u8, len: usize) -> i32;
-    fn pdr_push(peer: Handle, sample: Handle, width: u16, height: u16) -> i32;
+    fn pdr_push(peer: Handle, sample: Handle, width: u16, height: u16, text_demand: u32) -> i32;
     fn pdr_stats(peer: Handle);
     fn pdr_close(peer: Handle);
 }
@@ -369,6 +369,7 @@ impl Peer {
 
     pub fn submit(&mut self, sample: Sample) -> bool {
         let (width, height) = sample.size();
+        let demand = u32::from(sample.text_demand);
         // SAFETY: a live peer always takes ownership, even when it rejects this sample.
         unsafe {
             pdr_push(
@@ -376,6 +377,7 @@ impl Peer {
                 Box::into_raw(Box::new(sample)).cast(),
                 width,
                 height,
+                demand,
             ) == 1
         }
     }

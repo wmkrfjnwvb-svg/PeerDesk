@@ -41,6 +41,9 @@ pub struct SendRecord {
 struct Feedback {
     emitted_source: u64,
     completed_refresh: u64,
+    /// Capture generation and real SPS dimensions of the last accepted
+    /// picture, only when it came from the half-size operating point.
+    half: Option<(u64, (u16, u16))>,
     poll_at: Option<Time>,
     rate: Option<u32>,
     records: VecDeque<SendRecord>,
@@ -97,6 +100,40 @@ impl Adaptation {
         }
     }
 
+    fn floor((w, h): (u16, u16)) -> u64 {
+        (u64::from(w) * u64::from(h))
+            .saturating_mul(scale::UP_MIN_BPS_PER_MEGAPIXEL)
+            .div_ceil(1_000_000)
+            .max(1)
+    }
+
+    /// Spare capacity is unknown, so ask only while the current allocation
+    /// pays for the requested motion cadence but not even 30 Hz text. A
+    /// viewer-constrained half tier or a session cap is not network demand.
+    fn needs_text(
+        &self,
+        native: (u16, u16),
+        view: Option<(u16, u16)>,
+        rate: Option<u32>,
+        actual: (u16, u16),
+    ) -> bool {
+        let Some(bps) = rate.map(u64::from) else {
+            return false;
+        };
+        let half = scale::scaled_size(native.0, native.1, scale::START_PERMILLE);
+        let text = scale::encode_size(native, TEXT_SCALE, view);
+        let ceiling = u64::from(self.ceiling);
+        self.ceiling > 30
+            && self.fps == self.ceiling
+            && self.scale == scale::START_PERMILLE
+            && actual == half
+            && text.0 > half.0
+            && text.1 > half.1
+            && bps * 30 >= Self::floor(half) * ceiling
+            && bps < Self::floor(text)
+            && self.policy.max_bps.saturating_mul(30) >= Self::floor(text) * ceiling
+    }
+
     fn update(
         &mut self,
         now: Time,
@@ -106,12 +143,7 @@ impl Adaptation {
         view: Option<(u16, u16)>,
         rate: Option<u32>,
     ) {
-        let floor = |(w, h): (u16, u16)| {
-            (u64::from(w) * u64::from(h))
-                .saturating_mul(scale::UP_MIN_BPS_PER_MEGAPIXEL)
-                .div_ceil(1_000_000)
-                .max(1)
-        };
+        let floor = Self::floor;
         let normal = floor(native);
         if !moving {
             // A new size requires an IDR. Refine the current size first on
@@ -223,7 +255,13 @@ impl Desktop {
     #[must_use]
     pub fn new(fps: u32, max_bps: u64, policy: ContentPolicy) -> (Self, Encoder) {
         let shared = Arc::new(Mutex::new(Feedback::default()));
-        let adaptation = Adaptation::new(fps, policy);
+        let adaptation = Adaptation::new(
+            fps,
+            ContentPolicy {
+                max_bps: max_bps.min(policy.max_bps),
+                ..policy
+            },
+        );
         let encoder = Encoder::new(
             adaptation.ceiling,
             max_bps.min(policy.max_bps),
@@ -330,9 +368,15 @@ impl Desktop {
         } else if idle >= quiet {
             self.motion = false;
         }
-        let (emitted, completed_refresh, poll_at, rate) = {
+        let (emitted, completed_refresh, poll_at, rate, half) = {
             let fb = feedback(&self.feedback);
-            (fb.emitted_source, fb.completed_refresh, fb.poll_at, fb.rate)
+            (
+                fb.emitted_source,
+                fb.completed_refresh,
+                fb.poll_at,
+                fb.rate,
+                fb.half,
+            )
         };
         if self.refresh_pending || new_capture {
             // Retries share an id. Distinct refreshes can arrive at the same
@@ -380,7 +424,7 @@ impl Desktop {
         }
         self.previous_target = self.target;
         self.previous_offer = Some(now);
-        Some(Sample {
+        let mut sample = Sample {
             frame,
             source: self.source,
             generation,
@@ -393,7 +437,14 @@ impl Desktop {
             changed: dirty,
             stale: self.stale && dirty,
             refresh_id,
-        })
+            text_demand: false,
+        };
+        if dirty && self.motion && !self.stale && refresh_id.is_none() && half.is_some() {
+            let actual = sample.size();
+            sample.text_demand = half == Some((generation, actual))
+                && self.adaptation.needs_text(native, view, rate, actual);
+        }
+        Some(sample)
     }
 }
 
@@ -616,6 +667,11 @@ impl peerdesk_rtc::Encoder for Encoder {
         self.emitted = frame.frame_id;
         self.last_source = handoff.record.source;
         fb.emitted_source = self.last_source;
+        fb.half = if frame.scale_permille == Some(scale::START_PERMILLE) {
+            self.generation.zip(frame.size)
+        } else {
+            None
+        };
         if frame.class == FrameClass::Key {
             if let Some(id) = handoff.refresh_id {
                 fb.completed_refresh = fb.completed_refresh.max(id);

@@ -47,6 +47,9 @@
 #include "api/stats/rtc_stats_report.h"
 #include "api/stats/rtcstats_objects.h"
 #include "api/transport/bitrate_settings.h"
+#include "api/transport/goog_cc_factory.h"
+#include "api/transport/network_control.h"
+#include "modules/congestion_controller/goog_cc/goog_cc_network_control.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_sink_interface.h"
 #include "api/video/video_source_interface.h"
@@ -153,6 +156,45 @@ class DesktopRepairFactory final : public webrtc::FecControllerFactoryInterface 
 
  private:
   const std::shared_ptr<RepairCounters> counters_;
+};
+
+// The producer grants at most one controller tick per fresh picture. Later
+// offers overwrite the grant. No pointers into Rust cross the network queue.
+using TextDemand = std::shared_ptr<std::atomic<bool>>;
+
+class OfficeGoogCc final : public webrtc::GoogCcNetworkController {
+ public:
+  OfficeGoogCc(webrtc::NetworkControllerConfig config, TextDemand demand)
+      : GoogCcNetworkController(std::move(config), webrtc::GoogCcConfig{}),
+        demand_(std::move(demand)) {}
+
+  webrtc::NetworkControlUpdate OnProcessInterval(
+      webrtc::ProcessInterval msg) override {
+    const bool requested = demand_->exchange(false);
+    auto update = GoogCcNetworkController::OnProcessInterval(msg);
+    if (requested && msg.pacer_queue && msg.pacer_queue->IsZero() &&
+        update.probe_cluster_configs.empty()) {
+      update.probe_cluster_configs = ProbeForDesktop(msg.at_time);
+    }
+    return update;
+  }
+
+ private:
+  const TextDemand demand_;
+};
+
+// Keep M159's process interval. Only high-refresh direct senders use this
+// factory. Receipt timing and rate control remain entirely within GoogCC.
+class OfficeFactory final : public webrtc::GoogCcNetworkControllerFactory {
+ public:
+  explicit OfficeFactory(TextDemand demand) : demand_(std::move(demand)) {}
+  std::unique_ptr<webrtc::NetworkControllerInterface> Create(
+      webrtc::NetworkControllerConfig config) override {
+    return std::make_unique<OfficeGoogCc>(std::move(config), demand_);
+  }
+
+ private:
+  const TextDemand demand_;
 };
 
 // Assemble H.264 parameter sets with their frame before deciding on repair.
@@ -407,6 +449,10 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
         std::make_unique<FeedbackTrials>(deps.env->field_trials(), !sender_));
     deps.env = environment.Create();
     if (sender_) {
+      if (!config.relay && config.fps > 30) {
+        demand_ = std::make_shared<std::atomic<bool>>(false);
+        deps.network_controller_factory = std::make_unique<OfficeFactory>(demand_);
+      }
       repair_ = std::make_shared<RepairCounters>();
       deps.fec_controller_factory = std::make_unique<DesktopRepairFactory>(repair_);
     }
@@ -486,7 +532,7 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     return !ended_;
   }
 
-  bool Push(void* sample, uint16_t width, uint16_t height) {
+  bool Push(void* sample, uint16_t width, uint16_t height, bool demand) {
     // The ABI requires an exclusive close and a single ordered producer.
     // source_ is immutable between creation and close.
     if (!sample) return false;
@@ -494,7 +540,9 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
       cb_.free_sample(sample);
       return false;
     }
-    return source_->Push(sample, width, height);
+    const bool pushed = source_->Push(sample, width, height);
+    if (demand_) demand_->store(pushed && demand);
+    return pushed;
   }
 
   bool Signal(uint32_t kind, const std::string& body) {
@@ -707,6 +755,7 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
 #endif
   std::shared_ptr<RelayCounters> relay_;
   std::shared_ptr<RepairCounters> repair_;
+  TextDemand demand_;
   bool ended_ = false;
   bool local_ready_ = false;
   bool remote_started_ = false;
@@ -826,7 +875,8 @@ int32_t pdr_signal(PdrPeer* peer, uint32_t type, const uint8_t* data, size_t len
   }) ? 1 : 0;
 }
 
-int32_t pdr_push(PdrPeer* peer, void* sample, uint16_t width, uint16_t height) {
+int32_t pdr_push(PdrPeer* peer, void* sample, uint16_t width, uint16_t height,
+                 uint32_t text_demand) {
 #if defined(PEERDESK_SIMULATION)
   if (!peer) return 0;
   peerdesk::SimulationCall call(peer->gate);
@@ -835,7 +885,7 @@ int32_t pdr_push(PdrPeer* peer, void* sample, uint16_t width, uint16_t height) {
     return 0;
   }
 #endif
-  return peer && peer->session->Push(sample, width, height) ? 1 : 0;
+  return peer && peer->session->Push(sample, width, height, text_demand == 1) ? 1 : 0;
 }
 
 void pdr_stats(PdrPeer* peer) {
