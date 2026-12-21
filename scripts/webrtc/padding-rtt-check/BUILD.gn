@@ -1,0 +1,24 @@
+import("//webrtc.gni")
+
+rtc_executable("padding_rtt_checks") {
+  testonly = true
+  sources = [
+    "padding_rtt.cc",
+  ]
+  deps = [
+    "//api:field_trials",
+    "//api/transport:network_control",
+    "//api/units:data_rate",
+    "//api/units:data_size",
+    "//api/units:time_delta",
+    "//api/units:timestamp",
+    "//modules/congestion_controller/goog_cc:loss_based_bwe_v2",
+    "//modules/congestion_controller/goog_cc:goog_cc",
+    "//modules/rtp_rtcp:rtp_rtcp_format",
+    "//rtc_base:stringutils",
+    "//system_wrappers",
+    "//test:create_test_field_trials",
+    "//test:test_support",
+    "//testing/gtest:gtest_main",
+  ]
+}

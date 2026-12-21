@@ -143,9 +143,16 @@ def checkout(work: Path) -> Path:
 
 # Checked preimages and postimages keep the experiment tied to the reviewed
 # WebRTC files. Apply in a scratch tree before touching the SDK work copy.
-RECEIVER_PATCHES = ("reorder.patch", "feedback.patch", "assembled.patch", "idle.patch")
+RECEIVER_PATCHES = ("reorder.patch", "feedback.patch", "assembled.patch", "idle.patch",
+                    "padding_rtt.patch")
 
 REORDER = {
+    "modules/congestion_controller/goog_cc/goog_cc_network_control.h": (
+        "717c6f427f4e97d802bf75b4e06b52cb877fdc3d9928aa5c429d05bee4e312a2",
+        "835abb4ecf88f7ed202151a29ea9698c7377191f6b7720c7fdf5306bdbb170d1"),
+    "modules/congestion_controller/goog_cc/goog_cc_network_control.cc": (
+        "3bbffda70a7a9b0bb3923a34ca32d6387c4c56b3d5dd0462412f4fd4e27f5d61",
+        "8eb83ba7f7b030dd6314f01f3c69233783ee1d76b45d7b6f20627f077bef2f32"),
     "modules/pacing/pacing_controller.cc": (
         "b4f4d95ee346039a0f418e51eb2c1011d4e47e3e159dd0fe8be63e9d8e128e5f",
         "e11a680a016735ebae8581fe8e51f4683509017d710c62b806680030eeecb97b"),

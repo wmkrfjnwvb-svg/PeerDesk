@@ -1,0 +1,111 @@
+--- a/modules/congestion_controller/goog_cc/goog_cc_network_control.h
++++ b/modules/congestion_controller/goog_cc/goog_cc_network_control.h
+@@ -45,0 +46,17 @@
++// Only controls the extra fill generated during loss-based recovery.
++// The rate estimator, media, probes and base padding keep their own budgets.
++class DesktopPaddingRtt {
++ public:
++  // True only on a transition. Observe feedback time on the sender clock.
++  bool Observe(Timestamp now, TimeDelta sample, bool trace = false);
++  bool Reset();
++  bool paused() const { return resume_after_.IsFinite(); }
++  DataRate Rate(LossBasedState state, DataRate base, DataRate target,
++                DataRate pushback) const;
++
++ private:
++  std::deque<TimeDelta> history_;
++  Timestamp last_ = Timestamp::MinusInfinity();
++  Timestamp resume_after_ = Timestamp::MinusInfinity();
++};
++
+@@ -87,0 +105,3 @@
++  const bool use_padding_rtt_;
++  const bool trace_padding_rtt_;
++  DesktopPaddingRtt padding_rtt_;
+--- a/modules/congestion_controller/goog_cc/goog_cc_network_control.cc
++++ b/modules/congestion_controller/goog_cc/goog_cc_network_control.cc
+@@ -91,0 +92,44 @@
++bool DesktopPaddingRtt::Observe(Timestamp now, TimeDelta sample, bool trace) {
++  if (!now.IsFinite() || now < last_ || !sample.IsFinite() ||
++      sample <= TimeDelta::Zero()) {
++    return false;
++  }
++  const bool was_paused = paused();
++  last_ = now;
++  // Same window length as GCC, kept separately to reset only this path.
++  history_.push_back(sample);
++  if (history_.size() > 32)
++    history_.pop_front();
++  const TimeDelta floor = *std::min_element(history_.begin(), history_.end());
++  // One 30 Hz frame of excess feedback time. Renew for a full feedback RTT.
++  // Only a fresh in-range report can release the pause.
++  if (sample - floor > TimeDelta::Micros(33333)) {
++    resume_after_ = std::max(resume_after_, now + sample);
++  } else if (now >= resume_after_) {
++    resume_after_ = Timestamp::MinusInfinity();
++  }
++  if (trace && was_paused != paused()) {
++    std::fprintf(stderr,
++                 "sim_rtt_transition at_us=%lld sample_us=%lld floor_us=%lld "
++                 "paused=%d\n",
++                 static_cast<long long>(now.us()),
++                 static_cast<long long>(sample.us()),
++                 static_cast<long long>(floor.us()), paused());
++  }
++  return was_paused != paused();
++}
++
++bool DesktopPaddingRtt::Reset() {
++  const bool was_paused = paused();
++  history_.clear();
++  last_ = resume_after_ = Timestamp::MinusInfinity();
++  return was_paused;
++}
++
++DataRate DesktopPaddingRtt::Rate(LossBasedState state, DataRate base,
++                                 DataRate target, DataRate pushback) const {
++  if (!paused() && state == LossBasedState::kIncreaseUsingPadding)
++    base = std::max(base, target);
++  return std::min(base, pushback);
++}
++
+@@ -94,0 +139,3 @@
++      use_padding_rtt_(env_.field_trials().IsEnabled("PeerDesk-PaddingRtt")),
++      trace_padding_rtt_(
++          env_.field_trials().IsEnabled("PeerDesk-TracePaddingRtt")),
+@@ -184,0 +232 @@
++  const bool was_paused = padding_rtt_.Reset();
+@@ -187,0 +236,2 @@
++  if (was_paused && !update.pacer_config)
++    update.pacer_config = GetPacingRates(msg.at_time);
+@@ -441,0 +492,4 @@
++  const bool padding_changed =
++      use_padding_rtt_ &&
++      padding_rtt_.Observe(report.feedback_time, max_feedback_rtt,
++                           trace_padding_rtt_);
+@@ -544,0 +599,5 @@
++  // BWE may have no target change on this report. Publish the new padding
++  // budget immediately in that case too, without touching the probe list.
++  if (padding_changed && !update.pacer_config &&
++      last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding)
++    update.pacer_config = GetPacingRates(report.feedback_time);
+@@ -675,5 +734,14 @@
+-  DataRate padding_rate =
+-      (last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding)
+-          ? std::max(max_padding_rate_, last_loss_based_target_rate_)
+-          : max_padding_rate_;
+-  padding_rate = std::min(padding_rate, last_pushback_target_rate_);
++  const DataRate padding_rate = padding_rtt_.Rate(
++      last_loss_base_state_, max_padding_rate_, last_loss_based_target_rate_,
++      last_pushback_target_rate_);
++  if (trace_padding_rtt_ &&
++      last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding) {
++    std::fprintf(stderr,
++                 "sim_padding_rtt at_us=%lld paused=%d base=%lld target=%lld "
++                 "pushback=%lld padding=%lld\n",
++                 static_cast<long long>(at_time.us()), padding_rtt_.paused(),
++                 static_cast<long long>(max_padding_rate_.bps()),
++                 static_cast<long long>(last_loss_based_target_rate_.bps()),
++                 static_cast<long long>(last_pushback_target_rate_.bps()),
++                 static_cast<long long>(padding_rate.bps()));
++  }

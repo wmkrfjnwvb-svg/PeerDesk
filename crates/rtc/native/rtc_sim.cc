@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -71,6 +72,8 @@ PdrSim* pdr_sim_open(const PdrSimConfig* config,
   world->manager =
       std::make_unique<webrtc::test::NetworkEmulationManagerImpl>(options);
   world->epoch = world->time()->GetClock()->CurrentTime().us();
+  std::fprintf(stderr, "sim_padding_epoch epoch_us=%lld\n",
+               static_cast<long long>(world->epoch));
   world->network = peerdesk::SimulationNetwork::Create(
       *world->manager, *network, world->relay);
   if (!world->network || !world->network->ok()) {

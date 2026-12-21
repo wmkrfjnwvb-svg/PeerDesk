@@ -174,6 +174,12 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (!viewer_ && key == "PeerDesk-MediaSsrcSenderReport")
       return "Enabled";
+    if (!viewer_ && key == "PeerDesk-PaddingRtt")
+      return "Enabled";
+#if defined(PEERDESK_SIMULATION)
+    if (!viewer_ && key == "PeerDesk-TracePaddingRtt")
+      return "Enabled";
+#endif
     if (!viewer_ && key == "PeerDesk-ActiveVideoPadding")
       return "Enabled";
     if (viewer_ && key == "PeerDesk-VerifiedDesktopIdle")
