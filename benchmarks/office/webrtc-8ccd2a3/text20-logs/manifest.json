@@ -1,0 +1,27 @@
+{
+  "parts": [
+    {
+      "name": "logs.tar.zst.part000001",
+      "bytes": 12582912,
+      "sha256": "75b57d1b5cfbf91c3bca7d2745938bef6acbff8a5c2853aa27f26f1cf855c8b5"
+    },
+    {
+      "name": "logs.tar.zst.part000002",
+      "bytes": 12582912,
+      "sha256": "54d2563954989ce168f98141df3f52ad214f449c5988579480dd6b119b884f35"
+    },
+    {
+      "name": "logs.tar.zst.part000003",
+      "bytes": 12582912,
+      "sha256": "3b986f49e51e385064d3bbefa1082e41c88566237a83963ce6e243601502116a"
+    },
+    {
+      "name": "logs.tar.zst.part000004",
+      "bytes": 91357,
+      "sha256": "b96da01e6b91b20330424f139900266a630cc2c1feeb7edd5a22f45275c8d905"
+    }
+  ],
+  "sha256": "0fdca28b88bace1bb5e43ee45e92faba841ac4745f27cac918c20938bb48b49b",
+  "compression": "zstd -15",
+  "volume_bytes": 12582912
+}
