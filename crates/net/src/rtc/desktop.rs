@@ -50,8 +50,8 @@ struct Feedback {
 }
 
 // Full-resolution P pictures are often cheaper than restarting H.264 at
-// half size. Bound that exception by the *captured* change rate. If frames
-// were skipped, delivery alone must not make a busy desktop look sparse.
+// half size. Use the captured change rate and actual cost of consecutive
+// accepted pictures. Skipped captures invalidate this evidence.
 #[derive(Debug, Default)]
 struct SparseMotion {
     pictures: VecDeque<MotionPicture>,
@@ -68,8 +68,9 @@ struct MotionPicture {
 
 impl SparseMotion {
     fn observe(&mut self, picture: MotionPicture) {
-        // One more than the maximum allowed count proves dense motion.
-        if self.pictures.len() >= 7 {
+        // Retain a full window plus one sample to detect overflow.
+        const HISTORY: usize = (MAX_FPS as u64 * STILL_US / SECOND + 1) as usize;
+        if self.pictures.len() >= HISTORY {
             self.pictures.pop_front();
         }
         self.pictures.push_back(picture);
@@ -118,12 +119,15 @@ impl SparseMotion {
             sum += u64::from(p.bytes);
             n += 1;
         }
-        // Reserve the rest of the media allocation for recovery. Even if
-        // every accepted delta had to repeat at the selected cadence, it
-        // must fit at today's rate, without borrowing idle-time credit.
-        n >= 2
-            && (n + current) * SECOND < u64::from(fps.min(30)) * STILL_US
-            && sum * 8 * u64::from(fps) <= u64::from(bps) * n
+        let hz = u64::from(fps);
+        let demand = sum * 8 * hz;
+        let budget = u64::from(bps) * n;
+        // Sparse typing can use a whole slot per change. During a dense
+        // burst retain native size only when extrapolated demand fits the
+        // same 30 slots/s at the selected cadence (half the rate at 60 Hz).
+        let sparse = (n + current) * SECOND < hz.min(30) * STILL_US;
+        let cheap = fps > 30 && n * SECOND <= hz * STILL_US && demand * hz < budget * 30;
+        n >= 2 && demand <= budget && (sparse || cheap)
     }
 }
 

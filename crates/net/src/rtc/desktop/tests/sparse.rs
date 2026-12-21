@@ -28,12 +28,12 @@ fn typing_can_preserve_native_until_busy_or_budget_limited() {
 }
 
 #[test]
-fn skipped_captures_and_continuous_changes_cannot_buy_full_size() {
+fn skipped_captures_and_costly_continuous_changes_revoke_native() {
     for missing in [false, true] {
         let mut m = SparseMotion::default();
         for i in 1..=6 {
             if !missing || i != 4 {
-                m.observe(delta(20 * i, i, 80));
+                m.observe(delta(20 * i, i, if missing { 80 } else { 1500 }));
             }
         }
         // Same accepted source. With a missing delta the five remaining
@@ -61,7 +61,7 @@ fn current_picture_counts_for_thirty_hz_and_the_last_burst_must_fit() {
     for i in 1..=5 {
         m.observe(MotionPicture {
             at: Time(i * SECOND / 30),
-            ..delta(0, i, 100)
+            ..delta(0, i, 1500)
         });
     }
     assert!(!m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 60));
@@ -109,4 +109,27 @@ fn poll_after_last_key_keeps_the_reference_but_a_capture_gap_revokes_it() {
             }
         }
     }
+}
+
+#[test]
+fn dense_small_deltas_preserve_native_only_with_measured_headroom() {
+    let mut m = SparseMotion::default();
+    let sizes = [
+        542, 774, 975, 1148, 1186, 1241, 893, 1026, 1252, 670, 1135, 697,
+    ];
+    for (i, bytes) in sizes.into_iter().enumerate() {
+        m.observe(MotionPicture {
+            at: Time(i as u64 * SECOND / 60),
+            ..delta(0, i as u64 + 1, bytes)
+        });
+    }
+    let fits = |bps| m.fits(Time(199_999), 13, 1, SIZE, Some(bps), 60);
+    let at_half = sizes.iter().sum::<u32>() * 8 * 60 * 2 / 12;
+    assert!(fits(1_489_000));
+    assert!(fits(at_half + 1));
+    assert!(!fits(at_half));
+    assert!(!m.fits(Time(199_999), 14, 1, SIZE, Some(1_489_000), 60));
+    assert!(!m.fits(Time(199_999), 13, 1, SIZE, Some(1_489_000), 30));
+    m.observe(delta(199, 13, 100));
+    assert!(!m.fits(Time(199_999), 13, 1, SIZE, Some(1_489_000), 60));
 }
