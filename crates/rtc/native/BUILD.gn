@@ -101,6 +101,7 @@ rtc_shared_library("peerdesk_rtc") {
       "//api:rtp_packet_info",
       "//api:simulated_network_api",
       "//api:time_controller",
+      "//logging:rtc_event_bwe",
       "//logging:rtc_event_rtp_rtcp",
       "//modules/rtp_rtcp:rtp_rtcp_format",
       "//rtc_base:copy_on_write_buffer",

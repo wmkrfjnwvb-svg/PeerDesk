@@ -8,18 +8,46 @@
 #include "api/environment/environment.h"
 #include "api/rtc_event_log/rtc_event.h"
 #include "api/rtc_event_log/rtc_event_log.h"
+#include "logging/rtc_event_log/events/rtc_event_bwe_update_delay_based.h"
+#include "logging/rtc_event_log/events/rtc_event_bwe_update_loss_based.h"
 #include "logging/rtc_event_log/events/rtc_event_rtcp_packet_incoming.h"
 #include "logging/rtc_event_log/events/rtc_event_rtcp_packet_outgoing.h"
 #include "logging/rtc_event_log/events/rtc_event_rtp_packet_incoming.h"
 #include "logging/rtc_event_log/events/rtc_event_rtp_packet_outgoing.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/common_header.h"
+#include "modules/rtp_rtcp/source/rtcp_packet/congestion_control_feedback.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/nack.h"
 #include "system_wrappers/include/clock.h"
 
 namespace peerdesk {
 namespace {
 
-// Observe only timing and sequence information in the simulated PC. No
+// Each run is SSRC:first_sequence:received_bits in parser order. Advance
+// modulo 65536 per bit. A zero can be corrected by a subsequent report.
+// Never emit a partial map that could be mistaken for a complete report.
+std::string CcfbMetadata(const webrtc::rtcp::CommonHeader& header) {
+  constexpr size_t kLimit = 4096;
+  if (header.packet_size() > kLimit) return " ccfb_status=oversize";
+  webrtc::rtcp::CongestionControlFeedback feedback;
+  if (!feedback.Parse(header)) return " ccfb_status=invalid";
+  std::string runs;
+  uint32_t ssrc = 0;
+  uint16_t next = 0;
+  for (const auto& p : feedback.packets()) {
+    if (runs.empty() || p.ssrc != ssrc || p.sequence_number != next) {
+      if (!runs.empty()) runs.push_back(',');
+      ssrc = p.ssrc;
+      runs += std::to_string(ssrc) + ":" +
+              std::to_string(p.sequence_number) + ":";
+    }
+    runs.push_back(p.received() ? '1' : '0');
+    if (runs.size() > kLimit) return " ccfb_status=oversize";
+    next = static_cast<uint16_t>(p.sequence_number + 1);
+  }
+  return " ccfb_status=ok reports=" + (runs.empty() ? std::string("-") : runs);
+}
+
+// Observe timing, packet metadata and BWE events in the simulated PC. No
 // addresses, data channel messages, media payloads or raw RTCP leave Log().
 class SimulationEvents final : public webrtc::RtcEventLog {
  public:
@@ -38,6 +66,24 @@ class SimulationEvents final : public webrtc::RtcEventLog {
   void Log(std::unique_ptr<webrtc::RtcEvent> event) override {
     using namespace webrtc;
     switch (event->GetType()) {
+      case RtcEventBweUpdateDelayBased::kType: {
+        const auto& update =
+            static_cast<const RtcEventBweUpdateDelayBased&>(*event);
+        Emit("bwe_delay bitrate_bps=" + std::to_string(update.bitrate_bps()) +
+             " detector_state=" +
+             std::to_string(static_cast<int>(update.detector_state())));
+        break;
+      }
+      case RtcEventBweUpdateLossBased::kType: {
+        // M159 logs the bounded sender target and the last Q8 report loss.
+        // LossBasedBweV2's weighted observation ratio is internal.
+        const auto& update =
+            static_cast<const RtcEventBweUpdateLossBased&>(*event);
+        Emit("bwe_loss target_bps=" + std::to_string(update.bitrate_bps()) +
+             " fraction_loss=" + std::to_string(update.fraction_loss()) +
+             " expected_packets=" + std::to_string(update.total_packets()));
+        break;
+      }
       case RtcEventRtpPacketOutgoing::kType: {
         const auto& packet = static_cast<const RtcEventRtpPacketOutgoing&>(*event);
         Rtp("tx", packet, packet.probe_cluster_id());
@@ -97,12 +143,13 @@ class SimulationEvents final : public webrtc::RtcEventLog {
       block = header.NextPacket();
       using Nack = webrtc::rtcp::Nack;
       if (header.type() != Nack::kPacketType) continue;
-      // RTPFB FMT 11 (RFC 8888) and 15 (transport-wide feedback).
-      // Observe header dispatch only, without retaining feedback contents.
-      if (header.fmt() == 11 || header.fmt() == 15) {
-        const std::string kind = header.fmt() == 11 ? "ccfb" : "twcc";
+      using Ccfb = webrtc::rtcp::CongestionControlFeedback;
+      const bool ccfb = header.fmt() == Ccfb::kFeedbackMessageType;
+      if (ccfb || header.fmt() == 15) {
+        const std::string kind = ccfb ? "ccfb" : "twcc";
         Emit(kind + (outgoing ? "_tx" : "_rx") +
-             " rtcp_bytes=" + std::to_string(header.packet_size()));
+             " rtcp_bytes=" + std::to_string(header.packet_size()) +
+             (ccfb ? CcfbMetadata(header) : ""));
         continue;
       }
       if (header.fmt() != Nack::kFeedbackMessageType) continue;
