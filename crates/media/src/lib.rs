@@ -1860,6 +1860,17 @@ impl H264Encoder {
         }
     }
 
+    /// 只比较外部码控明确给出的有效分配。旧链路的排队信号仍由原策略处理。
+    fn soft_allocation(&self, size: (u16, u16)) -> Option<qp::Allocation> {
+        let bps = self.rate_bps?.min(self.max_bps);
+        (self.external_rate
+            && self.service.is_none()
+            && !self.rate_stale
+            && bps > 0
+            && self.soft.info().kind == backend::BackendKind::Software)
+            .then_some(qp::Allocation { size, bps })
+    }
+
     fn delayed_qp(&self, kind: qp::Kind, planned: u8, target: u64, key_allowed: u64) -> u8 {
         // 只解除卡在硬件最细档的状态，其他量化档位仍由常规反馈决定。
         // 硬件尚有输入未输出时，上一张输出未必属于刚才阻塞的参考帧。
@@ -2386,6 +2397,7 @@ impl H264Encoder {
             target,
             key_allowed,
             queue,
+            external: self.soft_allocation(coded),
         };
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
@@ -3395,6 +3407,7 @@ mod tests {
                 target: 1_500,
                 key_allowed: 2_000,
                 queue: qp::Queue::Unknown,
+                external: None,
             },
             pixels,
             None,
@@ -4196,6 +4209,31 @@ mod tests {
         assert_eq!(e.frame_qp_cap(Key, 785_000), None);
         e.frame_id = STARTUP_FRAMES + 1;
         assert_eq!(e.frame_qp_cap(Key, WIDE_BPS), Some(qp::WIDE_MAX_QP));
+    }
+
+    #[test]
+    fn only_explicit_current_external_rates_can_dampen_software_changes() {
+        let size = (640, 360);
+        let pace = Pace {
+            at: Time::ZERO,
+            rate_bps: 276_667,
+            link_bps: 350_000,
+        };
+        let mut legacy = H264Encoder::new(30);
+        legacy.set_pace(pace);
+        assert_eq!(legacy.soft_allocation(size), None);
+        let mut enc = H264Encoder::new(30).with_external_rate_control();
+        assert_eq!(enc.soft_allocation(size), None);
+        enc.set_pace(pace);
+        assert_eq!(
+            enc.soft_allocation(size),
+            Some(qp::Allocation { size, bps: 276_667 })
+        );
+        enc.set_rate_stale(true);
+        assert_eq!(enc.soft_allocation(size), None);
+        enc.set_rate_stale(false);
+        enc.set_service_budget(Some(busy_service()));
+        assert_eq!(enc.soft_allocation(size), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! 所以软件编码关掉 openh264 的码控（`RC_OFF_MODE`），每帧由这里定 QP（`iDLayerQp` 运行中可改、不重建）：
 //! - **关键帧**：按“每百万像素多少字节”的估计和“大约每 7 个 QP 大小减半”，取装得进时限的最低 QP
 //!   （大帧规则，照 Chromium 远程桌面 `ShouldDropQualityForLargeFrame`：发不完就粗编，之后补清晰）。
-//! - **画面在变**：按上一帧实际大小和目标比，大了快加（每帧最多 +10）、小了慢减（每帧最多 −2），
+//! - **画面在变**：按上一帧实际大小和目标比，大了快加（每帧最多 +10，外部码控分配未降时首次超支最多 +3）、小了慢减（每帧最多 −2），
 //!   和“一帧缓冲”的码控一样（Sunshine 的 NVENC/FFmpeg 路径 `vbvBufferSize = 码率 / 帧率`）。
 //! - **静止后第一帧变化**：按变化面积估计这一帧多大（整屏变化约等于关键帧的 0.8），和关键帧一样装进时限
 //!   （Chromium 按“更新面积”判断大帧）。不知道面积时用上一次画面在变时的 QP，不用补清晰补到的低 QP
@@ -248,6 +248,19 @@ impl RefineBase {
     }
 }
 
+/// 外部码控交给软件编码器的净媒体码率。帧率可以改变，单帧字节数不能代替码率。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Allocation {
+    pub size: (u16, u16),
+    pub bps: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overrun {
+    First { allocation: Allocation, target: u64 },
+    Continued,
+}
+
 /// 只影响下一次开编。单步进展是已经获准的最低开销，额外细化的偏差另记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Previous {
@@ -257,6 +270,7 @@ enum Previous {
         qp: u8,
         first_target: Option<u64>,
         spare: u64,
+        overrun: Option<Overrun>,
     },
     Refine,
     QueuedRefine {
@@ -273,6 +287,7 @@ pub(crate) struct Budget {
     pub target: u64,
     pub key_allowed: u64,
     pub queue: Queue,
+    pub external: Option<Allocation>,
 }
 
 /// 逐帧 QP 控制。
@@ -409,11 +424,35 @@ impl QpControl {
         budget.saturating_sub(charge)
     }
 
+    /// 只按实编结果结算，试算、轮询、等待均不消耗首次超支的机会。
+    fn change_overrun(&self, bytes: u64, budget: Budget) -> Option<Overrun> {
+        let allocation = budget.external?;
+        if bytes <= budget.target {
+            return None;
+        }
+        if !self.stopped
+            && matches!(
+                self.previous,
+                Previous::Change {
+                    overrun: Some(_),
+                    ..
+                }
+            )
+        {
+            return Some(Overrun::Continued);
+        }
+        Some(Overrun::First {
+            allocation,
+            target: budget.target,
+        })
+    }
+
     fn committed(&self, kind: Kind, bytes: u64, qp: u8, budget: Budget) -> Previous {
         match (kind, budget.queue) {
             (Kind::Change, queue) => Previous::Change {
                 bytes,
                 qp,
+                overrun: self.change_overrun(bytes, budget),
                 // 只留上一个低排队变化帧的实付差额，不跨帧累积。
                 spare: if queue == Queue::OfficeBelow && self.cap.is_some() {
                     budget.target.saturating_sub(bytes)
@@ -464,11 +503,27 @@ impl QpControl {
         }
     }
 
-    /// 旧校验引起的排队只有同时压低目标时才可能放大调粗幅度。
-    fn limit_change(&self, queue: Queue, first_target: Option<u64>, target: u64) -> bool {
-        self.cap.is_some()
-            || (first_target.is_some_and(|before| target < before)
-                && queue == Queue::Full(Pressure::PriorParity))
+    fn limit_change(&self, budget: Budget, first_target: Option<u64>) -> bool {
+        // 旧校验引起的排队只有同时压低目标时才可能放大调粗幅度。
+        if self.cap.is_some()
+            || (first_target.is_some_and(|before| budget.target < before)
+                && budget.queue == Queue::Full(Pressure::PriorParity))
+        {
+            return true;
+        }
+        // 连续变化时，单个大帧不一定代表后续各帧的成本。只缓升一次；
+        // 码率或单帧分配下调时，立即按正常幅度响应。
+        let Previous::Change {
+            overrun: Some(Overrun::First { allocation, target }),
+            ..
+        } = self.previous
+        else {
+            return false;
+        };
+        budget.target >= target
+            && budget
+                .external
+                .is_some_and(|now| now.size == allocation.size && now.bps >= allocation.bps)
     }
 
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
@@ -649,6 +704,7 @@ impl QpControl {
                 target,
                 key_allowed,
                 queue: Queue::Unknown,
+                external: None,
             },
             pixels,
             changed_permille,
@@ -658,17 +714,11 @@ impl QpControl {
     }
 
     /// 连续变化沿用实编字节，限制相邻两次开编的调节幅度。
-    fn adjust_change(
-        &self,
-        bytes: u64,
-        q: u8,
-        first_target: Option<u64>,
-        queue: Queue,
-        target: u64,
-    ) -> u8 {
+    fn adjust_change(&self, bytes: u64, q: u8, first_target: Option<u64>, budget: Budget) -> u8 {
+        let target = budget.target;
         let mut delta = 0i32;
         let mut b = bytes.max(1);
-        let max_up = if self.limit_change(queue, first_target, target) {
+        let max_up = if self.limit_change(budget, first_target) {
             CAPPED_MAX_UP
         } else {
             MAX_UP
@@ -695,14 +745,11 @@ impl QpControl {
 
     fn change_candidate(
         &self,
-        Budget {
-            target,
-            key_allowed,
-            queue,
-        }: Budget,
+        budget: Budget,
         pixels: u64,
         changed_permille: Option<u64>,
     ) -> (u8, &'static str) {
+        let key_allowed = budget.key_allowed;
         let source;
         let now = self.qp.unwrap_or(BASE_QP);
         let q = match self.previous {
@@ -714,7 +761,7 @@ impl QpControl {
                 ..
             } if !self.stopped => {
                 source = "previous";
-                let q = self.adjust_change(bytes, q, first_target, queue, target);
+                let q = self.adjust_change(bytes, q, first_target, budget);
                 // 降到 KEY_MIN_QP 以下时：这块区域突然整个换掉（拖动窗口之后马上切换窗口）也要装得进
                 // 大帧时限，最多提到 KEY_MIN_QP。不按面积估计一直在变的帧：滚动、视频靠运动补偿，
                 // 比按面积估计的小得多（实测窄带上逐帧按面积估计，视频和拖动之后的画面明显更糊）
@@ -812,6 +859,7 @@ impl QpControl {
             target,
             key_allowed,
             queue,
+            ..
         } = budget;
         let statics = self.map.statics(changed);
         let source;
@@ -889,6 +937,7 @@ impl QpControl {
                 target: bytes,
                 key_allowed: bytes,
                 queue: Queue::Unknown,
+                external: None,
             },
         );
     }
@@ -938,11 +987,13 @@ mod tests {
             target: 51_703,
             key_allowed: 151_320,
             queue: Queue::low_change(true, false),
+            external: None,
         };
         let next = Budget {
             target: 52_424,
             key_allowed: 154_377,
             queue: Queue::low_change(true, false),
+            external: None,
         };
         let coded = Coded::Changed(&[true, false], &[145, 855]);
         c.commit_frame(Kind::Change, 3_976, 21, pixels, coded, previous);
@@ -1098,10 +1149,75 @@ mod tests {
     #[test]
     fn change_at_the_exact_target_skips_rounding_and_an_affordable_step_is_inclusive() {
         let c = QpControl::default();
+        let budget = |target| Budget {
+            target,
+            ..allowance(Queue::Below)
+        };
         // 22 B 正好装下。若先调粗再调回，两次整除会让它看起来还能再降一级。
-        assert_eq!(c.adjust_change(22, 30, None, Queue::Below, 22), 30);
+        assert_eq!(c.adjust_change(22, 30, None, budget(22)), 30);
         // 降一级的估计刚好等于目标，允许这一步。
-        assert_eq!(c.adjust_change(1000, 30, None, Queue::Below, 1104), 29);
+        assert_eq!(c.adjust_change(1000, 30, None, budget(1104)), 29);
+    }
+
+    fn external(target: u64, bps: u64, size: (u16, u16)) -> Budget {
+        Budget {
+            target,
+            key_allowed: target,
+            queue: Queue::Unknown,
+            external: Some(Allocation { size, bps }),
+        }
+    }
+
+    #[test]
+    fn first_external_overrun_limits_only_the_next_continuous_change() {
+        let mut c = QpControl::default();
+        let pixels = 640 * 360;
+        let frame = external(1093, 276_667, (640, 360));
+        let next = |c: &QpControl| c.choose(Kind::Change, frame, pixels, None, None).qp;
+        c.commit_frame(Kind::Change, 3154, 42, pixels, Coded::Unknown, frame);
+        assert_eq!(next(&c), 45);
+        assert_eq!(next(&c), 45, "试算不能提前消耗一次缓升");
+        c.commit_frame(Kind::Change, 3154, 45, pixels, Coded::Unknown, frame);
+        assert_eq!(next(&c), 51);
+        c.commit_frame(Kind::Change, 3154, 35, pixels, Coded::Unknown, frame);
+        assert_eq!(next(&c), 45, "连续第三次超支仍按常规调粗");
+        c.commit_frame(Kind::Change, 1093, 35, pixels, Coded::Unknown, frame);
+        assert_eq!(next(&c), 35);
+        c.commit_frame(Kind::Change, 3154, 35, pixels, Coded::Unknown, frame);
+        assert_eq!(next(&c), 38);
+    }
+
+    #[test]
+    fn a_smaller_allocation_resize_or_non_external_path_keeps_the_normal_response() {
+        let mut c = QpControl::default();
+        let pixels = 640 * 360;
+        let frame = external(1093, 276_667, (640, 360));
+        let next = |c: &QpControl, budget| c.choose(Kind::Change, budget, pixels, None, None).qp;
+        c.commit_frame(Kind::Change, 3154, 35, pixels, Coded::Unknown, frame);
+        assert_eq!(next(&c, external(1100, 278_000, (640, 360))), 38);
+        for budget in [
+            external(1092, 276_667, (640, 360)),
+            external(1100, 276_666, (640, 360)),
+            external(1093, 276_667, (360, 640)),
+            Budget {
+                external: None,
+                ..frame
+            },
+        ] {
+            assert_eq!(next(&c, budget), 45);
+        }
+        c.set_cap(Some(37));
+        assert_eq!(next(&c, frame), 37);
+        c.set_cap(None);
+        c.on_still();
+        assert_eq!(next(&c, frame), 35);
+        for kind in [Kind::Key, Kind::Refine] {
+            c.commit_frame(Kind::Change, 3154, 35, pixels, Coded::Unknown, frame);
+            c.commit_frame(kind, 3154, 35, pixels, Coded::Unknown, frame);
+            assert_eq!(next(&c, frame), 35);
+        }
+        c.on_frame(Kind::Change, 3154, 35, pixels, Coded::Unknown);
+        assert_eq!(next(&c, frame), 45, "硬件回报没有软件码控分配");
     }
 
     #[test]
@@ -1358,6 +1474,7 @@ mod tests {
             target: 670,
             key_allowed: 5000,
             queue,
+            external: None,
         }
     }
 
@@ -1370,6 +1487,7 @@ mod tests {
                 target,
                 key_allowed,
                 queue,
+                external: None,
             },
             pixels,
             None,
@@ -1386,6 +1504,7 @@ mod tests {
             target: 817,
             key_allowed: 817,
             queue: FULL,
+            external: None,
         };
         c.commit_frame(Kind::Refine, 3029, 20, 10_000, Coded::Unchanged, frame);
         assert_eq!(c.refine_allowance(3269, Queue::Unreported), 1057);
@@ -1403,6 +1522,7 @@ mod tests {
             target: 190,
             key_allowed: 800,
             queue: Queue::Below,
+            external: None,
         };
         c.commit_frame(Kind::Change, 325, 41, P720, Coded::Unknown, budget);
         assert_eq!(choose(&c, Kind::Change, 197, old_parity(&c)), 46);
@@ -1419,6 +1539,7 @@ mod tests {
             target: 803,
             key_allowed: 803,
             queue: FULL,
+            external: None,
         };
         c.commit_frame(Kind::Refine, 1394, 26, 10_000, Coded::Unchanged, budget);
         assert_eq!(c.refine_allowance(803, FULL), 803);
@@ -1497,6 +1618,7 @@ mod tests {
             target: 691,
             key_allowed: 1036,
             queue: FULL,
+            external: None,
         };
         c.commit_frame(Kind::Refine, 1176, 27, 10_000, Coded::Unchanged, budget);
         let congested = c.full_queue(
@@ -1523,6 +1645,7 @@ mod tests {
             target: 675,
             key_allowed: 1013,
             queue: FULL,
+            external: None,
         };
         c.commit_frame(Kind::Refine, 1744, 23, 10_000, Coded::Unchanged, frame);
         c.commit_frame(Kind::Refine, 646, 22, 10_000, Coded::Unchanged, frame);
@@ -1551,6 +1674,7 @@ mod tests {
                 target: 675,
                 key_allowed: 1013,
                 queue: FULL,
+                external: None,
             };
             c.commit_frame(Kind::Refine, 1744, 23, 10_000, Coded::Unchanged, full);
             c.commit_frame(Kind::Refine, 646, 22, 10_000, Coded::Unchanged, full);
@@ -1578,6 +1702,7 @@ mod tests {
             target: 803,
             key_allowed: 803,
             queue: FULL,
+            external: None,
         };
         c.commit_frame(Kind::Refine, 1948, 20, 10_000, Coded::Unchanged, frame);
         assert_eq!(c.refine_allowance(803, FULL), 0);
