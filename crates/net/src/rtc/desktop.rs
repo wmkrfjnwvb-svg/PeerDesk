@@ -25,6 +25,9 @@ const STILL_US: u64 = 200_000;
 // A 12 px office glyph retains about 10 px in the encoded image. This is a
 // spatial limit, not a substitute for testing actual decoded text.
 const TEXT_SCALE: u16 = 834;
+// Intermediate motion size (768x432 for a 720p desktop). It may keep
+// more of a glyph without sacrificing a frame slot on a constrained path.
+const MOTION_SCALE: u16 = 600;
 const MAX_FPS: u32 = 60;
 
 /// 已完成编码且被 WebRTC 接收的访问单元。真实出网统计另取原生 RTP 计数器。
@@ -134,7 +137,7 @@ impl Adaptation {
         let full = normal * u64::from(self.ceiling) / 30;
         let rate = u64::from(rate);
         let text = u64::from(TEXT_SCALE);
-        let scale = if rate < full
+        let mut scale = if rate < full
             || (self.scale < FULL_PERMILLE && rate * text * text < full * 1_000_000)
         {
             TEXT_SCALE
@@ -144,20 +147,22 @@ impl Adaptation {
         // Size can also be constrained by the viewer window. Charging for
         // invisible pixels would unnecessarily reduce the refresh rate.
         let size = scale::encode_size(native, scale, view);
-        // Keep the motion cadence before reducing it. Estimate the same cost
-        // for the actual viewer-constrained size on every route. Do not pay
-        // for a resize that would produce the same pixels.
-        let (scale, scaled) =
-            if scale == TEXT_SCALE && rate * 30 < floor(size) * u64::from(self.ceiling) {
-                let smaller = scale::encode_size(native, scale::START_PERMILLE, view);
-                if smaller != size && floor(smaller) < floor(size) {
-                    (scale::START_PERMILLE, floor(smaller))
-                } else {
-                    (scale, floor(size))
+        // Pick the largest size that can retain the requested cadence.
+        // Compare the actual visible pixel cost, skip equal-size choices,
+        // and allow a single transition directly to the smallest tier.
+        let mut scaled = floor(size);
+        if scale == TEXT_SCALE {
+            for candidate in [MOTION_SCALE, scale::START_PERMILLE] {
+                if rate * 30 >= scaled * u64::from(self.ceiling) {
+                    break;
                 }
-            } else {
-                (scale, floor(size))
-            };
+                let cost = floor(scale::encode_size(native, candidate, view));
+                if cost < scaled {
+                    scale = candidate;
+                    scaled = cost;
+                }
+            }
+        }
         let sustainable = rate.saturating_mul(30) / scaled.max(1);
         let fps = if sustainable >= u64::from(self.ceiling) {
             self.ceiling

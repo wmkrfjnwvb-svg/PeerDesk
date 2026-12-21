@@ -351,12 +351,54 @@ fn motion_tier_uses_exact_cost_and_recovers_only_after_sustained_capacity() {
     assert_eq!((a.scale, a.fps), (TEXT_SCALE, 30));
     step(&mut a, 300_000, threshold - 1);
     step(&mut a, 500_000, threshold - 1);
-    assert_eq!((a.scale, a.fps), (scale::START_PERMILLE, 30));
+    assert_eq!((a.scale, a.fps), (MOTION_SCALE, 30));
     step(&mut a, 600_000, threshold);
     step(&mut a, 1_599_999, threshold);
-    assert_eq!(a.scale, scale::START_PERMILLE);
+    assert_eq!(a.scale, MOTION_SCALE);
     step(&mut a, 1_600_000, threshold);
     assert_eq!(a.scale, TEXT_SCALE);
+}
+
+#[test]
+fn intermediate_motion_size_respects_actual_cost_and_cadence() {
+    let native = (1280, 720);
+    let size = scale::encode_size(native, MOTION_SCALE, None);
+    assert_eq!(size, (768, 432));
+    for hz in [30, 60] {
+        let threshold = (u64::from(size.0) * u64::from(size.1) * scale::UP_MIN_BPS_PER_MEGAPIXEL)
+            .div_ceil(1_000_000)
+            * u64::from(hz)
+            / 30;
+        let bps = u32::try_from(threshold).unwrap();
+        for (rate, expected) in [
+            (bps - 1, scale::START_PERMILLE),
+            (bps, MOTION_SCALE),
+            (bps + 1, MOTION_SCALE),
+        ] {
+            let mut a = Adaptation::new(hz, ContentPolicy::OFFICE);
+            for at in [0, STILL_US] {
+                a.update(Time(at), true, 0, native, None, Some(rate));
+            }
+            assert_eq!((a.scale, a.fps), (expected, hz));
+        }
+    }
+}
+
+#[test]
+fn capacity_fluctuation_cannot_force_a_short_lived_intermediate_upscale() {
+    let mut a = Adaptation::new(30, ContentPolicy::OFFICE);
+    let mut step = |now, rate| {
+        a.update(Time(now), true, 0, (1280, 720), None, Some(rate));
+        a.scale
+    };
+    step(0, 180_000);
+    assert_eq!(step(STILL_US, 180_000), scale::START_PERMILLE);
+    step(300_000, 300_000);
+    assert_eq!(step(1_299_999, 300_000), scale::START_PERMILLE);
+    step(1_300_000, 180_000);
+    step(1_400_000, 300_000);
+    assert_eq!(step(2_399_999, 300_000), scale::START_PERMILLE);
+    assert_eq!(step(2_400_000, 300_000), MOTION_SCALE);
 }
 
 #[test]
