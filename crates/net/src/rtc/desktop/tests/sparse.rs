@@ -153,3 +153,98 @@ fn dense_motion_can_borrow_one_slot_only_when_the_window_has_paid_for_it() {
     assert!(fits(&[1501, 1500, 400, 400, 400, 400], 480_000));
     assert!(!fits(&[400, 400, 400, 400, 1500], 480_000));
 }
+
+#[test]
+fn two_typing_intervals_can_cross_the_window_by_less_than_one_tick() {
+    // 240 kbps at 30 Hz buys exactly 1,000 bytes, SEI included.
+    let mut m = SparseMotion::default();
+    m.observe(delta(0, 1, 1000));
+    m.observe(delta(104, 2, 1000));
+    let fits = |us, source, rate, fps| m.fits(Time(us), source, 1, SIZE, rate, fps);
+    for us in [199_999, 200_000, 202_083, 233_333] {
+        assert!(fits(us, 3, Some(240_000), 30), "{us}");
+    }
+    assert!(!fits(233_334, 3, Some(240_000), 30));
+    assert!(!fits(216_667, 3, Some(480_000), 60));
+    assert!(!fits(202_083, 2, Some(240_000), 30));
+    assert!(!fits(202_083, 4, Some(240_000), 30));
+    assert!(!fits(202_083, 3, Some(239_999), 30));
+    assert!(!fits(202_083, 3, None, 30));
+    assert!(!fits(202_083, 3, Some(240_000), 0));
+    for hz in [5, 8, 10, 15, 20, 30, 60] {
+        assert_eq!(fits(202_083, 3, Some(480_000), hz), hz > 15);
+    }
+}
+
+#[test]
+fn a_boundary_pair_never_borrows_or_bridges_a_discontinuity() {
+    let fits = |prev: MotionPicture, latest: MotionPicture| {
+        let mut m = SparseMotion::default();
+        m.observe(prev);
+        m.observe(latest);
+        m.fits(Time(202_083), 3, 1, SIZE, Some(240_000), 30)
+    };
+    let older = || delta(0, 1, 100);
+    let latest = || delta(104, 2, 100);
+    assert!(fits(older(), latest()));
+    assert!(!fits(delta(0, 1, 1001), latest()));
+    assert!(!fits(older(), delta(104, 2, 1001)));
+    assert!(!fits(older(), delta(200, 2, 100)));
+    assert!(!fits(delta(0, 0, 100), latest()));
+    assert!(!fits(
+        MotionPicture {
+            generation: 2,
+            ..older()
+        },
+        latest()
+    ));
+    assert!(!fits(
+        MotionPicture {
+            size: (320, 200),
+            ..older()
+        },
+        latest()
+    ));
+    let mut single = SparseMotion::default();
+    single.observe(latest());
+    assert!(!single.fits(Time(202_083), 3, 1, SIZE, Some(240_000), 30));
+}
+
+#[test]
+fn sparse_typing_preserves_resolution_but_expensive_content_revokes_it() {
+    let (mut d, _) = session();
+    let size = (1280, 720);
+    let frame = Frame::rgb(Screen::new(size.0, size.1, 0x00af_33ff));
+    for (ms, seq, bytes) in [
+        (0, 1, 0),
+        (100, 2, 539),
+        (204, 3, 512),
+        (302, 4, 3000),
+        (402, 5, 0),
+    ] {
+        let sample = d
+            .offer(
+                Time(ms * 1000),
+                frame.clone(),
+                Some(seq),
+                1,
+                Some(size),
+                None,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            sample.scale_permille,
+            if seq == 5 { TEXT_SCALE } else { FULL_PERMILLE }
+        );
+        acknowledge(&d, &sample);
+        let mut fb = feedback(&d.feedback);
+        fb.rate = Some(536_667);
+        if bytes != 0 {
+            fb.sparse.observe(MotionPicture {
+                size,
+                ..delta(ms, seq, bytes)
+            });
+        }
+    }
+}

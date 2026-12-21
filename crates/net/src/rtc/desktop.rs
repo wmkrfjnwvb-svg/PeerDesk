@@ -87,7 +87,7 @@ impl SparseMotion {
         rate: Option<u32>,
         fps: u32,
     ) -> bool {
-        let Some(bps) = rate.filter(|r| *r > 0) else {
+        let Some(bps) = rate.filter(|r| *r > 0 && (1..=MAX_FPS).contains(&fps)) else {
             return false;
         };
         let hz = u64::from(fps);
@@ -128,10 +128,28 @@ impl SparseMotion {
             // history on a rate cut. This does not estimate the pacer queue.
             burst_fits &= demand <= rate * (n + 1);
         }
+        // Two typing intervals can straddle the quiet-window boundary by a
+        // source tick. Only for a new change with one fresh P picture, check
+        // its immediate predecessor. Both must fit *individually* at today's
+        // rate. Never import its bytes or slot into a dense motion window.
+        let sparse_limit = hz.min(30) * STILL_US;
+        if n == 1 && current == 1 && latest_fits && (n + 1 + current) * SECOND < sparse_limit {
+            let mut history = self.pictures.iter().rev();
+            let (Some(last), Some(prev)) = (history.next(), history.next()) else {
+                return false;
+            };
+            return now.since(prev.at) < STILL_US + SECOND.div_ceil(hz)
+                && prev.at < last.at
+                && last.at.since(prev.at) < STILL_US
+                && prev.generation == generation
+                && prev.size == size
+                && prev.source.checked_add(1) == Some(last.source)
+                && u64::from(prev.bytes) * 8 * hz <= rate;
+        }
         if n < 2 || demand > rate * n {
             return false;
         }
-        if (n + current) * SECOND < hz.min(30) * STILL_US {
+        if (n + current) * SECOND < sparse_limit {
             return latest_fits;
         }
         // Only dense high-cadence motion may span two slots for one AU.
