@@ -715,6 +715,7 @@ impl QpControl {
         }: Budget,
         pixels: u64,
         changed_permille: Option<u64>,
+        offset: u64,
     ) -> (u8, &'static str) {
         let source;
         let now = self.qp.unwrap_or(BASE_QP);
@@ -727,7 +728,10 @@ impl QpControl {
                 ..
             } if !self.stopped => {
                 source = "previous";
-                let q = self.adjust_change(bytes, q, first_target, queue, target);
+                // Adjust only the previous overrun. An under-budget frame
+                // keeps its measured size and the same downward QP response.
+                let net = bytes - offset.min(bytes.saturating_sub(target));
+                let q = self.adjust_change(net, q, first_target, queue, target);
                 // 降到 KEY_MIN_QP 以下时：这块区域突然整个换掉（拖动窗口之后马上切换窗口）也要装得进
                 // 大帧时限，最多提到 KEY_MIN_QP。不按面积估计一直在变的帧：滚动、视频靠运动补偿，
                 // 比按面积估计的小得多（实测窄带上逐帧按面积估计，视频和拖动之后的画面明显更糊）
@@ -815,10 +819,22 @@ impl QpControl {
     pub(crate) fn choose(
         &self,
         kind: Kind,
+        budget: Budget,
+        pixels: u64,
+        changed_permille: Option<u64>,
+        changed: Option<&[bool]>,
+    ) -> Choice {
+        self.choose_with_offset(kind, budget, pixels, changed_permille, changed, 0)
+    }
+
+    pub(crate) fn choose_with_offset(
+        &self,
+        kind: Kind,
         mut budget: Budget,
         pixels: u64,
         changed_permille: Option<u64>,
         changed: Option<&[bool]>,
+        offset: u64,
     ) -> Choice {
         budget.target = budget.target.max(1);
         let Budget {
@@ -836,7 +852,7 @@ impl QpControl {
             }
             Kind::Change => {
                 let now = self.qp.unwrap_or(BASE_QP);
-                let (q, origin) = self.change_candidate(budget, pixels, changed_permille);
+                let (q, origin) = self.change_candidate(budget, pixels, changed_permille, offset);
                 source = origin;
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
@@ -937,6 +953,32 @@ impl QpControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_offset_is_read_only_and_cannot_improve_on_an_exact_fit() {
+        let mut c = QpControl::default();
+        let budget = Budget {
+            target: 1000,
+            key_allowed: 2000,
+            queue: Queue::Unknown,
+        };
+        for bytes in [650, 1000, 1300] {
+            c.commit_frame(Kind::Change, bytes, 42, P720, Coded::Unknown, budget);
+            let original = c.clone();
+            let adjust = |credit| {
+                c.choose_with_offset(Kind::Change, budget, P720, None, None, credit)
+                    .candidate
+            };
+            if bytes > 1000 {
+                assert!(adjust(0) > 42);
+                assert_eq!(adjust(300), 42);
+                assert_eq!(adjust(u64::MAX), 42);
+            } else {
+                assert_eq!(adjust(0), adjust(u64::MAX));
+            }
+            assert_eq!(original, c);
+        }
+    }
 
     const P720: u64 = 1280 * 720;
 

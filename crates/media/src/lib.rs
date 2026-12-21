@@ -45,6 +45,8 @@ pub mod hw_chain;
 mod nv12_pool;
 pub mod qp;
 mod refine;
+mod rtc_delta;
+pub use rtc_delta::Cadence as RtcCadence;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
@@ -1297,6 +1299,7 @@ pub struct H264Encoder {
     hw_sent: std::collections::VecDeque<HwSubmission>,
     /// 原生媒体链由外部控制器分配净视频码率，编码器不得自行抬高。
     external_rate: bool,
+    rtc_delta: Option<rtc_delta::Delta>,
     /// 硬件完成任务的序号。软件同步输出沿用当前序号。
     hw_completed: Option<HwSubmission>,
     submitting_change: bool,
@@ -1458,6 +1461,7 @@ impl H264Encoder {
             timing: EncodeTiming::default(),
             hw_sent: std::collections::VecDeque::new(),
             external_rate: false,
+            rtc_delta: None,
             hw_completed: None,
             submitting_change: false,
             hw_out_qp: None,
@@ -2111,12 +2115,25 @@ impl H264Encoder {
         budget: usize,
         allow_refine: bool,
     ) -> Result<Option<EncodedFrame>, Error> {
+        self.encode_rtc_frame(frame_id, frame, changed, budget, allow_refine, None)
+    }
+
+    /// Pass source continuity only for changes on the external RTC clock.
+    pub fn encode_rtc_frame(
+        &mut self,
+        frame_id: u32,
+        frame: &Frame,
+        changed: bool,
+        budget: usize,
+        allow_refine: bool,
+        cadence: Option<RtcCadence>,
+    ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
         let input = match frame {
             Frame::Rgb(screen) => Input::Rgb(screen),
             Frame::Gpu(gpu) => Input::Gpu(gpu.as_ref()),
         };
-        self.encode_input(input, changed, budget, allow_refine)
+        self.encode_input(input, changed, budget, allow_refine, cadence)
     }
 
     /// 编一帧（CPU 画面或显卡画面）。
@@ -2126,9 +2143,12 @@ impl H264Encoder {
         changed: bool,
         budget: usize,
         allow_refine: bool,
+        cadence: Option<RtcCadence>,
     ) -> Result<Option<EncodedFrame>, Error> {
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
+        // Hardware, empty polls, errors and unmatched samples break continuity.
+        let previous = self.rtc_delta.take();
         self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
@@ -2389,6 +2409,24 @@ impl H264Encoder {
         };
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
+        let slot = match (cadence, self.frame_at, self.rate_bps) {
+            (Some(cadence), Some(at), Some(rate))
+                if self.external_rate
+                    && kind == qp::Kind::Change
+                    && !self.rate_stale
+                    && self.coarse_qp.is_none() =>
+            {
+                Some(rtc_delta::Slot {
+                    cadence,
+                    at,
+                    rate,
+                    target,
+                    size,
+                })
+            }
+            _ => None,
+        };
+        let prior = slot.and_then(|current| current.adjacent(previous));
         let choice = match self.coarse_qp.take() {
             Some(q) => qp::Choice {
                 source: "override",
@@ -2396,9 +2434,14 @@ impl H264Encoder {
                 qp: self.qp.capped(kind, q),
                 step: None,
             },
-            None => self
-                .qp
-                .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
+            None => self.qp.choose_with_offset(
+                kind,
+                qp_budget,
+                pixels,
+                area.map(|a| a.by_detail),
+                moved,
+                prior.map_or(0, rtc_delta::Delta::offset),
+            ),
         };
         let plan = encode_log::Plan {
             kind,
@@ -2502,6 +2545,9 @@ impl H264Encoder {
             (qp::Kind::Change, None) => qp::Coded::Unknown,
         };
         let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if kind == qp::Kind::Change && retry_us.is_none() && actual > 0 {
+            self.rtc_delta = slot.map(|current| current.completed(actual, prior));
+        }
         self.refine_cost.observe(kind, choice, target, actual, area);
         self.qp
             .commit_frame(kind, actual, qp, pixels, coded, qp_budget);
@@ -2942,7 +2988,7 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Rgb(screen), changed, budget, true)
+        self.encode_input(Input::Rgb(screen), changed, budget, true, None)
     }
 
     fn encode_frame(
@@ -2963,7 +3009,7 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Described(content), changed, budget, true)
+        self.encode_input(Input::Described(content), changed, budget, true, None)
     }
 
     fn on_feedback(&mut self, _floor: u32, _mask: u32) {}

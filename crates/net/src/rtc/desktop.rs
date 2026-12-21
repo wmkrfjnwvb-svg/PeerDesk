@@ -893,12 +893,18 @@ impl peerdesk_rtc::Encoder for Encoder {
         self.token = self.token.wrapping_add(1);
         let token = self.token;
         let started = Instant::now();
-        let result = self.h264.encode_scheduled_frame(
+        let result = self.h264.encode_rtc_frame(
             token,
             &sample.frame,
             changed,
             usize::try_from(budget).unwrap_or(usize::MAX),
             self.refinement.debt == 0,
+            (changed && !requested_key && self.pending.is_empty()).then_some(
+                peerdesk_media::RtcCadence {
+                    source: sample.source,
+                    fps: sample.fps.clamp(1, self.fps),
+                },
+            ),
         )?;
         #[cfg(feature = "rtc-sim")]
         if self.refinement.debt > 0
