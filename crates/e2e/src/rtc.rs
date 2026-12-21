@@ -65,6 +65,18 @@ impl TimedEvents for Callback {
     }
 }
 
+// Record only presence in the single video m-line. The negotiated SDP itself
+// includes ICE credentials and must not be persisted in the evidence.
+fn has_playout_extension(sdp: &[u8]) -> bool {
+    const URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+    std::str::from_utf8(sdp).is_ok_and(|text| {
+        text.lines().any(|line| {
+            line.strip_prefix("a=extmap:")
+                .is_some_and(|ext| ext.split_ascii_whitespace().nth(1) == Some(URI))
+        })
+    })
+}
+
 struct Connection {
     native: World,
     fabric: Fabric,
@@ -76,6 +88,7 @@ struct Connection {
     signaling_start: u64,
     decode_errors: u64,
     log: BufWriter<File>,
+    playout: BufWriter<File>,
 }
 
 impl Connection {
@@ -144,7 +157,10 @@ impl Connection {
         )?;
         let mut log = BufWriter::new(File::create(out.join("rtc.tsv"))?);
         writeln!(log, "world_us\thost\tevent\tvalue")?;
+        let mut playout = BufWriter::new(File::create(out.join("playout.tsv"))?);
+        writeln!(playout, "world_us\tevent\tvalue")?;
         Ok(Self {
+            playout,
             native,
             fabric,
             control,
@@ -173,7 +189,16 @@ impl Connection {
                 return Err("native callback ahead of clock".into());
             }
             match note {
-                Notice::Local(kind, bytes) => self.control.signal(host, kind, bytes)?,
+                Notice::Local(kind, bytes) => {
+                    if matches!(kind, Signal::Offer | Signal::Answer) {
+                        writeln!(
+                            self.playout,
+                            "{at}\t{kind:?}\t{}",
+                            has_playout_extension(&bytes)
+                        )?;
+                    }
+                    self.control.signal(host, kind, bytes)?;
+                }
                 Notice::State(s) => {
                     writeln!(self.log, "{at}\t{host}\tstate\t{s}")?;
                     let index = usize::from(!host);
@@ -193,6 +218,9 @@ impl Connection {
                     writeln!(self.log,"{at}\t{host}\tdecoded\tframe={} source={:?} rtp={} bytes={} decode_wall_us={} backend={}",
                         d.frame_id,d.source,d.rtp_timestamp,d.bytes,d.decode_us,d.backend)?;
                     picture(at, d);
+                }
+                Notice::Stats(stats) if !host && stats.starts_with("sim_playout=") => {
+                    writeln!(self.playout, "{at}\tdecode\t{stats}")?;
                 }
                 Notice::Stats(stats) => {
                     if !host && stats == "sim_decode_rejected=1" {
@@ -473,6 +501,7 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         .control
         .write(File::create(out.join("control.tsv"))?)?;
     connection.log.flush()?;
+    connection.playout.flush()?;
     connection
         .fabric
         .write(File::create(out.join("network.tsv"))?)?;
@@ -541,4 +570,26 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
     }
     weighted.write(File::create(out.join("timing-all.txt"))?)?;
     Ok(verdict)
+}
+
+#[cfg(test)]
+mod playout_tests {
+    use super::*;
+
+    #[test]
+    fn playout_observation_uses_negotiated_uri_without_exposing_sdp() {
+        let uri = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+        for id in ["3", "17/recvonly", "7/sendonly"] {
+            assert!(has_playout_extension(
+                format!("m=video\r\na=extmap:{id} {uri}\r\n").as_bytes()
+            ));
+        }
+        assert!(!has_playout_extension(
+            format!("a=ice-ufrag:{uri}").as_bytes()
+        ));
+        assert!(!has_playout_extension(
+            format!("a=extmap:8 {uri}-other").as_bytes()
+        ));
+        assert!(!has_playout_extension(&[0xff]));
+    }
 }

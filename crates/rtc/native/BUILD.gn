@@ -30,6 +30,7 @@ rtc_shared_library("peerdesk_rtc") {
     "//api/video:video_broadcaster",
     "//api/video:video_frame",
     "//api/video:video_frame_type",
+    "//api/video:video_rtp_headers",
     "//api/video_codecs:video_codecs_api",
     "//api:candidate",
     "//api:create_modular_peer_connection_factory",

@@ -14,9 +14,11 @@
 #include <vector>
 
 #include "api/make_ref_counted.h"
+#include "api/units/time_delta.h"
 #include "api/video/encoded_image.h"
 #include "api/video/video_frame_buffer.h"
 #include "api/video/video_frame_type.h"
+#include "api/video/video_timing.h"
 #include "api/video_codecs/h264_profile_level_id.h"
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_codec.h"
@@ -271,6 +273,13 @@ class DesktopEncoder final : public webrtc::VideoEncoder {
     image.qp_ = out.qp >= 0 && out.qp <= 51 ? out.qp : -1;
     image.set_frame_type(out.key ? VideoFrameType::kVideoFrameKey
                                 : VideoFrameType::kVideoFrameDelta);
+    // M159 treats a zero minimum and a small positive maximum as an
+    // interactive stream. Its RTP sender retains the hint across deltas.
+    // Re-arm on every IDR, including after codec and stream restarts.
+    if (out.key) {
+      image.SetPlayoutDelay(webrtc::VideoPlayoutDelay(
+          webrtc::TimeDelta::Zero(), webrtc::TimeDelta::Millis(20)));
+    }
     image.SetSimulcastIndex(0);
     image.set_end_of_temporal_unit(true);
     webrtc::CodecSpecificInfo info{};
@@ -358,6 +367,17 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
                  int64_t render_time_ms) override {
     const int32_t status = DecodeFrame(input, render_time_ms);
 #if defined(PEERDESK_SIMULATION)
+    // Observe the actual received header extension independently of SDP.
+    // Delta frames may omit it. Preserve the native decode result below.
+    const auto hint = input.PlayoutDelay();
+    const std::string observation =
+        "sim_playout=" + std::to_string(input.RtpTimestamp()) +
+        " min_ms=" + std::to_string(hint ? hint->min().ms() : -1) +
+        " max_ms=" + std::to_string(hint ? hint->max().ms() : -1) +
+        " render_ms=" + std::to_string(render_time_ms);
+    cb_.event(cb_.ctx, PDR_STATS,
+              reinterpret_cast<const uint8_t*>(observation.data()),
+              observation.size());
     // Count at the one native return boundary. This includes failures before
     // the Rust call, Rust errors, and rejected output. An asynchronous decoder
     // that accepted the input without yielding a picture returns OK.
