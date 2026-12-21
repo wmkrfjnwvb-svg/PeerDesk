@@ -848,7 +848,8 @@ impl peerdesk_rtc::Decoder for Decoder {
         };
         // Use the device's returned timestamp to select the corresponding AU.
         // A picture from a previous key interval is too old to present.
-        let matched = match self.codec.output_input_age() {
+        let output_age = self.codec.output_input_age();
+        let matched = match output_age {
             Some(age) => {
                 let Some(known) = usize::try_from(age).ok().and_then(|n| self.inputs.get(n)) else {
                     return Ok(None);
@@ -864,6 +865,7 @@ impl peerdesk_rtc::Decoder for Decoder {
         };
         Ok(Some(Decoded {
             rtp_timestamp: matched.rtp_timestamp,
+            attributed: output_age.is_some(),
             picture,
             decode_us: elapsed_us(matched.started),
             render_ms: matched.render_ms,

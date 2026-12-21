@@ -1,0 +1,20 @@
+import("//webrtc.gni")
+
+rtc_executable("pacing_checks") {
+  testonly = true
+  sources = [ "pacing.cc" ]
+  deps = [
+    "//api:field_trials",
+    "//api/transport:network_control",
+    "//api/units:data_rate",
+    "//api/units:data_size",
+    "//api/units:time_delta",
+    "//api/units:timestamp",
+    "//modules/pacing:pacing",
+    "//modules/rtp_rtcp:rtp_rtcp_format",
+    "//system_wrappers:system_wrappers",
+    "//test:create_test_field_trials",
+    "//test:test_support",
+    "//testing/gtest:gtest_main",
+  ]
+}

@@ -1,0 +1,37 @@
+import("//webrtc.gni")
+
+rtc_executable("resume_checks") {
+  testonly = true
+  defines = [ "PEERDESK_SIMULATION=1" ]
+  include_dirs = [ "." ]
+  sources = [
+    "peerdesk/peerdesk_rtc.h",
+    "peerdesk/rtc_codec.h",
+    "peerdesk/rtc_decode_backlog.h",
+    "resume.cc",
+    "rtc_codec.cc",
+  ]
+  deps = [
+    "//api/environment:environment",
+    "//api/environment:environment_factory",
+    "//api/units:time_delta",
+    "//api/units:timestamp",
+    "//api/video:encoded_image",
+    "//api/video:video_broadcaster",
+    "//api/video:video_frame",
+    "//api/video:video_frame_type",
+    "//api/video:video_rtp_headers",
+    "//api/video_codecs:video_codecs_api",
+    "//api:make_ref_counted",
+    "//api:rtp_packet_info",
+    "//api:scoped_refptr",
+    "//common_video:common_video",
+    "//modules/video_coding:codec_globals_headers",
+    "//modules/video_coding:video_codec_interface",
+    "//modules/video_coding:video_coding",
+    "//pc:video_track_source",
+    "//system_wrappers:system_wrappers",
+    "//test:test_support",
+    "//testing/gtest:gtest_main",
+  ]
+}

@@ -52,6 +52,8 @@ pub struct Encoded {
 #[derive(Debug, Clone)]
 pub struct Decoded {
     pub rtp_timestamp: u32,
+    /// The device identified its input. Otherwise the timestamp is only a render slot.
+    pub attributed: bool,
     pub picture: Picture,
     /// Zero means there is no trusted mapping to a sender frame id.
     pub frame_id: u32,

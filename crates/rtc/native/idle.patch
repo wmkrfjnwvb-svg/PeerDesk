@@ -1,8 +1,17 @@
+--- a/modules/rtp_rtcp/source/rtp_rtcp_impl2.cc
++++ b/modules/rtp_rtcp/source/rtp_rtcp_impl2.cc
+@@ -23,0 +24,1 @@
++#include "api/field_trials_view.h"
+@@ -250,0 +252,4 @@
++    // RTCP SR reports this media SSRC. Keep RTX payload padding on its
++    // own SSRC, leaving the transport rates and all RTP counters untouched.
++    if (env_.field_trials().IsEnabled("PeerDesk-MediaSsrcSenderReport"))
++      rtx_stats = {};
 --- a/video/video_receive_stream2.h
 +++ b/video/video_receive_stream2.h
-@@ -79,0 +80,78 @@
-+// PeerDesk's single H.264 desktop stream stops producing frames after the
-+// desktop settles. All observations below run on the network sequence.
+@@ -79,0 +80,143 @@
++// Only the PeerDesk H.264 desktop viewer supplies attributed frame IDs.
++// All transitions run on the network sequence, including renderer handoff.
 +class VerifiedDesktopIdle {
 + public:
 +  struct Counts {
@@ -13,80 +22,145 @@
 +    Timestamp arrival;
 +    uint64_t remote_ntp;
 +    Counts sent;
++    bool media_ssrc_known;
 +  };
 +  enum class Decision { kDefault, kIdle, kMissing };
 +
 +  void Complete(uint32_t stamp) {
-+    *this = {};
-+    complete_ = stamp;
++    proof_ = {};
++    proof_.complete = stamp;
 +  }
 +
-+  void Decoded(uint32_t stamp, bool clean) {
++  void Decoded(uint32_t stamp, bool clean, bool key) {
 +    if (!clean) {
-+      *this = {};
++      proof_ = {};
++      if (recovery_) {
++        recovery_->decoded_key.reset();
++        recovery_->delivered.reset();
++      }
 +      return;
 +    }
-+    decoded_ = stamp;
++    proof_.decoded = stamp;
++    if (recovery_ && key) {
++      recovery_->decoded_key = stamp;
++      MaybeRecovered();
++    }
 +  }
 +
-+  void Delivered(uint32_t stamp, Timestamp now) {
-+    delivered_ = stamp;
-+    delivered_at_ = now;
++  void Delivered(uint32_t stamp, Timestamp now, uint16_t frame_id) {
++    // Unattributed hardware output may borrow the current render slot.
++    // It remains displayable, but its RTP timestamp cannot confirm delivery.
++    if (frame_id == VideoFrame::kNotSetId) {
++      proof_.delivered.reset();
++      proof_.ntp = 0;
++      if (recovery_)
++        recovery_->delivered.reset();
++      return;
++    }
++    proof_.delivered = stamp;
++    proof_.delivered_at = now;
++    if (recovery_) {
++      recovery_->delivered = stamp;
++      MaybeRecovered();
++    }
 +  }
 +
++  void Requested(Timestamp now) {
++    proof_ = {};
++    if (recovery_ && recovery_->requested < now)
++      recovery_->requested = now;
++  }
++
++  // Called at an eligible timeout only, after the native keyframe-in-flight
++  // and decryption checks. kMissing requests exactly one PLI on this tick.
 +  Decision Check(Timestamp now,
 +                 bool recovery_pending,
 +                 std::optional<uint32_t> latest_media,
 +                 Timestamp last_packet,
 +                 const Report& sr,
 +                 Counts received) {
-+    // Decoder OK alone is insufficient for an asynchronous decoder. Check
-+    // the actual callback after renderer handoff, including the frame stamp.
-+    if (recovery_pending || !latest_media || latest_media != complete_ ||
-+        latest_media != decoded_ || latest_media != delivered_ ||
-+        received.packets == 0 || received.payload_bytes == 0 ||
-+        !sr.remote_ntp || sr.arrival <= delivered_at_ ||
-+        sr.arrival <= last_packet || sr.arrival > now ||
-+        now - sr.arrival > TimeDelta::Seconds(2)) {
++    if (!sr.media_ssrc_known || !sr.remote_ntp || sr.arrival <= last_packet ||
++        sr.arrival > now || now - sr.arrival > TimeDelta::Seconds(2)) {
 +      return Decision::kDefault;
 +    }
 +
-+    // SR octets and packets are 32-bit. Compare absolute totals without
-+    // truncating the local counters. Wrap or any past loss fails closed.
-+    if (sr.sent.packets == received.packets &&
-+        sr.sent.payload_bytes == received.payload_bytes) {
-+      proved_ntp_ = sr.remote_ntp;
-+      return Decision::kIdle;
++    // Keep recovery separate from the old idle proof. A lost reverse PLI
++    // leaves the SR counts unchanged. A fully lost IDR advances both counts.
++    // In either case require a new live SR and at least one normal frame
++    // timeout since the request. Never create a second timer.
++    if (recovery_) {
++      if (recovery_->retries_left && sr.remote_ntp > recovery_->ntp &&
++          sr.arrival > recovery_->requested &&
++          now - recovery_->requested >= kMaxWaitForFrame) {
++        --recovery_->retries_left;
++        recovery_->ntp = sr.remote_ntp;
++        recovery_->requested = now;
++        return Decision::kMissing;
++      }
++      return Decision::kDefault;
 +    }
 +
-+    // The entire next picture can disappear after the report used at the
-+    // first timeout. A newer SR then contradicts that proof. Allow one
-+    // recovery request even if no RTP arrived within the normal 5 s window.
-+    if (proved_ntp_ && sr.remote_ntp > proved_ntp_ &&
-+        sr.sent.packets > received.packets &&
++    if (recovery_pending || !latest_media || latest_media != proof_.complete ||
++        latest_media != proof_.decoded || latest_media != proof_.delivered ||
++        received.packets == 0 || received.payload_bytes == 0 ||
++        sr.arrival <= proof_.delivered_at || sr.remote_ntp <= proof_.ntp) {
++      return Decision::kDefault;
++    }
++    // Compare absolute counters without truncating local totals. Wrap and
++    // historical loss cannot be used to establish a new idle proof.
++    if (sr.sent.packets == received.packets &&
++        sr.sent.payload_bytes == received.payload_bytes) {
++      proof_.ntp = sr.remote_ntp;
++      return Decision::kIdle;
++    }
++    if (proof_.ntp && sr.sent.packets > received.packets &&
 +        sr.sent.payload_bytes > received.payload_bytes) {
-+      proved_ntp_ = 0;
++      recovery_ = Recovery{*latest_media, sr.remote_ntp, now, 2,
++                           std::nullopt, std::nullopt};
 +      return Decision::kMissing;
 +    }
 +    return Decision::kDefault;
 +  }
 +
 + private:
-+  std::optional<uint32_t> complete_;
-+  std::optional<uint32_t> decoded_;
-+  std::optional<uint32_t> delivered_;
-+  Timestamp delivered_at_ = Timestamp::MinusInfinity();
-+  uint64_t proved_ntp_ = 0;
++  struct Proof {
++    std::optional<uint32_t> complete;
++    std::optional<uint32_t> decoded;
++    std::optional<uint32_t> delivered;
++    Timestamp delivered_at = Timestamp::MinusInfinity();
++    uint64_t ntp = 0;
++  } proof_;
++
++  struct Recovery {
++    uint32_t last_good;
++    uint64_t ntp;
++    Timestamp requested;
++    unsigned retries_left;
++    std::optional<uint32_t> decoded_key;
++    std::optional<uint32_t> delivered;
++  };
++  std::optional<Recovery> recovery_;
++
++  // Decoder completion and the renderer callback can run in either order.
++  // Historical packet loss may keep absolute counters unequal permanently.
++  void MaybeRecovered() {
++    if (!recovery_->decoded_key ||
++        recovery_->decoded_key != recovery_->delivered)
++      return;
++    const uint32_t distance = *recovery_->decoded_key - recovery_->last_good;
++    if (distance != 0 && distance < (uint32_t{1} << 31))
++      recovery_.reset();
++  }
 +};
 +
-@@ -216,0 +295,4 @@
+@@ -216,0 +360,4 @@
 +  VerifiedDesktopIdle::Decision CheckDesktopIdle(Timestamp now,
-+                                               Timestamp last_packet)
++                                                Timestamp last_packet)
 +      RTC_RUN_ON(network_sequence_checker_);
 +
-@@ -269,0 +352,1 @@
+@@ -269,0 +417,1 @@
 +  const bool verify_desktop_idle_;
-@@ -273,0 +357,2 @@
+@@ -273,0 +422,2 @@
 +  VerifiedDesktopIdle desktop_idle_ RTC_GUARDED_BY(network_sequence_checker_);
 +
 --- a/video/video_receive_stream2.cc
@@ -96,24 +170,30 @@
 +          env.field_trials().IsEnabled("PeerDesk-VerifiedDesktopIdle")),
 @@ -378,0 +381,1 @@
 +  desktop_idle_ = {};
-@@ -858,0 +862,4 @@
+@@ -857,2 +860,6 @@
+-      SafeTask(task_safety_.flag(), [frame_meta, this]() {
+-        RTC_DCHECK_RUN_ON(&network_sequence_checker_);
++      SafeTask(task_safety_.flag(), [frame_meta, this, id = video_frame.id()]() {
++        RTC_DCHECK_RUN_ON(&network_sequence_checker_);
 +        if (verify_desktop_idle_) {
 +          desktop_idle_.Delivered(frame_meta.rtp_timestamp,
-+                                  env_.clock().CurrentTime());
++                                  env_.clock().CurrentTime(), id);
 +        }
-@@ -903,0 +911,1 @@
-+  desktop_idle_ = {};
-@@ -909,0 +918,2 @@
+@@ -903,0 +911,2 @@
++  if (verify_desktop_idle_)
++    desktop_idle_.Requested(now);
+@@ -909,0 +919,2 @@
 +  if (verify_desktop_idle_)
 +    desktop_idle_.Complete(frame->RtpTimestamp());
-@@ -1008,0 +1019,6 @@
+@@ -1008,0 +1020,7 @@
 +                   if (verify_desktop_idle_) {
-+                     desktop_idle_.Decoded(
-+                         rtp_timestamp, result.decoded_frame_picture_id &&
-+                                            !result.keyframe_required &&
-+                                            !result.force_request_key_frame);
++                     const bool clean = result.decoded_frame_picture_id &&
++                                        !result.keyframe_required &&
++                                        !result.force_request_key_frame;
++                     desktop_idle_.Decoded(rtp_timestamp, clean,
++                                           received_frame_is_keyframe);
 +                   }
-@@ -1017,0 +1034,26 @@
+@@ -1017,0 +1036,29 @@
 +VerifiedDesktopIdle::Decision VideoReceiveStream2::CheckDesktopIdle(
 +    Timestamp now,
 +    Timestamp last_packet) {
@@ -123,31 +203,70 @@
 +  if (!sr || !media || !decoder_running_)
 +    return VerifiedDesktopIdle::Decision::kDefault;
 +
-+  // M159 ModuleRtpRtcpImpl2::GetFeedbackState counts original RTP and RTX.
-+  // Recovered payload is not counted again by RtpVideoStreamReceiver2.
-+  auto received = media->GetReceiveStreamDataCounters().transmitted;
-+  if (rtx_ssrc()) {
-+    if (auto* rtx = rtp_receive_statistics_->GetStatistician(rtx_ssrc()))
-+      received.Add(rtx->GetReceiveStreamDataCounters().transmitted);
-+  }
++  // With RTX negotiated, wait for actual RTX traffic before inferring the
++  // remote SR's scope. A legacy combined SR would include those packets.
++  // Never add padding or repairs on the RTX SSRC to the primary counters.
++  auto* rtx = rtx_ssrc()
++                  ? rtp_receive_statistics_->GetStatistician(rtx_ssrc())
++                  : nullptr;
++  const bool known = !rtx_ssrc() ||
++                     (rtx && rtx_ssrc() != remote_ssrc() &&
++                      rtx->GetReceiveStreamDataCounters().transmitted.packets);
++  const auto received = media->GetReceiveStreamDataCounters().transmitted;
 +  return desktop_idle_.Check(
 +      now, keyframe_required_ || keyframe_generation_requested_ ||
 +               buffer_->Size() != 0,
 +      rtp_video_stream_receiver_.LastReceivedFrameRtpTimestamp(), last_packet,
 +      {sr->last_arrival_timestamp,
 +       static_cast<uint64_t>(sr->last_remote_ntp_timestamp),
-+       {sr->packets_sent, sr->bytes_sent}},
++       {sr->packets_sent, sr->bytes_sent}, known},
 +      {received.packets, received.payload_bytes});
 +}
 +
-@@ -1034,1 +1076,7 @@
+@@ -1034,3 +1081,10 @@
 -  if (stream_is_active && !IsReceivingKeyFrame(now) &&
+-      (!require_frame_encryption_ ||
+-       rtp_video_stream_receiver_.IsDecryptable())) {
 +  using Decision = VerifiedDesktopIdle::Decision;
 +  Decision idle = Decision::kDefault;
-+  if (verify_desktop_idle_ && last_packet_ms && wait > TimeDelta::Zero())
++  const bool can_request =
++      (stream_is_active || verify_desktop_idle_) && !IsReceivingKeyFrame(now) &&
++      (!require_frame_encryption_ || rtp_video_stream_receiver_.IsDecryptable());
++  if (can_request && verify_desktop_idle_ && last_packet_ms &&
++      wait > TimeDelta::Zero())
 +    idle = CheckDesktopIdle(now, Timestamp::Millis(*last_packet_ms));
-+  const bool request = idle == Decision::kMissing ||
-+                       (stream_is_active && idle == Decision::kDefault);
-+  if (request && !IsReceivingKeyFrame(now) &&
-@@ -1337,0 +1386,1 @@
++  if (can_request && (idle == Decision::kMissing ||
++                      (stream_is_active && idle == Decision::kDefault))) {
+@@ -1337,0 +1392,1 @@
 +  desktop_idle_ = {};
+--- a/modules/pacing/pacing_controller.h
++++ b/modules/pacing/pacing_controller.h
+@@ -219,0 +220,4 @@
++  bool CanSendRegularPadding() const {
++    return !desktop_padding_ || CurrentTime() < video_padding_until_;
++  }
++
+@@ -247,0 +252,1 @@
++  const bool desktop_padding_;
+@@ -273,0 +279,1 @@
++  Timestamp video_padding_until_ = Timestamp::MinusInfinity();
+--- a/modules/pacing/pacing_controller.cc
++++ b/modules/pacing/pacing_controller.cc
+@@ -70,0 +71,2 @@
++      desktop_padding_(
++          field_trials.IsEnabled("PeerDesk-ActiveVideoPadding")),
+@@ -382,1 +384,2 @@
+-  } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty()) {
++  } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty() &&
++             CanSendRegularPadding()) {
+@@ -514,0 +518,6 @@
++      // Match the desktop still interval. Repairs, probes made of padding
++      // and keepalives must never extend normal padding on an idle screen.
++      if (desktop_padding_ && packet_type == RtpPacketMediaType::kVideo &&
++          rtp_packet->payload_size() > 0) {
++        video_padding_until_ = now + TimeDelta::Millis(200);
++      }
+@@ -617,1 +626,2 @@
+-  if (padding_rate_ > DataRate::Zero() && padding_debt_ == DataSize::Zero()) {
++  if (padding_rate_ > DataRate::Zero() && padding_debt_ == DataSize::Zero() &&
++      CanSendRegularPadding()) {

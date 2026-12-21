@@ -299,6 +299,7 @@ fn delayed_picture_selects_its_original_au_or_reports_untrusted_identity() {
         assert!(d.decode(&delta, 16, 16, 1, false, 0).is_err());
         assert!(d.decode(&key, 16, 16, 2, true, 101).unwrap().is_none());
         let out = d.decode(&delta, 16, 16, 3, false, 135).unwrap().unwrap();
+        assert_eq!(out.attributed, age.is_some());
         if age.is_some() {
             assert_eq!(
                 (out.frame_id, out.source, out.inputs),
@@ -310,6 +311,23 @@ fn delayed_picture_selects_its_original_au_or_reports_untrusted_identity() {
         } else {
             assert_eq!((out.frame_id, out.source, out.inputs), (0, None, None));
         }
+    }
+}
+
+#[test]
+fn device_attribution_is_independent_of_sender_metadata() {
+    for age in [Some(0), None] {
+        let mut d = Decoder::new(Box::new(Delayed {
+            screen: Screen::new(16, 16, 0),
+            count: 1,
+            age,
+        }));
+        let out = d
+            .decode(&[0, 0, 1, 0x65, 7], 16, 16, 8, true, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((out.rtp_timestamp, out.frame_id), (8, 0));
+        assert_eq!(out.attributed, age.is_some());
     }
 }
 

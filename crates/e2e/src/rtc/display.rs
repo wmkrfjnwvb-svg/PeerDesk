@@ -790,6 +790,7 @@ mod tests {
             inputs: Some(sample.inputs),
             frame_id: 1,
             rtp_timestamp: 91,
+            attributed: true,
             bytes: 0,
             backend: "test".into(),
             decode_us: 0,

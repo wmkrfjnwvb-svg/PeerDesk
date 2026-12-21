@@ -1,4 +1,4 @@
-"""Build PeerDesk against pinned WebRTC and the measured receive-side change. Cargo never checks out sources."""
+"""Build PeerDesk against pinned WebRTC and reviewed patches. Cargo never checks out sources."""
 from __future__ import annotations
 
 import argparse
@@ -146,12 +146,21 @@ def checkout(work: Path) -> Path:
 RECEIVER_PATCHES = ("reorder.patch", "feedback.patch", "assembled.patch", "idle.patch")
 
 REORDER = {
+    "modules/pacing/pacing_controller.cc": (
+        "b4f4d95ee346039a0f418e51eb2c1011d4e47e3e159dd0fe8be63e9d8e128e5f",
+        "e11a680a016735ebae8581fe8e51f4683509017d710c62b806680030eeecb97b"),
+    "modules/pacing/pacing_controller.h": (
+        "131637ad4b57f44c0125faea089a58fadd8e990416c15767da0de2d7efb63f0b",
+        "b3a61853e9e598b9d5829eb8c0366949467828187956822d00fb179703b173ec"),
+    "modules/rtp_rtcp/source/rtp_rtcp_impl2.cc": (
+        "2634c893913ce612f878a076947a83a29e10801ea8472e0e01cdc65631be3440",
+        "c95373c56d37d8667d59f61fac198a00e0db2709bebb5b3138921b6755feabf1"),
     "video/video_receive_stream2.cc": (
         "531aafc024166187bff1b535662244b7626f4b6c9564e030926087af8d1deb30",
-        "83223f5da1527cd7859005efbde536fd18d0f127cf9cf39c35b414d1790947d1"),
+        "95740104b3de9718c90e4a718d37a6e793c6448d8d2aef69a379ff0b4b9ca1bc"),
     "video/video_receive_stream2.h": (
         "caf1550a0e93c86ae5eb5b5f835374401e5c5cef7b70ce5393865a37283871e1",
-        "e70deb6778e2c89cc956f6dcf14748a6f93ff61af5c8354caa05e3b87d3854d7"),
+        "64453bd06e78172a513da401c424578689b966a8179be063739540ba58c06b89"),
     "modules/video_coding/h26x_packet_buffer.h": (
         "2f5ca9d6a840a435296d9b70292615a5c9adcce47e5fb9c9570ac786b4269588",
         "d83e0dc89cfae9423801a4cc61f592960ee3d36bdd6f1185843ba4e0dec2cabe"),
@@ -191,9 +200,28 @@ def replace_source(path: Path, data: bytes) -> None:
 
 
 @contextmanager
-def receiver_experiment(src: Path):
+def native_build_lock(src: Path):
+    # GN rewrites the output graph even for tests that use unmodified sources.
+    # Keep the existing lock path shared with builders from other worktrees.
     lock = src.parent / ".peerdesk-reorder-build"
-    lock.mkdir()
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise SystemExit(f"WebRTC checkout already in use: {lock}") from None
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+@contextmanager
+def receiver_experiment(src: Path):
+    with native_build_lock(src), _stage_patches(src):
+        yield
+
+
+@contextmanager
+def _stage_patches(src: Path):
     saved = {}
     changed = {}
     installed = []
@@ -243,7 +271,6 @@ def receiver_experiment(src: Path):
                     conflicts.append(path)
             except OSError:
                 conflicts.append(path)
-        lock.rmdir()
         if conflicts:
             raise SystemExit(f"concurrent change in WebRTC work tree {conflicts}")
 
