@@ -70,8 +70,8 @@ impl Slot {
 }
 
 impl Delta {
-    pub fn offset(self) -> u64 {
-        self.offset
+    pub fn offset_for(self, target: u64) -> u64 {
+        self.offset.min(self.actual.saturating_sub(target))
     }
 }
 
@@ -92,13 +92,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "soft")]
     #[test]
     fn suspending_the_video_allocation_clears_prior_spending() {
         let mut encoder = crate::H264Encoder::new(30).with_external_rate_control();
         let a = slot(1).completed(600, None);
         let b = slot(2);
         encoder.rtc_delta = Some(b.completed(1300, b.adjacent(Some(a))));
-        assert_eq!(slot(3).adjacent(encoder.rtc_delta).unwrap().offset(), 300);
+        assert_eq!(
+            slot(3)
+                .adjacent(encoder.rtc_delta)
+                .unwrap()
+                .offset_for(1000),
+            300
+        );
         encoder.reset_rtc_delta();
         assert!(slot(3).adjacent(encoder.rtc_delta).is_none());
     }
@@ -109,15 +116,23 @@ mod tests {
         let b = slot(2);
         for (bytes, offset) in [(1000, 0), (1001, 1), (1300, 300), (1401, 400)] {
             let delta = b.completed(bytes, b.adjacent(Some(a)));
-            assert_eq!(delta.offset(), offset);
+            assert_eq!(delta.offset_for(1000), offset);
             let c = slot(3);
-            assert_eq!(c.completed(1370, c.adjacent(Some(delta))).offset(), 0);
+            assert_eq!(
+                c.completed(1370, c.adjacent(Some(delta))).offset_for(1000),
+                0
+            );
         }
         let early = Slot {
             at: a.slot.at.plus(25_000),
             ..b
         };
-        assert_eq!(early.completed(1300, early.adjacent(Some(a))).offset(), 150);
+        assert_eq!(
+            early
+                .completed(1300, early.adjacent(Some(a)))
+                .offset_for(1000),
+            150
+        );
     }
 
     #[test]
@@ -141,8 +156,10 @@ mod tests {
         let a = slot(1).completed(600, None);
         let b = slot(2);
         let delta = b.completed(1300, b.adjacent(Some(a)));
+        assert_eq!(delta.offset_for(1200), 100);
+        assert_eq!(delta.offset_for(1300), 0);
         let c = slot(3);
-        assert_eq!(c.adjacent(Some(delta)).unwrap().offset(), 300);
+        assert_eq!(c.adjacent(Some(delta)).unwrap().offset_for(1000), 300);
         for next in [
             slot(4),
             Slot { at: b.at, ..c },

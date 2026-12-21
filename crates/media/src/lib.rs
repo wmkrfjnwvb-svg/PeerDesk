@@ -2122,7 +2122,8 @@ impl H264Encoder {
         self.encode_rtc_frame(frame_id, frame, changed, budget, allow_refine, None)
     }
 
-    /// A zero video allocation suspends the clock without calling encode.
+    /// Forget history on a zero allocation observed by this adapter.
+    /// Native pauses that omit the callback are not visible here.
     pub fn reset_rtc_delta(&mut self) {
         self.rtc_delta = None;
     }
@@ -2447,6 +2448,7 @@ impl H264Encoder {
             _ => None,
         };
         let prior = slot.and_then(|current| current.adjacent(previous));
+        let offset = prior.map_or(0, |p| p.offset_for(target));
         let choice = match self.coarse_qp.take() {
             Some(q) => qp::Choice {
                 source: "override",
@@ -2460,15 +2462,15 @@ impl H264Encoder {
                 pixels,
                 area.map(|a| a.by_detail),
                 moved,
-                prior.map_or(0, rtc_delta::Delta::offset),
+                offset,
             ),
         };
         #[cfg(feature = "rtc-sim")]
-        if let Some(delta) = prior.filter(|d| d.offset() != 0) {
+        if offset > 0 {
             let unadjusted =
                 self.qp
                     .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved);
-            self.rtc_estimate = Some((delta.offset(), unadjusted.qp, choice.qp));
+            self.rtc_estimate = Some((offset, unadjusted.qp, choice.qp));
         }
         let plan = encode_log::Plan {
             kind,

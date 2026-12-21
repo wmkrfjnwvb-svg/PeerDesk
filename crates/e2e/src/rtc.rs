@@ -462,6 +462,11 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut waits = BufWriter::new(File::create(out.join("refine-waits.tsv"))?);
     writeln!(waits, "offered_us\tsource\tdebt_bit_us\trate_bps")?;
+    let mut estimates = BufWriter::new(File::create(out.join("delta-estimates.tsv"))?);
+    writeln!(
+        estimates,
+        "observed_us\tframe\tsource\toffset_bytes\tbefore_qp\tafter_qp"
+    )?;
     let mut accepted = BufWriter::new(File::create(out.join("accepted.tsv"))?);
     writeln!(
         accepted,
@@ -563,11 +568,10 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
                 return Err("unaccepted access unit in sent records".into());
             };
             if let Some((offset, unadjusted, adjusted)) = record.rtc_estimate {
-                let at = base + now;
                 writeln!(
-                    connection.log,
-                    "{at}\ttrue\tdelta_estimate\tframe={} source={} offset={} before={} after={}",
-                    record.frame.frame_id, record.source, offset, unadjusted, adjusted
+                    estimates,
+                    "{now}\t{}\t{}\t{offset}\t{unadjusted}\t{adjusted}",
+                    record.frame.frame_id, record.source
                 )?;
             }
             writeln!(
@@ -608,6 +612,7 @@ pub fn run(s: &Scenario, out: &Path, mode: Mode, relay: bool, ipv6: bool) -> Res
         now = next;
     }
     waits.flush()?;
+    estimates.flush()?;
     accepted.flush()?;
     connection
         .control
