@@ -18,6 +18,12 @@ runs:
       with:
         path: ${{ runner.temp }}/pdr-sdk
         key: pdr-${{ env.PDR_IMAGE }}-${{ runner.arch }}-${{ inputs.universal }}-${{ hashFiles('crates/rtc/native/**', 'crates/rtc/WEBRTC.lock', 'scripts/webrtc/*.py') }}
+    - name: Check the Windows SDK required by M159
+      if: runner.os == 'Windows' && runner.environment == 'github-hosted' && steps.sdk.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        PDR_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: '& "$env:GITHUB_ACTION_PATH/windows-sdk.ps1"'
     - name: Build native media libraries
       if: steps.sdk.outputs.cache-hit != 'true'
       shell: bash
