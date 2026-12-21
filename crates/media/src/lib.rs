@@ -2339,6 +2339,8 @@ impl H264Encoder {
             "unlimited"
         } else if self.rate_stale && kind != qp::Kind::Refine {
             "stale"
+        } else if self.external_rate && kind == qp::Kind::Change && key_allowed == target {
+            "frame"
         } else {
             "rate"
         };
@@ -2821,8 +2823,8 @@ impl H264Encoder {
         }
     }
 
-    /// 首次变化可以按大帧时限取额，补清晰仍要保留单步空间。
-    /// 只有显式借用时再收窄，不改变长期码率和链路样本的年龄。
+    /// WebRTC 的变化帧按本次开编预算估算 QP，避免借用下一帧的发送时间。
+    /// 这是预测上限，实际帧长仍由编码器决定。关键帧和补清晰沿用大帧时限。
     fn burst_bytes(&self, kind: qp::Kind, target: u64, bps: u64) -> u64 {
         let window = if self.big_frame_us == 0 {
             u64::MAX
@@ -2830,6 +2832,11 @@ impl H264Encoder {
             target
         } else {
             bps.saturating_mul(self.big_frame_us) / 8_000_000
+        };
+        let window = if self.big_frame_us != 0 && self.external_rate && kind == qp::Kind::Change {
+            window.min(target)
+        } else {
+            window
         };
         self.burst_limit
             .and_then(|n| u64::try_from(n).ok())
@@ -4129,6 +4136,29 @@ mod tests {
         assert_eq!(e.drain(), Ok(()));
         assert_eq!(e.encode(&[], 0, true), Ok(Some((vec![1], true))));
         assert_eq!((e.name(), e.size()), ("同步", (2, 2)));
+    }
+
+    #[test]
+    fn external_rate_limits_changes_to_the_current_frame_budget() {
+        use qp::Kind::{Change, Key, Refine};
+        let allowed = |e: &H264Encoder, kind| e.burst_bytes(kind, 33_333, 8_000_000);
+        let mut e = H264Encoder::new(30).with_big_frame_us(100_000);
+        e.set_burst_limit(Some(66_666));
+        assert_eq!(allowed(&e, Change), 66_666);
+        let mut e = e.with_external_rate_control();
+        assert_eq!(allowed(&e, Change), 33_333);
+        assert_eq!(allowed(&e, Key), 66_666);
+        assert_eq!(allowed(&e, Refine), 66_666);
+        e.set_burst_limit(Some(10_000));
+        assert_eq!(allowed(&e, Change), 10_000);
+        e.set_burst_limit(None);
+        let mut e = e.with_big_frame_us(20_000);
+        assert_eq!(allowed(&e, Change), 20_000);
+        e.set_rate_stale(true);
+        assert_eq!(allowed(&e, Change), 33_333);
+        assert_eq!(allowed(&e, Key), 33_333);
+        assert_eq!(allowed(&e, Refine), 20_000);
+        assert_eq!(allowed(&e.with_big_frame_us(0), Change), u64::MAX);
     }
 
     #[test]
