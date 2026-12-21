@@ -168,6 +168,10 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (key == "WebRTC-RFC8888CongestionControlFeedback")
       return "Enabled,offer:true";
+    // Service queued retransmissions even under pacing debt or congestion.
+    // The pacer still accounts their bytes against subsequent video.
+    if (!viewer_ && key == "WebRTC-Pacer-FastRetransmissions")
+      return "Enabled";
     if (viewer_ && key == "PeerDesk-CoalesceFeedback")
       return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
