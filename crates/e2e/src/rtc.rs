@@ -6,6 +6,8 @@ pub mod display;
 mod marker;
 mod metrics;
 mod network;
+#[cfg(test)]
+mod source_retry;
 pub mod text;
 
 use crate::{Action, Phase, Scenario};
