@@ -71,6 +71,44 @@ fn latest_source_keeps_first_observed_input_and_retries_until_encoded() {
 }
 
 #[test]
+fn empty_slot_does_not_delay_new_content_or_allow_catch_up() {
+    for fps in [30, 60] {
+        let (mut d, _) = Desktop::new(fps, 6_000_000, ContentPolicy::OFFICE);
+        let first = offer(&mut d, 0, 1, 0).unwrap();
+        acknowledge(&d, &first);
+        let period = SECOND.div_ceil(u64::from(fps));
+        assert!(offer(&mut d, period, 1, 0).is_none());
+        let old_due = d.next_due();
+        let arrival = period + 1_000;
+        let second = offer(&mut d, arrival, 2, 1).unwrap();
+        assert_eq!(second.captured_at, Time(arrival));
+        assert_eq!(second.offered_at, second.captured_at);
+        assert_eq!(d.next_due(), Time(arrival + period));
+        acknowledge(&d, &second);
+        assert!(offer(&mut d, old_due.0, 3, 2).is_none());
+        let third = offer(&mut d, arrival + period, 4, 3).unwrap();
+        assert_eq!((third.source, third.inputs), (4, 3));
+    }
+}
+
+#[test]
+fn no_early_retry_or_poll_after_a_real_submission() {
+    let (mut d, _) = session();
+    let first = offer(&mut d, 0, 1, 0).unwrap();
+    acknowledge(&d, &first);
+    assert!(offer(&mut d, 33_334, 1, 0).is_none());
+    feedback(&d.feedback).needs_poll = true;
+    assert!(offer(&mut d, 34_000, 1, 0).is_none());
+    let next = offer(&mut d, 35_000, 2, 1).unwrap();
+    assert!(next.changed);
+    assert!(offer(&mut d, 35_001, 2, 1).is_none());
+    assert!(offer(&mut d, 68_333, 3, 2).is_none());
+    assert_eq!(d.next_due(), Time(68_334));
+    let submitted = offer(&mut d, 68_334, 3, 2).unwrap();
+    assert_eq!(submitted.captured_at, Time(68_333));
+}
+
+#[test]
 fn unchanged_refresh_and_capture_replacement_have_different_identities() {
     let (mut d, _) = session();
     let first = offer(&mut d, 0, 1, 21).unwrap();

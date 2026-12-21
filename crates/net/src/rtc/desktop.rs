@@ -354,10 +354,18 @@ impl Desktop {
         );
         let scale = self.adaptation.scale;
         self.target = Some(scale::even_size(scale::encode_size(native, scale, view)));
-        if !restart && now < self.ticks.next {
-            return None;
+        // An empty wake advances the timer, but consumes no submission.
+        // When a new capture arrives just after it, reuse at most one slot.
+        // Rebase the clock so the displaced deadline cannot cause a burst.
+        let early = now < self.ticks.next;
+        if early && !restart {
+            let period = SECOND.div_ceil(u64::from(self.adaptation.fps));
+            if !changed || self.previous_offer.is_none_or(|at| now.since(at) < period) {
+                return None;
+            }
         }
-        self.ticks.consume(now, self.adaptation.fps, restart);
+        self.ticks
+            .consume(now, self.adaptation.fps, restart || early);
         let dirty = emitted != self.source;
         // With zero-hertz disabled a PLI can set the next frame type without
         // waking a still source. A sparse unchanged offer services that flag.
