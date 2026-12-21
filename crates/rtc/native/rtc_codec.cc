@@ -35,6 +35,7 @@
 #include "modules/video_coding/codecs/interface/common_constants.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
+#include "peerdesk/rtc_decode_backlog.h"
 #include "system_wrappers/include/clock.h"
 
 namespace peerdesk {
@@ -385,17 +386,23 @@ std::string PacketTiming(const webrtc::EncodedImage& input, int64_t entry_us) {
 }
 #endif
 
+// Decoder-local only. The idle check uses presence, never equality, across
+// frames. This 16-bit ID wraps independently of the sender's stamp and RTP.
+constexpr uint16_t NextDecodedId(uint16_t last) {
+  uint16_t id = static_cast<uint16_t>(last + 1);
+  if (id == VideoFrame::kNotSetId) ++id;
+  return id;
+}
+static_assert(NextDecodedId(std::numeric_limits<uint16_t>::max()) == 1);
+
 class DesktopDecoder final : public webrtc::VideoDecoder {
  public:
-#if defined(PEERDESK_SIMULATION)
   DesktopDecoder(const PdrCallbacks& cb, const webrtc::Environment& env)
       : cb_(cb), env_(env) {}
-#else
-  explicit DesktopDecoder(const PdrCallbacks& cb) : cb_(cb) {}
-#endif
 
   bool Configure(const Settings& settings) override {
     size_.reset();
+    backlog_ = {};
     configured_ = settings.codec_type() == webrtc::kVideoCodecH264;
     return configured_;
   }
@@ -410,6 +417,7 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
     configured_ = false;
     callback_ = nullptr;
     size_.reset();
+    backlog_ = {};
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
@@ -463,16 +471,35 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
         (input._encodedHeight && input._encodedHeight != size_->height))
       return LostReference();
 
+    const int64_t begin_us = env_.clock().TimeInMicroseconds();
+    if (const auto discarded = backlog_.Inspect(input, begin_us)) {
+      // M159 clears the decoder timestamp map on NO_OUTPUT, asks for a key
+      // and drains dependent deltas. Do not also send our own PLI. No codec
+      // was invoked, so report this separately from real decode failures.
+      size_.reset();
+      const std::string event =
+          "decode_catchup_discard=1 rtp=" + std::to_string(input.RtpTimestamp()) +
+          " blocked_us=" + std::to_string(discarded->blocked_us) +
+          " waiting_at_resume_us=" +
+          std::to_string(discarded->waiting_at_resume_us);
+      cb_.event(cb_.ctx, PDR_STATS,
+                reinterpret_cast<const uint8_t*>(event.data()), event.size());
+      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+    }
+
     PdrDecoded out{};
     const int rc = cb_.decode(cb_.ctx, input.data(), input.size(), size_->width,
                               size_->height, input.RtpTimestamp(), input.IsKey(),
                               render_time_ms, &out);
+    const int64_t end_us = env_.clock().TimeInMicroseconds();
     Owner picture(out.owner, cb_.free_picture);
     // Keep WebRTC's capture-to-render mapping for asynchronous decoders. A
     // subsequent output may belong to the previous access unit. NO_OUTPUT
     // would flush all pending decoder timestamps in VCMGenericDecoder.
-    if (rc == 0)
+    if (rc == 0) {
+      backlog_.Completed(input, begin_us, end_us, std::nullopt);
       return WEBRTC_VIDEO_CODEC_OK;
+    }
     if (rc != 1 || !picture || out.width != size_->width ||
         out.height != size_->height)
       return LostReference();
@@ -480,24 +507,39 @@ class DesktopDecoder final : public webrtc::VideoDecoder {
     auto buffer = webrtc::make_ref_counted<DesktopBuffer>(
         std::move(picture), cb_.ctx, DesktopBuffer::Kind::kPicture, out.width,
         out.height);
+    // An untracked device output can share the current render slot without
+    // belonging to it. A known delayed output retains its original RTP time.
+    const bool attributed = out.attributed == 1;
+    if (attributed) last_decoded_id_ = NextDecodedId(last_decoded_id_);
     VideoFrame frame = VideoFrame::Builder()
                            .set_video_frame_buffer(buffer)
                            .set_rtp_timestamp(out.rtp_timestamp)
+                           .set_id(attributed ? last_decoded_id_
+                                              : VideoFrame::kNotSetId)
                            .build();
-    return callback_->Decoded(frame);
+    const int32_t status = callback_->Decoded(frame);
+    if (status == WEBRTC_VIDEO_CODEC_OK) {
+      std::optional<uint32_t> origin;
+      if (attributed) origin = out.rtp_timestamp;
+      backlog_.Completed(input, begin_us, end_us, origin);
+    } else {
+      backlog_.LostReference();
+    }
+    return status;
   }
 
   int32_t LostReference() {
     // Let the receive stream schedule recovery. Never display a delta based
     // on a damaged reference or terminate the entire session on a lost AU.
     size_.reset();
+    backlog_.LostReference();
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
   const PdrCallbacks cb_;
-#if defined(PEERDESK_SIMULATION)
   const webrtc::Environment env_;
-#endif
+  DecodeBacklog backlog_;
+  uint16_t last_decoded_id_ = VideoFrame::kNotSetId;
   webrtc::DecodedImageCallback* callback_ = nullptr;
   bool configured_ = false;
   std::optional<Resolution> size_;
@@ -514,12 +556,9 @@ class DesktopFactory final : public Factory {
                                 const webrtc::SdpVideoFormat& format) override {
     if (!SupportsDesktopFormat(format))
       return nullptr;
-#if defined(PEERDESK_SIMULATION)
     if constexpr (std::is_same_v<Adapter, DesktopDecoder>) {
       return std::make_unique<Adapter>(cb_, env);
-    } else
-#endif
-    {
+    } else {
       return std::make_unique<Adapter>(cb_);
     }
   }

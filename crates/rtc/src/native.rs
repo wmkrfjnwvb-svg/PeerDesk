@@ -10,7 +10,7 @@ use std::{
     sync::Mutex,
 };
 
-const ABI: u32 = 2;
+const ABI: u32 = 4;
 type Handle = *mut c_void;
 type Borrowed = *const c_void;
 
@@ -51,6 +51,7 @@ struct Image {
     rtp_timestamp: u32,
     width: u16,
     height: u16,
+    attributed: i32,
 }
 #[repr(C)]
 struct Callbacks {
@@ -199,6 +200,7 @@ unsafe extern "C" fn decode(
         let (width, height) = decoded.picture.size();
         let result = Image {
             rtp_timestamp: decoded.rtp_timestamp,
+            attributed: i32::from(decoded.attributed),
             width,
             height,
             owner: Box::into_raw(decoded).cast(),

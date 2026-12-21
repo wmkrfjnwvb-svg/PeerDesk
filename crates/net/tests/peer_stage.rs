@@ -100,7 +100,7 @@ impl Timeline {
                 .ok_or("末态早于恢复")?;
             assert!(
                 wait < limit,
-                "恢复后末态等待 {wait:?} 达到 {limit:?} {self:?}"
+                "恢复后末态等待 {wait:?} 达到 {limit:?}，交付 {delivered}/{accepted} 帧 {self:?}"
             );
         }
         Ok(visible)

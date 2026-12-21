@@ -39,12 +39,11 @@ def check(src: Path) -> None:
     with tempfile.TemporaryDirectory() as temp:
         check_branch_switch(Path(temp))
         work = Path(temp) / "src"
-        relative = Path("modules")
-        folder = work / relative
+        folder = work
         folder.mkdir(parents=True)
         for name in build.REORDER:
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src / relative / name, folder / name)
+            shutil.copyfile(src / name, folder / name)
         original = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
         try:
             build.overlay(work, "x86_64-unknown-linux-gnu")
@@ -58,18 +57,32 @@ def check(src: Path) -> None:
                         assert build.digest(path) == build.REORDER[path.relative_to(folder).as_posix()][1]
                     if failed:
                         raise RuntimeError("simulated compiler failure")
-            except RuntimeError:
-                if not failed:
+                    for name in ("modules/pacing/pacing_controller.cc", "modules/pacing/pacing_controller.h"):
+                        path = folder / name
+                        staged = path.read_bytes()
+                        path.write_bytes(original[path])
+                        try:
+                            build.overlay(work, "x86_64-unknown-linux-gnu")
+                            raise AssertionError(f"partially staged M159 overlay accepted: {name}")
+                        except SystemExit as err:
+                            assert f"not staged for the receiver experiment {name}" in str(err)
+                        finally:
+                            path.write_bytes(staged)
+            except RuntimeError as err:
+                if not failed or str(err) != "simulated compiler failure":
                     raise
             assert all(p.read_bytes() == content for p, content in original.items())
-        modified = folder / "video_coding/nack_requester.cc"
-        modified.write_bytes(b"foreign version")
-        try:
-            with build.receiver_experiment(work):
-                raise AssertionError("unreviewed input accepted")
-        except SystemExit as err:
-            assert "unreviewed WebRTC" in str(err)
-        assert modified.read_bytes() == b"foreign version"
+        for name in build.REORDER:
+            modified = folder / name
+            modified.write_bytes(b"foreign version")
+            try:
+                with build.receiver_experiment(work):
+                    raise AssertionError(f"unreviewed input accepted: {name}")
+            except SystemExit as err:
+                assert f"unreviewed WebRTC input {name}" in str(err)
+            assert modified.read_bytes() == b"foreign version"
+            modified.write_bytes(original[modified])
+            assert all(p.read_bytes() == content for p, content in original.items())
 
 
 if __name__ == "__main__":

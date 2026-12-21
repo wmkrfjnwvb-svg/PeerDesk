@@ -1,4 +1,4 @@
-"""Build PeerDesk against pinned WebRTC and the measured receive-side change. Cargo never checks out sources."""
+"""Build PeerDesk against pinned WebRTC and reviewed patches. Cargo never checks out sources."""
 from __future__ import annotations
 
 import argparse
@@ -143,34 +143,49 @@ def checkout(work: Path) -> Path:
 
 # Checked preimages and postimages keep the experiment tied to the reviewed
 # WebRTC files. Apply in a scratch tree before touching the SDK work copy.
-RECEIVER_PATCHES = ("reorder.patch", "feedback.patch", "assembled.patch")
+RECEIVER_PATCHES = ("reorder.patch", "feedback.patch", "assembled.patch", "idle.patch")
 
 REORDER = {
-    "video_coding/h26x_packet_buffer.h": (
+    "modules/pacing/pacing_controller.cc": (
+        "b4f4d95ee346039a0f418e51eb2c1011d4e47e3e159dd0fe8be63e9d8e128e5f",
+        "e11a680a016735ebae8581fe8e51f4683509017d710c62b806680030eeecb97b"),
+    "modules/pacing/pacing_controller.h": (
+        "131637ad4b57f44c0125faea089a58fadd8e990416c15767da0de2d7efb63f0b",
+        "b3a61853e9e598b9d5829eb8c0366949467828187956822d00fb179703b173ec"),
+    "modules/rtp_rtcp/source/rtp_rtcp_impl2.cc": (
+        "2634c893913ce612f878a076947a83a29e10801ea8472e0e01cdc65631be3440",
+        "c95373c56d37d8667d59f61fac198a00e0db2709bebb5b3138921b6755feabf1"),
+    "video/video_receive_stream2.cc": (
+        "531aafc024166187bff1b535662244b7626f4b6c9564e030926087af8d1deb30",
+        "95740104b3de9718c90e4a718d37a6e793c6448d8d2aef69a379ff0b4b9ca1bc"),
+    "video/video_receive_stream2.h": (
+        "caf1550a0e93c86ae5eb5b5f835374401e5c5cef7b70ce5393865a37283871e1",
+        "64453bd06e78172a513da401c424578689b966a8179be063739540ba58c06b89"),
+    "modules/video_coding/h26x_packet_buffer.h": (
         "2f5ca9d6a840a435296d9b70292615a5c9adcce47e5fb9c9570ac786b4269588",
         "d83e0dc89cfae9423801a4cc61f592960ee3d36bdd6f1185843ba4e0dec2cabe"),
-    "video_coding/h26x_packet_buffer.cc": (
+    "modules/video_coding/h26x_packet_buffer.cc": (
         "75155a7d94606c8b1234d135a36f176c8feccac30e062218a0fb49bb3fd96bc5",
         "37991f9581f7fe84c3e12a18be2b8fb1e46366c794aea6eb6f8f784429154d6a"),
-    "remote_bitrate_estimator/BUILD.gn": (
+    "modules/remote_bitrate_estimator/BUILD.gn": (
         "ec9b39ce236c19a2584ed959f41305209320ea0eaa23c0c9dcfa54825915f686",
         "bc4a64b3506f753db119b8bc08d45c72bd661cb19ac6ca8698a4301aa9ac32ae"),
-    "remote_bitrate_estimator/congestion_control_feedback_tracker.h": (
+    "modules/remote_bitrate_estimator/congestion_control_feedback_tracker.h": (
         "5675eac8f841e0f3dc980039e77db89d3d7dc9d3bb2bf3aae71b903ccf348d16",
         "dd4d0765ebb91a6658b4cfac0a916c3ab87e547801a3bea4a448dcaddbee39b6"),
-    "remote_bitrate_estimator/congestion_control_feedback_generator.h": (
+    "modules/remote_bitrate_estimator/congestion_control_feedback_generator.h": (
         "5ef9f70897632c0b21572a915ed649c4b7c2b94404bd5692343d014bb74b7f20",
         "9550baed573f69d919173d48e413c29a59fe52c71076a39188ce88fb1b9f62ca"),
-    "remote_bitrate_estimator/congestion_control_feedback_generator.cc": (
+    "modules/remote_bitrate_estimator/congestion_control_feedback_generator.cc": (
         "98808e4ff1af07e187db23923dcdfeacf7802a3edf44a54209e0ff5048230525",
         "e6dcd39d54adfd8b5ea8d1426d3ad61a83cfe73c8589835bfb485dab4a11b2f0"),
-    "congestion_controller/receive_side_congestion_controller.cc": (
+    "modules/congestion_controller/receive_side_congestion_controller.cc": (
         "857a5cf1aeef078afa68e1badfe682643b97875cc63625ec4c69b1f3e38f35a1",
         "ff764ad762716abe89bc6a927f585b12431f63440c21a10f06783c5ec2643894"),
 
-    "video_coding/nack_requester.h": ("c1b29141494448b5d5fca5f435234485e0a361b3faaf7ea95104bf5d5d00e5f0",
+    "modules/video_coding/nack_requester.h": ("c1b29141494448b5d5fca5f435234485e0a361b3faaf7ea95104bf5d5d00e5f0",
                          "77e58471652cf03a528dc9d107f1a8a9f6c72109fa362c54f3ea3c94cb491035"),
-    "video_coding/nack_requester.cc": ("b76608f35d53d9506e0f82312ca9e2d8dc32fc4e793c2fbbe1277c7294442d46",
+    "modules/video_coding/nack_requester.cc": ("b76608f35d53d9506e0f82312ca9e2d8dc32fc4e793c2fbbe1277c7294442d46",
                           "8fea84a4680d4030009b8265b5d41cceb6f9281879880676dc4f62dc63a73756"),
 }
 
@@ -185,27 +200,44 @@ def replace_source(path: Path, data: bytes) -> None:
 
 
 @contextmanager
-def receiver_experiment(src: Path):
+def native_build_lock(src: Path):
+    # GN rewrites the output graph even for tests that use unmodified sources.
+    # Keep the existing lock path shared with builders from other worktrees.
     lock = src.parent / ".peerdesk-reorder-build"
-    lock.mkdir()
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise SystemExit(f"WebRTC checkout already in use: {lock}") from None
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+@contextmanager
+def receiver_experiment(src: Path):
+    with native_build_lock(src), _stage_patches(src):
+        yield
+
+
+@contextmanager
+def _stage_patches(src: Path):
     saved = {}
     changed = {}
     installed = []
     try:
         with tempfile.TemporaryDirectory(dir=src.parent) as temp:
             base = Path(temp)
-            relative = Path("modules")
-            (base / relative).mkdir(parents=True)
             for name, (before, _) in REORDER.items():
-                path = src / relative / name
+                path = src / name
                 if path.is_symlink() or not path.is_file():
                     raise SystemExit(f"expected normal file {path}")
                 saved[path] = path.read_bytes()
                 plain = saved[path].replace(b"\r\n", b"\n")
                 if hashlib.sha256(plain).hexdigest() != before:
                     raise SystemExit(f"unreviewed WebRTC input {name}")
-                (base / relative / name).parent.mkdir(parents=True, exist_ok=True)
-                (base / relative / name).write_bytes(plain)
+                (base / name).parent.mkdir(parents=True, exist_ok=True)
+                (base / name).write_bytes(plain)
             # The temporary source and its patches must both use LF, even on a
             # CRLF checkout. Keep the original bytes for SDK identity and rollback.
             patches = [base / name for name in RECEIVER_PATCHES]
@@ -214,8 +246,8 @@ def receiver_experiment(src: Path):
             invoke(base, "git", "-c", "core.autocrlf=false", "apply", "--no-index",
                    "--unidiff-zero", "--whitespace=error", *map(str, patches))
             for name, (_, after) in REORDER.items():
-                path = src / relative / name
-                result = base / relative / name
+                path = src / name
+                result = base / name
                 if digest(result) != after:
                     raise SystemExit(f"unexpected WebRTC patch output {name}")
                 changed[path] = result.read_bytes()
@@ -239,7 +271,6 @@ def receiver_experiment(src: Path):
                     conflicts.append(path)
             except OSError:
                 conflicts.append(path)
-        lock.rmdir()
         if conflicts:
             raise SystemExit(f"concurrent change in WebRTC work tree {conflicts}")
 
@@ -259,7 +290,7 @@ def stage_native(native: Path, destination: Path) -> None:
 def overlay(src: Path, target: str) -> None:
     # A direct GN driver must never stamp a patched SDK identity on stock M159.
     for name, (_, after) in REORDER.items():
-        if digest(src / "modules" / name) != after:
+        if digest(src / name) != after:
             raise SystemExit(f"not staged for the receiver experiment {name}")
     destination = src / "peerdesk"
     if (destination.is_symlink() or invoke(src, "git", "ls-files", "peerdesk", output=True)

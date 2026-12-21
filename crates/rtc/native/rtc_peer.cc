@@ -172,6 +172,12 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       return "Enabled";
     if (viewer_ && key == "PeerDesk-ReorderFirstNack")
       return "Enabled";
+    if (!viewer_ && key == "PeerDesk-MediaSsrcSenderReport")
+      return "Enabled";
+    if (!viewer_ && key == "PeerDesk-ActiveVideoPadding")
+      return "Enabled";
+    if (viewer_ && key == "PeerDesk-VerifiedDesktopIdle")
+      return "Enabled";
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
       return "Enabled";
     return base_->Lookup(key);
@@ -422,9 +428,6 @@ class DesktopPeer final : public webrtc::PeerConnectionObserver,
     if (!factory_) return Fail("pc_factory");
 
     PC::RTCConfiguration rtc;
-    // Screen content needs no minimum padding when every pixel is unchanged.
-    // Keep the native bandwidth probes and congestion feedback enabled.
-    if (sender_) rtc.screencast_min_bitrate = 0;
     rtc.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
     rtc.bundle_policy = PC::kBundlePolicyMaxBundle;
     rtc.rtcp_mux_policy = PC::kRtcpMuxPolicyRequire;
