@@ -90,6 +90,7 @@ impl SparseMotion {
         let mut sum = 0u64;
         let mut n = 0u64;
         let mut expected = None;
+        let mut current = 0;
         for p in self
             .pictures
             .iter()
@@ -103,8 +104,15 @@ impl SparseMotion {
                 if p.source.checked_add(1) != Some(id) {
                     return false;
                 }
-            } else if !(p.source..=p.source.saturating_add(1)).contains(&source) {
-                return false;
+            } else {
+                if !(p.source..=p.source.saturating_add(1)).contains(&source)
+                    || u64::from(p.bytes) * 8 * u64::from(fps) > u64::from(bps)
+                {
+                    return false;
+                }
+                // The current source counts toward cadence even if the
+                // encoder has not yet accepted a picture for it.
+                current = source - p.source;
             }
             expected = Some(p.source);
             sum += u64::from(p.bytes);
@@ -114,7 +122,7 @@ impl SparseMotion {
         // every accepted delta had to repeat at the selected cadence, it
         // must fit at today's rate, without borrowing idle-time credit.
         n >= 2
-            && n * SECOND < u64::from(fps.min(30)) * STILL_US
+            && (n + current) * SECOND < u64::from(fps.min(30)) * STILL_US
             && sum * 8 * u64::from(fps) <= u64::from(bps) * n
     }
 }
@@ -286,6 +294,7 @@ pub struct Desktop {
     source: u64,
     generation: Option<u64>,
     seq: Option<u64>,
+    capture_gap: Option<Time>,
     previous: Option<Frame>,
     captured_at: Time,
     inputs: u32,
@@ -320,6 +329,7 @@ impl Desktop {
             source: 0,
             generation: None,
             seq: None,
+            capture_gap: None,
             previous: None,
             captured_at: Time::ZERO,
             inputs: 0,
@@ -403,6 +413,13 @@ impl Desktop {
             self.stale = idle >= self.adaptation.policy.rate_stale_after_us;
             self.captured_at = now;
             self.inputs = injected;
+            if new_capture {
+                self.capture_gap = None;
+            } else if let (Some(old), Some(new)) = (self.seq, seq) {
+                if new != old.wrapping_add(1) {
+                    self.capture_gap = Some(now);
+                }
+            }
             self.seq = seq;
             self.generation = Some(generation);
             self.previous = seq.is_none().then(|| frame.clone());
@@ -411,18 +428,27 @@ impl Desktop {
         }
         let (emitted, completed_refresh, poll_at, rate) = {
             let fb = feedback(&self.feedback);
+            // When typing stops the oldest delta expires before the quiet
+            // timer. Do not rebuild the codec for that same accepted image.
+            // An actual change must prove affordability again.
+            let same_picture = self.adaptation.keep_native
+                && self.source == fb.emitted_source
+                && !new_capture
+                && self.previous_target == Some(scale::even_size(native));
             self.adaptation.keep_native = self.motion
+                && self.capture_gap.is_none_or(|t| now.since(t) >= STILL_US)
                 && !self.stale
                 && !self.refresh_pending
                 && self.refresh_id <= fb.completed_refresh
-                && fb.sparse.fits(
-                    now,
-                    self.source,
-                    generation,
-                    scale::even_size(native),
-                    fb.rate,
-                    self.adaptation.fps,
-                );
+                && (same_picture
+                    || fb.sparse.fits(
+                        now,
+                        self.source,
+                        generation,
+                        scale::even_size(native),
+                        fb.rate,
+                        self.adaptation.fps,
+                    ));
             (fb.emitted_source, fb.completed_refresh, fb.poll_at, fb.rate)
         };
         if self.refresh_pending || new_capture {

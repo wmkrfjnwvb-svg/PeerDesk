@@ -52,3 +52,48 @@ fn revoking_sparse_evidence_preserves_the_original_downgrade_clock() {
     a.update(Time(266_667), true, 0, SIZE, None, Some(1_142_500));
     assert_eq!(a.scale, scale::START_PERMILLE);
 }
+
+#[test]
+fn current_picture_counts_for_thirty_hz_and_the_last_burst_must_fit() {
+    let mut m = SparseMotion::default();
+    for i in 1..=5 {
+        m.observe(MotionPicture {
+            at: Time(i * SECOND / 30),
+            ..delta(0, i, 100)
+        });
+    }
+    assert!(!m.fits(Time(200_000), 6, 1, SIZE, Some(1_142_500), 60));
+    m.observe(delta(200, 6, 9_500));
+    assert!(!m.fits(Time(260_000), 7, 1, SIZE, Some(1_142_500), 60));
+}
+
+#[test]
+fn poll_after_last_key_keeps_the_reference_but_a_capture_gap_revokes_it() {
+    for skip in [false, true] {
+        let (mut d, _) = Desktop::new(60, 6_000_000, ContentPolicy::OFFICE);
+        let frame = Frame::rgb(Screen::new(SIZE.0, SIZE.1, 0x123456ff));
+        let push = |d: &mut Desktop, us: u64, seq: u64| {
+            d.offer(Time(us), frame.clone(), Some(seq), 1, Some(SIZE), None, 0)
+        };
+        for i in 0..=8 {
+            let s = push(&mut d, i * 50_000, i + 1).unwrap();
+            assert_eq!(s.scale_permille, FULL_PERMILLE);
+            acknowledge(&d, &s);
+            let mut fb = feedback(&d.feedback);
+            fb.rate = Some(1_142_500);
+            if i > 0 {
+                fb.sparse.observe(delta(i * 50, i + 1, 350));
+            }
+        }
+        assert!(d.adaptation.keep_native);
+        if skip {
+            let next = push(&mut d, 450_000, 12).unwrap();
+            assert_eq!(next.scale_permille, scale::START_PERMILLE);
+        } else {
+            for i in 1..=30 {
+                let _ = push(&mut d, 400_000 + i * SECOND / 60, 9);
+                assert_eq!(d.target_size(), Some(SIZE), "poll {i}");
+            }
+        }
+    }
+}
