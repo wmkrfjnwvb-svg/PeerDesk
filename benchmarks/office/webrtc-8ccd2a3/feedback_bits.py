@@ -65,10 +65,23 @@ def inspect(folder):
                   initial_probe_missing=sum(tx[k]["probe"]!="-1" for k in known))
         result.update({side+"_"+k:v for k,v in data.items()})
     q.check(losses,"missing sender bitrate observations")
+    origin=next(int(x["world_us"]) for x in q.read(folder/"rtc.tsv")
+                if x["event"]=="trace_start")
+    windows=set()
+    for phase in range(16):
+        rows=[q.parse(line) for line in (folder/f"phase-{phase:02d}"/"timing.txt").read_text().splitlines()
+              if line.startswith("motion ") and q.parse(line).get("index")=="0"]
+        q.check(len(rows)==1,"expected a unique first motion period")
+        windows.add((int(rows[0]["start_us"]),int(rows[0]["end_us"])))
+    q.check(len(windows)==1,"motion window varies across phases")
+    start,end=windows.pop()
+    q.check(0<=start<end,"invalid motion period")
     result.update(rate_changes=len(losses),delay_reports=len(delays),
                   rate_halvings=sum(b*2<=a and a>0 for (_,a),(_,b) in zip(losses,losses[1:])),
                   peak_bwe_bps=max(x[1] for x in losses),
-                  min_scroll_bwe_update_bps=min((r for at,r in losses if 5010000<=at<7010000),default='NA'))
+                  first_motion_start_us=start, first_motion_end_us=end,
+                  first_motion_min_bwe_update_bps=min((r for at,r in losses if start<=at-origin<end),
+                                                       default='NA'))
     return result
 
 
