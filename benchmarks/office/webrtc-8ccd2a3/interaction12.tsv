@@ -1,0 +1,5 @@
+arm	profile	first_replace_phases	first_replace_p95_us	first_recognized_phases	first_recognized_p95_us	issued	visible	timely	visible_p95_us	replaced	unidentified	fresh_replacements	motion_last_seen	stable_tail_timely	stable_tails	pauses_before_change	current_before_change	digits_exact_before_change	text_exact_before_change
+K12	brief-marker	16	47918	16	47918	2560	2424	2372	52084	2393	0	2393	16	48	48	0	0	0	0
+K12	gap-marker	16	52084	16	52084	2560	2410	2378	54167	2379	0	2379	16	48	48	0	0	0	0
+K12	low-marker	16	52084	16	52084	2560	2465	2465	57292	2431	0	2431	14	48	48	0	0	0	0
+K12	brief-text	16	48959	16	48959	2880	1826	1826	48959	2247	453	1794	16	112	128	112	112	80	80
