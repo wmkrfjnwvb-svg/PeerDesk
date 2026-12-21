@@ -74,8 +74,11 @@ class FeedbackTrials final : public webrtc::FieldTrialsView {
       : base_(base.CreateCopy()), viewer_(viewer) {}
 
   std::string Lookup(absl::string_view key) const override {
-    if (key == "WebRTC-RFC8888CongestionControlFeedback")
-      return "Enabled,offer:true";
+    // Allow an initial 15 ms probe cluster to be observed before reporting
+    // a partial frame. Leave room for a second report inside a 30 Hz frame.
+    if (key == "WebRTC-RFC8888CongestionControlFeedback") {
+      return "Enabled,offer:true,max_wait_for_marker:15ms,min_send_delta:12ms";
+    }
     if (viewer_ && key == "WebRTC-Video-H26xPacketBuffer")
       return "Enabled";
     return base_->Lookup(key);
