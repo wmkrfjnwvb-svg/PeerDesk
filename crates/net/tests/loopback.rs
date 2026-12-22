@@ -971,7 +971,7 @@ impl host::ScreenSource for GpuSource {
     }
 }
 
-/// 显卡画面整条链路：被控端把编码尺寸告诉采集端（开始半分辨率、之后原尺寸），交来的显卡画面直接编
+/// 显卡画面整条链路：首幅已是原尺寸，采集端不应再被要求先缩小然后放大，交来的显卡画面直接编
 /// （这里没有硬件编码器：软件编码读回一次 NV12），控制端看到原尺寸的画面。
 #[tokio::test(flavor = "multi_thread")]
 async fn gpu_frames_are_captured_at_the_encode_size() {
@@ -1016,8 +1016,7 @@ async fn gpu_frames_are_captured_at_the_encode_size() {
     .unwrap();
     let host_report = host_task.await.unwrap().unwrap();
     let asked = targets.lock().unwrap().clone();
-    assert_eq!(asked.first(), Some(&(320, 180)), "开始半分辨率：{asked:?}");
-    assert!(asked.contains(&(640, 360)), "之后原尺寸：{asked:?}");
+    assert_eq!(asked, [(640, 360)], "首幅已是原尺寸，采集目标应保持不变");
     assert!(
         report.frames_delivered > 5,
         "送达 {}；被控端发出 {} 帧、{} 字节，结束：{}",
