@@ -111,12 +111,19 @@ pub(crate) async fn sockets_with_tail(
         let tx = tx.clone();
         let _ = tasks.spawn(async move {
             let probe = probe_packet(&nonce, peer.port());
-            let mut tick = tokio::time::interval(SOCKET_PROBE_EVERY);
+            // 先向约定地址发出第一包，再处理可能已经到达的反向探测。
+            // interval 的首拍也可能等到下一次唤醒，和收包竞争会漏发第一包。
+            if started.elapsed() < within {
+                let _ = socket.send_to(&probe, peer).await;
+            }
+            let mut tick =
+                tokio::time::interval_at(started + SOCKET_PROBE_EVERY, SOCKET_PROBE_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut buf = [0u8; 64];
             loop {
                 tokio::select! {
-                    _ = tick.tick() => {
-                        if tail.is_zero() || started.elapsed() < within {
+                    _ = tick.tick(), if started.elapsed() < within => {
+                        if started.elapsed() < within {
                             let _ = socket.send_to(&probe, peer).await;
                         }
                     }

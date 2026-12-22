@@ -3,7 +3,7 @@
 //! 测试扮演“服务器”和“另一端”：服务器按测试的需要给出打洞方式；另一端用普通 UDP 端口
 //! 收发探测包，撞上之后再把这个端口变成 QUIC 端点，和真实情况下撞上的端口一样。
 
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -397,14 +397,24 @@ async fn early_lan_does_not_start_the_fallback() {
     coordinated_start([74; 16], Scenario::FastLan).await;
 }
 
+// Linux 的 127/8 都可用作独立回环地址。控制端只能通过端口映射访问被控端。
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn negotiated_sockets_carry_the_real_session_through_both_mappings() {
+    coordinated_start([75; 16], Scenario::Mapped).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
+    #[cfg(target_os = "linux")]
+    Mapped,
     LateLan,
     FastLan,
     Public,
     LegacyHost,
 }
 
+#[allow(clippy::print_stderr)]
 async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
     use peerdesk_core::billing::PUBLIC_ACCOUNT;
     use peerdesk_core::paths::{Candidate, PathKind};
@@ -424,7 +434,14 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
         side,
         ticket,
     };
-    let ctrl_public = UdpSocket::bind(any()).await.unwrap();
+    let outside = any();
+    #[cfg(target_os = "linux")]
+    let outside = if scenario == Scenario::Mapped {
+        ([127, 0, 0, 2], 0).into()
+    } else {
+        outside
+    };
+    let ctrl_public = UdpSocket::bind(outside).await.unwrap();
     let host_public = UdpSocket::bind(any()).await.unwrap();
     let lan = UdpSocket::bind(any()).await.unwrap();
     let lan_addr = if scenario == Scenario::FastLan {
@@ -465,6 +482,32 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
     let started = std::time::Instant::now();
     let lookup = Lookup::Device(host_fp);
     let dialing = dial(&ctrl, &server, &lookup, PathPolicy::Auto);
+    #[cfg(target_os = "linux")]
+    if scenario == Scenario::Mapped {
+        use peerdesk_core::proto::Channel;
+        // 难侧为新目的地分配不同端口。原登记地址仍不可达，不能被后来的普通 ping 当成快路径。
+        let mapped = UdpSocket::bind(any()).await.unwrap();
+        let session = async {
+            let (dialed, accepted) = tokio::join!(dialing, host.accept());
+            let dialed = dialed.unwrap();
+            let accepted = accepted.unwrap().unwrap();
+            assert_eq!(dialed.route, PathKind::PeerReflexive);
+            assert_eq!(dialed.path, Path::Direct);
+            assert_eq!(dialed.link.remote_addr(), mapped.local_addr().unwrap());
+            assert_eq!(accepted.peer_fingerprint(), ctrl.fingerprint());
+            dialed.link.send(Channel::Video, b"ctrl").unwrap();
+            assert_eq!(accepted.recv().await.unwrap().1, b"ctrl");
+            accepted.send(Channel::Video, b"host").unwrap();
+            assert_eq!(dialed.link.recv().await.unwrap().1, b"host");
+        };
+        let mapping = forward_mapping(&ctrl_public, &host_public, &mapped, &nonce);
+        tokio::select! {
+            () = session => {},
+            () = mapping => panic!("映射提前结束"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("映射后的连接超时"),
+        }
+        return;
+    }
     let first_probe = async |s: &UdpSocket| {
         tokio::time::timeout(Duration::from_millis(1250), recv_probe(s, &nonce))
             .await
@@ -506,6 +549,12 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
         .await
         .unwrap();
     let dialed = dialed.unwrap();
+    eprintln!(
+        "probe_us={} direct_us={} total_us={}",
+        dialed.timing.probe.as_micros(),
+        dialed.timing.direct.as_micros(),
+        started.elapsed().as_micros()
+    );
     assert_eq!(dialed.path, Path::Direct);
     assert!(dialed.rtts.relay_us.is_some());
     if matches!(scenario, Scenario::LateLan | Scenario::FastLan) {
@@ -533,4 +582,32 @@ async fn coordinated_start(nonce: [u8; 16], scenario: Scenario) {
             .all(|at| at.is_some_and(|at| at < Duration::from_millis(700))),
         "控制端 {ctrl_at:?}、被控端 {host_at:?}"
     );
+}
+
+/// 只给双方实际发包的一个端口对建立映射，不代替被控端建连接。
+/// 先丢弃一批探测，再让下一次探测命中，之后只转发这一对的原始 UDP 数据报。
+#[cfg(target_os = "linux")]
+async fn forward_mapping(ctrl: &UdpSocket, host: &UdpSocket, mapped: &UdpSocket, nonce: &[u8; 16]) {
+    let (_, inside_host) = recv_probe(ctrl, nonce).await;
+    let _ = recv_probe(host, nonce).await;
+    let (port, inside_ctrl) = recv_probe(host, nonce).await;
+    ctrl.send_to(&probe_packet(nonce, port), inside_host)
+        .await
+        .unwrap();
+    let mut a = [0; 2048];
+    let mut b = [0; 2048];
+    loop {
+        tokio::select! {
+            Ok((n, from)) = mapped.recv_from(&mut a) => {
+                if from == inside_ctrl {
+                    ctrl.send_to(&a[..n], inside_host).await.unwrap();
+                }
+            }
+            Ok((n, from)) = ctrl.recv_from(&mut b) => {
+                if from == inside_host {
+                    mapped.send_to(&b[..n], inside_ctrl).await.unwrap();
+                }
+            }
+        }
+    }
 }

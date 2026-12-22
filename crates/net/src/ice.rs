@@ -26,7 +26,7 @@ pub const PING_EVERY: Duration = Duration::from_millis(50);
 /// 一次探测的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Race {
-    /// 选中的直连；`None` 表示到时限一条直连都没通（中继通不通都一样，中继不参与选）。
+    /// 普通探测选中的直连。未通或并行直连先成功时为空，中继不参与选。
     pub picked: Option<Measured>,
     /// 测到的所有路径（写日志、给用户看）。
     pub measured: Vec<Measured>,
@@ -90,6 +90,14 @@ impl Board {
             addr: from,
             kind: PathKind::PeerReflexive,
         }))
+    }
+
+    /// 首次从未知地址收到合法 ping 时，只向这个新候选补测一次往返。
+    /// 已有地址（包括映射到 IPv4 的 IPv6 地址）和仅中继模式不补发。
+    fn new_peer(&mut self, from: SocketAddr) -> Option<Candidate> {
+        let next = self.candidates.len();
+        self.discovered(from)?;
+        self.candidates.get(next).copied()
     }
 
     /// 收到 `from` 来的 pong，往返时间 `rtt_us`，在探测开始后 `at_us`。
@@ -214,7 +222,10 @@ where
             Decision::Pick(m) => return (finish(board, Some(m), started), None),
             Decision::GiveUp => return (finish(board, None, started), failed),
         }
+        // READY 是对方主动发来的 ping；还须收到本端发出的 ping 的回声，
+        // 确认协调通道双向可用。只收到单向通知时仍执行原来的等待。
         let overlap = ready
+            && relay_rtt_us(&board.measured).is_some()
             && started.elapsed() >= OVERLAP_AFTER
             && !board.measured.iter().any(|m| m.candidate.kind.direct());
         tokio::select! {
@@ -235,9 +246,9 @@ where
                 if heard.ping.pong {
                     let rtt = node.at_us(heard.at).saturating_sub(heard.ping.sent_us);
                     board.pong(heard.from, rtt, since(heard.at));
-                } else {
-                    // 对方从一个我们不知道的地址发来 ping：它的 NAT 换了端口，把这个地址也探测一下。
-                    let _ = board.discovered(heard.from);
+                } else if let Some(new) = board.new_peer(heard.from) {
+                    ping_all(node, nonce, seq, &[new]);
+                    seq = seq.wrapping_add(1);
                 }
             }
         }
@@ -372,6 +383,7 @@ mod tests {
         let host = node();
         let nonce = [83; 16];
         let mut sub = ctrl.subscribe(nonce);
+        let _echo = relay.subscribe(nonce);
         let relay_addr = relay.local_addr().unwrap();
         let v6 = Candidate {
             addr: host.local_addr().unwrap(),
@@ -384,7 +396,11 @@ mod tests {
             },
             v6,
         ];
-        let fallback = async { (Instant::now(), Err::<(), _>("失败")) };
+        let mut attempts = 0;
+        let fallback = async {
+            attempts += 1;
+            (Instant::now(), Err::<(), _>("失败"))
+        };
         let race = race_with(
             &ctrl,
             &mut sub,
@@ -404,7 +420,74 @@ mod tests {
             host.subscribe(nonce)
         };
         let ((race, _), _sub) = tokio::join!(race, delayed);
+        assert_eq!(attempts, 1);
         assert_eq!(race.picked.map(|m| m.candidate), Some(v6));
+    }
+
+    #[tokio::test]
+    async fn ready_without_a_relay_echo_does_not_start_early() {
+        let policy = peerdesk_core::crypto::Policy::recommended();
+        let node = || {
+            Node::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                &crate::Identity::generate().unwrap(),
+                &policy,
+            )
+            .unwrap()
+        };
+        let ctrl = node();
+        let relay = node();
+        let nonce = [89; 16];
+        let mut sub = ctrl.subscribe(nonce);
+        // 不订阅，不会回 pong。向控制端送一份单向 READY。
+        let relay_addr = relay.local_addr().unwrap();
+        ping_all(
+            &relay,
+            nonce,
+            READY,
+            &[Candidate {
+                addr: ctrl.local_addr().unwrap(),
+                kind: PathKind::Relay,
+            }],
+        );
+        let mut started = false;
+        let fallback = async {
+            started = true;
+            (Instant::now(), Ok::<(), ()>(()))
+        };
+        let (race, _) = race_with(
+            &ctrl,
+            &mut sub,
+            nonce,
+            vec![Candidate {
+                addr: relay_addr,
+                kind: PathKind::Relay,
+            }],
+            Limits::HARD,
+            true,
+            (Some(relay_addr), fallback),
+        )
+        .await;
+        assert_eq!(race.relay_rtt_us(), None);
+        assert!(!started);
+    }
+
+    #[test]
+    fn only_a_new_direct_candidate_gets_an_immediate_check() {
+        let a = c("127.0.0.1:61", PathKind::Public);
+        let b = c("127.0.0.1:62", PathKind::PeerReflexive);
+        let mut board = Board::new(vec![a], true);
+        assert_eq!(board.new_peer(a.addr), None);
+        assert_eq!(board.new_peer(b.addr), Some(b));
+        assert_eq!(
+            board.new_peer("[::ffff:127.0.0.1]:62".parse().unwrap()),
+            None
+        );
+        assert_eq!(board.candidates, vec![a, b]);
+        assert!(board.measured.is_empty());
+        let mut relay = Board::new(Vec::new(), false);
+        assert_eq!(relay.new_peer(b.addr), None);
+        assert!(relay.candidates.is_empty());
     }
 
     #[test]
