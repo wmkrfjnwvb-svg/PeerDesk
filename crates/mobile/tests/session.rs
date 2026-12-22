@@ -460,6 +460,50 @@ fn device_targets_are_parsed_with_reasons() {
 }
 
 #[test]
+fn pasted_custom_servers_keep_the_address_and_port() {
+    for (input, expected) in [
+        ("8.152.205.33:4433", "8.152.205.33:4433"),
+        ("\u{feff}8.152.205.33:4433\u{200b}", "8.152.205.33:4433"),
+        ("8。152．205.33 ： ４４３３", "8.152.205.33:4433"),
+        ("8.152.\u{200e}205.33\u{200f}", "8.152.205.33:4433"),
+        ("8.152.205.33\u{2060} : 9000", "8.152.205.33:9000"),
+        ("[2001:db8::1] ： 9000", "[2001:db8::1]:9000"),
+        ("2001:db8::1234", "[2001:db8::1234]:4433"),
+    ] {
+        let ViewTarget::Device { server, .. } = device_target(input, "123456789").unwrap() else {
+            panic!("不是按设备码");
+        };
+        assert_eq!(server.addr, expected.parse().unwrap(), "{input:?}");
+    }
+    for (input, port) in [("localhost", 4433), ("localhost:9000", 9000)] {
+        let ViewTarget::Device { server, .. } = device_target(input, "123456789").unwrap() else {
+            panic!("不是按设备码");
+        };
+        assert!(server.addr.ip().is_loopback());
+        assert_eq!(server.addr.port(), port);
+    }
+}
+
+#[test]
+fn malformed_custom_servers_fail_locally_instead_of_using_dns_or_the_default() {
+    for input in [
+        "\u{200b}",
+        ":4433",
+        "8.152.205.33:",
+        "localhost:65536",
+        "localhost:abc",
+        "8.152.205.33:4433:4433",
+        "8.152.205.999:4433",
+        "[::1",
+        "8.152.20 5.33:4433",
+    ] {
+        let err = device_target(input, "123456789").unwrap_err();
+        assert!(err.contains("请填写 IP 或域名"), "{input:?}: {err}");
+        assert_eq!(Reason::of_text(&err), Reason::ServerUnreachable);
+    }
+}
+
+#[test]
 fn events_become_one_line_of_json() {
     let cases = [
         (

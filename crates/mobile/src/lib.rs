@@ -257,24 +257,50 @@ fn resolve_server(server: &str) -> Result<Server, String> {
     if server.is_empty() {
         return Ok(OFFICIAL_SERVER);
     }
-    let with_port = if server.parse::<SocketAddr>().is_ok()
-        || server
-            .rsplit_once(':')
-            .is_some_and(|(h, p)| !h.ends_with(']') && !h.contains(':') && p.parse::<u16>().is_ok())
-    {
-        server.to_owned()
-    } else if server.starts_with('[') {
-        format!("{server}:{DEFAULT_PORT}")
-    } else if server.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-        format!("[{server}]:{DEFAULT_PORT}")
-    } else {
-        format!("{server}:{DEFAULT_PORT}")
+    // 从聊天或网页粘贴时可能夹带零宽字符，中文输入法也可能写入全角标点。
+    // 保留真正空白输入才走官方服务器的语义，错误的自建地址不能回退到官方。
+    let text: String = server
+        .chars()
+        .filter_map(|c| match c {
+            '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2060}' | '\u{feff}' => None,
+            '。' | '．' | '｡' => Some('.'),
+            '：' => Some(':'),
+            '０'..='９' => char::from_u32(u32::from(c) - u32::from('０') + u32::from('0')),
+            _ => Some(c),
+        })
+        .collect();
+    let text = text.trim();
+    let invalid = || format!("找不到服务器 {text}：请填写 IP 或域名，并检查端口号");
+    // 只有 [IPv6]:端口、IPv4:端口和域名:端口才拆分。裸 IPv6 的末段属于地址。
+    let (host, port) = match text.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') || host.trim_end().ends_with(']') => {
+            let port = port.trim();
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            (host.trim_end(), port.parse::<u16>().map_err(|_| invalid())?)
+        }
+        _ => (text, DEFAULT_PORT),
     };
-    let addr = with_port
-        .to_socket_addrs()
-        .map_err(|e| format!("找不到服务器 {server}：{e}"))?
-        .next()
-        .ok_or_else(|| format!("找不到服务器 {server}"))?;
+    let addr = if let Ok(ip) = host.parse::<IpAddr>() {
+        SocketAddr::new(ip, port)
+    } else if host.starts_with('[') {
+        format!("{host}:{port}").parse().map_err(|_| invalid())?
+    } else {
+        // 格式错误的 IP 不发给系统解析器，避免被当作域名或八进制地址。
+        if host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || !host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(invalid());
+        }
+        (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("找不到服务器 {text}：{e}"))?
+            .next()
+            .ok_or_else(|| format!("找不到服务器 {text}"))?
+    };
     Ok(Server { addr, pin: None })
 }
 

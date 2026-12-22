@@ -66,6 +66,14 @@ fn io(what: &str, path: &Path, e: &std::io::Error) -> NetError {
     NetError::Io(format!("{what} {}：{e}", path.display()))
 }
 
+// Rust 1.97 的 File::lock 在 Android 上直接返回 Unsupported。系统支持 flock，
+// 独立打开同一路径的线程和进程互斥，最后一个持锁的文件描述符关闭时自动释放。
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn android_lock(file: &std::fs::File) -> std::io::Result<()> {
+    use rustix::fs::{flock, FlockOperation};
+    rustix::io::retry_on_intr(|| flock(file, FlockOperation::LockExclusive)).map_err(Into::into)
+}
+
 impl Identity {
     /// 生成新的身份（ECDSA P-256 自签名证书）。
     pub fn generate() -> Result<Self, NetError> {
@@ -98,7 +106,11 @@ impl Identity {
             .write(true)
             .open(&lock_path)
             .map_err(|e| io("打开", &lock_path, &e))?;
-        lock.lock().map_err(|e| io("锁定", &lock_path, &e))?;
+        #[cfg(target_os = "android")]
+        let locked = android_lock(&lock);
+        #[cfg(not(target_os = "android"))]
+        let locked = lock.lock();
+        locked.map_err(|e| io("锁定", &lock_path, &e))?;
         if cert_path
             .try_exists()
             .map_err(|e| io("读取", &cert_path, &e))?
@@ -267,6 +279,24 @@ mod tests {
         assert!(Identity::load_or_create(&dir).is_err());
         assert_eq!(before, std::fs::read(dir.join(KEY_FILE)).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn android_identity_lock_excludes_other_opens_until_drop() {
+        use rustix::fs::{flock, FlockOperation};
+        let path = std::env::temp_dir().join(format!("peerdesk-id-lock-{}", std::process::id()));
+        let owner = std::fs::File::create_new(&path).unwrap();
+        let other = std::fs::File::open(&path).unwrap();
+        android_lock(&owner).unwrap();
+        assert_eq!(
+            flock(&other, FlockOperation::NonBlockingLockShared),
+            Err(rustix::io::Errno::WOULDBLOCK)
+        );
+        drop(owner);
+        flock(&other, FlockOperation::NonBlockingLockExclusive).unwrap();
+        drop(other);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

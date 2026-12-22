@@ -171,11 +171,14 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val store = if (profile == profileKey(null)) prefs else getApplication<Application>()
             .getSharedPreferences("peerdesk-profile-$profile", Context.MODE_PRIVATE)
         credentials = DeviceCredentials(store, profile)
+        // 兼容旧版的已验证目标。手填服务器可能尚未连通过，不能给它配上旧设备码和凭据。
+        val verifiedServer = store.getString(KEY_SERVER, "").orEmpty()
+        val configured = store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
         _ui.value = credentials.restore(current.copy(
             profile = profile, password = "", rememberPassword = false,
             saveFailed = false, notice = null, advancedOpen = false,
-            server = store.getString(KEY_SERVER, "").orEmpty(),
-            code = store.getString(KEY_CODE, "").orEmpty(),
+            server = configured,
+            code = if (configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
             recent = RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
         ))
     }
@@ -185,7 +188,12 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(appearance = mode) }
     }
 
-    fun setServer(v: String) = _ui.update { it.selectTarget(server = v, load = credentials::read).copy(saveFailed = false) }
+    fun setServer(v: String) {
+        // 两个输入框和“恢复官方”都在这里保存。显式保存空串，避免重启后回到旧的自建服务器。
+        val server = cleanServerInput(v)
+        credentials.prefs.edit().putString(KEY_CONFIGURED_SERVER, server.trim()).apply()
+        _ui.update { it.selectTarget(server = server, load = credentials::read).copy(saveFailed = false) }
+    }
     fun toggleAdvanced() = _ui.update { it.copy(advancedOpen = !it.advancedOpen) }
     fun openAdvanced() = _ui.update { it.copy(advancedOpen = true) }
     fun setCode(v: String) = _ui.update { it.selectTarget(code = v, load = credentials::read).copy(saveFailed = false) }
@@ -260,7 +268,8 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun rememberVerified(state: UiState) {
-        val editor = credentials.prefs.edit().putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
+        val editor = credentials.prefs.edit().putString(KEY_CONFIGURED_SERVER, state.server.trim())
+            .putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
             .putString(KEY_RECENT, RecentDevices.encode(state.recent))
         val saved = credentials.save(editor, state)
         editor.apply()
@@ -269,7 +278,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPassword(v: String) = _ui.update { it.copy(password = v) }
 
-    /** 点 Connect（或失败提示里的“重试”）：记住服务器地址，进会话页（真正连接在 SurfaceView 创建后）。
+    /** 点 Connect（或失败提示里的“重试”）：进会话页（真正连接在 SurfaceView 创建后）。
      *  服务器空着就用官方服务器；以前存过自己的服务器的用户照常用自己的。 */
     fun connect() {
         val s = _ui.value
@@ -737,7 +746,8 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     val sessionActive: Boolean get() = session != null
 
     companion object {
-        private const val KEY_SERVER = "server"
+        private const val KEY_CONFIGURED_SERVER = "configured-server"
+        private const val KEY_SERVER = "server" // 和 KEY_CODE 同属上一次通过认证的目标
         private const val KEY_MOUSE_FX = "mouse_fx"
         private const val KEY_MOUSE_FY = "mouse_fy"
         private const val KEY_MINI_FX = "mini_fx"

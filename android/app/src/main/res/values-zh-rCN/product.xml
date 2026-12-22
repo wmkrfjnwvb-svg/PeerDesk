@@ -49,5 +49,5 @@
     <string name="mobile_release_note">手动检查公开发布的安装包，安装前由系统请求确认。</string>
     <string name="mobile_server_title">连接服务器</string>
     <string name="mobile_official_reset">恢复官方服务器</string>
-    <string name="mobile_server_save_note">连接成功后保存服务器地址。账号服务始终使用 peerdesk.cn。</string>
+    <string name="mobile_server_save_note">服务器地址会自动保存。账号服务始终使用 peerdesk.cn。</string>
 </resources>

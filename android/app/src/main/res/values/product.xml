@@ -49,5 +49,5 @@
     <string name="mobile_release_note">Updates are checked only when you tap the button. Android will ask before installing.</string>
     <string name="mobile_server_title">Connection server</string>
     <string name="mobile_official_reset">Use default server</string>
-    <string name="mobile_server_save_note">The server is saved after a successful connection. Account services use peerdesk.cn.</string>
+    <string name="mobile_server_save_note">The server address is saved automatically. Account services use peerdesk.cn.</string>
 </resources>

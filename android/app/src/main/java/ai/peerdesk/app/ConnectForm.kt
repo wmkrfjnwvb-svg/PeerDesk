@@ -4,6 +4,17 @@ package ai.peerdesk.app
 internal fun canStartConnection(code: String, password: String): Boolean =
     code.length == 9 && code.all { it in '0'..'9' } && password.isNotEmpty()
 
+/** 在保存设置和选择凭据槽之前清理粘贴文本。Rust 解析端也兼容旧版已保存的原始输入。 */
+internal fun cleanServerInput(value: String): String = buildString {
+    for (c in value) when (c) {
+        '\u200b', '\u200e', '\u200f', '\u2060', '\ufeff' -> Unit
+        '。', '．', '｡' -> append('.')
+        '：' -> append(':')
+        in '０'..'９' -> append('0' + (c - '０'))
+        else -> append(c)
+    }
+}.ifBlank { value } // 只有零宽字符的错误地址仍交给核心报错，不能静默切换到官方服务器。
+
 /** 设备码只在同一个服务器上有意义。只改分隔符或首尾空格无需重输。 */
 internal fun UiState.editTarget(code: String = this.code, server: String = this.server): UiState {
     val digits = sanitizeCode(code)

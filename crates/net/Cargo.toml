@@ -45,6 +45,14 @@ igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"
 # 回收站（MIT，2025 年仍在发版：Windows/macOS/freedesktop 三平台都支持）
 trash = { version = "5", optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Android 的 std::fs::File::lock 尚未实现，使用系统的 flock。
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# 在 Linux CI 上也验证 Android 的文件锁。
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 # 测试里暂停时钟（tokio::test(start_paused)），睡眠立即推进，计时类测试不受机器快慢影响
 tokio = { version = "1", features = ["test-util"] }
