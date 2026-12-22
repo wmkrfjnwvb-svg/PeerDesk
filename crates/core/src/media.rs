@@ -777,6 +777,9 @@ impl MediaSender {
     /// frame-v1 收不到任何测量，码率停在起步值。
     pub const fn set_reports(&mut self, on: bool) {
         self.reports = on;
+        if !on {
+            self.network.clear_limits();
+        }
     }
 
     /// 只保已编码/提交身份，不是新的网络容量cache。每认证会话独占。
@@ -1336,6 +1339,12 @@ impl MediaSender {
                 .is_some_and(|o| o.feedback.queue_delay_us != 0)
         {
             return normal.min(self.rate_bps());
+        }
+        if let Some((frame, trial)) = self.network.recovery_trial(now) {
+            let trial = trial.min(self.cfg.max_bps);
+            if trial > normal && pacer.can_trial(frame, trial) {
+                return trial;
+            }
         }
         self.network
             .repair_pacing_bps(now)
@@ -2233,15 +2242,7 @@ impl MediaSender {
         // 省下的校验仍为尾片留存，不用它恢复一次突发。
         let reserved = actual.wire_bytes().saturating_add(cost.reference);
         let deferred = std::mem::take(&mut self.deferred);
-        let limit = if self.reports
-            && self.codec == Codec::H264
-            && self.cfg.fps <= 60
-            && encoded.payload.len() >= 100_000
-        {
-            self.network.frame_limit(now, frame_id)
-        } else {
-            None
-        };
+        let limit = self.frame_limit(now, frame_id, encoded.payload.len());
         self.recent.push_back(Kept {
             frame: frame_id,
             limit,
@@ -2420,9 +2421,20 @@ impl MediaSender {
         });
 
         self.touch(now);
+        let previous = self.network.recovery_trial(now);
         let update = self
             .network
             .feedback(now, input.arrivals.as_ref(), self.rtt_us);
+        if let Some((id, bps)) = self
+            .network
+            .recovery_trial(now)
+            .filter(|v| Some(*v) != previous)
+        {
+            self.event(format!(
+                "大帧试发上限 frame={id} bps={}",
+                bps.min(self.cfg.max_bps)
+            ));
+        }
         self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
@@ -2728,6 +2740,20 @@ impl MediaSender {
     fn apply_settlement(&mut self, now: Time, event: Settlement) {
         use reference::Intent;
         let intent = self.reference.assess(event);
+        self.network.end_recovery(event.id);
+        if event.result == Outcome::Delivered && self.reports {
+            if let Some(limit) = self
+                .recent
+                .iter()
+                .rev()
+                .find(|k| k.frame == event.id && now.since(k.published) <= 3_500_000)
+                .and_then(|k| k.limit)
+            {
+                if let Some(rate) = self.network.delivered_limit(now, limit) {
+                    self.event(format!("大帧延续 frame={} pacing_bps={rate}", event.id));
+                }
+            }
+        }
         if event.result != Outcome::Delivered {
             if let Some(ring) = &mut self.stage_identities {
                 ring.cancel(event.id);
@@ -3319,6 +3345,7 @@ mod tests {
     mod activity;
     mod coordinator;
     mod idle_restore;
+    mod large_frame;
     mod lifecycle;
     mod quiet_retry;
     #[cfg(feature = "network-trace")]

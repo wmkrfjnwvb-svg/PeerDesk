@@ -57,6 +57,38 @@ impl FeedbackEffect {
 }
 
 impl MediaSender {
+    pub(super) fn frame_limit(
+        &mut self,
+        now: super::Time,
+        frame: u32,
+        bytes: usize,
+    ) -> Option<crate::pacer::FrameLimit> {
+        if !self.reports || self.codec != super::Codec::H264 || self.cfg.fps > 60 {
+            return None;
+        }
+        if bytes >= 100_000 {
+            if let Some(bands) = self.network.frame_bands(now) {
+                self.event(format!(
+                    "大帧带宽区间 frame={frame} burst_50ms_bps={}..{} sustained_bps={}..{}",
+                    bands.burst.0, bands.burst.1, bands.sustained.0, bands.sustained.1
+                ));
+                return Some(bands.limit(frame));
+            }
+        }
+        if let Some(cap) = self.network.follow_bps(now) {
+            return Some(crate::pacer::FrameLimit {
+                frame,
+                head_bytes: 0,
+                head_bps: cap,
+                tail_bps: cap,
+            });
+        }
+        if bytes >= 100_000 && self.network.target_bps() <= 250_000 {
+            self.network.begin_recovery(now, frame);
+        }
+        None
+    }
+
     fn release(&mut self, packet: &Outgoing) {
         if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
             self.network.attempts.cancel(id);
@@ -99,12 +131,18 @@ impl MediaSender {
         if let Some(frame) = pacer.starting_frame() {
             let limit = self
                 .recent
-                .iter()
+                .iter_mut()
                 .rev()
                 .find(|k| k.frame == frame)
-                .filter(|k| self.reports && now.since(k.published) <= 300_000)
-                .and_then(|k| k.limit);
-            if let Some(l) = limit.filter(|_| pacer.limited_frame() != Some(frame)) {
+                .and_then(|k| {
+                    if !self.reports || now.since(k.published) > 300_000 {
+                        k.limit = None;
+                    }
+                    k.limit
+                });
+            if let Some(l) =
+                limit.filter(|l| l.head_bytes != 0 && pacer.limited_frame() != Some(frame))
+            {
                 self.event(format!(
                     "大帧分段 frame={frame} head_bytes={} head_bps={} tail_bps={}",
                     l.head_bytes, l.head_bps, l.tail_bps

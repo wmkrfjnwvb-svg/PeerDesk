@@ -26,6 +26,8 @@ struct Report {
 #[derive(Default)]
 pub(super) struct ServiceRate {
     since: Time,
+    // 只由已经送达的分段大帧启动，后续小帧不能续期。
+    follow: Option<(Time, u64)>,
     last: Option<(u32, Time)>,
     offered: VecDeque<(Time, u32)>,
     delivered: VecDeque<(Time, u32)>,
@@ -50,6 +52,23 @@ fn keep<T>(q: &mut VecDeque<T>, item: T, max: usize, expired: impl Fn(&T) -> boo
 fn median(xs: &[u64]) -> Option<u64> {
     let n = xs.len();
     Some(xs.get(n / 2)?.midpoint(*xs.get(n.saturating_sub(1) / 2)?))
+}
+
+/// 两个区间的单位都是 bit/s。突发只用于最初 50 ms，持续估计不包含桶内余额。
+pub(in crate::media) struct Bands {
+    pub burst: (u64, u64),
+    pub sustained: (u64, u64),
+}
+
+impl Bands {
+    pub(in crate::media) fn limit(&self, frame: u32) -> FrameLimit {
+        FrameLimit {
+            frame,
+            head_bytes: self.burst.0 / 160,
+            head_bps: center(self.burst.0, self.burst.1),
+            tail_bps: center(self.sustained.0, self.sustained.1),
+        }
+    }
 }
 
 impl ServiceRate {
@@ -255,7 +274,53 @@ impl ServiceRate {
         Some((peak * 63 / 100, peak * 154 / 100))
     }
 
-    pub(super) fn plan(&self, now: Time, frame: u32, point: u64) -> Option<FrameLimit> {
+    pub(super) const fn clear_follow(&mut self) {
+        self.follow = None;
+    }
+
+    pub(super) fn delivered(&mut self, now: Time, limit: FrameLimit) -> Option<u64> {
+        if limit.head_bytes == 0 {
+            return None;
+        }
+        self.follow = Some((now, limit.tail_bps));
+        self.follow_bps(now)
+    }
+
+    pub(super) fn follow_bps(&self, now: Time) -> Option<u64> {
+        let (start, rate) = self.follow?;
+        if now.since(start) > 1_000_000
+            || now.since(self.reports.back()?.at) > 300_000
+            || self.queues.back()?.1 > 100_000
+        {
+            return None;
+        }
+        // 按持续区间中心留一成余量，覆盖包头和补片，不把首段余量算给下一帧。
+        Some(rate * 9 / 10)
+    }
+
+    // 最近一轮丢包已不足以维持原来的重压判断时，必须再有独立的短期放行量、
+    // 高于持续速率的控制器目标和三个位置都接近空桶的证据。不能把安静当成恢复。
+    fn depleted(&self, now: Time, rate: u64, point: u64) -> Option<(u64, u64)> {
+        let last = self.losses.back()?.sent;
+        let prop = self.propagation(now)?;
+        let (sample_at, sample) = self.latest?;
+        if self.losses.len() < 12
+            || now.since(sample_at) > 350_000
+            || now.since(self.pressure?) > 1_000_000
+            || !(prop..=350_000).contains(&now.since(last))
+            || point < rate * 5 / 2
+            || !(rate * 4 / 5..=rate * 5 / 4).contains(&sample)
+        {
+            return None;
+        }
+        let depleted = [0, prop / 2, prop].into_iter().all(|d| {
+            let end = Time(now.micros().saturating_sub(d));
+            self.balance(last, end, rate, u64::MAX).0 <= 50_000
+        });
+        depleted.then_some((rate * 88 / 100, rate * 214 / 100))
+    }
+
+    pub(super) fn estimate(&self, now: Time, point: u64) -> Option<Bands> {
         if now.since(self.pressure?) > 3_500_000 || point == 0 {
             return None;
         }
@@ -291,12 +356,16 @@ impl ServiceRate {
         let edge = (rates.len() - 1) / 10;
         let stable =
             rates.iter().rev().nth(edge)?.saturating_mul(10) <= rates.get(edge)?.saturating_mul(14);
-        let (low, high) = self.burst(now, rate, point, stable)?;
-        Some(FrameLimit {
-            frame,
-            head_bytes: low / 160,
-            head_bps: center(low, high),
-            tail_bps: center(rate * 63 / 100, rate * 154 / 100),
+        let (low, high) = self.burst(now, rate, point, stable).or_else(|| {
+            if stable {
+                self.depleted(now, rate, point)
+            } else {
+                None
+            }
+        })?;
+        Some(Bands {
+            burst: (low, high),
+            sustained: (rate * 63 / 100, rate * 154 / 100),
         })
     }
 }
@@ -344,13 +413,13 @@ mod tests {
     fn recent_pressure_splits_a_large_frame_without_renewing_evidence() {
         let mut m = traffic(0, 2);
         let now = Time(880_000);
-        let l = m.plan(now, 9, 12_000_000).unwrap();
+        let l = m.estimate(now, 12_000_000).unwrap().limit(9);
         assert_eq!((l.frame, l.head_bytes), (9, 20_000));
         assert_eq!(l.head_bps, center(3_200_000, 7_800_000));
         assert_eq!(l.tail_bps, center(2_520_000, 6_160_000));
-        assert!(m.plan(now, 9, 0).is_none());
-        assert!(m.plan(now.plus(320_000), 9, 12_000_000).is_none());
-        assert!(m.plan(now.plus(4_000_000), 9, 12_000_000).is_none());
+        assert!(m.estimate(now, 0).is_none());
+        assert!(m.estimate(now.plus(320_000), 12_000_000).is_none());
+        assert!(m.estimate(now.plus(4_000_000), 12_000_000).is_none());
         let old = SentPacket {
             seq: 101,
             send_time: Time(101_000),
@@ -367,33 +436,76 @@ mod tests {
         m.change_path(now);
         m.report(now, &[stale]);
         assert!(m.last.is_none());
-        assert!(m.plan(now, 9, 12_000_000).is_none());
+        assert!(m.estimate(now, 12_000_000).is_none());
     }
 
     #[test]
     fn rejects_queue_overflow_sparse_loss_and_idle_credit_without_delivery() {
         for m in [traffic(40_000, 2), traffic(0, 10), traffic(0, 1)] {
-            assert!(m.plan(Time(880_000), 1, 12_000_000).is_none());
+            assert!(m.estimate(Time(880_000), 12_000_000).is_none());
         }
         let mut m = traffic(0, 2);
         m.observe(Time(880_000), 250_000);
-        assert!(m.plan(Time(880_000), 9, 12_000_000).is_none());
+        assert!(m.estimate(Time(880_000), 12_000_000).is_none());
         let mut m = traffic(0, 2);
         m.offered.clear();
-        assert!(m.plan(Time(880_000), 1, 9_000_000).is_none());
-        assert!(m.plan(Time(880_000), 1, 12_000_000).is_none());
+        assert!(m.estimate(Time(880_000), 9_000_000).is_none());
+        assert!(m.estimate(Time(880_000), 12_000_000).is_none());
     }
 
     #[test]
     fn recharged_head_requires_excess_delivery_and_consistent_locations() {
         let mut m = traffic(0, 2);
         m.delivered.extend([(Time(759_000), 1000); 30]);
-        assert!(m.plan(Time(880_000), 1, 12_000_000).is_some());
-        let l = m.plan(Time(1_018_000), 1, 12_000_000).unwrap();
+        assert!(m.estimate(Time(880_000), 12_000_000).is_some());
+        let l = m.estimate(Time(1_018_000), 12_000_000).unwrap().limit(1);
         assert!(l.head_bytes > 20_000 && l.head_bps > 6_000_000);
         m.offered.retain(|(at, _)| at.micros() <= 820_000);
-        assert!(m.plan(Time(880_000), 1, 12_000_000).is_none());
+        assert!(m.estimate(Time(880_000), 12_000_000).is_none());
         m.delivered.extend([(Time(759_000), 1000); 60]);
-        assert!(m.plan(Time(1_018_000), 1, 12_000_000).is_none());
+        assert!(m.estimate(Time(1_018_000), 12_000_000).is_none());
+    }
+    #[test]
+    fn a_recent_empty_bucket_needs_a_consistent_rate_and_controller_headroom() {
+        let now = Time(880_000);
+        let mut m = traffic(0, 2);
+        // 重压刚刚缓解，不再满足原分段条件。
+        for report in &mut m.reports {
+            report.missing = 0;
+        }
+        assert!(m.burst(now, 4_000_000, 12_000_000, true).is_none());
+        let b = m.estimate(now, 12_000_000).unwrap();
+        assert_eq!(b.sustained, (2_520_000, 6_160_000));
+        assert_eq!(b.burst, (3_520_000, 8_560_000));
+        assert!(m.estimate(now, 9_000_000).is_none());
+        m.latest = Some((Time(750_000), 2_000_000));
+        assert!(m.estimate(now, 12_000_000).is_none());
+        m.latest = Some((Time(300_000), 4_000_000));
+        assert!(m.estimate(now, 12_000_000).is_none());
+    }
+
+    #[test]
+    fn following_media_does_not_recharge_the_guard() {
+        let now = Time(880_000);
+        let mut m = traffic(0, 2);
+        let mut l = m.estimate(now, 12_000_000).unwrap().limit(8);
+        assert_eq!(m.follow_bps(now), None);
+        assert!(m.delivered(now, l).is_some());
+        assert_eq!(m.follow_bps(now), Some(l.tail_bps * 9 / 10));
+        assert_eq!(m.follow_bps(now.plus(310_000)), None);
+        let expired = now.plus(1_000_001);
+        m.reports.back_mut().unwrap().at = expired;
+        assert_eq!(m.follow_bps(expired), None);
+        let later = now.plus(2_100_000);
+        m.reports.back_mut().unwrap().at = later;
+        l.head_bytes = 0;
+        assert!(m.delivered(later, l).is_none());
+        assert_eq!(m.follow_bps(later), None);
+        l.head_bytes = 1;
+        assert!(m.delivered(later, l).is_some());
+        m.observe(later, 110_000);
+        assert!(m.follow_bps(later).is_none());
+        m.change_path(later);
+        assert!(m.follow_bps(later).is_none());
     }
 }

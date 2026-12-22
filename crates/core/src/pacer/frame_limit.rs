@@ -16,6 +16,27 @@ impl FrameLimit {
 }
 
 impl Pacer {
+    // 本批最多花一个桶。尾部不足一桶就回到正常速度，不能让下一帧或补包借用试发额度。
+    pub(crate) fn can_trial(&self, frame: u32, rate: u64) -> bool {
+        if self.limit.is_some() || !self.probes.is_empty() {
+            return false;
+        }
+        let mut need = Self::burst_bytes(rate);
+        for packet in &self.queue {
+            if packet.kind != PacketKind::Media
+                || packet.flags & crate::media::FLAG_PARITY != 0
+                || packet.fragment.is_none_or(|(id, _)| id != frame)
+            {
+                return false;
+            }
+            need = need.saturating_sub(i64::try_from(packet.body.len()).unwrap_or(i64::MAX));
+            if need <= 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn limited_frame(&self) -> Option<u32> {
         self.limit.map(|limit| limit.frame)
     }
@@ -54,5 +75,43 @@ impl Pacer {
         self.queue
             .front()
             .is_some_and(|next| applies != limit.applies(next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::Time;
+
+    #[test]
+    fn trial_requires_a_full_bucket_of_matching_originals() {
+        let mut pacer = Pacer::new(Time::ZERO);
+        let packet = || Outgoing {
+            flags: 0,
+            kind: PacketKind::Media,
+            fragment: Some((7, 0)),
+            body: vec![0; 1200],
+        };
+        let bps = 1_500_000;
+        pacer.push(vec![packet(), packet(), packet()]);
+        assert!(!pacer.can_trial(7, bps));
+        pacer.push(vec![packet()]);
+        assert!(pacer.can_trial(7, bps));
+        assert!(!pacer.can_trial(8, bps));
+        pacer.queue[2].flags = crate::media::FLAG_PARITY;
+        assert!(!pacer.can_trial(7, bps));
+        pacer.queue[2].flags = 0;
+        pacer.queue[2].kind = PacketKind::Retransmit;
+        assert!(!pacer.can_trial(7, bps));
+        pacer.queue[2].kind = PacketKind::Media;
+        pacer.push(vec![Outgoing {
+            fragment: Some((8, 0)),
+            ..packet()
+        }]);
+        assert!(pacer.can_trial(7, bps));
+        let batch = pacer.dispatch(Time::ZERO, bps);
+        assert_eq!(batch.packets.len(), 4);
+        assert!(batch.credit.after <= 0);
+        assert!(!pacer.can_trial(7, bps));
     }
 }

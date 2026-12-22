@@ -70,7 +70,10 @@ impl MediaSender {
             0
         };
         Path {
-            rate_bps: self.network.encoding_bps_at(now),
+            rate_bps: self
+                .network
+                .encoding_bps_at(now)
+                .min(self.follow_bps(now).unwrap_or(u64::MAX)),
             rtt_us: self.rtt_us,
             deadline_us: self.cfg.deadline_us,
             feedback,
@@ -79,8 +82,21 @@ impl MediaSender {
         }
     }
 
+    fn follow_bps(&self, now: Time) -> Option<u64> {
+        if self.reports {
+            self.network.follow_bps(now)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn budget_inputs(&self, now: Time) -> budget::Inputs {
-        self.path_budget(now).inputs(self)
+        let mut inputs = self.path_budget(now).inputs(self);
+        if let Some(rate) = self.follow_bps(now) {
+            // 在途按持续放行量留余量，编码仍允许靠近其上沿，减少细节损失。
+            inputs.link_bps = self.network.encoding_bps_at(now).min(rate * 17 / 10);
+        }
+        inputs
     }
 
     /// 只有本次会话最后提交的同一幅画面能报告解码压力。没有显示时钟时不能外推实显。

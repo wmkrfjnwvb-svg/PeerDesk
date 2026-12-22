@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 pub(super) mod attempts;
 #[cfg(feature = "network-trace")]
 mod receipts;
+mod recovery;
 mod service_rate;
 
 use crate::adaptive::Profile;
@@ -106,6 +107,7 @@ impl Arrivals {
 
 pub(super) struct Network {
     service: service_rate::ServiceRate,
+    recovery: Option<recovery::Recovery>,
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
@@ -142,6 +144,7 @@ impl Network {
             estimator,
             link: LinkState::default(),
             service: service_rate::ServiceRate::default(),
+            recovery: None,
             history: SendHistory::new(),
             attempts: attempts::Attempts::default(),
             delivery: None,
@@ -237,6 +240,13 @@ impl Network {
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
+            if self
+                .recovery
+                .as_mut()
+                .is_some_and(|r| !r.report(now, &packets))
+            {
+                self.recovery = None;
+            }
             self.service.report(now, &packets);
             self.estimator.on_report(now, &packets, rtt_us);
             self.effects()
@@ -327,8 +337,39 @@ impl Network {
         self.estimator.repair_pacing_bps(now)
     }
 
-    pub(super) fn frame_limit(&self, now: Time, frame: u32) -> Option<crate::pacer::FrameLimit> {
-        self.service.plan(now, frame, self.target_bps())
+    pub(super) fn begin_recovery(&mut self, now: Time, frame: u32) {
+        self.recovery = Some(recovery::Recovery::new(now, frame));
+    }
+
+    pub(super) fn recovery_trial(&self, now: Time) -> Option<(u32, u64)> {
+        self.recovery.as_ref()?.trial(now)
+    }
+
+    pub(super) fn delivered_limit(
+        &mut self,
+        now: Time,
+        limit: crate::pacer::FrameLimit,
+    ) -> Option<u64> {
+        self.service.delivered(now, limit)
+    }
+
+    pub(super) fn follow_bps(&self, now: Time) -> Option<u64> {
+        self.service.follow_bps(now)
+    }
+
+    pub(super) fn frame_bands(&self, now: Time) -> Option<service_rate::Bands> {
+        self.service.estimate(now, self.target_bps())
+    }
+
+    pub(super) const fn clear_limits(&mut self) {
+        self.service.clear_follow();
+        self.recovery = None;
+    }
+
+    pub(super) fn end_recovery(&mut self, frame: u32) {
+        if self.recovery.as_ref().is_some_and(|r| r.frame == frame) {
+            self.recovery = None;
+        }
     }
 
     pub fn rates(&self) -> Rates {
@@ -379,6 +420,7 @@ impl Network {
 
     pub fn path_changed(&mut self, now: Time) {
         self.service.change_path(now);
+        self.recovery = None;
         self.attempts.change_path(now);
         self.advancing = false;
         self.estimator.reset_delivery_proof(now);
