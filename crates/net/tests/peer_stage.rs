@@ -1,4 +1,4 @@
-//! 真实 QUIC/H264 的接收阶段反馈。40ms 是显式线程压力，不是设备性能声明。
+//! 真实 QUIC/H264 的接收阶段反馈。21/40ms 是显式线程压力，不是设备性能声明。
 #![cfg(all(feature = "media", feature = "soft"))]
 
 use peerdesk_core::{
@@ -25,6 +25,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Source {
     ticks: u32,
+    began: Option<Instant>,
     burst: u32,
 }
 impl ScreenSource for Source {
@@ -39,6 +40,15 @@ impl ScreenSource for Source {
             } else {
                 0x000d_0703
             };
+            // 限帧重查可能增加取图次数，滚动必须按墙钟而非调用次数推进。
+            if self.burst > 12 {
+                let us = self
+                    .began
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    .as_micros();
+                self.ticks = u32::try_from(us / 16_667).unwrap_or(u32::MAX);
+            }
             s.fill(20, 40, 50, 50, self.ticks.min(self.burst) * step);
             self.ticks = self.ticks.saturating_add(1);
         }
@@ -80,7 +90,7 @@ impl VideoDecoder for ActualDecoder {
         d: &[u8],
     ) -> Result<Option<Picture>, peerdesk_core::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(if self.mode == 4 { 21 } else { 40 }));
         let picture = self.inner.decode_picture(h, d)?;
         if picture.is_some() {
             self.pictures.fetch_add(1, Ordering::SeqCst);
@@ -155,7 +165,9 @@ async fn with_proof_support(
     let c1 = Arc::clone(&calls);
     let p1 = Arc::clone(&pictures);
     let l1 = Arc::clone(&last);
-    let overload = mode == 3;
+    let overload = matches!(mode, 3 | 4);
+    let visit_id = peerdesk_net::recorder::new_visit_id()?;
+    let path = std::env::temp_dir().join(format!("peer-stage-{:x}", u128::from_le_bytes(visit_id)));
     let mut options = HostOptions::new(
         config(&hid, &policy, advertised(host_new)),
         if overload { 60 } else { 30 },
@@ -168,16 +180,24 @@ async fn with_proof_support(
         options,
         Box::new(Source {
             ticks: 0,
+            began: None,
             burst: match mode {
                 0 => 12,
                 3 => 60,
+                4 => 150,
                 _ => 0,
             },
         }),
         Box::new(Input),
     ));
     let (_input_tx, input_rx) = tokio::sync::mpsc::channel(8);
-    let duration = Duration::from_millis(if overload { 3500 } else { 1800 });
+    let duration = Duration::from_millis(if mode == 4 {
+        4400
+    } else if overload {
+        3500
+    } else {
+        1800
+    });
     let options = ControllerOptions {
         session: config(&cid, &policy, advertised(viewer_new)),
         deadline_us: 250_000,
@@ -190,7 +210,16 @@ async fn with_proof_support(
         on_quality: None,
         on_link: None,
         view: None,
-        record: None,
+        record: overload.then(|| peerdesk_net::recorder::ViewRecordSetup {
+            setup: peerdesk_net::recorder::RecordSetup {
+                dir: path.clone(),
+                retention: peerdesk_net::recorder::Retention::default(),
+                program_version: None,
+                commit: None,
+            },
+            visit_id,
+            previous: None,
+        }),
         decoder: Some(DecoderFactory(Arc::new(move || {
             Ok(Box::new(ActualDecoder {
                 inner: peerdesk_media::H264Decoder::new()?,
@@ -226,6 +255,56 @@ async fn with_proof_support(
             idle >= Duration::from_millis(200),
             "前置：实际原生工作之后必须有无新帧的静止区间"
         );
+    }
+    if overload {
+        let mut timing = Vec::new();
+        for _ in 0..100 {
+            if let Some(p) = std::fs::read_dir(&path)?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|e| e == "pdsr"))
+            {
+                let log = peerdesk_core::record::Recording::parse(&std::fs::read(&p)?)?;
+                for (_, frame) in log.view_frames() {
+                    assert!(frame.assembly_us.is_some() && frame.handoff_us.is_some());
+                    timing.push(frame.decode_queue_us.ok_or("缺解码排队时长")?);
+                }
+                std::fs::remove_file(p)?;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_dir(&path);
+        timing.sort_unstable();
+        assert!(timing.len() >= 12);
+        let p95 = *timing
+            .get((timing.len() - 1) * 95 / 100)
+            .ok_or("缺少排队分位数")?;
+        let peak = timing.last().ok_or("缺少排队峰值")?;
+        let (frames, delivered) = (hr.frames_sent, cr.frames_delivered);
+        let feedback_bytes = cr.stage_added_wire_bytes;
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!(
+                "mode={mode} stage={stage_enabled} frames={frames} delivered={delivered} \
+                 peak_us={peak} queue_p95_us={p95} feedback_bytes={feedback_bytes}"
+            );
+        }
+        assert_eq!(cr.bad_frames, 0);
+        if stage_enabled {
+            assert_eq!(
+                cr.frames_delivered,
+                u64::from(hr.frames_sent),
+                "排队限帧应保留已编码的参考链"
+            );
+            let ceiling = if mode == 4 { 160_000 } else { 350_000 };
+            assert!(p95 < ceiling, "排队 P95 过高，实测 {p95} 微秒");
+        } else if mode == 3 {
+            assert!(
+                cr.frames_delivered < u64::from(hr.frames_sent),
+                "旧端应继续触发溢出保护"
+            );
+        }
     }
     if !stage_enabled {
         assert!(hr.peer_stage.is_none());
@@ -269,13 +348,10 @@ async fn with_proof_support(
     }
     assert!(queue.get().is_some() && service.get().is_some());
     if mode != 2 {
-        assert!(service.get().is_some_and(|v| v >= 40_000));
+        let floor = if mode == 4 { 21_000 } else { 40_000 };
+        assert!(service.get().is_some_and(|v| v >= floor));
     }
     if overload {
-        assert!(
-            cr.frames_delivered < u64::from(hr.frames_sent),
-            "慢解码应触发队列保护"
-        );
         assert_eq!(cr.bad_frames, 0);
         assert_eq!(identity.frame, hr.frames_sent, "停手后必须追上最后一帧");
         assert!(cr.screen.is_some());
@@ -315,7 +391,15 @@ async fn with_proof_support(
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_decoder_catches_up_after_scrolling_stops() -> TestResult {
+    actual_session(3, false).await?;
     actual_session(3, true).await
+}
+
+// 接近 60 fps 发送、约 21 ms 解码的办公会话。单独运行避免和过载实验互相干扰。
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_feedback_with_21ms_decoder() -> TestResult {
+    actual_session(4, false).await?;
+    actual_session(4, true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

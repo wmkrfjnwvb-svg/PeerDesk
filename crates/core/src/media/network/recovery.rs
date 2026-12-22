@@ -21,6 +21,7 @@ pub(super) struct Recovery {
     after: Time,
     confirmed: Option<Time>,
     min_transit: Option<i128>,
+    limit: u64,
     trial_bps: u64,
     window: Window,
 }
@@ -32,9 +33,18 @@ impl Recovery {
             after: now,
             confirmed: None,
             min_transit: None,
+            limit: MAX_TRIAL_BPS,
             trial_bps: 0,
             window: Window::default(),
         }
+    }
+
+    pub(super) fn cap(&mut self, rate: u64) {
+        self.limit = MAX_TRIAL_BPS.min(rate);
+    }
+
+    pub(super) fn confirmed(&self) -> bool {
+        self.confirmed.is_some()
     }
 
     fn fresh(&self, now: Time, at: Time) -> bool {
@@ -100,7 +110,7 @@ impl Recovery {
             }
             let feedback_cap = TRIAL_BYTES * 8_000_000 / now.since(s).max(1);
             self.trial_bps = (lower.saturating_mul(3) / 2)
-                .min(MAX_TRIAL_BPS)
+                .min(self.limit)
                 .min(feedback_cap);
             self.confirmed = Some(now);
             self.after = now;

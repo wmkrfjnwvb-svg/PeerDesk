@@ -226,6 +226,11 @@ struct StatsWindow {
     expired: u64,
     recovered: u64,
     bad: u32,
+    /// 成功出图的入队等待和解码返回后的交接等待，均使用控制端时钟。
+    decode_queue: crate::diag::Stat,
+    handoff: crate::diag::Stat,
+    /// 重组结果超过可用解码槽位的次数，不能由上屏记录反推。
+    decode_overflows: u32,
     /// 这一秒的解码耗时（平均 / 最大）。
     decode: crate::diag::Stat,
     /// 这一秒交给界面显示的耗时（转成界面的图片格式等，平均 / 最大）。
@@ -663,6 +668,12 @@ pub async fn run(
                     window.decode.add(took);
                     media.decode_succeeded();
                     let now = link.now();
+                    if let peerdesk_core::stage_feedback::Record::ReceiveDone { queue, .. } = stage {
+                        if let Some(us) = queue.get() {
+                            window.decode_queue.add(u64::from(us));
+                        }
+                    }
+                    window.handoff.add(now.since(completed));
                     if frame_log.enabled() {
                         let unix = crate::framelog::unix_us();
                         frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
@@ -673,7 +684,7 @@ pub async fn run(
                     let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
                     // 旧版 PDSR 的 Shown 记录解码交回（含预览），保持历史对照口径。
                     if let Some(j) = &journal {
-                        j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us, now.since(first_packet)));
+                        j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us, now.since(first_packet)), stage, completed);
                     }
                     if !ready {
                         continue;
@@ -707,7 +718,7 @@ pub async fn run(
                     }
                     if let Some(j) = &journal {
                         let now = link.now();
-                        j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)));
+                        j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)), stage, completed);
                     }
                 }
                 Some((frame_id, _, Err(_), took, first_packet, stage, completed)) => {
@@ -717,7 +728,7 @@ pub async fn run(
                     media.decode_failed();
                     if let Some(j) = &journal {
                         let now = link.now();
-                        j.frame(now, view_frame(frame_id, ViewResult::DecodeFailed, took, 0, now.since(first_packet)));
+                        j.frame(now, view_frame(frame_id, ViewResult::DecodeFailed, took, 0, now.since(first_packet)), stage, completed);
                     }
                 }
                 None => {
@@ -816,6 +827,9 @@ pub async fn run(
                             now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
                         ) {
                             Ok((jobs, overflow)) => {
+                                if overflow {
+                                    window.decode_overflows = window.decode_overflows.saturating_add(1);
+                                }
                                 if decode_jobs.submit(jobs, overflow).is_err() {
                                     failed = true;
                                     break "解码线程结束".to_owned();
@@ -913,7 +927,8 @@ pub async fn run(
                 let assembled = stats.assembled.saturating_sub(window.assembled);
                 crate::note!(info, target: "peerdesk::stats",
                     "接收端 收齐 {} 帧，收齐用时 平均 {} ms、最长 {} ms；发出重传请求 {} 片；重复分片 {}，过期分片 {}；\
-                     等关键帧跳过 {} 帧；解码 {} ms（{} 次）；交给界面显示 {} ms",
+                     等关键帧跳过 {} 帧；解码 {} ms（{} 次）；交给界面显示 {} ms；\
+                     解码排队 {} ms、交回等待 {} ms（平均/最长），队列溢出 {} 次",
                     assembled,
                     crate::diag::tenth_ms(stats.assembly_us_sum.saturating_sub(window.assembly_us).checked_div(u64::from(assembled)).unwrap_or(0)),
                     crate::diag::tenth_ms(media.take_assembly_max()),
@@ -924,6 +939,9 @@ pub async fn run(
                     window.decode.ms(),
                     window.decode.count(),
                     window.present.ms(),
+                    window.decode_queue.ms(),
+                    window.handoff.ms(),
+                    window.decode_overflows,
                 );
                 let quic = link.quic_stats();
                 crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));

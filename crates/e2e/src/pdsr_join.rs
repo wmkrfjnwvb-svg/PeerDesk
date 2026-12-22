@@ -165,6 +165,16 @@ pub struct FrameRow {
     pub first_packet_us: Option<i64>,
     /// 解码完成（交回会话循环）的时间。
     pub decoded_us: Option<i64>,
+    /// 收到首片至组装完成的本地时长。
+    pub assembly_us: Option<u64>,
+    /// 控制端实测解码排队时长。老记录不做反推。
+    pub decode_queue_us: Option<u64>,
+    /// 解码器处理本帧的时长。
+    pub decode_us: Option<u64>,
+    /// 解码完成至会话循环收到结果的时长。
+    pub handoff_us: Option<u64>,
+    /// 交给显示端用时，不包含显示器扫描。
+    pub present_us: Option<u64>,
     /// 交给界面显示完成的时间（解码完成加 `present` 用的时间）；没显示出来为 `None`。
     pub shown_us: Option<i64>,
     /// 控制端的结局。
@@ -217,6 +227,11 @@ pub fn join(host: &Recording, ctrl: Option<&Recording>, offset_us: i64) -> Vec<F
                 last_arrival_us: None,
                 first_packet_us: None,
                 decoded_us: None,
+                assembly_us: None,
+                decode_queue_us: None,
+                decode_us: None,
+                handoff_us: None,
+                present_us: None,
                 shown_us: None,
                 result: None,
                 verdict: None,
@@ -253,6 +268,11 @@ pub fn join(host: &Recording, ctrl: Option<&Recording>, offset_us: i64) -> Vec<F
             let to_host = |t: i64| t.saturating_sub(offset_us);
             row.result = Some(v.result);
             row.decoded_us = Some(to_host(signed(at)));
+            row.assembly_us = v.assembly_us;
+            row.decode_queue_us = v.decode_queue_us;
+            row.decode_us = Some(v.decode_us);
+            row.handoff_us = v.handoff_us;
+            row.present_us = (v.result == ViewResult::Shown).then_some(v.present_us);
             row.first_packet_us = v.first_packet_ago_us.map(|ago| to_host(host_time(at, ago)));
             row.shown_us = (v.result == ViewResult::Shown)
                 .then(|| to_host(signed(at.saturating_add(v.present_us))));
@@ -593,6 +613,9 @@ mod tests {
             decode_us: 4_000,
             present_us: present,
             first_packet_ago_us: Some(first_ago),
+            assembly_us: Some(1200),
+            decode_queue_us: Some(7000),
+            handoff_us: Some(123),
         })
     }
 
@@ -761,6 +784,10 @@ mod tests {
             "{arrival} {truth}"
         );
         assert_eq!(r.last_arrival_us.unwrap() - arrival, 5_000);
+        assert_eq!(
+            (r.assembly_us, r.decode_queue_us, r.handoff_us),
+            (Some(1200), Some(7000), Some(123))
+        );
         // 控制端：第一个分片到达、解码、显示三个时间依次不早于前一个
         let (p, d, s) = (
             r.first_packet_us.unwrap(),

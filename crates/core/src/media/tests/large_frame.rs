@@ -84,8 +84,8 @@ fn a_slow_large_frame_can_recheck_delivery_before_its_last_packet() {
 }
 
 #[test]
-fn a_true_bottleneck_or_small_frame_keeps_the_original_pace() {
-    for (size, rate) in [(189_611, 130_000), (80_000, 15_000_000)] {
+fn a_small_frame_keeps_the_original_pace() {
+    for (size, rate) in [(80_000, 130_000), (80_000, 15_000_000)] {
         let old = transfer(size, false, |_| rate);
         let new = transfer(size, true, |_| rate);
         println!("unchanged {size} {rate} {old:?} {new:?}");
@@ -111,4 +111,54 @@ fn a_second_slowdown_stops_the_trial_within_the_same_frame() {
     assert!(limited.2 > 600_000 && limited.2 <= 900_000);
     assert!(limited.0 > 3_000_000 && limited.0 < old.0);
     assert!(limited.3 < 200_000);
+}
+
+#[test]
+fn low_rate_transition_matrix() {
+    for (start, end, transition) in [
+        (80_000, 80_000, 0),
+        (100_000, 100_000, 0),
+        (130_000, 130_000, 0),
+        (160_000, 160_000, 0),
+        (200_000, 200_000, 0),
+        (300_000, 300_000, 0),
+        (800_000, 800_000, 0),
+        (15_000_000, 15_000_000, 0),
+        (130_000, 15_000_000, 1_000_000),
+        (130_000, 15_000_000, 3_000_000),
+        (130_000, 15_000_000, 5_000_000),
+        (300_000, 15_000_000, 1_000_000),
+        (130_000, 300_000, 1_000_000),
+        (130_000, 300_000, 3_000_000),
+        (130_000, 300_000, 5_000_000),
+        (130_000, 200_000, 1_000_000),
+        (130_000, 250_000, 1_000_000),
+        (130_000, 500_000, 1_000_000),
+        (130_000, 800_000, 1_000_000),
+        (130_000, 1_000_000, 1_000_000),
+        (15_000_000, 300_000, 1_000_000),
+        (15_000_000, 130_000, 800_000),
+        (15_000_000, 100_000, 1_100_000),
+    ] {
+        let link = |t| if t < transition { start } else { end };
+        let old = transfer(189_611, false, link);
+        let new = transfer(189_611, true, link);
+        println!(
+            "case,{start},{end},{transition},{},{},{},{},{},{},{},{}",
+            old.0, old.1, old.2, old.3, new.0, new.1, new.2, new.3
+        );
+        assert!(new.2 <= 900_000);
+        if start == end && start <= 160_000 {
+            // 比较到达时刻，不能靠提前把整帧塞进瓶颈队列来降低交网耗时。
+            assert!(new.1 <= old.1 + 10_000);
+            assert!(new.3 * 2 < old.3 && new.2 <= old.2);
+        } else if start == end && start < 1_000_000 {
+            assert_eq!(new, old);
+        } else if start == 130_000 && end > start {
+            assert!(new.1 < old.1 && new.3 < old.3);
+            assert!(new.2 <= end);
+        } else if start == 15_000_000 && end <= 130_000 {
+            assert!(new.3 < old.3 && new.1 < old.1);
+        }
+    }
 }

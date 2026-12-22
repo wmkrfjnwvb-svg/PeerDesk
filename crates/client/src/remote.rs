@@ -74,6 +74,7 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::H264_SAME_SOURCE)
             .with(Caps::FEC_RS)
             .with(Caps::HOST_STATS)
+            .with(Caps::STAGE_TIMING)
             .with(Caps::FILE_BROWSE)
             .with(Caps::FILE_CONFLICT)
             .with(Caps::FILE_OPS)
@@ -1034,6 +1035,7 @@ mod tests {
         assert!(config.caps.has(Caps::FILE_OPS));
         assert!(config.caps.has(Caps::FILE_DIRS));
         assert!(config.caps.has(Caps::POWER));
+        assert!(config.caps.has(Caps::STAGE_TIMING));
         assert!(config.caps.h264_proof().is_some());
     }
 

@@ -384,3 +384,58 @@ fn last_decode_reports_only_explicit_outcomes_and_keeps_missing_time_unknown() -
     }
     Ok(())
 }
+
+#[test]
+fn real_pending_frames_use_only_fresh_distinct_decoder_reports() {
+    let mut tx = MediaSender::detached(SenderConfig { fps: 60, ..cfg() }, Codec::H264);
+    tx.enable_stage_timing();
+    tx.set_reports(true);
+    let mut latest = Latest::default();
+    let mut records = Vec::new();
+    for frame in 1..=7u32 {
+        let at = Time(u64::from(frame) * 17_000);
+        let identity = Identity {
+            frame,
+            reference: 1,
+            header: FrameHeader {
+                codec: Codec::H264,
+                width: 1280,
+                height: 720,
+                key: frame == 1,
+            },
+        };
+        let ring = tx.stage_identities.as_mut().unwrap();
+        ring.register(identity);
+        ring.submitted(frame, at);
+        records.push(envelope(
+            None,
+            Record::receive_done(
+                identity,
+                DecodeResult::Picture,
+                Some(500),
+                Some(36_000),
+                Some(21_000),
+            ),
+        ));
+    }
+    tx.last_frame = 7;
+    tx.sent_start = Some(Time(119_000));
+    let rate = tx.rate_bps();
+    for t in [120_000, 122_000] {
+        tx.on_control_feedback(Time(t), stage::CONTROL_FLAG, &records[0], &mut latest)
+            .unwrap();
+        assert!(tx.decode_retry_at(Time(t)).is_none());
+    }
+    tx.on_control_feedback(Time(136_000), stage::CONTROL_FLAG, &records[1], &mut latest)
+        .unwrap();
+    assert!(
+        tx.decoder_work(Time(136_000)).is_none(),
+        "旧帧不能替最新帧作预算证明"
+    );
+    assert!(!tx.due(Time(136_000)));
+    let retry = tx.decode_retry_at(Time(136_000)).unwrap();
+    assert!(retry <= Time(169_000) && tx.due(retry));
+    assert_eq!(tx.rate_bps(), rate);
+    tx.delivery_path_changed(Time(137_000));
+    assert!(tx.due(Time(137_000)));
+}

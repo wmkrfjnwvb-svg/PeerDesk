@@ -5,6 +5,7 @@ use crate::trace::network::{self as diag, Key as TraceKey};
 use std::num::NonZeroU32;
 
 pub(super) mod attempts;
+mod drain;
 #[cfg(feature = "network-trace")]
 mod receipts;
 mod recovery;
@@ -107,7 +108,7 @@ impl Arrivals {
 
 pub(super) struct Network {
     service: service_rate::ServiceRate,
-    recovery: Option<recovery::Recovery>,
+    recovery: Option<drain::FramePace>,
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
@@ -338,7 +339,11 @@ impl Network {
     }
 
     pub(super) fn begin_recovery(&mut self, now: Time, frame: u32) {
-        self.recovery = Some(recovery::Recovery::new(now, frame));
+        self.recovery = Some(drain::FramePace::new(now, frame));
+    }
+
+    pub(super) fn recovery_drain(&self, now: Time) -> Option<(u32, u64)> {
+        self.recovery.as_ref()?.drain(now)
     }
 
     pub(super) fn recovery_trial(&self, now: Time) -> Option<(u32, u64)> {

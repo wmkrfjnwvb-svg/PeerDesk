@@ -224,12 +224,12 @@ fn write_csv(path: &str, rows: &[FrameRow]) -> std::io::Result<()> {
         f,
         "frame_id,captured_us,class,budget_bytes,bytes,qp,rate_bps,link_bps,encode_us,encoded_us,\
          first_send_us,last_send_us,first_arrival_us,last_arrival_us,first_packet_us,decoded_us,shown_us,\
-         result,verdict,capacity_after_bps,wait_us"
+         result,verdict,capacity_after_bps,wait_us,assembly_us,decode_queue_us,decode_us,handoff_us,present_us"
     )?;
     for r in rows {
         writeln!(
             f,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.frame_id,
             opt(r.captured_us),
             class_name(r.class),
@@ -251,6 +251,11 @@ fn write_csv(path: &str, rows: &[FrameRow]) -> std::io::Result<()> {
             r.verdict.map_or("", |v| v.name()),
             opt(r.capacity_after_bps),
             opt(r.wait_us()),
+            opt(r.assembly_us),
+            opt(r.decode_queue_us),
+            opt(r.decode_us),
+            opt(r.handoff_us),
+            opt(r.present_us),
         )?;
     }
     f.flush()

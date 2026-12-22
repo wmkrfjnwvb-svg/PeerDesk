@@ -1,7 +1,6 @@
 //! 控制端会话循环里的记录点（M1 的 R4，设计 2.2 节）：只做不用改核心库、直接取得到的那部分——
 //! 每一帧的解码和交给界面、每秒的传输和输入、操作到画面的延迟、元数据（含会话号、访问号、上一份）。
-//! 第一个分片的到达时间有了（`DecodeJob::first_seen`）；收齐时间、纠错和重传次数、等关键帧跳过要改核心库（R5），
-//! 画到屏幕要界面线程配合（R6）。
+//! 逐帧记录首包、组装、解码排队、工作耗时和交回等待。界面实际显示时刻仍须由渲染线程记录。
 //!
 //! 时间是从会话开始（握手完成、循环开始）算起的微秒。文件头里另记一项 `clock_base_us`：会话开始那一刻在链路时钟
 //! （`Link::now`）里是多少微秒。被控端的测量记录里的到达时间是这个链路时钟的原值，减去它就是控制端的记录时间。
@@ -80,7 +79,21 @@ impl ViewJournal {
     }
 
     /// 解码线程交回一帧。
-    pub(crate) fn frame(&self, now: Time, frame: ViewFrame) {
+    pub(crate) fn frame(
+        &self,
+        now: Time,
+        mut frame: ViewFrame,
+        stage: peerdesk_core::stage_feedback::Record,
+        completed: Time,
+    ) {
+        if let peerdesk_core::stage_feedback::Record::ReceiveDone {
+            assembly, queue, ..
+        } = stage
+        {
+            frame.assembly_us = assembly.get().map(u64::from);
+            frame.decode_queue_us = queue.get().map(u64::from);
+        }
+        frame.handoff_us = Some(now.since(completed));
         self.rec.record(self.at(now), Record::ViewFrame(frame));
     }
 
@@ -146,6 +159,9 @@ pub(crate) const fn view_frame(
         decode_us,
         present_us,
         first_packet_ago_us: Some(first_packet_ago_us),
+        assembly_us: None,
+        decode_queue_us: None,
+        handoff_us: None,
     }
 }
 
@@ -166,7 +182,10 @@ mod tests {
                 result: ViewResult::NoPicture,
                 decode_us: 7,
                 present_us: 0,
-                first_packet_ago_us: Some(21_000)
+                first_packet_ago_us: Some(21_000),
+                assembly_us: None,
+                decode_queue_us: None,
+                handoff_us: None,
             }
         );
     }

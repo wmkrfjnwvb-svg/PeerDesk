@@ -942,7 +942,7 @@ impl ViewResult {
 }
 
 /// 控制端帧记录：解码线程交回一帧。时间是交回的时刻。
-/// 收齐的时间、纠错和重传次数要改核心库才取得到（R5），这里没有；第一个分片的到达时间有（见 `first_packet_ago_us`）。
+/// 阶段耗时取自控制端同一任务。旧记录不含各段时长，不能用首包到完成代替排队。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewFrame {
     /// 帧号。
@@ -956,6 +956,12 @@ pub struct ViewFrame {
     /// 这一帧第一个分片到达的时间在记录时间之前多少微秒（后加的尾部字段，读老文件时为 `None`）：
     /// 记录时间减它是到达时刻，用来把“网络、解码、显示”分开。
     pub first_packet_ago_us: Option<u64>,
+    /// 首片到组装完成的微秒数。
+    pub assembly_us: Option<u64>,
+    /// 入解码队列到工作线程取出的微秒数。
+    pub decode_queue_us: Option<u64>,
+    /// 解码调用返回到会话循环处理结果的微秒数。
+    pub handoff_us: Option<u64>,
 }
 
 /// 操作到画面的延迟：这一秒里各次操作的统计。没有操作的秒不写。
@@ -1415,6 +1421,9 @@ impl Record {
                 put_varint(out, v.decode_us);
                 put_varint(out, v.present_us);
                 put_opt(out, v.first_packet_ago_us);
+                put_opt(out, v.assembly_us);
+                put_opt(out, v.decode_queue_us);
+                put_opt(out, v.handoff_us);
             }
             Self::Reaction(r) => {
                 put_varint(out, u64::from(r.count));
@@ -1568,6 +1577,9 @@ impl Record {
                 decode_us: cur.varint()?,
                 present_us: cur.varint()?,
                 first_packet_ago_us: cur.tail_opt()?,
+                assembly_us: cur.tail_opt()?,
+                decode_queue_us: cur.tail_opt()?,
+                handoff_us: cur.tail_opt()?,
             }),
             Kind::Reaction => Self::Reaction(Reaction {
                 count: cur.u32()?,
@@ -2387,6 +2399,9 @@ mod tests {
                     decode_us: 12_000,
                     present_us: 800,
                     first_packet_ago_us: Some(15_500),
+                    assembly_us: Some(1_200),
+                    decode_queue_us: Some(2_000),
+                    handoff_us: Some(250),
                 }),
             ),
             (
@@ -2397,6 +2412,9 @@ mod tests {
                     decode_us: 0,
                     present_us: 0,
                     first_packet_ago_us: None,
+                    assembly_us: None,
+                    decode_queue_us: None,
+                    handoff_us: None,
                 }),
             ),
             (
@@ -2764,9 +2782,13 @@ mod tests {
             decode_us: 9,
             present_us: 8,
             first_packet_ago_us: Some(70),
+            assembly_us: None,
+            decode_queue_us: None,
+            handoff_us: None,
         };
         Record::ViewFrame(shown).put(&mut st, &mut view);
-        view.truncate(view.len() - 1);
+        // 去掉三个阶段的 None 和首包时间，模拟最早的 ViewFrame。
+        view.truncate(view.len() - 4);
         let mut file = encode_header(&meta());
         file.extend_from_slice(&raw_block(
             0,
@@ -2781,6 +2803,10 @@ mod tests {
         );
         assert_eq!(f.sent_bytes(), Some(38_123));
         let (_, v) = rec.view_frames().next().unwrap();
+        assert_eq!(
+            (v.assembly_us, v.decode_queue_us, v.handoff_us),
+            (None, None, None)
+        );
         assert_eq!(
             (v.frame_id, v.present_us, v.first_packet_ago_us),
             (4, 8, None)

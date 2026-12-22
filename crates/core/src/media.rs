@@ -20,6 +20,7 @@ mod service;
 pub use allocation::{SendBudget, Traffic};
 pub use service::{FrameStart, PendingReference, ServiceBudget, REFINE_STEP_US};
 pub mod budget;
+mod decode_cadence;
 mod feedback_in;
 mod flight;
 mod network;
@@ -640,6 +641,7 @@ pub struct MediaSender {
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
+    decode_cadence: decode_cadence::DecodeCadence,
     rtt_us: u64,
     /// 纠错方式（握手协商）。
     fec: Fec,
@@ -731,6 +733,7 @@ impl MediaSender {
             submitted: Traffic::default(),
             recent: VecDeque::new(),
             stage_identities: None,
+            decode_cadence: decode_cadence::DecodeCadence::default(),
             rtt_us: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
@@ -779,6 +782,7 @@ impl MediaSender {
         self.reports = on;
         if !on {
             self.network.clear_limits();
+            self.decode_cadence.clear();
         }
     }
 
@@ -1340,6 +1344,11 @@ impl MediaSender {
         {
             return normal.min(self.rate_bps());
         }
+        if let Some((frame, cap)) = self.network.recovery_drain(now) {
+            if cap < normal && pacer.can_trial(frame, normal) {
+                return cap;
+            }
+        }
         if let Some((frame, trial)) = self.network.recovery_trial(now) {
             let trial = trial.min(self.cfg.max_bps);
             if trial > normal && pacer.can_trial(frame, trial) {
@@ -1391,6 +1400,14 @@ impl MediaSender {
         self.governor.next_slot()
     }
 
+    /// 远端持续解码积压时，再取最新画面的最早时刻。没有计时回报时不加限制。
+    #[must_use]
+    pub fn decode_retry_at(&self, now: Time) -> Option<Time> {
+        let interval = self.decode_cadence.interval(now)?;
+        let slot = self.sent_start?.plus(interval);
+        (slot > now).then_some(slot)
+    }
+
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
@@ -1400,6 +1417,7 @@ impl MediaSender {
         // 照常出帧后 0 个，144 场窄带看不出差别（`docs/research/V1-framecc.md` 3.3）。
         (self.reports || self.start_probe.is_none_or(|p| p.started.is_none()))
             && self.governor.due(now)
+            && self.decode_retry_at(now).is_none()
     }
 
     /// 编码线程报告这一帧编了多久（微秒）、是不是硬件编码（流水线的，CPU 过载门限放宽），
@@ -1964,6 +1982,7 @@ impl MediaSender {
     /// 切路时清空旧路径的放行量证据和帧限速，保留在途参考。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.network.path_changed(now);
+        self.decode_cadence.reset_path(now);
         for kept in &mut self.recent {
             kept.limit = None;
         }
@@ -2319,6 +2338,51 @@ impl MediaSender {
         Ok(receipt)
     }
 
+    fn note_decode(
+        &mut self,
+        now: Time,
+        sent: crate::stage_feedback::SentIdentity,
+        envelope: &crate::stage_feedback::Envelope,
+    ) {
+        use crate::stage_feedback::{DecodeResult, Record};
+        if !self.reports || self.codec != Codec::H264 || self.cfg.fps > 60 {
+            return;
+        }
+        let Record::ReceiveDone {
+            result: DecodeResult::Picture,
+            queue,
+            service,
+            ..
+        } = envelope.record
+        else {
+            return;
+        };
+        let (Some(submitted), Some(age), Some(q), Some(s)) = (
+            sent.first_submit,
+            envelope.report_age.get(),
+            queue.get(),
+            service.get(),
+        ) else {
+            return;
+        };
+        let before = self.decode_cadence.interval(now);
+        let nominal = 1_000_000 / u64::from(self.governor.fps().max(1));
+        self.decode_cadence.observe(
+            now,
+            submitted,
+            u64::from(age),
+            u64::from(q),
+            u64::from(s),
+            nominal,
+        );
+        if let (None, Some(interval)) = (before, self.decode_cadence.interval(now)) {
+            self.event(format!(
+                "解码排队限帧 frame={} queue_us={q} decode_us={s} interval_us={interval}",
+                sent.identity.frame
+            ));
+        }
+    }
+
     /// 统一处理 Control 通道：先完整校验外层，再且仅再消费一次原反馈。
     /// 阶段授权由本会话身份环唯一持有；只有认证协商后才能 enable。
     pub fn on_control_feedback(
@@ -2351,19 +2415,20 @@ impl MediaSender {
             .as_deref()
             .map(|body| self.on_feedback_datagram(now, body))
             .transpose()?;
-        let stage = if self.stage_identity(envelope.record.identity()).is_none() {
-            StageDisposition::Ignored
-        } else {
+        let stage = if let Some(sent) = self.stage_identity(envelope.record.identity()) {
             match latest.observe(now, envelope.record, envelope.report_age) {
                 Ok(true) => {
                     if let Some(ring) = &mut self.stage_identities {
                         ring.accepted(envelope.record, now);
                     }
+                    self.note_decode(now, sent, &envelope);
                     StageDisposition::Accepted
                 }
                 Ok(false) => StageDisposition::Ignored,
                 Err(_) => StageDisposition::Rejected,
             }
+        } else {
+            StageDisposition::Ignored
         };
         Ok(ControlFeedback {
             effect: network.map_or(FeedbackEffect::StageOnly, FeedbackEffect::Network),
@@ -2422,9 +2487,15 @@ impl MediaSender {
 
         self.touch(now);
         let previous = self.network.recovery_trial(now);
+        let draining = self.network.recovery_drain(now).is_some();
         let update = self
             .network
             .feedback(now, input.arrivals.as_ref(), self.rtt_us);
+        if !draining {
+            if let Some((id, bps)) = self.network.recovery_drain(now) {
+                self.event(format!("大帧排空上限 frame={id} bps={bps}"));
+            }
+        }
         if let Some((id, bps)) = self
             .network
             .recovery_trial(now)

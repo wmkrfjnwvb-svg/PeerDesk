@@ -1308,9 +1308,11 @@ impl Accepted {
                             stamper.gated();
                             continue;
                         }
-                        Decision::Cadence if seq.is_some() && pending_change && stamper.pending_change() => {
-                            // 等满当前档位的一拍就重取最新内容。提前来的通知或普通节拍会覆盖这次预约。
-                            retry_at = media.input_retry_at(now).map(|at| {
+                        Decision::Cadence if pending_change => {
+                            // 限的是新画面入编。只重取最新内容，不积压截图，也不跳过已编码的参考链。
+                            let input = (seq.is_some() && stamper.pending_change())
+                                .then(|| media.input_retry_at(now)).flatten();
+                            retry_at = media.decode_retry_at(now).max(input).map(|at| {
                                 tokio::time::Instant::now() + Duration::from_micros(at.since(now))
                             });
                             continue;
