@@ -127,10 +127,19 @@ impl PictureSource {
 
 /// 等下一个节拍，或者来源说有新画面了，先到先算。两者都不会丢：节拍错过了按 `Skip` 补一次，
 /// `Notify::notify_one` 在没人等时留一张票，下次一等就到。
-async fn tick_or_wake(ticker: &mut tokio::time::Interval, wake: &tokio::sync::Notify) {
+async fn tick_or_wake(
+    ticker: &mut tokio::time::Interval,
+    wake: &tokio::sync::Notify,
+    retry_at: Option<tokio::time::Instant>,
+) {
     tokio::select! {
         _ = ticker.tick() => {}
         () = wake.notified() => {}
+        () = async {
+            if let Some(at) = retry_at {
+                tokio::time::sleep_until(at).await;
+            }
+        }, if retry_at.is_some() => {}
     }
 }
 
@@ -867,6 +876,7 @@ impl Accepted {
         // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
         let mut encoding = false;
         let mut pending_change = false;
+        let mut retry_at = None;
         // 操作到画面（见 peerdesk_core::reaction）：帧包含到第几个输入、本端各段的时间。本端的统计行总是有；
         // 戳只在对方也支持时发。`encoding_changed` 是正在编的那一帧画面变没变（没变的是补清晰等）。
         let send_stamps = caps.has(Caps::INPUT_STAMP);
@@ -1219,7 +1229,8 @@ impl Accepted {
                     }
                     last_stats = now;
                 }
-                () = tick_or_wake(&mut ticker, &frame_wake) => {
+                () = tick_or_wake(&mut ticker, &frame_wake, retry_at) => {
+                    retry_at = None;
                     let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
@@ -1290,14 +1301,21 @@ impl Accepted {
                     }
                     let demand = media.frame_demand(pending_change);
                     use peerdesk_core::media::admission::Decision;
-                    let opportunity = media.request_frame(link.now(), demand.wanted(), false, pacer_busy);
-                    match opportunity.decision() {
+                    let now = link.now();
+                    match media.request_frame(now, demand.wanted(), false, pacer_busy).decision() {
                         Decision::Start => {}
                         Decision::Network(_) => {
                             stamper.gated();
                             continue;
                         }
-                        Decision::Cadence | Decision::Encoding | Decision::Unchanged => continue,
+                        Decision::Cadence if seq.is_some() && pending_change && stamper.pending_change() => {
+                            // 等满当前档位的一拍就重取最新内容。提前来的通知或普通节拍会覆盖这次预约。
+                            retry_at = media.input_retry_at(now).map(|at| {
+                                tokio::time::Instant::now() + Duration::from_micros(at.since(now))
+                            });
+                            continue;
+                        }
+                        Decision::Encoding | Decision::Unchanged | Decision::Cadence => continue,
                     }
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
                     let job = media.start_frame(allocation.at(link.now()), rtt);
@@ -1676,6 +1694,25 @@ mod tests {
         assert_eq!(visible_scale(fit_size, (640, 360)), 500);
         assert_eq!(visible_scale((900, 1600), (450, 800)), 500);
         assert_eq!(visible_scale((640, 360), (1280, 720)), 1000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_input_can_wake_between_ticks_without_moving_the_next_tick() {
+        let start = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_millis(33));
+        ticker.tick().await;
+        let wake = tokio::sync::Notify::new();
+        let at = start + Duration::from_millis(11);
+        wake.notify_one();
+        tick_or_wake(&mut ticker, &wake, Some(at)).await;
+        assert_eq!(tokio::time::Instant::now(), start);
+        tick_or_wake(&mut ticker, &wake, Some(at)).await;
+        assert_eq!(tokio::time::Instant::now(), at);
+        tick_or_wake(&mut ticker, &wake, None).await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start + Duration::from_millis(33)
+        );
     }
 
     #[test]

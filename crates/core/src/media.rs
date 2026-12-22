@@ -1371,6 +1371,16 @@ impl MediaSender {
         self.governor.limits()
     }
 
+    /// 连续输入已产生变化，但上一帧开始后尚未过一拍。只约一次重查，
+    /// 到时仍需通过 request_frame。旧反馈起步探测不能反复唤醒。
+    #[must_use]
+    pub fn input_retry_at(&self, now: Time) -> Option<Time> {
+        if self.codec() != Codec::H264 || self.cfg.fps > 60 || self.governor.due(now) {
+            return None;
+        }
+        self.governor.next_slot()
+    }
+
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
@@ -5212,6 +5222,22 @@ mod tests {
             once_rate,
             "仅一个legacy测量后，第一次真实低Capacity应按第二个样本响应；漏提交或双提交均改变输出"
         );
+    }
+
+    #[test]
+    fn input_retry_stays_within_office_cadence_and_expires_after_one_interval() {
+        for (codec, fps, delay) in [
+            (Codec::H264, 30, Some(Time(33_333))),
+            (Codec::H264, 60, Some(Time(16_666))),
+            (Codec::H264, 120, None),
+            (Codec::Tile, 30, None),
+        ] {
+            let mut tx = MediaSender::detached(SenderConfig { fps, ..cfg() }, codec);
+            assert_eq!(tx.input_retry_at(Time::ZERO), None);
+            tx.governor.on_frame(Time::ZERO, 0, true, 100, 100, None);
+            assert_eq!(tx.input_retry_at(Time(8_000)), delay);
+            assert_eq!(tx.input_retry_at(Time(33_333)), None);
+        }
     }
 
     fn cfg() -> SenderConfig {

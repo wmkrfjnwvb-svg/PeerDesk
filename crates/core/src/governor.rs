@@ -107,6 +107,12 @@ impl FpsGovernor {
             .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
     }
 
+    /// 当前档位下一拍的标称时刻。定时唤醒不用 due() 为采集抖动保留的提前量。
+    pub(crate) fn next_slot(&self) -> Option<Time> {
+        self.last_frame
+            .map(|at| at.plus(1_000_000 / u64::from(self.fps())))
+    }
+
     /// 开始编一帧（帧间隔从这里算）。
     pub const fn on_start(&mut self, now: Time) {
         self.frame_start = Some(now);
@@ -260,6 +266,16 @@ impl FpsGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_slot_uses_start_and_full_interval_even_with_early_tick_tolerance() {
+        let mut g = FpsGovernor::new(30);
+        assert_eq!(g.next_slot(), None);
+        g.on_start(Time(1_000));
+        g.on_frame(Time(8_000), 7_000, false, 100, 100, Some(30));
+        assert!(g.due(Time(32_000)));
+        assert_eq!(g.next_slot(), Some(Time(34_333)));
+    }
 
     #[test]
     fn supply_snapshot_keeps_both_limits_and_does_not_consume_events() {

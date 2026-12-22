@@ -266,6 +266,12 @@ impl HostStamper {
         }
     }
 
+    /// 按键或点击之后已经观察到画面变化，还没有交给编码器。
+    #[must_use]
+    pub const fn pending_change(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// 这一轮想编但被网络挡住了（在途上限、发送节奏）。没有等着的带输入的变化时什么也不做。
     pub const fn gated(&mut self) {
         if let Some(p) = self.pending.as_mut() {
@@ -759,12 +765,15 @@ mod tests {
         h.gated();
         h.dispatched(t(0), 1);
         h.injected(t(1), 1);
+        assert!(!h.pending_change());
         h.changed(t(5), Busy::Changed);
+        assert!(h.pending_change());
         h.gated();
         h.injected(t(6), 2);
         h.changed(t(9), Busy::Idle);
         assert_eq!(h.encoded(t(10), 1), None);
         h.dispatched(t(12), 2);
+        assert!(!h.pending_change());
         let stamp = h.encoded(t(20), 2).unwrap();
         assert_eq!(
             (stamp.inputs, stamp.busy, stamp.gated),
