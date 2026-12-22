@@ -62,6 +62,9 @@ use crate::media::{Outgoing, Traffic};
 use crate::proto::HEADER_LEN;
 use crate::time::Time;
 
+mod frame_limit;
+pub(crate) use frame_limit::FrameLimit;
+
 /// 数据报标志位：填充包（探测用），开头 4 字节是探测组号（小端），其余内容丢弃。
 pub const FLAG_PADDING: u8 = 2;
 
@@ -112,6 +115,7 @@ pub struct Dispatch {
 /// 视频分片的发送队列加令牌桶；探测组按自己的速率插在前面发。
 #[derive(Debug, Clone)]
 pub struct Pacer {
+    limit: Option<FrameLimit>,
     queue: VecDeque<Outgoing>,
     /// 当前可发的字节数（可以为负：一个包超出额度时先发出，欠的下次补）。
     tokens: i64,
@@ -126,6 +130,7 @@ impl Pacer {
     #[must_use]
     pub const fn new(now: Time) -> Self {
         Self {
+            limit: None,
             queue: VecDeque::new(),
             tokens: i64::MAX,
             last: now,
@@ -309,6 +314,7 @@ impl Pacer {
 
     /// 同一条出队路径向仿真提供回填前、回填后、出队后的值。
     pub fn dispatch(&mut self, now: Time, rate_bps: u64) -> Dispatch {
+        let rate_bps = self.limited_rate(rate_bps);
         let before = self.tokens;
         let queued_packets = self.queue.len();
         self.refill(now, rate_bps);
@@ -337,7 +343,11 @@ impl Pacer {
             self.tokens = self
                 .tokens
                 .saturating_sub(i64::try_from(o.body.len()).unwrap_or(i64::MAX));
+            let boundary = self.rate_boundary(&o);
             out.push(o);
+            if boundary {
+                break;
+            }
         }
     }
 
@@ -355,7 +365,7 @@ impl Pacer {
         }
         let deficit =
             u64::try_from(self.tokens.saturating_neg().saturating_add(1)).unwrap_or(u64::MAX);
-        let bps = rate_bps.max(1);
+        let bps = self.limited_rate(rate_bps).max(1);
         let wait = deficit.saturating_mul(8_000_000).div_ceil(bps);
         Some(self.last.plus(wait.max(1)))
     }
@@ -377,6 +387,59 @@ mod tests {
         assert!(!enabled_from(Some(OsStr::new("0"))));
     }
     use super::*;
+
+    #[test]
+    fn frame_limit_only_caps_selected_media_and_allows_repairs() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.limit_frame(Some(FrameLimit {
+            frame: 7,
+            head_bytes: 1000,
+            head_bps: 4_000_000,
+            tail_bps: 1_000_000,
+        }));
+        let mut data = pkt(4);
+        for (i, packet) in data.iter_mut().enumerate() {
+            packet.fragment = Some((7, u16::try_from(i).unwrap()));
+        }
+        p.push(data);
+        let normal = 8_000_000;
+        let mut repair = repairs(1);
+        repair[0].fragment = Some((7, 0));
+        p.push_front(repair);
+        let sent = p.dispatch(Time(15), normal);
+        assert_eq!(sent.rate_bps, normal);
+        assert_eq!(sent.packets.len(), 1);
+        assert_eq!(sent.packets[0].kind, PacketKind::Retransmit);
+        let first = p.dispatch(Time(25_000), normal);
+        assert_eq!(first.rate_bps, 4_000_000);
+        assert_eq!(first.packets.len(), 1);
+        let tail = p.dispatch(Time(25_000), normal);
+        assert_eq!(tail.rate_bps, 1_000_000);
+        assert_eq!(tail.packets.len(), 3);
+        p.push(pkt(1));
+        assert_eq!(p.dispatch(Time(50_000), normal).rate_bps, normal);
+    }
+
+    #[test]
+    fn frame_limit_does_not_speed_up_the_controller_or_skip_token_debt() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.limit_frame(Some(FrameLimit {
+            frame: 1,
+            head_bytes: 100_000,
+            head_bps: 4_000_000,
+            tail_bps: 1_000_000,
+        }));
+        let mut data = pkt(10);
+        for packet in &mut data {
+            packet.fragment = Some((1, 0));
+        }
+        p.push(data);
+        let batch = p.dispatch(Time::ZERO, 2_000_000);
+        assert_eq!(batch.rate_bps, 2_000_000);
+        let next = p.next_due(Time::ZERO, 8_000_000).unwrap();
+        assert!(next > Time::ZERO);
+        assert!(!p.dispatch(next, 8_000_000).packets.is_empty());
+    }
 
     fn pkt(n: usize) -> Vec<Outgoing> {
         (0..n)

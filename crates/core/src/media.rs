@@ -324,6 +324,7 @@ enum FollowingCapture {
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    limit: Option<crate::pacer::FrameLimit>,
     resume: service::Resume,
     following: FollowingCapture,
     input: FrameInput,
@@ -1951,9 +1952,12 @@ impl MediaSender {
         }
     }
 
-    /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
+    /// 切路时清空旧路径的放行量证据和帧限速，保留在途参考。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.network.path_changed(now);
+        for kept in &mut self.recent {
+            kept.limit = None;
+        }
     }
 
     /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
@@ -2229,8 +2233,18 @@ impl MediaSender {
         // 省下的校验仍为尾片留存，不用它恢复一次突发。
         let reserved = actual.wire_bytes().saturating_add(cost.reference);
         let deferred = std::mem::take(&mut self.deferred);
+        let limit = if self.reports
+            && self.codec == Codec::H264
+            && self.cfg.fps <= 60
+            && encoded.payload.len() >= 100_000
+        {
+            self.network.frame_limit(now, frame_id)
+        } else {
+            None
+        };
         self.recent.push_back(Kept {
             frame: frame_id,
+            limit,
             resume: service::Resume::published(job, deferred && background.is_some(), reserved),
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {

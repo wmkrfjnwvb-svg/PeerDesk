@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 pub(super) mod attempts;
 #[cfg(feature = "network-trace")]
 mod receipts;
+mod service_rate;
 
 use crate::adaptive::Profile;
 use crate::cc::delivery;
@@ -104,6 +105,7 @@ impl Arrivals {
 }
 
 pub(super) struct Network {
+    service: service_rate::ServiceRate,
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
@@ -139,6 +141,7 @@ impl Network {
         Self {
             estimator,
             link: LinkState::default(),
+            service: service_rate::ServiceRate::default(),
             history: SendHistory::new(),
             attempts: attempts::Attempts::default(),
             delivery: None,
@@ -158,6 +161,7 @@ impl Network {
         total: Option<NonZeroU32>,
         dispatch_bps: Option<u64>,
     ) {
+        self.service.sent(packet);
         self.history.on_sent_for(packet, fragment);
         self.estimator
             .on_dispatch(packet.send_time, &packet, dispatch_bps);
@@ -233,6 +237,7 @@ impl Network {
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
+            self.service.report(now, &packets);
             self.estimator.on_report(now, &packets, rtt_us);
             self.effects()
         });
@@ -258,6 +263,8 @@ impl Network {
     pub fn observe(&mut self, now: Time, observation: Observation) {
         let delivered = u64::from(observation.feedback.recv_bytes_per_s).saturating_mul(8);
         self.note_rate(now, delivered, observation.ext.train_bytes_per_s > 0);
+        self.service
+            .observe(now, observation.feedback.queue_delay_us);
         self.last = Some((now, observation));
     }
 
@@ -320,6 +327,10 @@ impl Network {
         self.estimator.repair_pacing_bps(now)
     }
 
+    pub(super) fn frame_limit(&self, now: Time, frame: u32) -> Option<crate::pacer::FrameLimit> {
+        self.service.plan(now, frame, self.target_bps())
+    }
+
     pub fn rates(&self) -> Rates {
         Rates {
             target_bps: self.target_bps(),
@@ -367,6 +378,7 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        self.service.change_path(now);
         self.attempts.change_path(now);
         self.advancing = false;
         self.estimator.reset_delivery_proof(now);

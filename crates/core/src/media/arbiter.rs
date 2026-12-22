@@ -95,6 +95,32 @@ impl MediaSender {
             self.release(packet);
             false
         });
+        // 只在开始交网时采用该帧发布时的估计。排队太久、已换路或报告关闭时放弃。
+        if let Some(frame) = pacer.starting_frame() {
+            let limit = self
+                .recent
+                .iter()
+                .rev()
+                .find(|k| k.frame == frame)
+                .filter(|k| self.reports && now.since(k.published) <= 300_000)
+                .and_then(|k| k.limit);
+            if let Some(l) = limit.filter(|_| pacer.limited_frame() != Some(frame)) {
+                self.event(format!(
+                    "大帧分段 frame={frame} head_bytes={} head_bps={} tail_bps={}",
+                    l.head_bytes, l.head_bps, l.tail_bps
+                ));
+            }
+            pacer.limit_frame(limit);
+        } else if let Some(id) = pacer.limited_frame() {
+            if !self.reports
+                || !self
+                    .recent
+                    .iter()
+                    .any(|k| k.frame == id && k.limit.is_some())
+            {
+                pacer.limit_frame(None);
+            }
+        }
         let bps = self.dispatch_bps(now, pacer, pacing);
         let resume = self.start_resume(pacer.starting_frame());
         if expired || resume {
