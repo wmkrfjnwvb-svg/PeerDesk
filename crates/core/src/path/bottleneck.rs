@@ -465,11 +465,11 @@ impl Bottleneck {
         let mut need = bits * 1_000_000_000;
         let mut t = start_ns;
         loop {
-            let (cycle_base, local) = if trace.repeat {
-                (t - t % total, t % total)
-            } else {
-                (0, t)
-            };
+            // 换路后与 rate_at 一样从新配置启用时开始走轨迹。
+            // 已排好队的包保留原来算出的绝对完成时刻。
+            let since = t.saturating_sub(self.origin_ns);
+            let local = if trace.repeat { since % total } else { since };
+            let cycle_base = t.saturating_sub(local);
             let idx = self.trace_ends_ns.partition_point(|end| *end <= local);
             let (rate, seg_end) = match (trace.segments.get(idx), self.trace_ends_ns.get(idx)) {
                 (Some((_, rate)), Some(end)) => (*rate, cycle_base.saturating_add(*end)),
@@ -500,6 +500,33 @@ impl Bottleneck {
 mod tests {
     use super::*;
     use crate::path::rng::{layer, Dir};
+
+    #[test]
+    fn reconfigured_trace_uses_the_same_clock_for_rate_and_packet_service() {
+        for repeat in [false, true] {
+            let trace = Trace {
+                segments: vec![(10_000, 8_000_000), (10_000, 2_000_000)],
+                repeat,
+            };
+            let mut b = Bottleneck::new(BottleneckConfig::default(), Time::ZERO);
+            b.reconfigure(
+                BottleneckConfig {
+                    capacity: Capacity::Trace(trace.clone()),
+                    ..BottleneckConfig::default()
+                },
+                Time(15_000),
+            );
+            assert_eq!(b.rate_at(Time(15_000)), 8_000_000);
+            assert_eq!(b.serve_trace(&trace, 15_000 * NS, 8000), 16_000 * NS);
+            // 先以 8 Mbps 发 4000 比特，再以 2 Mbps 发剩下的 4000 比特。
+            assert_eq!(b.serve_trace(&trace, 24_500 * NS, 8000), 27_000 * NS);
+            let elapsed = if repeat { 1000 } else { 4000 };
+            assert_eq!(
+                b.serve_trace(&trace, 35_000 * NS, 8000),
+                (35_000 + elapsed) * NS
+            );
+        }
+    }
 
     /// `serve` 的 `Unlimited` 分支（`arrive` 在前面就拦下了不限速的情形，这里直接验证它的语义：不占时间）。
     #[test]
