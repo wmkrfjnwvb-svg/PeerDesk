@@ -1374,6 +1374,8 @@ fn server_crash_shows_reconnecting_then_gives_up() {
     let (server_dir, host_dir, ctrl_dir) = (temp_dir("s5"), temp_dir("h5"), temp_dir("c5"));
     let server = TestServer::start(&server_dir);
     let (h, _, v, mut seen) = relay_session(&server, &host_dir, &ctrl_dir);
+    // Connected 只说明传输链路打通。握手完成后才进入这里要验证的会话重连路径。
+    wait_for(|| v.poll(), &mut seen, |e| matches!(e, ViewEvent::Peer(..)));
     // 中继所在的服务器崩了：控制端显示重连中，换通道（这里没有别的节点）重试，用完次数报错
     drop(server);
     let crashed = Instant::now();
