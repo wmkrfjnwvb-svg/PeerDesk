@@ -72,8 +72,8 @@ impl Frame {
     }
 }
 
-/// 系统交来的一帧显卡画面（NV12，BT.601 有限范围，已经是编码尺寸）。由各系统的采集实现。
-pub trait GpuFrame: Send + Sync + std::fmt::Debug {
+/// 系统交来的一帧显卡画面（NV12，BT.601 有限范围）。来自采集或解码，持有者保证只读。
+pub trait GpuFrame: std::any::Any + Send + Sync + std::fmt::Debug {
     /// 尺寸（像素，宽高都是偶数）。
     fn size(&self) -> (u16, u16);
 
@@ -299,6 +299,8 @@ pub enum Picture {
     Rgb(Arc<Screen>),
     /// NV12（BT.601 有限范围）：界面用显卡转颜色。
     Nv12(Arc<Nv12>),
+    /// 已解码的只读 NV12 表面。显示线程可直接取样，截图和同源修复按需读回。
+    Gpu(Arc<dyn GpuFrame>),
     /// 只有“显示的是什么”、没有像素（仿真里的假解码器出的，见 `docs/research/Q-redesign/a1-plan.md`）。
     /// 界面用不了它：产品里不会出现。
     Described(Described),
@@ -332,6 +334,7 @@ impl Picture {
         match self {
             Self::Rgb(s) => (s.width(), s.height()),
             Self::Nv12(n) => (n.width(), n.height()),
+            Self::Gpu(g) => g.size(),
             Self::Described(d) => d.size,
             Self::Presented { width, height } => (*width, *height),
         }
@@ -340,10 +343,11 @@ impl Picture {
     /// 转成 RGB 画面（在 CPU 上转颜色：只给测试、截图检查用，界面不用）。
     ///
     /// # Errors
-    /// 尺寸不对（不会发生：NV12 创建时已经检查过）；或者是 [`Self::Described`]、[`Self::Presented`]（没有像素）。
+    /// 尺寸不对、显卡表面无法读回，或画面没有像素。
     pub fn to_screen(&self) -> Result<Screen, Error> {
         match self {
             Self::Rgb(s) => Ok(Screen::clone(s)),
+            Self::Gpu(g) => Frame::Gpu(Arc::clone(g)).to_screen(),
             Self::Nv12(n) => {
                 let (w, h) = (usize::from(n.width()), usize::from(n.height()));
                 let (y, uv) = n.planes();

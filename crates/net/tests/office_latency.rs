@@ -75,12 +75,19 @@ struct Output(Arc<Mutex<Vec<(u8, Instant)>>>);
 
 impl ScreenSink for Output {
     fn present(&mut self, picture: &Picture) {
+        // 原生表面在一次测试取样中最多读回一次。
+        let readback = if let Picture::Gpu(image) = picture {
+            image.read_nv12().ok()
+        } else {
+            None
+        };
         let (w, h) = picture.size();
         let mut value = 0;
         for bit in 0..8 {
             let x = (bit * 64 + 32) * usize::from(w) / 640;
             let at = 96 * usize::from(h) / 360 * usize::from(w) + x;
             let dark = match picture {
+                Picture::Gpu(_) => readback.as_ref().unwrap().planes().0[at] < 128,
                 Picture::Nv12(frame) => frame.planes().0[at] < 128,
                 Picture::Rgb(frame) => frame.pixels()[at] & 0xff < 128,
                 Picture::Described(_) | Picture::Presented { .. } => {

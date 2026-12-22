@@ -341,6 +341,19 @@ pub trait HardwareDecoder: Send + std::fmt::Debug {
             .map(|frame| frame.map(std::sync::Arc::new))
     }
 
+    /// 显示用解码。允许返回能直接取样的 NV12 表面，其他后端仍交出内存画面。
+    ///
+    /// # Errors
+    /// 同 [`Self::decode_nv12_shared`]。
+    #[cfg(feature = "soft")]
+    fn decode_display(
+        &mut self,
+        data: &[u8],
+        _size: (u16, u16),
+    ) -> Result<Option<Picture>, HwError> {
+        self.decode_nv12_shared(data).map(|p| p.map(Picture::Nv12))
+    }
+
     /// 能用 [`Self::decode_nv12`]。
     fn gives_nv12(&self) -> bool {
         false
@@ -361,6 +374,14 @@ impl HardwareDecoder for vt::VtDecoder {
     }
     fn decode_nv12_shared(&mut self, data: &[u8]) -> Result<Option<std::sync::Arc<Nv12>>, HwError> {
         vt::VtDecoder::decode_nv12_shared(self, data).map_err(HwError::Hardware)
+    }
+    #[cfg(feature = "soft")]
+    fn decode_display(
+        &mut self,
+        data: &[u8],
+        size: (u16, u16),
+    ) -> Result<Option<Picture>, HwError> {
+        self.display_picture(data, size).map_err(HwError::Hardware)
     }
     fn gives_nv12(&self) -> bool {
         vt::VtDecoder::gives_nv12(self)
@@ -481,6 +502,18 @@ impl AutoH264Decoder {
         Self::with_hardware(open_system_hardware_decoder().ok())
     }
 
+    /// 桌面 GL 窗口专用。其他调用方、体检和无窗口模式仍取得内存画面。
+    ///
+    /// # Errors
+    /// 软件解码器创建失败。
+    pub fn for_display() -> Result<Self, Error> {
+        #[cfg(target_os = "macos")]
+        if !hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
+            return Self::with_hardware(Some(Box::new(vt::VtDecoder::for_display())));
+        }
+        Self::new()
+    }
+
     /// 指定硬件解码器（测试用假的）。
     ///
     /// # Errors
@@ -541,15 +574,24 @@ impl VideoDecoder for AutoH264Decoder {
         data: &[u8],
     ) -> Result<Option<Picture>, Error> {
         if let Some(hw) = self.hw.as_mut().filter(|h| h.gives_nv12()) {
-            match hw.decode_nv12_shared(data) {
+            let (w, h) = (header.width & !1, header.height & !1);
+            match hw.decode_display(data, (w, h)) {
                 Ok(None) => return Ok(None),
                 Err(HwError::Stream(why)) => {
                     // 码流的问题：留着硬件解码器，让接收端请求关键帧（解码出错就是这个信号）
                     log::info!("硬件解码：{why}；请求关键帧");
                     return Err(Error::Inconsistent("硬件解码器丢了参考帧，等关键帧"));
                 }
-                Ok(Some(nv12)) => {
-                    let (w, h) = (header.width & !1, header.height & !1);
+                Ok(Some(p @ Picture::Gpu(_))) => {
+                    if p.size() != (w, h) {
+                        return Err(Error::Inconsistent("显卡画面尺寸与帧头不符"));
+                    }
+                    return Ok(Some(p));
+                }
+                Ok(Some(Picture::Rgb(_) | Picture::Presented { .. } | Picture::Described(_))) => {
+                    return Err(Error::Inconsistent("硬解码器没有返回 NV12 画面"));
+                }
+                Ok(Some(Picture::Nv12(nv12))) => {
                     if nv12.width() < w || nv12.height() < h {
                         return Err(Error::Inconsistent("解出的画面比帧头说的小"));
                     }
@@ -5075,6 +5117,47 @@ mod tests {
                 _ => Err("模拟出错".into()),
             }
         }
+    }
+
+    #[test]
+    fn a_surface_passes_through_without_readback_and_must_fit_the_header() {
+        #[derive(Debug)]
+        struct Native(Arc<TestGpuFrame>);
+        impl HardwareDecoder for Native {
+            fn name(&self) -> &str {
+                "测试表面"
+            }
+            fn gives_nv12(&self) -> bool {
+                true
+            }
+            fn decode(&mut self, _data: &[u8]) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
+                Err("不应转成 RGB".into())
+            }
+            fn decode_display(
+                &mut self,
+                _: &[u8],
+                _: (u16, u16),
+            ) -> Result<Option<Picture>, HwError> {
+                Ok(Some(Picture::Gpu(self.0.clone())))
+            }
+        }
+        let image = Arc::new(TestGpuFrame::new(
+            Nv12::new(32, 16, vec![128; 768]).unwrap(),
+        ));
+        let mut decoder =
+            AutoH264Decoder::with_hardware(Some(Box::new(Native(image.clone())))).unwrap();
+        let mut header = FrameHeader {
+            codec: Codec::H264,
+            key: true,
+            width: 32,
+            height: 16,
+        };
+        let output = decoder.decode_picture(&header, b"x").unwrap().unwrap();
+        assert!(matches!(output, Picture::Gpu(_)));
+        assert_eq!(output.size(), (32, 16));
+        header.width = 30;
+        assert!(decoder.decode_picture(&header, b"x").is_err());
+        assert_eq!(image.reads(), 0);
     }
 
     /// 解码交给界面的画面：硬件出 NV12 的直接交（只裁对齐多出的边，不转颜色）；出 RGB 的交 RGB；

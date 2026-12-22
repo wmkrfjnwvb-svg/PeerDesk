@@ -4,7 +4,7 @@
 //!   不重排帧、按预算调平均码率；需要时强制关键帧。输出是 AVCC，转成 Annex B，关键帧前补 SPS、PPS
 //!   （接收端是 OpenH264 时也解得了）。每帧编完立即 `CompleteFrames`，输出回调在返回前执行，按帧同步。
 //! - 解码：`VTDecompressionSession`，同步解码。默认取原样的 NV12（IOSurface 缓冲），
-//!   回调只拷两个平面，界面在显卡上转颜色（见 `docs/research/M-mac-decode.md`）。
+//!   桌面 GL 可直接取样 IOSurface。设 PEERDESK_VT_IOSURFACE=0 可回退到拷两个平面后上传。
 //!   `PEERDESK_VT_NV12_POOL=1` 试验复用已释放的内存画面，尚待实机对照读锁、拷贝与缺页。
 //!   `PEERDESK_VT_NV12=0` 时让 VideoToolbox 转成 BGRA，回调里在 CPU 上打包成 RGB。
 //!   SPS、PPS 变了（换分辨率）就重建会话；还没收到关键帧时不出画面、也不算出错。
@@ -22,6 +22,9 @@ use peerdesk_core::frame::Nv12;
 
 use crate::annexb;
 use crate::nv12_pool::Nv12Pool;
+use std::sync::atomic::AtomicBool;
+pub(crate) mod surface;
+use surface::Surface;
 
 type CFTypeRef = *const c_void;
 type OSStatus = i32;
@@ -63,6 +66,7 @@ extern "C" {
         value_callbacks: *const c_void,
     ) -> CFTypeRef;
     fn CFNumberCreate(allocator: CFTypeRef, number_type: isize, value: *const c_void) -> CFTypeRef;
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFArrayGetCount(array: CFTypeRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
@@ -164,6 +168,7 @@ extern "C" {
     static kCVPixelBufferIOSurfacePropertiesKey: CFTypeRef;
     fn CVPixelBufferGetPixelFormatType(buffer: CFTypeRef) -> u32;
     fn CVPixelBufferGetPlaneCount(buffer: CFTypeRef) -> usize;
+    fn CVPixelBufferGetWidthOfPlane(buffer: CFTypeRef, plane: usize) -> usize;
     fn CVPixelBufferGetHeightOfPlane(buffer: CFTypeRef, plane: usize) -> usize;
     /// 不加引用计数；不是 IOSurface 时为空。
     fn CVPixelBufferGetIOSurface(buffer: CFTypeRef) -> CFTypeRef;
@@ -1105,17 +1110,21 @@ const LOCK_READ_ONLY: u64 = 1;
 /// 解码分段统计多久写一行日志。
 const STATS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// 输出回调拷出来的画面。
+/// 输出回调交出的画面。
 enum Output {
     /// VideoToolbox 转好的 BGRA，打包成 `0x00RRGGBB`。
     Rgb(Picture),
     /// 解码器原样的 NV12（默认）：只拷两个平面，颜色由界面在显卡上转。
     Nv12(Arc<Nv12>),
+    /// 仅 GL 客户端请求且尺寸吻合时持有原始像素缓冲。
+    Surface(Arc<Surface>),
 }
 
 /// 输出回调和解码线程之间交接的东西（解码器自己持有，地址固定）。
 #[derive(Default)]
 struct DecodeSlot {
+    direct: Option<Arc<AtomicBool>>,
+    wanted: Option<((u16, u16), std::time::Instant)>,
     pool: Option<Nv12Pool>,
     result: Option<Result<Output, String>>,
     /// 回调里 `CVPixelBufferLockBaseAddress` 用的时间（微秒）：缓冲在显存里时包含读回。
@@ -1288,6 +1297,13 @@ unsafe extern "C" fn on_decoded(
         // SAFETY: image 在回调期间有效。
         s.described = Some(unsafe { describe_buffer(image) });
     }
+    if let (Some((size, started)), Some(enabled)) = (s.wanted, s.direct.as_ref()) {
+        // SAFETY: 在系统回调返回前持有这一个 CVPixelBuffer。
+        if let Some(surface) = unsafe { Surface::retain(image, size, enabled, started) } {
+            s.result = Some(Ok(Output::Surface(Arc::new(surface))));
+            return;
+        }
+    }
     let started = std::time::Instant::now();
     // SAFETY: image 在回调期间有效；只读加锁，读完就解锁。
     if unsafe { CVPixelBufferLockBaseAddress(image, LOCK_READ_ONLY) } != 0 {
@@ -1422,6 +1438,8 @@ impl Span {
 /// 锁缓冲（读回）、拷像素各用多久，解码线程是在算还是在等（CPU 时间对墙上时间），
 /// 以及整个进程每帧摸了多少新内存（缺页）、别的线程占多少 CPU。
 struct DecodeStats {
+    surfaces: u64,
+    over_16_ms: u64,
     since: std::time::Instant,
     /// `VTDecompressionSessionDecodeFrame` 整个调用（同步：含输出回调）。
     call: Span,
@@ -1438,6 +1456,8 @@ impl DecodeStats {
     fn new() -> Self {
         Self {
             since: std::time::Instant::now(),
+            surfaces: 0,
+            over_16_ms: 0,
             call: Span::default(),
             call_cpu: Span::default(),
             lock: Span::default(),
@@ -1448,6 +1468,7 @@ impl DecodeStats {
     }
 
     fn add(&mut self, call_us: u64, cpu_us: u64, lock_us: u64, copy_us: u64, same_thread: bool) {
+        self.over_16_ms += u64::from(call_us > 16_000);
         self.call.add(call_us);
         self.call_cpu.add(cpu_us);
         self.lock.add(lock_us);
@@ -1483,7 +1504,7 @@ impl DecodeStats {
         let line = format!(
             "VideoToolbox 解码分段（近 {:.1} s，{frames} 帧，平均/最长 ms）：DecodeFrame 整个调用 {}（解码线程 CPU {}），\
              其中回调里锁缓冲 {}、拷出像素 {}，余下（硬件解码、系统转格式、等待）平均 {}；回调不在解码线程上 {} 次；\
-             整个进程：缺页 {faults} 次/帧、CPU {cpu}、内存占用 {} MB；系统内存压力 {}",
+             直接交出表面 {} 帧，DecodeFrame 超过 16 ms 共 {} 帧；整个进程：缺页 {faults} 次/帧、CPU {cpu}、内存占用 {} MB；系统内存压力 {}",
             wall.as_secs_f64(),
             self.call.ms(),
             self.call_cpu.ms(),
@@ -1491,6 +1512,8 @@ impl DecodeStats {
             self.copy.ms(),
             tenth(own),
             self.elsewhere,
+            self.surfaces,
+            self.over_16_ms,
             footprint_mb().map_or_else(|| "?".to_owned(), |m| m.to_string()),
             memory_pressure(),
         );
@@ -1536,6 +1559,20 @@ impl VtDecoder {
     #[must_use]
     pub fn new() -> Self {
         Self::with_output(wants_nv12(std::env::var_os("PEERDESK_VT_NV12").as_deref()))
+    }
+
+    #[cfg(feature = "soft")]
+    pub(super) fn for_display() -> Self {
+        let mut decoder = Self::new();
+        if decoder.nv12
+            && std::env::var_os("PEERDESK_VT_IOSURFACE").as_deref()
+                != Some(std::ffi::OsStr::new("0"))
+        {
+            if let Ok(slot) = decoder.slot.get_mut() {
+                slot.direct = Some(Arc::new(AtomicBool::new(true)));
+            }
+        }
+        decoder
     }
 
     /// 指定输出：`nv12` 为真时要解码器原样的 NV12（`420v`，IOSurface 缓冲：解码器自己的缓冲直接交出来，
@@ -1691,14 +1728,15 @@ impl VtDecoder {
     /// 解一帧 Annex B 码流，交出 RGB。还没收到关键帧时返回 `Ok(None)`。
     /// 设成出 NV12 时在 CPU 上转颜色（只给体检、测试用；界面用 [`Self::decode_nv12`]）。
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, String> {
-        Ok(self.run(data)?.map(|out| match out {
-            Output::Rgb(picture) => picture,
+        Ok(self.run(data, None)?.and_then(|out| match out {
+            Output::Surface(_) => None,
+            Output::Rgb(picture) => Some(picture),
             Output::Nv12(nv12) => {
                 let (w, h) = (usize::from(nv12.width()), usize::from(nv12.height()));
                 let (y, uv) = nv12.planes();
                 let mut rgb = Vec::new();
                 crate::color::nv12_to_rgb(y, uv, w, w, h, &mut rgb);
-                (w, h, rgb)
+                Some((w, h, rgb))
             }
         }))
     }
@@ -1716,15 +1754,31 @@ impl VtDecoder {
     }
 
     pub fn decode_nv12_shared(&mut self, data: &[u8]) -> Result<Option<Arc<Nv12>>, String> {
-        match self.run(data)? {
+        match self.run(data, None)? {
             None => Ok(None),
             Some(Output::Nv12(nv12)) => Ok(Some(nv12)),
+            Some(Output::Surface(_)) => Err("内存解码不应交出表面".into()),
             Some(Output::Rgb(_)) => Err("解码器设成了出 BGRA，不出 NV12".into()),
         }
     }
 
-    /// 解一帧：同步调 `VTDecompressionSessionDecodeFrame`，返回前输出回调已经把画面拷出来。
-    fn run(&mut self, data: &[u8]) -> Result<Option<Output>, String> {
+    #[cfg(feature = "soft")]
+    pub(super) fn display_picture(
+        &mut self,
+        data: &[u8],
+        size: (u16, u16),
+    ) -> Result<Option<peerdesk_core::frame::Picture>, String> {
+        use peerdesk_core::frame::Picture as Display;
+        match self.run(data, Some(size))? {
+            None => Ok(None),
+            Some(Output::Surface(image)) => Ok(Some(Display::Gpu(image))),
+            Some(Output::Nv12(pixels)) => Ok(Some(Display::Nv12(pixels))),
+            Some(Output::Rgb(_)) => Err("解码器设成了出 BGRA，不出 NV12".into()),
+        }
+    }
+
+    /// 同步解码。只有显示接口提供要求的尺寸，其他接口始终获得内存画面。
+    fn run(&mut self, data: &[u8], wanted: Option<(u16, u16)>) -> Result<Option<Output>, String> {
         let (avcc, sps, pps) = annexb::to_avcc(data);
         if let (Some(sps), Some(pps)) = (sps, pps) {
             if self.session.is_null()
@@ -1778,6 +1832,7 @@ impl VtDecoder {
         let sample = Owned(sample);
         if let Ok(mut s) = self.slot.lock() {
             s.result = None;
+            s.wanted = wanted.map(|size| (size, std::time::Instant::now()));
             s.thread = None;
             s.lock_us = 0;
             s.copy_us = 0;
@@ -1814,6 +1869,7 @@ impl VtDecoder {
             log::info!("VideoToolbox 解码输出：{d}");
         }
         if result.is_some() {
+            self.stats.surfaces += u64::from(matches!(result, Some(Ok(Output::Surface(_)))));
             let same_thread = thread == Some(std::thread::current().id());
             self.stats
                 .add(call_us, call_cpu, lock_us, copy_us, same_thread);

@@ -107,7 +107,10 @@ impl Rig {
                 match dec.decode_picture(header, data) {
                     Ok(Some(Picture::Nv12(p))) => Fed::Picture(p),
                     Ok(Some(
-                        Picture::Rgb(_) | Picture::Described(_) | Picture::Presented { .. },
+                        Picture::Gpu(_)
+                        | Picture::Rgb(_)
+                        | Picture::Described(_)
+                        | Picture::Presented { .. },
                     )) => Fed::Unexpected,
                     Ok(None) => Fed::Nothing,
                     // 码流问题：解码错误（接收端据此请求关键帧）；硬件故障时 Auto 自己换软解、不报错，由 backend() 的变化看出来

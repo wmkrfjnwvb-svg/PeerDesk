@@ -315,6 +315,35 @@ mod tests {
     }
 
     #[test]
+    fn surface_is_read_only_for_real_repair_and_has_identical_recovered_pixels() {
+        use crate::frame::{Nv12, Picture, TestGpuFrame};
+        let make = |v| Nv12::new(2, 2, vec![v, v, v, v, 128, 128]).unwrap();
+        let a = Arc::new(TestGpuFrame::new(make(100)));
+        let b = Arc::new(TestGpuFrame::new(make(190)));
+        let fine = Hint {
+            proof: Proof::Whole(0),
+            qp: 12,
+        };
+        let coarse = Hint {
+            proof: Proof::Whole(1),
+            qp: 48,
+        };
+        let mut direct = Presentation::default();
+        let mut cpu = Presentation::default();
+        for i in 1..=10 {
+            let out = direct.show(i, i == 1, Some(fine), Picture::Gpu(a.clone()));
+            assert!(matches!(out, Picture::Gpu(_)));
+            cpu.show(i, i == 1, Some(fine), Picture::Nv12(Arc::new(make(100))));
+        }
+        assert_eq!(a.reads(), 0);
+        let actual = direct.show(11, true, Some(coarse), Picture::Gpu(b.clone()));
+        let expected = cpu.show(11, true, Some(coarse), Picture::Nv12(Arc::new(make(190))));
+        assert!(matches!(actual, Picture::Rgb(_)));
+        assert_eq!(actual.to_screen().unwrap(), expected.to_screen().unwrap());
+        assert_eq!((a.reads(), b.reads()), (1, 1));
+    }
+
+    #[test]
     fn negotiated_display_repairs_a_coarse_key_and_preserves_native_delta() {
         use crate::frame::{Nv12, Picture};
         let picture = |y| {

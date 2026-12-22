@@ -119,10 +119,17 @@ impl ScreenSink for Watch {
         // 解码器出什么格式看平台：软件解码（Linux、Windows）出 NV12，看亮度平面；
         // macOS 的硬件解码（VideoToolbox）直接出 RGB，看绿色分量。别的格式没有像素，
         // 什么都认不出，测试会因为“字块没显示出来”失败（而不是悄悄过关）。
+        // 原生表面在一次测试取样中最多读回一次。
+        let readback = if let Picture::Gpu(image) = picture {
+            image.read_nv12().ok()
+        } else {
+            None
+        };
         let (w, h) = picture.size();
         let lit = |x: u16, y: u16| -> Option<bool> {
             let at = usize::from(y) * usize::from(w) + usize::from(x);
             match picture {
+                Picture::Gpu(_) => Some(*readback.as_ref()?.planes().0.get(at)? > 0x60),
                 Picture::Nv12(nv12) => Some(*nv12.planes().0.get(at)? > 0x60),
                 Picture::Rgb(rgb) => Some((*rgb.pixels().get(at)? >> 8) & 0xff > 0x60),
                 Picture::Described(_) | Picture::Presented { .. } => None,

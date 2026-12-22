@@ -1531,6 +1531,12 @@ struct GuiEnv {
 }
 
 impl ViewEnv for GuiEnv {
+    fn decoder(&self) -> Option<controller::DecoderFactory> {
+        Some(controller::DecoderFactory(Arc::new(|| {
+            Ok(Box::new(peerdesk_media::AutoH264Decoder::for_display()?))
+        })))
+    }
+
     fn purpose(&self) -> Purpose {
         self.purpose
     }

@@ -3993,6 +3993,7 @@ impl eframe::App for App {
             }
             outcome.open
         });
+        super::yuv::collect_on_paint(ctx);
         for title in stopped {
             self.files.stop_device(&title);
         }
@@ -4058,9 +4059,13 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         for (viewer, _) in &mut self.views {
             viewer.stop();
+        }
+        self.views.clear();
+        if let Some(gl) = gl {
+            super::yuv::collect(gl);
         }
         self.stop_hosting();
     }

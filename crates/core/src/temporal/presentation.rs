@@ -25,7 +25,10 @@ impl Presentation {
     ) -> Picture {
         let previous = std::mem::take(self);
         let Some(hint) = hint else { return picture };
-        if !matches!(picture, Picture::Rgb(_) | Picture::Nv12(_)) {
+        if !matches!(
+            picture,
+            Picture::Rgb(_) | Picture::Nv12(_) | Picture::Gpu(_)
+        ) {
             return picture;
         }
         if let Some(mut filter) = previous.resume(id, key, hint, &picture) {

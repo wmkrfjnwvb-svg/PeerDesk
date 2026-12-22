@@ -10,7 +10,11 @@
 #![allow(unsafe_code)]
 
 use glow::HasContext as _;
-use peerdesk_core::frame::Nv12;
+use peerdesk_core::frame::{GpuFrame, Nv12};
+use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+mod direct;
 
 /// 画一个铺满视口的矩形，顶点由 `gl_VertexID` 生成（不需要顶点缓冲）。
 const VERTEX: &str = r"
@@ -33,13 +37,22 @@ const FRAGMENT: &str = r"
 #ifdef GL_ES
 precision highp float;
 #endif
+#ifdef IOSURFACE
+uniform sampler2DRect u_y;
+uniform sampler2DRect u_uv;
+#define SAMPLE(tex, coord) texture(tex, (coord) * vec2(textureSize(tex)))
+#define LUMA_SIZE vec2(textureSize(u_y))
+#else
 uniform sampler2D u_y;
 uniform sampler2D u_uv;
+#define SAMPLE(tex, coord) texture(tex, coord)
+#define LUMA_SIZE vec2(textureSize(u_y, 0))
+#endif
 uniform int u_sharp;
 in vec2 v_uv;
 out vec4 out_color;
 float luma_catmull_rom(vec2 uv) {
-    vec2 size = vec2(textureSize(u_y, 0));
+    vec2 size = LUMA_SIZE;
     vec2 p = uv * size;
     vec2 t1 = floor(p - 0.5) + 0.5;
     vec2 f = p - t1;
@@ -51,20 +64,20 @@ float luma_catmull_rom(vec2 uv) {
     vec2 t0 = (t1 - 1.0) / size;
     vec2 t3 = (t1 + 2.0) / size;
     vec2 t12 = (t1 + w2 / w12) / size;
-    return texture(u_y, vec2(t0.x, t0.y)).r * w0.x * w0.y
-         + texture(u_y, vec2(t12.x, t0.y)).r * w12.x * w0.y
-         + texture(u_y, vec2(t3.x, t0.y)).r * w3.x * w0.y
-         + texture(u_y, vec2(t0.x, t12.y)).r * w0.x * w12.y
-         + texture(u_y, vec2(t12.x, t12.y)).r * w12.x * w12.y
-         + texture(u_y, vec2(t3.x, t12.y)).r * w3.x * w12.y
-         + texture(u_y, vec2(t0.x, t3.y)).r * w0.x * w3.y
-         + texture(u_y, vec2(t12.x, t3.y)).r * w12.x * w3.y
-         + texture(u_y, vec2(t3.x, t3.y)).r * w3.x * w3.y;
+    return SAMPLE(u_y, vec2(t0.x, t0.y)).r * w0.x * w0.y
+         + SAMPLE(u_y, vec2(t12.x, t0.y)).r * w12.x * w0.y
+         + SAMPLE(u_y, vec2(t3.x, t0.y)).r * w3.x * w0.y
+         + SAMPLE(u_y, vec2(t0.x, t12.y)).r * w0.x * w12.y
+         + SAMPLE(u_y, vec2(t12.x, t12.y)).r * w12.x * w12.y
+         + SAMPLE(u_y, vec2(t3.x, t12.y)).r * w3.x * w12.y
+         + SAMPLE(u_y, vec2(t0.x, t3.y)).r * w0.x * w3.y
+         + SAMPLE(u_y, vec2(t12.x, t3.y)).r * w12.x * w3.y
+         + SAMPLE(u_y, vec2(t3.x, t3.y)).r * w3.x * w3.y;
 }
 void main() {
-    float luma = u_sharp != 0 ? luma_catmull_rom(v_uv) : texture(u_y, v_uv).r;
+    float luma = u_sharp != 0 ? luma_catmull_rom(v_uv) : SAMPLE(u_y, v_uv).r;
     float y = 1.1640625 * (luma - 0.0627451);
-    vec2 c = texture(u_uv, v_uv).rg - vec2(0.5019608);
+    vec2 c = SAMPLE(u_uv, v_uv).rg - vec2(0.5019608);
     out_color = vec4(
         clamp(vec3(
             y + 1.59765625 * c.y,
@@ -98,6 +111,8 @@ pub struct Nv12Renderer {
     y: glow::Texture,
     uv: glow::Texture,
     size: (i32, i32),
+    #[cfg(target_os = "macos")]
+    direct: direct::Direct,
 }
 
 impl Nv12Renderer {
@@ -116,50 +131,56 @@ impl Nv12Renderer {
         // SAFETY: 所有调用都在调用方保证当前有效的 GL 上下文上进行；创建的对象由本结构持有，
         // 由 `destroy` 在同一个上下文上删除。
         unsafe {
-            let program = gl.create_program()?;
-            let mut shaders = Vec::new();
-            for (kind, body) in [
-                (glow::VERTEX_SHADER, VERTEX),
-                (glow::FRAGMENT_SHADER, FRAGMENT),
-            ] {
-                let shader = gl.create_shader(kind)?;
-                gl.shader_source(shader, &format!("{version}{body}"));
-                gl.compile_shader(shader);
-                if !gl.get_shader_compile_status(shader) {
-                    let log = gl.get_shader_info_log(shader);
-                    gl.delete_shader(shader);
-                    gl.delete_program(program);
-                    return Err(format!("着色器编译失败：{log}"));
-                }
-                gl.attach_shader(program, shader);
-                shaders.push(shader);
-            }
-            gl.link_program(program);
-            let linked = gl.get_program_link_status(program);
-            for shader in shaders {
-                gl.detach_shader(program, shader);
-                gl.delete_shader(shader);
-            }
-            if !linked {
-                let log = gl.get_program_info_log(program);
-                gl.delete_program(program);
-                return Err(format!("着色器链接失败：{log}"));
-            }
+            let program = compile(gl, version, false)?;
             let vao = gl.create_vertex_array()?;
-            let y = texture(gl)?;
-            let uv = texture(gl)?;
+            let y = texture(gl, glow::TEXTURE_2D)?;
+            let uv = texture(gl, glow::TEXTURE_2D)?;
             Ok(Self {
                 program,
                 vao,
                 y,
                 uv,
                 size: (0, 0),
+                #[cfg(target_os = "macos")]
+                direct: direct::Direct::new(version),
             })
         }
     }
 
+    /// 窗口连常规 YUV 着色器也无法使用时，把后续读回移回解码线程。
+    pub fn disable_direct(frame: &dyn GpuFrame) {
+        #[cfg(target_os = "macos")]
+        {
+            let any: &dyn std::any::Any = frame;
+            if let Some(image) = any.downcast_ref::<crate::vt::surface::Surface>() {
+                image.disable();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = frame;
+    }
+
+    /// 导入原生 NV12。直显返回解码起始时间。驱动不支持时立刻读回同一帧，不等待下一帧。
+    ///
+    /// # Errors
+    /// 显卡拒绝且 CPU 也无法读取该帧。
+    pub fn upload_gpu(
+        &mut self,
+        gl: &glow::Context,
+        frame: Arc<dyn GpuFrame>,
+    ) -> Result<Option<std::time::Instant>, peerdesk_core::error::Error> {
+        #[cfg(target_os = "macos")]
+        if let Some(start) = self.direct.try_surface(gl, &frame) {
+            return Ok(Some(start));
+        }
+        self.upload(gl, &frame.read_nv12()?);
+        Ok(None)
+    }
+
     /// 上传一帧（尺寸变了重新分配纹理）。
     pub fn upload(&mut self, gl: &glow::Context, frame: &Nv12) {
+        #[cfg(target_os = "macos")]
+        self.direct.retire(gl);
         let (w, h) = (i32::from(frame.width()), i32::from(frame.height()));
         let (luma, chroma) = frame.planes();
         let fresh = self.size != (w, h);
@@ -206,33 +227,39 @@ impl Nv12Renderer {
     /// 画到当前视口（界面已经把视口设成画面所在的矩形，`viewport` 是它的宽高，物理像素）。
     /// 比画面大（放大显示）时亮度用三次插值。还没有上传过画面时什么都不画。
     pub fn paint(&self, gl: &glow::Context, viewport: (i32, i32)) {
-        if self.size == (0, 0) {
+        let textures = (self.program, self.y, self.uv, glow::TEXTURE_2D, self.size);
+        #[cfg(target_os = "macos")]
+        let textures = self.direct.bindings().unwrap_or(textures);
+        let (program, y, uv, target, size) = textures;
+        if size == (0, 0) {
             return;
         }
-        let sharp = i32::from(viewport.0 > self.size.0 || viewport.1 > self.size.1);
+        let sharp = i32::from(viewport.0 > size.0 || viewport.1 > size.1);
         // SAFETY: 程序、纹理、顶点数组都是本结构在同一个上下文上建的；画完把纹理单元恢复成 0。
         unsafe {
-            gl.use_program(Some(self.program));
-            for (unit, tex, name) in [(0u32, self.y, "u_y"), (1u32, self.uv, "u_uv")] {
+            gl.use_program(Some(program));
+            for (unit, tex, name) in [(0u32, y, "u_y"), (1u32, uv, "u_uv")] {
                 gl.active_texture(glow::TEXTURE0 + unit);
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                let location = gl.get_uniform_location(self.program, name);
+                gl.bind_texture(target, Some(tex));
+                let location = gl.get_uniform_location(program, name);
                 gl.uniform_1_i32(location.as_ref(), i32::try_from(unit).unwrap_or(0));
             }
-            let location = gl.get_uniform_location(self.program, "u_sharp");
+            let location = gl.get_uniform_location(program, "u_sharp");
             gl.uniform_1_i32(location.as_ref(), sharp);
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.bind_vertex_array(None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_texture(target, None);
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_texture(target, None);
             gl.use_program(None);
         }
     }
 
     /// 在同一个上下文上删除程序和纹理。
     pub fn destroy(self, gl: &glow::Context) {
+        #[cfg(target_os = "macos")]
+        self.direct.destroy(gl);
         // SAFETY: 这些对象是本结构在同一个上下文上建的，删除后不再使用（self 被消耗）。
         unsafe {
             gl.delete_program(self.program);
@@ -243,24 +270,69 @@ impl Nv12Renderer {
     }
 }
 
+fn compile(gl: &glow::Context, version: &str, rectangle: bool) -> Result<glow::Program, String> {
+    // SAFETY: 在当前 GL 上下文创建。失败时释放已创建的着色器和程序。
+    unsafe {
+        let program = gl.create_program()?;
+        let define = if rectangle {
+            "\n#define IOSURFACE 1\n"
+        } else {
+            "\n"
+        };
+
+        for (kind, body) in [
+            (glow::VERTEX_SHADER, VERTEX),
+            (glow::FRAGMENT_SHADER, FRAGMENT),
+        ] {
+            let shader = match gl.create_shader(kind) {
+                Ok(shader) => shader,
+                Err(e) => {
+                    gl.delete_program(program);
+                    return Err(e);
+                }
+            };
+            gl.shader_source(shader, &format!("{version}{define}{body}"));
+            gl.compile_shader(shader);
+            if !gl.get_shader_compile_status(shader) {
+                let log = gl.get_shader_info_log(shader);
+                gl.delete_shader(shader);
+                gl.delete_program(program);
+                return Err(format!("着色器编译失败：{log}"));
+            }
+            gl.attach_shader(program, shader);
+            // The program owns a reference until deletion, even on a later failure.
+            gl.delete_shader(shader);
+        }
+        gl.link_program(program);
+        let linked = gl.get_program_link_status(program);
+        if !linked {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(format!("着色器链接失败：{log}"));
+        }
+
+        Ok(program)
+    }
+}
+
 /// 建一张纹理：线性过滤（窗口比画面小时缩小显示）、边缘夹紧。
 ///
 /// # Safety
 /// 调用方保证 GL 上下文有效。
-unsafe fn texture(gl: &glow::Context) -> Result<glow::Texture, String> {
+unsafe fn texture(gl: &glow::Context, target: u32) -> Result<glow::Texture, String> {
     // SAFETY: 由调用方保证上下文有效；参数都是 GL 定义的常量。
     unsafe {
         let tex = gl.create_texture()?;
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.bind_texture(target, Some(tex));
         for (param, value) in [
             (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
             (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
             (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
             (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
         ] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, param, i32::try_from(value).unwrap_or(0));
+            gl.tex_parameter_i32(target, param, i32::try_from(value).unwrap_or(0));
         }
-        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_texture(target, None);
         Ok(tex)
     }
 }
