@@ -2345,7 +2345,6 @@ impl MediaSender {
             Fec::Xor => parity_for(&packets, ratio),
             Fec::Rs => rs_parity_for(&packets, ratio),
         };
-        packets.extend(parity);
         let request = if dependent && self.reports {
             reports::REQUEST_CONFIRMATION
         } else {
@@ -2353,8 +2352,9 @@ impl MediaSender {
         };
         let out: Vec<Outgoing> = packets
             .into_iter()
+            .chain(parity)
             .map(|p| {
-                let mut body = Writer::new();
+                let mut body = Writer::with_capacity(crate::proto::VIDEO_HEADER_LEN + p.data.len());
                 p.header.encode(&mut body);
                 body.bytes(&p.data);
                 Outgoing {

@@ -192,7 +192,7 @@ pub fn encode_datagram(header: &Header, payload: &[u8]) -> Result<Vec<u8>, Error
             max: MAX_DATAGRAM,
         });
     }
-    let mut w = Writer::new();
+    let mut w = Writer::with_capacity(len);
     header.encode(&mut w);
     w.bytes(payload);
     Ok(w.into_vec())
@@ -1237,6 +1237,32 @@ mod tests {
         let (decoded, payload) = decode_datagram(&bytes).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(payload, b"abc");
+    }
+
+    #[test]
+    fn datagram_keeps_the_same_wire_bytes_up_to_the_size_limit() {
+        let header = Header {
+            channel: Channel::Video,
+            flags: 1,
+            conn_id: 23,
+            seq: 42,
+            send_time: Time(654_321),
+        };
+        let max = MAX_DATAGRAM - HEADER_LEN;
+        let data = [0x5a; MAX_DATAGRAM];
+        for n in [0, 1, VIDEO_HEADER_LEN, max - 1, max] {
+            let mut expected = Writer::new();
+            header.encode(&mut expected);
+            expected.bytes(&data[..n]);
+            assert_eq!(
+                encode_datagram(&header, &data[..n]).unwrap(),
+                expected.into_vec()
+            );
+        }
+        assert!(matches!(
+            encode_datagram(&header, &data[..=max]),
+            Err(Error::PayloadTooLarge { .. })
+        ));
     }
 
     #[test]

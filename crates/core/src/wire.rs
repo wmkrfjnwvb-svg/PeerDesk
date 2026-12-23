@@ -114,6 +114,14 @@ impl Writer {
         Self { buf: Vec::new() }
     }
 
+    /// 已知包的编码长度时，一次分配包头和载荷的空间。
+    #[must_use]
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(bytes),
+        }
+    }
+
     /// 写一个 u8。
     pub fn u8(&mut self, v: u8) -> &mut Self {
         self.buf.push(v);
