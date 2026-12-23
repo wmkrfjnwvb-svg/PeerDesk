@@ -1194,8 +1194,13 @@ impl MediaSender {
         for (id, bps) in effects.probes {
             if self.codec == Codec::H264 && self.reports && id & IDLE_PROBE_ID_BASE != 0 {
                 self.record_idle_sample(id, bps);
-            } else if id & START_PROBE_ID_BASE != 0 {
-                self.start_probe_result(now, bps);
+            } else if id & START_PROBE_ID_BASE != 0
+                && self
+                    .start_probe
+                    .is_some_and(|p| p.id == id && p.started.is_some())
+            {
+                // 逐包估计器对每组只结算一次。已知组号的低值无需再等一轮 RTT。
+                self.record_start_probe(now, bps, true);
             }
         }
     }
@@ -1226,6 +1231,10 @@ impl MediaSender {
 
     /// 起步探测有了一个结果（接收端测得的包串速率）。
     fn start_probe_result(&mut self, now: Time, result_bps: u64) {
+        self.record_start_probe(now, result_bps, false);
+    }
+
+    fn record_start_probe(&mut self, now: Time, result_bps: u64, same_group: bool) {
         let Some(p) = self.start_probe.as_mut() else {
             return;
         };
@@ -1235,7 +1244,7 @@ impl MediaSender {
         p.round_bps = p.round_bps.max(result_bps);
         // 反馈不带组号：上一组收尾的结果可能在这一组之后才到。比上一组的目标高的一定是这一组的，马上判；
         // 否则先记着，等这一组的结果有时间回来（见 `start_probe_settled`）再用这一轮收到的最高值判
-        if result_bps <= p.prev_target_bps && !self.start_probe_settled(now) {
+        if !same_group && result_bps <= p.prev_target_bps && !self.start_probe_settled(now) {
             self.event(format!(
                 "起步探测：收到 {} kbps，可能是上一组的，等这一组的结果",
                 result_bps / 1000
@@ -2142,6 +2151,19 @@ impl MediaSender {
         refine: impl Into<RefineStatus>,
         hint: Option<Hint>,
     ) -> Result<Vec<Outgoing>, Error> {
+        self.finish_capture(now, job, encoded, refine, hint, false)
+    }
+
+    /// 编码线程附上本任务实际看到的变化。静止补清和旧调用不能用作升帧依据。
+    pub fn finish_capture(
+        &mut self,
+        now: Time,
+        job: &FrameJob,
+        encoded: Option<EncodedFrame>,
+        refine: impl Into<RefineStatus>,
+        hint: Option<Hint>,
+        changed: bool,
+    ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
         let status = refine.into();
         self.refine = matches!(status, RefineStatus::Pending | RefineStatus::Deferred);
@@ -2191,6 +2213,33 @@ impl MediaSender {
             job.budget,
             encoded.qp,
         );
+        if self.governor.can_recover_burst() {
+            // 只在实际变化的硬编帧、近期反馈、低排队和足够交网余量下提前回来。
+            // 任一缺测、换源关键帧、补清或重传压力都要重新积累证据。
+            let safe = self.encode_hw
+                && self.codec == Codec::H264
+                && self.reports
+                && changed
+                && !encoded.key
+                && !job.rate_stale
+                && !job.retry_refine
+                && job.lost.is_empty()
+                && job.budget != 0
+                && encoded.payload.len() <= job.budget.saturating_mul(2)
+                && job.burst_limit.is_none()
+                && job.scale_permille == crate::scale::FULL_PERMILLE
+                && (1..=16_666).contains(&encode_us)
+                && self.network.observation_age(now) <= 40_000
+                && self.last_observation().is_some_and(|o| {
+                    (1..=100_000).contains(&o.rtt_us)
+                        && o.feedback.loss_permille == 0
+                        && o.feedback.queue_delay_us <= 16_666
+                        && o.in_flight.saturating_mul(8_000_000)
+                            <= self.rate_bps().saturating_mul(o.rtt_us + 20_000)
+                });
+            self.governor
+                .recover_burst(now, encoded.payload.len(), job.rate_bps, safe);
+        }
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
@@ -3898,6 +3947,32 @@ mod tests {
         done.start_probe_result(Time(10_000), 9_000_000);
         assert!(!done.start_probing());
         assert!(done.take_events().is_empty());
+    }
+
+    #[test]
+    fn matching_probe_id_closes_a_slow_round_without_reusing_an_older_result() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.set_reports(true);
+        tx.set_start_probe(true);
+        tx.probe_on_candidate(Time(1), tx.rate_bps() * 3);
+        let first = tx.take_probes().pop().unwrap();
+        let report = |id, bps| Effects {
+            notes: Vec::new(),
+            probes: vec![(id, bps)],
+        };
+        tx.apply_network(Time(50_000), report(first.id, first.target_bps));
+        let second = tx.take_probes().pop().unwrap();
+        let slow = first.target_bps / 2;
+        tx.apply_network(Time(60_000), report(first.id, second.target_bps));
+        assert_eq!(tx.start_probe.unwrap().round_bps, 0);
+        assert!(tx.take_probes().is_empty());
+        tx.start_probe_result(Time(70_000), slow);
+        assert!(tx.start_probing(), "无组号仍需等迟报");
+        let rate = tx.rate_bps();
+        tx.apply_network(Time(80_000), report(second.id, slow));
+        assert!(!tx.start_probing());
+        assert!(tx.take_probes().is_empty());
+        assert_eq!(tx.rate_bps(), rate, "估计器已结算，不能再抬码率");
     }
 
     /// 还没有往返时间时（会话刚开始，`rtt_us` 为 0）按 100 ms 估：这一组的结果回来的等待时间照样有明确的界。

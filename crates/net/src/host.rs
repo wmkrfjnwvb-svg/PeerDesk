@@ -366,6 +366,15 @@ impl HostOptions {
     }
 }
 
+#[derive(Default)]
+struct SendWork {
+    feedback: crate::diag::WorkTime,
+    tick: crate::diag::WorkTime,
+    packetize: crate::diag::WorkTime,
+    dispatch: crate::diag::WorkTime,
+    submit: crate::diag::WorkTime,
+}
+
 /// 把发送队列里现在可以发的视频分片（和探测包）发出去。节奏器是唯一出口：发送速率由网络控制器给
 /// （老的估计器按 `PEERDESK_PACE` 开关）。每个发出的包记进发送历史，等到达报告对账。
 fn send_paced(
@@ -374,17 +383,25 @@ fn send_paced(
     pacer: &mut peerdesk_core::pacer::Pacer,
     pacing: bool,
     media: &mut MediaSender,
+    work: &mut SendWork,
 ) -> Result<(), NetError> {
     let now = link.now();
-    let batch = media.dispatch_ready(now, pacer, pacing);
-    for o in batch.packets {
-        if !source.current() {
-            return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
-        }
-        let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
-        media.on_packet_dispatched(link.now(), seq, &o, Some(batch.rate_bps));
+    let batch = work
+        .dispatch
+        .measure(|| media.dispatch_ready(now, pacer, pacing));
+    if batch.packets.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    work.submit.measure(|| {
+        for o in batch.packets {
+            if !source.current() {
+                return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
+            }
+            let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
+            media.on_packet_dispatched(link.now(), seq, &o, Some(batch.rate_bps));
+        }
+        Ok(())
+    })
 }
 
 /// 网络控制器的定时任务间隔（WebRTC GoogCC 的 `kUpdateIntervalMs`）。
@@ -467,7 +484,7 @@ impl EncodeDone {
             );
         }
         let (encoded, refine) = self.result?;
-        media.finish_with_hint(now, &self.job, encoded, refine, self.hint)
+        media.finish_capture(now, &self.job, encoded, refine, self.hint, self.changed)
     }
 }
 
@@ -946,6 +963,7 @@ impl Accepted {
         let mut last_stats = media.stats();
         let mut last_encode_us = 0u64;
         let mut encode_window = crate::diag::EncodeWindow::default();
+        let mut send_work = SendWork::default();
         let mut last_budget = 0usize;
         let mut picture_scale = None;
         let mut last_quic = link.quic_stats();
@@ -1017,7 +1035,7 @@ impl Accepted {
                         },
                         // 控制通道的数据报是观看端的反馈：哪些帧到了、链路有没有积压。
                         Channel::Control => {
-                            match media.on_control_feedback(link.now(), header.flags, &payload, &mut peer_stage) {
+                            match send_work.feedback.measure(|| media.on_control_feedback(link.now(), header.flags, &payload, &mut peer_stage)) {
                                 Ok(result) => {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
                                         bad_datagrams = bad_datagrams.saturating_add(1);
@@ -1032,7 +1050,7 @@ impl Accepted {
                                     }
                                     result.effect.apply(&mut media, &mut pacer);
                                     if network {
-                                        if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) {
+                                        if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) {
                                             break e.to_string();
                                         }
                                     }
@@ -1156,7 +1174,7 @@ impl Accepted {
                     let scale = done.job.scale_permille;
                     let view = done.job.view;
                     media.set_max_payload(link.max_payload());
-                    let out = match done.finish(&mut media, link.now(), journal.as_ref()) {
+                    let out = match send_work.packetize.measure(|| done.finish(&mut media, link.now(), journal.as_ref())) {
                         Ok(out) => out,
                         Err(e) => {
                             failed = true;
@@ -1181,7 +1199,7 @@ impl Accepted {
                         picture_scale = Some(visible_scale(visible, actual));
                     }
                     pacer.push(out);
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
                 _ = cc_tick.tick() => {
@@ -1190,19 +1208,23 @@ impl Accepted {
                         break crate::node::FEEDBACK_LOST.to_owned();
                     }
                     // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
-                    media.on_tick(link.now());
+                    send_work.tick.measure(|| media.on_tick(link.now()));
                     if let Some(j) = &journal {
                         j.measures(&mut media);
                     }
                     for cluster in media.take_probes_for(&pacer) {
                         pacer.push_probe(cluster);
                     }
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) { break e.to_string(); }
                 }
                 _ = pace_tick.tick(), if !pacer.is_empty() => {
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) { break e.to_string(); }
                 }
                 _ = stats_tick.tick() => {
+                    let work = std::mem::take(&mut send_work);
+                    crate::note!(info, target: "peerdesk::stats",
+                        "发送同步耗时 次数/均值ns/最大ns feedback={} cc_tick={} finish_frame={} dispatch={} submit_batch={}",
+                        work.feedback, work.tick, work.packetize, work.dispatch, work.submit);
                     let now = media.stats();
                     // 这一秒的平均编码耗时；这一秒没编码（画面静止）时沿用上一帧的
                     let (encode_us, convert_us) = match window {

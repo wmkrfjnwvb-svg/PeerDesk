@@ -629,6 +629,8 @@ pub async fn run(
     let mut stats_tick = tokio::time::interval(STATS_EVERY);
     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut window = StatsWindow::default();
+    let mut receive_work = crate::diag::WorkTime::default();
+    let mut report_work = crate::diag::WorkTime::default();
     let mut last_quic = link.quic_stats();
     let mut waiting_input: Option<peerdesk_core::time::Time> = None;
     // 操作到画面的新算法（见 peerdesk_core::reaction）：对方随帧发“包含到第几个输入”时才有
@@ -826,9 +828,9 @@ pub async fn run(
                     Channel::Video => {
                         let now = link.now();
                         feedback_schedule.received();
-                        match media.on_datagram_deferred_bounded(
+                        match receive_work.measure(|| media.on_datagram_deferred_bounded(
                             now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
-                        ) {
+                        )) {
                             Ok((jobs, overflow)) => {
                                 if overflow {
                                     window.decode_overflows = window.decode_overflows.saturating_add(1);
@@ -946,6 +948,11 @@ pub async fn run(
                     window.handoff.ms(),
                     window.decode_overflows,
                 );
+                let rx = std::mem::take(&mut receive_work);
+                let report = std::mem::take(&mut report_work);
+                crate::note!(info, target: "peerdesk::stats",
+                    "接收同步耗时 次数/均值ns/最大ns receive_datagram={} feedback_poll={} quic_rtt_us={}",
+                    rx, report, link.rtt().as_micros());
                 let quic = link.quic_stats();
                 crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
                 last_quic = quic;
@@ -1002,7 +1009,7 @@ pub async fn run(
                     break format!("connection lost：{} 秒没有收到对端的数据", SILENCE_LOST_US / 1_000_000);
                 }
                 // 反馈：哪些帧到了、排队延迟、丢包率、接收速率。
-                let check = feedback_schedule.poll(&mut media, now);
+                let check = report_work.measure(|| feedback_schedule.poll(&mut media, now));
                 for frame_id in check.expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }

@@ -1,0 +1,139 @@
+world 1
+name office-1223-W18
+width 1280
+height 720
+fps 30
+codec h264
+byte_model default
+encode_time qsv-windows/8003
+rng_layout 1
+seed 18
+estimator frame-v1
+profile wireless
+policy office
+start_bps 700000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 28
+phase.0 action=pointer frames=150
+phase.1 action=scrolling frames=180
+phase.2 action=pointer frames=150
+phase.3 action=typing frames=30
+phase.4 action=scrolling frames=30
+phase.5 action=pointer frames=120
+phase.6 action=typing frames=30
+phase.7 action=pointer frames=240
+phase.8 action=typing frames=60
+phase.9 action=pointer frames=30
+phase.10 action=typing frames=60
+phase.11 action=pointer frames=30
+phase.12 action=typing frames=60
+phase.13 action=pointer frames=810
+phase.14 action=scrolling frames=270
+phase.15 action=pointer frames=30
+phase.16 action=scrolling frames=30
+phase.17 action=pointer frames=30
+phase.18 action=scrolling frames=30
+phase.19 action=typing frames=60
+phase.20 action=pointer frames=30
+phase.21 action=scrolling frames=60
+phase.22 action=pointer frames=30
+phase.23 action=scrolling frames=30
+phase.24 action=typing frames=30
+phase.25 action=scrolling frames=30
+phase.26 action=typing frames=30
+phase.27 action=pointer frames=5
+links 90
+link.0 at=0 delay_us=21175 jitter_us=3838 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.1 at=1000000 delay_us=31449 jitter_us=8568 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.2 at=2000000 delay_us=24208 jitter_us=1806 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.3 at=3000000 delay_us=21823 jitter_us=0 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.4 at=4000000 delay_us=18757 jitter_us=267 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.5 at=5000000 delay_us=18989 jitter_us=237 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.6 at=6000000 delay_us=19044 jitter_us=370 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.7 at=7000000 delay_us=18866 jitter_us=364 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.8 at=8000000 delay_us=19448 jitter_us=344 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.9 at=9000000 delay_us=19363 jitter_us=321 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.10 at=10000000 delay_us=18681 jitter_us=316 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.11 at=11000000 delay_us=19355 jitter_us=319 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.12 at=12000000 delay_us=19336 jitter_us=1032 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.13 at=13000000 delay_us=19081 jitter_us=325 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.14 at=14000000 delay_us=19998 jitter_us=537 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.15 at=15000000 delay_us=21733 jitter_us=1865 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.16 at=16000000 delay_us=25164 jitter_us=4987 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.17 at=17000000 delay_us=26309 jitter_us=5329 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.18 at=18000000 delay_us=20450 jitter_us=1729 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.19 at=19000000 delay_us=19316 jitter_us=202 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.20 at=20000000 delay_us=20031 jitter_us=417 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.21 at=21000000 delay_us=19942 jitter_us=443 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.22 at=22000000 delay_us=19572 jitter_us=482 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.23 at=23000000 delay_us=20128 jitter_us=175 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.24 at=24000000 delay_us=19636 jitter_us=444 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.25 at=25000000 delay_us=20004 jitter_us=290 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.26 at=26000000 delay_us=18980 jitter_us=163 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.27 at=27000000 delay_us=19560 jitter_us=261 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.28 at=28000000 delay_us=18868 jitter_us=331 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.29 at=29000000 delay_us=20593 jitter_us=598 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.30 at=30000000 delay_us=19514 jitter_us=159 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.31 at=31000000 delay_us=19855 jitter_us=192 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.32 at=32000000 delay_us=18773 jitter_us=263 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.33 at=33000000 delay_us=19920 jitter_us=57 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.34 at=34000000 delay_us=19268 jitter_us=235 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.35 at=35000000 delay_us=19191 jitter_us=296 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.36 at=36000000 delay_us=19571 jitter_us=229 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.37 at=37000000 delay_us=19336 jitter_us=356 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.38 at=38000000 delay_us=19516 jitter_us=539 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.39 at=39000000 delay_us=19581 jitter_us=538 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.40 at=40000000 delay_us=19193 jitter_us=455 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.41 at=41000000 delay_us=19915 jitter_us=167 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.42 at=42000000 delay_us=19672 jitter_us=116 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.43 at=43000000 delay_us=20209 jitter_us=522 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.44 at=44000000 delay_us=19922 jitter_us=171 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.45 at=45000000 delay_us=19823 jitter_us=506 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.46 at=46000000 delay_us=19497 jitter_us=274 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.47 at=47000000 delay_us=20006 jitter_us=207 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.48 at=48000000 delay_us=19440 jitter_us=374 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.49 at=49000000 delay_us=22162 jitter_us=965 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.50 at=50000000 delay_us=20027 jitter_us=481 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.51 at=51000000 delay_us=19913 jitter_us=350 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.52 at=52000000 delay_us=20279 jitter_us=287 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.53 at=53000000 delay_us=19579 jitter_us=522 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.54 at=54000000 delay_us=19398 jitter_us=221 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.55 at=55000000 delay_us=19689 jitter_us=275 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.56 at=56000000 delay_us=19125 jitter_us=277 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.57 at=57000000 delay_us=19534 jitter_us=992 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.58 at=58000000 delay_us=19939 jitter_us=326 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.59 at=59000000 delay_us=19150 jitter_us=270 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.60 at=60000000 delay_us=18798 jitter_us=185 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.61 at=61000000 delay_us=19082 jitter_us=281 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.62 at=62000000 delay_us=20351 jitter_us=622 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.63 at=63000000 delay_us=19263 jitter_us=201 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.64 at=64000000 delay_us=19335 jitter_us=165 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.65 at=65000000 delay_us=19499 jitter_us=382 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.66 at=66000000 delay_us=19360 jitter_us=957 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.67 at=67000000 delay_us=31735 jitter_us=11596 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.68 at=68000000 delay_us=23294 jitter_us=4439 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.69 at=69000000 delay_us=22811 jitter_us=3364 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.70 at=70000000 delay_us=19080 jitter_us=414 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.71 at=71000000 delay_us=20547 jitter_us=2168 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.72 at=72000000 delay_us=19922 jitter_us=477 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.73 at=73000000 delay_us=21516 jitter_us=2087 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.74 at=74000000 delay_us=22411 jitter_us=2698 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.75 at=75000000 delay_us=19649 jitter_us=390 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.76 at=76000000 delay_us=18777 jitter_us=513 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.77 at=77000000 delay_us=26459 jitter_us=7990 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.78 at=78000000 delay_us=19042 jitter_us=520 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.79 at=79000000 delay_us=34917 jitter_us=8696 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.80 at=80000000 delay_us=25931 jitter_us=3368 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.81 at=81000000 delay_us=22540 jitter_us=1730 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.82 at=82000000 delay_us=27176 jitter_us=5956 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.83 at=83000000 delay_us=24908 jitter_us=3177 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.84 at=84000000 delay_us=23588 jitter_us=2204 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.85 at=85000000 delay_us=20091 jitter_us=811 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.86 at=86000000 delay_us=20102 jitter_us=619 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.87 at=87000000 delay_us=20345 jitter_us=1266 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.88 at=88000000 delay_us=19271 jitter_us=617 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.89 at=89000000 delay_us=22975 jitter_us=285 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

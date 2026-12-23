@@ -50,6 +50,33 @@ impl Stat {
     }
 }
 
+/// 会话循环里的同步操作。单次常常不足 1 µs，聚合时保留纳秒。
+/// 计入被抢占的时间，不含等待下一份数据报或定时器的时间。
+#[cfg(feature = "media")]
+#[derive(Default)]
+pub(crate) struct WorkTime(Stat);
+
+#[cfg(feature = "media")]
+impl WorkTime {
+    pub(crate) fn measure<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let start = std::time::Instant::now();
+        let result = work();
+        self.0
+            .add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        result
+    }
+}
+
+#[cfg(feature = "media")]
+impl std::fmt::Display for WorkTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.count() == 0 {
+            return f.write_str("0/NA/NA");
+        }
+        write!(f, "{}/{}/{}", self.0.count(), self.0.avg(), self.0.max())
+    }
+}
+
 /// 微秒写成毫秒，一位小数。
 #[must_use]
 pub fn tenth_ms(us: u64) -> String {
@@ -329,4 +356,18 @@ mod tests {
             assert!(line.contains(part), "{part} 不在：{line}");
         }
     }
+}
+
+#[cfg(all(test, feature = "media"))]
+#[test]
+fn synchronous_work_preserves_result_and_distinguishes_missing_samples() {
+    let mut work = WorkTime::default();
+    assert_eq!(work.to_string(), "0/NA/NA");
+    let failure: Result<(), u8> = work.measure(|| Err(7));
+    assert_eq!(failure, Err(7));
+    assert_eq!(work.0.count(), 1);
+    assert_eq!(work.0.avg(), work.0.max());
+    let completed = std::mem::take(&mut work);
+    assert!(completed.to_string().starts_with("1/"));
+    assert_eq!(work.to_string(), "0/NA/NA");
 }
