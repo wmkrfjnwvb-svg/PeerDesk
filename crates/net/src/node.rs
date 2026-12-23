@@ -467,6 +467,9 @@ impl LinkTap {
 #[derive(Debug)]
 pub struct Link {
     conn: quinn::Connection,
+    /// 在这条连接第一次提交应用数据报之前，记录空队列的可用空间。
+    #[cfg(feature = "soft")]
+    empty_datagram_space: usize,
     peer: Fingerprint,
     /// 每个通道各自的序号：接收端按通道统计丢包，不同通道的包不能共用一个序号。
     seq: [AtomicU32; 7],
@@ -522,6 +525,8 @@ impl Link {
             .and_then(|certs| certs.first().map(|c| fingerprint_of(c.as_ref())))
             .ok_or(NetError::Protocol("对端没有出示证书"))?;
         Ok(Self {
+            #[cfg(feature = "soft")]
+            empty_datagram_space: conn.datagram_send_buffer_space(),
             conn,
             peer,
             seq: Default::default(),
@@ -607,6 +612,15 @@ impl Link {
             cwnd: s.path.cwnd,
             mtu: s.path.current_mtu,
         }
+    }
+
+    /// QUIC 数据报待组包空间的占用，含队列中各报的元数据和其他通道。
+    /// quinn 还为下一报的元数据预留空间，空队列校准避免多算这一份。
+    /// 队列满时读数可能饱和。已经组包、进入 UDP 或离开本机的部分无法由此判定。
+    #[cfg(feature = "soft")]
+    pub(crate) fn datagram_queue_bytes(&self) -> usize {
+        self.empty_datagram_space
+            .saturating_sub(self.conn.datagram_send_buffer_space())
     }
 
     /// 当前估计的往返延迟。

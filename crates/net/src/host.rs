@@ -1,5 +1,7 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod backlog;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -384,6 +386,7 @@ fn send_paced(
     pacing: bool,
     media: &mut MediaSender,
     work: &mut SendWork,
+    buffer: &mut backlog::Backlog,
 ) -> Result<(), NetError> {
     let now = link.now();
     let batch = work
@@ -397,8 +400,13 @@ fn send_paced(
             if !source.current() {
                 return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
             }
+            let last = buffer.before(&o, || (link.now(), link.datagram_queue_bytes()));
             let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
-            media.on_packet_dispatched(link.now(), seq, &o, Some(batch.rate_bps));
+            let submitted = link.now();
+            if last {
+                buffer.after(submitted, link.datagram_queue_bytes());
+            }
+            media.on_packet_dispatched(submitted, seq, &o, Some(batch.rate_bps));
         }
         Ok(())
     })
@@ -964,6 +972,7 @@ impl Accepted {
         let mut last_encode_us = 0u64;
         let mut encode_window = crate::diag::EncodeWindow::default();
         let mut send_work = SendWork::default();
+        let mut buffer = backlog::Backlog::default();
         let mut last_budget = 0usize;
         let mut picture_scale = None;
         let mut last_quic = link.quic_stats();
@@ -1050,7 +1059,7 @@ impl Accepted {
                                     }
                                     result.effect.apply(&mut media, &mut pacer);
                                     if network {
-                                        if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) {
+                                        if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) {
                                             break e.to_string();
                                         }
                                     }
@@ -1168,7 +1177,8 @@ impl Accepted {
                     };
                     last_encode_us = done.took;
                     window = (window.0.saturating_add(done.took), window.1.saturating_add(done.convert), window.2 + 1);
-                    encode_window.add(done.took, &done.timing, encoded_info(&done.result).map(|info| info.0));
+                    let encoded_bytes = encoded_info(&done.result).map(|info| info.0);
+                    encode_window.add(done.took, &done.timing, encoded_bytes);
                     last_budget = done.job.budget;
                     let frame_id = done.job.frame_id;
                     let scale = done.job.scale_permille;
@@ -1198,8 +1208,11 @@ impl Accepted {
                         let actual = peerdesk_core::scale::encode_size(screen_size, scale, view);
                         picture_scale = Some(visible_scale(visible, actual));
                     }
+                    if let Some(bytes) = encoded_bytes.filter(|&n| n >= backlog::LARGE) {
+                        buffer.queued(bytes, link.now(), &out);
+                    }
                     pacer.push(out);
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
                 _ = cc_tick.tick() => {
@@ -1215,12 +1228,13 @@ impl Accepted {
                     for cluster in media.take_probes_for(&pacer) {
                         pacer.push_probe(cluster);
                     }
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                 }
                 _ = pace_tick.tick(), if !pacer.is_empty() => {
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                 }
                 _ = stats_tick.tick() => {
+                    buffer.flush(link.now(), false);
                     let work = std::mem::take(&mut send_work);
                     crate::note!(info, target: "peerdesk::stats",
                         "发送同步耗时 次数/均值ns/最大ns feedback={} cc_tick={} finish_frame={} dispatch={} submit_batch={}",
@@ -1440,6 +1454,7 @@ impl Accepted {
         drop(last_screen);
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
+        buffer.flush(link.now(), true);
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
         let end = if link.peer_quit() {
             crate::node::END_PEER_QUIT.to_owned()

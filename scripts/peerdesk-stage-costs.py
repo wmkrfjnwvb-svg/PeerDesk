@@ -16,7 +16,32 @@ CAPTURE = re.compile(
     r'最慢同次us=((?:\d{1,20}/){3}\d{1,20})(?![\d/])'
 )
 CAPTURE_STAGES = ('before_wait', 'wait_ready', 'publish', 'pickup')
+BURST = re.compile(
+    r'大帧发送缓冲 frame=(\d{1,10}) payload_bytes=(\d{1,10}) first_us=(\d{1,20}) '
+    r'pacer_us=(\d{1,20}) submit_us=(\d{1,20}) before_bytes=(\d{1,10}) after_bytes=(\d{1,10}) '
+    r'next=(?:NA|(\d{1,10})/(\d{1,7})/(\d{1,10}))(?=\s|$)'
+)
+BURST_HEADER = ['utc_ms', 'frame', 'payload_bytes', 'first_us', 'pacer_us', 'submit_us',
+                'before_bytes', 'after_bytes', 'next_frame', 'next_gap_us', 'next_before_bytes']
 HEADER = ['utc_ms', 'side', 'stage', 'samples', 'avg_us', 'max_us', 'rtt_us']
+
+
+def large_frames(lines, side):
+    if side != 'host':
+        return
+    for line in lines:
+        stamp = STAMP.match(line)
+        if not stamp or 'stats:' not in line:
+            continue
+        record = BURST.search(line)
+        if not record:
+            continue
+        when = datetime.fromisoformat(stamp[1] + '+00:00')
+        row = [int(v) if v is not None else '' for v in record.groups()]
+        if (row[0] == 0 or row[1] < 100_000
+                or (row[7] != '' and (row[7] == 0 or row[8] > 1_000_000))):
+            continue
+        yield (int(round(when.timestamp() * 1000)), *row)
 
 
 def observations(lines, side):
@@ -51,21 +76,25 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--host', type=Path, help='host .log or .log.gz')
     ap.add_argument('--controller', type=Path, help='controller .log or .log.gz')
+    ap.add_argument('--large-frames', action='store_true', help='extract host QUIC queue observations by frame')
     args = ap.parse_args()
+    if args.large_frames and (not args.host or args.controller):
+        ap.error('--large-frames requires --host alone')
     if not args.host and not args.controller:
         ap.error('Specify at least one side')
     rows = []
-    for side, path in vars(args).items():
+    extract = large_frames if args.large_frames else observations
+    for side, path in [('host', args.host), ('controller', args.controller)]:
         if path is None:
             continue
         opener = gzip.open if path.suffix == '.gz' else open
         with opener(path, 'rt', encoding='utf-8', errors='replace') as f:
-            rows.extend(observations(f, side))
+            rows.extend(extract(f, side))
     if not rows:
         raise SystemExit('No timing records. Check the build and log format.')
     writer = csv.writer(sys.stdout)
-    writer.writerow(HEADER)
-    writer.writerows(sorted(rows))
+    writer.writerow(BURST_HEADER if args.large_frames else HEADER)
+    writer.writerows(rows if args.large_frames else sorted(rows))
 
 
 if __name__ == '__main__':

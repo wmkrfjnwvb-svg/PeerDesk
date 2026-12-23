@@ -66,3 +66,24 @@ python3 scripts/peerdesk-stage-costs.py --host host.log.gz --controller controll
 | capture_total | 同一批通知对应的四段之和，报告平均值和最大值 |
 
 每一行以 slowest_capture_ 开头的字段记录该窗口总耗时最长的**同一次**观察，数值在 avg_us，样本数为 1。普通分段未单独采集最大值，max_us 留空。聚合平均用 samples 加权。留意采集等待可能包含应用自身绘制，也可能碰巧是无关画面变化。该时间与已有注入到变化时间重叠，不能再次加到端到端时间上。
+
+## 大帧提交前后的 QUIC 数据报缓冲
+
+被控端日志可单独导出一份 CSV。
+
+```bash
+python3 scripts/peerdesk-stage-costs.py --host host.log.gz --large-frames > large-frames.csv
+```
+
+每行记录编码净载荷至少 100,000 字节且提交了首末原始分片的帧。按会话和帧号对齐两端记录。日志在统计时钟或会话退出时批量写出，utc_ms 只代表写日志的时间。首末片均排除校验、补发与探测。抽样不会等确认或改发送顺序。
+
+| 列 | 含义 |
+|---|---|
+| frame / payload_bytes | 帧号、编码净载荷字节数 |
+| first_us | 该连接单调时钟上的首片提交前时刻 |
+| pacer_us | 提交到节奏器前至首片交给 QUIC 前，包括本地调度 |
+| submit_us | 首片交网前到最后原始分片交网后，含跨批节奏等待 |
+| before_bytes / after_bytes | 首片提交前、最后原始分片提交后的 QUIC 数据报缓冲占用 |
+| next_frame / next_gap_us / next_before_bytes | 一秒内下一次提交的原始首片帧号、距前帧末片提交结束的间隔、此时缓冲占用 |
+
+空队列按连接首次交给应用前的可用空间校准。占用包含所有待组包数据报及元数据，满时会饱和。空值表示没有观察到后继，零表示采样当时没有待组包的数据报。原始分片提交完以后仍可能继续发纠错包。已经组装到 QUIC 包、等待系统 UDP 发送或进入真实链路的字节不在这个数内。该测量不能证明实际出网时刻、单向延迟或丢包。记录未完成时可查同一窗口的 omitted。未记录这组字段的旧版本不能补算。
