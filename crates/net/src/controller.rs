@@ -9,7 +9,7 @@ use peerdesk_core::crypto::Suite;
 use peerdesk_core::file::FileMeta;
 use peerdesk_core::frame::Picture;
 use peerdesk_core::input::{InputEvent, InputSender};
-use peerdesk_core::media::reports::Schedule;
+use peerdesk_core::media::reports::{Report, Schedule};
 use peerdesk_core::media::{DecodeJob, DecodeWorker, MediaReceiver};
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose};
 use peerdesk_core::reaction::{FrameStamp, ReactionTracker, ReactionWindow, Shown};
@@ -28,6 +28,23 @@ use crate::stream::{
 };
 use crate::view_record::{view_frame, ViewJournal, ViewParams};
 use crate::{Fingerprint, Link, NetError};
+
+/// 阶段快照的内层只容纳普通网络反馈。单独的送达确认要保留外层标志，
+/// 否则发送端会把没有到达记录的补确认误当成新的零丢包、零排队测量。
+fn network_feedback(
+    report: Option<Report>,
+    send: impl FnOnce(u8, &[u8]) -> Result<u32, NetError>,
+) -> Result<Option<Vec<u8>>, NetError> {
+    let Some(report) = report else {
+        return Ok(None);
+    };
+    let flags = report.control_flags();
+    if flags == 0 {
+        return Ok(Some(report.body));
+    }
+    send(flags, &report.body)?;
+    Ok(None)
+}
 
 /// 输入包的重发间隔：有未确认的事件时按这个间隔重发。
 const INPUT_RESEND: Duration = Duration::from_millis(20);
@@ -1013,17 +1030,18 @@ pub async fn run(
                 for frame_id in check.expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
-                let feedback = check.report.map(|mut report| {
-                    if let Some(history) = startup_history.as_mut() {
-                        if report.control_flags() == 0 {
-                            history.protect(&mut report.body, link.max_payload());
-                        }
-                        if media.last_feedback().is_some_and(|fb| fb.floor != 0) {
-                            startup_history = None;
-                        }
+                let mut feedback = match network_feedback(check.report, |flags, body| {
+                    link.send_flags(Channel::Control, flags, body)
+                }) {
+                    Ok(body) => body,
+                    Err(e) => break e.to_string(),
+                };
+                if let (Some(history), Some(body)) = (startup_history.as_mut(), feedback.as_mut()) {
+                    history.protect(body, link.max_payload());
+                    if media.last_feedback().is_some_and(|fb| fb.floor != 0) {
+                        startup_history = None;
                     }
-                    report.body
-                });
+                }
                 if stage_on && stage_outbox.dirty() {
                     let limit = link.max_payload();
                     let combined = stage_outbox.envelope(now, feedback.clone())
@@ -1302,6 +1320,44 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
 #[cfg(test)]
 mod tests {
     use super::reaction_summary;
+
+    #[test]
+    fn confirmations_keep_their_flag_and_cannot_become_stage_feedback() {
+        use peerdesk_core::media::reports::{Reason, Report, DELIVERY_ONLY};
+
+        let report = |reason| {
+            Some(Report {
+                reason,
+                body: vec![17, 3],
+            })
+        };
+        let mut sent = Vec::new();
+        for reason in [
+            Reason::Missing,
+            Reason::Received,
+            Reason::Settled,
+            Reason::Idle,
+        ] {
+            let body = super::network_feedback(report(reason), |flags, data| {
+                sent.push((flags, data.to_vec()));
+                Ok(0)
+            })
+            .unwrap();
+            assert_eq!(body, Some(vec![17, 3]));
+        }
+        assert!(sent.is_empty());
+        let body = super::network_feedback(report(Reason::Confirmation), |flags, data| {
+            sent.push((flags, data.to_vec()));
+            Ok(1)
+        })
+        .unwrap();
+        assert!(body.is_none());
+        assert_eq!(sent, [(DELIVERY_ONLY, vec![17, 3])]);
+        let error = super::network_feedback(report(Reason::Confirmation), |_, _| {
+            Err(super::NetError::Closed("stopped".to_owned()))
+        });
+        assert!(error.is_err());
+    }
 
     #[test]
     fn reaction_summary_is_median_and_max_in_ms() {
