@@ -11,6 +11,8 @@
 //! * 能在显卡上缩放、转颜色的系统（macOS 的 ScreenCaptureKit）按会话要的编码尺寸直接交 NV12 显卡画面
 //!   （[`Frame::Gpu`]），CPU 不碰像素；内容比较不了，系统交来新画面就算变了（它只在画面变了时交）。
 
+mod response;
+
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -265,6 +267,8 @@ impl CaptureStats {
 struct State {
     /// 最新的一帧。
     latest: Option<Frame>,
+    /// 和最新画面一起替换，跳帧时不得把前一帧的耗时算到新帧上。
+    read: Option<response::Read>,
     /// 最近一次发布首帧时的变化计数，同帧一起在锁内切换。
     generation: u64,
     /// 变化计数：`latest` 每换一次加一，第一帧是 1。
@@ -345,7 +349,14 @@ impl Shared {
     }
 
     /// 同一读取器内去重。读取器重开后即使桌面没变，第一帧也要唤醒会话。
-    fn publish(&self, frame: Frame, took: Duration, resumed: bool) -> Option<Screen> {
+    fn publish(
+        &self,
+        frame: Frame,
+        waiting: Instant,
+        ready: Instant,
+        resumed: bool,
+    ) -> Option<Screen> {
+        let took = ready.elapsed();
         let previous = {
             let mut st = self.lock();
             st.stats.grabs = st.stats.grabs.saturating_add(1);
@@ -367,6 +378,11 @@ impl Shared {
         let (old, returned, wake) = {
             let mut st = self.lock();
             let old = st.latest.replace(frame);
+            st.read = Some(response::Read {
+                waiting,
+                ready,
+                published: Instant::now(),
+            });
             st.seq = st.seq.saturating_add(1);
             st.stats.frames = st.seq;
             if resumed {
@@ -472,7 +488,7 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         match result {
             Ok(Some((frame, started))) => {
                 next = started + g.pacing().read_gap(interval);
-                spare = shared.publish(frame, started.elapsed(), failures != 0);
+                spare = shared.publish(frame, now, started, failures != 0);
                 failures = 0;
             }
             Ok(None) => {}
@@ -501,6 +517,7 @@ pub struct ScreenCapture {
     thread: Option<JoinHandle<()>>,
     /// 上次写诊断日志时的统计（算这一秒的增量）。
     reported: CaptureStats,
+    response: response::Response,
     /// 整个会话期间系统定时器精度 1 ms（见 [`crate::timer`]）：跟着这个对象，不跟着里面会重开的读取器。
     /// 放在最后：采集线程停了才放开。
     _timer: FineTimer,
@@ -549,6 +566,7 @@ impl ScreenCapture {
             current_generation: 0,
             thread: Some(thread),
             reported: CaptureStats::default(),
+            response: response::Response::default(),
             _timer: timer,
         };
         let failed = {
@@ -586,6 +604,13 @@ impl ScreenCapture {
         let fresh = st.latest.clone().filter(|_| st.seq != self.current_seq);
         if let Some(latest) = fresh {
             let old = self.current.replace(latest);
+            if let Some(read) = st.read {
+                self.response.pickup(
+                    read,
+                    Instant::now(),
+                    st.generation != self.current_generation,
+                );
+            }
             self.current_seq = st.seq;
             self.current_generation = st.generation;
             if st.returned.is_none() && matches!(old, Some(Frame::Rgb(_))) {
@@ -607,8 +632,9 @@ impl ScreenCapture {
 }
 
 impl ScreenSource for ScreenCapture {
-    #[cfg(windows)]
     fn on_interaction(&self) {
+        self.response.input(Instant::now());
+        #[cfg(windows)]
         if let Some(worker) = &self.thread {
             worker.thread().unpark();
         }
@@ -661,7 +687,7 @@ impl ScreenSource for ScreenCapture {
         let avg = spent
             .checked_div(u32::try_from(grabs).unwrap_or(u32::MAX))
             .unwrap_or_default();
-        let line = format!(
+        let mut line = format!(
             "采集 新画面 {} 帧，读取 {} 次，读取耗时 {:.1}/{:.1} ms；{}；出错重开 {} 次{}{}",
             now.frames.saturating_sub(self.reported.frames),
             grabs,
@@ -685,6 +711,7 @@ impl ScreenSource for ScreenCapture {
                 .map_or_else(String::new, |e| format!("（{e}）")),
             sys.map_or_else(String::new, |c| c.describe()),
         );
+        line.push_str(&self.response.take_line());
         self.reported = now;
         Some(line)
     }
@@ -860,6 +887,22 @@ mod tests {
 
     fn color(cap: &mut ScreenCapture) -> u32 {
         cap.snapshot().unwrap().pixels()[0]
+    }
+
+    #[test]
+    fn interaction_timing_follows_the_picture_the_session_actually_picks_up() {
+        let s = script(&[Step::Color(1)]);
+        let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
+        cap.on_interaction();
+        push(&s, &[Step::Color(1)]);
+        drain(&s);
+        assert_eq!(color(&mut cap), 1);
+        assert!(!cap.stats_line().unwrap().contains("输入后采集"));
+        push(&s, &[Step::Color(2), Step::Color(3)]);
+        drain(&s);
+        assert_eq!(color(&mut cap), 3);
+        assert!(cap.stats_line().unwrap().contains("合计us=1/"));
+        assert!(!cap.stats_line().unwrap().contains("输入后采集"));
     }
 
     #[test]

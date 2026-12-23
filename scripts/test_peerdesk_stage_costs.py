@@ -20,6 +20,17 @@ class CostTests(unittest.TestCase):
         self.assertEqual(rows[3][3:], (0, '', '', ''))
         self.assertEqual(rows[4][3:], (1, '', '', 0))
 
+    def test_capture_waits_preserve_the_single_slowest_observation(self):
+        line = ('2026-12-23 15:12:46Z INFO  stats: 采集 新画面 3 帧；输入后采集 '
+                '次数/等读取/等就绪/处理发布/会话取走 合计us=2/5/9/4/7 最慢同次us=5/4/3/1')
+        rows = {r[2]: r[3:] for r in observations([line], 'host')}
+        self.assertEqual(rows['capture_total'], (2, 12.5, 13, ''))
+        self.assertEqual(rows['capture_wait_ready'], (2, 4.5, '', ''))
+        self.assertEqual(rows['slowest_capture_wait_ready'], (1, 4, '', ''))
+        self.assertEqual(len(rows), 9)
+        self.assertEqual(list(observations([line], 'controller')), [])
+        self.assertEqual(list(observations([line.replace('us=2/', 'us=0/'), line + '/8'], 'host')), [])
+
     def test_only_known_stages_are_kept(self):
         prefix = '2026-12-23 15:12:46Z INFO  '
         rows = list(observations([

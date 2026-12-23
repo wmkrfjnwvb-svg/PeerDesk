@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract local CPU-side stage timing and router observations, omitting all other log data."""
+"""Extract capture, local stage and router timing, omitting all other log data."""
 import argparse
 import csv
 from datetime import datetime
@@ -11,6 +11,11 @@ import sys
 STAMP = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)Z\s')
 COUNTED = re.compile(r'\b(feedback|cc_tick|finish_frame|dispatch|submit_batch|receive_datagram|feedback_poll)=(\d+)/(\d+|NA)/(\d+|NA)\b')
 ROUND_TRIP = re.compile(r'\b(quic_rtt_us|router_min_rtt_us)=(\d+|NA)\b')
+CAPTURE = re.compile(
+    r'输入后采集 [^\n]*?合计us=(\d{1,20})/((?:\d{1,20}/){3}\d{1,20}) '
+    r'最慢同次us=((?:\d{1,20}/){3}\d{1,20})(?![\d/])'
+)
+CAPTURE_STAGES = ('before_wait', 'wait_ready', 'publish', 'pickup')
 HEADER = ['utc_ms', 'side', 'stage', 'samples', 'avg_us', 'max_us', 'rtt_us']
 
 
@@ -21,6 +26,18 @@ def observations(lines, side):
             continue
         when = datetime.fromisoformat(match[1] + '+00:00')
         ts = int(round(when.timestamp() * 1000))
+        # The four durations in the slow sample belong to one observation.
+        # No individual per-stage maximum is defined by this log format.
+        capture = CAPTURE.search(line) if side == 'host' else None
+        if capture:
+            n = int(capture[1])
+            sums = list(map(int, capture[2].split('/')))
+            worst = list(map(int, capture[3].split('/')))
+            if n and all(s >= w for s, w in zip(sums, worst)) and sum(sums) <= n * sum(worst):
+                yield ts, side, 'capture_total', n, sum(sums) / n, sum(worst), ''
+                for stage, total, slow in zip(CAPTURE_STAGES, sums, worst):
+                    yield ts, side, 'capture_' + stage, n, total / n, '', ''
+                    yield ts, side, 'slowest_capture_' + stage, 1, slow, '', ''
         for metric, value in ROUND_TRIP.findall(line):
             yield ts, side, metric, int(value != 'NA'), '', '', '' if value == 'NA' else int(value)
         for stage, count, avg, peak in COUNTED.findall(line):
