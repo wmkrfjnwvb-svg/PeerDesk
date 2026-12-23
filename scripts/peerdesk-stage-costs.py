@@ -9,7 +9,10 @@ import re
 import sys
 
 STAMP = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)Z\s')
-COUNTED = re.compile(r'\b(feedback|cc_tick|finish_frame|dispatch|submit_batch|receive_datagram|feedback_poll)=(\d+)/(\d+|NA)/(\d+|NA)\b')
+COUNTED = re.compile(
+    r'\b(feedback|cc_tick|finish_frame|dispatch|submit_batch|receive_datagram|feedback_poll|'
+    r'receive_single_ready|receive_large_ready)=(\d+)/(\d+|NA)/(\d+|NA)\b'
+)
 ROUND_TRIP = re.compile(r'\b(quic_rtt_us|router_min_rtt_us)=(\d+|NA)\b')
 CAPTURE = re.compile(
     r'输入后采集 [^\n]*?合计us=(\d{1,20})/((?:\d{1,20}/){3}\d{1,20}) '

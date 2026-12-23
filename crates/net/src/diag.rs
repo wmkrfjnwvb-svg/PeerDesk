@@ -58,6 +58,11 @@ pub(crate) struct WorkTime(Stat);
 
 #[cfg(feature = "media")]
 impl WorkTime {
+    /// 复用已量过的单次耗时，分类记录时不再次读时钟。
+    pub(crate) fn record_ns(&mut self, ns: u64) {
+        self.0.add(ns);
+    }
+
     pub(crate) fn measure<T>(&mut self, work: impl FnOnce() -> T) -> T {
         self.measure_timed(work).0
     }
@@ -67,7 +72,7 @@ impl WorkTime {
         let start = std::time::Instant::now();
         let result = work();
         let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.0.add(ns);
+        self.record_ns(ns);
         (result, ns)
     }
 }
@@ -378,4 +383,10 @@ fn synchronous_work_preserves_result_and_distinguishes_missing_samples() {
     let (value, elapsed) = work.measure_timed(|| 23);
     assert_eq!(value, 23);
     assert_eq!(work.to_string(), format!("1/{elapsed}/{elapsed}"));
+    let mut subset = WorkTime::default();
+    subset.record_ns(elapsed);
+    assert_eq!(subset.to_string(), work.to_string());
+    subset.record_ns(0);
+    assert_eq!(subset.to_string(), format!("2/{}/{elapsed}", elapsed / 2));
+    assert_eq!(work.0.count(), 1);
 }

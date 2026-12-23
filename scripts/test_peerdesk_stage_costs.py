@@ -77,6 +77,16 @@ class CostTests(unittest.TestCase):
         self.assertEqual([row[1:9] for row in rows],
                          [(1, 0, 0, 4, 9, 9, 0, 0), (1, 0, 1, 4, 9, 9, 0, 1)])
 
+    def test_completed_datagram_samples_keep_their_own_denominators(self):
+        line = ('2026-12-23 15:12:46.456Z INFO  stats: 接收同步耗时 次数/均值ns/最大ns '
+                'receive_datagram=302/711/32216 feedback_poll=8/3070/9698 quic_rtt_us=21230 '
+                'receive_single_ready=12/2189/32216 receive_large_ready=1/32216/32216')
+        rows = {row[2]: row[3:] for row in observations([line], 'controller')}
+        self.assertEqual(rows['receive_datagram'], (302, 0.711, 32.216, ''))
+        self.assertEqual(rows['receive_single_ready'], (12, 2.189, 32.216, ''))
+        self.assertEqual(rows['receive_large_ready'], (1, 32.216, 32.216, ''))
+        self.assertEqual(len(rows), 5)
+
     def test_missing_values_are_distinct_from_real_zero(self):
         prefix = '2026-12-23 15:12:46.456Z INFO  stats: '
         rows = list(observations([

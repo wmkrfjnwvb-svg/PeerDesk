@@ -647,6 +647,8 @@ pub async fn run(
     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut window = StatsWindow::default();
     let mut receive_work = crate::diag::WorkTime::default();
+    let mut single_ready = crate::diag::WorkTime::default();
+    let mut large_ready = crate::diag::WorkTime::default();
     let mut report_work = crate::diag::WorkTime::default();
     let mut last_quic = link.quic_stats();
     let mut waiting_input: Option<peerdesk_core::time::Time> = None;
@@ -845,10 +847,18 @@ pub async fn run(
                     Channel::Video => {
                         let now = link.now();
                         feedback_schedule.received();
-                        match receive_work.measure(|| media.on_datagram_deferred_bounded(
+                        let (result, elapsed_ns) = receive_work.measure_timed(|| media.on_datagram_deferred_bounded(
                             now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
-                        )) {
+                        ));
+                        match result {
                             Ok((jobs, overflow)) => {
+                                // 排除多帧同时放行和因容量截断的批次，不能把整批耗时算到某一帧。
+                                if let ([job], false) = (jobs.as_slice(), overflow) {
+                                    single_ready.record_ns(elapsed_ns);
+                                    if job.data.len() >= 100_000 {
+                                        large_ready.record_ns(elapsed_ns);
+                                    }
+                                }
                                 if overflow {
                                     window.decode_overflows = window.decode_overflows.saturating_add(1);
                                 }
@@ -966,10 +976,12 @@ pub async fn run(
                     window.decode_overflows,
                 );
                 let rx = std::mem::take(&mut receive_work);
+                let single = std::mem::take(&mut single_ready);
+                let large = std::mem::take(&mut large_ready);
                 let report = std::mem::take(&mut report_work);
                 crate::note!(info, target: "peerdesk::stats",
-                    "接收同步耗时 次数/均值ns/最大ns receive_datagram={} feedback_poll={} quic_rtt_us={}",
-                    rx, report, link.rtt().as_micros());
+                    "接收同步耗时 次数/均值ns/最大ns receive_datagram={} feedback_poll={} quic_rtt_us={} receive_single_ready={} receive_large_ready={}",
+                    rx, report, link.rtt().as_micros(), single, large);
                 let quic = link.quic_stats();
                 crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
                 last_quic = quic;

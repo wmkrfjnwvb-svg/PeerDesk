@@ -47,6 +47,8 @@ python3 scripts/peerdesk-stage-costs.py --host host.log.gz --controller controll
 | dispatch | 检查节奏器并取出可发送分片，包含空批次 |
 | submit_batch | 非空批次交 QUIC 及发送历史记账，按批统计 |
 | receive_datagram | 接收端处理单个视频数据报，含分片重组、纠错和生成解码任务 |
+| receive_single_ready | 仅统计恰好产生一个解码任务且未溢出的数据报。耗时包含该次收包的同步处理，截止于提交解码队列之前 |
+| receive_large_ready | 上述单任务中，解码码流至少 100,000 字节的子集。含纠错恢复和放行已缓存帧的情形。三个接收指标共用起止时刻，不可相加，也不代表整帧在网络中传输的时间 |
 | feedback_poll | 接收端反馈调度与生成，不含发送 |
 | router_min_rtt_us | 本机到网关的近期探测最小 RTT。没有得到回应时留空 |
 | quic_rtt_us | 主控看到的 QUIC 连接 RTT。和媒体反馈 RTT 分列 |
