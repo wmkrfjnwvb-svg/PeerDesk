@@ -109,3 +109,13 @@ python3 scripts/peerdesk-stage-costs.py --host host.log.gz --admission > admissi
 | reference_us / inflight_us / pacer_us | 等参考帧确认、在途限制、发送节奏器受限后到重新检查的时间 |
 
 后七段相加等于 slow_us。两次检查间只知道前一次决定，包含条件解除后到实际唤醒的时间。编码忙与解码限制都不能当成编解码器自身耗时。这里的 pacer_us 在派发前，大帧表的同名列在编码后，两表的 first_us 含义也不同。按连接和帧号核对样本，避免把不同帧或不同窗口的最大值相加。采集、排队到编码线程实际开始、画面送达和显示须另测。
+
+### 本地动画回环核对
+
+单独运行以下测试，避免其他测试全局日志混入。建议等后台编译和仿真停止后再测稳定时延。
+
+```bash
+cargo test --release -p peerdesk-net --test office_latency animation_to_decoded_pixels -- --ignored --exact --nocapture
+```
+
+测试每 25 ms 尝试更新一次 640×360 画面的黑白标记。每轮 160 次变化，依次设置 20、30、60 fps 上限，仅在本机回环传输。motion 是源序号，offset_us 是写入合成画面的实际相对时刻，shown 是控制端读到的首个不小于该序号的画面。wait_us 是两者相隔时间。若 shown 大于 motion，对应变化已被合并。检查相邻 offset_us 的差，源本身未按时产生时应单独报告。stats_us 为统计输出的 Unix 微秒时间。该测试可核对合并、派发和可读像素，不包含系统采集、跨机网络和物理显示。

@@ -108,6 +108,41 @@ impl ScreenSink for Output {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "真实时钟对照，单独运行并保留输出"]
 async fn input_to_decoded_pixels() {
+    run_office(None).await;
+}
+
+// 只记录低频统计，避免逐帧写日志扰动真实时钟。单独运行此测试，避免串入其他会话。
+struct Stats;
+
+impl log::Log for Stats {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        meta.target() == "peerdesk::stats"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let text = record.args().to_string();
+            if text.starts_with("画面变化待编 ") || text.starts_with("发送 帧 ") {
+                eprintln!("stats_us={} {text}", peerdesk_net::framelog::unix_us());
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "合成 40 Hz 画面，单独运行，对照回环派发与可读像素"]
+async fn animation_to_decoded_pixels() {
+    log::set_logger(&Stats).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    for fps in [20, 30, 60] {
+        eprintln!("animation_fps_limit={fps}");
+        run_office(Some(fps)).await;
+    }
+}
+
+async fn run_office(animation: Option<u32>) {
     let policy = Policy::recommended();
     let any = ([127, 0, 0, 1], 0).into();
     let host_id = Identity::generate().unwrap();
@@ -136,9 +171,9 @@ async fn input_to_decoded_pixels() {
     let root = std::env::temp_dir().join(format!("peerdesk-office-{}", std::process::id()));
     let server = tokio::spawn(host::serve(
         h.unwrap().unwrap(),
-        HostOptions::new(session(&host_id), 30, root),
+        HostOptions::new(session(&host_id), animation.unwrap_or(30), root),
         Box::new(capture),
-        Box::new(Keys(desk)),
+        Box::new(Keys(desk.clone())),
     ));
     let output = Output::default();
     let (tx, rx) = mpsc::channel(16);
@@ -149,7 +184,11 @@ async fn input_to_decoded_pixels() {
             record: None,
             session: session(&ctrl_id),
             deadline_us: 200_000,
-            duration: Some(Duration::from_secs(12)),
+            duration: Some(Duration::from_secs(if animation.is_some() {
+                7
+            } else {
+                12
+            })),
             clipboard: None,
             on_established: None,
             on_link: None,
@@ -162,21 +201,48 @@ async fn input_to_decoded_pixels() {
         None,
     ));
     let mut sent = Vec::new();
-    let start = tokio::time::Instant::now() + Duration::from_secs(2);
-    // 互质步长覆盖不同时钟相位。第二组紧随输入，用来检查被节拍挡住的末帧。
-    for i in 0..48 {
-        for &delta in if i < 24 { &[0][..] } else { &[0, 24][..] } {
-            tokio::time::sleep_until(start + Duration::from_millis(i * 173 + delta)).await;
-            sent.push(Instant::now());
-            tx.send(InputEvent::Text(sent.len().to_string()))
-                .await
-                .unwrap();
+    if animation.is_some() {
+        let start = tokio::time::Instant::now() + Duration::from_millis(1500);
+        for id in 1..=160u8 {
+            tokio::time::sleep_until(start + Duration::from_millis(u64::from(id) * 25)).await;
+            let wake = {
+                let mut state = desk.lock().unwrap();
+                sent.push(Instant::now());
+                state.value = id;
+                state.wake.clone().unwrap()
+            };
+            wake();
+        }
+    } else {
+        let start = tokio::time::Instant::now() + Duration::from_secs(2);
+        // 互质步长覆盖不同时钟相位。第二组紧随输入，用来检查被节拍挡住的末帧。
+        for i in 0..48 {
+            for &delta in if i < 24 { &[0][..] } else { &[0, 24][..] } {
+                tokio::time::sleep_until(start + Duration::from_millis(i * 173 + delta)).await;
+                sent.push(Instant::now());
+                tx.send(InputEvent::Text(sent.len().to_string()))
+                    .await
+                    .unwrap();
+            }
         }
     }
     let report = viewer.await.unwrap().unwrap();
     server.abort();
     assert_eq!(report.input_unacked, 0);
     let seen = output.0.lock().unwrap();
+    if animation.is_some() {
+        // 连续变化会合并。每次变化对应首个能涵盖它的可读画面，另记实际画面序号。
+        assert!(seen.windows(2).all(|p| p[0].0 < p[1].0));
+        assert_eq!(seen.last().unwrap().0, 160);
+        for (i, at) in sent.iter().enumerate() {
+            let id = u8::try_from(i + 1).unwrap();
+            let (shown, time) = seen.iter().find(|(v, _)| *v >= id).unwrap();
+            let wait = time.checked_duration_since(*at).unwrap().as_micros();
+            let offset = at.duration_since(sent[0]).as_micros();
+            eprintln!("motion={id} offset_us={offset} shown={shown} wait_us={wait}");
+        }
+        return;
+    }
     for (i, at) in sent.iter().enumerate() {
         let id = u8::try_from(i + 1).unwrap();
         let elapsed = seen
