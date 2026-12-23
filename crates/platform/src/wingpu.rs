@@ -69,10 +69,13 @@ const LOCK_MS: u32 = 100;
 
 /// 拿键控互斥锁。不用 `AcquireSync` 的封装：它把等超时（`WAIT_TIMEOUT`）、对方没放锁就没了（`WAIT_ABANDONED`）
 /// 都当成功（这两个不是错误码），而没拿到锁时运行时会**悄悄丢掉**之后对这张纹理的命令。所以直接调接口、只认 `S_OK`。
-fn lock(mutex: &IDXGIKeyedMutex) -> Result<(), String> {
+fn acquire(mutex: &IDXGIKeyedMutex, timeout_ms: u32) -> windows::core::HRESULT {
     // SAFETY: 接口有效；直接调它虚表里的 AcquireSync（和封装调的是同一个函数），参数是常量。
-    let hr =
-        unsafe { (Interface::vtable(mutex).AcquireSync)(Interface::as_raw(mutex), KEY, LOCK_MS) };
+    unsafe { (Interface::vtable(mutex).AcquireSync)(Interface::as_raw(mutex), KEY, timeout_ms) }
+}
+
+fn lock(mutex: &IDXGIKeyedMutex) -> Result<(), String> {
+    let hr = acquire(mutex, LOCK_MS);
     if hr == S_OK {
         Ok(())
     } else {
@@ -80,7 +83,7 @@ fn lock(mutex: &IDXGIKeyedMutex) -> Result<(), String> {
     }
 }
 
-/// 共享句柄（NT 句柄），这一帧不要了就关掉。
+/// 共享句柄（NT 句柄），输出纹理销毁时关掉。
 struct SharedHandle(HANDLE);
 
 impl Drop for SharedHandle {
@@ -98,6 +101,8 @@ pub(crate) struct GpuConverter {
     video_ctx: ID3D11VideoContext1,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    input: ID3D11VideoProcessorInputView,
+    outputs: crate::output_pool::OutputPool<WinFrame>,
     /// 桌面画面的拷贝（桌面复制给的纹理只在 ReleaseFrame 之前有效）。
     copy: ID3D11Texture2D,
     src: (u32, u32),
@@ -241,6 +246,22 @@ impl GpuConverter {
                 0,
             )?,
         };
+        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        // SAFETY: 输入纹理与枚举属于同一设备，在本转换器的整个生命周期内不变。
+        let mut input = None;
+        unsafe {
+            video.CreateVideoProcessorInputView(&copy, &enumerator, &in_desc, Some(&mut input))
+        }
+        .map_err(|e| format!("建视频处理输入（{e}）"))?;
         Ok(Self {
             device: device.clone(),
             ctx: ctx.clone(),
@@ -248,6 +269,8 @@ impl GpuConverter {
             video_ctx,
             enumerator,
             processor,
+            input: input.ok_or("没有建出视频处理输入")?,
+            outputs: crate::output_pool::OutputPool::nv12(dst),
             copy,
             src,
             dst,
@@ -271,11 +294,8 @@ impl GpuConverter {
         unsafe { self.ctx.CopyResource(&self.copy, desktop) };
     }
 
-    /// 把拷下的画面转成编码尺寸的 NV12（新的一张纹理：上一张可能还在编码器里）。
-    ///
-    /// 能共享时（见模块说明），新纹理建好就拿着锁，转换命令交给显卡、`Flush` 提交之后才放开锁、交出这一帧。
-    /// 别的设备（编码器）拿到锁之后交的命令，显卡保证排在这次转换之后，所以这里不等显卡做完。
-    pub(crate) fn convert(&self) -> Result<WinFrame, String> {
+    /// 新输出仍走原共享纹理或普通纹理路径，输出视图与纹理一起复用。
+    fn new_output(&self) -> Result<Arc<WinFrame>, String> {
         let size = (u32::from(self.dst.0), u32::from(self.dst.1));
         let plain = || {
             texture(
@@ -297,34 +317,15 @@ impl GpuConverter {
                 }
             }
         };
-        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                 Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
             },
         };
-        let mut input: Option<ID3D11VideoProcessorInputView> = None;
-        let mut output: Option<ID3D11VideoProcessorOutputView> = None;
+        let mut output = None;
         // SAFETY: 纹理、枚举都在同一个设备上；描述和输出参数是局部变量。
         unsafe {
-            self.video
-                .CreateVideoProcessorInputView(
-                    &self.copy,
-                    &self.enumerator,
-                    &in_desc,
-                    Some(&mut input),
-                )
-                .map_err(|e| format!("建视频处理输入（{e}）"))?;
             self.video
                 .CreateVideoProcessorOutputView(
                     &nv12,
@@ -334,25 +335,48 @@ impl GpuConverter {
                 )
                 .map_err(|e| format!("建视频处理输出（{e}）"))?;
         }
-        let output = output.ok_or("没有建出视频处理输出")?;
+        Ok(Arc::new(WinFrame {
+            output: output.ok_or("没有建出视频处理输出")?,
+            texture: nv12,
+            device: self.device.clone(),
+            ctx: self.ctx.clone(),
+            luid: self.luid,
+            size: self.dst,
+            share,
+        }))
+    }
+
+    /// 缓存只说明用户态已无人持有，跨设备命令还可能在飞。共享纹理必须立即拿到
+    /// 键控锁才能复用，否则丢弃缓存项并按原路径申请新纹理，不等编码器。
+    pub(crate) fn convert(&self) -> Result<(Arc<WinFrame>, bool), String> {
+        let idle = self.outputs.take_idle().filter(|f| {
+            f.share
+                .as_ref()
+                .is_none_or(|s| acquire(&s.mutex, 0) == S_OK)
+        });
+        let reused = idle.is_some();
+        let frame = match idle {
+            Some(frame) => frame,
+            None => self.new_output()?,
+        };
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: ManuallyDrop::new(input),
+            pInputSurface: ManuallyDrop::new(Some(self.input.clone())),
             ..D3D11_VIDEO_PROCESSOR_STREAM::default()
         };
         // SAFETY: 处理器、输出视图、输入视图都有效；结构里多持有的输入视图引用在下面释放。
         let blt = unsafe {
             self.video_ctx.VideoProcessorBlt(
                 &self.processor,
-                &output,
+                &frame.output,
                 0,
                 std::slice::from_ref(&stream),
             )
         };
         // SAFETY: 上面放进去的引用只释放这一次。
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
-        if let Some(share) = &share {
-            // SAFETY: 只是把已经交的命令提交给显卡，不等；之后放开 shared_texture 里拿的锁（只放这一次）。
+        if let Some(share) = &frame.share {
+            // SAFETY: 只是把已经交的命令提交给显卡，不等；之后放开写入前拿的锁（只放这一次）。
             // 放不开（不会发生：锁是这个设备刚拿的）时这一帧报错，别的设备拿不到锁、也就不会读到它。
             unsafe {
                 self.ctx.Flush();
@@ -363,14 +387,8 @@ impl GpuConverter {
             }
         }
         blt.map_err(|e| format!("显卡转换颜色和缩放（{e}）"))?;
-        Ok(WinFrame {
-            texture: nv12,
-            device: self.device.clone(),
-            ctx: self.ctx.clone(),
-            luid: self.luid,
-            size: self.dst,
-            share,
-        })
+        self.outputs.track(&frame);
+        Ok((frame, reused))
     }
 }
 
@@ -452,6 +470,7 @@ fn texture(
 
 /// 显卡里的一帧 NV12（编码尺寸）。硬件编码器在同一块显卡上时在显卡上取（共享纹理）；否则读回一次。
 pub(crate) struct WinFrame {
+    output: ID3D11VideoProcessorOutputView,
     texture: ID3D11Texture2D,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -472,7 +491,8 @@ impl std::fmt::Debug for WinFrame {
 }
 
 // SAFETY: D3D11 设备是线程安全的；立即上下文在两个线程（采集、编码）上用，设备打开了多线程保护
-// （GpuConverter::new）；纹理建好后只读，谁读都先拿它的键控互斥锁（共享时）。共享句柄只在丢掉这一帧时关一次。
+// （GpuConverter::new）；交给下游的纹理只读，重新写入前先确认 Arc 独占，跨设备访问还要拿键控锁。
+// 输出视图只在采集线程上用于写入，NT 句柄由纹理持有直至销毁。
 unsafe impl Send for WinFrame {}
 // SAFETY: 同上。
 unsafe impl Sync for WinFrame {}
@@ -621,7 +641,7 @@ impl TextureSource {
                 .UpdateSubresource(&self.desktop, 0, None, pixels.as_ptr().cast(), pitch, 0);
         }
         self.converter.copy_desktop(&self.desktop);
-        Ok(Frame::Gpu(Arc::new(self.converter.convert()?)))
+        Ok(Frame::Gpu(self.converter.convert()?.0))
     }
 }
 
@@ -642,9 +662,9 @@ mod tests {
         }
         let original = source.frame(&screen).unwrap().to_screen().unwrap();
         let half = source.converter.resized((720, 450)).unwrap();
-        assert_eq!(half.convert().unwrap().size(), (720, 450));
+        assert_eq!(half.convert().unwrap().0.size(), (720, 450));
         let restored = half.resized(native).unwrap();
-        let frame = Frame::Gpu(Arc::new(restored.convert().unwrap()));
+        let frame = Frame::Gpu(restored.convert().unwrap().0);
         assert_eq!(frame.size(), native);
         assert!(original.pixels().iter().any(|&p| p != 0));
         assert_eq!(original.diff(&frame.to_screen().unwrap()), 0);

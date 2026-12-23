@@ -969,8 +969,19 @@ impl FrameSlot {
         [u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1])]
     }
 
-    /// 返回是否需要立即唤醒。相同截止时间的候选复用第一次设置的窗口定时器。
+    #[cfg(test)]
     fn put(&self, frame_id: u32, picture: Picture, deadline: Option<Instant>) -> bool {
+        self.put_and_wake(frame_id, picture, deadline, || {})
+    }
+
+    /// 相同截止时间的候选复用第一次设置的窗口定时器。
+    fn put_and_wake(
+        &self,
+        frame_id: u32,
+        picture: Picture,
+        deadline: Option<Instant>,
+        repaint: impl FnOnce(),
+    ) -> bool {
         let (w, h) = picture.size();
         let [w0, w1] = w.to_be_bytes();
         let [h0, h1] = h.to_be_bytes();
@@ -993,6 +1004,10 @@ impl FrameSlot {
         // 锁里只交换句柄。释放旧画面的最后一个引用时可能归还系统解码表面，
         // 不能让正在取新画面的显示线程也等这一步。
         drop(image);
+        // 先通知窗口，新画面可以和旧解码表面的归还并行。
+        if wake {
+            repaint();
+        }
         drop(previous);
         wake
     }
@@ -1073,12 +1088,12 @@ impl ScreenSink for GuiSink {
 
     fn deliver(&mut self, frame_id: u32, ready: bool, picture: &Picture) {
         // 只复制引用，过渡候选复用同一个唤醒定时器。
-        if self
-            .slot
-            .put(frame_id, picture.clone(), (!ready).then_some(self.deadline))
-        {
-            (self.repaint)();
-        }
+        self.slot.put_and_wake(
+            frame_id,
+            picture.clone(),
+            (!ready).then_some(self.deadline),
+            || (self.repaint)(),
+        );
     }
 
     fn preview(&mut self, picture: &Picture) {

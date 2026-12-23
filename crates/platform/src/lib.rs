@@ -4,7 +4,7 @@
 //! |---|---|---|---|
 //! | Linux（X11） | MIT-SHM，不支持时 `GetImage` | DAMAGE | XTEST |
 //! | Windows | DXGI 桌面复制，还没有画面时 GDI | `LastPresentTime` / `AccumulatedFrames` | `SendInput` |
-//! | macOS | ScreenCaptureKit（BGRA） | 帧状态 Complete / Idle | `CGEvent` |
+//! | macOS | ScreenCaptureKit（NV12） | 帧状态 Complete / Idle | `CGEvent` |
 //!
 //! 采集在自己的线程上进行，最新的一帧放进一个槽位（不是队列，旧的直接被替换），
 //! [`ScreenSource::capture`] 只取槽位里最新的那一帧，从不阻塞会话循环。
@@ -17,6 +17,8 @@
 
 pub mod audio;
 mod audio_sys;
+#[cfg(any(target_os = "macos", test))]
+mod callback_inbox;
 pub mod capture;
 #[cfg(any(windows, test))]
 mod desktop_update;
@@ -24,6 +26,8 @@ mod desktop_update;
 mod desktop_update_tests;
 #[cfg(windows)]
 mod dxgi_copy;
+#[cfg(any(windows, test))]
+mod output_pool;
 pub use audio_sys::{system_capture, system_playback};
 pub mod clipboard;
 mod clipboard_sys;

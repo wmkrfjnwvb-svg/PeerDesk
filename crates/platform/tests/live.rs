@@ -348,5 +348,8 @@ mod desktop_update;
 #[path = "../src/dxgi_copy.rs"]
 mod dxgi_copy;
 #[cfg(windows)]
+#[path = "../src/output_pool.rs"]
+mod output_pool;
+#[cfg(windows)]
 #[path = "live/warp.rs"]
 mod warp;

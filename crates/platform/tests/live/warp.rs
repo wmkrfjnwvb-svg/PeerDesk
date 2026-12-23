@@ -62,9 +62,10 @@ fn texture(device: &ID3D11Device, pixels: Option<&[u32]>) -> ID3D11Texture2D {
     tex.unwrap()
 }
 
-#[test]
-#[ignore = "需要 Windows D3D11 WARP"]
-fn dxgi_regions_match_whole_frame() {
+fn warp_device() -> (
+    ID3D11Device,
+    windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+) {
     let (mut device, mut ctx) = (None, None);
     // SAFETY: WARP 不传硬件适配器，输出写进局部变量。
     unsafe {
@@ -81,7 +82,13 @@ fn dxgi_regions_match_whole_frame() {
         )
     }
     .unwrap();
-    let (device, ctx) = (device.unwrap(), ctx.unwrap());
+    (device.unwrap(), ctx.unwrap())
+}
+
+#[test]
+#[ignore = "需要 Windows D3D11 WARP"]
+fn dxgi_regions_match_whole_frame() {
+    let (device, ctx) = warp_device();
     let prev: Vec<u32> = (0..W * H).map(|i| i as u32).collect();
     let old = peerdesk_core::screen::Screen::from_pixels(W as u16, H as u16, prev.clone()).unwrap();
     let stage = texture(&device, None);
@@ -173,5 +180,74 @@ fn dxgi_regions_match_whole_frame() {
             times.sort_unstable();
             println!("WARP copy_map scene={name} mode={mode} p50_us={} p95_us={} max_us={} above_200ms={} diff=0",times[11],times[22],times[23],times.iter().filter(|&&x|x>200000).count());
         }
+    }
+}
+
+/// WARP 没有硬件视频处理器。用同一份池代码交替写两种 BGRA 画面，
+/// 模拟下游延迟两帧才读，检查复用不会改写在读画面。只量申请或取回纹理的耗时。
+fn delayed_reader(
+    device: &ID3D11Device,
+    ctx: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    dark: &ID3D11Texture2D,
+    light: &ID3D11Texture2D,
+    reuse: bool,
+) {
+    use std::sync::Arc;
+    let pool = super::output_pool::OutputPool::nv12((W as u16, H as u16));
+    let mut held = std::collections::VecDeque::new();
+    let mut times = Vec::new();
+    let mut created = 0;
+    for n in 0..36 {
+        let start = Instant::now();
+        let frame = pool.take_idle().unwrap_or_else(|| {
+            created += 1;
+            Arc::new(texture(device, None))
+        });
+        if reuse {
+            pool.track(&frame);
+        }
+        if n >= 4 {
+            times.push(start.elapsed().as_nanos());
+        }
+        let (src, expected) = if n % 4 < 2 {
+            (dark, 0u32)
+        } else {
+            (light, u32::MAX)
+        };
+        // SAFETY: 独占的目标纹理，格式、尺寸与源一致。
+        unsafe { ctx.CopyResource(frame.as_ref(), src) };
+        held.push_back((frame, expected));
+        if held.len() > 2 {
+            let (read, value) = held.pop_front().unwrap();
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: staging 允许读取，读完即解映射，每行只访问有效像素。
+            unsafe {
+                ctx.Map(read.as_ref(), 0, D3D11_MAP_READ, 0, Some(&mut map))
+                    .unwrap();
+                for row in 0..H {
+                    let line = map.pData.cast::<u8>().add(row * map.RowPitch as usize);
+                    let pixels = std::slice::from_raw_parts(line.cast::<u32>(), W);
+                    assert!(pixels.iter().all(|&p| p == value));
+                }
+                ctx.Unmap(read.as_ref(), 0);
+            }
+        }
+    }
+    assert_eq!(created, if reuse { 3 } else { 36 });
+    times.sort_unstable();
+    println!(
+        "WARP staging_acquire reuse={reuse} created={created}/36 p50_ns={} p95_ns={} diff=0",
+        times[15], times[30]
+    );
+}
+
+#[test]
+#[ignore = "需要 Windows D3D11 WARP"]
+fn retained_textures_survive_reuse() {
+    let (device, ctx) = warp_device();
+    let dark = texture(&device, Some(&vec![0; W * H]));
+    let light = texture(&device, Some(&vec![u32::MAX; W * H]));
+    for reuse in [false, true] {
+        delayed_reader(&device, &ctx, &dark, &light, reuse);
     }
 }

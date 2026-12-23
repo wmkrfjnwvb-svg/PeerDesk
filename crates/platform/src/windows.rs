@@ -16,7 +16,8 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashSet;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Frame;
@@ -72,7 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::capture::{Grabber, SysCounts};
+use crate::capture::{Grabber, Pacing, SysCounts, Wake};
 use crate::desktop_update::{Update, LIMIT};
 use crate::dxgi_copy::copy_regions;
 use crate::keymap::{to_windows, WinKey};
@@ -237,7 +238,7 @@ enum Pending {
     /// 没有新画面。
     Nothing,
     /// DXGI 的画面已经复制进 staging 纹理（宽、高）。
-    Staged(u32, u32, Option<(Update, std::sync::Arc<Screen>)>),
+    Staged(u32, u32, Option<(Update, Arc<Screen>)>),
     /// DXGI 还没有呈现过画面：用 GDI 读第一帧。
     Gdi,
 }
@@ -266,6 +267,7 @@ struct DxgiGrabber {
     rect: RECT,
     /// 上次取走以来系统那一层的计数（见 [`SysCounts`]）。
     counts: SysCounts,
+    interrupted: Arc<AtomicBool>,
     /// 上一次问完 `AcquireNextFrame` 的时间。
     last_ask: Option<Instant>,
     /// 性能计数器每秒走多少（`LastPresentTime` 用它计时）；拿不到时为 0，不算“晚了多久”。
@@ -498,6 +500,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         first: true,
         rect,
         counts: SysCounts::default(),
+        interrupted: Arc::default(),
         last_ask: None,
         qpc_hz: qpc_hz(),
         _awake: awake,
@@ -675,7 +678,7 @@ impl DxgiGrabber {
         w: u32,
         h: u32,
         spare: Option<Screen>,
-        patch: Option<(Update, std::sync::Arc<Screen>)>,
+        patch: Option<(Update, Arc<Screen>)>,
     ) -> Result<Screen, PlatformError> {
         if let Some((update, old)) = &patch {
             if update.dirty_pixels == 0 {
@@ -811,9 +814,15 @@ impl Grabber for DxgiGrabber {
         let acquired = if first {
             ask(50)
         } else {
-            crate::capture::ask_until(timeout, crate::capture::ASK_EVERY, || match ask(0) {
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
-                other => Some(other),
+            crate::capture::ask_until(timeout, crate::capture::ASK_EVERY, || {
+                // 改尺寸时退出旧等待。升档时仍须先问一次有没有最新桌面。
+                if self.interrupted.swap(false, Ordering::Relaxed) && !timeout.is_zero() {
+                    return Some(Err(DXGI_ERROR_WAIT_TIMEOUT.into()));
+                }
+                match ask(0) {
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
+                    other => Some(other),
+                }
             })
             .unwrap_or_else(|| Err(DXGI_ERROR_WAIT_TIMEOUT.into()))
         };
@@ -875,7 +884,10 @@ impl Grabber for DxgiGrabber {
                 .and_then(crate::wingpu::GpuConverter::convert);
             self.first = false;
             return match converted {
-                Ok(frame) => Ok(Frame::Gpu(std::sync::Arc::new(frame))),
+                Ok((frame, reused)) => {
+                    self.counts.converted(reused);
+                    Ok(Frame::Gpu(frame))
+                }
                 Err(why) => {
                     // 之后一直在 CPU 上转；这一帧报错，采集线程重新打开后照常读
                     gpu_off(&why);
@@ -885,8 +897,8 @@ impl Grabber for DxgiGrabber {
         }
         let screen = match pending {
             Pending::Staged(w, h, patch) => {
-                let rgb = std::sync::Arc::new(self.read_staged(w, h, spare, patch)?);
-                self.previous = std::sync::Arc::downgrade(&rgb);
+                let rgb = Arc::new(self.read_staged(w, h, spare, patch)?);
+                self.previous = Arc::downgrade(&rgb);
                 self.first = false;
                 return Ok(Frame::Rgb(rgb));
             }
@@ -929,9 +941,17 @@ impl Grabber for DxgiGrabber {
         Some(std::mem::take(&mut self.counts))
     }
 
-    fn paced_by_system(&self) -> bool {
-        // 桌面复制只在桌面合成了新的一帧时才交（每次刷新最多一帧）
-        true
+    fn control_wake(&self) -> Option<Wake> {
+        let worker = std::thread::current();
+        let interrupted = Arc::clone(&self.interrupted);
+        Some(Wake(Arc::new(move || {
+            interrupted.store(true, Ordering::Relaxed);
+            worker.unpark();
+        })))
+    }
+
+    fn pacing(&self) -> Pacing {
+        Pacing::Display
     }
 }
 
