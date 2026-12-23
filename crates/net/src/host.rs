@@ -404,17 +404,20 @@ fn send_paced(
             let last = buffer.before(&o, || (link.now(), link.datagram_queue_bytes()));
             let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
             let submitted = link.now();
+            buffer.gaps.submitted(&o, submitted, now);
             if last {
                 buffer.after(submitted, link.datagram_queue_bytes());
             }
             media.on_packet_dispatched(submitted, seq, &o, Some(batch.rate_bps));
         }
+        buffer.gaps.batch_end(pacer.next_due(now, batch.rate_bps));
         Ok(())
     })
 }
 
 /// 网络控制器的定时任务间隔（WebRTC GoogCC 的 `kUpdateIntervalMs`）。
 const CC_TICK: Duration = Duration::from_millis(25);
+const PACE_TICK_US: u64 = 2_000;
 
 /// 被控端会话的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -965,7 +968,7 @@ impl Accepted {
         // 发送节奏（实验，默认关闭：关闭时队列每次一下发空，和原来一样）。见 peerdesk_core::pacer。
         let pacing = opts.pacing;
         let mut pacer = peerdesk_core::pacer::Pacer::new(link.now());
-        let mut pace_tick = tokio::time::interval(Duration::from_millis(2));
+        let mut pace_tick = tokio::time::interval(Duration::from_micros(PACE_TICK_US));
         let mut cc_tick = tokio::time::interval(CC_TICK);
         cc_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         pace_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1023,9 +1026,13 @@ impl Accepted {
                                     if !events.is_empty() {
                                         media.end_startup_refinement();
                                     }
+                                    let inject_start = link.now();
                                     let mut motion = false;
                                     for event in &events {
                                         motion |= input.inject(event, link.now());
+                                    }
+                                    if !events.is_empty() {
+                                        buffer.gaps.input(link.now().since(inject_start));
                                     }
                                     let discrete = events.iter().any(peerdesk_core::reaction::counts);
                                     if discrete {
@@ -1345,10 +1352,12 @@ impl Accepted {
                 () = tick_or_wake(&mut ticker, &frame_wake, retry_at) => {
                     retry_at = None;
                     blocked_change = false;
+                    let pickup_start = link.now();
                     let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
                     };
+                    buffer.gaps.pickup(link.now().since(pickup_start));
                     let Some(frame) = frame else {
                         // 来源自然结束时发完最后一帧。等待编码期间撤权则连尾帧也不能发。
                         let last = if encoding { encoded_rx.recv().await } else { None };

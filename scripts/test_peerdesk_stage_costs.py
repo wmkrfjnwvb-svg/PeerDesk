@@ -7,9 +7,33 @@ extractor = runpy.run_path(str(Path(__file__).with_name("peerdesk-stage-costs.py
 observations = extractor['observations']
 large_frames = extractor['large_frames']
 admission_windows = extractor['admission_windows']
+fragment_windows = extractor['fragment_windows']
 
 
 class CostTests(unittest.TestCase):
+    def test_submission_gap_keeps_the_same_pair_and_distinguishes_unknown_due(self):
+        line = ('2026-12-23 15:12:46.456Z INFO  stats: 原片间隔 count=2 over_tick=1 frame=7 '
+                'index=0 at_us=10 gap_us=8000 same_batch=0 between_us=7990 due_us=290 '
+                'input_us=7000 pickup_us=100 other=0')
+        rows = list(fragment_windows([line, line.replace('290 ', '0 '),
+                                      line.replace('290 ', 'NA ').replace('other=0', 'other=1')], 'host'))
+        self.assertEqual(rows[0], (1798038766456, 2, 1, 7, 0, 10, 8000, 0, 7990, 290, 7000, 100, 0))
+        self.assertEqual(len(rows[0]), len(extractor['GAP_HEADER']))
+        self.assertEqual([r[9] for r in rows], [290, 0, ''])
+        self.assertEqual(list(fragment_windows([line], 'controller')), [])
+        self.assertEqual(list(observations([line], 'host')), [])
+        invalid = [line + 'x', line.replace('over_tick=1', 'over_tick=3'), line.replace('other=0', 'other=1'),
+                   line.replace('batch=0', 'batch=1'), line.replace('7990', '8001'), line.replace('7990', '7099'),
+                   line.replace('index=0', 'index=65535'), line.replace('stats:', 'other:')]
+        self.assertEqual(list(fragment_windows(invalid, 'host')), [])
+
+    def test_zero_gap_inside_one_batch_is_valid(self):
+        line = ('2026-12-23 15:12:46Z INFO  stats: 原片间隔 count=1 over_tick=0 frame=4 '
+                'index=2 at_us=5000 gap_us=0 same_batch=1 between_us=0 due_us=NA '
+                'input_us=0 pickup_us=0 other=0')
+        self.assertEqual(list(fragment_windows([line], 'host'))[0][6:], (0, 1, 0, '', 0, 0, 0))
+        self.assertEqual(list(fragment_windows([line.replace('=NA', '=0')], 'host')), [])
+
     def test_admission_preserves_one_dispatch_and_checks_the_sum(self):
         line = ('2026-12-23 15:12:46.456Z INFO  stats: 画面变化待编 count=2 sum_us=51 merged=1 '
                 'frame=12 first_us=10 latest_us=30 slow_us=41 slow_merged=1 gates_us=7/17/11/0/0/0/6')

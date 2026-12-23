@@ -31,7 +31,35 @@ ADMISSION = re.compile(
 ADMISSION_HEADER = ['utc_ms', 'count', 'sum_us', 'merged', 'frame', 'first_us', 'latest_us',
                     'slow_us', 'slow_merged', 'local_us', 'encoder_busy_us', 'cadence_us',
                     'decoder_gate_us', 'reference_us', 'inflight_us', 'pacer_us']
+GAPS = re.compile(
+    r'原片间隔 count=(\d{1,20}) over_tick=(\d{1,20}) frame=(\d{1,10}) index=(\d{1,5}) '
+    r'at_us=(\d{1,20}) gap_us=(\d{1,20}) same_batch=([01]) between_us=(\d{1,20}) '
+    r'due_us=(NA|\d{1,20}) input_us=(\d{1,20}) pickup_us=(\d{1,20}) other=(\d{1,20})(?=\s|$)'
+)
+GAP_HEADER = ['utc_ms', 'count', 'over_tick', 'frame', 'index', 'at_us', 'gap_us',
+              'same_batch', 'between_us', 'due_us', 'input_us', 'pickup_us', 'other']
 HEADER = ['utc_ms', 'side', 'stage', 'samples', 'avg_us', 'max_us', 'rtt_us']
+
+
+def fragment_windows(lines, side):
+    """The worst gap within a frame, including time spent processing other work."""
+    if side != 'host':
+        return
+    for line in lines:
+        stamp = STAMP.match(line)
+        if not stamp or 'stats:' not in line:
+            continue
+        record = GAPS.search(line)
+        if not record:
+            continue
+        fields = [int(v) if v != 'NA' else '' for v in record.groups()]
+        count, over, frame, index, _, gap, same, between, due, inputs, pickup, other = fields
+        if (not count or over > count or not frame or index >= 65535
+                or not inputs + pickup <= between <= gap or (same and between)
+                or ((same or other) and due != '')):
+            continue
+        when = datetime.fromisoformat(stamp[1] + '+00:00')
+        yield (int(round(when.timestamp() * 1000)), *fields)
 
 
 def admission_windows(lines, side):
@@ -109,8 +137,9 @@ def main():
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument('--large-frames', action='store_true', help='extract host QUIC queue observations by frame')
     mode.add_argument('--admission', action='store_true', help='extract host change-to-encoder waits')
+    mode.add_argument('--fragment-gaps', action='store_true', help='extract host inter-fragment waits')
     args = ap.parse_args()
-    if (args.large_frames or args.admission) and (not args.host or args.controller):
+    if (args.large_frames or args.admission or args.fragment_gaps) and (not args.host or args.controller):
         ap.error('The selected mode requires --host alone')
     if not args.host and not args.controller:
         ap.error('Specify at least one side')
@@ -120,6 +149,8 @@ def main():
         extract, header = large_frames, BURST_HEADER
     elif args.admission:
         extract, header = admission_windows, ADMISSION_HEADER
+    elif args.fragment_gaps:
+        extract, header = fragment_windows, GAP_HEADER
     for side, path in [('host', args.host), ('controller', args.controller)]:
         if path is None:
             continue
