@@ -86,17 +86,47 @@ fn coef(j: usize, i: usize, m: usize) -> u8 {
     inv(x ^ y)
 }
 
-/// `acc += c * src`（逐字节，GF(256)）。
+/// 同一分片里的字节共用一个系数。逐行按需初始化，所有会话共用 64 KiB 的积表。
+fn products(c: u8) -> &'static [u8; 256] {
+    use std::sync::OnceLock;
+    static ROWS: [OnceLock<[u8; 256]>; 256] = [const { OnceLock::new() }; 256];
+    let Some(row) = ROWS.get(usize::from(c)) else {
+        return &[0; 256];
+    };
+    row.get_or_init(|| {
+        let mut values = [0; 256];
+        for (x, dst) in (0..=u8::MAX).zip(&mut values) {
+            *dst = mul(c, x);
+        }
+        values
+    })
+}
+
+/// `acc += c * src`。不足一片的尾部按原规则补零。
 fn mul_add(acc: &mut [u8], src: &[u8], c: u8) {
     if c == 0 {
         return;
     }
-    let t = tables();
-    let lc = t.log(c);
-    for (a, &s) in acc.iter_mut().zip(src) {
-        if s != 0 {
-            *a ^= t.exp(lc + t.log(s));
+    if c == 1 {
+        for (a, s) in acc.iter_mut().zip(src) {
+            *a ^= s;
         }
+        return;
+    }
+    let row = products(c);
+    let product = |x: u8| row.get(usize::from(x)).copied().unwrap_or(0);
+    // 发布配置优先体积。显式处理四个独立字节，避免逐字节循环的开销。
+    let len = acc.len().min(src.len());
+    let (out, tail) = acc.split_at_mut(len).0.as_chunks_mut::<4>();
+    let (data, rest) = src.split_at(len).0.as_chunks::<4>();
+    for ([a, b, c, d], &[x, y, z, w]) in out.iter_mut().zip(data) {
+        *a ^= product(x);
+        *b ^= product(y);
+        *c ^= product(z);
+        *d ^= product(w);
+    }
+    for (a, &s) in tail.iter_mut().zip(rest) {
+        *a ^= product(s);
     }
 }
 
@@ -215,6 +245,35 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn packet_products_match_scalar_for_every_byte_and_short_tail() {
+        let data: Vec<_> = (0..=u8::MAX).cycle().take(1162).collect();
+        let initial: Vec<_> = data.iter().map(|x| x ^ 0xa5).collect();
+        for c in 0..=u8::MAX {
+            for (n, m) in [
+                (0, 3),
+                (3, 0),
+                (1, 1),
+                (5, 7),
+                (7, 5),
+                (256, 256),
+                (1162, 1159),
+                (1162, 1160),
+                (1162, 1161),
+                (1162, 1162),
+                (1161, 1162),
+            ] {
+                let mut got = initial.clone();
+                let mut expected = initial.clone();
+                for (a, s) in expected.iter_mut().take(n).zip(data.iter().take(m)) {
+                    *a ^= mul(c, *s);
+                }
+                mul_add(&mut got[..n], &data[..m], c);
+                assert_eq!(got, expected, "c={c}, n={n}, m={m}");
+            }
+        }
     }
 
     #[test]
