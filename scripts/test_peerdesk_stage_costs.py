@@ -6,9 +6,34 @@ import unittest
 extractor = runpy.run_path(str(Path(__file__).with_name("peerdesk-stage-costs.py")))
 observations = extractor['observations']
 large_frames = extractor['large_frames']
+admission_windows = extractor['admission_windows']
 
 
 class CostTests(unittest.TestCase):
+    def test_admission_preserves_one_dispatch_and_checks_the_sum(self):
+        line = ('2026-12-23 15:12:46.456Z INFO  stats: 画面变化待编 count=2 sum_us=51 merged=1 '
+                'frame=12 first_us=10 latest_us=30 slow_us=41 slow_merged=1 gates_us=7/17/11/0/0/0/6')
+        rows = list(admission_windows([line], 'host'))
+        self.assertEqual(rows, [(1798038766456, 2, 51, 1, 12, 10, 30, 41, 1, 7, 17, 11, 0, 0, 0, 6)])
+        self.assertEqual(len(rows[0]), len(extractor['ADMISSION_HEADER']))
+        self.assertEqual(list(observations([line], 'host')), [])
+        self.assertEqual(list(admission_windows([line], 'controller')), [])
+        invalid = [line + '/0', line[:-1], line.replace('17/', '18/'), line.replace('stats:', 'other:'),
+                   line.replace('count=2', 'count=0'), line.replace('frame=12', 'frame=0'),
+                   line.replace('=51 ', '=83 '), line.replace('=51 ', '=40 '),
+                   line.replace('=30 ', '=52 '), line.replace('=10 ', '=31 '),
+                   line.replace('slow_merged=1', 'slow_merged=0'), line.replace('merged=1 ', 'merged=0 ', 1)]
+        self.assertEqual(list(admission_windows(invalid, 'host')), [])
+
+    def test_admission_zero_and_legacy_absence_are_distinct(self):
+        prefix = '2026-12-23 15:12:46Z INFO  stats: '
+        line = (prefix + '画面变化待编 count=1 sum_us=0 merged=0 frame=4 first_us=9 latest_us=9 '
+                'slow_us=0 slow_merged=0 gates_us=0/0/0/0/0/0/0')
+        rows = list(admission_windows([prefix + 'feedback=0/NA/NA', line,
+                                       line.replace('merged=0', 'merged=1')], 'host'))
+        self.assertEqual([row[1:9] for row in rows],
+                         [(1, 0, 0, 4, 9, 9, 0, 0), (1, 0, 1, 4, 9, 9, 0, 1)])
+
     def test_missing_values_are_distinct_from_real_zero(self):
         prefix = '2026-12-23 15:12:46.456Z INFO  stats: '
         rows = list(observations([

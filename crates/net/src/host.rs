@@ -1,6 +1,7 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
 mod backlog;
+mod change_wait;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -947,6 +948,7 @@ impl Accepted {
         // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
         let mut encoding = false;
         let mut pending_change = false;
+        let mut change_wait = change_wait::ChangeWait::default();
         let mut retry_at = None;
         let mut blocked_change = false;
         let mut motion_change = false;
@@ -1271,6 +1273,9 @@ impl Accepted {
                     if let Some(line) = encode_window.take_line() {
                         crate::note!(info, target: "peerdesk::stats", "{line}");
                     }
+                    if let Some(line) = change_wait.take_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                    }
                     if let Some(line) = stamper.take_line() {
                         crate::note!(info, target: "peerdesk::stats", "{line}");
                     }
@@ -1376,6 +1381,7 @@ impl Accepted {
                             changed
                         }
                     };
+                    change_wait.pickup(captured_at, generation, changed);
                     pending_change |= changed;
                     if changed {
                         motion_change |= input.take_motion(captured_at);
@@ -1407,6 +1413,7 @@ impl Accepted {
                     let allocation = media.send_budget(&pacer);
                     let pacer_busy = media.pacer_busy(allocation, pacing);
                     if encoding {
+                        change_wait.gate(captured_at, change_wait::Gate::Encoder);
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
@@ -1417,7 +1424,8 @@ impl Accepted {
                     let interactive = pending_change && seq.is_some() && (stamper.pending_change() || motion_change);
                     match media.request_frame(now, demand.wanted(), false, pacer_busy).decision() {
                         Decision::Start => {}
-                        Decision::Network(_) => {
+                        Decision::Network(block) => {
+                            change_wait.gate(now, block.into());
                             blocked_change = interactive;
                             stamper.gated();
                             continue;
@@ -1426,7 +1434,14 @@ impl Accepted {
                             // 限的是新画面入编。只重取最新内容，不积压截图，也不跳过已编码的参考链。
                             let input = interactive
                                 .then(|| media.input_retry_at(now)).flatten();
-                            retry_at = media.decode_retry_at(now).max(input).map(|at| {
+                            let decode = media.decode_retry_at(now);
+                            let gate = if decode.is_some() && decode >= input {
+                                change_wait::Gate::Decoder
+                            } else {
+                                change_wait::Gate::Cadence
+                            };
+                            change_wait.gate(now, gate);
+                            retry_at = decode.max(input).map(|at| {
                                 tokio::time::Instant::now() + Duration::from_micros(at.since(now))
                             });
                             continue;
@@ -1436,7 +1451,9 @@ impl Accepted {
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
                     let job = media.start_frame(allocation.at(link.now()), rtt);
                     frame_log.encoded(job.frame_id, captured);
-                    stamper.dispatched(link.now(), job.frame_id);
+                    let dispatched = link.now();
+                    stamper.dispatched(dispatched, job.frame_id);
+                    change_wait.dispatched(dispatched, job.frame_id);
                     motion_change = false;
                     encoding_changed = std::mem::take(&mut pending_change);
                     if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
@@ -1455,6 +1472,9 @@ impl Accepted {
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
         buffer.flush(link.now(), true);
+        if let Some(line) = change_wait.take_line() {
+            crate::note!(info, target: "peerdesk::stats", "{line}");
+        }
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
         let end = if link.peer_quit() {
             crate::node::END_PEER_QUIT.to_owned()

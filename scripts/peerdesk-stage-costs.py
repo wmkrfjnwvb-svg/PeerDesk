@@ -23,7 +23,37 @@ BURST = re.compile(
 )
 BURST_HEADER = ['utc_ms', 'frame', 'payload_bytes', 'first_us', 'pacer_us', 'submit_us',
                 'before_bytes', 'after_bytes', 'next_frame', 'next_gap_us', 'next_before_bytes']
+ADMISSION = re.compile(
+    r'画面变化待编 count=(\d{1,20}) sum_us=(\d{1,20}) merged=(\d{1,20}) frame=(\d{1,10}) '
+    r'first_us=(\d{1,20}) latest_us=(\d{1,20}) slow_us=(\d{1,20}) slow_merged=(\d{1,20}) '
+    r'gates_us=((?:\d{1,20}/){6}\d{1,20})(?=\s|$)'
+)
+ADMISSION_HEADER = ['utc_ms', 'count', 'sum_us', 'merged', 'frame', 'first_us', 'latest_us',
+                    'slow_us', 'slow_merged', 'local_us', 'encoder_busy_us', 'cadence_us',
+                    'decoder_gate_us', 'reference_us', 'inflight_us', 'pacer_us']
 HEADER = ['utc_ms', 'side', 'stage', 'samples', 'avg_us', 'max_us', 'rtt_us']
+
+
+def admission_windows(lines, side):
+    if side != 'host':
+        return
+    for line in lines:
+        stamp = STAMP.match(line)
+        if not stamp or 'stats:' not in line:
+            continue
+        record = ADMISSION.search(line)
+        if not record:
+            continue
+        fields = list(map(int, record.groups()[:-1]))
+        count, total, merged, frame, first, latest, slow, slow_merged = fields
+        parts = list(map(int, record[9].split('/')))
+        if (not count or not frame or not slow <= total <= count * slow
+                or not first <= latest <= first + slow or slow_merged > merged
+                or (not slow_merged and latest != first) or sum(parts) != slow
+                or (count == 1 and merged != slow_merged)):
+            continue
+        when = datetime.fromisoformat(stamp[1] + '+00:00')
+        yield (int(round(when.timestamp() * 1000)), *fields, *parts)
 
 
 def large_frames(lines, side):
@@ -76,14 +106,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--host', type=Path, help='host .log or .log.gz')
     ap.add_argument('--controller', type=Path, help='controller .log or .log.gz')
-    ap.add_argument('--large-frames', action='store_true', help='extract host QUIC queue observations by frame')
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument('--large-frames', action='store_true', help='extract host QUIC queue observations by frame')
+    mode.add_argument('--admission', action='store_true', help='extract host change-to-encoder waits')
     args = ap.parse_args()
-    if args.large_frames and (not args.host or args.controller):
-        ap.error('--large-frames requires --host alone')
+    if (args.large_frames or args.admission) and (not args.host or args.controller):
+        ap.error('The selected mode requires --host alone')
     if not args.host and not args.controller:
         ap.error('Specify at least one side')
     rows = []
-    extract = large_frames if args.large_frames else observations
+    extract, header = observations, HEADER
+    if args.large_frames:
+        extract, header = large_frames, BURST_HEADER
+    elif args.admission:
+        extract, header = admission_windows, ADMISSION_HEADER
     for side, path in [('host', args.host), ('controller', args.controller)]:
         if path is None:
             continue
@@ -93,8 +129,8 @@ def main():
     if not rows:
         raise SystemExit('No timing records. Check the build and log format.')
     writer = csv.writer(sys.stdout)
-    writer.writerow(BURST_HEADER if args.large_frames else HEADER)
-    writer.writerows(rows if args.large_frames else sorted(rows))
+    writer.writerow(header)
+    writer.writerows(sorted(rows) if extract is observations else rows)
 
 
 if __name__ == '__main__':
