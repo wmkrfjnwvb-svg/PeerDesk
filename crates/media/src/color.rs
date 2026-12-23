@@ -188,14 +188,16 @@ mod tests {
 }
 
 /// I420（Y、U、V 三个平面）转成 NV12（Y 平面加 U、V 交错的一个平面），硬件编码器要这种格式。
-/// `out` 复用，长度变成 `y.len() + u.len() + v.len()`。
+/// 复用输出缓冲区。色度平面长度不同时只写完整的 U、V 对。
 pub fn i420_to_nv12(y: &[u8], u: &[u8], v: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(y.len() + u.len() + v.len());
+    let len = y.len() + 2 * u.len().min(v.len());
+    out.reserve(len);
     out.extend_from_slice(y);
-    for (a, b) in u.iter().zip(v) {
-        out.push(*a);
-        out.push(*b);
+    out.resize(len, 0);
+    let (_, chroma) = out.split_at_mut(y.len());
+    for ((&cb, &cr), pair) in u.iter().zip(v).zip(chroma.as_chunks_mut::<2>().0) {
+        *pair = [cb, cr];
     }
 }
 
@@ -211,13 +213,12 @@ pub fn nv12_to_i420(
     let (luma, chroma) = nv12.split_at((width * height).min(nv12.len()));
     y.clear();
     y.extend_from_slice(luma);
-    u.clear();
-    v.clear();
-    for pair in chroma.chunks_exact(2) {
-        if let [a, b] = pair {
-            u.push(*a);
-            v.push(*b);
-        }
+    let pairs = chroma.as_chunks::<2>().0;
+    u.resize(pairs.len(), 0);
+    v.resize(pairs.len(), 0);
+    for (&[cb, cr], (a, b)) in pairs.iter().zip(u.iter_mut().zip(v)) {
+        *a = cb;
+        *b = cr;
     }
 }
 
@@ -263,6 +264,24 @@ mod nv12_tests {
         // 平面太短：缺的部分是黑色，不越界
         super::nv12_to_rgb(&[], &[], 4, 2, 2, &mut back);
         assert_eq!(back, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn chroma_reuse_drops_incomplete_pairs_and_old_values() {
+        let mut out = vec![0; 32];
+        super::i420_to_nv12(&[1, 2, 3, 4], &[21, 22, 23], &[31, 32], &mut out);
+        assert_eq!(out, [1, 2, 3, 4, 21, 31, 22, 32]);
+        out.push(99);
+        let (mut y, mut u, mut v) = (vec![8; 9], vec![7; 10], vec![6; 5]);
+        super::nv12_to_i420(&out, 2, 2, &mut y, &mut u, &mut v);
+        assert_eq!(y, [1, 2, 3, 4]);
+        assert_eq!(u, [21, 22]);
+        assert_eq!(v, [31, 32]);
+        super::nv12_to_i420(&[1, 2], 2, 2, &mut y, &mut u, &mut v);
+        assert_eq!(y, [1, 2]);
+        assert!(u.is_empty() && v.is_empty());
+        super::i420_to_nv12(&y, &u, &[24], &mut out);
+        assert_eq!(out, y);
     }
 
     #[test]
