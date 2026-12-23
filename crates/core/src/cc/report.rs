@@ -172,6 +172,8 @@ pub struct ArrivalRecorder {
     next_base: Option<u32>,
     /// 尚未报告的包：(原始序号，到达时刻)。
     pending: Vec<(u32, Time)>,
+    // 每个序号取低位标记。只有未置位才能跳过查重，冲突时仍查完整序号。
+    seen: [u64; MAX_REPORT_PACKETS.div_ceil(64)],
 }
 
 impl ArrivalRecorder {
@@ -181,6 +183,7 @@ impl ArrivalRecorder {
         Self {
             next_base: None,
             pending: Vec::new(),
+            seen: [0; MAX_REPORT_PACKETS.div_ceil(64)],
         }
     }
 
@@ -193,7 +196,14 @@ impl ArrivalRecorder {
                 return;
             }
         }
-        if self.pending.iter().all(|(s, _)| *s != seq) {
+        let bit = 1_u64 << (seq & 63);
+        let index = usize::try_from(seq >> 6).unwrap_or(0) % self.seen.len();
+        let fresh = self.seen.get_mut(index).is_some_and(|word| {
+            let fresh = *word & bit == 0;
+            *word |= bit;
+            fresh
+        });
+        if fresh || self.pending.iter().all(|(s, _)| *s != seq) {
             self.pending.push((seq, now));
         }
     }
@@ -225,15 +235,23 @@ impl ArrivalRecorder {
             .saturating_add(1)
             .min(MAX_REPORT_PACKETS);
         let mut arrivals = vec![None; count];
-        let mut rest = Vec::new();
-        for (seq, at) in self.pending.drain(..) {
+        // 复用每轮到达记录的缓冲区，只保留超出这份报告的序号。
+        self.pending.retain(|&(seq, at)| {
             let offset = usize::try_from(seq.wrapping_sub(base)).unwrap_or(usize::MAX);
-            match arrivals.get_mut(offset) {
-                Some(slot) => *slot = Some(at),
-                None => rest.push((seq, at)),
+            if let Some(slot) = arrivals.get_mut(offset) {
+                *slot = Some(at);
+                false
+            } else {
+                true
+            }
+        });
+        if self.pending.is_empty() {
+            // 分批结算时留住全部标记，宁可多查一次，也不能漏查下轮的重复包。
+            self.seen.fill(0);
+            if self.pending.capacity() > MAX_REPORT_PACKETS {
+                self.pending = Vec::new();
             }
         }
-        self.pending = rest;
         self.next_base = Some(base.wrapping_add(u32::try_from(count).unwrap_or(u32::MAX)));
         Some(ArrivalReport {
             base_seq: base,
@@ -676,6 +694,34 @@ mod tests {
     #[test]
     fn bootstrap_half_minus_one_span_keeps_low_base_when_low_sequence_arrives_first() {
         assert_bootstrap_near_half_range(0, (1u32 << 31) - 1);
+    }
+
+    #[test]
+    fn recorder_keeps_first_arrival_across_collisions_wrap_and_report_boundaries() {
+        let mut rec = ArrivalRecorder::new();
+        let base = u32::MAX - 20;
+        let next = base.wrapping_add(u32::try_from(MAX_REPORT_PACKETS).unwrap());
+        rec.on_packet(Time(1), next);
+        rec.on_packet(Time(2), base);
+        rec.on_packet(Time(3), next);
+        rec.on_packet(Time(4), base);
+        let first = rec.report().unwrap();
+        assert_eq!(first.base_seq, base);
+        assert_eq!(first.arrivals.len(), MAX_REPORT_PACKETS);
+        assert_eq!(first.arrivals.first(), Some(&Some(Time(2))));
+        assert_eq!(first.arrivals.iter().flatten().count(), 1);
+        assert!(rec.has_pending());
+        rec.on_packet(Time(5), next);
+        rec.on_packet(Time(6), base);
+        rec.on_packet(Time(7), next + 1);
+        let second = rec.report().unwrap();
+        assert_eq!(second.base_seq, next);
+        assert_eq!(second.arrivals, [Some(Time(1)), Some(Time(7))]);
+        assert!(!rec.has_pending());
+        assert_eq!(rec.report(), None);
+        rec.on_packet(Time(8), next + 2);
+        rec.on_packet(Time(9), next + 2);
+        assert_eq!(rec.report().unwrap().arrivals, [Some(Time(8))]);
     }
 
     #[test]
