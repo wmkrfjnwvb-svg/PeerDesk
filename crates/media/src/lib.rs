@@ -1224,6 +1224,8 @@ pub struct H264Encoder {
     changed_at: Option<Time>,
     /// 转换好的 Y、U、V 平面，每帧复用。
     planes: (Vec<u8>, Vec<u8>, Vec<u8>),
+    /// 对应 planes 的原尺寸 CPU 画面。弱引用不妨碍采集线程收回旧缓冲。
+    plane_source: std::sync::Weak<Screen>,
     /// 硬件编码器（打开了就优先用）。
     hw: Option<Box<dyn HardwareEncoder>>,
     /// 硬件编码现在不用（没有、打不开或失败过）；到了 `hw_retry_at` 会再试。
@@ -1335,7 +1337,7 @@ enum Hw {
 #[derive(Clone, Copy)]
 enum Input<'a> {
     /// CPU 上的 RGB 画面：编码器缩放、转颜色。
-    Rgb(&'a Screen),
+    Rgb(&'a Screen, Option<&'a std::sync::Arc<Screen>>),
     /// 显卡画面：已经是编码尺寸的 NV12。
     Gpu(&'a dyn GpuFrame),
     /// 内容描述（没有像素，全模型仿真用）：变化面积和细节的抽样都在里面，不转换、不读回。
@@ -1380,6 +1382,7 @@ impl H264Encoder {
             frame_at: None,
             changed_at: None,
             planes: (Vec::new(), Vec::new(), Vec::new()),
+            plane_source: std::sync::Weak::new(),
             hw: None,
             hw_off: false,
             hw_failures: 0,
@@ -1948,7 +1951,39 @@ impl H264Encoder {
     }
 
     /// CPU 画面缩到编码尺寸、转成 I420（放进 `planes`）。返回编码用的宽高（奇数尺寸裁掉一行一列）。
-    fn rgb_planes(&mut self, screen: &Screen, size: (u16, u16)) -> Result<(usize, usize), Error> {
+    fn rgb_planes(
+        &mut self,
+        screen: &Screen,
+        shared: Option<&std::sync::Arc<Screen>>,
+        size: (u16, u16),
+    ) -> Result<(usize, usize), Error> {
+        // 只缓存确有所有权标识的、无需补边或缩放的画面。静止细化时 Arc
+        // 通常完全相同。变化帧只在上一幅像素仍在时增量转换，其他情况全转。
+        let previous = std::mem::take(&mut self.plane_source);
+        if let Some(current) = shared.filter(|s| {
+            size == (s.width(), s.height())
+                && size.0 >= 2
+                && size.1 >= 2
+                && size.0.is_multiple_of(2)
+                && size.1.is_multiple_of(2)
+        }) {
+            self.plane_source = std::sync::Arc::downgrade(current);
+            if let Some(old) = previous
+                .upgrade()
+                .filter(|s| (s.width(), s.height()) == size)
+            {
+                let dimensions = (usize::from(size.0), usize::from(size.1));
+                if !std::sync::Arc::ptr_eq(&old, current) {
+                    color::update_i420(
+                        old.pixels(),
+                        current.pixels(),
+                        dimensions.0,
+                        &mut self.planes,
+                    );
+                }
+                return Ok(dimensions);
+            }
+        }
         let shrunk;
         let screen = if size == (screen.width(), screen.height()) {
             screen
@@ -1995,7 +2030,7 @@ impl H264Encoder {
         self.last_budget = budget;
         let size = match input {
             // CPU 画面：按发送端定的比例和控制端窗口算编码尺寸（见 peerdesk_core::scale::encode_size）
-            Input::Rgb(screen) => encode_size(
+            Input::Rgb(screen, _) => encode_size(
                 (screen.width(), screen.height()),
                 self.scale_permille,
                 self.view,
@@ -2054,8 +2089,8 @@ impl H264Encoder {
         // 有硬件编码器就用它（快得多、几乎不占 CPU）；没有或失败时用 OpenH264
         let converting = std::time::Instant::now();
         let (w, h, hw) = match input {
-            Input::Rgb(screen) => {
-                let (w, h) = self.rgb_planes(screen, size)?;
+            Input::Rgb(screen, shared) => {
+                let (w, h) = self.rgb_planes(screen, shared, size)?;
                 self.convert_us = micros_since(converting);
                 let encoding = std::time::Instant::now();
                 let hw = self.encode_hardware(w, h, bps, changed);
@@ -2099,6 +2134,7 @@ impl H264Encoder {
             Hw::Off => {}
         }
         if let Input::Gpu(frame) = input {
+            self.plane_source = std::sync::Weak::new();
             // 软件编码：显卡画面读回一次（只拷贝、拆平面，不转颜色、不缩放）
             self.timing.input = InputPath::Readback;
             let reading = std::time::Instant::now();
@@ -2139,10 +2175,10 @@ impl H264Encoder {
                 .map_err(|_| Error::Inconsistent("H.264 编码失败"))?;
         }
         let area = match input {
-            Input::Rgb(screen) if changed && !fresh && !self.force_key => {
+            Input::Rgb(screen, _) if changed && !fresh && !self.force_key => {
                 Some(self.area.observe(screen))
             }
-            Input::Rgb(screen) if fresh || self.force_key => {
+            Input::Rgb(screen, _) if fresh || self.force_key => {
                 let _ = self.area.observe(screen);
                 None
             }
@@ -2157,7 +2193,7 @@ impl H264Encoder {
                     .observe_sample(c.size, &c.area_pixels, &c.area_detail);
                 None
             }
-            Input::Rgb(_) | Input::Gpu(_) | Input::Described(_) => None,
+            Input::Rgb(..) | Input::Gpu(_) | Input::Described(_) => None,
         };
         // 交给软件后端的是转好的平面，还是内容描述里这个编码尺寸的那一份
         let source = match input {
@@ -2167,7 +2203,7 @@ impl H264Encoder {
                     "内容描述里没有这个编码尺寸的亮度抽样",
                 ))?,
             )),
-            Input::Rgb(_) | Input::Gpu(_) => None,
+            Input::Rgb(..) | Input::Gpu(_) => None,
         };
         // 这一帧的 QP（见 qp 模块）：关键帧按大帧规则装进时限，在变的帧跟着目标，停下的帧往下补
         let kind = if fresh || self.force_key {
@@ -2775,7 +2811,7 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Rgb(screen), changed, budget)
+        self.encode_input(Input::Rgb(screen, None), changed, budget)
     }
 
     fn encode_frame(
@@ -2787,7 +2823,9 @@ impl VideoEncoder for H264Encoder {
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
         match frame {
-            Frame::Rgb(screen) => self.encode_input(Input::Rgb(screen), changed, budget),
+            Frame::Rgb(screen) => {
+                self.encode_input(Input::Rgb(screen, Some(screen)), changed, budget)
+            }
             Frame::Gpu(gpu) => self.encode_input(Input::Gpu(gpu.as_ref()), changed, budget),
         }
     }
@@ -4786,6 +4824,60 @@ mod tests {
         out
     }
 
+    #[test]
+    fn incremental_planes_match_full_conversion_across_transitions() {
+        let mut enc = H264Encoder::new(30);
+        let a = Arc::new(picture(128, 72));
+        let mut changed = (*a).clone();
+        changed.fill(0, 0, 1, 1, 0x01_02_03);
+        changed.fill(127, 71, 1, 1, 0x04_05_06);
+        changed.fill(43, 11, 15, 1, 0xff_00_ff);
+        let b = Arc::new(changed);
+        let odd = Arc::new(picture(129, 73));
+        let mut check = |src: &Arc<Screen>, shared: bool, size| {
+            let result = enc.rgb_planes(src, shared.then_some(src), size).unwrap();
+            let full = src.downscale(size.0, size.1).unwrap();
+            let (w, h, y, u, v) = screen_to_i420(&full);
+            assert_eq!(result, (w, h));
+            assert_eq!(enc.planes, (y, u, v));
+        };
+        check(&a, true, (128, 72));
+        check(&b, true, (128, 72));
+        check(&b, true, (128, 72));
+        check(&a, false, (128, 72));
+        check(&b, true, (128, 72));
+        check(&a, true, (64, 36));
+        check(&b, true, (128, 72));
+        check(&odd, true, (129, 73));
+        check(&a, true, (128, 72));
+        check(&Arc::new(Screen::new(128, 72, 0)), true, (128, 72));
+        check(&a, true, (128, 72));
+    }
+
+    #[test]
+    fn incremental_rgb_keeps_software_h264_bitstream_identical() {
+        let mut full = H264Encoder::new(30).with_hardware(fake_none);
+        let mut cached = H264Encoder::new(30).with_hardware(fake_none);
+        let a = Arc::new(picture(320, 192));
+        let mut other = (*a).clone();
+        other.fill(5, 7, 19, 23, 0xaa_77_04);
+        let b = Arc::new(other);
+        let c = Arc::new(Screen::new(320, 192, 0x11_22_33));
+        let mut previous = None;
+        for (id, src) in (1..).zip([&a, &b, &b, &b, &b, &a, &c, &c, &b, &a]) {
+            let changed = previous.is_none_or(|p| !Arc::ptr_eq(src, p));
+            let expected = full.encode(id, src, changed, 50_000).unwrap();
+            let output = cached
+                .encode_frame(id, &Frame::Rgb(src.clone()), changed, 50_000)
+                .unwrap();
+            assert_eq!(
+                output.map(|f| (f.key, f.payload)),
+                expected.map(|f| (f.key, f.payload))
+            );
+            previous = Some(src);
+        }
+    }
+
     /// 搬到后端接口（整体重新设计 C1）前后，软件编码逐字节不变。基准是在搬迁之前的提交（dev 2513645）上
     /// 用同一段 [`software_script`] 录的：每一帧是否出帧、是否关键帧、字节数、码流的哈希。
     /// 2026-12-04 有意改了 QP（QP 表，见 [`qp::QpMap`]：补清晰和变化帧里静止部分的代价按各处实际的 QP 估计），
@@ -4885,7 +4977,11 @@ mod tests {
         enc.set_view(Some((100, 60)));
         let g = gpu_frame(320, 192);
         let frame = Frame::Gpu(g.clone());
+        // GPU 读回会覆盖同一组 I420 平面。切回相同的 CPU 画面也必须重算。
+        let prior = Arc::new(Screen::new(320, 192, 0));
+        enc.rgb_planes(&prior, Some(&prior), (320, 192)).unwrap();
         let f = enc.encode_frame(1, &frame, true, 50_000).unwrap().unwrap();
+        assert!(enc.plane_source.upgrade().is_none());
         let (h, data) = FrameHeader::parse(&f.payload).unwrap();
         assert_eq!((h.width, h.height), (320, 192));
         assert!(f.key);

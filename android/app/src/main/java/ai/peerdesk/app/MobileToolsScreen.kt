@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -95,49 +96,83 @@ internal fun MobileToolsScreen(
             dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.mt_continue)) } })
     }
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxSize().background(colors.surface).safeDrawingPadding().imePadding()) {
-        val label = when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait }
-        val color = when {
-            model.ended -> colors.error
-            model.ready -> colors.connected
-            else -> colors.tertiary
-        }
-        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 6.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { close() }, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.mt_close))
-            }
-            val large = LocalDensity.current.fontScale > 1.3f
-            Column(Modifier.weight(1f).padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(stringResource(if (terminal) R.string.mt_terminal else R.string.mt_files),
-                    Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
-                    fontWeight = FontWeight.SemiBold)
-                Text(formatCode(code), style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace)
-                if (large) ConnectionLabel(stringResource(label), color)
-            }
-            if (!large) ConnectionLabel(stringResource(label), color)
-        }
-        HorizontalDivider(color = colors.outlineVariant)
-        if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        model.notice?.let {
-            Surface(color = if (it.error) colors.errorContainer else colors.primaryContainer,
-                shape = ControlShape, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(it.text, Modifier.weight(1f).heightIn(max = 88.dp).verticalScroll(rememberScrollState()).padding(vertical = 10.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
-                    IconButton(onClick = { if (model.ended) close() else model.dismiss() }, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.Close, stringResource(if (model.ended) R.string.mt_close else R.string.mt_dismiss))
+    // Measure after system bars, cutouts and IME. Orientation alone misses split-screen
+    // and the much shorter window left above a landscape keyboard.
+    BoxWithConstraints(Modifier.fillMaxSize().background(colors.surface).safeDrawingPadding()) {
+        val compact = maxHeight < 430.dp
+        val short = maxHeight < 220.dp
+        val width = maxWidth
+        Column(Modifier.fillMaxSize()) {
+            if (!short) ToolHeader(model, terminal, code, compact, ::close)
+            if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            model.notice?.let {
+                Surface(color = if (it.error) colors.errorContainer else colors.primaryContainer,
+                    shape = ControlShape, modifier = Modifier.padding(horizontal = 16.dp, vertical = if (compact) 0.dp else 8.dp)) {
+                    Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(it.text, Modifier.weight(1f).heightIn(max = if (compact) 48.dp else 88.dp)
+                            .verticalScroll(rememberScrollState()).padding(vertical = if (compact) 2.dp else 10.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+                        IconButton(onClick = { if (model.ended) close() else model.dismiss() }, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.Close, stringResource(if (model.ended) R.string.mt_close else R.string.mt_dismiss))
+                        }
                     }
                 }
             }
+            val inlineClose: (() -> Unit)? = if (short) ::close else null
+            if (terminal) {
+                // Leave space for the editor and send button. Only the shortcuts scroll.
+                val keyWidth = if (short || (compact && width >= 480.dp)) {
+                    (width - 300.dp - if (short) 48.dp else 0.dp).coerceAtLeast(76.dp)
+                } else null
+                TerminalPanel(model, compact, inlineClose, keyWidth)
+            } else {
+                FilePanel(model, compact, inlineClose, showUploadLabel = width >= 460.dp * LocalDensity.current.fontScale)
+            }
         }
-        if (terminal) TerminalPanel(model) else FilePanel(model)
     }
 }
 
 @Composable
-private fun ColumnScope.FilePanel(model: MobileToolModel) {
+private fun CloseTool(close: () -> Unit) {
+    IconButton(onClick = close, modifier = Modifier.size(48.dp)) {
+        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.mt_close))
+    }
+}
+
+@Composable
+private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, compact: Boolean, close: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val label = stringResource(when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait })
+    val color = when {
+        model.ended -> colors.error
+        model.ready -> colors.connected
+        else -> colors.tertiary
+    }
+    val title = stringResource(if (terminal) R.string.mt_terminal else R.string.mt_files)
+    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp,
+        top = if (compact) 0.dp else 6.dp, bottom = if (compact) 0.dp else 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        CloseTool(close)
+        val large = !compact && LocalDensity.current.fontScale > 1.3f
+        if (compact) {
+            Text("$title   ${formatCode(code)}", Modifier.weight(1f).semantics { heading() },
+                style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+        } else {
+            Column(Modifier.weight(1f).padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
+                    fontWeight = FontWeight.SemiBold)
+                Text(formatCode(code), style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace)
+                if (large) ConnectionLabel(label, color)
+            }
+        }
+        if (!large) ConnectionLabel(label, color)
+    }
+    HorizontalDivider(color = colors.outlineVariant)
+}
+
+@Composable
+private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, showUploadLabel: Boolean) {
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::upload)
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream"), model::save)
@@ -151,22 +186,31 @@ private fun ColumnScope.FilePanel(model: MobileToolModel) {
     val colors = MaterialTheme.colorScheme
     val path = model.path
     val leaf = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
-    Row(Modifier.fillMaxWidth().background(colors.background).padding(horizontal = 8.dp, vertical = 6.dp),
+    val upload = { picker.launch(arrayOf("*/*")) }
+    Row(Modifier.fillMaxWidth().background(colors.background).padding(horizontal = 8.dp, vertical = if (compact) 0.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        if (inlineClose != null) CloseTool(inlineClose)
         if (path.isNotEmpty()) IconButton(onClick = model::back, enabled = model.canGoBack, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Default.KeyboardArrowUp, stringResource(R.string.mt_up))
         } else Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(leaf.ifEmpty { path.ifBlank { stringResource(R.string.mt_locations) } }, maxLines = 1,
+            val title = if (compact) path else leaf.ifEmpty { path }
+            Text(title.ifBlank { stringResource(R.string.mt_locations) }, maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis, fontWeight = FontWeight.SemiBold,
                 style = MaterialTheme.typography.titleMedium)
-            if (leaf.isNotEmpty() && path.trim('/', '\\') != leaf) {
+            if (!compact && leaf.isNotEmpty() && path.trim('/', '\\') != leaf) {
                 Text(path, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                     style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
         }
         IconButton(onClick = model::refresh, enabled = model.idle, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Default.Refresh, stringResource(R.string.mt_refresh))
+        }
+        if (compact && path.isNotEmpty() && model.transfer == null && staged == null) {
+            if (showUploadLabel) UploadButton(upload, model.idle, Modifier)
+            else FilledIconButton(upload, enabled = model.idle, shape = ControlShape, modifier = Modifier.size(48.dp)) {
+                Icon(painterResource(R.drawable.ic_tool_upload), stringResource(R.string.mt_upload))
+            }
         }
     }
     val size = { bytes: Long -> Formatter.formatShortFileSize(context, bytes) }
@@ -177,17 +221,17 @@ private fun ColumnScope.FilePanel(model: MobileToolModel) {
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 4.dp)) {
             if (path.isBlank()) {
                 if (model.places.isEmpty() && idle && model.notice == null) item {
-                    FileEmpty(R.string.mt_no_locations, retry = model::refresh)
+                    FileEmpty(R.string.mt_no_locations, compact, retry = model::refresh)
                 }
                 items(model.places) { place ->
-                    FileRow(place.label, place.path, true, idle) { model.select(place.path) }
+                    FileRow(place.label, place.path, true, idle, compact) { model.select(place.path) }
                 }
                 if (model.places.isNotEmpty()) item {
                     Text(stringResource(R.string.mt_location_hint), Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
                         style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 }
             } else {
-                if (model.entries.isEmpty() && idle) item { FileEmpty(R.string.mt_empty) }
+                if (model.entries.isEmpty() && idle) item { FileEmpty(R.string.mt_empty, compact) }
                 items(model.entries) { entry ->
                     val subtitle = remember(entry, dates) {
                         buildList {
@@ -195,15 +239,15 @@ private fun ColumnScope.FilePanel(model: MobileToolModel) {
                             if (entry.modified in 1..253402300799L) add(dates.format(Date(entry.modified * 1000)))
                         }.joinToString("   ")
                     }
-                    FileRow(entry.name, subtitle, entry.folder, idle) { model.pick(entry) }
+                    FileRow(entry.name, subtitle, entry.folder, idle, compact) { model.pick(entry) }
                 }
                 if (model.truncated) item { Text(stringResource(R.string.mt_truncated), Modifier.padding(16.dp)) }
             }
         }
     }
-    if (path.isNotEmpty() || model.transfer != null || staged != null) {
+    if ((!compact && path.isNotEmpty()) || model.transfer != null || staged != null) {
         HorizontalDivider(color = colors.outlineVariant)
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 2.dp else 12.dp)) {
             val task = model.transfer
             when {
                 task != null -> {
@@ -239,26 +283,27 @@ private fun ColumnScope.FilePanel(model: MobileToolModel) {
                         }
                     }
                 }
-                model.path.isNotEmpty() -> Button(
-                    onClick = { picker.launch(arrayOf("*/*")) }, enabled = model.idle,
-                    colors = actionColors(), shape = ControlShape, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                ) {
-                    Icon(painterResource(R.drawable.ic_tool_upload), null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.mt_upload))
-                }
-                else -> Unit
+                else -> UploadButton(upload, model.idle, Modifier.fillMaxWidth().heightIn(min = 50.dp))
             }
         }
     }
 }
 
 @Composable
-private fun FileEmpty(message: Int, retry: (() -> Unit)? = null) {
+private fun UploadButton(upload: () -> Unit, enabled: Boolean, modifier: Modifier) {
+    Button(onClick = upload, enabled = enabled, colors = actionColors(), shape = ControlShape, modifier = modifier) {
+        Icon(painterResource(R.drawable.ic_tool_upload), null)
+        Spacer(Modifier.width(8.dp))
+        Text(stringResource(R.string.mt_upload))
+    }
+}
+
+@Composable
+private fun FileEmpty(message: Int, compact: Boolean, retry: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 48.dp),
+    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = if (compact) 12.dp else 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(painterResource(R.drawable.ic_folder_outline), null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
+        if (!compact) Icon(painterResource(R.drawable.ic_folder_outline), null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
         Text(stringResource(message), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
         if (retry != null) FilledTonalButton(onClick = retry, shape = ControlShape) {
             Text(stringResource(R.string.mt_refresh))
@@ -267,12 +312,12 @@ private fun FileEmpty(message: Int, retry: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean, choose: () -> Unit) {
+private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean, compact: Boolean, choose: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val download = stringResource(R.string.mt_download)
     Row(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button,
         onClickLabel = if (folder) null else download, onClick = choose)
-        .heightIn(min = 66.dp).padding(horizontal = 20.dp, vertical = 10.dp),
+        .heightIn(min = if (compact) 48.dp else 66.dp).padding(horizontal = 20.dp, vertical = if (compact) 4.dp else 10.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(if (folder) R.drawable.ic_folder_outline else R.drawable.ic_tool_document), null,
             Modifier.size(28.dp), tint = if (folder) colors.primary else colors.onSurfaceVariant)
@@ -294,14 +339,17 @@ private val terminalKeys = listOf("Ctrl+C" to "\u0003", "Tab" to "\t", "Esc" to 
     "Ctrl+D" to "\u0004", "⌫" to "\u007f")
 
 @Composable
-private fun ColumnScope.TerminalPanel(model: MobileToolModel) {
+private fun ColumnScope.TerminalPanel(
+    model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, keyWidth: Dp?,
+) {
     var command by remember { mutableStateOf("") }
     var hidden by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     fun submit() {
         if (model.send("input", command + "\r")) command = ""
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).background(Color(0xFF0D1726)).padding(16.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).background(Color(0xFF0D1726))
+        .padding(horizontal = if (compact) 8.dp else 16.dp, vertical = if (compact) 4.dp else 16.dp)) {
         val page = model.page
         val scale = LocalDensity.current.fontScale
         val glyph = 8.45f * scale
@@ -309,51 +357,81 @@ private fun ColumnScope.TerminalPanel(model: MobileToolModel) {
         val cols = (maxWidth.value / glyph).toInt().coerceIn(8, 256)
         val rows = (maxHeight.value / line).toInt().coerceIn(2, 128)
         LaunchedEffect(cols, rows, model.ready) {
-            if (model.ready) model.send("resize", cols.toString(), rows.toString())
-        }
-        SelectionContainer {
-            Text(page.text, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp,
-                color = Color(0xFFEDF3FC), softWrap = false, letterSpacing = 0.sp)
-        }
-        if (page.cursor && model.ready && page.col in 0 until cols && page.row in 0 until rows) {
-            Box(Modifier.offset((page.col * glyph).dp, ((page.row + 1) * line - 3).dp)
-                .size(glyph.dp, 2.dp).background(Color(0xFF6DE0B4)))
-        }
-    }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        terminalKeys.forEach { (label, key) ->
-            val description = when (label) {
-                "↑" -> stringResource(R.string.session_key_up)
-                "↓" -> stringResource(R.string.session_key_down)
-                "←" -> stringResource(R.string.session_key_left)
-                "→" -> stringResource(R.string.session_key_right)
-                "⌫" -> stringResource(R.string.mt_backspace)
-                else -> null
+            if (model.ready) {
+                // Don't shrink the remote shell repeatedly during the IME animation.
+                kotlinx.coroutines.delay(80)
+                model.send("resize", cols.toString(), rows.toString())
             }
-            Button(onClick = {
-                // A local draft belongs to the editor. Interrupt and cursor keys must never
-                // transmit it. Tab completion is the only shortcut that needs a visible prefix.
-                when {
-                    key == "\u007f" && command.isNotEmpty() ->
-                        command = command.substring(0, command.offsetByCodePoints(command.length, -1))
-                    key == "\t" && !hidden -> { if (model.send("input", command + key)) command = "" }
-                    key == "\u0003" -> { if (model.send("input", key)) command = "" }
-                    else -> model.send("input", key)
-                }
-            }, enabled = model.ready, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 4.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceVariant, contentColor = colors.onSurface),
-                shape = RoundedCornerShape(8.dp), modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
-                if (description != null) {
-                    Text(label, Modifier.clearAndSetSemantics { contentDescription = description },
-                        style = MaterialTheme.typography.titleLarge, maxLines = 1)
-                } else {
-                    Text(label, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, maxLines = 1)
-                }
+        }
+        // A previous or final frame may be larger than the newly measured grid.
+        val scroll = rememberScrollState()
+        val density = LocalDensity.current
+        val height = maxHeight
+        LaunchedEffect(page.row, page.cursor, height, line) {
+            if (page.cursor) with(density) {
+                val top = (page.row * line).dp.roundToPx()
+                val bottom = ((page.row + 1) * line).dp.roundToPx()
+                if (top < scroll.value) scroll.scrollTo(top)
+                else if (bottom > scroll.value + height.roundToPx()) scroll.scrollTo(bottom - height.roundToPx())
+            }
+        }
+        Box(Modifier.fillMaxSize().verticalScroll(scroll).horizontalScroll(rememberScrollState())) {
+            SelectionContainer {
+                Text(page.text, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp,
+                    color = Color(0xFFEDF3FC), softWrap = false, letterSpacing = 0.sp)
+            }
+            if (page.cursor && model.ready && page.col in 0 until cols && page.row in 0 until rows) {
+                Box(Modifier.offset((page.col * glyph).dp, ((page.row + 1) * line - 3).dp)
+                    .size(glyph.dp, 2.dp).background(Color(0xFF6DE0B4)))
             }
         }
     }
-    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    // When the keyboard still occupies most of the window as a shell ends,
+    // keep the final screen visible until Android dismisses the keyboard.
+    if (model.ended && inlineClose != null) return
+    @Composable fun keys(modifier: Modifier) {
+        Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            terminalKeys.forEach { (label, key) ->
+                val description = when (label) {
+                    "↑" -> stringResource(R.string.session_key_up)
+                    "↓" -> stringResource(R.string.session_key_down)
+                    "←" -> stringResource(R.string.session_key_left)
+                    "→" -> stringResource(R.string.session_key_right)
+                    "⌫" -> stringResource(R.string.mt_backspace)
+                    else -> null
+                }
+                Button(onClick = {
+                    // A local draft belongs to the editor. Interrupt and cursor keys must never
+                    // transmit it. Tab completion is the only shortcut that needs a visible prefix.
+                    when {
+                        key == "\u007f" && command.isNotEmpty() ->
+                            command = command.substring(0, command.offsetByCodePoints(command.length, -1))
+                        key == "\t" && !hidden -> { if (model.send("input", command + key)) command = "" }
+                        key == "\u0003" -> { if (model.send("input", key)) command = "" }
+                        else -> model.send("input", key)
+                    }
+                }, enabled = model.ready, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceVariant, contentColor = colors.onSurface),
+                    shape = RoundedCornerShape(8.dp), modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                    if (description != null) {
+                        Text(label, Modifier.clearAndSetSemantics { contentDescription = description },
+                            style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                    } else {
+                        Text(label, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+    if (keyWidth == null) keys(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp))
+    Row(Modifier.fillMaxWidth().padding(start = if (compact) 4.dp else 12.dp, end = 8.dp,
+        top = if (keyWidth != null) 4.dp else 0.dp, bottom = if (compact) 4.dp else 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (inlineClose != null) CloseTool(inlineClose)
+        if (keyWidth != null) {
+            keys(Modifier.widthIn(max = keyWidth))
+            Spacer(Modifier.width(8.dp))
+        }
         OutlinedTextField(value = command, onValueChange = { command = it }, enabled = model.ready,
             modifier = Modifier.weight(1f), singleLine = true, shape = ControlShape,
             textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),

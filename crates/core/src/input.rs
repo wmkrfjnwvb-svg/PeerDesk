@@ -323,6 +323,12 @@ impl KeyState {
         }
     }
 
+    /// 鼠标是否正在按住任意按钮（区分拖动和普通移动）。
+    #[must_use]
+    pub fn button_held(&self) -> bool {
+        !self.buttons.is_empty()
+    }
+
     /// 当前是否没有任何键或按键处于按下状态。
     #[must_use]
     pub fn is_idle(&self) -> bool {

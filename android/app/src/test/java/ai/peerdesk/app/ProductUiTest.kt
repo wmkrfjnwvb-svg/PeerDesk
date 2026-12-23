@@ -5,6 +5,8 @@ import androidx.compose.ui.test.*
 import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import org.junit.Before
 import org.robolectric.Shadows.shadowOf
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -157,6 +159,38 @@ class ProductUiTest {
         app.saveUiShot("settings-network-landscape")
         text(R.string.tab_devices).performClick()
         text(R.string.book_add).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun landscapeDeviceMenuOpensBothAuthenticatedTools() {
+        ready()
+        // Replace only the JNI peer registered for the Activity. Exercise the real device menu,
+        // password page, router, shared ViewModel, and back-to-devices path.
+        val peer = MobileToolsUiTest.Peer()
+        app.runOnIdle {
+            val factory = viewModelFactory { initializer { MobileToolModel(app.activity.application, peer) } }
+            ViewModelProvider(app.activity, factory)[MobileToolModel::class.java]
+            ViewModelProvider(app.activity)[AccountModel::class.java]
+                .editLocal(BookDevice("123456789", "Studio", true), delete = false)
+        }
+        text(R.string.tab_devices).performClick()
+        for (action in listOf(R.string.device_files, R.string.device_terminal)) {
+            icon(R.string.recent_more, "Studio").performScrollTo().performClick()
+            app.onNode(hasText(app.activity.getString(action)) and hasAnyAncestor(isPopup()))
+                .performScrollTo().assertIsDisplayed().performClick()
+            if (action == R.string.device_files) {
+                text(R.string.connect_password).performTextInput("fixture")
+                text(R.string.connect_button).performScrollTo().performClick()
+                app.onNodeWithText("Documents").assertIsDisplayed()
+                app.saveUiShot("tools-menu-files")
+            } else {
+                app.onNodeWithText("studio  ~  %").assertIsDisplayed()
+                app.saveUiShot("tools-menu-terminal")
+            }
+            icon(R.string.mt_close).assertIsDisplayed().performClick()
+        }
+        app.onNodeWithText("Studio").performScrollTo().assertIsDisplayed()
     }
 
     @Test fun officialSiteRoundTripKeepsOnlyTheCurrentTemporaryPassword() {

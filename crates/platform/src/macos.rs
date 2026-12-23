@@ -25,7 +25,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -60,7 +60,8 @@ use peerdesk_core::input::InputEvent;
 use peerdesk_core::screen::Screen;
 use peerdesk_net::host::InputSink;
 
-use crate::capture::Grabber;
+use crate::callback_inbox::Inbox;
+use crate::capture::{Grabber, Pacing, SysCounts, Wake};
 use crate::keymap::{mac_event_flags, mac_key_flags, to_mac};
 use crate::pointer::{round_to_i32, to_points, ClickTracker, WheelAccumulator};
 use crate::{sort_displays, CaptureOptions, DisplayInfo, PermissionStatus};
@@ -331,7 +332,7 @@ fn error_code(e: &NSError) -> String {
 }
 
 /// 已经 retain 过的样本，交给采集线程（CMSampleBuffer 的引用计数是线程安全的）。
-struct Sample(CFRetained<CMSampleBuffer>);
+struct Sample(CFRetained<CMSampleBuffer>, Instant);
 
 // SAFETY: CMSampleBuffer 是不可变的 CoreFoundation 对象，引用计数线程安全；系统交出来之后不再修改它。
 unsafe impl Send for Sample {}
@@ -341,13 +342,6 @@ struct Handoff<T>(T);
 
 // SAFETY: 只用于把 SCShareableContent 从回调队列交给等待它的线程，交接后只有接收方访问。
 unsafe impl<T> Send for Handoff<T> {}
-
-/// 采集流交给采集线程的东西：最新的一帧（旧的直接被替换），或者流被系统停止的原因。
-#[derive(Default)]
-struct Inbox {
-    state: Mutex<(Option<Sample>, Option<String>)>,
-    wake: Condvar,
-}
 
 type OnSample = Box<dyn Fn(&CMSampleBuffer, SCStreamOutputType) + Send + Sync>;
 type OnStop = Box<dyn Fn(String) + Send + Sync>;
@@ -469,8 +463,9 @@ struct SckGrabber {
     // 流只弱引用回调对象，需要自己持有；队列同理。
     _output: Retained<StreamOutput>,
     _queue: DispatchRetained<DispatchQueue>,
-    inbox: Arc<Inbox>,
+    inbox: Arc<Inbox<Sample>>,
     pending: Option<Sample>,
+    counts: SysCounts,
     /// 显示器的像素尺寸。
     native: (u16, u16),
     /// 现在让系统输出的尺寸。
@@ -512,7 +507,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     let fps = i32::try_from(opts.max_fps.max(1)).unwrap_or(60);
     let native = native_even(&d);
     let config = stream_config(native, fps);
-    let inbox = Arc::new(Inbox::default());
+    let inbox = Arc::new(Inbox::new());
     let (rx, stop) = (Arc::clone(&inbox), Arc::clone(&inbox));
     let output = StreamOutput::new(Handlers {
         on_sample: Box::new(move |sample, kind| {
@@ -523,17 +518,9 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
             }
             // SAFETY: `sample` 在回调期间有效，retain 一份留到采集线程处理完。
             let retained = unsafe { CFRetained::retain(NonNull::from(sample)) };
-            let mut st = rx.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.0 = Some(Sample(retained));
-            drop(st);
-            rx.wake.notify_all();
+            rx.post(Sample(retained, Instant::now()));
         }),
-        on_stop: Box::new(move |why| {
-            let mut st = stop.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.1 = Some(why);
-            drop(st);
-            stop.wake.notify_all();
-        }),
+        on_stop: Box::new(move |why| stop.stop(why)),
     });
     let queue = DispatchQueue::new("com.peerdesk.capture", None);
     // SAFETY: 用整个显示器（不排除任何窗口）、上面的配置和回调对象创建采集流。
@@ -568,6 +555,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         _queue: queue,
         inbox,
         pending: None,
+        counts: SysCounts::default(),
         native,
         size: native,
         fps,
@@ -584,24 +572,28 @@ impl Drop for SckGrabber {
 }
 
 impl Grabber for SckGrabber {
+    fn take_counts(&mut self) -> Option<SysCounts> {
+        let counts = std::mem::take(&mut self.counts);
+        (counts != SysCounts::default()).then_some(counts)
+    }
+
+    fn pacing(&self) -> Pacing {
+        Pacing::Callback
+    }
+
+    fn control_wake(&self) -> Option<Wake> {
+        let inbox = Arc::clone(&self.inbox);
+        Some(Wake(Arc::new(move || inbox.interrupt())))
+    }
+
     fn wait(&mut self, timeout: Duration) -> Result<bool, PlatformError> {
         if self.pending.is_some() {
             return Ok(true);
         }
-        let guard = self
+        self.pending = self
             .inbox
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (mut st, _) = self
-            .inbox
-            .wake
-            .wait_timeout_while(guard, timeout, |s| s.0.is_none() && s.1.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(why) = st.1.take() {
-            return Err(E::Lost(format!("系统停止了屏幕采集：{why}")));
-        }
-        self.pending = st.0.take();
+            .wait(timeout)
+            .map_err(|why| E::Lost(format!("系统停止了屏幕采集：{why}")))?;
         Ok(self.pending.is_some())
     }
 
@@ -610,6 +602,7 @@ impl Grabber for SckGrabber {
             .pending
             .take()
             .ok_or_else(|| E::Os("没有可读的画面".into()))?;
+        self.counts.callback(sample.1.elapsed());
         // SAFETY: `sample` 是有效的画面样本。
         let image =
             unsafe { sample.0.image_buffer() }.ok_or_else(|| E::Os("画面样本里没有图像".into()))?;

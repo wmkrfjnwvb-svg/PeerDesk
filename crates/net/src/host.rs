@@ -88,6 +88,9 @@ pub trait ScreenSource: Send {
         None
     }
 
+    /// 输入已注入，允许正在轮询的来源提前询问一次。不能阻塞、生成空帧或绕过限帧。
+    fn on_interaction(&self) {}
+
     /// 登记“有新画面了”的通知：来源每交出一幅新画面就调一次 `wake`（可以在别的线程上调，不能阻塞），
     /// 会话马上去取、去编，不等下一个节拍。WebRTC 的桌面采集也是交来就编（采集回调直接进编码队列）。
     /// 不支持的来源不用管：会话照旧按节拍取。
@@ -180,6 +183,7 @@ pub trait InputSink: Send {
 struct SessionInput {
     sink: Box<dyn InputSink>,
     keys: KeyState,
+    motion: Option<Time>,
 }
 
 impl SessionInput {
@@ -187,12 +191,39 @@ impl SessionInput {
         Self {
             sink,
             keys: KeyState::new(),
+            motion: None,
         }
     }
 
-    fn inject(&mut self, event: &InputEvent) {
+    fn inject(&mut self, event: &InputEvent, now: Time) -> bool {
         self.keys.apply(event);
         self.sink.inject(event);
+        // 连续输入只影响调度，不计入两端按键/点击的响应统计。
+        let moving = match event {
+            InputEvent::Wheel { dx, dy } => *dx != 0 || *dy != 0,
+            InputEvent::MouseMove { .. } => self.keys.button_held(),
+            InputEvent::MouseRelative { dx, dy } => {
+                self.keys.button_held() && (*dx != 0 || *dy != 0)
+            }
+            InputEvent::ReleaseAll => {
+                self.motion = None;
+                false
+            }
+            InputEvent::Key { .. } | InputEvent::Text(_) | InputEvent::MouseButton { .. } => false,
+        };
+        // 一批拖动或滚轮在下一幅变化前只提前询问一次。丢失反馈时可在超时后重试。
+        moving
+            && self
+                .motion
+                .replace(now)
+                .is_none_or(|at| now.since(at) > 120_000)
+    }
+
+    // 只认输入之后首次观察到的变化，过期就不再为无关动画补唤醒。
+    fn take_motion(&mut self, changed_at: Time) -> bool {
+        self.motion
+            .take()
+            .is_some_and(|at| changed_at.since(at) <= 120_000)
     }
 }
 
@@ -893,6 +924,7 @@ impl Accepted {
         let mut pending_change = false;
         let mut retry_at = None;
         let mut blocked_change = false;
+        let mut motion_change = false;
         let mut feedback_watch = FeedbackWatch::default();
         let mut feedback_lost = false;
         // 操作到画面（见 peerdesk_core::reaction）：帧包含到第几个输入、本端各段的时间。本端的统计行总是有；
@@ -962,11 +994,16 @@ impl Accepted {
                                     if !events.is_empty() {
                                         media.end_startup_refinement();
                                     }
+                                    let mut motion = false;
                                     for event in &events {
-                                        input.inject(event);
+                                        motion |= input.inject(event, link.now());
                                     }
-                                    if events.iter().any(peerdesk_core::reaction::counts) {
+                                    let discrete = events.iter().any(peerdesk_core::reaction::counts);
+                                    if discrete {
                                         stamper.injected(link.now(), receiver.next_expected());
+                                    }
+                                    if discrete || motion {
+                                        source.inner.on_interaction();
                                     }
                                     input_events = input_events.saturating_add(count);
                                 } else {
@@ -1305,6 +1342,7 @@ impl Accepted {
                     };
                     pending_change |= changed;
                     if changed {
+                        motion_change |= input.take_motion(captured_at);
                         media.screen_changed(link.now());
                         frame_log.changed(captured);
                         stamper.changed(captured_at, Busy::of(encoding, encoding_changed));
@@ -1338,16 +1376,19 @@ impl Accepted {
                     let demand = media.frame_demand(pending_change);
                     use peerdesk_core::media::admission::Decision;
                     let now = link.now();
+                    // 只在真实采集序号更新且已有新画面时补一次重查。网络窗口、
+                    // 编码器忙闲、解码积压和限帧仍由同一次准入判断控制。
+                    let interactive = pending_change && seq.is_some() && (stamper.pending_change() || motion_change);
                     match media.request_frame(now, demand.wanted(), false, pacer_busy).decision() {
                         Decision::Start => {}
                         Decision::Network(_) => {
-                            blocked_change = pending_change && seq.is_some() && stamper.pending_change();
+                            blocked_change = interactive;
                             stamper.gated();
                             continue;
                         }
                         Decision::Cadence if pending_change => {
                             // 限的是新画面入编。只重取最新内容，不积压截图，也不跳过已编码的参考链。
-                            let input = (seq.is_some() && stamper.pending_change())
+                            let input = interactive
                                 .then(|| media.input_retry_at(now)).flatten();
                             retry_at = media.decode_retry_at(now).max(input).map(|at| {
                                 tokio::time::Instant::now() + Duration::from_micros(at.since(now))
@@ -1360,6 +1401,7 @@ impl Accepted {
                     let job = media.start_frame(allocation.at(link.now()), rtt);
                     frame_log.encoded(job.frame_id, captured);
                     stamper.dispatched(link.now(), job.frame_id);
+                    motion_change = false;
                     encoding_changed = std::mem::take(&mut pending_change);
                     if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
                         failed = true;
@@ -1735,6 +1777,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn motion_priority_requires_a_recent_scroll_or_drag_and_one_new_picture() {
+        struct Sink;
+        impl InputSink for Sink {
+            fn inject(&mut self, _event: &InputEvent) {}
+        }
+        let mut input = SessionInput::new(Box::new(Sink));
+        let pointer = InputEvent::MouseMove { x: 5, y: 12 };
+        let scroll = InputEvent::Wheel { dx: 0, dy: -120 };
+        let start = Time::from_millis(1);
+        let next = Time::from_millis(40);
+        assert!(!input.inject(&pointer, start));
+        assert!(!input.inject(&InputEvent::Wheel { dx: 0, dy: 0 }, start));
+        assert!(!input.take_motion(next));
+        assert!(input.inject(&scroll, start));
+        assert!(!input.inject(&scroll, start));
+        assert!(input.take_motion(next));
+        assert!(!input.take_motion(next));
+        input.inject(&scroll, start);
+        assert!(!input.take_motion(Time::from_millis(122)));
+        for button in [0, 2] {
+            input.inject(&InputEvent::MouseButton { button, down: true }, start);
+        }
+        input.inject(
+            &InputEvent::MouseButton {
+                button: 0,
+                down: false,
+            },
+            start,
+        );
+        input.inject(&pointer, start);
+        assert!(input.take_motion(next));
+        input.inject(&InputEvent::MouseRelative { dx: -1, dy: 0 }, start);
+        assert!(input.take_motion(next));
+        input.inject(&pointer, start);
+        input.inject(&InputEvent::ReleaseAll, start);
+        input.inject(&pointer, start);
+        assert!(!input.take_motion(next));
+        assert!(!peerdesk_core::reaction::counts(&scroll));
+    }
+
+    #[test]
     fn picture_diagnostics_measure_the_visible_size_including_portrait_and_small_windows() {
         use peerdesk_core::scale::fit;
         let fit_size = fit((2560, 1440), Some((1280, 720)));
@@ -2061,7 +2144,7 @@ mod tests {
             let mut task = Box::pin(async move {
                 let mut input = SessionInput::new(Box::new(sink));
                 for event in &events {
-                    input.inject(event);
+                    input.inject(event, Time::ZERO);
                 }
                 if cancel {
                     std::future::pending::<()>().await;

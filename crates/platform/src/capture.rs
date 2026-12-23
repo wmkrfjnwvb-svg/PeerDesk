@@ -4,7 +4,7 @@
 //!   不排队，新的直接替换旧的。会话循环随时来取，拿到的总是最新的一帧，取的动作只是交换一个指针；
 //! * 槽位每换一次内容，变化计数加一。系统报告了变化、读出来的内容却和上一帧一模一样（例如窗口用同样的内容重画）
 //!   时不算变化：计数只在内容真的变了时增加；
-//! * 帧率有上限：两次读取之间至少隔 `1 / max_fps`。等待期间发生的变化由系统累积着，到时间一次读出；
+//! * 按系统能力控制读取间隔。ScreenCaptureKit 已按设置的帧率回调，收到完整画面立即交给会话；
 //! * 画面缓冲区循环使用：会话换下来的旧画面还给采集线程，下一次读取直接写进去，不用每帧重新分配；
 //! * 出错时（例如 Windows 切换到安全桌面、分辨率改变）关掉重新打开，间隔逐渐拉长。
 //!   第一帧之前出错则直接报告给打开者，不重试；
@@ -58,7 +58,8 @@ pub(crate) fn ask_until<T>(
         if left.is_zero() {
             return None;
         }
-        std::thread::sleep(every.min(left));
+        // 只在 DXGI 两次无阻塞查询之间等待。输入可提前唤醒一次，未变化仍按原间隔等待。
+        std::thread::park_timeout(every.min(left));
     }
 }
 
@@ -92,17 +93,41 @@ pub(crate) trait Grabber {
         None
     }
 
-    /// 系统自己按屏幕刷新交画面（Windows 桌面复制：每次刷新最多交一帧）。这时采集线程不用再按帧率上限
-    /// 把两次读取隔开：隔一个整间隔的话，刚读完紧接着来的那一帧要等将近一整个间隔才被拿到
-    /// （2026-11-29 实测“合成到拿到最长 15–16 ms”）。只留半个间隔，防止系统连着交帧时读得太勤；
-    /// 每秒编几帧由会话按帧率上限管（`governor`）。要我们自己逐帧读整屏的系统（X11）照旧按整间隔。
-    fn paced_by_system(&self) -> bool {
-        false
+    /// 在采集线程上登记一次。仅改尺寸或关停时调用，打断没有新画面时的系统等待。
+    fn control_wake(&self) -> Option<Wake> {
+        None
+    }
+
+    fn pacing(&self) -> Pacing {
+        Pacing::Poll
+    }
+}
+
+pub(crate) enum Pacing {
+    Poll,
+    #[cfg(any(windows, test))]
+    Display,
+    #[cfg(any(target_os = "macos", test))]
+    Callback,
+}
+
+impl Pacing {
+    fn read_gap(self, interval: Duration) -> Duration {
+        match self {
+            // X11 要自己读整屏。
+            Self::Poll => interval,
+            // DXGI 每次刷新最多一帧，仍限制突发读取。整间隔会导致多等 15–16 ms。
+            #[cfg(any(windows, test))]
+            Self::Display => interval / 2,
+            // ScreenCaptureKit 已用 minimumFrameInterval 限帧，没回调时 wait 会阻塞。
+            #[cfg(any(target_os = "macos", test))]
+            Self::Callback => Duration::ZERO,
+        }
     }
 }
 
 /// 系统那一层的计数，用来分清画面来得慢是因为程序没重画（系统没合成新画面），
-/// 还是系统合成了、我们拿晚了或者漏拿了。目前只有 Windows 的桌面复制告诉我们这些。
+/// 还是系统合成了、我们拿晚了或者漏拿了。Windows 用桌面合成时间，Mac 只计回调到采集线程的等待。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SysCounts {
     /// 问了系统几次有没有新画面。
@@ -117,10 +142,47 @@ pub(crate) struct SysCounts {
     pub max_late: Duration,
     /// 两次问之间最长隔了多久。超过帧间隔很多，说明采集线程在别处耽搁了。
     pub max_gap: Duration,
+    full_pixels: u64,
+    copied_pixels: u64,
+    move_pixels: u64,
+    partial: u64,
+    nv12_outputs: u64,
+    nv12_reused: u64,
+    sck_frames: u32,
+    sck_wait: Duration,
 }
 
 impl SysCounts {
+    #[cfg(any(windows, test))]
+    pub(crate) fn copied(&mut self, all: u64, copied: u64, moved: u64) {
+        self.full_pixels = self.full_pixels.saturating_add(all);
+        self.copied_pixels = self.copied_pixels.saturating_add(copied);
+        self.move_pixels = self.move_pixels.saturating_add(moved);
+        self.partial = self.partial.saturating_add(u64::from(copied < all));
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn converted(&mut self, reused: bool) {
+        self.nv12_outputs = self.nv12_outputs.saturating_add(1);
+        self.nv12_reused = self.nv12_reused.saturating_add(u64::from(reused));
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn callback(&mut self, waited: Duration) {
+        self.sck_frames = self.sck_frames.saturating_add(1);
+        self.sck_wait = self.sck_wait.saturating_add(waited);
+        self.max_late = self.max_late.max(waited);
+    }
+
     fn merge(&mut self, o: Self) {
+        self.sck_frames = self.sck_frames.saturating_add(o.sck_frames);
+        self.sck_wait = self.sck_wait.saturating_add(o.sck_wait);
+        self.nv12_outputs = self.nv12_outputs.saturating_add(o.nv12_outputs);
+        self.nv12_reused = self.nv12_reused.saturating_add(o.nv12_reused);
+        self.full_pixels = self.full_pixels.saturating_add(o.full_pixels);
+        self.copied_pixels = self.copied_pixels.saturating_add(o.copied_pixels);
+        self.move_pixels = self.move_pixels.saturating_add(o.move_pixels);
+        self.partial = self.partial.saturating_add(o.partial);
         self.asks = self.asks.saturating_add(o.asks);
         self.hits = self.hits.saturating_add(o.hits);
         self.pointer_only = self.pointer_only.saturating_add(o.pointer_only);
@@ -131,7 +193,15 @@ impl SysCounts {
 
     /// 写进采集那一行诊断日志的部分。
     fn describe(&self) -> String {
-        format!(
+        if self.sck_frames > 0 {
+            return format!(
+                "；sck_frames={} sck_wait_avg_ms={:.2} sck_wait_max_ms={:.2}",
+                self.sck_frames,
+                (self.sck_wait / self.sck_frames).as_secs_f64() * 1000.0,
+                self.max_late.as_secs_f64() * 1000.0,
+            );
+        }
+        let mut line = format!(
             "；系统 问 {} 次、交来 {} 次（只动鼠标 {} 次）、合成 {} 帧，合成到拿到最长 {:.1} ms，两次问最长隔 {:.1} ms",
             self.asks,
             self.hits,
@@ -139,7 +209,24 @@ impl SysCounts {
             self.composed,
             self.max_late.as_secs_f64() * 1000.0,
             self.max_gap.as_secs_f64() * 1000.0,
-        )
+        );
+        if self.full_pixels != 0 {
+            use std::fmt::Write;
+            let _ = write!(
+                line,
+                " dxgi_partial={} copied_pixels={}/{} move_pixels={}",
+                self.partial, self.copied_pixels, self.full_pixels, self.move_pixels
+            );
+        }
+        if self.nv12_outputs != 0 {
+            use std::fmt::Write;
+            let _ = write!(
+                line,
+                " nv12_reused={}/{}",
+                self.nv12_reused, self.nv12_outputs
+            );
+        }
+        line
     }
 }
 
@@ -199,11 +286,12 @@ struct State {
     sys: Option<SysCounts>,
     /// 有新画面时通知会话（见 [`ScreenSource::on_new_frame`]）。
     notify_session: Option<Wake>,
+    control_wake: Option<Wake>,
 }
 
-/// 会话登记的“有新画面了”通知。
+/// 采集线程与会话之间的唤醒通知，均在状态锁之外调用。
 #[derive(Clone)]
-struct Wake(Arc<dyn Fn() + Send + Sync>);
+pub(crate) struct Wake(pub(crate) Arc<dyn Fn() + Send + Sync>);
 
 impl std::fmt::Debug for Wake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -220,6 +308,13 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify_control(&self, wake: Option<Wake>) {
+        self.wake.notify_all();
+        if let Some(Wake(wake)) = wake {
+            wake();
+        }
     }
 
     fn stopping(&self) -> bool {
@@ -339,7 +434,10 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
             None => match opener() {
                 Ok(g) => {
                     applied = None;
-                    shared.lock().native = g.native_size();
+                    let wake = g.control_wake();
+                    let mut st = shared.lock();
+                    st.native = g.native_size();
+                    st.control_wake = wake;
                     grabber.insert(g)
                 }
                 Err(e) => {
@@ -373,12 +471,13 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         }
         match result {
             Ok(Some((frame, started))) => {
-                next = started + read_gap(interval, g.paced_by_system());
+                next = started + g.pacing().read_gap(interval);
                 spare = shared.publish(frame, started.elapsed(), failures != 0);
                 failures = 0;
             }
             Ok(None) => {}
             Err(e) => {
+                shared.lock().control_wake = None;
                 grabber = None;
                 if !shared.on_error(e) {
                     return;
@@ -387,16 +486,6 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
                 shared.sleep(retry_delay(failures));
             }
         }
-    }
-}
-
-/// 读完一帧后，下一次读取至少隔多久：系统自己按刷新交画面时只隔半个间隔，否则隔一个整间隔
-/// （理由见 [`Grabber::paced_by_system`]）。
-fn read_gap(interval: Duration, paced_by_system: bool) -> Duration {
-    if paced_by_system {
-        interval / 2
-    } else {
-        interval
     }
 }
 
@@ -499,8 +588,12 @@ impl ScreenCapture {
             let old = self.current.replace(latest);
             self.current_seq = st.seq;
             self.current_generation = st.generation;
-            if st.returned.is_none() {
+            if st.returned.is_none() && matches!(old, Some(Frame::Rgb(_))) {
                 st.returned = old;
+            } else {
+                // GPU 不能当作 CPU 缓冲复用。静止时也要及时归还系统表面，且不持有状态锁。
+                drop(st);
+                drop(old);
             }
         }
     }
@@ -514,6 +607,13 @@ impl ScreenCapture {
 }
 
 impl ScreenSource for ScreenCapture {
+    #[cfg(windows)]
+    fn on_interaction(&self) {
+        if let Some(worker) = &self.thread {
+            worker.thread().unpark();
+        }
+    }
+
     fn capture_generation(&self) -> u64 {
         self.current_generation
     }
@@ -532,8 +632,15 @@ impl ScreenSource for ScreenCapture {
     }
 
     fn set_target_size(&mut self, size: (u16, u16)) {
-        self.shared.lock().target = Some(size);
-        self.shared.wake.notify_all();
+        let wake = {
+            let mut st = self.shared.lock();
+            if st.target == Some(size) {
+                return;
+            }
+            st.target = Some(size);
+            st.control_wake.clone()
+        };
+        self.shared.notify_control(wake);
     }
 
     fn on_new_frame(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -585,8 +692,12 @@ impl ScreenSource for ScreenCapture {
 
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
-        self.shared.lock().stop = true;
-        self.shared.wake.notify_all();
+        let wake = {
+            let mut st = self.shared.lock();
+            st.stop = true;
+            st.control_wake.take()
+        };
+        self.shared.notify_control(wake);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -618,6 +729,7 @@ mod tests {
         steps: Mutex<VecDeque<Step>>,
         color: Mutex<u32>,
         reused: AtomicU32,
+        control: AtomicU32,
         opened: AtomicU32,
         /// 交显卡画面（按要的尺寸），不交 CPU 画面。
         gpu: bool,
@@ -632,6 +744,13 @@ mod tests {
     struct Fake(Arc<Script>);
 
     impl Grabber for Fake {
+        fn control_wake(&self) -> Option<Wake> {
+            let s = Arc::clone(&self.0);
+            Some(Wake(Arc::new(move || {
+                s.control.fetch_add(1, Ordering::Relaxed);
+            })))
+        }
+
         fn wait(&mut self, timeout: Duration) -> Result<bool, PlatformError> {
             let step = self.0.steps.lock().unwrap().pop_front();
             match step {
@@ -702,6 +821,7 @@ mod tests {
                 composed: 2,
                 max_late: Duration::from_millis(3),
                 max_gap: Duration::from_millis(4),
+                ..SysCounts::default()
             })
         }
     }
@@ -787,6 +907,18 @@ mod tests {
     }
 
     #[test]
+    fn copy_counters_show_fallback_and_incremental_pixels() {
+        let mut a = SysCounts::default();
+        a.copied(100, 100, 0);
+        let mut b = SysCounts::default();
+        b.copied(100, 12, 80);
+        a.merge(b);
+        assert!(a
+            .describe()
+            .ends_with("dxgi_partial=1 copied_pixels=112/200 move_pixels=80"));
+    }
+
+    #[test]
     fn system_counts_are_summed_per_line() {
         let mut a = SysCounts {
             asks: 1,
@@ -795,6 +927,7 @@ mod tests {
             composed: 1,
             max_late: Duration::from_millis(9),
             max_gap: Duration::from_millis(1),
+            ..SysCounts::default()
         };
         a.merge(SysCounts {
             asks: 2,
@@ -803,6 +936,7 @@ mod tests {
             composed: 5,
             max_late: Duration::from_millis(2),
             max_gap: Duration::from_millis(30),
+            ..SysCounts::default()
         });
         assert_eq!(
             a.describe(),
@@ -990,12 +1124,51 @@ mod tests {
     }
 
     #[test]
-    fn a_system_that_paces_frames_itself_is_read_twice_as_often() {
+    fn resize_and_close_interrupt_the_wait_once_each() {
+        let s = script(&[Step::Color(1)]);
+        let mut cap = ScreenCapture::start(30, opener(&s), Duration::from_secs(5)).unwrap();
+        cap.set_target_size((32, 16));
+        cap.set_target_size((32, 16));
+        assert_eq!(s.control.load(Ordering::Relaxed), 1);
+        drop(cap);
+        assert_eq!(s.control.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn callback_wait_is_not_reported_as_desktop_composition_time() {
+        let mut totals = SysCounts::default();
+        totals.callback(Duration::from_millis(3));
+        let mut next = SysCounts::default();
+        next.callback(Duration::from_millis(1));
+        totals.merge(next);
+        assert_eq!(
+            totals.describe(),
+            "；sck_frames=2 sck_wait_avg_ms=2.00 sck_wait_max_ms=3.00"
+        );
+    }
+
+    #[test]
+    fn nv12_reuse_counts_are_merged_per_window() {
+        let mut totals = SysCounts::default();
+        assert!(!totals.describe().contains("nv12_reused"));
+        totals.converted(false);
+        let mut next = SysCounts::default();
+        next.converted(true);
+        totals.merge(next);
+        assert!(totals.describe().contains("nv12_reused=1/2"));
+    }
+
+    #[test]
+    fn callback_has_no_second_frame_timer_and_polling_keeps_its_limit() {
         // 以前按真实时间数 200 ms 里读到几帧（要 6–12 帧）：macOS 的 CI 虚拟机上 25 ms 的睡眠常拖到 60 ms 以上，
         // 只读到 3 帧，量的是机器忙不忙，不是这条规则。规则本身是确定的，直接测间隔。
         let interval = Duration::from_millis(50);
-        assert_eq!(read_gap(interval, true), Duration::from_millis(25));
-        assert_eq!(read_gap(interval, false), interval);
+        assert_eq!(
+            Pacing::Display.read_gap(interval),
+            Duration::from_millis(25)
+        );
+        assert_eq!(Pacing::Poll.read_gap(interval), interval);
+        assert_eq!(Pacing::Callback.read_gap(interval), Duration::ZERO);
     }
 
     #[test]
@@ -1050,12 +1223,18 @@ mod tests {
             (8, 4),
             "还没要尺寸：系统默认的"
         );
+        let Frame::Gpu(old) = cap.frame().unwrap() else {
+            panic!("应是 GPU 画面")
+        };
+        let previous = Arc::downgrade(&old);
+        drop(old);
         cap.set_target_size((6, 2));
         push(&s, &[Step::Idle, Step::Color(1)]);
         drain(&s);
         let frame = cap.frame().unwrap();
         assert!(matches!(frame, Frame::Gpu(_)));
         assert_eq!(frame.size(), (6, 2));
+        assert!(previous.upgrade().is_none(), "不留旧显卡画面等下一帧");
         assert_eq!(cap.change_seq(), Some(2), "同样的内容也算变了");
         assert_eq!(*s.targets.lock().unwrap(), vec![(6, 2)]);
         // 读成 RGB 给检查用
@@ -1112,6 +1291,23 @@ mod tests {
         assert_eq!(retry_delay(2), RETRY_MIN * 2);
         assert_eq!(retry_delay(100), RETRY_MAX);
         assert_eq!(CaptureStats::default().mean_grab(), Duration::ZERO);
+    }
+
+    #[test]
+    fn interaction_can_wake_the_next_nonblocking_query() {
+        let mut n = 0;
+        let start = Instant::now();
+        let result = ask_until(Duration::from_secs(2), Duration::from_secs(2), || {
+            n += 1;
+            if n == 1 {
+                std::thread::current().unpark();
+                None
+            } else {
+                Some(n)
+            }
+        });
+        assert_eq!(result, Some(2));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     /// 回归（2026-11-27 Windows 局域网日志）：等画面变化时不拿着锁等，而是隔一会儿问一次；

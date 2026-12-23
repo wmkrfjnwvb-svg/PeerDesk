@@ -2161,7 +2161,17 @@ fn replacing_a_preview_releases_the_old_surface_outside_the_slot_lock() {
     let preview = || Picture::Gpu(Arc::new(Surface(Arc::downgrade(&slot))));
     let deadline = Some(Instant::now() + startup::LIMIT);
     assert!(slot.put(1, preview(), deadline));
-    assert!(!slot.put(2, preview(), deadline));
-    assert!(slot.begin_stream());
-    assert_eq!(slot.frames(), 0);
+    let old = Arc::new(Surface(Arc::downgrade(&slot)));
+    let released = Arc::downgrade(&old);
+    let mut wakes = 0;
+    assert!(!slot.put_and_wake(2, Picture::Gpu(old), deadline, || wakes += 1));
+    assert_eq!(wakes, 0);
+    assert!(slot.put_and_wake(3, preview(), None, || {
+        wakes += 1;
+        assert!(released.upgrade().is_some(), "通知不应等旧表面销毁");
+        assert!(slot.display(Instant::now()).unwrap().is_some());
+    }));
+    assert_eq!(wakes, 1);
+    assert!(released.upgrade().is_none());
+    assert_eq!(slot.frames(), 1);
 }

@@ -533,6 +533,7 @@ impl ReactionWindow {
     /// 这一秒的一行；什么都没有时为 `None`。
     #[must_use]
     pub fn line(&self) -> Option<String> {
+        const MAX_DETAILS: usize = 24;
         if self.reactions.is_empty() && self.unanswered == 0 {
             return None;
         }
@@ -550,31 +551,52 @@ impl ReactionWindow {
         let omitted = self.reactions.len().saturating_sub(128);
         // 每秒最慢一次的各段必须来自同一个样本。保留首包前的总段，不能把它
         // 与其中的注入、等待、编码相加。只写时间和帧号，无键值、文本或坐标。
+        let stages = |r: &Reaction| {
+            format!(
+                "{}/{}/{}/{}/{}/{}/{}/{}",
+                r.frame_id,
+                r.total_us,
+                r.to_first_packet_us,
+                r.host.inject_to_change_us,
+                r.host.wait_us,
+                r.host.encode_us,
+                r.to_decoded_us,
+                r.to_shown_us,
+            )
+        };
         let slowest = self
             .reactions
             .iter()
             .max_by_key(|r| r.total_us)
             .map_or_else(String::new, |r| {
                 format!(
-                    " slowest_frame_us={}/{}/{}/{}/{}/{}/{}/{} gated={} busy={:?}",
-                    r.frame_id,
-                    r.total_us,
-                    r.to_first_packet_us,
-                    r.host.inject_to_change_us,
-                    r.host.wait_us,
-                    r.host.encode_us,
-                    r.to_decoded_us,
-                    r.to_shown_us,
+                    " slowest_frame_us={} gated={} busy={:?}",
+                    stages(r),
                     u8::from(r.host.gated),
                     r.host.busy
                 )
             });
+        // 单次响应的明细已有 slowest_frame_us。连续输入时按样本原顺序
+        // 另记同样八列，限制每秒的明细量，避免高频输入撑大日志。
+        let details = if self.reactions.len() > 1 {
+            let rows = self
+                .reactions
+                .iter()
+                .take(MAX_DETAILS)
+                .map(stages)
+                .collect::<Vec<_>>()
+                .join(",");
+            let extra = self.reactions.len().saturating_sub(MAX_DETAILS);
+            format!(" response_stages_us={rows} stages_omitted={extra}")
+        } else {
+            String::new()
+        };
         let busy = |b: Busy| self.reactions.iter().filter(|r| r.host.busy == b).count();
         Some(format!(
             "操作响应 {} 次（发出操作到显示第一幅带上它的画面）：中位 {} ms，最大 {} ms；各段中位：\
              发出→收到首包 {} ms（其中被控端 注入→画面变了 {} ms、等编码器 {} ms、编码 {} ms），\
              收到→解码完 {} ms，解码完→交给界面 {} ms；被控端画面变了的时候编码器正忙 {} 次\
-             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次 response_frame_us={samples} omitted={omitted}{slowest}",
+             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次 response_frame_us={samples} omitted={omitted}{slowest}{details}",
             self.reactions.len(),
             ms(median(&self.totals)),
             ms(self.totals.iter().copied().max().unwrap_or(0)),
@@ -942,6 +964,7 @@ mod tests {
             },
         };
         w.add(reaction(60_000, Busy::Unchanged));
+        assert!(!w.line().unwrap().contains("response_stages_us="));
         w.add(reaction(90_000, Busy::Changed));
         w.add(reaction(70_000, Busy::Idle));
         w.add_next_frame(12_000);
@@ -951,6 +974,7 @@ mod tests {
         assert!(
             line.contains("response_frame_us=1/60000,1/90000,1/70000")
                 && line.contains("slowest_frame_us=1/90000/83000/20000/9000/11000/6000/1000 gated=0 busy=Changed")
+                && line.contains("response_stages_us=1/60000/53000/20000/9000/11000/6000/1000,1/90000/83000/20000/9000/11000/6000/1000,1/70000/63000/20000/9000/11000/6000/1000 stages_omitted=0")
                 && line.contains("操作响应 3 次")
                 && line.contains("中位 70.0 ms，最大 90.0 ms")
                 && line.contains("发出→收到首包 63.0 ms")
@@ -960,5 +984,11 @@ mod tests {
                 && line.contains("旧算法（操作后的下一幅画面）1 次 中位 12.0 ms"),
             "{line}"
         );
+        for _ in 0..22 {
+            w.add(reaction(50_000, Busy::Idle));
+        }
+        let limited = w.line().unwrap();
+        assert!(limited.contains("stages_omitted=1"));
+        assert_eq!(limited.matches("/43000/20000/").count(), 21);
     }
 }
