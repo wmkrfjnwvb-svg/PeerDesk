@@ -1,10 +1,17 @@
 package ai.peerdesk.app
 
 import android.app.Application
+import android.graphics.Insets
 import android.os.Looper
+import android.view.WindowInsets
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.*
 import org.junit.Rule
@@ -24,16 +31,19 @@ import java.time.Duration
 class MobileToolsUiTest {
     @get:Rule val app = createComposeRule()
 
-    private class Peer : ToolConnection {
+    internal class Peer : ToolConnection {
         private val events = ArrayDeque<String>()
         var file = "Design notes.pdf"
         var noLocations = false
         var history = false
+        var sessions = 0
+        val sizes = mutableListOf<Pair<Int, Int>>()
         var finishDownload = false
         private val places = """{"type":"places","items":[{"label":"Documents","path":"/Documents"},{"label":"Downloads","path":"/Downloads"},{"label":"Studio","path":"/Users/studio"}]}"""
         fun end() { events.add("""{"type":"ended","message":"Session ended by the other computer"}""") }
         val actions = mutableListOf<Pair<String, String>>()
         override fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long {
+            sessions++
             events.add("""{"type":"ready"}""")
             events.add(if (terminal && history) {
                 """{"type":"screen","text":"studio  ~  % pwd\n/Users/studio\n\nstudio  ~  % ls -1 Documents\nAssets\nDesign notes.pdf\nPrototypes\nRoadmap.md\n\nstudio  ~  % ","cursorRow":9,"cursorCol":13,"cursorVisible":true}"""
@@ -44,6 +54,7 @@ class MobileToolsUiTest {
         override fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean {
             actions += op to a
             when (op) {
+                "resize" -> sizes += a.toInt() to b.toInt()
                 "list" -> if (a.endsWith("/Prototypes")) {
                     events.add("""{"type":"list","path":"/Documents/Prototypes","items":[]}""")
                 } else events.add("""{"type":"list","path":"/Documents","items":[{"name":"Prototypes","dir":true,"size":0,"modified":0},{"name":"Assets","dir":true,"size":0,"modified":1782478800},{"name":"$file","dir":false,"size":5242880,"modified":1782420400},{"name":"Roadmap.md","dir":false,"size":32768,"modified":1782110000},{"name":"Studio assets.zip","dir":false,"size":31457280,"modified":1781859600},{"name":"Wireframes.png","dir":false,"size":240192,"modified":1781763200}]}""")
@@ -61,12 +72,16 @@ class MobileToolsUiTest {
     }
 
     private val peer = Peer()
+    private val viewport = mutableStateOf<DpSize?>(null)
     private fun show(terminal: Boolean, dark: Boolean = terminal) {
         val context: Application = RuntimeEnvironment.getApplication()
         val model = MobileToolModel(context, peer)
         app.setContent {
             MaterialTheme(colorScheme = if (dark) PeerDeskDarkColors else PeerDeskLightColors) {
-                androidx.compose.material3.Surface(color = MaterialTheme.colorScheme.background) {
+                androidx.compose.material3.Surface(
+                    modifier = viewport.value?.let { Modifier.size(it) } ?: Modifier,
+                    color = MaterialTheme.colorScheme.background,
+                ) {
                     MobileToolsScreen("", "123456789", "fixture", terminal, model = model, onClose = {})
                 }
             }
@@ -77,11 +92,149 @@ class MobileToolsUiTest {
     private fun receive() {
         app.waitForIdle()
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(110))
+        app.mainClock.advanceTimeBy(128)
         app.waitForIdle()
     }
 
     private fun button(label: Int) = app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(label))
     private fun text(label: Int) = app.onNodeWithText(RuntimeEnvironment.getApplication().getString(label))
+
+    // Dispatch Android insets to the real Compose host. No system keyboard runs in Robolectric.
+    private fun insets(ime: Int = 0) {
+        val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        app.runOnIdle {
+            val dp = view.resources.displayMetrics.density.toInt()
+            view.dispatchApplyWindowInsets(WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 24 * dp, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 40 * dp, 0))
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, ime * dp))
+                .setVisible(WindowInsets.Type.ime(), ime > 0)
+                .build())
+        }
+        receive()
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun landscapeImeLeavesThePromptAndDraftVisible() {
+        show(true)
+        insets()
+        val normal = peer.sizes.last()
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("pwd")
+        insets(176)
+        app.saveUiShot("tools-terminal-ime")
+        app.onNodeWithText("studio  ~  %").assertIsDisplayed()
+        input.assertIsDisplayed().assertIsFocused().assertTextContains("pwd")
+        button(R.string.mt_send).assertHeightIsAtLeast(48.dp)
+        assertTrue(peer.sizes.last().second in 2 until normal.second)
+        input.performImeAction()
+        assertTrue(peer.actions.contains("input" to "pwd\r"))
+        insets()
+        assertEquals(normal, peer.sizes.last())
+        app.saveUiShot("tools-terminal-landscape")
+        insets(176)
+        peer.end()
+        receive()
+        app.onNodeWithText("studio  ~  %").assertIsDisplayed()
+        button(R.string.mt_close).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w568dp-h280dp-land-xhdpi")
+    fun landscapeFilesRemainBrowsableAfterCancellation() {
+        show(false)
+        insets()
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        app.saveUiShot("tools-files-landscape")
+        app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(peer.file))
+        app.onNodeWithText(peer.file).performClick()
+        receive()
+        app.saveUiShot("tools-transfer-landscape")
+        text(R.string.mt_cancel).assertIsDisplayed().performClick()
+        receive()
+        app.saveUiShot("tools-cancel-landscape")
+        text(R.string.mt_upload).assertIsEnabled().assertIsDisplayed()
+        app.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        app.onNodeWithText("Prototypes").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        receive()
+        text(R.string.mt_empty).assertIsDisplayed()
+        button(R.string.mt_up).performClick()
+        receive()
+        app.onNodeWithText("Prototypes").assertIsDisplayed()
+    }
+
+    // MainActivity handles rotation without recreation. Resize the same composition in place.
+    @Test
+    @Config(qualifiers = "w720dp-h800dp-port-xhdpi")
+    fun rotatingTerminalKeepsTheSameSessionAndMaskedDraft() {
+        val portrait = DpSize(320.dp, 640.dp)
+        viewport.value = portrait
+        show(true)
+        val initial = peer.sizes.last()
+        button(R.string.mt_hide).performClick()
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("unsent")
+        app.runOnIdle { viewport.value = DpSize(640.dp, 320.dp) }
+        receive()
+        val landscape = peer.sizes.last()
+        assertTrue(landscape.first > initial.first && landscape.second < initial.second)
+        input.assertIsFocused()
+        button(R.string.mt_unhide).assertIsDisplayed()
+        app.onNodeWithText("Tab").performClick()
+        app.runOnIdle { viewport.value = portrait }
+        receive()
+        button(R.string.mt_send).performClick()
+        assertEquals(initial, peer.sizes.last())
+        assertEquals(listOf("\t", "unsent\r"), peer.actions.filter { it.first == "input" }.map { it.second })
+        assertEquals(1, peer.sessions)
+    }
+
+    @Test
+    @Config(qualifiers = "w720dp-h800dp-port-xhdpi")
+    fun rotatingAFileTransferKeepsTheFolderAndCancelAction() {
+        viewport.value = DpSize(320.dp, 640.dp)
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        app.onNodeWithText(peer.file).performClick()
+        receive()
+        app.runOnIdle { viewport.value = DpSize(640.dp, 320.dp) }
+        receive()
+        app.onNodeWithText("/Documents").assertIsDisplayed()
+        text(R.string.mt_cancel).assertIsDisplayed().performClick()
+        receive()
+        app.runOnIdle { viewport.value = DpSize(320.dp, 640.dp) }
+        receive()
+        text(R.string.mt_upload).assertIsEnabled()
+        app.onNodeWithText(peer.file).assertIsDisplayed()
+        assertEquals(1, peer.sessions)
+        assertEquals(1, peer.actions.count { it.first == "download" })
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h320dp-land-xhdpi")
+    fun landscapeLargeTypeLeavesRoomForTheListingAndExport() {
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            peer.finishDownload = true
+            show(false)
+            insets()
+            app.onNodeWithText("Documents").performClick()
+            receive()
+            button(R.string.mt_upload).assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+            app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(peer.file))
+            app.onNodeWithText(peer.file).performClick()
+            receive()
+            app.saveUiShot("tools-export-landscape")
+            text(R.string.mt_save).assertIsEnabled().assertIsDisplayed()
+            text(R.string.mt_discard).assertIsDisplayed().performClick()
+            app.onNodeWithText(peer.file).assertIsDisplayed()
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
 
     @Test fun fileBrowserCancelReturnsToTheSameListing() {
         show(false)

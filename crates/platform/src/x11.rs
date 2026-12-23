@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Frame;
@@ -312,6 +313,10 @@ struct X11Grabber {
     rect: (i16, i16, u16, u16),
     shm: Option<Shm>,
     damage: Option<damage::Damage>,
+    parts: Option<xfixes::Region>,
+    previous: Weak<Screen>,
+    /// 首次局部更新时开始计时。静止时间不计入校对期限。
+    partial_since: Option<Instant>,
     /// 显示器范围内有还没读取的变化。
     dirty: bool,
     layout_checked: Instant,
@@ -358,6 +363,13 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     } else {
         None
     };
+    // XDamageSubtract 同时取出并清空服务器端的累积脏区，不能只用最后一个
+    // DamageNotify 的面积，读到消息与提交 subtract 之间可能还有其他绘制。
+    let parts = damage.and_then(|_| {
+        let id = x.conn.generate_id().ok()?;
+        x.conn.xfixes_create_region(id, &[]).ok()?.check().ok()?;
+        Some(id)
+    });
     x.sync()?;
     Ok(Box::new(X11Grabber {
         x,
@@ -366,6 +378,9 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         rect,
         shm,
         damage,
+        parts,
+        previous: Weak::new(),
+        partial_since: None,
         dirty: true,
         layout_checked: Instant::now(),
     }))
@@ -411,26 +426,121 @@ impl Grabber for X11Grabber {
             self.x.wait_readable(timeout)?;
             self.drain()?;
         }
-        Ok(self.dirty)
+        // 有局部更新才校对，尽量利用等待超时后的空档。长时间静止不轮询整屏。
+        Ok(self.dirty || self.check_due())
     }
 
     fn grab(&mut self, spare: Option<Screen>) -> Result<Frame, PlatformError> {
-        self.read(spare).map(Frame::rgb)
+        let patch = self.take_damage()?;
+        let checking = !self.dirty && self.partial_since.is_some();
+        self.dirty = false;
+        let next = if let Some((rect, prior)) = patch.zip(self.previous.upgrade()) {
+            let small = self.read(None, rect)?;
+            let x = u16::try_from(i32::from(rect.0) - i32::from(self.rect.0)).map_err(lost)?;
+            let y = u16::try_from(i32::from(rect.1) - i32::from(self.rect.1)).map_err(lost)?;
+            self.partial_since.get_or_insert_with(Instant::now);
+            patch_screen(prior, spare, &small, x, y)
+        } else {
+            self.partial_since = None;
+            let full = self.read(spare, self.rect)?;
+            // 重复帧会在发布时被丢弃。校对一致时沿用原 Arc，避免下次操作
+            // 因为新 Arc 已经释放，又必须重新读取整屏。
+            if checking {
+                if let Some(prior) = self.previous.upgrade().filter(|p| **p == full) {
+                    return Ok(Frame::Rgb(prior));
+                }
+            }
+            Arc::new(full)
+        };
+        self.previous = Arc::downgrade(&next);
+        Ok(Frame::Rgb(next))
     }
 }
 
-impl X11Grabber {
-    /// 读出整屏，转成 RGB 画面（X11 没有显卡缩放、转颜色的采集接口）。
-    fn read(&mut self, spare: Option<Screen>) -> Result<Screen, PlatformError> {
-        // 先清掉累积的变化再读：读的过程中发生的变化会产生新的通知，不会漏掉。
-        if let Some(d) = self.damage {
-            self.x
-                .conn
-                .damage_subtract(d, x11rb::NONE, x11rb::NONE)
-                .map_err(lost)?;
+type CaptureRect = (i16, i16, u16, u16);
+
+/// 只对当前显示器内的小矩形局部读取。跨屏、空区、大范围刷新都走原整屏路径。
+fn small_rect(screen: CaptureRect, area: xproto::Rectangle) -> Option<CaptureRect> {
+    let (sx, sy, sw, sh) = screen;
+    let x = i32::from(area.x) - i32::from(sx);
+    let y = i32::from(area.y) - i32::from(sy);
+    let pixels = u64::from(area.width) * u64::from(area.height);
+    (pixels > 0
+        && pixels * 4 <= u64::from(sw) * u64::from(sh)
+        && x >= 0
+        && y >= 0
+        && x + i32::from(area.width) <= i32::from(sw)
+        && y + i32::from(area.height) <= i32::from(sh))
+    .then_some((area.x, area.y, area.width, area.height))
+}
+
+fn patch_screen(
+    prior: Arc<Screen>,
+    spare: Option<Screen>,
+    patch: &Screen,
+    x: u16,
+    y: u16,
+) -> Arc<Screen> {
+    let w = patch.width();
+    if (0..patch.height()).all(|r| prior.row(x, y + r, w) == patch.row(0, r, w)) {
+        return prior;
+    }
+    let mut updated = if let Some(mut dst) =
+        spare.filter(|s| (s.width(), s.height()) == (prior.width(), prior.height()))
+    {
+        for r in 0..prior.height() {
+            dst.row_mut(0, r, prior.width())
+                .copy_from_slice(prior.row(0, r, prior.width()));
         }
-        self.dirty = false;
-        let (x, y, w, h) = self.rect;
+        dst
+    } else {
+        (*prior).clone()
+    };
+    for r in 0..patch.height() {
+        updated
+            .row_mut(x, y + r, w)
+            .copy_from_slice(patch.row(0, r, w));
+    }
+    Arc::new(updated)
+}
+
+impl X11Grabber {
+    fn check_due(&self) -> bool {
+        self.partial_since
+            .is_some_and(|start| start.elapsed() >= Duration::from_secs(1))
+    }
+
+    fn take_damage(&mut self) -> Result<Option<CaptureRect>, PlatformError> {
+        let Some(d) = self.damage else {
+            return Ok(None);
+        };
+        // 定期用完整画面校对。启动、重新打开和主动复查都不能依赖旧区域。
+        let parts = self
+            .parts
+            .filter(|_| self.dirty && self.previous.strong_count() != 0 && !self.check_due());
+        let subtract = self
+            .x
+            .conn
+            .damage_subtract(d, x11rb::NONE, parts.unwrap_or(x11rb::NONE))
+            .map_err(lost)?;
+        let Some(id) = parts else { return Ok(None) };
+        // 先等后一条请求的回复，再查 subtract 的错误，避免为检查多跑一趟。
+        // 任一步失败都不能套用服务器上一次留下的区域。
+        let region = self.x.conn.xfixes_fetch_region(id).map_err(lost)?.reply();
+        match (subtract.check(), region) {
+            (Ok(()), Ok(region)) => Ok(small_rect(self.rect, region.extents)),
+            _ => {
+                self.parts = None;
+                Ok(None)
+            }
+        }
+    }
+
+    fn read(
+        &self,
+        spare: Option<Screen>,
+        (x, y, w, h): CaptureRect,
+    ) -> Result<Screen, PlatformError> {
         let (width, height) = (usize::from(w), usize::from(h));
         let stride = width * BYTES_PER_PIXEL;
         let format = u8::from(ImageFormat::Z_PIXMAP);
@@ -726,6 +836,148 @@ impl InputSink for X11Input {
         // 注入失败（X 服务器重启、连接断开）：丢掉这个事件，下一个事件重新连接。
         if self.apply(event).is_err() {
             self.conn = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn damage_requires_a_small_nonempty_rectangle_inside_this_monitor() {
+        let screen = (300, 20, 800, 600);
+        let area = |x, y, width, height| {
+            small_rect(
+                screen,
+                xproto::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            )
+        };
+        assert_eq!(area(700, 320, 400, 300), Some((700, 320, 400, 300)));
+        for rect in [
+            area(700, 320, 401, 300),
+            area(300, 20, 401, 300),
+            area(300, 20, 0, 1),
+            area(299, 20, 3, 2),
+            area(500, 19, 2, 3),
+            area(1099, 22, 2, 1),
+            area(301, 619, 1, 2),
+        ] {
+            assert_eq!(rect, None);
+        }
+    }
+
+    #[test]
+    fn patch_is_exact_even_at_the_edge_or_with_stale_spare() {
+        let original = Arc::new(Screen::new(13, 10, 8));
+        let mut patch = Screen::new(4, 3, 7);
+        patch.fill(3, 2, 1, 1, 17);
+        let mut expected = (*original).clone();
+        expected.fill(9, 7, 4, 3, 7);
+        expected.fill(12, 9, 1, 1, 17);
+        for spare in [
+            None,
+            Some(Screen::new(1, 1, 2)),
+            Some(Screen::new(13, 10, 3)),
+        ] {
+            let updated = patch_screen(original.clone(), spare, &patch, 9, 7);
+            assert_eq!(*updated, expected);
+            let same = patch_screen(updated.clone(), None, &patch, 9, 7);
+            assert!(Arc::ptr_eq(&updated, &same));
+            assert_eq!(*original, Screen::new(13, 10, 8));
+        }
+    }
+
+    #[test]
+    #[ignore = "仅在临时 Xvfb 上修改根窗口"]
+    fn x11_damage_matches_full_read_including_coalesced_and_repeated_draws() {
+        assert_eq!(std::env::var("PEERDESK_TEST_XVFB").as_deref(), Ok("1"));
+        let x = X11::connect().unwrap();
+        let mut capture = open_grabber(&CaptureOptions::default()).unwrap();
+        let gc = x.conn.generate_id().unwrap();
+        x.conn
+            .create_gc(gc, x.root, &xproto::CreateGCAux::new())
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut expected = capture.grab(None).unwrap().to_screen().unwrap();
+        let (w, h) = (expected.width(), expected.height());
+        assert!(w >= 200 && h >= 200);
+        let mut prior = None;
+        for pass in 0..12 {
+            let color = 0x11_22_33 + pass / 2 * 0x01_03_02;
+            x.conn
+                .change_gc(gc, &xproto::ChangeGCAux::new().foreground(color))
+                .unwrap()
+                .check()
+                .unwrap();
+            let mut rectangles = Vec::new();
+            for (x, y, width, height) in [(12, 15, 5, 3), (43, 73, 4, 7), (54, 16, 1, 1)] {
+                rectangles.push(xproto::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+                expected.fill(
+                    u16::try_from(x).unwrap(),
+                    u16::try_from(y).unwrap(),
+                    width,
+                    height,
+                    color,
+                );
+            }
+            if pass == 8 {
+                rectangles.push(xproto::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                });
+                expected.fill(0, 0, w, h, color);
+            }
+            x.conn
+                .poly_fill_rectangle(x.root, gc, &rectangles)
+                .unwrap()
+                .check()
+                .unwrap();
+            assert!(capture.wait(Duration::from_secs(1)).unwrap());
+            let frame = capture.grab(None).unwrap();
+            assert_eq!(
+                frame
+                    .to_screen()
+                    .unwrap()
+                    .pixels()
+                    .iter()
+                    .zip(expected.pixels())
+                    .position(|(a, b)| a != b),
+                None
+            );
+            if x.has_extension(damage::X11_EXTENSION_NAME) {
+                if pass == 8 {
+                    // 整屏更新后，即使空闲超过一秒也不应主动整屏轮询。
+                    std::thread::sleep(Duration::from_millis(1050));
+                    assert!(!capture.wait(Duration::ZERO).unwrap());
+                } else if pass == 9 {
+                    // 空闲之后的小块重绘仍走局部路径。一秒后校对一次，
+                    // 相同画面保持原引用，之后不再反复读取。
+                    std::thread::sleep(Duration::from_millis(1050));
+                    assert!(capture.wait(Duration::ZERO).unwrap());
+                    let checked = capture.grab(None).unwrap();
+                    assert!(
+                        matches!((&frame, checked), (Frame::Rgb(a), Frame::Rgb(b)) if Arc::ptr_eq(a, &b))
+                    );
+                    assert!(!capture.wait(Duration::ZERO).unwrap());
+                }
+            }
+            // 保持上一帧存活，和采集线程的 latest 一样。
+            drop(prior.replace(frame));
         }
     }
 }

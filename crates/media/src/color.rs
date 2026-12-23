@@ -25,12 +25,7 @@ pub fn rgb_to_i420(
     u.resize_with(rows.len() * chroma_width, u8::default);
     v.resize_with(u.len(), u8::default);
 
-    for (dst, &pixel) in y.iter_mut().zip(pixels) {
-        let r = (pixel >> 16) & 255;
-        let g = (pixel >> 8) & 255;
-        let b = pixel & 255;
-        *dst = u8::try_from((66 * r + 129 * g + 25 * b + (16 << 8)) >> 8).unwrap_or(u8::MAX);
-    }
+    luma(pixels, y);
     if chroma_width == 0 {
         return;
     }
@@ -40,6 +35,47 @@ pub fn rgb_to_i420(
     {
         let (top, bottom) = pair.split_at(width);
         chroma_line(top, bottom, us, vs);
+    }
+}
+
+fn luma(pixels: &[u32], y: &mut [u8]) {
+    for (dst, &pixel) in y.iter_mut().zip(pixels) {
+        let r = (pixel >> 16) & 255;
+        let g = (pixel >> 8) & 255;
+        let b = pixel & 255;
+        *dst = u8::try_from((66 * r + 129 * g + 25 * b + (16 << 8)) >> 8).unwrap_or(u8::MAX);
+    }
+}
+
+/// 上次输出仍对应 previous 时，只重算确实变过的行对。每个 2×2 色度单元
+/// 完整落在一个行对里，绝不按采样估计跳过像素。
+pub(super) fn update_i420(
+    previous: &[u32],
+    pixels: &[u32],
+    width: usize,
+    planes: &mut (Vec<u8>, Vec<u8>, Vec<u8>),
+) {
+    let (y, u, v) = planes;
+    let two = 2 * width;
+    debug_assert!(width >= 2 && width.is_multiple_of(2));
+    debug_assert_eq!(pixels.len(), previous.len());
+    debug_assert_eq!(y.len(), pixels.len());
+    debug_assert_eq!(u.len() * 4, y.len());
+    debug_assert_eq!(v.len(), u.len());
+    for (((now, old), ys), (us, vs)) in pixels
+        .chunks_exact(two)
+        .zip(previous.chunks_exact(two))
+        .zip(y.chunks_exact_mut(two))
+        .zip(
+            u.chunks_exact_mut(width / 2)
+                .zip(v.chunks_exact_mut(width / 2)),
+        )
+    {
+        if now != old {
+            luma(now, ys);
+            let (top, bottom) = now.split_at(width);
+            chroma_line(top, bottom, us, vs);
+        }
     }
 }
 

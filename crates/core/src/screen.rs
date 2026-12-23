@@ -73,6 +73,29 @@ impl Screen {
         let (sw, sh) = (usize::from(self.width), usize::from(self.height));
         let (dwu, dhu) = (usize::from(dw), usize::from(dh));
         let mut out = Vec::with_capacity(dwu * dhu);
+        // 首帧常用长宽各减半。固定的 2×2 面积平均不需要逐像素除法。
+        if dwu != 0 && sw == dwu * 2 && sh == dhu * 2 {
+            for rows in self.pixels.chunks_exact(2 * sw) {
+                let (top, bottom) = rows.split_at(sw);
+                out.extend(
+                    top.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(bottom.as_chunks::<2>().0)
+                        .map(|(&[a, b], &[c, d])| {
+                            // 红蓝间隔 16 位，四个 8 位通道相加再舍入不会串位。
+                            let sum = |mask: u32| (a & mask) + (b & mask) + (c & mask) + (d & mask);
+                            let avg = |mask: u32, bias: u32| ((sum(mask) + bias) >> 2) & mask;
+                            avg(0xff_00_ff, 0x02_00_02) | avg(0x00_ff_00, 0x00_02_00)
+                        }),
+                );
+            }
+            return Ok(Self {
+                width: dw,
+                height: dh,
+                pixels: out,
+            });
+        }
         for dy in 0..dhu {
             let (y0, y1) = (dy * sh / dhu, ((dy + 1) * sh / dhu).max(dy * sh / dhu + 1));
             for dx in 0..dwu {
@@ -362,6 +385,35 @@ impl SyntheticDesktop {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn half_size_matches_independent_rounded_channel_averages() {
+        let mut source = Screen::new(122, 64, 0);
+        for (i, p) in (0_u32..).zip(&mut source.pixels) {
+            *p = i.wrapping_mul(0x9123_c6df);
+        }
+        source.fill(0, 0, 2, 2, 0xff_00_ff);
+        let out = source.downscale(61, 32).unwrap();
+        for y in 0..32 {
+            for x in 0..61 {
+                let top = source.row(x * 2, y * 2, 2);
+                let bottom = source.row(x * 2, y * 2 + 1, 2);
+                for shift in [0, 8, 16, 24] {
+                    let sum: u32 = top
+                        .iter()
+                        .chain(bottom)
+                        .map(|p| (p >> shift) & 255_u32)
+                        .sum();
+                    let expected = if shift == 24 { 0 } else { (sum + 2) / 4 };
+                    assert_eq!(
+                        (*out.row(x, y, 1).first().unwrap() >> shift) & 255_u32,
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn downscale_averages_and_upscale_restores_flat_areas() {
@@ -388,7 +440,6 @@ mod tests {
         assert!(halves.upscale(0, 1).is_err());
         assert!(Screen::new(0, 0, 0).upscale(2, 2).is_err());
     }
-    use super::*;
 
     #[test]
     fn from_pixels_checks_the_size_and_masks_alpha() {
