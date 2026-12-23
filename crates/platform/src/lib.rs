@@ -18,6 +18,12 @@
 pub mod audio;
 mod audio_sys;
 pub mod capture;
+#[cfg(any(windows, test))]
+mod desktop_update;
+#[cfg(test)]
+mod desktop_update_tests;
+#[cfg(windows)]
+mod dxgi_copy;
 pub use audio_sys::{system_capture, system_playback};
 pub mod clipboard;
 mod clipboard_sys;

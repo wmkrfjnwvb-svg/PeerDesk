@@ -260,6 +260,11 @@ impl GpuConverter {
         (self.src, self.dst)
     }
 
+    /// 保留原始 BGRA 纹理的引用，供当前采集线程在原位更新矩形。
+    pub(crate) fn desktop(&self) -> ID3D11Texture2D {
+        self.copy.clone()
+    }
+
     /// 拷下桌面复制交来的画面（在 ReleaseFrame 之前调用）。
     pub(crate) fn copy_desktop(&self, desktop: &ID3D11Texture2D) {
         // SAFETY: 两个纹理尺寸、格式相同（调用方按桌面尺寸建的转换器），都在同一个设备上。

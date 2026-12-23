@@ -34,11 +34,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     IDXGIResource, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -71,6 +73,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::{Grabber, SysCounts};
+use crate::desktop_update::{Update, LIMIT};
+use crate::dxgi_copy::copy_regions;
 use crate::keymap::{to_windows, WinKey};
 use crate::pixel::{bgra_to_screen, screen_size, BYTES_PER_PIXEL};
 use crate::pointer::{to_pixel, to_virtual_desk};
@@ -226,14 +230,14 @@ pub(crate) fn permissions() -> PermissionStatus {
 // ───────────────────────────── 采集 ─────────────────────────────
 
 /// 下一次 `grab` 从哪里读。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Pending {
     /// 画面已经拷进显卡转换器：在显卡上转成编码尺寸的 NV12。
     Gpu,
     /// 没有新画面。
     Nothing,
     /// DXGI 的画面已经复制进 staging 纹理（宽、高）。
-    Staged(u32, u32),
+    Staged(u32, u32, Option<(Update, std::sync::Arc<Screen>)>),
     /// DXGI 还没有呈现过画面：用 GDI 读第一帧。
     Gdi,
 }
@@ -252,6 +256,10 @@ struct DxgiGrabber {
     /// 显示器所在显卡的 LUID（硬件编码器要在同一块显卡上才能直接用显卡画面）。
     luid: u64,
     pending: Pending,
+    /// 旋转显示器的元数据和纹理可能不在同一坐标系，保留原整帧路径。
+    unrotated: bool,
+    /// CPU 仅对仍存活的直接前帧使用增量；读取器重开后自动失效。
+    previous: std::sync::Weak<Screen>,
     /// 还没有交出过任何一帧。
     first: bool,
     /// 显示器在桌面上的范围（物理像素），GDI 用。
@@ -485,6 +493,8 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         native,
         luid,
         pending: Pending::Nothing,
+        unrotated: desc.Rotation == DXGI_MODE_ROTATION_IDENTITY,
+        previous: std::sync::Weak::new(),
         first: true,
         rect,
         counts: SysCounts::default(),
@@ -492,6 +502,53 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         qpc_hz: qpc_hz(),
         _awake: awake,
     }))
+}
+
+/// 只在当前 DXGI 帧仍归我们时读取元数据。错误、过多、残缺均走整帧。
+fn desktop_update(dup: &IDXGIOutputDuplication, size: (u16, u16), bytes: u32) -> Option<Update> {
+    use std::mem::{size_of, size_of_val};
+    let bytes = usize::try_from(bytes).ok()?;
+    if bytes == 0 || bytes > LIMIT * size_of::<DXGI_OUTDUPL_MOVE_RECT>() {
+        return None;
+    }
+    let mut moves = [DXGI_OUTDUPL_MOVE_RECT::default(); LIMIT];
+    let mut dirty = [RECT::default(); LIMIT];
+    let (mut mb, mut db) = (0, 0);
+    // SAFETY: 两个固定缓冲区均传入真实字节容量，输出长度只在成功后使用。
+    unsafe {
+        dup.GetFrameMoveRects(
+            u32::try_from(size_of_val(&moves)).ok()?,
+            moves.as_mut_ptr(),
+            &mut mb,
+        )
+        .ok()?;
+        dup.GetFrameDirtyRects(
+            u32::try_from(size_of_val(&dirty)).ok()?,
+            dirty.as_mut_ptr(),
+            &mut db,
+        )
+        .ok()?;
+    }
+    let (mb, db) = (usize::try_from(mb).ok()?, usize::try_from(db).ok()?);
+    if mb.checked_add(db)? != bytes
+        || !mb.is_multiple_of(size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+        || !db.is_multiple_of(size_of::<RECT>())
+    {
+        return None;
+    }
+    let bounds = |r: RECT| [r.left, r.top, r.right, r.bottom];
+    let moves = moves.get(..mb / size_of::<DXGI_OUTDUPL_MOVE_RECT>())?;
+    let dirty = dirty.get(..db / size_of::<RECT>())?;
+    Update::plan(
+        size,
+        moves.iter().map(|m| {
+            (
+                (m.SourcePoint.x, m.SourcePoint.y),
+                bounds(m.DestinationRect),
+            )
+        }),
+        dirty.iter().copied().map(bounds),
+    )
 }
 
 impl DxgiGrabber {
@@ -526,7 +583,11 @@ impl DxgiGrabber {
     }
 
     /// 把桌面复制交出来的纹理复制进 staging 纹理。
-    fn stage(&mut self, resource: IDXGIResource) -> Result<Pending, PlatformError> {
+    fn stage(
+        &mut self,
+        resource: IDXGIResource,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+    ) -> Result<Pending, PlatformError> {
         let tex: ID3D11Texture2D = resource
             .cast()
             .map_err(|e| os("IDXGIResource → ID3D11Texture2D", &e))?;
@@ -539,14 +600,48 @@ impl DxgiGrabber {
                 desc.Format
             )));
         }
+        let src = (desc.Width, desc.Height);
+        let dst = peerdesk_core::scale::even_size(self.target.unwrap_or(self.native));
+        let warm_gpu = self.gpu.as_ref().is_some_and(|c| c.sizes() == (src, dst));
+        let prior = std::mem::take(&mut self.previous).upgrade();
+        let candidate = self.unrotated
+            && !self.first
+            && (warm_gpu || prior.is_some())
+            && src == (u32::from(self.native.0), u32::from(self.native.1))
+            && !info.RectsCoalesced.as_bool();
+        let plan = if candidate {
+            desktop_update(&self.dup, self.native, info.TotalMetadataBufferSize)
+        } else {
+            None
+        };
+        let all = u64::from(desc.Width) * u64::from(desc.Height);
         if let Some(conv) = self.converter(desc.Width, desc.Height) {
-            conv.copy_desktop(&tex);
+            if let Some(update) = plan.filter(|p| warm_gpu && p.gpu_partial()) {
+                let cached = conv.desktop();
+                copy_regions(&self.ctx, &cached, &tex, &update, false);
+                self.counts.copied(
+                    all,
+                    update.dirty_pixels + update.moved_pixels,
+                    update.moved_pixels,
+                );
+            } else {
+                conv.copy_desktop(&tex);
+                self.counts.copied(all, all, 0);
+            }
             return Ok(Pending::Gpu);
         }
         let staging = self.staging(desc.Width, desc.Height)?;
-        // SAFETY: 两个纹理尺寸、格式相同，都属于同一个设备。
-        unsafe { self.ctx.CopyResource(&staging, &tex) };
-        Ok(Pending::Staged(desc.Width, desc.Height))
+        let patch = plan.zip(prior);
+        if let Some((update, _)) = &patch {
+            copy_regions(&self.ctx, &staging, &tex, update, true);
+            self.counts
+                .copied(all, update.dirty_pixels, update.moved_pixels);
+        } else {
+            // SAFETY: 两个纹理尺寸、格式相同，都属于同一个设备。
+            unsafe { self.ctx.CopyResource(&staging, &tex) };
+            self.counts.copied(all, all, 0);
+        }
+        Ok(Pending::Staged(desc.Width, desc.Height, patch))
     }
 
     /// 显卡转换器（桌面 `w`×`h` → 编码尺寸）；尺寸变了重建。显卡做不了时返回 `None`，
@@ -580,7 +675,15 @@ impl DxgiGrabber {
         w: u32,
         h: u32,
         spare: Option<Screen>,
+        patch: Option<(Update, std::sync::Arc<Screen>)>,
     ) -> Result<Screen, PlatformError> {
+        if let Some((update, old)) = &patch {
+            if update.dirty_pixels == 0 {
+                return update
+                    .rebuild(old, spare, &[], 0)
+                    .ok_or_else(|| E::Lost("移动区域的参考画面失效".into()));
+            }
+        }
         let (tex, _, _) = self
             .staging
             .clone()
@@ -601,7 +704,13 @@ impl DxgiGrabber {
             let data = unsafe {
                 std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch.saturating_mul(height))
             };
-            bgra_to_screen(spare, width, height, data, pitch)
+            if let Some((update, old)) = patch {
+                update
+                    .rebuild(&old, spare, data, pitch)
+                    .ok_or_else(|| E::Lost("增量读取缓冲不完整".into()))
+            } else {
+                bgra_to_screen(spare, width, height, data, pitch)
+            }
         };
         // SAFETY: 与上面成功的 Map 配对。
         unsafe { self.ctx.Unmap(&tex, 0) };
@@ -677,7 +786,7 @@ impl DxgiGrabber {
 
 impl Grabber for DxgiGrabber {
     fn wait(&mut self, timeout: Duration) -> Result<bool, PlatformError> {
-        if self.pending != Pending::Nothing {
+        if !matches!(self.pending, Pending::Nothing) {
             return Ok(true);
         }
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -735,7 +844,8 @@ impl Grabber for DxgiGrabber {
             }
         }
         let staged = match resource.take() {
-            Some(r) if presented => self.stage(r).map(Some),
+            Some(r) if presented => self.stage(r, &info).map(Some),
+            _ if info.LastPresentTime != 0 => Err(E::Lost("桌面更新缺少有效帧，需重建缓存".into())),
             Some(_) | None => Ok(None),
         };
         // 尽早释放，让桌面窗口管理器继续合成。
@@ -745,18 +855,19 @@ impl Grabber for DxgiGrabber {
             if e.code() == DXGI_ERROR_ACCESS_LOST {
                 return Err(E::Lost("桌面复制中断（切换了桌面或显示模式）".into()));
             }
+            return Err(os("ReleaseFrame", &e));
         }
         self.pending = match staged? {
             Some(p) => p,
             None if self.first => Pending::Gdi,
             None => Pending::Nothing,
         };
-        Ok(self.pending != Pending::Nothing)
+        Ok(!matches!(self.pending, Pending::Nothing))
     }
 
     fn grab(&mut self, spare: Option<Screen>) -> Result<Frame, PlatformError> {
         let pending = std::mem::replace(&mut self.pending, Pending::Nothing);
-        if pending == Pending::Gpu {
+        if matches!(pending, Pending::Gpu) {
             let converted = self
                 .gpu
                 .as_ref()
@@ -773,7 +884,12 @@ impl Grabber for DxgiGrabber {
             };
         }
         let screen = match pending {
-            Pending::Staged(w, h) => self.read_staged(w, h, spare)?,
+            Pending::Staged(w, h, patch) => {
+                let rgb = std::sync::Arc::new(self.read_staged(w, h, spare, patch)?);
+                self.previous = std::sync::Arc::downgrade(&rgb);
+                self.first = false;
+                return Ok(Frame::Rgb(rgb));
+            }
             Pending::Gdi => self.read_gdi(spare)?,
             Pending::Nothing | Pending::Gpu => return Err(E::Os("没有可读的画面".into())),
         };

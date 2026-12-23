@@ -339,3 +339,14 @@ mod x11 {
         assert!(ok.is_some(), "xterm 里没有创建出文件：{listing:?}");
     }
 }
+
+// 同一份复制代码既测 WARP 的纹理更新，也测 staging 部分回读。
+#[cfg(windows)]
+#[path = "../src/desktop_update.rs"]
+mod desktop_update;
+#[cfg(windows)]
+#[path = "../src/dxgi_copy.rs"]
+mod dxgi_copy;
+#[cfg(windows)]
+#[path = "live/warp.rs"]
+mod warp;

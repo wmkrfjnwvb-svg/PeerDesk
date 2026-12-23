@@ -88,6 +88,9 @@ pub trait ScreenSource: Send {
         None
     }
 
+    /// 输入已注入，允许正在轮询的来源提前询问一次。不能阻塞、生成空帧或绕过限帧。
+    fn on_interaction(&self) {}
+
     /// 登记“有新画面了”的通知：来源每交出一幅新画面就调一次 `wake`（可以在别的线程上调，不能阻塞），
     /// 会话马上去取、去编，不等下一个节拍。WebRTC 的桌面采集也是交来就编（采集回调直接进编码队列）。
     /// 不支持的来源不用管：会话照旧按节拍取。
@@ -192,7 +195,7 @@ impl SessionInput {
         }
     }
 
-    fn inject(&mut self, event: &InputEvent, now: Time) {
+    fn inject(&mut self, event: &InputEvent, now: Time) -> bool {
         self.keys.apply(event);
         self.sink.inject(event);
         // 连续输入只影响调度，不计入两端按键/点击的响应统计。
@@ -208,9 +211,12 @@ impl SessionInput {
             }
             InputEvent::Key { .. } | InputEvent::Text(_) | InputEvent::MouseButton { .. } => false,
         };
-        if moving {
-            self.motion = Some(now);
-        }
+        // 一批拖动或滚轮在下一幅变化前只提前询问一次。丢失反馈时可在超时后重试。
+        moving
+            && self
+                .motion
+                .replace(now)
+                .is_none_or(|at| now.since(at) > 120_000)
     }
 
     // 只认输入之后首次观察到的变化，过期就不再为无关动画补唤醒。
@@ -988,11 +994,16 @@ impl Accepted {
                                     if !events.is_empty() {
                                         media.end_startup_refinement();
                                     }
+                                    let mut motion = false;
                                     for event in &events {
-                                        input.inject(event, link.now());
+                                        motion |= input.inject(event, link.now());
                                     }
-                                    if events.iter().any(peerdesk_core::reaction::counts) {
+                                    let discrete = events.iter().any(peerdesk_core::reaction::counts);
+                                    if discrete {
                                         stamper.injected(link.now(), receiver.next_expected());
+                                    }
+                                    if discrete || motion {
+                                        source.inner.on_interaction();
                                     }
                                     input_events = input_events.saturating_add(count);
                                 } else {
@@ -1776,10 +1787,11 @@ mod tests {
         let scroll = InputEvent::Wheel { dx: 0, dy: -120 };
         let start = Time::from_millis(1);
         let next = Time::from_millis(40);
-        input.inject(&pointer, start);
-        input.inject(&InputEvent::Wheel { dx: 0, dy: 0 }, start);
+        assert!(!input.inject(&pointer, start));
+        assert!(!input.inject(&InputEvent::Wheel { dx: 0, dy: 0 }, start));
         assert!(!input.take_motion(next));
-        input.inject(&scroll, start);
+        assert!(input.inject(&scroll, start));
+        assert!(!input.inject(&scroll, start));
         assert!(input.take_motion(next));
         assert!(!input.take_motion(next));
         input.inject(&scroll, start);

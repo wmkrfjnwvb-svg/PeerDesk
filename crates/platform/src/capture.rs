@@ -58,7 +58,8 @@ pub(crate) fn ask_until<T>(
         if left.is_zero() {
             return None;
         }
-        std::thread::sleep(every.min(left));
+        // 只在 DXGI 两次无阻塞查询之间等待。输入可提前唤醒一次，未变化仍按原间隔等待。
+        std::thread::park_timeout(every.min(left));
     }
 }
 
@@ -117,10 +118,26 @@ pub(crate) struct SysCounts {
     pub max_late: Duration,
     /// 两次问之间最长隔了多久。超过帧间隔很多，说明采集线程在别处耽搁了。
     pub max_gap: Duration,
+    full_pixels: u64,
+    copied_pixels: u64,
+    move_pixels: u64,
+    partial: u64,
 }
 
 impl SysCounts {
+    #[cfg(any(windows, test))]
+    pub(crate) fn copied(&mut self, all: u64, copied: u64, moved: u64) {
+        self.full_pixels = self.full_pixels.saturating_add(all);
+        self.copied_pixels = self.copied_pixels.saturating_add(copied);
+        self.move_pixels = self.move_pixels.saturating_add(moved);
+        self.partial = self.partial.saturating_add(u64::from(copied < all));
+    }
+
     fn merge(&mut self, o: Self) {
+        self.full_pixels = self.full_pixels.saturating_add(o.full_pixels);
+        self.copied_pixels = self.copied_pixels.saturating_add(o.copied_pixels);
+        self.move_pixels = self.move_pixels.saturating_add(o.move_pixels);
+        self.partial = self.partial.saturating_add(o.partial);
         self.asks = self.asks.saturating_add(o.asks);
         self.hits = self.hits.saturating_add(o.hits);
         self.pointer_only = self.pointer_only.saturating_add(o.pointer_only);
@@ -131,7 +148,7 @@ impl SysCounts {
 
     /// 写进采集那一行诊断日志的部分。
     fn describe(&self) -> String {
-        format!(
+        let mut line = format!(
             "；系统 问 {} 次、交来 {} 次（只动鼠标 {} 次）、合成 {} 帧，合成到拿到最长 {:.1} ms，两次问最长隔 {:.1} ms",
             self.asks,
             self.hits,
@@ -139,7 +156,16 @@ impl SysCounts {
             self.composed,
             self.max_late.as_secs_f64() * 1000.0,
             self.max_gap.as_secs_f64() * 1000.0,
-        )
+        );
+        if self.full_pixels != 0 {
+            use std::fmt::Write;
+            let _ = write!(
+                line,
+                " dxgi_partial={} copied_pixels={}/{} move_pixels={}",
+                self.partial, self.copied_pixels, self.full_pixels, self.move_pixels
+            );
+        }
+        line
     }
 }
 
@@ -514,6 +540,13 @@ impl ScreenCapture {
 }
 
 impl ScreenSource for ScreenCapture {
+    #[cfg(windows)]
+    fn on_interaction(&self) {
+        if let Some(worker) = &self.thread {
+            worker.thread().unpark();
+        }
+    }
+
     fn capture_generation(&self) -> u64 {
         self.current_generation
     }
@@ -702,6 +735,7 @@ mod tests {
                 composed: 2,
                 max_late: Duration::from_millis(3),
                 max_gap: Duration::from_millis(4),
+                ..SysCounts::default()
             })
         }
     }
@@ -787,6 +821,18 @@ mod tests {
     }
 
     #[test]
+    fn copy_counters_show_fallback_and_incremental_pixels() {
+        let mut a = SysCounts::default();
+        a.copied(100, 100, 0);
+        let mut b = SysCounts::default();
+        b.copied(100, 12, 80);
+        a.merge(b);
+        assert!(a
+            .describe()
+            .ends_with("dxgi_partial=1 copied_pixels=112/200 move_pixels=80"));
+    }
+
+    #[test]
     fn system_counts_are_summed_per_line() {
         let mut a = SysCounts {
             asks: 1,
@@ -795,6 +841,7 @@ mod tests {
             composed: 1,
             max_late: Duration::from_millis(9),
             max_gap: Duration::from_millis(1),
+            ..SysCounts::default()
         };
         a.merge(SysCounts {
             asks: 2,
@@ -803,6 +850,7 @@ mod tests {
             composed: 5,
             max_late: Duration::from_millis(2),
             max_gap: Duration::from_millis(30),
+            ..SysCounts::default()
         });
         assert_eq!(
             a.describe(),
@@ -1112,6 +1160,23 @@ mod tests {
         assert_eq!(retry_delay(2), RETRY_MIN * 2);
         assert_eq!(retry_delay(100), RETRY_MAX);
         assert_eq!(CaptureStats::default().mean_grab(), Duration::ZERO);
+    }
+
+    #[test]
+    fn interaction_can_wake_the_next_nonblocking_query() {
+        let mut n = 0;
+        let start = Instant::now();
+        let result = ask_until(Duration::from_secs(2), Duration::from_secs(2), || {
+            n += 1;
+            if n == 1 {
+                std::thread::current().unpark();
+                None
+            } else {
+                Some(n)
+            }
+        });
+        assert_eq!(result, Some(2));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     /// 回归（2026-11-27 Windows 局域网日志）：等画面变化时不拿着锁等，而是隔一会儿问一次；
