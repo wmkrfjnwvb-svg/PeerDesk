@@ -27,6 +27,15 @@ PACKETIZATION = re.compile(
     r' finish_ns=(\d{1,20}) data_parts=(\d{1,5}) parity_parts=(\d{1,5}) fec=(rs|xor)(?=\s|$)'
 )
 PACKETIZATION_HEADER = BURST_HEADER + ['finish_ns', 'data_parts', 'parity_parts', 'fec']
+PROBE = re.compile(
+    r'探测交网 group=(\d{1,10}) target_bps=(\d{1,20}) packets=(\d{1,10}) '
+    r'first_us=(\d{1,20}) last_us=(\d{1,20}) queued_first=(\d{1,20}) queued_last=(\d{1,20}) '
+    r'with_credit=(\d{1,10}) ready=(?:NA|(\d{1,10})/(\d{1,20})) '
+    r'next=(?:NA|(\d{1,10})/(\d{1,5})/(\d{1,20}))(?=\s|$)'
+)
+PROBE_HEADER = ['utc_ms', 'group', 'target_bps', 'packets', 'first_us', 'last_us',
+                'queued_first', 'queued_last', 'with_credit', 'ready_frame', 'ready_us',
+                'next_frame', 'next_index', 'next_us']
 ADMISSION = re.compile(
     r'画面变化待编 count=(\d{1,20}) sum_us=(\d{1,20}) merged=(\d{1,20}) frame=(\d{1,10}) '
     r'first_us=(\d{1,20}) latest_us=(\d{1,20}) slow_us=(\d{1,20}) slow_merged=(\d{1,20}) '
@@ -43,6 +52,27 @@ GAPS = re.compile(
 GAP_HEADER = ['utc_ms', 'count', 'over_tick', 'frame', 'index', 'at_us', 'gap_us',
               'same_batch', 'between_us', 'due_us', 'input_us', 'pickup_us', 'other']
 HEADER = ['utc_ms', 'side', 'stage', 'samples', 'avg_us', 'max_us', 'rtt_us']
+
+
+def probe_windows(lines, side):
+    """A single probe train, with optional frame and fragment observations."""
+    if side != 'host':
+        return
+    for line in lines:
+        stamp = STAMP.match(line)
+        if not stamp or 'stats:' not in line:
+            continue
+        record = PROBE.search(line)
+        if not record:
+            continue
+        fields = [int(v) if v is not None else '' for v in record.groups()]
+        group, rate, packets, first, last, _, _, credit, ready, at, frame, index, sent = fields
+        if (not group or not rate or not packets or first > last or credit > packets
+                or (ready != '' and (not ready or not first <= at <= last))
+                or (frame != '' and (not frame or index >= 65535 or not last <= sent <= last + 1_000_000))):
+            continue
+        when = datetime.fromisoformat(stamp[1] + '+00:00')
+        yield (int(round(when.timestamp() * 1000)), *fields)
 
 
 def fragment_windows(lines, side):
@@ -157,8 +187,10 @@ def main():
     mode.add_argument('--packetization', action='store_true', help='extract host large-frame preparation times and FEC counts')
     mode.add_argument('--admission', action='store_true', help='extract host change-to-encoder waits')
     mode.add_argument('--fragment-gaps', action='store_true', help='extract host inter-fragment waits')
+    mode.add_argument('--probe-trains', action='store_true', help='extract probe and media timing at QUIC submission')
     args = ap.parse_args()
-    if (args.large_frames or args.packetization or args.admission or args.fragment_gaps) and (not args.host or args.controller):
+    if (args.large_frames or args.packetization or args.admission or args.fragment_gaps
+            or args.probe_trains) and (not args.host or args.controller):
         ap.error('The selected mode requires --host alone')
     if not args.host and not args.controller:
         ap.error('Specify at least one side')
@@ -172,6 +204,8 @@ def main():
         extract, header = admission_windows, ADMISSION_HEADER
     elif args.fragment_gaps:
         extract, header = fragment_windows, GAP_HEADER
+    elif args.probe_trains:
+        extract, header = probe_windows, PROBE_HEADER
     for side, path in [('host', args.host), ('controller', args.controller)]:
         if path is None:
             continue

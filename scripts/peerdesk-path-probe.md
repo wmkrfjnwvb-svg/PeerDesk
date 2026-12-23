@@ -155,3 +155,25 @@ python3 scripts/peerdesk-stage-costs.py --host host.log.gz --fragment-gaps > gap
 | other | 两原片之间已提交的补发、校验及探测等非原片数 |
 
 前后两批的速率可能改变，估计也会因后续反馈而失效。不要把 between_us 与 due_us 的差直接当作可节省的延迟。交给 QUIC 后仍可能在本机等待。组帧与提交可以重叠。旧版本仅有整帧首末提交时刻，不能还原相邻分片和期间处理的工作。
+
+### 带宽探测和画面分片是否在等同一个发送机会
+
+在被控端日志中查看完整探测组。每行只记录一组，按日志顺序保留。多次连接可能复用组号，先按连接拆分。
+
+```sh
+python3 scripts/peerdesk-stage-costs.py --host host.log.gz --probe-trains > trains.csv
+```
+
+| 列 | 含义 |
+| --- | --- |
+| utc_ms | 统计写出时间，可能比交网晚一个窗口 |
+| group / target_bps / packets | 组号、探测目标速率和实际提交的探测包数。目标速率不能当作测得的可用带宽 |
+| first_us / last_us | 本组首末包交给 QUIC 后的被控端单调时钟，单位微秒 |
+| queued_first / queued_last | 首末包各自出队批次开始时节奏器里非探测包的数量，可能包含补发和校验片 |
+| with_credit | 有排队包且回填后发送额度为正的批次里，本组探测包的个数。同批的包共用快照，不能换算为等待时长 |
+| ready_frame / ready_us | 探测首包提交后、末包提交前，第一幅新画面进入节奏器时的帧号和时刻。已经排队的画面没有此记录 |
+| next_frame / next_index / next_us | 末包提交后 1 秒内首个原始画面分片的帧号、分片序号及提交时刻。跳过补发和校验。相邻探测组可能等到同一片 |
+
+当 ready_frame 与 next_frame 相同且 next_index 为 0 时，next_us 减 ready_us 是该帧入队至首片提交的时间。用 last_us 减 ready_us 查看其中与探测重叠的部分。若 queued_first 非零且 next_index 大于 0，可结合原片间隔记录复核上一片与探测组的先后顺序。不能用整个组的时长代替可节省时间，流量限速、线程调度和提交本身也会造成等待。
+
+空值表示没有观测到对应事件。连接提前结束时不完整的探测组及超出 16 组记录容量的样本只计入 omitted。记录中没有包体。计时止于交给 QUIC，无法说明对端到达、解码或显示时刻。

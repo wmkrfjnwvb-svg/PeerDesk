@@ -1,6 +1,7 @@
 //! 只观察大帧和下一帧交给 QUIC 时的缓冲占用，不干预分片、发送节奏或反馈。
 //! 原始片在节奏器内按帧顺序交网。中途插入的补包、校验和探测都不作为帧边界。
 mod gaps;
+mod probes;
 
 use std::collections::VecDeque;
 
@@ -44,6 +45,7 @@ struct Sample {
 #[derive(Default)]
 pub(super) struct Backlog {
     pub(super) gaps: gaps::Gaps,
+    pub(super) trains: probes::Trains,
     pending: VecDeque<Frame>,
     current: Option<Head>,
     samples: VecDeque<Sample>,
@@ -141,6 +143,7 @@ impl Backlog {
 
     /// 在现有统计时钟上合并写日志，避免在交网循环中做字符串格式化。
     pub(super) fn flush(&mut self, now: Time, closing: bool) {
+        self.trains.flush(now, closing);
         if let Some(line) = self.gaps.take_line() {
             crate::note!(info, target: "peerdesk::stats", "{line}");
         }

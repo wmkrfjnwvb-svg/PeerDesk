@@ -404,6 +404,7 @@ fn send_paced(
             let last = buffer.before(&o, || (link.now(), link.datagram_queue_bytes()));
             let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
             let submitted = link.now();
+            buffer.trains.submitted(&o, submitted, batch.credit);
             buffer.gaps.submitted(&o, submitted, now);
             if last {
                 buffer.after(submitted, link.datagram_queue_bytes());
@@ -1222,6 +1223,7 @@ impl Accepted {
                     if let Some(bytes) = encoded_bytes.filter(|&n| n >= backlog::LARGE) {
                         buffer.queued(bytes, link.now(), &out, finish_ns, fec);
                     }
+                    buffer.trains.ready(frame_id, || link.now());
                     pacer.push(out);
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
@@ -1237,6 +1239,7 @@ impl Accepted {
                         j.measures(&mut media);
                     }
                     for cluster in media.take_probes_for(&pacer) {
+                        buffer.trains.enqueue(cluster);
                         pacer.push_probe(cluster);
                     }
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }

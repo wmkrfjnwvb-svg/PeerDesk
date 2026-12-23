@@ -8,9 +8,28 @@ observations = extractor['observations']
 large_frames = extractor['large_frames']
 admission_windows = extractor['admission_windows']
 fragment_windows = extractor['fragment_windows']
+probe_windows = extractor['probe_windows']
 
 
 class CostTests(unittest.TestCase):
+    def test_probe_train_preserves_missing_data_and_distinct_frames(self):
+        line = ('2026-12-23 15:12:46.456Z INFO  stats: 探测交网 group=1073741825 target_bps=4200000 '
+                'packets=16 first_us=10 last_us=19 queued_first=0 queued_last=3 with_credit=1 '
+                'ready=3/12 next=2/4/21')
+        missing = line.replace('3/12', 'NA').replace('2/4/21', 'NA')
+        rows = list(probe_windows([line, missing], 'host'))
+        self.assertEqual(rows[0], (1798038766456, 1073741825, 4200000, 16, 10, 19, 0, 3, 1, 3, 12, 2, 4, 21))
+        self.assertEqual(len(rows[0]), len(extractor['PROBE_HEADER']))
+        self.assertEqual(rows[1][-5:], ('', '', '', '', ''))
+        self.assertEqual(list(probe_windows([line], 'controller')), [])
+        self.assertEqual(list(observations([line], 'host')), [])
+        invalid = [line + 'x', line.replace('stats:', 'other:'), line.replace('packets=16', 'packets=0'),
+                   line.replace('credit=1', 'credit=17'), line.replace('first_us=10', 'first_us=20'),
+                   line.replace('3/12', '3/20'), line.replace('3/12', '0/12'), line.replace('3/12', '3/9'),
+                   line.replace('2/4/21', '2/65535/21'), line.replace('2/4/21', '2/4/18'),
+                   line.replace('2/4/21', '2/4/1000020')]
+        self.assertEqual(list(probe_windows(invalid, 'host')), [])
+
     def test_submission_gap_keeps_the_same_pair_and_distinguishes_unknown_due(self):
         line = ('2026-12-23 15:12:46.456Z INFO  stats: 原片间隔 count=2 over_tick=1 frame=7 '
                 'index=0 at_us=10 gap_us=8000 same_batch=0 between_us=7990 due_us=290 '
