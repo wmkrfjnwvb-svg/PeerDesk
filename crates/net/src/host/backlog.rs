@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use peerdesk_core::cc::report::PacketKind;
 use peerdesk_core::media::{Outgoing, FLAG_PARITY};
 use peerdesk_core::time::Time;
+use peerdesk_core::transport::Fec;
 
 /// 大帧区间与带宽估计的记录一致。
 pub(super) const LARGE: usize = 100_000;
@@ -20,6 +21,9 @@ struct Frame {
     bytes: usize,
     queued: Time,
     last: u16,
+    finish_ns: u64,
+    parity_parts: usize,
+    fec: Fec,
 }
 
 #[derive(Debug)]
@@ -52,7 +56,14 @@ fn original(o: &Outgoing) -> Option<(u32, u16)> {
 }
 
 impl Backlog {
-    pub(super) fn queued(&mut self, bytes: usize, queued: Time, out: &[Outgoing]) {
+    pub(super) fn queued(
+        &mut self,
+        bytes: usize,
+        queued: Time,
+        out: &[Outgoing],
+        finish_ns: u64,
+        fec: Fec,
+    ) {
         if bytes < LARGE {
             return;
         }
@@ -68,6 +79,10 @@ impl Backlog {
             bytes,
             queued,
             last,
+            finish_ns,
+            // finish_capture 返回同一帧从 0 开始的所有原片，之后才是校验片。
+            parity_parts: out.len().saturating_sub(usize::from(last) + 1),
+            fec,
         });
     }
 
@@ -134,10 +149,12 @@ impl Backlog {
                 break;
             }
             crate::note!(info, target: "peerdesk::stats",
-                "大帧发送缓冲 frame={} payload_bytes={} first_us={} pacer_us={} submit_us={} before_bytes={} after_bytes={} next={}",
+                "大帧发送缓冲 frame={} payload_bytes={} first_us={} pacer_us={} submit_us={} before_bytes={} after_bytes={} next={} finish_ns={} data_parts={} parity_parts={} fec={}",
                 s.head.frame.id, s.head.frame.bytes, s.head.at.micros(), s.head.at.since(s.head.frame.queued),
                 s.tail.since(s.head.at), s.head.used, s.after,
-                s.next.map_or_else(|| "NA".to_string(), |(id, gap, bytes)| format!("{id}/{gap}/{bytes}")));
+                s.next.map_or_else(|| "NA".to_string(), |(id, gap, bytes)| format!("{id}/{gap}/{bytes}")),
+                s.head.frame.finish_ns, usize::from(s.head.frame.last) + 1, s.head.frame.parity_parts,
+                match s.head.frame.fec { Fec::Rs => "rs", Fec::Xor => "xor" });
             self.samples.pop_front();
         }
         if self.omitted != 0 {
@@ -169,14 +186,22 @@ mod tests {
         let mut probe = packet(4, 0);
         probe.fragment = None;
         probe.kind = PacketKind::Probe(2);
-        watch.queued(LARGE - 1, Time(2), &[packet(3, 0)]);
+        watch.queued(LARGE - 1, Time(2), &[packet(3, 0)], 0, Fec::Xor);
         assert!(!watch.before(&packet(3, 0), || panic!()));
         watch.queued(
             LARGE,
             Time(4),
             &[packet(4, 0), packet(4, 1), parity.clone()],
+            789,
+            Fec::Rs,
         );
-        watch.queued(LARGE + 2, Time(6), &[packet(5, 0), packet(5, 1)]);
+        watch.queued(
+            LARGE + 2,
+            Time(6),
+            &[packet(5, 0), packet(5, 1)],
+            0,
+            Fec::Xor,
+        );
         assert!(!watch.before(&packet(4, 0), || (Time(10), 0)));
         for o in [&parity, &repair, &probe] {
             assert!(!watch.before(o, || panic!()));
@@ -186,7 +211,21 @@ mod tests {
         watch.flush(Time(24), false);
         assert!(!watch.before(&packet(5, 0), || (Time(30), 230)));
         assert_eq!(watch.samples.front().unwrap().next, Some((5, 8, 230)));
-        assert_eq!(watch.current.as_ref().unwrap().used, 230);
+        let sample = &watch.samples.front().unwrap().head.frame;
+        assert_eq!(
+            (sample.finish_ns, sample.parity_parts, sample.fec),
+            (789, 1, Fec::Rs)
+        );
+        let next = watch.current.as_ref().unwrap();
+        assert_eq!(next.used, 230);
+        assert_eq!(
+            (
+                next.frame.finish_ns,
+                next.frame.parity_parts,
+                next.frame.fec
+            ),
+            (0, 0, Fec::Xor)
+        );
         assert!(watch.before(&packet(5, 1), || panic!()));
         watch.after(Time(32), 250);
         assert!(!watch.before(&packet(6, 0), || (Time(37), 0)));
@@ -199,10 +238,10 @@ mod tests {
     #[test]
     fn cancelled_packets_and_idle_time_do_not_create_a_successor() {
         let mut watch = Backlog::default();
-        watch.queued(LARGE, Time(1), &[packet(1, 0), packet(1, 1)]);
+        watch.queued(LARGE, Time(1), &[packet(1, 0), packet(1, 1)], 0, Fec::Xor);
         assert!(!watch.before(&packet(1, 0), || (Time(5), 10)));
-        watch.queued(LARGE, Time(6), &[packet(2, 0), packet(2, 1)]);
-        watch.queued(LARGE, Time(7), &[packet(3, 0), packet(3, 1)]);
+        watch.queued(LARGE, Time(6), &[packet(2, 0), packet(2, 1)], 0, Fec::Xor);
+        watch.queued(LARGE, Time(7), &[packet(3, 0), packet(3, 1)], 0, Fec::Xor);
         assert!(!watch.before(&packet(3, 0), || (Time(8), 11)));
         assert_eq!(watch.omitted, 1);
         assert!(watch.pending.is_empty());

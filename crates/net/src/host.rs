@@ -937,11 +937,12 @@ impl Accepted {
         // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
         media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
         // 双方都支持 RS 纠错时用它（老版本只认异或）
-        media.set_fec(if caps.has(Caps::FEC_RS) {
+        let fec = if caps.has(Caps::FEC_RS) {
             Fec::Rs
         } else {
             Fec::Xor
-        });
+        };
+        media.set_fec(fec);
         let mut encoded_rx = encoded_rx;
         // 判断画面变没变：来源会报告变化计数时用它；否则和上一幅比较。
         let mut last_seq: Option<u64> = None;
@@ -1193,7 +1194,8 @@ impl Accepted {
                     let scale = done.job.scale_permille;
                     let view = done.job.view;
                     media.set_max_payload(link.max_payload());
-                    let out = match send_work.packetize.measure(|| done.finish(&mut media, link.now(), journal.as_ref())) {
+                    let (finished, finish_ns) = send_work.packetize.measure_timed(|| done.finish(&mut media, link.now(), journal.as_ref()));
+                    let out = match finished {
                         Ok(out) => out,
                         Err(e) => {
                             failed = true;
@@ -1218,7 +1220,7 @@ impl Accepted {
                         picture_scale = Some(visible_scale(visible, actual));
                     }
                     if let Some(bytes) = encoded_bytes.filter(|&n| n >= backlog::LARGE) {
-                        buffer.queued(bytes, link.now(), &out);
+                        buffer.queued(bytes, link.now(), &out, finish_ns, fec);
                     }
                     pacer.push(out);
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }

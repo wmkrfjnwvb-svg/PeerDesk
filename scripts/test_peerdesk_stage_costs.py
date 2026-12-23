@@ -94,6 +94,28 @@ class CostTests(unittest.TestCase):
         self.assertEqual(list(large_frames([line + suffix for suffix in
                          ('NA/0', '7/8', '9/1000001/3', '0/10/7', '7/11/3/5')], 'host')), [])
 
+    def test_packetization_preserves_old_schema_and_distinguishes_no_parity_from_missing(self):
+        extract = extractor['packetization_windows']
+        line = ('2026-12-23 15:12:46Z INFO  stats: 大帧发送缓冲 frame=42 payload_bytes=124000 '
+                'first_us=444444 pacer_us=160 submit_us=25300 before_bytes=0 after_bytes=8282 next=')
+        legacy = line + '43/1234/0'
+        new = legacy + ' finish_ns=420123 data_parts=107 parity_parts=16 fec=rs'
+        xor = line + 'NA finish_ns=0 data_parts=257 parity_parts=8 fec=xor'
+        no_parity = line + 'NA finish_ns=17 data_parts=257 parity_parts=0 fec=rs'
+        rows = list(extract([legacy, new, xor, no_parity], 'host'))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows[0]), len(extractor['PACKETIZATION_HEADER']))
+        self.assertEqual(rows[0][1:], (42, 124000, 444444, 160, 25300, 0, 8282, 43, 1234, 0,
+                                       420123, 107, 16, 'rs'))
+        self.assertEqual(rows[1][-7:], ('', '', '', 0, 257, 8, 'xor'))
+        self.assertEqual(rows[2][-4:], (17, 257, 0, 'rs'))
+        self.assertEqual(list(large_frames([legacy, new], 'host')), [rows[0][:-4]] * 2)
+        self.assertEqual(list(extract([new], 'controller')), [])
+        self.assertEqual(list(extract([new[:-2], new + '1', xor.replace('xor', 'rs'),
+                                       new.replace('107', '0'), new.replace('107', '65536'),
+                                       new.replace('420123', str(2**64)), new.replace('107', '15'),
+                                       new.replace('1234/0', '1234/0 other=7')], 'host')), [])
+
     def test_only_known_stages_are_kept(self):
         prefix = '2026-12-23 15:12:46Z INFO  '
         rows = list(observations([

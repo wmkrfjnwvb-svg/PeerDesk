@@ -23,6 +23,10 @@ BURST = re.compile(
 )
 BURST_HEADER = ['utc_ms', 'frame', 'payload_bytes', 'first_us', 'pacer_us', 'submit_us',
                 'before_bytes', 'after_bytes', 'next_frame', 'next_gap_us', 'next_before_bytes']
+PACKETIZATION = re.compile(
+    r' finish_ns=(\d{1,20}) data_parts=(\d{1,5}) parity_parts=(\d{1,5}) fec=(rs|xor)(?=\s|$)'
+)
+PACKETIZATION_HEADER = BURST_HEADER + ['finish_ns', 'data_parts', 'parity_parts', 'fec']
 ADMISSION = re.compile(
     r'画面变化待编 count=(\d{1,20}) sum_us=(\d{1,20}) merged=(\d{1,20}) frame=(\d{1,10}) '
     r'first_us=(\d{1,20}) latest_us=(\d{1,20}) slow_us=(\d{1,20}) slow_merged=(\d{1,20}) '
@@ -84,7 +88,7 @@ def admission_windows(lines, side):
         yield (int(round(when.timestamp() * 1000)), *fields, *parts)
 
 
-def large_frames(lines, side):
+def large_frames(lines, side, *, packetization=False):
     if side != 'host':
         return
     for line in lines:
@@ -99,7 +103,21 @@ def large_frames(lines, side):
         if (row[0] == 0 or row[1] < 100_000
                 or (row[7] != '' and (row[7] == 0 or row[8] > 1_000_000))):
             continue
+        if packetization:
+            detail = PACKETIZATION.match(line, record.end())
+            if not detail:
+                continue
+            finish, data, parity = map(int, detail.groups()[:3])
+            fec = detail[4]
+            if (finish >= 2**64 or not 1 <= data <= 65535 or parity > data
+                    or (fec == 'rs' and parity and data + parity > 256)):
+                continue
+            row.extend((finish, data, parity, fec))
         yield (int(round(when.timestamp() * 1000)), *row)
+
+
+def packetization_windows(lines, side):
+    yield from large_frames(lines, side, packetization=True)
 
 
 def observations(lines, side):
@@ -136,10 +154,11 @@ def main():
     ap.add_argument('--controller', type=Path, help='controller .log or .log.gz')
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument('--large-frames', action='store_true', help='extract host QUIC queue observations by frame')
+    mode.add_argument('--packetization', action='store_true', help='extract host large-frame preparation times and FEC counts')
     mode.add_argument('--admission', action='store_true', help='extract host change-to-encoder waits')
     mode.add_argument('--fragment-gaps', action='store_true', help='extract host inter-fragment waits')
     args = ap.parse_args()
-    if (args.large_frames or args.admission or args.fragment_gaps) and (not args.host or args.controller):
+    if (args.large_frames or args.packetization or args.admission or args.fragment_gaps) and (not args.host or args.controller):
         ap.error('The selected mode requires --host alone')
     if not args.host and not args.controller:
         ap.error('Specify at least one side')
@@ -147,6 +166,8 @@ def main():
     extract, header = observations, HEADER
     if args.large_frames:
         extract, header = large_frames, BURST_HEADER
+    elif args.packetization:
+        extract, header = packetization_windows, PACKETIZATION_HEADER
     elif args.admission:
         extract, header = admission_windows, ADMISSION_HEADER
     elif args.fragment_gaps:
