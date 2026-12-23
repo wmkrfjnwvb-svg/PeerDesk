@@ -143,6 +143,21 @@ async fn tick_or_wake(
     }
 }
 
+/// 静止也会每秒报告一次。仅在媒体反馈已经建立后计时，避开握手、首屏和无画面会话。
+/// 等满八个空闲反馈周期，允许数秒的换网停顿。单独的 QUIC ACK 不代表对端仍在看画面。
+#[derive(Default)]
+struct FeedbackWatch(Option<Time>);
+
+impl FeedbackWatch {
+    fn received(&mut self, now: Time) {
+        self.0 = Some(now);
+    }
+
+    fn expired(&self, now: Time) -> bool {
+        self.0.is_some_and(|at| now.since(at) >= 8_000_000)
+    }
+}
+
 /// 起始码率（办公策略的值，为什么见 [`ContentPolicy::OFFICE`]）。
 pub const DEFAULT_START_BPS: u64 = ContentPolicy::OFFICE.start_bps;
 /// 码率上限（办公策略的值）。
@@ -877,6 +892,9 @@ impl Accepted {
         let mut encoding = false;
         let mut pending_change = false;
         let mut retry_at = None;
+        let mut blocked_change = false;
+        let mut feedback_watch = FeedbackWatch::default();
+        let mut feedback_lost = false;
         // 操作到画面（见 peerdesk_core::reaction）：帧包含到第几个输入、本端各段的时间。本端的统计行总是有；
         // 戳只在对方也支持时发。`encoding_changed` 是正在编的那一帧画面变没变（没变的是补清晰等）。
         let send_stamps = caps.has(Caps::INPUT_STAMP);
@@ -921,6 +939,15 @@ impl Accepted {
         let video_share = Arc::new(crate::side::VideoShare::default());
 
         let end = loop {
+            // 反馈释放了在途窗口或者大帧末片离队。只为已被网络挡下的变化
+            // 补一次唤醒，仍从采集器取最新内容，再按正常准入和帧率处理。
+            if blocked_change
+                && !media.in_flight_full(link.now())
+                && !media.pacer_busy(media.send_budget(&pacer), pacing)
+            {
+                blocked_change = false;
+                frame_wake.notify_one();
+            }
             video_share.set(encoding || !pacer.is_empty());
             tokio::select! {
                 // 按顺序检查：先处理收到的数据报（输入、反馈）和控制消息，最后才采集、编码下一帧。
@@ -957,6 +984,7 @@ impl Accepted {
                                     }
                                     let network = result.effect.network().is_some();
                                     if network {
+                                        feedback_watch.received(link.now());
                                         if let Some(j) = &journal {
                                             j.feedback(link.now(), &media);
                                             j.measures(&mut media);
@@ -1117,6 +1145,10 @@ impl Accepted {
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
                 _ = cc_tick.tick() => {
+                    if feedback_watch.expired(link.now()) {
+                        feedback_lost = true;
+                        break crate::node::FEEDBACK_LOST.to_owned();
+                    }
                     // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
                     media.on_tick(link.now());
                     if let Some(j) = &journal {
@@ -1231,6 +1263,7 @@ impl Accepted {
                 }
                 () = tick_or_wake(&mut ticker, &frame_wake, retry_at) => {
                     retry_at = None;
+                    blocked_change = false;
                     let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
@@ -1305,6 +1338,7 @@ impl Accepted {
                     match media.request_frame(now, demand.wanted(), false, pacer_busy).decision() {
                         Decision::Start => {}
                         Decision::Network(_) => {
+                            blocked_change = pending_change && seq.is_some() && stamper.pending_change();
                             stamper.gated();
                             continue;
                         }
@@ -1350,7 +1384,11 @@ impl Accepted {
             // 最后不足一秒的测量和决定
             j.measures(&mut media);
             j.decisions(&media.take_timed_events());
-            let reason = end_reason(failed, link.peer_quit(), link.lost_reason().is_some());
+            let reason = end_reason(
+                failed,
+                link.peer_quit(),
+                feedback_lost || link.lost_reason().is_some(),
+            );
             drop(j.finish(
                 link.now(),
                 media.stats(),
@@ -1363,8 +1401,13 @@ impl Accepted {
         drop(input);
         frame_log.flush();
         let bye = session.close(link.now(), &mut tracer);
-        let _ = write_control(&mut ctrl_send, &bye).await;
-        let _ = ctrl_send.finish();
+        if feedback_lost {
+            // Bye 表示主动结束，会禁止自动重连。超时时直接关闭旧连接并释放输入。
+            link.close(crate::node::FEEDBACK_LOST);
+        } else {
+            let _ = write_control(&mut ctrl_send, &bye).await;
+            let _ = ctrl_send.finish();
+        }
 
         let _ = stop_clip.send(true);
         // 停采集可能要等待线程退出，先放开按键、通知对端和剪贴板。
@@ -1696,6 +1739,19 @@ mod tests {
         assert_eq!(visible_scale(fit_size, (640, 360)), 500);
         assert_eq!(visible_scale((900, 1600), (450, 800)), 500);
         assert_eq!(visible_scale((640, 360), (1280, 720)), 1000);
+    }
+
+    #[test]
+    fn feedback_watch_allows_temporary_outages_but_not_a_stale_transport() {
+        let mut watch = FeedbackWatch::default();
+        assert!(!watch.expired(Time(30_000_000)));
+        watch.received(Time(30_000_000));
+        assert!(!watch.expired(Time(36_440_242)));
+        watch.received(Time(36_440_242));
+        assert!(!watch.expired(Time(44_440_241)));
+        assert!(watch.expired(Time(44_440_242)));
+        assert!(crate::reason::network_lost(crate::node::FEEDBACK_LOST));
+        assert!(!crate::reason::network_lost(crate::reason::PEER_ENDED));
     }
 
     #[tokio::test(start_paused = true)]

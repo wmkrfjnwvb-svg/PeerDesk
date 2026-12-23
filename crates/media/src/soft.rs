@@ -37,6 +37,8 @@ pub struct OpenH264Backend {
     first: bool,
     /// 编码器现在用的每层固定 QP（没变就不再设，省一次取参数、设参数）。
     layer_qp: Option<u8>,
+    /// 仅保留首个默认 QP 关键帧的码流，下一次提交、重建或试编即清空。
+    initial: Option<(Rates, Vec<u8>)>,
     rates: Rates,
     /// 测试只替换本实例的 QP 设置步骤，真实编码和 submit 路径照常执行。
     #[cfg(test)]
@@ -86,6 +88,7 @@ impl OpenH264Backend {
             enc: None,
             first: true,
             layer_qp: None,
+            initial: None,
             rates: Rates { bps: 0, fps: 1 },
             #[cfg(test)]
             qp_setter: None,
@@ -102,6 +105,10 @@ impl OpenH264Backend {
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
     fn open(rates: Rates) -> Result<Encoder, BackendError> {
+        Self::open_with(rates, Complexity::Low)
+    }
+
+    fn open_with(rates: Rates, complexity: Complexity) -> Result<Encoder, BackendError> {
         let bps = u32::try_from(rates.bps).unwrap_or(u32::MAX);
         let fps = u16::try_from(rates.fps).unwrap_or(u16::MAX);
         let config = EncoderConfig::new()
@@ -119,7 +126,7 @@ impl OpenH264Backend {
             .qp(QpRange::new(qp::MIN_QP, qp::MAX_QP))
             // 级别决定码率上限；不指定时按分辨率自动选，小画面的上限很低。
             .level(Level::Level_5_2)
-            .complexity(Complexity::Low)
+            .complexity(complexity)
             .debug(false);
         Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| BackendError::Failed(format!("创建 H.264 编码器失败：{e}")))
@@ -142,6 +149,7 @@ impl EncoderBackend for OpenH264Backend {
     ) -> Result<Reconfigured, BackendError> {
         // 换尺寸只能重建；先丢掉旧的，打不开时保持“没配置”
         self.enc = None;
+        self.initial = None;
         self.first = true;
         self.layer_qp = None;
         self.rates = rates;
@@ -158,7 +166,52 @@ impl EncoderBackend for OpenH264Backend {
         Ok(())
     }
 
+    fn try_static_detail(
+        &mut self,
+        input: FrameInput<'_>,
+        ask: FrameAsk,
+        fits: &dyn Fn(usize) -> bool,
+    ) -> Option<EncodedOut> {
+        let (rates, original) = self.initial.take()?;
+        if ask.keyframe || ask.qp != Some(qp::MIN_QP) || !fits(original.len()) {
+            return None;
+        }
+        // Low 会跳过已到 QP26 的静止宏块。High 必须在初始化时设置。
+        // 仅当第一帧逐字节相同才允许其后续 P 帧接管已发参考，失败仍用原实例。
+        let (w, h) = self.size()?;
+        let mut detail = Self::new();
+        detail.rates = rates;
+        detail.enc = Some((w, h, Self::open_with(rates, Complexity::High).ok()?));
+        let Submitted::Ready(Finished::Frame(initial)) = detail
+            .submit(
+                input,
+                FrameAsk {
+                    token: ask.token.wrapping_sub(1),
+                    qp: Some(DEFAULT_LAYER_QP),
+                    keyframe: true,
+                    ..ask
+                },
+            )
+            .ok()?
+        else {
+            return None;
+        };
+        if !initial.key || initial.data != original {
+            return None;
+        }
+        let Submitted::Ready(Finished::Frame(frame)) = detail.submit(input, ask).ok()? else {
+            return None;
+        };
+        if frame.key || !fits(frame.data.len()) {
+            return None;
+        }
+        detail.rates = self.rates;
+        *self = detail;
+        Some(frame)
+    }
+
     fn submit(&mut self, input: FrameInput<'_>, ask: FrameAsk) -> Result<Submitted, BackendError> {
+        self.initial = None;
         let FrameInput::I420 { y, u, v } = input else {
             return Err(BackendError::Misuse("OpenH264 只收 I420 画面"));
         };
@@ -221,6 +274,20 @@ impl EncoderBackend for OpenH264Backend {
                 )
             })
             .map_err(failed)?;
+        if first
+            && key
+            && want == DEFAULT_LAYER_QP
+            && self.rates.bps >= crate::WIDE_BPS
+            && u64::try_from(data.len()).is_ok_and(|n| {
+                n <= self
+                    .rates
+                    .bps
+                    .saturating_mul(peerdesk_core::media::REFINE_STEP_US)
+                    / 8_000_000
+            })
+        {
+            self.initial = Some((self.rates, data.clone()));
+        }
         timing.compute_us = micros_since(computing);
         self.first = false;
         self.enc = Some((width, height, enc));
@@ -310,6 +377,76 @@ mod tests {
             Submitted::Ready(Finished::Dropped { .. }) | Submitted::Pending => None,
         };
         out.unwrap()
+    }
+
+    #[test]
+    fn rejecting_a_detail_trial_preserves_the_original_chain() {
+        let rates = Rates {
+            bps: 20_000_000,
+            fps: 60,
+        };
+        let (y, u, v) = planes(0);
+        let original = FrameInput::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+        let (different, _, _) = planes(241);
+        let changed = FrameInput::I420 {
+            y: &different,
+            u: &u,
+            v: &v,
+        };
+        let start = || {
+            let mut backend = OpenH264Backend::new();
+            backend.reconfigure((64, 64), rates).unwrap();
+            assert!(frame(backend.submit(original, ask(1, DEFAULT_LAYER_QP, true))).key);
+            backend
+        };
+        let expected = frame(start().submit(changed, ask(2, 24, false)));
+        for scenario in 0..3 {
+            let mut backend = start();
+            let calls = std::cell::Cell::new(0);
+            let fits = |_: usize| {
+                calls.set(calls.get() + 1);
+                calls.get() <= scenario
+            };
+            let input = if scenario == 2 { changed } else { original };
+            assert!(backend
+                .try_static_detail(input, ask(2, qp::MIN_QP, false), &fits)
+                .is_none());
+            assert_eq!(calls.get(), if scenario == 1 { 2 } else { 1 });
+            let actual = frame(backend.submit(changed, ask(2, 24, false)));
+            assert_eq!(actual.key, expected.key);
+            assert_eq!(actual.data, expected.data);
+            assert!(backend.initial.is_none());
+        }
+    }
+
+    #[test]
+    fn an_intervening_edit_or_reconfiguration_retires_the_first_idr() {
+        let rates = Rates {
+            bps: 20_000_000,
+            fps: 60,
+        };
+        let (y, u, v) = planes(0);
+        let input = FrameInput::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+        let mut backend = OpenH264Backend::new();
+        backend.reconfigure((64, 64), rates).unwrap();
+        let _ = frame(backend.submit(input, ask(1, DEFAULT_LAYER_QP, true)));
+        assert!(backend.initial.is_some());
+        backend.reconfigure((64, 64), rates).unwrap();
+        assert!(backend.initial.is_none());
+        let _ = frame(backend.submit(input, ask(2, DEFAULT_LAYER_QP, true)));
+        let _ = frame(backend.submit(input, ask(3, DEFAULT_LAYER_QP, false)));
+        assert!(backend.initial.is_none());
+        assert!(backend
+            .try_static_detail(input, ask(4, qp::MIN_QP, false), &|_| true)
+            .is_none());
     }
 
     /// 契约逐条：每帧有下落并带回编号、同步不攒帧、要关键帧就给、改码率不重建不出关键帧、

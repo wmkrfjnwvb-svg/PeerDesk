@@ -946,7 +946,9 @@ impl FrameSlot {
     fn begin_stream(&self) -> bool {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
         if image.as_ref().is_some_and(|frame| frame.deadline.is_some()) {
-            *image = None;
+            let stale = image.take();
+            drop(image);
+            drop(stale);
             return true;
         }
         self.frames() == 0
@@ -975,7 +977,7 @@ impl FrameSlot {
             || image
                 .as_ref()
                 .is_none_or(|frame| frame.deadline != deadline);
-        *image = Some(QueuedPicture {
+        let previous = image.replace(QueuedPicture {
             frame_id,
             picture,
             deadline,
@@ -984,6 +986,10 @@ impl FrameSlot {
         if deadline.is_none() {
             self.frames.fetch_add(1, Ordering::Relaxed);
         }
+        // 锁里只交换句柄。释放旧画面的最后一个引用时可能归还系统解码表面，
+        // 不能让正在取新画面的显示线程也等这一步。
+        drop(image);
+        drop(previous);
         wake
     }
 }

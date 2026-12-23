@@ -324,6 +324,18 @@ pub(crate) struct Step {
     pub stop: &'static str,
 }
 
+impl Step {
+    /// 只差一档才值得等下一份证据。沿用 QP 字节模型，不放宽实际限额。
+    pub(crate) fn near_miss(self) -> Option<u64> {
+        let limit = self.limit?;
+        let needed = self.last_bytes?;
+        (self.top == self.floor
+            && needed > limit
+            && needed <= limit.saturating_mul(QP_STEP_PERMILLE) / 1000)
+            .then_some(needed)
+    }
+}
+
 impl QpControl {
     /// 只把实际交付过的同源帧长度交给本次发送预算定价。
     pub(crate) fn full_queue(
@@ -520,6 +532,57 @@ impl QpControl {
             BASE_QP,
             qp,
         )
+    }
+
+    /// 硬编无法提前估计变化区域，过时的速率也不能证明能送完一整幅新内容。
+    /// 若按整屏变化预估仍然超出重编线，就沿用大面积变化的 QP 下限。
+    pub(crate) fn stale_change_qp(&self, qp: u8, pixels: u64, allowed: u64) -> u8 {
+        if qp >= KEY_MIN_QP {
+            return qp;
+        }
+        let cost = self
+            .key_bytes(pixels, KEY_MIN_QP)
+            .saturating_mul(CHANGE_OF_KEY_PERMILLE)
+            / 1000;
+        if cost > allowed.saturating_mul(OVERSHOOT_TIMES) {
+            KEY_MIN_QP
+        } else {
+            qp
+        }
+    }
+
+    /// 原尺寸硬编从已细化的静止画面恢复变化。首帧按整屏切换估算，
+    /// 按折减后的编码额度估算额外开销，随后回到普通宽带上限。
+    #[must_use]
+    pub fn resume_cap(&self, pixels: u64, rate_bps: u64) -> u8 {
+        // 1440×900 的三组桌面切换在 QP 24 均超过 38 dB，26 有一组不足。
+        const RESUME_QP: u8 = 24;
+        if !matches!(
+            self.previous,
+            Previous::Refine | Previous::QueuedRefine { .. }
+        ) || self.top().is_none_or(|q| q > RESUME_QP)
+        {
+            return WIDE_MAX_QP;
+        }
+        let cost = |q| {
+            self.key_bytes(pixels, q)
+                .saturating_mul(CHANGE_OF_KEY_PERMILLE)
+                / 1000
+        };
+        let bytes = |us| rate_bps.saturating_mul(us) / 8_000_000;
+        let step = bytes(peerdesk_core::media::REFINE_STEP_US);
+        // 普通宽带本来就要付出 QP30 的开销。只有折减后仍属宽带才给
+        // 一档额外额度，整幅切换的总估算不能超过静止快速恢复的时限。
+        let allowance = if rate_bps >= crate::WIDE_BPS {
+            cost(WIDE_MAX_QP)
+                .saturating_add(step)
+                .min(bytes(peerdesk_core::scale::QUICK_IDLE_UP_WITHIN_US))
+        } else {
+            step
+        };
+        (RESUME_QP..WIDE_MAX_QP)
+            .find(|&q| cost(q) <= allowance)
+            .unwrap_or(WIDE_MAX_QP)
     }
 
     /// 装得进 `allowed` 字节的最低 QP（不低于 `floor`）：`bytes_at(q)` 估计 QP 为 q 时多大。
@@ -824,6 +887,61 @@ mod tests {
     use super::*;
 
     const P720: u64 = 1280 * 720;
+
+    #[test]
+    fn only_an_unpaid_first_step_within_one_qp_is_a_near_miss() {
+        let step = Step {
+            top: 23,
+            floor: 23,
+            last_bytes: Some(34_764),
+            accepted_bytes: None,
+            limit: Some(33_454),
+            stop: "limit",
+        };
+        assert_eq!(step.near_miss(), Some(34_764));
+        for other in [
+            Step { floor: 22, ..step },
+            Step {
+                limit: None,
+                ..step
+            },
+            Step {
+                limit: Some(30_000),
+                ..step
+            },
+            Step {
+                limit: Some(34_764),
+                ..step
+            },
+            Step {
+                last_bytes: None,
+                ..step
+            },
+        ] {
+            assert_eq!(other.near_miss(), None);
+        }
+    }
+
+    #[test]
+    fn the_stronger_cap_only_fits_one_change_after_a_clear_refine() {
+        let mut c = QpControl::default();
+        let rich = 20_000_000;
+        assert_eq!(c.resume_cap(P720, rich), WIDE_MAX_QP);
+        c.on_frame(Kind::Refine, 20_000, 25, P720, Coded::Unknown);
+        assert_eq!(c.resume_cap(P720, rich), WIDE_MAX_QP);
+        c.on_frame(Kind::Refine, 20_000, 18, P720, Coded::Unknown);
+        assert_eq!(c.resume_cap(P720, rich), 24);
+        let large = 2240 * 1400;
+        let q = c.resume_cap(large, 8_848_320);
+        let cost = |q| c.key_bytes(large, q) * CHANGE_OF_KEY_PERMILLE / 1000;
+        assert!(q < WIDE_MAX_QP && cost(q) <= 8_848_320 / 16);
+        assert!(cost(q) - cost(WIDE_MAX_QP) <= 8_848_320 / 40);
+        assert_eq!(c.resume_cap(3840 * 2160, 8_848_320), WIDE_MAX_QP);
+        assert!((25..WIDE_MAX_QP).contains(&c.resume_cap(P720, 6_000_000)));
+        assert_eq!(c.resume_cap(P720, 500_000), WIDE_MAX_QP);
+        c.on_frame(Kind::Change, 5_000, 18, P720, Coded::Unknown);
+        assert_eq!(c.resume_cap(P720, rich), WIDE_MAX_QP);
+    }
 
     #[test]
     fn keyframes_fit_the_time_limit() {

@@ -297,16 +297,28 @@ pub(super) enum Resume {
     Normal,
     Published,
     Serving,
+    /// 等到新的速度证据后重报过价的同源静止帧。正常发送，只沿用已测回程。
+    Repriced,
 }
 
 impl Resume {
-    pub(super) fn published(job: &super::FrameJob, resumed: bool, bytes: u64) -> Self {
-        if resumed
+    pub(super) fn published(
+        job: &super::FrameJob,
+        background: bool,
+        deferred: bool,
+        bytes: u64,
+    ) -> Self {
+        if !background {
+            return Self::Normal;
+        }
+        if deferred
             && job
                 .service
                 .is_some_and(|b| bytes > b.available(REFINE_STEP_US))
         {
             Self::Published
+        } else if job.retry_refine {
+            Self::Repriced
         } else {
             Self::Normal
         }

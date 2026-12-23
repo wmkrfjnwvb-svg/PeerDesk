@@ -548,12 +548,33 @@ impl ReactionWindow {
             .collect::<Vec<_>>()
             .join(",");
         let omitted = self.reactions.len().saturating_sub(128);
+        // 每秒最慢一次的各段必须来自同一个样本。保留首包前的总段，不能把它
+        // 与其中的注入、等待、编码相加。只写时间和帧号，无键值、文本或坐标。
+        let slowest = self
+            .reactions
+            .iter()
+            .max_by_key(|r| r.total_us)
+            .map_or_else(String::new, |r| {
+                format!(
+                    " slowest_frame_us={}/{}/{}/{}/{}/{}/{}/{} gated={} busy={:?}",
+                    r.frame_id,
+                    r.total_us,
+                    r.to_first_packet_us,
+                    r.host.inject_to_change_us,
+                    r.host.wait_us,
+                    r.host.encode_us,
+                    r.to_decoded_us,
+                    r.to_shown_us,
+                    u8::from(r.host.gated),
+                    r.host.busy
+                )
+            });
         let busy = |b: Busy| self.reactions.iter().filter(|r| r.host.busy == b).count();
         Some(format!(
             "操作响应 {} 次（发出操作到显示第一幅带上它的画面）：中位 {} ms，最大 {} ms；各段中位：\
              发出→收到首包 {} ms（其中被控端 注入→画面变了 {} ms、等编码器 {} ms、编码 {} ms），\
              收到→解码完 {} ms，解码完→交给界面 {} ms；被控端画面变了的时候编码器正忙 {} 次\
-             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次 response_frame_us={samples} omitted={omitted}",
+             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次 response_frame_us={samples} omitted={omitted}{slowest}",
             self.reactions.len(),
             ms(median(&self.totals)),
             ms(self.totals.iter().copied().max().unwrap_or(0)),
@@ -929,6 +950,7 @@ mod tests {
         let line = w.line().unwrap();
         assert!(
             line.contains("response_frame_us=1/60000,1/90000,1/70000")
+                && line.contains("slowest_frame_us=1/90000/83000/20000/9000/11000/6000/1000 gated=0 busy=Changed")
                 && line.contains("操作响应 3 次")
                 && line.contains("中位 70.0 ms，最大 90.0 ms")
                 && line.contains("发出→收到首包 63.0 ms")

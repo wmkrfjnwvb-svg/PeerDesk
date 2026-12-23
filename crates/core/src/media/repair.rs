@@ -199,7 +199,12 @@ impl Round {
 
     fn retry_after(&self, inventory: &Inventory<'_>, k: &Kept, id: Fragment, at: Time) -> u64 {
         let mut wait = self.wait_us;
-        if k.resume == super::service::Resume::Serving {
+        // 限发和重新报价的静止帧都可能跨越多个反馈周期。只对尚未被报告
+        // 覆盖的尾片等实测回程，已知缺口仍按通用的修复时限处理。
+        if matches!(
+            k.resume,
+            super::service::Resume::Serving | super::service::Resume::Repriced
+        ) {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
             wait = wait.max(observed.min(inventory.return_limit_us));
         }

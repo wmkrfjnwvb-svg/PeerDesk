@@ -324,3 +324,135 @@ fn an_expired_or_retried_key_cannot_qualify_from_partial_delivery() {
         assert!(tx.take_probes().is_empty());
     }
 }
+
+// 家庭样本 X46 和晚间样本 X52 分别只有 23/38、28/40 片的回报。
+// 保留原片统计，未知的漏报位置按中间连续缺片构造。
+#[test]
+fn first_picture_recap_recovers_lost_feedback_exactly_once() {
+    for (key, at) in [
+        (
+            Key {
+                bytes: 43_553,
+                sent: 38,
+                missing_report: 15,
+                send_us: 177_234,
+                recv_us: 170_000,
+            },
+            Time(508_338),
+        ),
+        (
+            Key {
+                bytes: 45_871,
+                sent: 40,
+                missing_report: 12,
+                send_us: 188_959,
+                recv_us: 160_250,
+            },
+            Time(430_190),
+        ),
+    ] {
+        let (mut tx, tail) = key_with_missing_report(key, true);
+        let mut history = reports::StartupHistory::default();
+        for (start, stop) in [(0, 10), (10, 10 + key.missing_report)] {
+            let batch = ArrivalReport {
+                base_seq: start,
+                arrivals: (start..stop)
+                    .map(|n| {
+                        Some(Time(
+                            215_000 + u64::from(n) * key.recv_us / u64::from(key.sent - 1),
+                        ))
+                    })
+                    .collect(),
+            };
+            let mut body = encode_feedback_v2(&Feedback::default(), &[], Some(&batch));
+            let original = body.clone();
+            history.protect(&mut body, 1100);
+            assert_eq!(body, original);
+        }
+        let mut body = encode_feedback_v2(&key_ack(), &[], Some(&tail));
+        history.protect(&mut body, 1100);
+        tx.on_feedback_datagram(at, &body).unwrap();
+        let measures = tx.take_measures();
+        assert_eq!(measures.len(), 1);
+        assert_eq!(measures[0].arrived, key.sent);
+        assert_eq!(tx.take_probes().len(), 1);
+        tx.on_feedback_datagram(at.plus(5_000), &body).unwrap();
+        assert!(tx.take_measures().is_empty());
+        assert!(tx.take_probes().is_empty());
+        let mut next = encode_feedback_v2(&key_ack(), &[], None);
+        let original = next.clone();
+        history.protect(&mut next, 1100);
+        assert_eq!(next, original);
+    }
+}
+
+#[test]
+fn first_picture_recap_respects_gaps_loss_and_mtu() {
+    for (lost, base, delivered, limit) in [
+        (true, 1, 1, 1100),
+        (false, 2, 1, 1100),
+        (false, 1, 0, 1100),
+        (false, 1, 1, 32),
+    ] {
+        let mut history = reports::StartupHistory::default();
+        let first = ArrivalReport {
+            base_seq: 0,
+            arrivals: vec![(!lost).then_some(Time(1_000))],
+        };
+        let mut body = encode_feedback_v2(&Feedback::default(), &[], Some(&first));
+        history.protect(&mut body, limit);
+        let report = ArrivalReport {
+            base_seq: base,
+            arrivals: vec![Some(Time(2_000))],
+        };
+        let feedback = Feedback {
+            delivered,
+            ..key_ack()
+        };
+        let mut body = encode_feedback_v2(&feedback, &[(2, 1)], Some(&report));
+        let original = body.clone();
+        history.protect(&mut body, limit);
+        assert_eq!(body, original);
+    }
+}
+
+#[test]
+fn first_picture_recap_with_no_loss_keeps_the_same_measurement_and_budget() {
+    let run = |recap| {
+        let key = Key {
+            missing_report: 0,
+            ..FIRST
+        };
+        let (mut tx, tail) = key_with_missing_report(key, true);
+        let mut body = encode_feedback_v2(&key_ack(), &[], Some(&tail));
+        if recap {
+            let prefix = ArrivalReport {
+                base_seq: 0,
+                arrivals: (0..10u64)
+                    .map(|n| Some(Time(215_000 + n * key.recv_us / u64::from(key.sent - 1))))
+                    .collect(),
+            };
+            let mut history = reports::StartupHistory::default();
+            let mut partial = encode_feedback_v2(&Feedback::default(), &[], Some(&prefix));
+            history.protect(&mut partial, 1100);
+            let prior = body.len();
+            history.protect(&mut body, 1100);
+            assert!(body.len() > prior);
+        }
+        tx.on_feedback_datagram(Time(440_000), &body).unwrap();
+        let measures = tx.take_measures();
+        assert_eq!(measures.len(), 1);
+        assert_eq!(measures[0].arrived, key.sent);
+        let probes: Vec<_> = tx.take_probes().into_iter().map(|p| p.target_bps).collect();
+        let plan = tx.frame_budget_at(Time(453_333));
+        (
+            tx.rate_bps(),
+            probes,
+            plan.inputs.link_bps,
+            plan.frame.bytes,
+            plan.encoder_bps,
+            plan.burst_limit,
+        )
+    };
+    assert_eq!(run(true), run(false));
+}

@@ -621,6 +621,9 @@ pub async fn run(
     let mut last_picture: Option<Picture> = None;
     // 反馈只在有新情况时发；什么都没发生时每秒一次，证明自己还在。
     let mut feedback_schedule = Schedule::new(link.now());
+    let mut startup_history = (caps.has(Caps::TRANSPORT_CC)
+        && caps.common(Caps::H264) == Caps::H264)
+        .then(peerdesk_core::media::reports::StartupHistory::default);
 
     // 每秒一行统计：收到几帧、码率、两帧之间最长隔了多久（卡顿）、作废和纠错。
     let mut stats_tick = tokio::time::interval(STATS_EVERY);
@@ -1003,7 +1006,17 @@ pub async fn run(
                 for frame_id in check.expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
-                let feedback = check.report.map(|report| report.body);
+                let feedback = check.report.map(|mut report| {
+                    if let Some(history) = startup_history.as_mut() {
+                        if report.control_flags() == 0 {
+                            history.protect(&mut report.body, link.max_payload());
+                        }
+                        if media.last_feedback().is_some_and(|fb| fb.floor != 0) {
+                            startup_history = None;
+                        }
+                    }
+                    report.body
+                });
                 if stage_on && stage_outbox.dirty() {
                     let limit = link.max_payload();
                     let combined = stage_outbox.envelope(now, feedback.clone())
