@@ -86,6 +86,22 @@ fn coef(j: usize, i: usize, m: usize) -> u8 {
     inv(x ^ y)
 }
 
+/// GF(256) 乘法对异或可分配。只算八个单比特的积，再合成所有输入的积。
+fn product_row<T>(basis: impl Fn(u8) -> T) -> [T; 256]
+where
+    T: Copy + Default + std::ops::BitXor<Output = T>,
+{
+    let mut values = [T::default(); 256];
+    for bit in 0..8 {
+        let product = basis(1 << bit);
+        let (low, high) = values.split_at_mut(1 << bit);
+        for (dest, &value) in high.iter_mut().zip(low.iter()) {
+            *dest = value ^ product;
+        }
+    }
+    values
+}
+
 /// 同一分片里的字节共用一个系数。逐行按需初始化，所有会话共用 64 KiB 的积表。
 fn products(c: u8) -> &'static [u8; 256] {
     use std::sync::OnceLock;
@@ -93,13 +109,7 @@ fn products(c: u8) -> &'static [u8; 256] {
     let Some(row) = ROWS.get(usize::from(c)) else {
         return &[0; 256];
     };
-    row.get_or_init(|| {
-        let mut values = [0; 256];
-        for (x, dst) in (0..=u8::MAX).zip(&mut values) {
-            *dst = mul(c, x);
-        }
-        values
-    })
+    row.get_or_init(|| product_row(|byte| mul(c, byte)))
 }
 
 /// `acc += c * src`。不足一片的尾部按原规则补零。
@@ -130,6 +140,98 @@ fn mul_add(acc: &mut [u8], src: &[u8], c: u8) {
     }
 }
 
+/// 每个字节位置同时累计连续八个校验分片。对于 j=8b+r、m+i=8q+t，
+/// C[j][i] = inv(8*(b XOR q) + (r XOR t))。先按 b XOR q 查表，
+/// 低三位 t 的排列由同一批数据分片共用。额外的表共 64 KiB，跨会话复用。
+fn packed_products(group: usize) -> &'static [u64; 256] {
+    use std::sync::OnceLock;
+    static ROWS: [OnceLock<[u64; 256]>; 32] = [const { OnceLock::new() }; 32];
+    let Some(row) = ROWS.get(group) else {
+        return &[0; 256];
+    };
+    row.get_or_init(|| {
+        let base = u8::try_from(group * 8).unwrap_or(0);
+        product_row(|byte| {
+            u64::from_le_bytes(std::array::from_fn(|lane| {
+                let c = inv(base ^ u8::try_from(lane).unwrap_or(0));
+                mul(c, byte)
+            }))
+        })
+    })
+}
+
+/// 低三位按格雷码相邻变化。切换 t 只需交换相邻的 1、2 或 4 字节组。
+fn switch_lanes(words: &mut [u64], mask: usize) {
+    match mask {
+        1 => {
+            for word in words {
+                const EVEN: u64 = 0x00ff_00ff_00ff_00ff;
+                *word = ((*word & EVEN) << 8) | ((*word >> 8) & EVEN);
+            }
+        }
+        2 => {
+            for word in words {
+                const EVEN: u64 = 0x0000_ffff_0000_ffff;
+                *word = ((*word & EVEN) << 16) | ((*word >> 16) & EVEN);
+            }
+        }
+        4 => {
+            for word in words {
+                *word = word.rotate_left(32);
+            }
+        }
+        _ => {}
+    }
+}
+
+// 最多临时使用 16 KiB。校验行少或可用数据不足 12 个整片时，交换字节的开销不划算。
+fn use_lanes(count: usize, len: usize, sizes: impl Iterator<Item = usize>) -> bool {
+    usize::BITS >= 64
+        && count >= 4
+        && (512..=2048).contains(&len)
+        && sizes.map(|n| n.min(len)).sum::<usize>() >= 12 * len
+}
+
+fn accumulate_block(words: &mut [u64], data: &[&[u8]], m: usize, block: usize) {
+    words.fill(0);
+    // 累计时第 r 个校验放在字节 r XOR t，最后 t=0 恢复原序。
+    let mut previous = 4;
+    for low in [4, 5, 7, 6, 2, 3, 1, 0] {
+        switch_lanes(words, previous ^ low);
+        previous = low;
+        let first = (low + 8 - (m % 8)) % 8;
+        for (i, bytes) in data.iter().enumerate().skip(first).step_by(8) {
+            let row = packed_products(block ^ ((m + i) / 8));
+            for (word, &byte) in words.iter_mut().zip(*bytes) {
+                *word ^= row.get(usize::from(byte)).copied().unwrap_or(0);
+            }
+        }
+    }
+}
+
+// 原片缺失时对应位置传空切片，使编码与恢复使用相同的分片编号。
+// 调用者按校验序号递增传入结果，恢复时允许跨过未收到的校验片。
+fn add_lanes<'a>(
+    data: &[&[u8]],
+    m: usize,
+    len: usize,
+    rows: impl Iterator<Item = (usize, &'a mut Vec<u8>)>,
+) {
+    let mut words = vec![0u64; len];
+    let mut current = None;
+    for (j, out) in rows {
+        let block = j / 8;
+        if current != Some(block) {
+            accumulate_block(&mut words, data, m, block);
+            current = Some(block);
+        }
+        let shift = (j % 8) * 8;
+        for (byte, &word) in out.iter_mut().zip(&words) {
+            *byte ^= u8::try_from((word >> shift) & 255).unwrap_or(0);
+        }
+    }
+}
+
 /// 生成 `m` 个校验分片，每个长度等于最长的数据分片。
 ///
 /// # Errors
@@ -142,6 +244,21 @@ pub fn encode(data: &[&[u8]], m: usize) -> Result<Vec<Vec<u8>>, Error> {
         ));
     }
     let len = data.iter().map(|d| d.len()).max().unwrap_or(0);
+    // 只有一个校验片时首项系数为 inv(1)=1。复制首片后只计算其余项。
+    if let (1, Some((first, rest))) = (m, data.split_first()) {
+        let mut p = Vec::with_capacity(len);
+        p.extend_from_slice(first);
+        p.resize(len, 0);
+        for (i, bytes) in rest.iter().enumerate() {
+            mul_add(&mut p, bytes, coef(0, i + 1, m));
+        }
+        return Ok(vec![p]);
+    }
+    if use_lanes(m, len, data.iter().map(|v| v.len())) {
+        let mut out = vec![vec![0u8; len]; m];
+        add_lanes(data, m, len, out.iter_mut().enumerate());
+        return Ok(out);
+    }
     Ok((0..m)
         .map(|j| {
             let mut p = vec![0u8; len];
@@ -188,17 +305,29 @@ pub fn reconstruct(
         .collect();
     let mut s: Vec<Vec<u8>> = rows
         .iter()
-        .map(|(j, p)| {
+        .map(|(_, p)| {
             let mut acc = p.to_vec();
             acc.resize(len, 0);
-            for (i, d) in data.iter().enumerate() {
-                if let Some(d) = d {
-                    mul_add(&mut acc, d, coef(*j, i, m));
-                }
-            }
             acc
         })
         .collect();
+    // 太稀疏的校验行用逐行法，避免为单独一行生成整个块。
+    let packed = use_lanes(n, len, data.iter().flatten().map(|v| v.len()))
+        && rows.last().is_some_and(|(j, _)| *j < m)
+        && rows.chunk_by(|a, b| a.0 / 8 == b.0 / 8).count() * 2 <= n;
+    let outputs = rows.iter().map(|(j, _)| *j).zip(&mut s);
+    if packed {
+        let present: Vec<_> = data.iter().map(|v| v.unwrap_or_default()).collect();
+        add_lanes(&present, m, len, outputs);
+    } else {
+        for (j, acc) in outputs {
+            for (i, d) in data.iter().enumerate() {
+                if let Some(d) = d {
+                    mul_add(acc, d, coef(j, i, m));
+                }
+            }
+        }
+    }
     // 高斯消元（Cauchy 子阵一定可逆，主元总能找到）
     for col in 0..n {
         let pivot = (col..n).find(|&r| {
@@ -210,8 +339,18 @@ pub fn reconstruct(
         s.swap(col, pivot);
         let scale = inv(a.get(col).and_then(|r| r.get(col)).copied().unwrap_or(0));
         for (row, rhs) in a.get_mut(col).into_iter().zip(s.get_mut(col)) {
-            for v in row.iter_mut().chain(rhs.iter_mut()) {
+            for v in row.iter_mut() {
                 *v = mul(*v, scale);
+            }
+            if rhs.len() >= 128 {
+                let table = products(scale);
+                for v in rhs {
+                    *v = table.get(usize::from(*v)).copied().unwrap_or(0);
+                }
+            } else {
+                for v in rhs {
+                    *v = mul(*v, scale);
+                }
             }
         }
         let pivot_row = a.get(col).cloned().unwrap_or_default();
@@ -272,6 +411,72 @@ mod tests {
                 }
                 mul_add(&mut got[..n], &data[..m], c);
                 assert_eq!(got, expected, "c={c}, n={n}, m={m}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_parity_zero_pads_a_short_first_shard() {
+        for data in [
+            vec![&[][..], &[1, 2, 3][..]],
+            vec![&[4][..], &[5, 6, 7][..], &[8, 9][..]],
+            vec![&[10, 11, 12][..]],
+        ] {
+            let mut expected = vec![0u8; 3];
+            for (i, bytes) in data.iter().enumerate() {
+                mul_add(&mut expected, bytes, coef(0, i, 1));
+            }
+            assert_eq!(encode(&data, 1).unwrap(), [expected]);
+        }
+    }
+
+    #[test]
+    fn each_packed_lane_matches_the_scalar_coefficient() {
+        for group in 0..32 {
+            let row = packed_products(group);
+            for (x, word) in (0..=u8::MAX).zip(row) {
+                for (lane, value) in word.to_le_bytes().into_iter().enumerate() {
+                    let key = u8::try_from(group * 8 + lane).unwrap();
+                    assert_eq!(value, mul(inv(key), x));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_parity_and_recovery_keep_wire_order_with_skipped_rows() {
+        let data = frames(31, 1162);
+        let mut refs: Vec<_> = data.iter().map(Vec::as_slice).collect();
+        refs[30] = &refs[30][..25];
+        for m in 9..=16 {
+            let expected: Vec<_> = (0..m)
+                .map(|j| {
+                    let mut p = vec![0; 1162];
+                    for (i, bytes) in refs.iter().enumerate() {
+                        mul_add(&mut p, bytes, coef(j, i, m));
+                    }
+                    p
+                })
+                .collect();
+            assert_eq!(encode(&refs, m).unwrap(), expected);
+            let missing = [0, 7, 9, 29, 30];
+            let have: Vec<_> = refs
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| (!missing.contains(&i)).then_some(b))
+                .collect();
+            let parity: Vec<_> = expected
+                .iter()
+                .enumerate()
+                .map(|(j, p)| [0, 2, 3, 7, m - 1].contains(&j).then_some(p.as_slice()))
+                .collect();
+            let restored = reconstruct(&have, &parity, m).unwrap();
+            assert_eq!(restored.len(), missing.len());
+            for ((i, mut bytes), want) in restored.into_iter().zip(missing) {
+                assert_eq!(i, want);
+                assert!(bytes[refs[i].len()..].iter().all(|b| *b == 0));
+                bytes.truncate(refs[i].len());
+                assert_eq!(bytes, refs[i]);
             }
         }
     }
