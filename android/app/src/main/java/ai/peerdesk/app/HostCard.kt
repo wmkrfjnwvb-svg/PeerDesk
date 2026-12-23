@@ -151,7 +151,7 @@ internal fun HostCard(server: String) {
                     Text(stringResource(R.string.share_disclosure))
                     val choice = RoundedCornerShape(12.dp)
                     val colors = MaterialTheme.colorScheme
-                    Surface(shape = choice, color = if (input) colors.primaryContainer else colors.background) {
+                    Surface(shape = choice, color = feedbackColor(if (input) colors.primaryContainer else colors.background)) {
                         Row(
                             Modifier.fillMaxWidth().clip(choice)
                                 .toggleable(input, role = Role.Checkbox) { input = it }
@@ -245,7 +245,7 @@ internal fun HostPanel(
     onNotifications: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(8.dp)
+    val shape = ControlShape
     val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
     val message = when (state.phase) {
         HostPhase.Idle -> failure ?: state.notice ?: R.string.share_intro
@@ -254,14 +254,12 @@ internal fun HostPanel(
         HostPhase.Connected -> if (state.controls) R.string.share_controlled else R.string.share_connected
     }
     Surface(
-        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
-        color = colors.surface, border = thinBorder(),
+        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+        color = colors.surface,
     ) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Surface(shape = shape, color = colors.primaryContainer) {
-                    Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.padding(8.dp), tint = colors.primary)
-                }
+                Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.size(22.dp), tint = colors.primary)
                 Text(
                     stringResource(R.string.share_title),
                     style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
@@ -294,7 +292,7 @@ internal fun HostPanel(
                 if (failure == R.string.share_notify_needed) {
                     TextButton(onNotifications, Modifier.fillMaxWidth()) { Text(stringResource(R.string.share_notify_settings)) }
                 }
-                OutlinedButton(start, action, enabled = !pending, shape = shape) { Text(stringResource(R.string.share_start)) }
+                FilledTonalButton(start, action, enabled = !pending, shape = shape) { Text(stringResource(R.string.share_start)) }
             }
         }
     }

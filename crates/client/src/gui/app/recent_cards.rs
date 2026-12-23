@@ -1,7 +1,7 @@
 //! 首页以快速重连为主。设备管理页保留完整表格与分组操作。
 use super::{
-    egui, history, icon, os_icon, radius, size, space, status_dot, text, theme, Act, Align, Layout,
-    OpenState, Palette, PeerOs, Strings, Weight,
+    device_menu, egui, history, icon, os_icon, radius, size, space, status_dot, text, theme, Act,
+    Align, Layout, OpenState, Palette, PeerOs, Strings, Weight,
 };
 use egui::{pos2, vec2, Rect, Stroke, StrokeKind, Ui};
 use theme::{font, ControlSize};
@@ -43,9 +43,13 @@ pub(super) fn grid(
                             ui.push_id(row.id, |ui| {
                                 let (rect, hit) = ui
                                     .allocate_exact_size(vec2(width, HEIGHT), egui::Sense::click());
-                                let hot = ui.rect_contains_pointer(rect) || hit.has_focus();
-                                card_background(ui, p, rect, row.os, hot);
+                                let hot = ui.rect_contains_pointer(rect)
+                                    || hit.has_focus()
+                                    || hit.context_menu_opened();
+                                let hover = theme::transition(ui, hit.id.with("recent"), hot);
+                                card_background(ui, p, rect, row.os, hover, hit.has_focus());
                                 header(ui, p, s, rect, row, acts);
+                                hit.context_menu(|ui| device_menu::recent(ui, p, s, row.id, acts));
                                 let state = open(row.id);
                                 actions(ui, p, s, rect, row, state, acts);
                                 hit.widget_info(|| {
@@ -64,21 +68,16 @@ pub(super) fn grid(
     });
 }
 
-fn card_background(ui: &Ui, p: &Palette, rect: Rect, os: PeerOs, hot: bool) {
+fn card_background(ui: &Ui, p: &Palette, rect: Rect, os: PeerOs, hover: f32, focused: bool) {
     let painter = ui.painter();
-    let border = if hot { p.ring } else { p.line };
-    let fill = if hot {
-        theme::lerp(p.surface, p.accent.soft, 0.26)
+    let border = if focused {
+        Stroke::new(size::LINE_STRONG, p.ring)
     } else {
-        p.surface
+        Stroke::new(size::LINE, theme::lerp(p.line, p.ring, hover))
     };
+    let fill = theme::lerp(p.surface, p.accent.soft, hover * 0.4);
     painter.rect_filled(rect, radius::PANEL, fill);
-    painter.rect_stroke(
-        rect,
-        radius::PANEL,
-        Stroke::new(size::LINE, border),
-        StrokeKind::Inside,
-    );
+    painter.rect_stroke(rect, radius::PANEL, border, StrokeKind::Inside);
     painter.hline(
         rect.shrink(space::S14).x_range(),
         rect.bottom() - space::S48,
@@ -132,23 +131,7 @@ fn header(
         icon::DOTS_THREE,
         &s.more_actions.replace("{name}", &row.title),
     );
-    let _ = egui::Popup::menu(&more).show(|ui| {
-        theme::menu_spacing(ui);
-        ui.set_min_width(150.);
-        if ui
-            .button(format!("{}  {}", icon::COPY, s.copy_address))
-            .clicked()
-        {
-            acts.push(Act::Copy(row.id));
-        }
-        ui.separator();
-        if ui
-            .button(format!("{}  {}", icon::X, s.recent_remove_tip))
-            .clicked()
-        {
-            acts.push(Act::RemoveHistory(row.id));
-        }
-    });
+    let _ = egui::Popup::menu(&more).show(|ui| device_menu::recent(ui, p, s, row.id, acts));
     let mut info = head.new_child(
         egui::UiBuilder::new()
             .max_rect(head.available_rect_before_wrap())
@@ -173,8 +156,14 @@ fn header(
             .layout(Layout::top_down(Align::LEFT)),
     );
     details.spacing_mut().item_spacing.y = space::S4;
+    let title = theme::middle_ellipsis(
+        &details,
+        &row.title,
+        names.width(),
+        theme::font_id(font::SUBTITLE, Weight::Semibold),
+    );
     details
-        .add(egui::Label::new(text(&row.title, font::SUBTITLE, Weight::Semibold)).truncate())
+        .add(egui::Label::new(text(title, font::SUBTITLE, Weight::Semibold)).truncate())
         .on_hover_text(&row.title);
     let line = if row.address.is_empty() {
         row.last.clone()

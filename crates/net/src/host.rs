@@ -959,6 +959,9 @@ impl Accepted {
                             Ok(events) => {
                                 let count = u64::try_from(events.len()).unwrap_or(u64::MAX);
                                 if opts.permissions.input {
+                                    if !events.is_empty() {
+                                        media.end_startup_refinement();
+                                    }
                                     for event in &events {
                                         input.inject(event);
                                     }

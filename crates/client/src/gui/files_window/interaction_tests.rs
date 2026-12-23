@@ -330,3 +330,70 @@ fn compact_name_retains_extension_and_numeric_suffix() {
         matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains('…') && t.galley.text().ends_with("26.zip"))
     }));
 }
+
+#[test]
+fn a_short_file_menu_keeps_keyboard_navigation_and_selection() {
+    for s in [&ZH, &EN] {
+        let mut page = Page::new("short-menu", s, false);
+        page.size = egui::vec2(680., 340.);
+        page.click("bravo.txt", PointerButton::Secondary);
+        page.key(Key::ArrowUp);
+        page.key(Key::ArrowUp);
+        for _ in 0..24 {
+            page.render();
+        }
+        assert!(hit(&page.render(), s.fm_properties).is_some());
+        page.key(Key::Enter);
+        assert!(page.window.props.is_some());
+        assert!(page.window.menu.is_none());
+        page.key(Key::Escape);
+        assert!(page.window.props.is_none());
+        assert!(page
+            .window
+            .local
+            .picked()
+            .iter()
+            .any(|file| file.name == "bravo.txt"));
+    }
+}
+
+#[test]
+fn permanent_delete_can_be_cancelled_without_changing_the_selection() {
+    for s in [&ZH, &EN] {
+        let mut page = Page::new("permanent-cancel", s, false);
+        page.size = egui::vec2(680., 440.);
+        page.click("alpha.txt", PointerButton::Primary);
+        page.key(Key::Delete);
+        page.click(s.fm_delete_perm_btn, PointerButton::Primary);
+        assert!(matches!(
+            page.window.delete.as_ref().map(|d| &d.stage),
+            Some(DeleteStage::Permanent)
+        ));
+        page.click(s.cancel, PointerButton::Primary);
+        assert!(page.window.delete.is_none());
+        assert!(page.dir.join("files/alpha.txt").is_file());
+        assert!(page
+            .window
+            .local
+            .picked()
+            .iter()
+            .any(|file| file.name == "alpha.txt"));
+    }
+}
+
+#[test]
+fn narrow_transfers_display_the_next_task_and_expand_inline() {
+    for s in [&ZH, &EN] {
+        let mut page = Page::new("next-task", s, true);
+        page.size = egui::vec2(396., 390.);
+        let first = page.add("alpha.txt");
+        page.add("bravo.txt");
+        let view = page.render();
+        assert!(hit(&view, "bravo.txt").is_some());
+        page.click(icon::CARET_RIGHT, PointerButton::Primary);
+        assert_eq!(page.window.expanded.len(), 1);
+        page.click(icon::CARET_DOWN, PointerButton::Primary);
+        assert!(page.window.expanded.is_empty());
+        assert_eq!(page.window.queue.get(first).unwrap().state, State::Queued);
+    }
+}

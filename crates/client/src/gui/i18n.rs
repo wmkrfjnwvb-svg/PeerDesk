@@ -591,6 +591,8 @@ pub struct Strings {
     pub connect_this: &'static str,
     /// 外观
     pub appearance: &'static str,
+    /// 关闭切换动画。
+    pub reduce_motion: &'static str,
     /// 跟随系统
     pub appearance_system: &'static str,
     /// 浅色
@@ -1204,6 +1206,10 @@ pub struct Strings {
     pub fm_open: &'static str,
     /// 菜单：上传。
     pub fm_upload: &'static str,
+    /// 两栏标题中的短操作，完整说明在工具提示内。
+    pub fm_send_file: &'static str,
+    /// 下载到本机。
+    pub fm_receive_file: &'static str,
     /// 菜单：下载。
     pub fm_download: &'static str,
     /// 菜单：复制。
@@ -1288,6 +1294,10 @@ pub struct Strings {
     pub fm_hint_denied_remote: &'static str,
     /// 文件夹不存在的办法。
     pub fm_hint_gone: &'static str,
+    /// 目录错误标题，保留用户输入的路径。
+    pub fm_folder_missing: &'static str,
+    /// 目录没有访问权限。
+    pub fm_folder_denied: &'static str,
     /// 文件管理窗口标题。
     pub fm_title: &'static str,
     /// 选中了一台设备时的窗口标题开头（后面接“ - 名字（系统）设备码”）。
@@ -1506,7 +1516,7 @@ pub const ZH: Strings = Strings {
     this_pc: "这台电脑",
     allow_incoming: "允许别人连接",
     badge_waiting: "等别人连接",
-    hint_waiting: "把设备码和密码告诉对方。每次会话结束后可以换一个密码。",
+    hint_waiting: "把设备码和密码告诉对方。会话结束后可以换密码。",
     hint_host_off: "开启后，对方可以用设备码和密码连接。",
     hint_starting: "正在准备，几秒钟就好。",
     hint_bad_server: "自己的服务器地址填得不对，所以没有设备码。同一网络里的电脑可以用 IP 地址连过来。",
@@ -1647,6 +1657,7 @@ pub const ZH: Strings = Strings {
     unattended_hint: "无人值守服务正在运行。连接时请使用管理员设置的无人值守密码。锁屏或登录期间，系统可能会限制屏幕共享。",
     connect_this: "连接",
     appearance: "外观",
+    reduce_motion: "关闭切换动画",
     appearance_system: "跟随系统",
     appearance_light: "浅色",
     appearance_dark: "深色",
@@ -1696,7 +1707,7 @@ pub const ZH: Strings = Strings {
     os_unknown: "未知（按 Windows 发送）",
     remote_os: "对方系统",
     sound: "开启远程声音",
-    mute_sound: "静音",
+    mute_sound: "关闭声音",
     exit_fullscreen: "退出全屏",
     clipboard_sync: "剪贴板同步",
     fullscreen: "全屏",
@@ -1972,6 +1983,8 @@ pub const ZH: Strings = Strings {
     fm_trash_other: "回收站",
     fm_open: "打开",
     fm_upload: "上传到对方",
+    fm_send_file: "上传",
+    fm_receive_file: "下载",
     fm_download: "下载到本机",
     fm_copy: "复制",
     fm_paste: "粘贴",
@@ -2014,6 +2027,8 @@ pub const ZH: Strings = Strings {
     fm_hint_denied_local: "没有权限读这个文件夹：换一个位置，或在系统设置里给 PeerDesk 开“完全磁盘访问”",
     fm_hint_denied_remote: "对方的系统不让 PeerDesk 读这个文件夹：换一个位置，或让对方在系统设置里给 PeerDesk 授权",
     fm_hint_gone: "这个位置没有了：点“上一级”，或从“位置”里重新选",
+    fm_folder_missing: "找不到文件夹：{path}",
+    fm_folder_denied: "没有权限打开：{path}",
     fm_title: "PeerDesk — 文件管理",
     fm_title_peer: "文件管理",
     fm_os_open: "（",
@@ -2179,7 +2194,7 @@ pub const EN: Strings = Strings {
     this_pc: "This computer",
     allow_incoming: "Allow access",
     badge_waiting: "Ready",
-    hint_waiting: "Share the code and password with the other person. You can change the password after each session.",
+    hint_waiting: "Share the code and password. You can change the password after each session.",
     hint_host_off: "Enable access to let others connect with your code and password.",
     hint_starting: "Getting ready. This takes a few seconds.",
     hint_bad_server: "Your own server address is not valid, so there is no device code. Computers on the same network can connect by IP address.",
@@ -2320,6 +2335,7 @@ pub const EN: Strings = Strings {
     unattended_hint: "The unattended service is running. Connect with the unattended password set by the administrator. The system may restrict screen sharing while locked or signing in.",
     connect_this: "Connect",
     appearance: "Appearance",
+    reduce_motion: "Reduce motion",
     appearance_system: "System",
     appearance_light: "Light",
     appearance_dark: "Dark",
@@ -2412,7 +2428,7 @@ pub const EN: Strings = Strings {
     term_waiting_remote: "Waiting for {device} to connect…",
     term_no_tabs: "No terminals open",
     term_listing: "Checking terminal sessions on {device}…",
-    term_pick_title: "Terminal sessions on {device}: {n}",
+    term_pick_title: "Terminal sessions ({n}) on {device}",
     term_pick_hint: "Reattach one to pick up where you left off, or start a new one.",
     term_pick_reattach: "Reattach",
     term_pick_new: "New session",
@@ -2598,7 +2614,7 @@ pub const EN: Strings = Strings {
     relay_line_own: "With the relay, the screen goes through your server with about {ms} ms of delay.",
     relay_line_own_no_rtt: "With the relay, the screen goes through your server.",
     relay_quota_preview: "Relay is free during the preview",
-    relay_remember: "Use the relay automatically from now on, without asking",
+    relay_remember: "Always use relay if direct fails",
     relay_use: "Connect via relay",
     relay_countdown: "Cancels in {n} s if you don't choose",
     relay_timed_out: "No choice was made within {n} seconds, so the connection was cancelled.",
@@ -2645,6 +2661,8 @@ pub const EN: Strings = Strings {
     fm_trash_other: "Recycle Bin",
     fm_open: "Open",
     fm_upload: "Upload to the other computer",
+    fm_send_file: "Upload",
+    fm_receive_file: "Download",
     fm_download: "Download to this computer",
     fm_copy: "Copy",
     fm_paste: "Paste",
@@ -2687,6 +2705,8 @@ pub const EN: Strings = Strings {
     fm_hint_denied_local: "No permission to read this folder: pick another place, or give PeerDesk Full Disk Access in System Settings.",
     fm_hint_denied_remote: "The other system doesn't let PeerDesk read this folder: pick another place, or ask them to grant PeerDesk access in System Settings.",
     fm_hint_gone: "This place no longer exists: click Up, or pick again from Places.",
+    fm_folder_missing: "Folder not found: {path}",
+    fm_folder_denied: "Access denied: {path}",
     fm_title: "PeerDesk — File manager",
     fm_title_peer: "File manager",
     fm_os_open: " (",

@@ -45,6 +45,8 @@ pub const WIDE_MAX_QP: u8 = 30;
 const MAX_DOWN: i32 = 2;
 /// 关键帧最低 QP：再低关键帧大得不成比例，清晰度靠之后补。
 const KEY_MIN_QP: u8 = 22;
+/// 原尺寸关键帧按办公桌面实测的可读档估算，细化到关键帧下限后不再加量。
+const READABLE_QP: u8 = 24;
 /// 整幅画面都变了的增量帧大约是同 QP 关键帧的多少（千分比）：实测整屏切换的增量帧是关键帧的
 /// 0.68–0.86（QP 34–51），取 0.8。
 const CHANGE_OF_KEY_PERMILLE: u64 = 800;
@@ -534,6 +536,31 @@ impl QpControl {
         )
     }
 
+    /// 返回细化目标、大帧限额和能否跳过默认 QP。初始预览、变化帧及
+    /// 已补清晰的后续帧仍使用普通额度。这里不改码率和带宽样本。
+    pub(crate) fn startup_budget(
+        &self,
+        kind: Kind,
+        pixels: u64,
+        target: u64,
+        allowed: u64,
+        extra: peerdesk_core::media::StartupBudget,
+    ) -> (u64, u64, bool) {
+        match kind {
+            Kind::Key
+                if extra.key_bytes != 0
+                    && extra.key_bytes >= allowed
+                    && self.key_bytes(pixels, READABLE_QP) <= extra.key_bytes =>
+            {
+                (target, extra.key_bytes, true)
+            }
+            Kind::Refine if self.top().is_some_and(|q| q > KEY_MIN_QP) => {
+                (target.max(extra.refine_bytes), allowed, false)
+            }
+            Kind::Key | Kind::Change | Kind::Refine => (target, allowed, false),
+        }
+    }
+
     /// 硬编无法提前估计变化区域，过时的速率也不能证明能送完一整幅新内容。
     /// 若按整屏变化预估仍然超出重编线，就沿用大面积变化的 QP 下限。
     pub(crate) fn stale_change_qp(&self, qp: u8, pixels: u64, allowed: u64) -> u8 {
@@ -556,11 +583,10 @@ impl QpControl {
     #[must_use]
     pub fn resume_cap(&self, pixels: u64, rate_bps: u64) -> u8 {
         // 1440×900 的三组桌面切换在 QP 24 均超过 38 dB，26 有一组不足。
-        const RESUME_QP: u8 = 24;
         if !matches!(
             self.previous,
             Previous::Refine | Previous::QueuedRefine { .. }
-        ) || self.top().is_none_or(|q| q > RESUME_QP)
+        ) || self.top().is_none_or(|q| q > READABLE_QP)
         {
             return WIDE_MAX_QP;
         }
@@ -580,7 +606,7 @@ impl QpControl {
         } else {
             step
         };
-        (RESUME_QP..WIDE_MAX_QP)
+        (READABLE_QP..WIDE_MAX_QP)
             .find(|&q| cost(q) <= allowance)
             .unwrap_or(WIDE_MAX_QP)
     }
@@ -941,6 +967,32 @@ mod tests {
         assert_eq!(c.resume_cap(P720, 500_000), WIDE_MAX_QP);
         c.on_frame(Kind::Change, 5_000, 18, P720, Coded::Unknown);
         assert_eq!(c.resume_cap(P720, rich), WIDE_MAX_QP);
+    }
+
+    #[test]
+    fn startup_can_upgrade_only_a_fitting_key_or_a_coarse_still() {
+        use peerdesk_core::media::StartupBudget;
+        let mut q = QpControl::new(MAX_QP);
+        let price = q.key_bytes(P720, READABLE_QP);
+        let next = |q: &QpControl, kind, key_bytes| {
+            q.startup_budget(
+                kind,
+                P720,
+                3000,
+                9000,
+                StartupBudget {
+                    key_bytes,
+                    refine_bytes: 20_000,
+                },
+            )
+        };
+        assert_eq!(next(&q, Kind::Key, price - 1), (3000, 9000, false));
+        assert_eq!(next(&q, Kind::Key, price), (3000, price, true));
+        assert_eq!(next(&q, Kind::Change, price), (3000, 9000, false));
+        q.on_frame(Kind::Key, 30_000, 42, P720, Coded::Unknown);
+        assert_eq!(next(&q, Kind::Refine, 0), (20_000, 9000, false));
+        q.on_frame(Kind::Refine, 20_000, KEY_MIN_QP, P720, Coded::Unchanged);
+        assert_eq!(next(&q, Kind::Refine, 0), (3000, 9000, false));
     }
 
     #[test]

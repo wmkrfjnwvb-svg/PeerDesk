@@ -16,11 +16,17 @@ pub(super) fn show(
 ) -> bool {
     let screen = ctx.screen_rect();
     let width = (screen.width() - 54.).clamp(175., 336.);
-    let height = (screen.height() - 140.).max(56.);
+    let top = if screen.width() < STACKED_TOOLBAR {
+        104.
+    } else {
+        64.
+    };
+    let height = (screen.height() - top - 76.).max(36.);
+    let short = height < 120.;
     let mut open = true;
     egui::Area::new(egui::Id::new(("connection-details", id)))
         .order(egui::Order::Middle)
-        .anchor(Align2::RIGHT_TOP, vec2(-12., 64.))
+        .anchor(Align2::RIGHT_TOP, vec2(-12., top))
         .default_size(vec2(width + 30., height + 64.))
         .show(ctx, |ui| {
             menus::frame(ctx, p)
@@ -41,26 +47,29 @@ pub(super) fn show(
                             }
                         });
                     });
+                    ui.spacing_mut().scroll = crate::gui::theme::menu_scroll();
                     egui::ScrollArea::vertical()
                         .max_height(height)
                         .min_scrolled_height(36.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = space::S4;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(icon::WIFI_HIGH)
-                                        .size(font::ICON)
-                                        .color(p.muted),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        text(path, font::SMALL, Weight::Medium).color(p.muted),
+                            if !short || rows.is_none() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(icon::WIFI_HIGH)
+                                            .size(font::ICON)
+                                            .color(p.muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            text(path, font::SMALL, Weight::Medium).color(p.muted),
+                                        )
+                                        .truncate(),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!("{} · {path}", s.d_path));
-                            });
+                                    .on_hover_text(format!("{} · {path}", s.d_path));
+                                });
+                            }
                             let Some(data) = rows else {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Spinner::new().size(font::BODY));
@@ -77,8 +86,24 @@ pub(super) fn show(
                                         .color(p.signal(status_color(data.level)).text),
                                 );
                             }
-                            ui.add_space(space::S4);
+                            if !short {
+                                ui.add_space(space::S4);
+                            }
                             metrics(ui, p, &data.metrics);
+                            if short {
+                                ui.add(
+                                    egui::Label::new(
+                                        text(
+                                            format!("{}  {path}", s.d_path),
+                                            font::SMALL,
+                                            Weight::Medium,
+                                        )
+                                        .color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(path);
+                            }
                             section(ui, p, icon::MONITOR, s.d_local, &data.local);
                             ui.add_space(space::S4);
                             ui.separator();

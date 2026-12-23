@@ -73,7 +73,7 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Box {
-            IconButton(onClick = { menu = true }) {
+            IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Default.MoreVert, stringResource(R.string.recent_more, name),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }

@@ -1779,6 +1779,17 @@ impl H264Encoder {
         let pixels = u64::try_from(w.saturating_mul(h)).unwrap_or(u64::MAX);
         let target = u64::try_from(self.last_budget).unwrap_or(u64::MAX);
         let key_allowed = self.burst_bytes(kind, target, self.encode_bps(self.last_budget));
+        let (target, key_allowed, _) = if self.hw_sent_qp.is_empty() {
+            self.qp.startup_budget(
+                kind,
+                pixels,
+                target,
+                key_allowed,
+                self.service.map(|s| s.startup()).unwrap_or_default(),
+            )
+        } else {
+            (target, key_allowed, false)
+        };
         // 原尺寸显卡首图没有前帧可参考。常规 100 ms 额度连 QP 51 的
         // 预计大小都装不下时，只为首次关键帧放宽估算，最多多给四级 QP。
         // 不借用硬编码率下限，不改变发送节奏或覆盖显式限额。
@@ -2168,7 +2179,14 @@ impl H264Encoder {
         };
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         let target = u64::try_from(budget).unwrap_or(u64::MAX);
-        let key_allowed = self.burst_bytes(kind, target, self.bps);
+        let usual = self.burst_bytes(kind, target, self.bps);
+        let (target, key_allowed, direct) = self.qp.startup_budget(
+            kind,
+            pixels,
+            target,
+            usual,
+            self.service.map(|s| s.startup()).unwrap_or_default(),
+        );
         let limit = if self
             .burst_limit
             .is_some_and(|bytes| u64::try_from(bytes) == Ok(key_allowed))
@@ -2262,12 +2280,15 @@ impl H264Encoder {
             );
             return Ok(None);
         }
+        // 已核实能一次送清的原尺寸关键帧按选定的 QP 初始化，其余仍省掉额外的初始化。
         // 后端新开之后第一帧只能按它的默认 QP 编、要别的就得多编一次初始化时（见 BackendTraits::first_frame_qp，
         // openh264 就是这样）：只有要明显更粗（窄带宽上的大帧规则）才值得多编这一次；要更细或差不多时就按默认的编，
         // 之后补清晰补上（局域网上省掉一次编码：会话开头本来就忙）。
         let default_qp = self.soft.info().traits.first_frame_qp;
         let qp = match default_qp {
-            Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
+            Some(default) if fresh && !direct && qp < default.saturating_add(PRIME_ABOVE) => {
+                default
+            }
             Some(_) | None => qp,
         };
         let detail = if kind == qp::Kind::Refine

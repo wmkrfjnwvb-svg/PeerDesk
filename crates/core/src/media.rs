@@ -18,7 +18,7 @@ mod allocation;
 mod resources;
 mod service;
 pub use allocation::{SendBudget, Traffic};
-pub use service::{FrameStart, PendingReference, ServiceBudget, REFINE_STEP_US};
+pub use service::{FrameStart, PendingReference, ServiceBudget, StartupBudget, REFINE_STEP_US};
 pub mod budget;
 mod decode_cadence;
 mod feedback_in;
@@ -656,10 +656,11 @@ pub struct MediaSender {
     /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_budget_at`]）。
     sent_start: Option<Time>,
     frame_interval_us: u64,
-    /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
+    startup: service::Startup,
     inter_cost: overlap::InterCost,
     /// 上次开编后首次变化。后来的采集继续合并，不重置最早等待时刻。
     input_since: Option<Time>,
+    /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -748,6 +749,7 @@ impl MediaSender {
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
+            startup: service::Startup::default(),
             inter_cost: overlap::InterCost::default(),
             input_since: None,
             encode_us: 0,
@@ -1271,6 +1273,9 @@ impl MediaSender {
             return;
         };
         let further = Self::probe_reached_target(p.round_bps, p.target_bps);
+        if self.reports && further && p.round_bps != 0 {
+            self.startup.confirmed(p.round_bps);
+        }
         if further && p.target_bps < self.cfg.max_bps {
             let next = p
                 .round_bps
@@ -1648,11 +1653,17 @@ impl MediaSender {
         self.net_event(now, NetCause::EncoderDropped);
     }
 
+    /// 控制端已操作，画面可能还没来得及更新。立即结束首屏加速。
+    pub const fn end_startup_refinement(&mut self) {
+        self.startup.stop();
+    }
+
     /// 采集到的画面变了（编码器在别的线程时由会话循环调用；[`Self::on_frame`] 自己会调）。
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.cancel_refine();
+        self.startup.changed(now);
         self.scale.on_change(now);
         self.input_since.get_or_insert(now);
         if let Some(latest) = self.recent.back_mut() {
@@ -1690,6 +1701,9 @@ impl MediaSender {
         let view = view.filter(|(w, h)| *w > 0 && *h > 0);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
+            if self.last_frame != 0 {
+                self.startup.stop();
+            }
             self.cancel_refine();
             self.refresh.view = true;
             self.event(format!(
@@ -2021,6 +2035,7 @@ impl MediaSender {
     /// 切路时清空旧路径的放行量证据和帧限速，保留在途参考。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.cancel_refine();
+        self.startup.stop();
         self.network.path_changed(now);
         self.decode_cadence.reset_path(now);
         for kept in &mut self.recent {
@@ -2153,6 +2168,7 @@ impl MediaSender {
             return Ok(Vec::new());
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
+        self.startup.observe(encode_us);
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）

@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.HorizontalDivider
@@ -48,12 +49,14 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -91,6 +94,7 @@ fun ConnectScreen(
 ) {
     val canConnect = canStartConnection(ui.code, ui.password)
     val scroll = rememberScrollState()
+    val context = LocalContext.current
     val passwordFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     Box(
@@ -103,7 +107,7 @@ fun ConnectScreen(
                 .fillMaxWidth()
                 .verticalScroll(scroll)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -117,7 +121,10 @@ fun ConnectScreen(
                 )
                 if (onAccount != null) {
                     androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onAccount) { Text(stringResource(R.string.account)) }
+                    TextButton(onClick = onAccount) {
+                        Icon(Icons.Filled.Person, null, Modifier.size(18.dp))
+                        Text(stringResource(R.string.account), Modifier.padding(start = 6.dp))
+                    }
                 }
             }
 
@@ -139,7 +146,7 @@ fun ConnectScreen(
                     focus.clearFocus()
                     vm.chooseRecent(device)
                     scope.launch {
-                        scroll.animateScrollTo(0)
+                        if (context.reducedMotion()) scroll.scrollTo(0) else scroll.animateScrollTo(0)
                         if (vm.ui.value.password.isEmpty()) passwordFocus.requestFocus()
                     }
                 }, vm::removeRecent, onAction = { device, action ->
@@ -150,7 +157,7 @@ fun ConnectScreen(
             if (onAccount == null) ConnectionOptions(ui, vm)
             Text(
                 stringResource(R.string.connect_background_note),
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
@@ -167,29 +174,24 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
     val focusManager = LocalFocusManager.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = thinBorder(),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(stringResource(R.string.connect_title), Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                if (LocalDensity.current.fontScale < 1.3f) {
-                    Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null,
-                        modifier = Modifier.size(width = 72.dp, height = 52.dp))
-                }
-            }
+            Text(stringResource(R.string.connect_title), Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             var editingCode by remember { mutableStateOf(false) }
             val incomplete = !editingCode && ui.code.length in 1..8
+            val largeType = LocalDensity.current.fontScale > 1.3f
             OutlinedTextField(
                 value = ui.code,
-                shape = RoundedCornerShape(8.dp),
-                textStyle = MaterialTheme.typography.titleMedium.copy(letterSpacing = 1.5.sp),
+                shape = ControlShape,
+                textStyle = (if (largeType) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
+                    .copy(letterSpacing = 1.sp, fontFamily = FontFamily.Monospace),
+                leadingIcon = if (largeType) null else {{ Icon(painterResource(R.drawable.ic_desktop), null, Modifier.size(21.dp)) }},
                 onValueChange = vm::setCode,
                 label = { Text(stringResource(R.string.connect_code)) },
                 singleLine = true,
@@ -211,13 +213,14 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
             }
             OutlinedTextField(
                 value = ui.password,
-                shape = RoundedCornerShape(8.dp),
+                shape = ControlShape,
                 onValueChange = vm::setPassword,
+                leadingIcon = if (largeType) null else {{ Icon(painterResource(R.drawable.ic_privacy_lock), null, Modifier.size(21.dp)) }},
                 label = { Text(stringResource(R.string.connect_password)) },
                 singleLine = true,
                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showPassword = !showPassword }) {
+                    IconButton(onClick = { showPassword = !showPassword }, modifier = Modifier.size(48.dp)) {
                         Icon(
                             painter = painterResource(if (showPassword) R.drawable.ic_eye_off else R.drawable.ic_eye),
                             contentDescription = stringResource(
@@ -233,7 +236,7 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
                 keyboardActions = KeyboardActions(onDone = {
                     if (canConnect) vm.connect() else focusManager.clearFocus()
                 }),
-                supportingText = { Text(stringResource(R.string.connect_password_note)) },
+                supportingText = { Text(stringResource(R.string.connect_password_note), style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)) },
                 modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
             )
             RememberChoice(ui, vm)
@@ -263,7 +266,7 @@ internal fun ConnectionOptions(ui: UiState, vm: PeerDeskViewModel) {
                 OutlinedTextField(
                     value = ui.server,
                     onValueChange = vm::setServer,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = ControlShape,
                     label = { Text(stringResource(R.string.connect_server)) },
                     placeholder = { Text(stringResource(R.string.connect_server_hint)) },
                     supportingText = { Text(stringResource(R.string.connect_server_note)) },

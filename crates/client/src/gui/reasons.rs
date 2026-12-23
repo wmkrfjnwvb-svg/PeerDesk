@@ -293,7 +293,7 @@ pub const fn term_refusal_text(kind: RefuseCode, lang: Lang) -> ReasonText {
         Lang::Zh => match kind {
             RefuseCode::NoPermission => t(
                 "对方没有打开终端权限。",
-                "请对方在 PeerDesk 的“设置 → 远程终端”里打开“允许远程终端”，再点重试。",
+                "请对方在“设置 → 这台电脑”里打开“允许远程终端”，再点重试。",
             ),
             RefuseCode::Unavailable => t(
                 "对方的 PeerDesk 没有终端功能。",
@@ -324,7 +324,7 @@ pub const fn term_refusal_text(kind: RefuseCode, lang: Lang) -> ReasonText {
         Lang::En => match kind {
             RefuseCode::NoPermission => t(
                 "The other computer has not allowed the terminal.",
-                "Ask them to turn on “Allow remote terminal” under Settings → Remote terminal in PeerDesk, then retry.",
+                "Ask them to turn on “Allow remote terminal” under Settings → This computer, then retry.",
             ),
             RefuseCode::Unavailable => t(
                 "PeerDesk on the other computer has no terminal support.",
