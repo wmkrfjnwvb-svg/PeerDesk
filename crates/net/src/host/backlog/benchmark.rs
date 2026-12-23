@@ -60,10 +60,24 @@ async fn relay(
 async fn large_frame_loopback() {
     let any = SocketAddr::from(([127, 0, 0, 1], 0));
     let policy = Policy::recommended();
+    let mut failed = 0;
     for mbps in [1000, 21, 10] {
         let a = Node::bind(any, &Identity::generate().unwrap(), &policy).unwrap();
         let b = Node::bind(any, &Identity::generate().unwrap(), &policy).unwrap();
         let socket = UdpSocket::bind(any).await.unwrap();
+        // 回环转发器与产品端点拥有不同的接收队列。单独留足转发缓冲，
+        // 记录生效值，避免转发器的内核丢包混入对端接收结果。
+        let relay_socket = socket2::SockRef::from(&socket);
+        if relay_socket
+            .recv_buffer_size()
+            .is_ok_and(|n| n < 512 * 1024)
+        {
+            let _ = relay_socket.set_recv_buffer_size(512 * 1024);
+        }
+        println!(
+            "RELAY_BUFFER,{mbps},{:?}",
+            relay_socket.recv_buffer_size().ok()
+        );
         let addr = socket.local_addr().unwrap();
         let (markers, mut observed) = mpsc::unbounded_channel();
         let forwarding = tokio::spawn(relay(
@@ -89,14 +103,18 @@ async fn large_frame_loopback() {
         });
         sleep(Duration::from_millis(150)).await;
         // 约 161 kB / 293 kB，加上小帧对照。同一速率的各轮复用连接。
+        // 可选先发大负载，区分刚握手和小负载之后的窗口。
+        let offset = u8::from(std::env::var_os("PEERDESK_LOOP_LARGE_FIRST").is_some());
         for trial in 0u8..15 {
             let (count, span_us, head_gap_us) = [
                 (3usize, 0u64, 25_099u64),
                 (147, 25_097, 25_099),
                 (266, 44_625, 45_972),
-            ][usize::from(trial) % 3];
+            ][usize::from(trial + offset) % 3];
             let mut marker_times = Vec::new();
             while observed.try_recv().is_ok() {}
+            let initial = tx.quic_stats();
+            let initial_rtt = tx.rtt().as_micros();
             let before = tx.datagram_queue_bytes();
             let start = Instant::now();
             let mut target = 0;
@@ -114,6 +132,7 @@ async fn large_frame_loopback() {
             if deadline > Instant::now() {
                 sleep_until(deadline).await;
             }
+            let boundary = tx.quic_stats();
             let next = tx.datagram_queue_bytes();
             let sent = Instant::now();
             tx.send(Channel::Video, &[trial; FOLLOW]).unwrap();
@@ -133,10 +152,13 @@ async fn large_frame_loopback() {
                     first.get_or_insert(t);
                 }
             })
-            .await
-            .unwrap();
+            .await;
+            // 标记本身也使用不可靠数据报。记录缺失、保留接下来的对照，
+            // 最后报告失败。不可把超时填为零或只统计成功的轮次。
+            let arrived = end.as_ref().ok().copied();
+            let bound = arrived.unwrap_or_else(Instant::now);
             while let Ok((time, wait)) = observed.try_recv() {
-                if time >= sent && time <= end {
+                if time >= sent && time <= bound {
                     marker_times.push((time, wait))
                 }
             }
@@ -149,9 +171,33 @@ async fn large_frame_loopback() {
                 ("NA".to_owned(), "NA".to_owned())
             };
             let tx_gap = sent.duration_since(start).as_micros();
-            let rx_gap = end.duration_since(first.unwrap()).as_micros();
+            let rx_gap = match (arrived, first) {
+                (Some(t), Some(head)) => t.duration_since(head).as_micros().to_string(),
+                _ => {
+                    failed += 1;
+                    println!(
+                        "INCOMPLETE,{mbps},{trial},{count},{seen},marker_received={}",
+                        arrived.is_some()
+                    );
+                    "NA".to_owned()
+                }
+            };
             println!("LOOP,{mbps},{trial},{count},{seen},{before},{submitted},{tail},{tx_gap},{next},{relay_start},{queued},{rx_gap}");
             sleep(Duration::from_millis(100)).await;
+            let settled = tx.quic_stats();
+            println!(
+                "WINDOW,{mbps},{trial},{count},{initial_rtt},{},{},{},{},{},{}",
+                initial.cwnd,
+                boundary.cwnd,
+                settled.cwnd,
+                boundary
+                    .datagram_frames_sent
+                    .saturating_sub(initial.datagram_frames_sent),
+                settled
+                    .datagram_frames_sent
+                    .saturating_sub(initial.datagram_frames_sent),
+                settled.lost_packets.saturating_sub(initial.lost_packets),
+            );
         }
         tx.close("done");
         forwarding.abort();
@@ -159,4 +205,5 @@ async fn large_frame_loopback() {
         a.close();
         b.close();
     }
+    assert_eq!(failed, 0, "missing marker or first packet");
 }
