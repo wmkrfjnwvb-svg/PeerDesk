@@ -569,3 +569,153 @@ fn acknowledging_a_frame_does_not_account_for_its_in_flight_copies() {
         }
     }
 }
+
+fn quoted_sender() -> MediaSender {
+    let mut tx = sender();
+    let mut job = tx.start_frame(Time(100), 50_000);
+    job.link_bps = 480_000;
+    tx.finish_frame(Time(101), &job, None, RefineStatus::WaitingForRate(500_000))
+        .unwrap();
+    assert!(!tx.wants_frame());
+    assert_eq!(tx.refine_rate, Some((Time(100), 500_000)));
+    tx
+}
+
+fn report_clean_rate(tx: &mut MediaSender) {
+    tx.on_feedback(
+        Time(IDLE_PROBE_FIRST_US + 300),
+        &Feedback {
+            recv_bytes_per_s: 1_000_000,
+            ..Feedback::default()
+        },
+    );
+}
+
+#[test]
+fn one_new_budget_can_restart_at_most_one_refine() {
+    let mut tx = quoted_sender();
+    assert!(!tx.can_retry_refine(Time(200)));
+    report_clean_rate(&mut tx);
+    assert!(
+        tx.can_retry_refine(Time(IDLE_PROBE_FIRST_US + 301)),
+        "{:?} {:?}",
+        tx.network.rate_age_us(Time(IDLE_PROBE_FIRST_US + 301)),
+        tx.budget_inputs(Time(IDLE_PROBE_FIRST_US + 301))
+    );
+    assert!(tx.wants_frame());
+    assert!(!tx.can_retry_refine(Time(
+        IDLE_PROBE_FIRST_US + 301 + tx.cfg.policy.rate_stale_after_us
+    )));
+    let job = tx.start_frame(Time(IDLE_PROBE_FIRST_US + 302), 50_000);
+    assert!(job.retry_refine);
+    tx.finish_frame(
+        Time(IDLE_PROBE_FIRST_US + 303),
+        &job,
+        None,
+        RefineStatus::WaitingForRate(job.link_bps + 1),
+    )
+    .unwrap();
+    assert_eq!(tx.refine_rate, None);
+    assert!(!tx.wants_frame());
+}
+
+#[test]
+fn a_screen_path_or_view_change_invalidates_the_quote_even_during_encoding() {
+    for change in 0..3 {
+        for before in [true, false] {
+            let mut tx = sender();
+            let mut job = tx.start_frame(Time(100), 50_000);
+            job.link_bps = 480_000;
+            let cancel = |tx: &mut MediaSender| match change {
+                0 => tx.screen_changed(Time(104)),
+                1 => tx.delivery_path_changed(Time(104)),
+                _ => tx.set_view(Some((800, 600))),
+            };
+            if before {
+                cancel(&mut tx);
+            }
+            tx.finish_frame(
+                Time(if before { 105 } else { 102 }),
+                &job,
+                None,
+                RefineStatus::WaitingForRate(500_000),
+            )
+            .unwrap();
+            if !before {
+                cancel(&mut tx);
+            }
+            report_clean_rate(&mut tx);
+            assert_eq!(tx.refine_rate, None);
+            assert!(
+                !tx.start_frame(Time(IDLE_PROBE_FIRST_US + 310), 50_000)
+                    .retry_refine
+            );
+        }
+    }
+}
+
+#[test]
+fn new_feedback_with_loss_or_a_full_queue_cannot_resume() {
+    for (loss_permille, queue_delay_us) in [(1, 0), (0, 50_000)] {
+        let mut tx = quoted_sender();
+        tx.on_feedback(
+            Time(IDLE_PROBE_FIRST_US + 300),
+            &Feedback {
+                recv_bytes_per_s: 1_000_000,
+                loss_permille,
+                queue_delay_us,
+                ..Feedback::default()
+            },
+        );
+        assert!(!tx.can_retry_refine(Time(IDLE_PROBE_FIRST_US + 310)));
+    }
+}
+
+#[test]
+fn a_pre_idle_ack_cannot_resume_during_a_brief_pause_or_later_by_aging() {
+    let mut tx = quoted_sender();
+    tx.on_feedback(
+        Time(33_433),
+        &Feedback {
+            recv_bytes_per_s: 1_000_000,
+            ..Feedback::default()
+        },
+    );
+    assert_eq!(tx.network.rate_age_us(Time(33_433)), Some(0));
+    assert!(!tx.can_retry_refine(Time(33_433)));
+    let almost = Time(IDLE_PROBE_FIRST_US + 99);
+    tx.on_feedback(
+        almost,
+        &Feedback {
+            recv_bytes_per_s: 1_000_000,
+            ..Feedback::default()
+        },
+    );
+    assert!(!tx.can_retry_refine(almost.plus(1)));
+    tx.on_feedback(
+        almost.plus(1),
+        &Feedback {
+            recv_bytes_per_s: 1_000_000,
+            ..Feedback::default()
+        },
+    );
+    assert!(tx.can_retry_refine(almost.plus(2)));
+}
+
+#[test]
+fn repricing_cannot_change_pacing_or_tag_foreground_work() {
+    use crate::media::service::Resume;
+    let mut tx = sender();
+    let mut job = tx.start_frame(Time(100_000), 50_000);
+    assert_eq!(Resume::published(&job, true, false, 80), Resume::Normal);
+    job.retry_refine = true;
+    assert_eq!(Resume::published(&job, false, false, 80), Resume::Normal);
+    assert_eq!(Resume::published(&job, true, false, 80), Resume::Repriced);
+    assert_eq!(
+        Resume::published(&job, true, true, u64::MAX),
+        Resume::Published
+    );
+    let mut tx = activity::awaiting_receipt();
+    tx.recent.back_mut().unwrap().resume = Resume::Repriced;
+    assert!(!tx.start_resume(Some(1)));
+}

@@ -94,9 +94,9 @@ fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
     let selected = checked == Some(true);
     let paint = ui.painter();
     let signal = if danger { p.problem } else { p.accent };
-    if hot || selected {
-        paint.rect_filled(rect, radius::CONTROL, signal.soft);
-    }
+    let feedback =
+        crate::gui::theme::transition(ui, response.id.with("command-highlight"), hot || selected);
+    paint.rect_filled(rect, radius::CONTROL, signal.soft.gamma_multiply(feedback));
     if response.has_focus() {
         paint.rect_stroke(
             rect,
@@ -120,14 +120,14 @@ fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
             ink,
         );
     }
-    paint.text(
-        left + vec2(if glyph.is_some() { 36. } else { 10. }, 0.),
-        Align2::LEFT_CENTER,
-        label,
-        font_id(font::BODY, Weight::Regular),
-        ink,
-    );
+    let start = left + vec2(if glyph.is_some() { 36. } else { 10. }, 0.);
     let end = rect.right_center();
+    let mut right = end.x
+        - if checked.is_some() || matches!(action, Action::Power(_)) {
+            space::S36
+        } else {
+            space::S10
+        };
     if selected || matches!(action, Action::Power(_)) {
         let mark = if selected {
             icon::CHECK
@@ -148,7 +148,8 @@ fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
             - vec2(if checked.is_some() { 40. } else { 16. }, 0.)
             - vec2(cap.size().x, cap.size().y / 2.);
         let bounds = Rect::from_min_size(pos, cap.size()).expand2(vec2(5., 2.));
-        paint.rect_filled(bounds, 5., p.bg);
+        right = bounds.left() - space::S8;
+        paint.rect_filled(bounds, 6., p.row_hover);
         paint.rect_stroke(
             bounds,
             5.,
@@ -157,6 +158,15 @@ fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
         );
         paint.galley(pos, cap, p.muted);
     }
+    let font = font_id(font::BODY, Weight::Regular);
+    let shown =
+        crate::gui::theme::middle_ellipsis(ui, label, (right - start.x).max(0.), font.clone());
+    paint.text(start, Align2::LEFT_CENTER, &shown, font, ink);
+    let response = if shown == label {
+        response
+    } else {
+        response.on_hover_text(label)
+    };
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -173,15 +183,30 @@ pub(super) fn shortcuts(
         let space = (screen.bottom() - anchor.rect.bottom()).max(anchor.rect.top() - screen.top());
         let height = (space - 36.).max(96.);
         ui.set_max_height(height);
+        heading(ui, p, icon::KEYBOARD, s.shortcuts, os_label(os, s));
+        let step = space::S36 + ui.spacing().item_spacing.y;
+        let available = (height - space::S44).max(step);
+        let gap = if available >= 8. * step {
+            space::S8
+        } else {
+            0.
+        };
+        let height = ((available - gap) / step).floor() * step + gap;
+        ui.spacing_mut().scroll = crate::gui::theme::menu_scroll();
         egui::ScrollArea::vertical()
+            .min_scrolled_height(space::S36)
             .max_height(height)
             .show(ui, |ui| {
-                heading(ui, p, icon::KEYBOARD, s.shortcuts, os_label(os, s));
                 for sc in Shortcut::available(os) {
                     if sc == Shortcut::Copy {
                         ui.separator();
                     }
-                    let combo = sc.combo(os).unwrap_or_default();
+                    // 部分系统的内置字体没有 Mac 的 Control 和 Option 符号。
+                    let combo = sc
+                        .combo(os)
+                        .unwrap_or_default()
+                        .replace('⌃', "Ctrl+")
+                        .replace('⌥', "Opt+");
                     if row(ui, p, sc.label_on(os, s), Action::Shortcut(&combo)).clicked() {
                         choice = Some(sc);
                         ui.close();

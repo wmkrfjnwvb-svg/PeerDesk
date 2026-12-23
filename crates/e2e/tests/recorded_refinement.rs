@@ -190,3 +190,309 @@ fn static_reference_needs_structural_detail_as_well_as_psnr() {
     assert!(luma_ssim(src, &coarse.shown) < 0.98);
     assert!(luma_ssim(src, &clear.shown) >= 0.98);
 }
+
+// 让产品逐帧硬编决策实际走一次 NV12 提交和 H.264 解码。用 OpenH264 代替
+// Media Foundation 的编码实现，不能据此推算 Windows 硬编耗时。
+#[derive(Debug)]
+struct QpBackend {
+    enc: OpenH264Backend,
+    size: (u32, u32),
+    token: u64,
+    qp: u8,
+}
+
+impl peerdesk_media::HardwareEncoder for QpBackend {
+    fn name(&self) -> &'static str {
+        "office QP test"
+    }
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    fn qp_floor(&self) -> Option<u8> {
+        Some(16)
+    }
+    fn set_qp(&mut self, qp: u8) {
+        self.qp = qp;
+    }
+    fn encode(
+        &mut self,
+        nv12: &[u8],
+        _: u64,
+        keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let (y, uv) = nv12.split_at(usize::try_from(self.size.0 * self.size.1).unwrap());
+        let u: Vec<_> = uv.iter().copied().step_by(2).collect();
+        let v: Vec<_> = uv.iter().copied().skip(1).step_by(2).collect();
+        self.token += 1;
+        let ask = FrameAsk {
+            token: self.token,
+            budget: usize::MAX,
+            qp: Some(self.qp),
+            keyframe,
+        };
+        let Submitted::Ready(Finished::Frame(frame)) = self
+            .enc
+            .submit(FrameInput::I420 { y, u: &u, v: &v }, ask)
+            .unwrap()
+        else {
+            panic!("同步逐帧测试应有输出")
+        };
+        Ok(Some((frame.data, frame.key)))
+    }
+}
+
+fn open_qp(
+    w: u32,
+    h: u32,
+    fps: u32,
+    bps: u64,
+) -> Result<Box<dyn peerdesk_media::HardwareEncoder>, String> {
+    let mut enc = OpenH264Backend::new();
+    enc.reconfigure(
+        (w.try_into().unwrap(), h.try_into().unwrap()),
+        Rates { bps, fps },
+    )
+    .unwrap();
+    Ok(Box::new(QpBackend {
+        enc,
+        size: (w, h),
+        token: 0,
+        qp: 26,
+    }))
+}
+
+fn chroma_mse(src: &Screen, shown: &Screen) -> f64 {
+    let n = u32::from(src.width()) * u32::from(src.height());
+    src.pixels()
+        .iter()
+        .zip(shown.pixels())
+        .map(|(&a, &b)| {
+            let dy = luma(a) - luma(b);
+            let cb = (f64::from(a & 255) - f64::from(b & 255) - dy) / 1.772;
+            let cr = (f64::from((a >> 16) & 255) - f64::from((b >> 16) & 255) - dy) / 1.402;
+            (cb * cb + cr * cr) / 2.0
+        })
+        .sum::<f64>()
+        / f64::from(n)
+}
+
+#[test]
+fn clear_native_desktop_stays_readable_when_content_resumes() {
+    use peerdesk_e2e::Action;
+    let (moving, last, source) = resume(Action::Scrolling, 1, (1440, 900));
+    // 同一逐帧后端允许的最佳独立关键帧。与更严格的软件 QP12
+    // 基准的差距由下方矩阵记录并交给 office_matrix.py 判定。
+    let reference = replay(&source, &[16]).shown;
+    assert_eq!(moving.len(), 2);
+    assert!(
+        moving.iter().all(|&(qp, db)| qp <= 30 && db >= SHARP_DB),
+        "{moving:?}"
+    );
+    assert!(luma_psnr(&source, &last) >= SHARP_DB);
+    assert!(luma_ssim(&source, &last) >= 0.98);
+    assert!(edge_mse(&source, &last) <= 2.0 * edge_mse(&source, &reference));
+    assert!(chroma_mse(&source, &last) <= 2.0 * chroma_mse(&source, &reference));
+}
+
+#[test]
+#[ignore = "逐帧解码与像素对照，单独运行并留存输出"]
+#[allow(clippy::print_stderr)]
+fn native_resume_pixel_matrix() {
+    use peerdesk_e2e::Action;
+    for size in [(1440, 900), (2240, 1400)] {
+        for seed in [1, 7, 42] {
+            for motion in [
+                Action::Typing,
+                Action::Scrolling,
+                Action::Dragging,
+                Action::Switching,
+                Action::Pointer,
+            ] {
+                let (_, _, source) = resume(motion, seed, size);
+                let reference = replay(&source, &[12]).shown;
+                eprintln!(
+                    "reference action={} seed={seed} width={} height={} edge={:.6} chroma={:.6}",
+                    motion.name(),
+                    size.0,
+                    size.1,
+                    edge_mse(&source, &reference),
+                    chroma_mse(&source, &reference)
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::print_stderr)]
+fn resume(
+    motion: peerdesk_e2e::Action,
+    seed: u64,
+    size: (u16, u16),
+) -> (Vec<(u8, f64)>, Screen, Screen) {
+    use peerdesk_core::{
+        video::{Pace, VideoEncoder},
+        Time,
+    };
+    use peerdesk_e2e::Action;
+    let mut desk = RealisticDesktop::new(size.0, size.1, seed).unwrap();
+    let mut encoder = peerdesk_media::H264Encoder::new(60).with_hardware(open_qp);
+    let mut decoder = H264Decoder::new().unwrap();
+    let mut slice = SliceQp::new();
+    let mut frame = 0;
+    let mut previous = 0.0;
+    let mut resumed = Vec::new();
+    let mut final_picture = None;
+    for i in 0..=80_u64 {
+        let changed = match i {
+            0 => true,
+            1 if motion == Action::Switching => desk.step(Action::Pointer).unwrap(),
+            1 => desk.step(Action::Switching).unwrap(),
+            35 | 36 => desk.step(motion).unwrap(),
+            _ => false,
+        };
+        let (rate_bps, link_bps) = match i {
+            0..=1 => (524_640, 700_000),
+            35 => (8_848_320, 10_219_451),
+            36 => (3_499_200, 18_663_091),
+            _ => (15_473_000, 21_000_000),
+        };
+        if i == 35 {
+            assert!(previous >= SHARP_DB, "尚无清晰参照：{previous}");
+        }
+        encoder.set_pace(Pace {
+            at: Time(i * 33_333),
+            rate_bps,
+            link_bps,
+        });
+        let Some(encoded) = encoder
+            .encode(
+                frame + 1,
+                desk.screen(),
+                changed,
+                usize::try_from(rate_bps / 8 / 60).unwrap(),
+            )
+            .unwrap()
+        else {
+            continue;
+        };
+        frame += 1;
+        let (header, data) = FrameHeader::parse(&encoded.payload).unwrap();
+        let qp = slice.frame(data).qp.unwrap();
+        let shown = decoder
+            .decode_picture(&header, data)
+            .unwrap()
+            .unwrap()
+            .to_screen()
+            .unwrap();
+        let db = luma_psnr(desk.screen(), &shown);
+        if (35..=36).contains(&i) && changed {
+            resumed.push((qp, db));
+        }
+        if i >= 35 {
+            eprintln!("office action={} seed={seed} width={} height={} tick={i} frame={frame} qp={qp} bytes={} db={db:.6} ssim={:.7} edge={:.5} chroma={:.6}",
+                motion.name(), size.0, size.1, data.len(), luma_ssim(desk.screen(), &shown), edge_mse(desk.screen(), &shown),
+                chroma_mse(desk.screen(), &shown));
+        }
+        previous = db;
+        final_picture = Some(shown);
+    }
+    (resumed, final_picture.unwrap(), desk.screen().clone())
+}
+
+#[test]
+#[ignore = "比较逐帧硬编 QP 下限和独立软件参考"]
+#[allow(clippy::print_stderr)]
+fn edge_reference() {
+    use peerdesk_e2e::Action;
+    let mut desk = RealisticDesktop::new(1440, 900, 1).unwrap();
+    for action in [Action::Switching, Action::Scrolling, Action::Scrolling] {
+        desk.step(action).unwrap();
+    }
+    let screen = desk.screen();
+    for seq in [
+        &[12][..],
+        &[16],
+        &[16, 16],
+        &[16, 16, 16, 16],
+        &[30, 16],
+        &[30, 20, 16],
+        &[30, 20, 16, 16, 16],
+    ] {
+        let result = replay(screen, seq);
+        eprintln!(
+            "edge {seq:?} db={} edge={} color={} ssim={} bytes={}",
+            luma_psnr(screen, &result.shown),
+            edge_mse(screen, &result.shown),
+            chroma_mse(screen, &result.shown),
+            luma_ssim(screen, &result.shown),
+            result.wire
+        );
+    }
+}
+
+// 首幅 QP26 的文字细节必须相对于独立 QP12 参考实测。随后恢复滚动，
+// 确保试编接管后能沿同一已提交的参考连续解码。
+#[test]
+#[allow(clippy::print_stderr)]
+fn first_static_refine_restores_detail_and_keeps_a_decodable_reference() {
+    use peerdesk_core::{
+        video::{Pace, VideoEncoder},
+        Time,
+    };
+    const RATE: u64 = 20_000_000;
+    for seed in [1, 2, 3] {
+        let mut desktop = RealisticDesktop::new(1440, 900, seed).unwrap();
+        let mut enc = peerdesk_media::H264Encoder::new(60)
+            .with_hardware(|_, _, _, _| Err("软件像素测试".into()));
+        let mut dec = H264Decoder::new().unwrap();
+        let mut bytes = 0;
+        let mut slice = SliceQp::new();
+        enc.coarse_next(26);
+        for (frame, us) in [(1, 0), (2, 210_000), (3, 270_000)] {
+            if frame == 3 {
+                assert!(desktop.step(peerdesk_e2e::Action::Scrolling).unwrap());
+            }
+            let src = desktop.screen();
+            enc.set_pace(Pace {
+                at: Time(us),
+                rate_bps: RATE,
+                link_bps: RATE,
+            });
+            let result = enc
+                .encode(
+                    frame,
+                    src,
+                    frame != 2,
+                    usize::try_from(RATE / 8 / 60).unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+            let (header, data) = FrameHeader::parse(&result.payload).unwrap();
+            bytes += data.len();
+            let qp = slice.frame(data).qp.unwrap();
+            let picture = dec
+                .decode_picture(&header, data)
+                .unwrap()
+                .unwrap()
+                .to_screen()
+                .unwrap();
+            if frame == 1 {
+                assert!(header.key);
+                assert_eq!(qp, 26);
+            } else if frame == 2 {
+                let reference = replay(src, &[12]).shown;
+                let err = edge_mse(src, &picture);
+                let independent = edge_mse(src, &reference);
+                let db = luma_psnr(src, &picture);
+                let ssim = luma_ssim(src, &picture);
+                eprintln!("detail seed={seed} bytes={bytes} edge={err:.6} ref={independent:.6} db={db:.4} ssim={ssim:.6}");
+                assert!(!header.key && !enc.wants_refine());
+                assert_eq!(qp, 12);
+                assert!(err <= 2.0 * independent && db >= SHARP_DB && ssim >= 0.98);
+                assert!(chroma_mse(src, &picture) <= 2.0 * chroma_mse(src, &reference));
+            } else {
+                assert!(luma_psnr(src, &picture) >= SHARP_DB);
+            }
+        }
+    }
+}

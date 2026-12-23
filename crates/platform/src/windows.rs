@@ -910,6 +910,7 @@ struct WinInput {
     keys: HashSet<WinKey>,
     buttons: HashSet<u8>,
     batch: Vec<INPUT>,
+    short_injections: u64,
 }
 
 pub(crate) fn open_input(display: usize) -> Result<Box<dyn InputSink>, PlatformError> {
@@ -921,6 +922,7 @@ pub(crate) fn open_input(display: usize) -> Result<Box<dyn InputSink>, PlatformE
         keys: HashSet::new(),
         buttons: HashSet::new(),
         batch: Vec::new(),
+        short_injections: 0,
     }))
 }
 
@@ -970,7 +972,18 @@ impl WinInput {
         let size = i32::try_from(size_of::<INPUT>()).unwrap_or(0);
         // SAFETY: `batch` 里是完整构造的 INPUT 结构，`size` 是它的大小。
         // 返回值是成功注入的个数；被 UIPI 拦下（目标窗口权限更高）时没有办法补救，只能丢弃。
-        let _ = unsafe { SendInput(&self.batch, size) };
+        let accepted = unsafe { SendInput(&self.batch, size) };
+        if usize::try_from(accepted).ok() != Some(self.batch.len()) {
+            // 部分成功时不能重放整个批次。只记计数并限制日志量，便于区分系统拒绝与画面迟到。
+            self.short_injections = self.short_injections.saturating_add(1);
+            if self.short_injections.is_power_of_two() {
+                log::warn!(
+                    "系统未完整接收输入 requested={} accepted={accepted} incomplete_batches={}",
+                    self.batch.len(),
+                    self.short_injections
+                );
+            }
+        }
         self.batch.clear();
     }
 }

@@ -22,11 +22,20 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
@@ -75,40 +84,50 @@ internal fun MobileToolsScreen(
     fun close() { if (model.transfer != null || model.toSave != null) confirm = true else onClose() }
     BackHandler { if (!terminal && model.canGoBack) model.back() else close() }
     if (confirm) {
-        AlertDialog(onDismissRequest = { confirm = false }, title = { Text(stringResource(R.string.mt_stop_title)) },
+        AlertDialog(onDismissRequest = { confirm = false }, shape = RoundedCornerShape(16.dp),
+            containerColor = MaterialTheme.colorScheme.surface, title = { Text(stringResource(R.string.mt_stop_title)) },
             text = { Text(stringResource(R.string.mt_stop_body)) },
-            confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.mt_stop)) } },
+            confirmButton = {
+                TextButton(onClick = onClose, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    Text(stringResource(R.string.mt_stop))
+                }
+            },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.mt_continue)) } })
     }
-    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxSize().background(colors.surface).safeDrawingPadding().imePadding()) {
+        val label = when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait }
+        val color = when {
+            model.ended -> colors.error
+            model.ready -> colors.connected
+            else -> colors.tertiary
+        }
+        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 6.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { close() }) {
+            IconButton(onClick = { close() }, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.mt_close))
             }
-            Column(Modifier.weight(1f)) {
+            val large = LocalDensity.current.fontScale > 1.3f
+            Column(Modifier.weight(1f).padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(stringResource(if (terminal) R.string.mt_terminal else R.string.mt_files),
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(code.chunked(3).joinToString(" "), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontFamily = FontFamily.Monospace)
+                    Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
+                    fontWeight = FontWeight.SemiBold)
+                Text(formatCode(code), style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace)
+                if (large) ConnectionLabel(stringResource(label), color)
             }
-            val label = when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait }
-            val color = if (model.ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-            Surface(shape = RoundedCornerShape(50), color = color.copy(alpha = .1f)) {
-                Text(stringResource(label), Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    style = MaterialTheme.typography.labelMedium, color = color)
-            }
+            if (!large) ConnectionLabel(stringResource(label), color)
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .6f))
+        HorizontalDivider(color = colors.outlineVariant)
         if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         model.notice?.let {
-            val colors = MaterialTheme.colorScheme
             Surface(color = if (it.error) colors.errorContainer else colors.primaryContainer,
-                shape = RoundedCornerShape(12.dp), modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                shape = ControlShape, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(it.text, Modifier.weight(1f).padding(vertical = 10.dp), style = MaterialTheme.typography.bodyMedium)
-                    IconButton(onClick = { if (model.ended) close() else model.dismiss() }) {
-                        Icon(Icons.Default.Close, stringResource(R.string.mt_close))
+                    Text(it.text, Modifier.weight(1f).heightIn(max = 88.dp).verticalScroll(rememberScrollState()).padding(vertical = 10.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+                    IconButton(onClick = { if (model.ended) close() else model.dismiss() }, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Default.Close, stringResource(if (model.ended) R.string.mt_close else R.string.mt_dismiss))
                     }
                 }
             }
@@ -129,108 +148,145 @@ private fun ColumnScope.FilePanel(model: MobileToolModel) {
             export.launch(staged.name)
         }
     }
-    Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (model.path.isNotEmpty()) IconButton(onClick = model::back, enabled = model.canGoBack) {
+    val colors = MaterialTheme.colorScheme
+    val path = model.path
+    val leaf = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+    Row(Modifier.fillMaxWidth().background(colors.background).padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (path.isNotEmpty()) IconButton(onClick = model::back, enabled = model.canGoBack, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Default.KeyboardArrowUp, stringResource(R.string.mt_up))
-        } else Spacer(Modifier.width(10.dp))
-        val path = model.path
-        val leaf = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+        } else Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(leaf.ifEmpty { path.ifBlank { stringResource(R.string.mt_locations) } }, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
-            if (leaf.isNotEmpty() && path != leaf) {
-                Text(path, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                overflow = TextOverflow.MiddleEllipsis, fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleMedium)
+            if (leaf.isNotEmpty() && path.trim('/', '\\') != leaf) {
+                Text(path, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
         }
-        IconButton(onClick = model::refresh, enabled = model.idle) {
+        IconButton(onClick = model::refresh, enabled = model.idle, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Default.Refresh, stringResource(R.string.mt_refresh))
         }
     }
     val size = { bytes: Long -> Formatter.formatShortFileSize(context, bytes) }
-    val dates = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
-    key(model.path) {
-        LazyColumn(Modifier.weight(1f).padding(horizontal = 12.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
-            if (model.path.isBlank()) {
-                if (model.places.isEmpty() && model.idle && model.notice == null) item {
-                    Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(stringResource(R.string.mt_no_locations), style = MaterialTheme.typography.bodyMedium)
-                        TextButton(onClick = model::refresh) { Text(stringResource(R.string.mt_refresh)) }
-                    }
+    val locale = LocalConfiguration.current.locales[0]
+    val dates = remember(locale) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale) }
+    val idle = model.idle
+    key(path) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 4.dp)) {
+            if (path.isBlank()) {
+                if (model.places.isEmpty() && idle && model.notice == null) item {
+                    FileEmpty(R.string.mt_no_locations, retry = model::refresh)
                 }
                 items(model.places) { place ->
-                    FileRow(R.drawable.ic_folder_outline, place.label, place.path, true, model.idle) { model.select(place.path) }
+                    FileRow(place.label, place.path, true, idle) { model.select(place.path) }
+                }
+                if (model.places.isNotEmpty()) item {
+                    Text(stringResource(R.string.mt_location_hint), Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 }
             } else {
-                if (model.entries.isEmpty() && model.idle) item {
-                    Text(stringResource(R.string.mt_empty), Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                if (model.entries.isEmpty() && idle) item { FileEmpty(R.string.mt_empty) }
                 items(model.entries) { entry ->
-                    val subtitle = buildList {
-                        if (!entry.folder) add(size(entry.size))
-                        if (entry.modified in 1..253402300799L) add(dates.format(Date(entry.modified * 1000)))
-                    }.joinToString(" · ")
-                    FileRow(if (entry.folder) R.drawable.ic_folder_outline else R.drawable.ic_tool_document,
-                        entry.name, subtitle, entry.folder, model.idle) { model.pick(entry) }
+                    val subtitle = remember(entry, dates) {
+                        buildList {
+                            if (!entry.folder) add(size(entry.size))
+                            if (entry.modified in 1..253402300799L) add(dates.format(Date(entry.modified * 1000)))
+                        }.joinToString("   ")
+                    }
+                    FileRow(entry.name, subtitle, entry.folder, idle) { model.pick(entry) }
                 }
                 if (model.truncated) item { Text(stringResource(R.string.mt_truncated), Modifier.padding(16.dp)) }
             }
         }
     }
-    Surface(tonalElevation = 2.dp) {
-        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+    if (path.isNotEmpty() || model.transfer != null || staged != null) {
+        HorizontalDivider(color = colors.outlineVariant)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
             val task = model.transfer
             when {
                 task != null -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(task.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        TextButton(onClick = model::cancel) { Text(stringResource(R.string.mt_cancel)) }
+                        Text(task.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                            style = MaterialTheme.typography.titleSmall)
+                        TextButton(onClick = model::cancel,
+                            colors = ButtonDefaults.textButtonColors(contentColor = colors.error)) {
+                            Text(stringResource(R.string.mt_cancel))
+                        }
                     }
                     if (task.total > 0) {
-                        LinearProgressIndicator(progress = { (task.done.toFloat() / task.total).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth())
-                        Text("${size(task.done)} / ${size(task.total)}", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelMedium)
+                        val fraction = (task.done.toDouble() / task.total).coerceIn(0.0, 1.0)
+                        LinearProgressIndicator(progress = { fraction.toFloat() },
+                            modifier = Modifier.fillMaxWidth().height(6.dp), trackColor = colors.surfaceVariant,
+                            gapSize = 0.dp, drawStopIndicator = {})
+                        val percent = remember(locale) {
+                            java.text.NumberFormat.getPercentInstance(locale).apply { roundingMode = java.math.RoundingMode.DOWN }
+                        }
+                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("${size(task.done)} / ${size(task.total)}", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                            Text(percent.format(fraction),
+                                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        }
                     } else LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 staged != null -> {
-                    Text(staged.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    Text(staged.name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleSmall)
+                    FlowRow(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = model::discard) { Text(stringResource(R.string.mt_discard)) }
-                        Button(onClick = { export.launch(staged.name) }) { Text(stringResource(R.string.mt_save)) }
+                        Button(onClick = { export.launch(staged.name) }, shape = ControlShape, colors = actionColors()) {
+                            Text(stringResource(R.string.mt_save))
+                        }
                     }
                 }
                 model.path.isNotEmpty() -> Button(
                     onClick = { picker.launch(arrayOf("*/*")) }, enabled = model.idle,
-                    shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    colors = actionColors(), shape = ControlShape, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                 ) {
                     Icon(painterResource(R.drawable.ic_tool_upload), null)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.mt_upload))
                 }
-                else -> Text(stringResource(R.string.mt_location_hint), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else -> Unit
             }
         }
     }
 }
 
 @Composable
-private fun FileRow(icon: Int, name: String, sub: String, folder: Boolean, enabled: Boolean, choose: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = choose).padding(horizontal = 6.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        val colors = MaterialTheme.colorScheme
-        Surface(shape = RoundedCornerShape(10.dp), color = if (folder) colors.primaryContainer else colors.surfaceVariant) {
-            Icon(painterResource(icon), null, Modifier.padding(10.dp).size(22.dp), tint = if (folder) colors.primary else colors.onSurfaceVariant)
+private fun FileEmpty(message: Int, retry: (() -> Unit)? = null) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 48.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Icon(painterResource(R.drawable.ic_folder_outline), null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
+        Text(stringResource(message), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+        if (retry != null) FilledTonalButton(onClick = retry, shape = ControlShape) {
+            Text(stringResource(R.string.mt_refresh))
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium)
-            if (sub.isNotBlank()) Text(sub, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-        }
-        if (folder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant)
-        else Icon(painterResource(R.drawable.ic_tool_download), stringResource(R.string.mt_download), tint = colors.primary)
     }
+}
+
+@Composable
+private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean, choose: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val download = stringResource(R.string.mt_download)
+    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button,
+        onClickLabel = if (folder) null else download, onClick = choose)
+        .heightIn(min = 66.dp).padding(horizontal = 20.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(if (folder) R.drawable.ic_folder_outline else R.drawable.ic_tool_document), null,
+            Modifier.size(28.dp), tint = if (folder) colors.primary else colors.onSurfaceVariant)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium)
+            if (sub.isNotBlank()) Text(sub, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        }
+        val action = Modifier.size(22.dp).alpha(if (enabled) 1f else .48f)
+        if (folder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, action, tint = colors.onSurfaceVariant)
+        else Icon(painterResource(R.drawable.ic_tool_download), download, action, tint = colors.primary)
+    }
+    HorizontalDivider(Modifier.padding(start = 62.dp, end = 20.dp), color = colors.outlineVariant)
 }
 
 private val terminalKeys = listOf("Ctrl+C" to "\u0003", "Tab" to "\t", "Esc" to "\u001b",
@@ -241,11 +297,12 @@ private val terminalKeys = listOf("Ctrl+C" to "\u0003", "Tab" to "\t", "Esc" to 
 private fun ColumnScope.TerminalPanel(model: MobileToolModel) {
     var command by remember { mutableStateOf("") }
     var hidden by remember { mutableStateOf(false) }
-    val page = model.page
+    val colors = MaterialTheme.colorScheme
     fun submit() {
         if (model.send("input", command + "\r")) command = ""
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).background(Color(0xFF101827)).padding(12.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).background(Color(0xFF0D1726)).padding(16.dp)) {
+        val page = model.page
         val scale = LocalDensity.current.fontScale
         val glyph = 8.45f * scale
         val line = 20f * scale
@@ -256,17 +313,25 @@ private fun ColumnScope.TerminalPanel(model: MobileToolModel) {
         }
         SelectionContainer {
             Text(page.text, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp,
-                color = Color(0xFFDDEAFE), softWrap = false, letterSpacing = 0.sp)
+                color = Color(0xFFEDF3FC), softWrap = false, letterSpacing = 0.sp)
         }
         if (page.cursor && model.ready && page.col in 0 until cols && page.row in 0 until rows) {
             Box(Modifier.offset((page.col * glyph).dp, ((page.row + 1) * line - 3).dp)
-                .size(glyph.dp, 2.dp).background(Color(0xFF6AE3BF)))
+                .size(glyph.dp, 2.dp).background(Color(0xFF6DE0B4)))
         }
     }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         terminalKeys.forEach { (label, key) ->
-            OutlinedButton(onClick = {
+            val description = when (label) {
+                "↑" -> stringResource(R.string.session_key_up)
+                "↓" -> stringResource(R.string.session_key_down)
+                "←" -> stringResource(R.string.session_key_left)
+                "→" -> stringResource(R.string.session_key_right)
+                "⌫" -> stringResource(R.string.mt_backspace)
+                else -> null
+            }
+            Button(onClick = {
                 // A local draft belongs to the editor. Interrupt and cursor keys must never
                 // transmit it. Tab completion is the only shortcut that needs a visible prefix.
                 when {
@@ -276,22 +341,37 @@ private fun ColumnScope.TerminalPanel(model: MobileToolModel) {
                     key == "\u0003" -> { if (model.send("input", key)) command = "" }
                     else -> model.send("input", key)
                 }
-            }, enabled = model.ready, contentPadding = PaddingValues(horizontal = 10.dp),
-                shape = RoundedCornerShape(8.dp), modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) { Text(label) }
+            }, enabled = model.ready, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 4.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceVariant, contentColor = colors.onSurface),
+                shape = RoundedCornerShape(8.dp), modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                if (description != null) {
+                    Text(label, Modifier.clearAndSetSemantics { contentDescription = description },
+                        style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                } else {
+                    Text(label, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, maxLines = 1)
+                }
+            }
         }
     }
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(value = command, onValueChange = { command = it }, enabled = model.ready,
-            modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(12.dp),
-            placeholder = { Text(stringResource(R.string.mt_input)) },
+            modifier = Modifier.weight(1f), singleLine = true, shape = ControlShape,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
+            colors = OutlinedTextFieldDefaults.colors(focusedContainerColor = colors.background,
+                unfocusedContainerColor = colors.background, unfocusedBorderColor = colors.outline),
+            placeholder = { Text(stringResource(if (hidden) R.string.mt_hidden else R.string.mt_input), maxLines = 1, overflow = TextOverflow.Ellipsis) },
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if (hidden) KeyboardType.Password else KeyboardType.Text,
                 imeAction = ImeAction.Send), keyboardActions = KeyboardActions(onSend = { submit() }),
             visualTransformation = if (hidden) PasswordVisualTransformation() else VisualTransformation.None,
-            trailingIcon = { IconButton(onClick = { hidden = !hidden }) {
+            trailingIcon = { IconButton(onClick = { hidden = !hidden }, modifier = Modifier.size(48.dp)) {
                 Icon(painterResource(if (hidden) R.drawable.ic_eye else R.drawable.ic_eye_off),
-                    stringResource(if (hidden) R.string.mt_unhide else R.string.mt_hide))
+                    stringResource(if (hidden) R.string.mt_unhide else R.string.mt_hide),
+                    tint = feedbackColor(if (hidden) colors.primary else colors.onSurfaceVariant))
             } })
-        FilledIconButton(onClick = { submit() }, enabled = model.ready) {
+        Spacer(Modifier.width(8.dp))
+        FilledIconButton(onClick = { submit() }, enabled = model.ready, modifier = Modifier.size(56.dp),
+            colors = IconButtonDefaults.filledIconButtonColors(containerColor = PeerBlue, contentColor = Color.White),
+            shape = ControlShape) {
             Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.mt_send))
         }
     }

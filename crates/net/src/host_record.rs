@@ -293,6 +293,7 @@ mod tests {
             protection: (0, 0),
             service: None,
             burst_limit: None,
+            retry_refine: false,
             lost: Vec::new(),
             feedback: None,
             scale_permille: 750,

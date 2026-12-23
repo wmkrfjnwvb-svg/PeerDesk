@@ -21,6 +21,7 @@ pub mod annexb;
 pub mod audio;
 pub mod backend;
 pub mod checkup;
+pub mod clarity;
 mod color;
 pub mod content;
 pub mod converge;
@@ -1294,6 +1295,7 @@ pub struct H264Encoder {
     frame_id: u32,
     /// 现在算不算宽带（[`WIDE_BPS`] 开、低于 [`WIDE_OFF_BPS`] 才关）。
     wide: bool,
+    hw_clarity: clarity::HardwareClarity,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
     coarse_qp: Option<u8>,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
@@ -1305,6 +1307,9 @@ pub struct H264Encoder {
     service: Option<peerdesk_core::media::ServiceBudget>,
     refine_cost: refine::History,
     deferred: bool,
+    /// 原尺寸静止细化停在单步上限时，再试所需的最低链路估计。
+    refine_rate: Option<u64>,
+    retry_refine: bool,
     burst_limit: Option<usize>,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
@@ -1410,6 +1415,7 @@ impl H264Encoder {
             qp: qp::QpControl::default(),
             frame_id: 0,
             wide: false,
+            hw_clarity: clarity::HardwareClarity::default(),
             coarse_qp: None,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
@@ -1417,6 +1423,8 @@ impl H264Encoder {
             service: None,
             refine_cost: refine::History::default(),
             deferred: false,
+            refine_rate: None,
+            retry_refine: false,
             burst_limit: None,
             rate_bps: None,
             link_bps: None,
@@ -1621,6 +1629,7 @@ impl H264Encoder {
         let bps = self.hw_bps(bps, w, h);
         let reopen = self.hw.as_ref().is_none_or(|e| e.size() != size);
         if reopen {
+            self.hw_clarity = clarity::HardwareClarity::default();
             self.hw = None;
             self.hw_sent.clear();
             self.hw_sent_qp.clear();
@@ -1770,6 +1779,17 @@ impl H264Encoder {
         let pixels = u64::try_from(w.saturating_mul(h)).unwrap_or(u64::MAX);
         let target = u64::try_from(self.last_budget).unwrap_or(u64::MAX);
         let key_allowed = self.burst_bytes(kind, target, self.encode_bps(self.last_budget));
+        let (target, key_allowed, _) = if self.hw_sent_qp.is_empty() {
+            self.qp.startup_budget(
+                kind,
+                pixels,
+                target,
+                key_allowed,
+                self.service.map(|s| s.startup()).unwrap_or_default(),
+            )
+        } else {
+            (target, key_allowed, false)
+        };
         // 原尺寸显卡首图没有前帧可参考。常规 100 ms 额度连 QP 51 的
         // 预计大小都装不下时，只为首次关键帧放宽估算，最多多给四级 QP。
         // 不借用硬编码率下限，不改变发送节奏或覆盖显式限额。
@@ -1786,12 +1806,44 @@ impl H264Encoder {
         } else {
             key_allowed
         };
-        let cap = self.wide_cap(bps);
+        // 硬编打开时的最小码率不证明链路有余量。只用发送端实际给的额度。
+        let protect = self.hw_clarity.protect(
+            kind,
+            self.frame_at,
+            self.rate_bps.unwrap_or(0),
+            self.link_bps.unwrap_or(0),
+            self.scale_permille == peerdesk_core::scale::FULL_PERMILLE
+                && !self.rate_stale
+                && self.burst_limit.is_none(),
+        );
+        let cap = if protect {
+            // 异步编码器还有未出结果的任务时，不重复借用同一次静止的额度。
+            Some(if self.hw_sent_qp.is_empty() {
+                self.qp.resume_cap(pixels, self.rate_bps.unwrap_or(0))
+            } else {
+                qp::WIDE_MAX_QP
+            })
+        } else {
+            cap
+        };
         self.qp.set_limits(cap, self.refine_step());
         let qp = self
             .qp
             .next(kind, target, key_allowed, pixels, None, None)
             .max(floor);
+        // 静止或光标小帧后的带宽可能已变。原尺寸硬编既看不到变化面积，
+        // 也不能像软编那样重编。避免把上一帧的高精度直接用于整屏新内容。
+        let qp = if kind == qp::Kind::Change
+            && self.rate_stale
+            && self.big_frame_us > 0
+            && self.scale_permille == peerdesk_core::scale::FULL_PERMILLE
+            && self.rate_bps.is_some_and(|rate| rate >= WIDE_BPS)
+            && self.link_bps.is_some_and(|link| link >= WIDE_BPS)
+        {
+            self.qp.stale_change_qp(qp, pixels, key_allowed)
+        } else {
+            qp
+        };
         if kind == qp::Kind::Refine && self.qp.top().is_some_and(|now| qp >= now) {
             self.refine_left = 0;
             return None;
@@ -1927,6 +1979,17 @@ impl H264Encoder {
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
         self.deferred = false;
+        let single_step = std::mem::take(&mut self.retry_refine)
+            && !changed
+            && !self.force_key
+            && self.resize_reason.is_none()
+            && !self.rate_stale
+            && self.burst_limit.is_none()
+            && self
+                .refine_rate
+                .is_some_and(|needed| self.link_bps.is_some_and(|rate| rate >= needed));
+        self.refine_rate = None;
+        // 重试不增加待补帧数。暂缓、无输出或异常也不能重新排一轮。
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
         self.last_budget = budget;
@@ -1962,7 +2025,7 @@ impl H264Encoder {
                     Hw::Frame(..) | Hw::Pending | Hw::Skipped | Hw::Off => None,
                 });
             }
-            if self.refine_left == 0 || !self.stopped() {
+            if (self.refine_left == 0 && !single_step) || !self.stopped() {
                 if self.hw.is_none() {
                     let outcome = if self.refine_left == 0 {
                         "inactive"
@@ -2116,7 +2179,14 @@ impl H264Encoder {
         };
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         let target = u64::try_from(budget).unwrap_or(u64::MAX);
-        let key_allowed = self.burst_bytes(kind, target, self.bps);
+        let usual = self.burst_bytes(kind, target, self.bps);
+        let (target, key_allowed, direct) = self.qp.startup_budget(
+            kind,
+            pixels,
+            target,
+            usual,
+            self.service.map(|s| s.startup()).unwrap_or_default(),
+        );
         let limit = if self
             .burst_limit
             .is_some_and(|bytes| u64::try_from(bytes) == Ok(key_allowed))
@@ -2183,6 +2253,16 @@ impl H264Encoder {
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
         if kind == qp::Kind::Refine && !fresh && self.qp.top().is_some_and(|now| qp >= now) {
             self.refine_left = 0;
+            if !single_step
+                && self.scale_permille == peerdesk_core::scale::FULL_PERMILLE
+                && self.big_frame_us != 0
+                && self.link_bps.is_some()
+            {
+                self.refine_rate = choice
+                    .step
+                    .and_then(qp::Step::near_miss)
+                    .map(|bytes| bytes.saturating_mul(8_000_000).div_ceil(REFINE_STEP_US));
+            }
             encode_log::record(
                 self.frame_id,
                 self.frame_at,
@@ -2192,7 +2272,7 @@ impl H264Encoder {
         }
         let quote = refine::Quote(self.refine_estimate(choice, target));
         if quote.0.is_some_and(|q| self.defer_refine(q)) {
-            self.deferred = true;
+            self.deferred = !single_step;
             encode_log::record(
                 self.frame_id,
                 self.frame_at,
@@ -2200,18 +2280,39 @@ impl H264Encoder {
             );
             return Ok(None);
         }
+        // 已核实能一次送清的原尺寸关键帧按选定的 QP 初始化，其余仍省掉额外的初始化。
         // 后端新开之后第一帧只能按它的默认 QP 编、要别的就得多编一次初始化时（见 BackendTraits::first_frame_qp，
         // openh264 就是这样）：只有要明显更粗（窄带宽上的大帧规则）才值得多编这一次；要更细或差不多时就按默认的编，
         // 之后补清晰补上（局域网上省掉一次编码：会话开头本来就忙）。
         let default_qp = self.soft.info().traits.first_frame_qp;
         let qp = match default_qp {
-            Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
+            Some(default) if fresh && !direct && qp < default.saturating_add(PRIME_ABOVE) => {
+                default
+            }
             Some(_) | None => qp,
         };
+        let detail = if kind == qp::Kind::Refine
+            && !single_step
+            && source.is_none()
+            && !self.rate_stale
+            && self.burst_limit.is_none()
+            && self.scale_permille == peerdesk_core::scale::FULL_PERMILLE
+            && self.qp.top() == Some(qp::DEFAULT_LAYER_QP)
+            && self.service.is_none_or(|s| s.idle())
+        {
+            self.try_static_detail(budget)
+        } else {
+            None
+        };
+        let refined = detail.is_some();
+        let qp = if refined { qp::MIN_QP } else { qp };
         let asked = qp;
         let prime = fresh && default_qp.is_some_and(|q| q != asked);
-        let first = self
-            .submit_soft(source, budget, qp, self.force_key || fresh)
+        let first = detail
+            .map_or_else(
+                || self.submit_soft(source, budget, qp, self.force_key || fresh),
+                Ok,
+            )
             .inspect_err(|_| {
                 encode_log::record(
                     self.frame_id,
@@ -2268,7 +2369,12 @@ impl H264Encoder {
             (qp::Kind::Change, None) => qp::Coded::Unknown,
         };
         let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        self.refine_cost.observe(kind, choice, target, actual, area);
+        if refined {
+            // 整幅补足的开销不能归给原计划中的单步。
+            self.refine_cost = refine::History::default();
+        } else {
+            self.refine_cost.observe(kind, choice, target, actual, area);
+        }
         self.qp
             .commit_frame(kind, actual, qp, pixels, coded, qp_budget);
         let converged = self.qp.converged();
@@ -2283,19 +2389,16 @@ impl H264Encoder {
             "ineligible"
         };
         encode_log::record(self.frame_id, self.frame_at, format_args!(
-            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}{quote} area_points={} area_detail={}",
+            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged} detail={refined}{quote} area_points={} area_detail={}",
             first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
             encode_log::Value(retry_us), data.len(),
             encode_log::Value(area.map(|a| a.by_points)), encode_log::Value(area.map(|a| a.by_detail))
         ));
-        Ok(Some(self.finish(
-            &data,
-            key,
-            size,
-            changed,
-            fresh,
-            Some(qp),
-        )))
+        let frame = self.finish(&data, key, size, changed, fresh, Some(qp));
+        if single_step && kind == qp::Kind::Refine && !key {
+            self.refine_left = 0;
+        }
+        Ok(Some(frame))
     }
 
     /// 画面没变时取硬件攒着的帧；停了一阵还取不到，让编码器交出来。
@@ -2406,6 +2509,8 @@ impl H264Encoder {
         pixels: u64,
         got: Option<u8>,
     ) {
+        // 异步编码时，此处才知道实际输出的片 QP，不能拿本次请求代替。
+        self.hw_clarity.observe(kind, got);
         // 硬件路径不抽样：不知道编了哪些地方，按整幅画面估计
         self.qp.on_frame(
             kind,
@@ -2540,6 +2645,33 @@ impl H264Encoder {
         self.link_bps
             .filter(|_| self.big_frame_us != 0)
             .map(|bps| bps.saturating_mul(REFINE_STEP_US) / 8_000_000)
+    }
+
+    /// 原尺寸首次静止。试编时间随本次编码一并计入，回退时也不扣掉。
+    fn try_static_detail(&mut self, budget: usize) -> Option<backend::EncodedOut> {
+        let limit = self.refine_step()?;
+        let service = self.service;
+        let fits = |n: usize| match service {
+            Some(s) => s
+                .wire_bytes(n)
+                .is_some_and(|wire| wire <= s.available(REFINE_STEP_US)),
+            None => u64::try_from(n).is_ok_and(|bytes| bytes <= limit),
+        };
+        let token = self.soft_token.wrapping_add(1);
+        let ask = FrameAsk {
+            token,
+            budget,
+            qp: Some(qp::MIN_QP),
+            keyframe: false,
+        };
+        let input = FrameInput::I420 {
+            y: &self.planes.0,
+            u: &self.planes.1,
+            v: &self.planes.2,
+        };
+        let result = self.soft.try_static_detail(input, ask, &fits)?;
+        self.soft_token = token;
+        Some(result)
     }
 
     /// 把这一帧交给软件后端，按 `qp` 编；`keyframe` 要关键帧。`described` 为 `None` 时交 `planes` 里转好的平面，
@@ -2688,7 +2820,9 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn refine_status(&self) -> peerdesk_core::video::RefineStatus {
-        if self.deferred {
+        if let Some(needed) = self.refine_rate {
+            peerdesk_core::video::RefineStatus::WaitingForRate(needed)
+        } else if self.deferred {
             peerdesk_core::video::RefineStatus::Deferred
         } else {
             self.wants_refine().into()
@@ -2722,6 +2856,10 @@ impl VideoEncoder for H264Encoder {
             self.resize_reason = Some("控制端窗口大小变了");
         }
         self.view = view;
+    }
+
+    fn set_refine_retry(&mut self, retry: bool) {
+        self.retry_refine = retry;
     }
 
     fn set_burst_limit(&mut self, bytes: Option<usize>) {
@@ -4198,6 +4336,47 @@ mod tests {
                 "码率原样交给编码器：{bps:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_stale_wide_estimate_cannot_fund_an_unknown_full_screen_change_at_qp16() {
+        let plan = |stale, rate, link, scale, budget, last_qp| {
+            script(|s| {
+                *s = Script {
+                    floor: Some(16),
+                    honest: true,
+                    ..Script::default()
+                };
+            });
+            let mut enc = H264Encoder::new(30);
+            enc.hw = Some(scripted(2240, 1400, 30, rate).unwrap());
+            enc.set_pace(Pace {
+                at: Time(9_999_900),
+                rate_bps: rate,
+                link_bps: link,
+            });
+            enc.set_scale(scale);
+            enc.set_rate_stale(stale);
+            enc.last_budget = budget;
+            enc.qp.on_frame(
+                qp::Kind::Refine,
+                82_578,
+                last_qp,
+                2240 * 1400,
+                qp::Coded::Unknown,
+            );
+            let (_, request) = enc.hw_plan(true, false, rate, 2240, 1400).unwrap();
+            request.unwrap().1
+        };
+        let rate = 11_650_560;
+        let link = 14_563_589;
+        assert_eq!(plan(true, rate, link, 1000, 60_734, 16), 22);
+        assert_eq!(plan(true, rate, link, 1000, 60_734, 28), 28);
+        assert_eq!(plan(false, rate, link, 1000, 60_734, 16), 16);
+        assert_eq!(plan(true, 3_500_000, link, 1000, 60_734, 16), 16);
+        assert_eq!(plan(true, rate, 4_000_000, 1000, 60_734, 16), 16);
+        assert_eq!(plan(true, rate, link, 500, 60_734, 16), 16);
+        assert_eq!(plan(true, rate, link, 1000, 1_000_000, 16), 16);
     }
 
     #[test]

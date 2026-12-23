@@ -1,105 +1,85 @@
-//! 首页本机凭据底图与传输页插图。仅绘制，不接收输入。
-use super::theme::{lerp, radius, Palette};
-use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
+//! 首页的双栏工作区、列表反馈和传输方向示意。只绘制，不接收输入。
+use super::theme::{self, lerp, radius, size, space, Palette};
+use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 
-/// 只用于本机卡片。状态标签沿用全局信号色，开关用白色轨道和深色滑块。
-pub(super) fn host_palette(base: &Palette) -> Palette {
-    let mut p = *base;
-    p.ink = Color32::WHITE;
-    p.muted = Color32::from_rgb(219, 235, 255);
-    p.line = Color32::from_white_alpha(54);
-    p.hover = Color32::from_rgb(32, 83, 166);
-    p.track = Color32::from_rgb(12, 48, 115);
-    p.ring = Color32::WHITE;
-    p.surface = Color32::WHITE;
-    p.line_strong = Color32::from_rgb(98, 132, 189);
-    p.accent.text = Color32::WHITE;
-    p.accent.solid = Color32::WHITE;
-    p.on_accent = Color32::from_rgb(20, 84, 193);
-    p
+/// 只给本机信息铺一层底色。连接目标的表单保留普通输入框的背景和焦点颜色。
+pub(super) fn host_fill(p: &Palette) -> Color32 {
+    lerp(p.surface, p.accent.soft, 0.65)
 }
 
-// 右侧三道弧形的光带。整张底图只在首次显示或切换配色时生成，不开动画定时器。
-fn wallpaper(dark: bool) -> egui::ColorImage {
-    const W: u16 = 384;
-    const H: u16 = 256;
-    let (deep, blue, light) = if dark {
-        (
-            Color32::from_rgb(11, 29, 62),
-            Color32::from_rgb(22, 57, 115),
-            Color32::from_rgb(24, 78, 162),
-        )
-    } else {
-        (
-            Color32::from_rgb(15, 44, 104),
-            Color32::from_rgb(18, 74, 181),
-            Color32::from_rgb(13, 91, 206),
-        )
+/// 两栏只画一个边框。按当帧测量出的总高度绘制，错误提示出现或消失时没有一帧高差。
+pub(super) fn workspace(rect: Rect, split: f32, p: &Palette) -> Shape {
+    let mut left = rect;
+    left.set_width(split);
+    let corners = egui::CornerRadius {
+        ne: 0,
+        se: 0,
+        ..radius::PANEL.into()
     };
-    let mut pixels = Vec::with_capacity(usize::from(W) * usize::from(H));
-    for row in 0..H {
-        let y = f32::from(row) / f32::from(H - 1);
-        for col in 0..W {
-            let x = f32::from(col) / f32::from(W - 1);
-            let base = lerp(deep, blue, (1. - y) * 0.48 + x * 0.52);
-            let mut glow = x * x * 0.3;
-            for (center, slope, strength) in
-                [(0.92, 0.72, 0.70), (1.07, 0.77, 0.60), (1.22, 0.8, 0.78)]
-            {
-                let d = y - center + slope * x.powi(3);
-                let edge = (0.5 + d * 150.).clamp(0., 1.);
-                glow += strength * x * edge * (1. - d * 5.).max(0.);
-            }
-            pixels.push(lerp(base, light, glow));
-        }
+    Shape::Vec(vec![
+        Shape::rect_filled(rect, radius::PANEL, p.surface),
+        Shape::rect_filled(left, corners, host_fill(p)),
+        Shape::line_segment(
+            [left.right_top(), left.right_bottom()],
+            Stroke::new(size::LINE, p.line),
+        ),
+        Shape::rect_stroke(
+            rect,
+            radius::PANEL,
+            Stroke::new(size::LINE, p.line),
+            StrokeKind::Inside,
+        ),
+    ])
+}
+
+/// 悬停只调整背景，不改动设备行高度、图标位置和右键菜单热区。
+pub(super) fn row_feedback(ui: &egui::Ui, p: &Palette, response: &egui::Response, hot: bool) {
+    let active = theme::transition(ui, response.id.with("row-hover"), hot);
+    let rect = response.rect.shrink2(vec2(space::S2, size::LINE));
+    if active > 0. {
+        let fill = if response.is_pointer_button_down_on() {
+            p.accent.soft
+        } else {
+            p.row_hover
+        };
+        ui.painter()
+            .rect_filled(rect, radius::CONTROL, lerp(p.surface, fill, active));
     }
-    egui::ColorImage::new([W.into(), H.into()], pixels)
-}
-
-fn host_texture(ctx: &egui::Context, dark: bool) -> egui::TextureId {
-    let key = egui::Id::new(("host-wallpaper", dark));
-    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
-        return texture.id();
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            radius::CONTROL,
+            Stroke::new(size::LINE_STRONG, p.ring),
+            StrokeKind::Inside,
+        );
     }
-    let texture = ctx.load_texture(
-        "host-wallpaper",
-        wallpaper(dark),
-        egui::TextureOptions::LINEAR,
-    );
-    let id = texture.id();
-    ctx.data_mut(|d| d.insert_temp(key, texture));
-    id
 }
 
-pub(super) fn backdrop(ctx: &egui::Context, rect: Rect, dark: bool) -> Shape {
-    let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.));
-    Shape::Rect(
-        egui::epaint::RectShape::filled(rect, radius::PANEL, Color32::WHITE)
-            .with_texture(host_texture(ctx, dark), uv),
-    )
-}
-
-/// 传输页的小插图。两张纸放进同一只文件夹，箭头与标题栏图标同向。
-pub(super) fn folder(painter: &Painter, origin: Pos2, p: &Palette) {
+/// 两台设备之间的双向传输。与文件窗口共用系统图标，不加载插画纹理。
+pub(super) fn transfer_path(painter: &Painter, origin: Pos2, p: &Palette) {
     let at = |x, y| origin + vec2(x, y);
-    let rect = |x, y, w, h| Rect::from_min_size(at(x, y), vec2(w, h));
-    let blue = p.accent.solid;
-    let tint = |weight| lerp(p.surface, blue, weight);
-    painter.circle_filled(at(76., 65.), 63., tint(0.055));
-    painter.rect_filled(rect(26., 36., 44., 28.), 7., tint(0.82));
-    painter.rect_filled(rect(26., 43., 100., 64.), 8., tint(0.82));
-    painter.rect_filled(rect(38., 32., 76., 57.), 5., tint(0.28));
-    painter.rect_filled(rect(34., 39., 84., 46.), 4., tint(0.10));
-    painter.rect_filled(rect(34., 47., 84., 46.), 4., p.surface);
-    painter.rect_filled(rect(22., 57., 108., 51.), 8., blue);
-    painter.rect_filled(rect(22., 57., 108., 25.), 8., tint(0.93));
+    for (x, glyph) in [(32., theme::icon::MONITOR), (152., theme::icon::FOLDER)] {
+        let center = at(x, 32.);
+        painter.rect_filled(
+            Rect::from_center_size(center, vec2(56., 56.)),
+            radius::PANEL,
+            p.accent.soft,
+        );
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            theme::font_id(30., theme::Weight::Regular),
+            p.link(),
+        );
+    }
     for sign in [-1.0_f32, 1.] {
-        let white = Stroke::new(3.2_f32, p.on_accent);
-        let point = |x, y| at(76. + sign * x, 82. + sign * y);
-        painter.line_segment([point(-17., 7.), point(17., 7.)], white);
+        let stroke = Stroke::new(size::LINE_STRONG, p.link());
+        let point = |x, y| at(92. + sign * x, 32. + sign * y);
+        painter.line_segment([point(-19., -6.), point(19., -6.)], stroke);
         painter.add(Shape::line(
-            vec![point(10., 0.), point(17., 7.), point(10., 14.)],
-            white,
+            vec![point(13., -12.), point(19., -6.), point(13., 0.)],
+            stroke,
         ));
     }
 }
@@ -107,45 +87,26 @@ pub(super) fn folder(painter: &Painter, origin: Pos2, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::theme::contrast;
 
     #[test]
-    fn local_credentials_remain_legible_over_the_entire_panel() {
-        for base in [Palette::LIGHT, Palette::DARK] {
-            let colors = host_palette(&base);
-            for bg in wallpaper(base.dark).pixels {
-                for fg in [colors.ink, colors.muted, colors.link()] {
-                    assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
-                }
+    fn local_credentials_keep_readable_contrast() {
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            for fg in [palette.ink, palette.muted, palette.link()] {
+                assert!(theme::contrast(fg, host_fill(&palette)) >= 4.5);
             }
-            for bg in [colors.hover, colors.track] {
-                assert!(contrast(colors.muted, bg) >= 4.5);
-            }
-            assert!(contrast(colors.surface, colors.line_strong) >= 3.);
-            assert!(contrast(colors.on_accent, colors.accent.solid) >= 3.);
         }
     }
 
     #[test]
-    fn the_same_window_reuses_its_background_between_repaints() {
-        let ctx = egui::Context::default();
-        let day = host_texture(&ctx, false);
-        assert_eq!(day, host_texture(&ctx, false));
-        assert_ne!(day, host_texture(&ctx, true));
-        assert_eq!(day, host_texture(&ctx, false));
-    }
-
-    #[test]
-    fn background_fills_only_the_credential_panel_with_the_selected_texture() {
-        let ctx = egui::Context::default();
-        let bounds = Rect::from_min_size(egui::pos2(34., 15.), vec2(324., 208.));
-        for dark in [false, true] {
-            let shape = backdrop(&ctx, bounds, dark);
-            assert!(matches!(shape, Shape::Rect(ref panel)
-                if panel.rect == bounds
-                && panel.brush.as_ref().is_some_and(|b|
-                    b.fill_texture_id == host_texture(&ctx, dark)
-                    && b.uv == Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)))));
+    fn taller_form_immediately_extends_the_whole_workspace() {
+        for h in [320., 378., 320.] {
+            let rect = Rect::from_min_size(egui::pos2(14., 25.), vec2(764., h));
+            let shape = workspace(rect, 374., &Palette::LIGHT);
+            assert!(matches!(shape, Shape::Vec(shapes) if matches!(
+                shapes.as_slice(), [Shape::Rect(main), Shape::Rect(left), Shape::LineSegment { points, .. }, Shape::Rect(outline)]
+                if main.rect == rect && outline.rect == rect && left.rect.height() == h
+                    && left.rect.width() == 374. && *points == [left.rect.right_top(),left.rect.right_bottom()]
+            )));
         }
     }
 
@@ -153,9 +114,10 @@ mod tests {
     fn transfer_art_stays_in_its_slot_and_shows_both_directions() {
         for palette in [Palette::LIGHT, Palette::DARK] {
             let ctx = egui::Context::default();
-            let slot = Rect::from_min_size(egui::pos2(30., 41.), vec2(152., 130.));
+            let _ = theme::install(&ctx);
+            let slot = Rect::from_min_size(egui::pos2(30., 41.), vec2(184., 64.));
             let output = ctx.run(egui::RawInput::default(), |ctx| {
-                folder(&ctx.debug_painter(), slot.min, &palette);
+                transfer_path(&ctx.debug_painter(), slot.min, &palette);
             });
             let mut arrows = Vec::new();
             let mut heads = 0;
@@ -166,7 +128,7 @@ mod tests {
                     stroke,
                 } = clipped.shape
                 {
-                    assert_eq!(stroke.color, palette.on_accent);
+                    assert_eq!(stroke.color, palette.link());
                     arrows.push(to.x > from.x);
                 } else if matches!(clipped.shape, Shape::Path(_)) {
                     heads += 1;
@@ -175,6 +137,56 @@ mod tests {
             assert_eq!(heads, 2);
             arrows.sort_unstable();
             assert_eq!(arrows, [false, true]);
+        }
+    }
+
+    /// 对比鼠标在设备列表扫过某一行和开启减少动画后的绘制指令。
+    #[test]
+    fn row_hover_only_changes_fill_and_respects_motion_preference() {
+        for reduced in [false, true] {
+            let ctx = egui::Context::default();
+            let _ = theme::install(&ctx);
+            if reduced {
+                ctx.all_styles_mut(|style| style.animation_time = 0.);
+            }
+            let p = Palette::LIGHT;
+            let expected = Rect::from_min_size(Pos2::ZERO, vec2(600., size::DEVICE_ROW));
+            let draw = |hot| {
+                let out = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let (_, response) =
+                                ui.allocate_exact_size(expected.size(), egui::Sense::click());
+                            assert_eq!(response.rect, expected);
+                            row_feedback(ui, &p, &response, hot);
+                        });
+                });
+                out.shapes
+                    .into_iter()
+                    .find_map(|item| {
+                        let Shape::Rect(r) = item.shape else {
+                            return None;
+                        };
+                        (r.rect == expected.shrink2(vec2(space::S2, size::LINE))).then_some(r.fill)
+                    })
+                    .unwrap_or(p.surface)
+            };
+            assert_eq!(draw(false), p.surface);
+            let path = |hot| (0..12).map(|_| draw(hot)).collect::<Vec<_>>();
+            let incoming = path(true);
+            let outgoing = path(false);
+            if reduced {
+                assert!(incoming.iter().all(|color| *color == p.row_hover));
+                assert!(outgoing.iter().all(|color| *color == p.surface));
+            } else {
+                for colors in [incoming, outgoing] {
+                    assert!(colors
+                        .iter()
+                        .any(|color| *color != p.row_hover && *color != p.surface));
+                }
+            }
+            assert_eq!(draw(false), p.surface);
         }
     }
 }

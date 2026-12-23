@@ -11,8 +11,8 @@ use super::i18n::Strings;
 use super::paste::{self, CloseChoice, Job, RowState, Stage, Summary};
 use super::reasons::transfer_failed;
 use super::theme::{
-    self, danger_button, font, icon, icon_button, link_button, muted, notice, pad, pill,
-    primary_button, secondary_button, space, text, ControlSize, Palette, Signal, Weight,
+    self, danger_button, font, icon, icon_button, link_button, muted, notice, pad, primary_button,
+    secondary_button, space, text, ControlSize, Palette, Signal, Weight,
 };
 use super::transfers::{Direction, State, Task};
 
@@ -87,40 +87,17 @@ fn split_sections<'a>(tasks: &[&'a Task]) -> (Vec<&'a Task>, Vec<&'a Task>) {
     tasks.iter().copied().partition(|t| !t.state.finished())
 }
 
-/// 画状态标签。
+/// 状态对齐到操作列，文字和状态符号保留同样的颜色，避免每行堆叠多个按钮形状。
 fn badge(ui: &mut egui::Ui, p: &Palette, label: &str, tone: Tone) {
-    match tone {
-        Tone::Signal(signal) => {
-            let _ = pill(ui, p, label, signal);
-        }
-        Tone::Accent => {
-            // 和 `pill` 同样的形状：浅底、圆点、文字（主色）
-            let galley = ui.painter().layout_no_wrap(
-                label.to_owned(),
-                theme::font_id(font::BODY, Weight::Medium),
-                p.accent.text,
-            );
-            let size = vec2(
-                space::S12 + theme::size::DOT + space::S8 + galley.size().x + space::S12,
-                galley.size().y + 2.0 * space::S4,
-            );
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
-            let painter = ui.painter();
-            painter.rect_filled(rect, theme::radius::PILL, p.accent.soft);
-            let dot = egui::pos2(
-                rect.left() + space::S12 + theme::size::DOT / 2.0,
-                rect.center().y,
-            );
-            painter.circle_filled(dot, theme::size::DOT / 2.0, p.accent.solid);
-            let at = egui::pos2(
-                rect.left() + space::S12 + theme::size::DOT + space::S8,
-                rect.center().y - galley.size().y / 2.0,
-            );
-            painter.galley(at, galley, p.accent.text);
-        }
-    }
+    let (glyph, color) = match tone {
+        Tone::Accent => (icon::ARROWS_LEFT_RIGHT, p.accent.text),
+        Tone::Signal(Signal::Direct) => (icon::CHECK_CIRCLE, p.direct.text),
+        Tone::Signal(Signal::Relay) => (icon::CLOCK_COUNTER_CLOCKWISE, p.relay.text),
+        Tone::Signal(Signal::Problem) => (icon::WARNING, p.problem.text),
+        Tone::Signal(Signal::Idle) => (icon::CIRCLE, p.muted),
+    };
+    ui.label(text(label, font::SMALL, Weight::Medium).color(color));
+    ui.label(text(glyph, font::ICON, Weight::Regular).color(color));
 }
 
 /// 任务的名字：一个条目就是它自己，多个是“第一个 等 N 项”。
@@ -260,25 +237,43 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task, can_move: bool) -> Vec<Action>
                 };
                 let open = v.expanded.contains(&t.id);
                 let (caret, tip) = if open {
-                    (icon::CARET_UP, s.xfer_collapse)
+                    (icon::CARET_DOWN, s.xfer_collapse)
                 } else {
-                    (icon::CARET_DOWN, s.xfer_expand)
+                    (icon::CARET_RIGHT, s.xfer_expand)
                 };
-                if icon_button(ui, p, caret, tip, ControlSize::Small).clicked() {
+                if theme::quiet_icon(ui, p, caret, tip).clicked() {
                     acts.push(Action::Toggle(t.id));
                 }
-                ui.label(text(arrow, font::ICON, Weight::Regular).color(p.muted));
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(vec2(space::S28, space::S28), egui::Sense::hover());
+                let color = if t.state.finished() { p.idle } else { p.accent };
+                ui.painter()
+                    .rect_filled(icon_rect, theme::radius::CONTROL, color.soft);
+                ui.painter().text(
+                    icon_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    arrow,
+                    theme::font_id(font::ICON, Weight::Regular),
+                    color.text,
+                );
                 let left = if compact {
                     ui.available_width()
                 } else {
-                    ui.available_width() - RIGHT_WIDTH
+                    let reserve = match state {
+                        RowState::Failed(_) | RowState::Cancelled => 162.,
+                        RowState::Queued
+                        | RowState::WaitingLink
+                        | RowState::Running { .. }
+                        | RowState::Done(_) => RIGHT_WIDTH,
+                    };
+                    ui.available_width() - reserve
                 };
                 ui.vertical(|ui| {
                     ui.set_width(left);
                     ui.spacing_mut().item_spacing.y = space::S2;
                     // 文件名最强：正文字号、半粗、墨色
                     let title = title_of(t, s);
-                    let shown = super::files_window::display_name(
+                    let shown = theme::middle_ellipsis(
                         ui,
                         &title,
                         left,
@@ -338,7 +333,10 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task, can_move: bool) -> Vec<Action>
             });
             if compact {
                 ui.add_space(space::S4);
-                acts.extend(row_controls(ui, v, t, &state, can_move));
+                // 给另起一行的操作区限定行高，避免在整块剩余滚动区里垂直居中。
+                ui.horizontal(|ui| {
+                    acts.extend(row_controls(ui, v, t, &state, can_move));
+                });
             }
             if v.expanded.contains(&t.id) {
                 ui.indent(("xfer-names", t.id), |ui| {
@@ -376,7 +374,6 @@ fn section(ui: &mut egui::Ui, v: &View<'_>, tasks: &[&Task]) -> Vec<Action> {
     let mut acts = Vec::new();
     egui::Frame::new()
         .fill(p.surface)
-        .stroke(egui::Stroke::new(theme::size::LINE, p.line))
         .corner_radius(theme::radius::PANEL)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -523,6 +520,7 @@ fn task_list(ui: &mut egui::Ui, v: &View<'_>, tasks: &[&Task], history: bool) ->
     } else {
         0.
     };
+    ui.spacing_mut().scroll = theme::menu_scroll();
     egui::ScrollArea::vertical()
         .id_salt("xfer-list")
         .max_height((ui.available_height() - reserve).max(0.))
@@ -661,12 +659,15 @@ pub fn close_dialog(
                 .corner_radius(theme::radius::PANEL)
                 .inner_margin(pad(space::S24, space::S20))
                 .show(ui, |ui| {
-                    ui.set_width(420.0 - 2.0 * space::S24);
+                    ui.set_width(
+                        (ctx.screen_rect().width() - space::S24).clamp(240., 420.)
+                            - 2. * space::S24,
+                    );
                     ui.label(text(&title, font::SUBTITLE, Weight::Semibold));
                     ui.add_space(space::S8);
                     ui.add(egui::Label::new(RichText::new(body).color(p.muted)).wrap());
                     ui.add_space(space::S20);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let keep =
                             primary_button(ui, p, s.close_xfer_keep, ControlSize::Medium, true);
                         if ui.memory(|m| m.focused().is_none()) {

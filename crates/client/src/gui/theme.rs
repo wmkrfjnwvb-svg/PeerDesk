@@ -156,7 +156,7 @@ pub mod size {
 /// 动画时长（秒）。
 pub mod motion {
     /// 悬停、开关这类状态变化。
-    pub const FAST: f32 = 0.12;
+    pub const FAST: f32 = 0.14;
 }
 
 /// 字重。egui 没有字重的概念，每个字重是一个字体族（见 `fonts.rs`）。
@@ -275,94 +275,93 @@ impl Palette {
     /// 浅色（设计稿）。
     pub const LIGHT: Self = Self {
         dark: false,
-        bg: Color32::WHITE,
+        bg: Color32::from_rgb(0xF3, 0xF6, 0xFA),
         surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ink: Color32::from_rgb(0x15, 0x18, 0x1D),
+        ink: Color32::from_rgb(0x18, 0x26, 0x3A),
         on_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        muted: Color32::from_rgb(0x5A, 0x62, 0x70),
-        disabled: Color32::from_rgb(0x6B, 0x73, 0x80),
-        line: Color32::from_rgb(0xDD, 0xE1, 0xE6),
-        line_strong: Color32::from_rgb(0xB9, 0xC0, 0xC9),
-        line_soft: Color32::from_rgb(0xEE, 0xF0, 0xF3),
-        hover: Color32::from_rgb(0xEE, 0xF0, 0xF3),
-        row_hover: Color32::from_rgb(0xF7, 0xF8, 0xFA),
-        track: Color32::from_rgb(0xE7, 0xEA, 0xEE),
+        muted: Color32::from_rgb(0x52, 0x65, 0x7D),
+        disabled: Color32::from_rgb(0x69, 0x7A, 0x8E),
+        line: Color32::from_rgb(0xDC, 0xE4, 0xEE),
+        line_strong: Color32::from_rgb(0xAF, 0xBF, 0xD3),
+        line_soft: Color32::from_rgb(0xEA, 0xF0, 0xF6),
+        hover: Color32::from_rgb(0xE6, 0xEE, 0xF9),
+        row_hover: Color32::from_rgb(0xF0, 0xF5, 0xFB),
+        track: Color32::from_rgb(0xE4, 0xEB, 0xF3),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x16, 0x67, 0xE8),
-            soft: Color32::from_rgb(0xE8, 0xF1, 0xFF),
-            text: Color32::from_rgb(0x12, 0x57, 0xC7),
+            solid: Color32::from_rgb(0x18, 0x58, 0xCE),
+            soft: Color32::from_rgb(0xE5, 0xEF, 0xFF),
+            text: Color32::from_rgb(0x15, 0x4F, 0xBF),
         },
         on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ring: Color32::from_rgb(0x16, 0x67, 0xE8),
+        ring: Color32::from_rgb(0x27, 0x67, 0xDC),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x04, 0x78, 0x57),
-            soft: Color32::from_rgb(0xE6, 0xF6, 0xEE),
-            text: Color32::from_rgb(0x06, 0x5F, 0x46),
+            solid: Color32::from_rgb(0x08, 0x7A, 0x5A),
+            soft: Color32::from_rgb(0xE0, 0xF6, 0xEF),
+            text: Color32::from_rgb(0x06, 0x65, 0x48),
         },
         relay: SignalColors {
-            solid: Color32::from_rgb(0xB4, 0x53, 0x09),
-            soft: Color32::from_rgb(0xFF, 0xF6, 0xEA),
-            text: Color32::from_rgb(0x8A, 0x4A, 0x06),
+            solid: Color32::from_rgb(0xAC, 0x5E, 0x04),
+            soft: Color32::from_rgb(0xFF, 0xF3, 0xDC),
+            text: Color32::from_rgb(0x92, 0x51, 0x03),
         },
         problem: SignalColors {
-            solid: Color32::from_rgb(0xC2, 0x36, 0x2F),
-            soft: Color32::from_rgb(0xFD, 0xEE, 0xEC),
-            text: Color32::from_rgb(0xA3, 0x24, 0x1E),
+            solid: Color32::from_rgb(0xBD, 0x31, 0x49),
+            soft: Color32::from_rgb(0xFD, 0xEA, 0xEF),
+            text: Color32::from_rgb(0xB6, 0x2C, 0x43),
         },
         idle: SignalColors {
-            solid: Color32::from_rgb(0x8B, 0x93, 0x9F),
-            soft: Color32::from_rgb(0xEE, 0xF0, 0xF3),
-            text: Color32::from_rgb(0x5A, 0x62, 0x70),
+            solid: Color32::from_rgb(0x78, 0x89, 0x9D),
+            soft: Color32::from_rgb(0xEA, 0xF0, 0xF6),
+            text: Color32::from_rgb(0x52, 0x65, 0x7D),
         },
-        danger_fill: Color32::from_rgb(0xC2, 0x36, 0x2F),
+        danger_fill: Color32::from_rgb(0xB6, 0x2C, 0x43),
         // 设计稿：rgba(21, 24, 29, 0.14)，这里是预乘后的值
         shadow: Color32::from_rgba_premultiplied(3, 3, 4, 36),
     };
 
-    /// 深色。设计稿只画了深色的工具条（底 #111318、字 #ECEEF1、直连 #3CC5B8、中继 #F0A44B），
-    /// 其余按浅色的角色一一对应配出来。
+    /// 深色。保留与浅色相同的层次，按钮底与选中状态的文字使用不同亮度。
     pub const DARK: Self = Self {
         dark: true,
-        bg: Color32::from_rgb(0x11, 0x13, 0x18),
-        surface: Color32::from_rgb(0x1A, 0x1D, 0x23),
-        ink: Color32::from_rgb(0xEC, 0xEE, 0xF1),
-        on_ink: Color32::from_rgb(0x15, 0x18, 0x1D),
-        muted: Color32::from_rgb(0xA9, 0xB0, 0xBB),
-        disabled: Color32::from_rgb(0x8D, 0x95, 0xA1),
-        line: Color32::from_rgb(0x30, 0x35, 0x3E),
-        line_strong: Color32::from_rgb(0x4B, 0x52, 0x5E),
-        line_soft: Color32::from_rgb(0x25, 0x29, 0x31),
-        hover: Color32::from_rgb(0x27, 0x2B, 0x33),
-        row_hover: Color32::from_rgb(0x20, 0x24, 0x2B),
-        track: Color32::from_rgb(0x2A, 0x2F, 0x38),
+        bg: Color32::from_rgb(0x10, 0x17, 0x22),
+        surface: Color32::from_rgb(0x19, 0x23, 0x32),
+        ink: Color32::from_rgb(0xED, 0xF3, 0xFC),
+        on_ink: Color32::from_rgb(0x17, 0x25, 0x36),
+        muted: Color32::from_rgb(0xAB, 0xBD, 0xD3),
+        disabled: Color32::from_rgb(0x8D, 0xA1, 0xBA),
+        line: Color32::from_rgb(0x2F, 0x40, 0x55),
+        line_strong: Color32::from_rgb(0x47, 0x5E, 0x79),
+        line_soft: Color32::from_rgb(0x24, 0x33, 0x49),
+        hover: Color32::from_rgb(0x27, 0x3A, 0x52),
+        row_hover: Color32::from_rgb(0x22, 0x34, 0x4D),
+        track: Color32::from_rgb(0x2A, 0x3A, 0x4F),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x4D, 0x9B, 0xFF),
-            soft: Color32::from_rgb(0x13, 0x29, 0x4A),
-            text: Color32::from_rgb(0x8C, 0xC0, 0xFF),
+            solid: Color32::from_rgb(0x31, 0x69, 0xDB),
+            soft: Color32::from_rgb(0x20, 0x3D, 0x62),
+            text: Color32::from_rgb(0x98, 0xC1, 0xFF),
         },
-        on_accent: Color32::from_rgb(0x11, 0x13, 0x18),
-        ring: Color32::from_rgb(0x8C, 0xC0, 0xFF),
+        on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        ring: Color32::from_rgb(0x91, 0xB9, 0xFF),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x34, 0xD3, 0x99),
-            soft: Color32::from_rgb(0x12, 0x33, 0x2A),
-            text: Color32::from_rgb(0x6E, 0xE7, 0xB7),
+            solid: Color32::from_rgb(0x4E, 0xD3, 0xAE),
+            soft: Color32::from_rgb(0x13, 0x3D, 0x37),
+            text: Color32::from_rgb(0x6D, 0xE0, 0xB4),
         },
         relay: SignalColors {
             solid: Color32::from_rgb(0xF0, 0xA4, 0x4B),
-            soft: Color32::from_rgb(0x3A, 0x2A, 0x14),
-            text: Color32::from_rgb(0xF5, 0xBD, 0x7A),
+            soft: Color32::from_rgb(0x42, 0x31, 0x17),
+            text: Color32::from_rgb(0xFB, 0xC1, 0x7A),
         },
         problem: SignalColors {
-            solid: Color32::from_rgb(0xF0, 0x78, 0x6F),
-            soft: Color32::from_rgb(0x3D, 0x1B, 0x19),
-            text: Color32::from_rgb(0xF7, 0xA0, 0x99),
+            solid: Color32::from_rgb(0xFC, 0x7D, 0x90),
+            soft: Color32::from_rgb(0x49, 0x23, 0x2F),
+            text: Color32::from_rgb(0xFF, 0xA1, 0xAC),
         },
         idle: SignalColors {
-            solid: Color32::from_rgb(0x7D, 0x85, 0x91),
-            soft: Color32::from_rgb(0x27, 0x2B, 0x33),
-            text: Color32::from_rgb(0xA9, 0xB0, 0xBB),
+            solid: Color32::from_rgb(0x8B, 0x9F, 0xB7),
+            soft: Color32::from_rgb(0x25, 0x35, 0x4B),
+            text: Color32::from_rgb(0xAB, 0xBD, 0xD3),
         },
-        danger_fill: Color32::from_rgb(0xC2, 0x36, 0x2F),
+        danger_fill: Color32::from_rgb(0xC0, 0x2F, 0x49),
         shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
     };
 
@@ -480,7 +479,7 @@ pub fn visuals(p: &Palette) -> Visuals {
     let line = Stroke::new(size::LINE, p.line);
     v.panel_fill = p.bg;
     v.window_fill = p.surface;
-    v.window_stroke = line;
+    v.window_stroke = Stroke::new(size::LINE, p.line_soft);
     v.window_corner_radius = CornerRadius::from(radius::PANEL);
     v.menu_corner_radius = CornerRadius::from(radius::PANEL);
     let shadow = Shadow {
@@ -491,7 +490,7 @@ pub fn visuals(p: &Palette) -> Visuals {
     };
     v.window_shadow = shadow;
     v.popup_shadow = shadow;
-    v.extreme_bg_color = p.surface;
+    v.extreme_bg_color = p.row_hover;
     v.faint_bg_color = p.row_hover;
     v.hyperlink_color = p.link();
     v.warn_fg_color = p.relay.text;
@@ -502,19 +501,19 @@ pub fn visuals(p: &Palette) -> Visuals {
     v.widgets.noninteractive.bg_stroke = line;
     v.widgets.noninteractive.bg_fill = p.surface;
     v.widgets.noninteractive.weak_bg_fill = p.surface;
-    // 普通按钮：白底细边框；停留时变灰；按下、键盘焦点时边框变成焦点环的颜色
-    v.widgets.inactive.weak_bg_fill = p.surface;
+    // 操作使用明度变化，只有键盘焦点或输入位置需要明显的轮廓。
+    v.widgets.inactive.weak_bg_fill = p.row_hover;
     v.widgets.inactive.bg_fill = p.track;
-    v.widgets.inactive.bg_stroke = line;
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(size::LINE, p.line_strong);
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
     v.widgets.active.weak_bg_fill = p.track;
     v.widgets.active.bg_fill = p.track;
     v.widgets.active.bg_stroke = Stroke::new(size::LINE_STRONG, p.ring);
     v.widgets.open.weak_bg_fill = p.hover;
     v.widgets.open.bg_fill = p.hover;
-    v.widgets.open.bg_stroke = Stroke::new(size::LINE, p.line_strong);
+    v.widgets.open.bg_stroke = Stroke::NONE;
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -595,7 +594,7 @@ pub fn install(ctx: &egui::Context) -> fonts::Installed {
         style.spacing.button_padding = Vec2::new(space::S14, space::S6);
         style.spacing.interact_size.y = size::CONTROL_SMALL;
         style.spacing.text_edit_width = size::INPUT_WIDTH;
-        style.spacing.menu_margin = pad(space::S6, space::S6);
+        style.spacing.menu_margin = pad(space::S8, space::S8);
         // 滚动条：细的，浮在内容上面，不滚动时不占地方
         style.spacing.scroll = egui::style::ScrollStyle::thin();
         style.animation_time = motion::FAST;
@@ -612,18 +611,55 @@ pub fn install(ctx: &egui::Context) -> fonts::Installed {
     installed
 }
 
+/// 让底色和状态标记连续变化，不改变控件尺寸、命中范围或键盘焦点。
+/// 初次绘制直接落在目标值；egui 只在插值期间请求额外帧。
+pub(super) fn transition(ui: &Ui, id: egui::Id, selected: bool) -> f32 {
+    let duration = ui.style().animation_time;
+    if duration <= 0.0 {
+        return if selected { 1.0 } else { 0.0 };
+    }
+    // egui 在退出时用 1 - f(1-t)。采用对称曲线，中途反向时保持连续。
+    ui.ctx()
+        .animate_bool_with_time_and_easing(id, selected, duration, |t| t * t * (3.0 - 2.0 * t))
+}
+
+fn set_reduced(ctx: &egui::Context, reduced: bool) {
+    ctx.all_styles_mut(|style| {
+        style.animation_time = if reduced { 0.0 } else { motion::FAST };
+    });
+    ctx.clear_animations();
+}
+
+const MOTION_FILE: &str = "motion.txt";
+
+pub(super) fn restore_motion(ctx: &egui::Context, dir: &std::path::Path) {
+    if std::fs::read_to_string(dir.join(MOTION_FILE)).is_ok_and(|mode| mode.trim() == "reduced") {
+        set_reduced(ctx, true);
+    }
+}
+
+pub(super) fn reduce_motion_option(
+    ui: &mut Ui,
+    p: &Palette,
+    s: &super::i18n::Strings,
+    dir: &std::path::Path,
+) {
+    let mut reduced = ui.ctx().style().animation_time <= 0.0;
+    if checkbox(ui, p, &mut reduced, s.reduce_motion, true).changed() {
+        set_reduced(ui.ctx(), reduced);
+        let mode = if reduced { "reduced" } else { "normal" };
+        if let Err(e) = std::fs::write(dir.join(MOTION_FILE), mode) {
+            log::warn!("Saving motion preference: {e}");
+        }
+    }
+}
+
 /// 面板：承载一组内容的白底区域（深色时深灰），细边框、圆角。
 pub fn panel<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(size::LINE, p.line))
         .corner_radius(radius::PANEL)
-        .shadow(Shadow {
-            offset: [0, 2],
-            blur: 8,
-            spread: 0,
-            color: Color32::from_black_alpha(if p.dark { 30 } else { 14 }),
-        })
         .inner_margin(pad(space::S24, space::S16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -632,7 +668,7 @@ pub fn panel<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// 提示条：某种连接状态的浅底加同色细边，里面说清楚发生了什么、怎么办。
+/// 提示条：低对比状态底色，里面说清楚发生了什么、怎么办。
 pub fn notice<R>(
     ui: &mut Ui,
     p: &Palette,
@@ -642,7 +678,10 @@ pub fn notice<R>(
     let colors = p.signal(signal);
     Frame::new()
         .fill(colors.soft)
-        .stroke(Stroke::new(size::LINE, colors.solid))
+        .stroke(Stroke::new(
+            size::LINE,
+            lerp(colors.soft, colors.solid, 0.16),
+        ))
         .corner_radius(radius::PANEL)
         .inner_margin(pad(space::S16, space::S12))
         .show(ui, |ui| {
@@ -677,15 +716,17 @@ pub fn settings_item(
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), space::S44), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, title));
-    let (bg, color, weight) = if selected {
-        (p.accent.soft, p.accent.text, Weight::Semibold)
-    } else if response.hovered() {
-        (p.track, p.ink, Weight::Medium)
+    let t = transition(ui, response.id.with("chosen"), selected);
+    let h = transition(ui, response.id.with("over"), response.hovered());
+    let color = lerp(p.ink, p.accent.text, t);
+    let weight = if selected {
+        Weight::Semibold
     } else {
-        (Color32::TRANSPARENT, p.ink, Weight::Regular)
+        Weight::Medium
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, radius::CONTROL, bg);
+    painter.rect_filled(rect, radius::CONTROL, p.hover.gamma_multiply(h));
+    painter.rect_filled(rect, radius::CONTROL, p.accent.soft.gamma_multiply(t));
     if response.has_focus() {
         painter.rect_stroke(
             rect,
@@ -778,10 +819,10 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
     }
     let state = *on;
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, state, label));
-    let t = ui.ctx().animate_bool(response.id, *on);
+    let t = transition(ui, response.id, *on);
     // 开：主色的槽；关：灰色的槽。不能点时整体变淡。
     let mut track = lerp(p.line_strong, p.accent.solid, t);
-    let mut knob = lerp(p.surface, p.on_accent, t);
+    let mut knob = p.on_accent;
     if !enabled {
         track = lerp(p.surface, track, 0.5);
         knob = lerp(track, knob, 0.5);
@@ -879,7 +920,7 @@ pub fn pill_within(
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
     let painter = ui.painter();
-    painter.rect_filled(rect, radius::PILL, colors.soft);
+    painter.rect_filled(rect, radius::CONTROL, colors.soft);
     let dot = egui::pos2(rect.left() + space::S12 + size::DOT / 2.0, rect.center().y);
     paint_dot(painter, dot, p, signal);
     let at = egui::pos2(
@@ -948,15 +989,29 @@ fn add_button(
     let response = ui.add_enabled(enabled, button.min_size(min));
     ui.spacing_mut().button_padding = old_padding;
     ui.visuals_mut().disabled_alpha = old_alpha;
+    if response.has_focus() && response.enabled() {
+        let p = Palette::of(ui.ctx());
+        ui.painter().rect_stroke(
+            response.rect.expand(1.),
+            radius::CONTROL,
+            Stroke::new(size::LINE_STRONG, p.ring),
+            StrokeKind::Outside,
+        );
+    }
     response
 }
 
 /// 鼠标停在实心按钮上时盖一层半透明的字色，让按钮看得出“能点”。
 fn hover_wash(ui: &Ui, response: &Response, on: Color32) {
-    if response.hovered() && response.enabled() {
-        ui.painter()
-            .rect_filled(response.rect, radius::CONTROL, on.gamma_multiply(0.12));
-    }
+    let active = response.enabled() && response.hovered();
+    let t = transition(ui, response.id.with("hover"), active);
+    let wash = if response.is_pointer_button_down_on() {
+        Color32::from_black_alpha(34)
+    } else {
+        on.gamma_multiply(t * 0.075)
+    };
+    ui.painter()
+        .rect_filled(response.rect, radius::CONTROL, wash);
 }
 
 /// 主按钮：主色底、反色字。一个区域里只放一个。
@@ -1094,7 +1149,39 @@ pub fn row_primary_button(
     )
 }
 
-/// 次要按钮：面色底、细边框、墨色字。
+/// 保持原生按钮的语义和焦点，只为底色做插值。按下和键盘焦点立即响应。
+fn subtle_button(
+    ui: &mut Ui,
+    p: &Palette,
+    button: egui::Button<'_>,
+    min: Vec2,
+    padding: f32,
+    enabled: bool,
+    quiet: bool,
+) -> Response {
+    let layer = ui.painter().add(egui::Shape::Noop);
+    let button = button
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(radius::CONTROL);
+    let response = add_button(ui, button, min, padding, enabled);
+    let active = response.enabled() && (response.hovered() || response.has_focus());
+    let t = transition(ui, response.id.with("button-hover"), active);
+    let fill = if response.enabled() && response.is_pointer_button_down_on() {
+        p.track
+    } else if quiet {
+        p.hover.gamma_multiply(t)
+    } else {
+        lerp(p.row_hover, p.hover, t)
+    };
+    ui.painter().set(
+        layer,
+        egui::Shape::rect_filled(response.rect, radius::CONTROL, fill),
+    );
+    response
+}
+
+/// 次要按钮：浅色底、墨色字。
 pub fn secondary_button(
     ui: &mut Ui,
     p: &Palette,
@@ -1114,22 +1201,16 @@ pub(super) fn secondary_button_width(
     enabled: bool,
     width: f32,
 ) -> Response {
-    let mut button =
-        egui::Button::new(text(label, size.font(), Weight::Regular).color(if enabled {
-            p.ink
-        } else {
-            p.disabled
-        }))
-        .corner_radius(radius::CONTROL);
-    if !enabled {
-        button = button.fill(p.bg).stroke(Stroke::new(size::LINE, p.line));
-    }
-    add_button(
+    let color = if enabled { p.ink } else { p.disabled };
+    let button = egui::Button::new(text(label, size.font(), Weight::Regular).color(color));
+    subtle_button(
         ui,
+        p,
         button,
         Vec2::new(width, size.height()),
         size.padding(),
         enabled,
+        false,
     )
 }
 
@@ -1204,15 +1285,13 @@ pub fn link_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
 
 /// 紧邻数值或设备名称的操作。光标进入时才显示按钮背景。
 pub fn quiet_icon(ui: &mut Ui, p: &Palette, glyph: &str, hint: &str) -> Response {
-    let b = egui::Button::new(text(glyph, font::ICON, Weight::Regular).color(p.muted))
-        .corner_radius(radius::CONTROL)
-        .frame_when_inactive(false);
-    let r = add_button(ui, b, Vec2::splat(size::CONTROL_SMALL), 0.0, true);
-    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hint));
+    let b = egui::Button::new(text(glyph, font::ICON, Weight::Regular).color(p.muted));
+    let r = subtle_button(ui, p, b, Vec2::splat(size::CONTROL_SMALL), 0., true, true);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), hint));
     r.on_hover_text(hint)
 }
 
-/// 只有图标的方形按钮，细边框。`tip` 是鼠标停留时的说明，也是读屏软件念的名字。
+/// 只有图标的次要按钮。`tip` 是鼠标停留时的说明，也是读屏软件念的名字。
 pub fn icon_button(
     ui: &mut Ui,
     p: &Palette,
@@ -1222,18 +1301,15 @@ pub fn icon_button(
 ) -> Response {
     let button = egui::Button::new(text(glyph, font::ICON, Weight::Regular).color(p.ink))
         .corner_radius(radius::CONTROL);
-    let response = add_button(ui, button, Vec2::splat(size.height()), 0.0, true);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tip));
+    let response = subtle_button(ui, p, button, Vec2::splat(size.height()), 0., true, false);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), tip));
     response.on_hover_text(tip)
 }
 
 /// 标题栏页签。相同的点击范围，选中时增加底部指示线。
 pub fn nav_item(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: bool) -> Response {
-    let (color, weight) = if selected {
-        (p.accent.text, Weight::Semibold)
-    } else {
-        (p.muted, Weight::Regular)
-    };
+    let color = if selected { p.accent.text } else { p.muted };
+    let weight = Weight::Medium;
     let mut job = egui::text::LayoutJob::default();
     let part = |size: f32, weight: Weight| egui::TextFormat {
         font_id: font_id(size, weight),
@@ -1242,27 +1318,36 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: bo
         ..Default::default()
     };
     job.append(glyph, 0.0, part(font::ICON, Weight::Regular));
-    job.append(label, space::S10, part(font::BODY, weight));
-    let button = egui::Button::new(job)
-        .frame_when_inactive(false)
-        .corner_radius(radius::CONTROL);
-    let response = add_button(
-        ui,
-        button,
-        Vec2::new(space::S44 + space::S36, size::NAV_ITEM),
-        space::S12,
-        true,
+    job.append(
+        label,
+        if glyph.is_empty() { 0. } else { space::S10 },
+        part(font::BODY, weight),
     );
-    if selected {
+    let layer = ui.painter().add(egui::Shape::Noop);
+    // 无边框按钮不使用内部留白，显式保留文字两侧的点击区。
+    let title = ui.fonts(|fonts| fonts.layout_job(job));
+    let w = (title.size().x + space::S24).max(space::S44 + space::S36);
+    let button = egui::Button::new(title).frame(false);
+    let response = add_button(ui, button, Vec2::new(w, size::NAV_ITEM), 0., true);
+    let hover = transition(ui, response.id.with("nav-over"), response.hovered());
+    ui.painter().set(
+        layer,
+        egui::Shape::rect_filled(
+            response.rect,
+            radius::CONTROL,
+            p.hover.gamma_multiply(hover),
+        ),
+    );
+    let active = transition(ui, response.id.with("nav-selected"), selected);
+    if active > 0.0 {
         let line = egui::Rect::from_center_size(
-            response.rect.center_bottom()
-                + Vec2::new(
-                    0.,
-                    (size::TITLE_BAR - size::NAV_ITEM - size::LINE_STRONG) / 2.,
-                ),
-            Vec2::new(space::S36, size::LINE_STRONG),
+            response.rect.center_bottom() - Vec2::new(0., 1.),
+            Vec2::new(
+                (response.rect.width() - space::S24) * active,
+                size::LINE_STRONG,
+            ),
         );
-        ui.painter().rect_filled(line, radius::PILL, p.accent.solid);
+        ui.painter().rect_filled(line, radius::PILL, p.accent.text);
     }
     response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, label));
     response
@@ -1544,6 +1629,52 @@ pub fn segmented<T: Copy + PartialEq>(
     changed
 }
 
+/// 在短列表里持续显示滚动手柄，避免误以为只提供首屏的几项操作。
+pub(super) fn menu_scroll() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        foreground_color: true,
+        bar_width: space::S4,
+        bar_inner_margin: space::S6,
+        ..egui::style::ScrollStyle::solid()
+    }
+}
+
+/// 根据字体和可用宽度从中间省略，保留文件扩展名、组合键或标签的首尾。
+pub(super) fn middle_ellipsis(ui: &Ui, name: &str, width: f32, font: FontId) -> String {
+    let layout = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), ui.visuals().text_color())
+    };
+    let full = layout(name);
+    if full.size().x <= width {
+        return name.to_owned();
+    }
+    let Some(row) = full.rows.first() else {
+        return String::new();
+    };
+    let available = (width - layout("…").size().x - 2.).max(0.);
+    let tail_x = full.size().x - (available * 0.5).min(104.);
+    let suffix = row
+        .glyphs
+        .iter()
+        .position(|g| g.pos.x >= tail_x)
+        .unwrap_or(row.glyphs.len());
+    let tail_width = row
+        .glyphs
+        .get(suffix)
+        .map_or(0., |g| full.size().x - g.pos.x);
+    let mut result: String = row
+        .glyphs
+        .iter()
+        .take(suffix)
+        .take_while(|g| g.pos.x + g.advance_width <= available - tail_width)
+        .map(|g| g.chr)
+        .collect();
+    result.push('…');
+    result.extend(row.glyphs.iter().skip(suffix).map(|g| g.chr));
+    result
+}
+
 /// 空状态、出错状态：面板里居中的一个图标和一句话（说清楚为什么空、下一步做什么）。
 pub fn empty_state(ui: &mut Ui, p: &Palette, glyph: &str, message: &str) {
     ui.vertical_centered(|ui| {
@@ -1597,6 +1728,72 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn interrupted_hover_reverses_without_jumping_and_settles() {
+        let ctx = egui::Context::default();
+        set_reduced(&ctx, false);
+        let mut samples = Vec::new();
+        for frame in 0..18 {
+            let raw = egui::RawInput {
+                time: Some(f64::from(frame) / 60.),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    samples.push(transition(
+                        ui,
+                        egui::Id::new("hover"),
+                        (2..=5).contains(&frame),
+                    ));
+                });
+            });
+        }
+        assert!(samples[5] > 0.3 && samples[5] < 0.7);
+        assert!(samples[6] < samples[5]);
+        assert!(samples.windows(2).all(|v| (v[1] - v[0]).abs() < 0.22));
+        assert_eq!(samples.last(), Some(&0.));
+    }
+
+    #[test]
+    fn reduced_motion_survives_appearance_changes_and_restart() {
+        let dir = std::env::temp_dir().join(format!("peerdesk-motion-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let _ = install(&ctx);
+        let draw = |ui: &mut Ui| {
+            reduce_motion_option(ui, &Palette::LIGHT, &crate::gui::i18n::EN, &dir);
+        };
+        for events in [vec![], click_at(egui::pos2(15., 24.))] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, draw);
+                },
+            );
+        }
+        assert_eq!(ctx.style().animation_time, 0.);
+        let next = egui::Context::default();
+        restore_motion(&next, &dir);
+        for theme in [Theme::Light, Theme::Dark] {
+            next.set_theme(theme);
+            for target in [true, false, true] {
+                let _ = next.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert_eq!(
+                            transition(ui, egui::Id::new("tab"), target),
+                            if target { 1. } else { 0. }
+                        );
+                    });
+                });
+            }
+        }
+        let _ = std::fs::remove_file(dir.join(MOTION_FILE));
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]

@@ -397,6 +397,8 @@ impl Node {
 
 /// 用户退出程序时给对端的 QUIC 应用层关闭码。
 pub const QUIT_CODE: u32 = 3;
+/// 画面通道已经失去回报，连接层的保活仍可能正常。控制端沿用网络重连流程。
+pub(crate) const FEEDBACK_LOST: &str = "connection lost: media feedback timeout";
 /// 退出时的关闭原因文字（送达对端，对端据此知道不是网络断了，不要重连）。
 pub const QUIT_REASON: &str = "peerdesk-quit";
 /// 对端因为退出而结束会话时，会话报告里的结束原因（界面据此显示“对方退出了 PeerDesk”）。
@@ -775,6 +777,9 @@ impl Link {
         match self.conn.close_reason()? {
             e @ (E::TimedOut | E::Reset | E::TransportError(_) | E::ConnectionClosed(_)) => {
                 Some(e.to_string())
+            }
+            E::ApplicationClosed(close) if close.reason.as_ref() == FEEDBACK_LOST.as_bytes() => {
+                Some(FEEDBACK_LOST.to_owned())
             }
             E::ApplicationClosed(_) | E::LocallyClosed | E::VersionMismatch | E::CidsExhausted => {
                 None

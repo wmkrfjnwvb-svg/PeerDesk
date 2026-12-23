@@ -39,11 +39,15 @@ fn option(
     });
     let preview = Rect::from_min_size(area.min, vec2(WIDTH, HEIGHT - space::S24));
     let painter = ui.painter();
-    let hot = response.hovered() || response.has_focus();
-    let stroke = match (selected, hot) {
-        (true, _) => Stroke::new(size::LINE_STRONG, p.ring),
-        (_, true) => Stroke::new(size::LINE, p.ring),
-        _ => Stroke::new(size::LINE, p.line_strong),
+    let hot = theme::transition(
+        ui,
+        response.id.with("preview"),
+        response.hovered() || response.has_focus(),
+    );
+    let stroke = if selected {
+        Stroke::new(size::LINE_STRONG, p.ring)
+    } else {
+        Stroke::new(size::LINE, theme::lerp(p.line_strong, p.ring, hot))
     };
     mini_window(painter, preview.shrink(space::S4), mode);
     painter.rect_stroke(preview, radius::CONTROL, stroke, StrokeKind::Inside);
@@ -100,22 +104,23 @@ fn mini_window(painter: &Painter, rect: Rect, mode: Appearance) {
     }
     painter.circle_filled(rect.min + vec2(6., 4.5), space::S2, left.accent.solid);
     painter.rect_filled(block(11., 3., 14., 3.), space::S2, left.muted);
-    let blue = theme::lerp(
-        left.accent.solid,
-        left.bg,
-        if left.dark { 0.45 } else { 0. },
-    );
-    painter.rect_filled(block(5., 14., 42., 29.), space::S4, blue);
-    painter.rect_filled(block(10., 21., 25., 4.), space::S2, egui::Color32::WHITE);
+    // 与首页共享本机底色，复现双栏和最近记录的占位，不画任何真实值。
     painter.rect_filled(
-        block(10., 30., 15., 3.),
+        block(4., 13., 46., 22.),
         space::S2,
-        egui::Color32::from_white_alpha(180),
+        super::home_art::host_fill(&left),
     );
-    for y in [14., 24.] {
-        painter.rect_filled(block(53., y, 42., 7.), space::S2, right.track);
+    painter.rect_filled(block(9., 18., 27., 4.), space::S2, left.link());
+    painter.rect_filled(block(9., 26., 16., 3.), space::S2, left.muted);
+    painter.rect_filled(block(50., 13., 46., 22.), space::S2, right.surface);
+    for y in [15., 21.] {
+        painter.rect_filled(block(55., y, 36., 4.), space::S2, right.track);
     }
-    painter.rect_filled(block(53., 35., 42., 8.), space::S2, right.accent.solid);
+    painter.rect_filled(block(55., 27., 36., 6.), space::S2, right.accent.solid);
+    for (x, p) in [(4., left), (50., right)] {
+        painter.rect_filled(block(x, 39., 46., 6.), space::S2, p.surface);
+    }
+    painter.rect_filled(block(9., 41., 18., 2.), space::S2, left.muted);
 }
 
 #[cfg(test)]

@@ -336,6 +336,17 @@ pub trait EncoderBackend: Send + std::fmt::Debug {
     /// 编码器出错（已复位），或者用法不对。
     fn submit(&mut self, input: FrameInput<'_>, ask: FrameAsk) -> Result<Submitted, BackendError>;
 
+    /// 可选的同源静止首图细化。只允许在已发参考链上提交一帧；
+    /// 不支持、不能复现原参考或实际字节装不下时保持原参考并返回 None。
+    fn try_static_detail(
+        &mut self,
+        _input: FrameInput<'_>,
+        _ask: FrameAsk,
+        _fits: &dyn Fn(usize) -> bool,
+    ) -> Option<EncodedOut> {
+        None
+    }
+
     /// 取一个之前回答了 [`Submitted::Pending`]、现在有下落的帧，不等。没有时返回 `None`。
     ///
     /// # Errors

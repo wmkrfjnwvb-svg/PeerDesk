@@ -974,6 +974,7 @@ fn delete_prompt_says_where_things_go() {
     let items = vec![pick("/r", "a.txt", false), pick("/r", "夹", true)];
     let mut p = DeletePrompt::new(Side::Remote, items.clone(), PeerOs::Windows);
     assert_eq!(p.title(&ZH), "删除 a.txt、夹？");
+    assert_eq!(p.title(&crate::gui::i18n::EN), "Delete a.txt, 夹?");
     assert!(p.body(&ZH).contains("对方电脑的回收站"), "{}", p.body(&ZH));
     assert_eq!(p.confirm_label(&ZH), "移到回收站");
     assert!(!p.permanent());

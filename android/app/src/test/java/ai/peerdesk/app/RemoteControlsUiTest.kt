@@ -1,12 +1,19 @@
 package ai.peerdesk.app
 
+import android.animation.ValueAnimator
 import android.view.KeyEvent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -19,6 +26,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -34,6 +42,34 @@ class RemoteControlsUiTest {
     private fun icon(id: Int) = app.onNodeWithContentDescription(label(id))
     private fun session() = UiState(hostViewOnly = false, route = Route.Direct)
         .acceptPeer(CoreEvent.Peer(PeerOs.MacOs, "Studio MacBook Pro"))
+    private val quality = CoreEvent.Quality(
+        rttMs = 42, lossPermille = 0, queueMs = 2, fps = 30, recvKbps = 3500, decodeMs = 1,
+        width = 1280, height = 720, routerMs = 1, decoder = "test", fec = "",
+    )
+
+    // Synthetic wallpaper only in the fixture. It makes transparent overlays and collapsed
+    // controls testable without acquiring a real remote frame.
+    @Composable
+    private fun SampleDesktop(controls: @Composable () -> Unit) {
+        Box(Modifier.fillMaxSize().drawBehind {
+            val w = size.width
+            val h = size.height
+            drawRect(Brush.verticalGradient(listOf(Color(0xFF669ABA), Color(0xFFD7E9E6))))
+            fun ridge(start: Float, bend: Float, end: Float, tint: Color) {
+                drawPath(Path().apply {
+                    moveTo(0f, start * h)
+                    cubicTo(.33f * w, (start - .12f) * h, .56f * w, bend * h, w, end * h)
+                    lineTo(w, h)
+                    lineTo(0f, h)
+                    close()
+                }, tint)
+            }
+            ridge(.51f, .82f, .44f, Color(0xFF6593A5))
+            ridge(.72f, .72f, .57f, Color(0xFF40768F))
+            ridge(.81f, .95f, .66f, Color(0xFF245672))
+            ridge(.98f, .72f, .93f, Color(0xFF163C5D))
+        }) { controls() }
+    }
 
     @Test fun sharingRequiresConsentAndNeverRetainsControlAfterCancel() {
         app.setContent { MaterialTheme(colorScheme = PeerDeskLightColors) { HostCard("test.invalid") } }
@@ -54,7 +90,7 @@ class RemoteControlsUiTest {
     }
 
     @Test
-    @Config(qualifiers = "zh-rCN-w360dp-h720dp-port-xhdpi")
+    @Config(qualifiers = "zh-rCN-w360dp-h280dp-land-xhdpi")
     fun activeShareCanAlwaysBeStoppedAndAnErrorOffersSettings() {
         var status by mutableStateOf(HostStatus(HostPhase.Waiting))
         var show = false
@@ -88,20 +124,18 @@ class RemoteControlsUiTest {
     }
 
     @Test
-    @Config(qualifiers = "zh-rCN-w360dp-h720dp-port-xhdpi")
+    @Config(qualifiers = "zh-rCN-w360dp-h160dp-land-xhdpi")
     fun hostRestrictionRemovesInputAndSurvivesToolbarRoundTrip() {
-        val quality = CoreEvent.Quality(
-            rttMs = 42, lossPermille = 0, queueMs = 2, fps = 30, recvKbps = 3500, decodeMs = 1,
-            width = 1280, height = 720, routerMs = 1, decoder = "test", fec = "",
-        )
         var state by mutableStateOf(session().copy(quality = quality).hostRestriction(true, 2L))
         var ended = false
         app.setContent {
-            SessionToolbar(
-                state, false, onBottom = {}, onKeyboard = { error("Input not granted") },
-                onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
-                onViewOnly = { error("Host locked") }, onDisconnect = { ended = true },
-            )
+            SampleDesktop {
+                SessionToolbar(
+                    state, false, onBottom = {}, onKeyboard = { error("Input not granted") },
+                    onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
+                    onViewOnly = { error("Host locked") }, onDisconnect = { ended = true },
+                )
+            }
         }
         icon(R.string.toolbar_keyboard).assertDoesNotExist()
         icon(R.string.view_only_resume).assertDoesNotExist()
@@ -115,13 +149,15 @@ class RemoteControlsUiTest {
         app.runOnIdle { assertTrue(ended) }
     }
 
-    @Test fun narrowToolbarKeepsActionsAndShowsRetryWhileCollapsed() {
-        var state by mutableStateOf(session())
+    @Test
+    @Config(qualifiers = "w248dp-h320dp-port-xhdpi")
+    fun narrowToolbarKeepsActionsAndShowsRetryWhileCollapsed() {
+        var state by mutableStateOf(session().copy(quality = quality))
         var ime by mutableStateOf(false)
         var disconnected = false
         app.setContent {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.5f)) {
-                Box(Modifier.width(248.dp)) {
+                SampleDesktop {
                     SessionToolbar(
                         state, ime && state.input != null, onBottom = {}, onKeyboard = { ime = !ime },
                         onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
@@ -135,6 +171,7 @@ class RemoteControlsUiTest {
             }
         }
         icon(R.string.toolbar_hide).assertIsDisplayed()
+        icon(R.string.toolbar_disconnect).assertWidthIsAtLeast(48.dp)
         app.saveUiShot("session-narrow")
         val hide = icon(R.string.toolbar_hide).getBoundsInRoot()
         assertTrue("Hide must have a 48 dp target, got $hide", hide.right - hide.left >= 48.dp)
@@ -142,9 +179,11 @@ class RemoteControlsUiTest {
         icon(R.string.view_only).performClick()
         icon(R.string.toolbar_keyboard).assertDoesNotExist()
         text(R.string.view_only_active).assertIsDisplayed()
+        app.saveUiShot("session-local-watch")
         icon(R.string.view_only_resume).performClick()
         icon(R.string.toolbar_hide).performClick()
         icon(R.string.toolbar_show).assertIsDisplayed()
+        app.saveUiShot("session-collapsed")
         app.runOnIdle { state = state.retrying(CoreEvent.Reconnecting(2, "")) }
         val retry = RuntimeEnvironment.getApplication().getString(R.string.session_reconnecting, 2)
         app.onNodeWithText(retry).assertIsDisplayed()
@@ -154,7 +193,9 @@ class RemoteControlsUiTest {
         app.runOnIdle { assertTrue(disconnected) }
     }
 
-    @Test fun shortcutKeySendsChordAndReleasesModifier() {
+    @Test
+    @Config(qualifiers = "w375dp-h56dp-land-xhdpi")
+    fun shortcutKeySendsChordAndReleasesModifier() {
         var state by mutableStateOf(session())
         val keys = checkNotNull(state.input).shortcuts
         var emitted = emptyList<KeyAction>()
@@ -184,7 +225,8 @@ class RemoteControlsUiTest {
                 emitted,
             )
         }
-        icon(R.string.session_key_left).performScrollTo().assertWidthIsAtLeast(48.dp).performClick()
+        icon(R.string.session_key_left).performScrollTo().assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp).performClick()
         app.runOnIdle {
             assertEquals(
                 listOf(KeyAction(KeyEvent.KEYCODE_DPAD_LEFT, true), KeyAction(KeyEvent.KEYCODE_DPAD_LEFT, false)),
@@ -199,7 +241,9 @@ class RemoteControlsUiTest {
         text(R.string.key_tab).assertDoesNotExist()
     }
 
-    @Test fun connectionCanBeCancelledInShortLandscapeWindow() {
+    @Test
+    @Config(qualifiers = "w375dp-h176dp-land-xhdpi")
+    fun connectionCanBeCancelledInShortLandscapeWindow() {
         var cancelled = false
         app.setContent {
             Box(Modifier.width(375.dp).height(176.dp)) {
@@ -209,5 +253,56 @@ class RemoteControlsUiTest {
         app.saveUiShot("session-connecting-short")
         text(R.string.session_cancel).assertIsDisplayed().performClick()
         app.runOnIdle { assertTrue(cancelled) }
+    }
+
+    @Test
+    fun selectedColorInterpolatesAndPowerSavingAppliesImmediately() {
+        val power = checkNotNull(RuntimeEnvironment.getApplication().getSystemService(android.os.PowerManager::class.java))
+        val manager = shadowOf(power)
+        val before = power.isPowerSaveMode
+        // Robolectric can start with system animators disabled. Set the scale in this
+        // isolated Android 34 sandbox only, then restore it even if a check fails.
+        val durationScale = ValueAnimator.getDurationScale()
+        fun scale(value: Float) {
+            ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+                .invoke(null, value)
+        }
+        var active by mutableStateOf(false)
+        val samples = mutableListOf<Color>()
+        val off = PeerDeskLightColors.surfaceVariant
+        val on = PeerBlue
+        try {
+            manager.setIsPowerSaveMode(false)
+            scale(1f)
+            assertTrue(ValueAnimator.areAnimatorsEnabled())
+            app.setContent {
+                val color = feedbackColor(if (active) on else off)
+                SideEffect { samples += color }
+                Box(Modifier.width(64.dp).height(48.dp).background(color))
+            }
+            // Observe committed recompositions. Sampling an external variable between
+            // clock ticks can race Android's delivery of snapshot notifications.
+            fun toggle(value: Boolean): List<Color> {
+                app.runOnIdle {
+                    samples.clear()
+                    active = value
+                }
+                return app.runOnIdle { samples.toList() }
+            }
+            val frames = toggle(true)
+            println("Animated state samples: $frames")
+            assertTrue("No intermediate state in $frames", frames.any { it != off && it != on })
+            assertEquals(on, frames.last())
+            manager.setIsPowerSaveMode(true)
+            val saving = toggle(false)
+            assertEquals(listOf(off), saving.distinct())
+            manager.setIsPowerSaveMode(false)
+            scale(0f)
+            val reduced = toggle(true)
+            assertEquals(listOf(on), reduced.distinct())
+        } finally {
+            scale(durationScale)
+            manager.setIsPowerSaveMode(before)
+        }
     }
 }

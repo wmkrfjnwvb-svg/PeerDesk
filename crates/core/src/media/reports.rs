@@ -136,6 +136,69 @@ impl Schedule {
     }
 }
 
+/// QUIC 数据报没有可靠重发。首图分批到达时，反向漏掉一份反馈就可能使整帧
+/// 无法对账。只在首次肯定签收时顺带重报连续的原始到达记录。发送历史按序号
+/// 一次性取出，所以已经处理过的片不会重复记账，也不需要另发包或更改协议。
+#[derive(Debug, Default)]
+pub struct StartupHistory {
+    prior: Option<super::ArrivalReport>,
+    finished: bool,
+}
+
+impl StartupHistory {
+    /// 只保护短的首图，超出上限或 MTU 时原样保留本次反馈和所有补片请求。
+    pub fn protect(&mut self, body: &mut Vec<u8>, max_payload: usize) {
+        const LIMIT: usize = 128;
+        if self.finished {
+            return;
+        }
+        let Ok((feedback, nacks, report)) = decode_feedback_v2(body) else {
+            self.finished = true;
+            return;
+        };
+        self.finished = feedback.floor != 0;
+        if self.finished && (feedback.floor != 1 || !feedback.confirms(1)) {
+            return;
+        }
+        let previous = self.prior.take();
+        let combined = match (previous, report) {
+            (None, None) => return,
+            (None, Some(report)) => {
+                if self.finished || report.arrivals.len() > LIMIT {
+                    self.finished = true;
+                    return;
+                }
+                report
+            }
+            (Some(prior), None) => prior,
+            (Some(mut prior), Some(report)) => {
+                let next = prior
+                    .base_seq
+                    .wrapping_add(u32::try_from(prior.arrivals.len()).unwrap_or(u32::MAX));
+                if report.base_seq != next
+                    || prior.arrivals.len().saturating_add(report.arrivals.len()) > LIMIT
+                {
+                    self.finished = true;
+                    return;
+                }
+                prior.arrivals.extend(report.arrivals);
+                prior
+            }
+        };
+        if !self.finished {
+            self.prior = Some(combined);
+            return;
+        }
+        // 不把缺口改成肯定结果，也不重复回报包含丢失的窗口。
+        if feedback.loss_permille == 0 && combined.arrivals.iter().all(Option::is_some) {
+            let extended = encode_feedback_v2(&feedback, &nacks, Some(&combined));
+            if extended.len() <= max_payload {
+                *body = extended;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

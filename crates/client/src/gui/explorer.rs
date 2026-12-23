@@ -1236,7 +1236,10 @@ impl DeletePrompt {
 
     fn names(&self, s: &'static Strings) -> String {
         let names: Vec<&str> = self.items.iter().take(3).map(|i| i.name.as_str()).collect();
-        let joined = names.join("、");
+        let joined = names.join(match s.lang {
+            super::i18n::Lang::Zh => "、",
+            super::i18n::Lang::En => ", ",
+        });
         if self.items.len() > 3 {
             s.fm_and_more
                 .replace("{first}", &joined)

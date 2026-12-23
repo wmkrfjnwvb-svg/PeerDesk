@@ -8,7 +8,9 @@ use eframe::egui::{self, RichText};
 use super::i18n::Strings;
 use super::launch::{banner, Banner};
 use super::state::ViewPhase;
-use super::theme::{icon, notice, Palette, Signal};
+use super::theme::{
+    font, icon, notice, quiet_icon, secondary_button, text, ControlSize, Palette, Signal, Weight,
+};
 
 /// 用户在状态条上点了什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,32 +35,56 @@ pub fn show(
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             notice(ui, p, line.signal, |ui, colors| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     if line.busy {
-                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.add(egui::Spinner::new().size(font::ICON));
                     } else if line.signal == Signal::Problem {
-                        ui.label(RichText::new(icon::WARNING).color(colors.solid));
+                        ui.label(
+                            RichText::new(icon::WARNING)
+                                .size(font::ICON)
+                                .color(colors.solid),
+                        );
                     }
-                    ui.label(RichText::new(&line.text).color(colors.text));
-                    if !line.fix.is_empty() {
-                        ui.label(RichText::new(&line.fix).color(colors.text));
-                    }
-                    let label = if line.busy { s.cancel } else { s.close };
-                    if ui.button(label).clicked() {
-                        click = Some(if line.busy {
-                            Click::Cancel
-                        } else {
-                            Click::Close
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if line.busy { s.cancel } else { s.close };
+                        if secondary_button(ui, p, label, ControlSize::Small, true).clicked() {
+                            click = Some(if line.busy {
+                                Click::Cancel
+                            } else {
+                                Click::Close
+                            });
+                        }
+                        if !line.details.is_empty()
+                            && quiet_icon(ui, p, icon::COPY, s.copy_details)
+                                .on_hover_text(&line.details)
+                                .clicked()
+                        {
+                            ui.ctx().copy_text(line.details.clone());
+                        }
+                        ui.vertical(|ui| {
+                            if line.fix.is_empty() {
+                                let height = ui.text_style_height(&egui::TextStyle::Body);
+                                ui.add_space((ControlSize::Small.height() - height).max(0.) * 0.5);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    text(&line.text, font::BODY, Weight::Semibold)
+                                        .color(colors.text),
+                                )
+                                .wrap(),
+                            );
+                            if !line.fix.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&line.fix)
+                                            .size(font::SMALL)
+                                            .color(colors.text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         });
-                    }
-                    if !line.details.is_empty()
-                        && ui
-                            .small_button(icon::COPY)
-                            .on_hover_text(&line.details)
-                            .clicked()
-                    {
-                        ui.ctx().copy_text(line.details.clone());
-                    }
+                    });
                 });
             });
         });

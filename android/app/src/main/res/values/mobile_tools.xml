@@ -32,4 +32,7 @@
     <string name="mt_hide">Hide input</string>
     <string name="mt_unhide">Show input</string>
     <string name="mt_no_locations">No remote locations are available.</string>
+    <string name="mt_backspace">Backspace</string>
+    <string name="mt_hidden">Hidden input</string>
+    <string name="mt_dismiss">Dismiss message</string>
 </resources>

@@ -18,7 +18,7 @@ mod allocation;
 mod resources;
 mod service;
 pub use allocation::{SendBudget, Traffic};
-pub use service::{FrameStart, PendingReference, ServiceBudget, REFINE_STEP_US};
+pub use service::{FrameStart, PendingReference, ServiceBudget, StartupBudget, REFINE_STEP_US};
 pub mod budget;
 mod decode_cadence;
 mod feedback_in;
@@ -463,6 +463,8 @@ pub struct FrameJob {
     pub service: Option<ServiceBudget>,
     /// 额外的大帧上限（字节），只作用于该任务。
     pub burst_limit: Option<usize>,
+    /// 新的可用带宽足够支付上次静止画面未能启动的一档。
+    pub retry_refine: bool,
     /// 上次之后判定丢失的帧。
     pub lost: Vec<u32>,
     /// 上次之后最新的确认 `(floor, mask)`。
@@ -532,6 +534,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
     encoder.set_burst_limit(job.burst_limit);
+    encoder.set_refine_retry(job.retry_refine);
     encoder.set_service_budget(job.service);
     encoder.set_pace(Pace {
         at: job.started,
@@ -629,6 +632,10 @@ pub struct MediaSender {
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
+    /// 上次在同一静止画面上无法容纳的单步额度。单位 bit/s。
+    refine_rate: Option<(Time, u64)>,
+    /// 同时只能有一个编码任务。若其间换路、换尺寸或换源，旧报价作废。
+    refine_cancelled: bool,
     /// 上次因交网预算不足暂缓。只由下一次成功发布消费。
     deferred: bool,
     network: Network,
@@ -649,10 +656,11 @@ pub struct MediaSender {
     /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_budget_at`]）。
     sent_start: Option<Time>,
     frame_interval_us: u64,
-    /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
+    startup: service::Startup,
     inter_cost: overlap::InterCost,
     /// 上次开编后首次变化。后来的采集继续合并，不重置最早等待时刻。
     input_since: Option<Time>,
+    /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -726,6 +734,8 @@ impl MediaSender {
             notes: (Vec::new(), None),
             deferred: false,
             refine: false,
+            refine_rate: None,
+            refine_cancelled: false,
             flight: flight::Flight::default(),
             last_frame: 0,
             reference: reference::Reference::default(),
@@ -739,6 +749,7 @@ impl MediaSender {
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
+            startup: service::Startup::default(),
             inter_cost: overlap::InterCost::default(),
             input_since: None,
             encode_us: 0,
@@ -1262,6 +1273,9 @@ impl MediaSender {
             return;
         };
         let further = Self::probe_reached_target(p.round_bps, p.target_bps);
+        if self.reports && further && p.round_bps != 0 {
+            self.startup.confirmed(p.round_bps);
+        }
         if further && p.target_bps < self.cfg.max_bps {
             let next = p
                 .round_bps
@@ -1639,10 +1653,17 @@ impl MediaSender {
         self.net_event(now, NetCause::EncoderDropped);
     }
 
+    /// 控制端已操作，画面可能还没来得及更新。立即结束首屏加速。
+    pub const fn end_startup_refinement(&mut self) {
+        self.startup.stop();
+    }
+
     /// 采集到的画面变了（编码器在别的线程时由会话循环调用；[`Self::on_frame`] 自己会调）。
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
+        self.cancel_refine();
+        self.startup.changed(now);
         self.scale.on_change(now);
         self.input_since.get_or_insert(now);
         if let Some(latest) = self.recent.back_mut() {
@@ -1680,6 +1701,10 @@ impl MediaSender {
         let view = view.filter(|(w, h)| *w > 0 && *h > 0);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
+            if self.last_frame != 0 {
+                self.startup.stop();
+            }
+            self.cancel_refine();
             self.refresh.view = true;
             self.event(format!(
                 "控制端显示区域 {:?} → {view:?}（像素，None 表示不限）",
@@ -1723,6 +1748,28 @@ impl MediaSender {
         self.frame_demand(false).wanted()
     }
 
+    fn cancel_refine(&mut self) {
+        self.refine_rate = None;
+        self.refine_cancelled = true;
+    }
+
+    fn can_retry_refine(&self, now: Time) -> bool {
+        self.refine_rate.is_some_and(|(quoted, minimum)| {
+            // 操作间的短暂停顿不能再塞一帧。等满一轮静止探测，
+            // 且必须是此后到达的新证据，不能靠旧的跟发限额到期触发。
+            self.network.rate_age_us(now).is_some_and(|age| {
+                age.saturating_add(IDLE_PROBE_FIRST_US) <= now.since(quoted)
+                    && age <= self.cfg.policy.rate_stale_after_us
+            }) && self.oldest_unacked().is_none()
+                && self.notes.0.is_empty()
+                && self.last_observation().is_some_and(|o| {
+                    o.feedback.loss_permille == 0
+                        && u64::from(o.feedback.queue_delay_us) < budget::QUEUE_TARGET_US
+                })
+                && self.budget_inputs(now).link_bps >= minimum
+        })
+    }
+
     /// 只读快照。需求合并在这里完成，采集端和仿真不各自决定要不要出帧。
     #[must_use]
     pub fn frame_demand(&self, changed: bool) -> Demand {
@@ -1731,7 +1778,8 @@ impl MediaSender {
             encoder: self
                 .encoder
                 .as_ref()
-                .map_or(self.refine, |e| e.wants_refine()),
+                .map_or(self.refine, |e| e.wants_refine())
+                || (!changed && self.can_retry_refine(self.clock)),
             loss_notice: !self.notes.0.is_empty(),
             refresh: self.refresh,
         }
@@ -1906,6 +1954,10 @@ impl MediaSender {
         }
         // 保留所有请求到预算做好为止，开编和只读观察使用同一份需求。
         let plan = self.frame_budget_at(now);
+        let retry_refine =
+            self.can_retry_refine(now) && plan.burst_limit.is_none() && !plan.rate_stale();
+        self.refine_rate = None;
+        self.refine_cancelled = false;
         #[cfg(feature = "network-trace")]
         if self.codec == Codec::H264 {
             diag::event(
@@ -1957,6 +2009,7 @@ impl MediaSender {
             service: service.filter(|_| delayed_window.is_none()),
             protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
             burst_limit: plan.burst_limit,
+            retry_refine,
             lost,
             feedback,
             scale_permille,
@@ -1981,6 +2034,8 @@ impl MediaSender {
 
     /// 切路时清空旧路径的放行量证据和帧限速，保留在途参考。
     pub fn delivery_path_changed(&mut self, now: Time) {
+        self.cancel_refine();
+        self.startup.stop();
         self.network.path_changed(now);
         self.decode_cadence.reset_path(now);
         for kept in &mut self.recent {
@@ -2089,7 +2144,22 @@ impl MediaSender {
     ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
         let status = refine.into();
-        self.refine = status != RefineStatus::Idle;
+        self.refine = matches!(status, RefineStatus::Pending | RefineStatus::Deferred);
+        self.refine_rate = match status {
+            RefineStatus::WaitingForRate(rate)
+                if !self.refine_cancelled
+                    && !job.retry_refine
+                    && encoded.is_none()
+                    && rate > job.link_bps
+                    && rate <= self.cfg.max_bps =>
+            {
+                Some((job.started, rate))
+            }
+            RefineStatus::Idle
+            | RefineStatus::Pending
+            | RefineStatus::Deferred
+            | RefineStatus::WaitingForRate(_) => None,
+        };
         let encode_us = std::mem::take(&mut self.encode_us);
         let Some(encoded) = encoded else {
             if status == RefineStatus::Deferred {
@@ -2098,11 +2168,15 @@ impl MediaSender {
             return Ok(Vec::new());
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
+        self.startup.observe(encode_us);
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）
-        self.next_probe = Some(now.plus(IDLE_PROBE_FIRST_US));
-        self.probe_gap = IDLE_PROBE_FIRST_US.saturating_mul(2);
+        // 一次后台补图不代表用户又动了，保留已有的静止探测退避。
+        if !job.retry_refine || encoded.key {
+            self.next_probe = Some(now.plus(IDLE_PROBE_FIRST_US));
+            self.probe_gap = IDLE_PROBE_FIRST_US.saturating_mul(2);
+        }
         if self.probing.take().is_some() {
             self.idle_verdict(ProbeVerdict::Aborted, "又开始发帧了，结果不用");
         }
@@ -2265,7 +2339,7 @@ impl MediaSender {
         self.recent.push_back(Kept {
             frame: frame_id,
             limit,
-            resume: service::Resume::published(job, deferred && background.is_some(), reserved),
+            resume: service::Resume::published(job, background.is_some(), deferred, reserved),
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)

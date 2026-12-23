@@ -57,8 +57,9 @@ internal fun SectionTabs(items: List<Int>, selected: Int, select: (Int) -> Unit)
                         textAlign = TextAlign.Center, style = MaterialTheme.typography.titleSmall,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant)
-                    if (active) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp)
-                        .background(colors.primary, RoundedCornerShape(2.dp)))
+                    Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth(.65f).height(3.dp)
+                        .background(feedbackColor(if (active) colors.primary else androidx.compose.ui.graphics.Color.Transparent),
+                            RoundedCornerShape(2.dp)))
                 }
             }
         }
@@ -122,7 +123,7 @@ private fun AppearanceSelector(current: Appearance, change: (Appearance) -> Unit
             val active = mode == current
             val shape = RoundedCornerShape(8.dp)
             Column(Modifier.weight(1f).clip(shape)
-                .background(if (active) colors.primaryContainer else colors.surface)
+                .background(feedbackColor(if (active) colors.primaryContainer else colors.surface))
                 .border(if (active) 2.dp else 1.dp, if (active) colors.primary else colors.outlineVariant, shape)
                 .selectable(active, role = Role.RadioButton) { change(mode) }
                 .heightIn(min = 48.dp).padding(8.dp),
@@ -160,7 +161,7 @@ private fun AppearancePreview(mode: Appearance) {
 
 @Composable
 private fun PreferenceCard(title: Int, body: @Composable ColumnScope.() -> Unit) {
-    Surface(shape = RoundedCornerShape(12.dp), border = thinBorder()) {
+    Surface(shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             body()
@@ -206,7 +207,7 @@ private fun AboutApp(vm: PeerDeskViewModel) {
     fun open(url: String) {
         browserFailed = !vm.openPublicPage { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
     }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), border = thinBorder()) {
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(52.dp))

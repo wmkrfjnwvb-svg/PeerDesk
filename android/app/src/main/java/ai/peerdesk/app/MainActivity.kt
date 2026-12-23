@@ -119,31 +119,33 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-// 颜色与桌面 MASTER 一致。可交互边框单独满足非文字控件的对比度。
+// Material 色彩角色在设备、远控和文件工具中共用。
 internal val PeerDeskLightColors = lightColorScheme(
-    primary = Color(0xFF1667E8), onPrimary = Color.White,
-    primaryContainer = Color(0xFFE8F1FF), onPrimaryContainer = Color(0xFF1257C7),
-    secondary = Color(0xFF5A6270), onSecondary = Color.White,
-    secondaryContainer = Color(0xFFE8F1FF), onSecondaryContainer = Color(0xFF1257C7),
-    tertiary = Color(0xFF8A4A06),
-    background = Color(0xFFF4F5F7), onBackground = Color(0xFF15181D),
-    surface = Color.White, onSurface = Color(0xFF15181D),
-    surfaceContainer = Color(0xFFF7F8FA), surfaceContainerHigh = Color.White,
-    surfaceVariant = Color(0xFFE7EAEE), onSurfaceVariant = Color(0xFF5A6270),
-    outline = Color(0xFF818997), outlineVariant = Color(0xFFDDE1E6),
-    error = Color(0xFFC2362F),
+    primary = Color(0xFF1858CE), onPrimary = Color.White,
+    primaryContainer = Color(0xFFE5EFFF), onPrimaryContainer = Color(0xFF164FB5),
+    secondary = Color(0xFF52657D), onSecondary = Color.White,
+    secondaryContainer = Color(0xFFE5EFFF), onSecondaryContainer = Color(0xFF164FB5),
+    tertiary = Color(0xFF925103),
+    background = Color(0xFFF3F6FA), onBackground = Color(0xFF18263A),
+    surface = Color.White, onSurface = Color(0xFF18263A),
+    surfaceContainerLow = Color(0xFFF3F6FA), surfaceContainer = Color(0xFFF3F6FA),
+    surfaceContainerHigh = Color.White, surfaceContainerHighest = Color(0xFFE8EEF6),
+    surfaceVariant = Color(0xFFE8EEF6), onSurfaceVariant = Color(0xFF52657D),
+    outline = Color(0xFF77889D), outlineVariant = Color(0xFFDCE4EE),
+    error = Color(0xFFB62C43), errorContainer = Color(0xFFFFE8EC), onErrorContainer = Color(0xFF862238),
 )
 
 internal val PeerDeskDarkColors = darkColorScheme(
-    primary = Color(0xFF4D9BFF), onPrimary = Color(0xFF111318),
-    primaryContainer = Color(0xFF13294A), onPrimaryContainer = Color(0xFF8CC0FF),
-    secondary = Color(0xFFA9B0BB), onSecondary = Color(0xFF111318),
-    secondaryContainer = Color(0xFF13294A), onSecondaryContainer = Color(0xFF8CC0FF),
-    tertiary = Color(0xFFF5BD7A),
-    background = Color(0xFF111318), onBackground = Color(0xFFECEEF1),
-    surface = Color(0xFF1A1D23), onSurface = Color(0xFFECEEF1),
-    surfaceContainer = Color(0xFF20242B), surfaceContainerHigh = Color(0xFF20242B),
-    surfaceVariant = Color(0xFF2A2F38), onSurfaceVariant = Color(0xFFA9B0BB),
-    outline = Color(0xFF737C89), outlineVariant = Color(0xFF30353E),
-    error = Color(0xFFF0786F),
+    primary = Color(0xFF98C1FF), onPrimary = Color(0xFF101722),
+    primaryContainer = Color(0xFF203D62), onPrimaryContainer = Color(0xFFBAD5FF),
+    secondary = Color(0xFFABBDD3), onSecondary = Color(0xFF101722),
+    secondaryContainer = Color(0xFF203D62), onSecondaryContainer = Color(0xFFBAD5FF),
+    tertiary = Color(0xFFFBC17A),
+    background = Color(0xFF101722), onBackground = Color(0xFFEDF3FC),
+    surface = Color(0xFF192332), onSurface = Color(0xFFEDF3FC),
+    surfaceContainerLow = Color(0xFF152030), surfaceContainer = Color(0xFF202E40),
+    surfaceContainerHigh = Color(0xFF202E40), surfaceContainerHighest = Color(0xFF293950),
+    surfaceVariant = Color(0xFF293950), onSurfaceVariant = Color(0xFFABBDD3),
+    outline = Color(0xFF8399B4), outlineVariant = Color(0xFF2F4055),
+    error = Color(0xFFFFA1AC), errorContainer = Color(0xFF48202D), onErrorContainer = Color(0xFFFFCCD3),
 )

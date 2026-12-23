@@ -2131,3 +2131,37 @@ fn server_receives_matching_real_records_after_viewer_closes() {
     drop(h);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn replacing_a_preview_releases_the_old_surface_outside_the_slot_lock() {
+    use peerdesk_core::frame::{GpuFrame, GpuHandle, Nv12};
+    #[derive(Debug)]
+    struct Surface(std::sync::Weak<FrameSlot>);
+
+    impl GpuFrame for Surface {
+        fn size(&self) -> (u16, u16) {
+            (16, 16)
+        }
+        fn handle(&self) -> GpuHandle {
+            GpuHandle::None
+        }
+        fn read_nv12(&self) -> Result<Nv12, peerdesk_core::Error> {
+            Nv12::new(16, 16, vec![0; 384])
+        }
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            let slot = self.0.upgrade().unwrap();
+            assert!(slot.image.try_lock().is_ok());
+        }
+    }
+
+    let slot = Arc::new(FrameSlot::default());
+    let preview = || Picture::Gpu(Arc::new(Surface(Arc::downgrade(&slot))));
+    let deadline = Some(Instant::now() + startup::LIMIT);
+    assert!(slot.put(1, preview(), deadline));
+    assert!(!slot.put(2, preview(), deadline));
+    assert!(slot.begin_stream());
+    assert_eq!(slot.frames(), 0);
+}

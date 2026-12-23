@@ -26,8 +26,8 @@ use super::terminal::texts::{
 };
 use super::terminal::view::{Io, TermView};
 use super::theme::{
-    empty_state, font, icon, icon_button, notice, primary_button, radius, secondary_button, space,
-    text, ControlSize, Palette, Signal, Weight,
+    empty_state, font, icon, icon_button, notice, primary_button, quiet_icon, radius,
+    secondary_button, size, space, text, ControlSize, Palette, Signal, Weight,
 };
 
 /// 一个远程会话（观看窗口）：标题、连接、状态。
@@ -139,6 +139,71 @@ fn link_key(link: &Arc<Link>) -> usize {
     Arc::as_ptr(link) as usize
 }
 
+fn terminal_shortcut(key: char) -> String {
+    if cfg!(target_os = "macos") {
+        format!("Cmd+{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
+}
+
+/// 先给接回按钮留出宽度，长会话名和时间说明按剩余空间截短。
+fn session_row(ui: &mut egui::Ui, p: &Palette, s: &Strings, info: &SessionInfo, now: u64) -> bool {
+    let name = session_label(info, s);
+    let meta = session_meta(info, now, s);
+    let mut picked = false;
+    let row = ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), space::S48),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let ink = if info.exited { p.muted } else { p.accent.text };
+            let (tile, _) = ui
+                .allocate_exact_size(egui::Vec2::splat(size::CONTROL_SMALL), egui::Sense::hover());
+            ui.painter().rect_filled(
+                tile,
+                radius::CONTROL,
+                if info.exited {
+                    p.row_hover
+                } else {
+                    p.accent.soft
+                },
+            );
+            ui.painter().text(
+                tile.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::TERMINAL_WINDOW,
+                super::theme::font_id(font::ICON, Weight::Regular),
+                ink,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button =
+                    secondary_button(ui, p, s.term_pick_reattach, ControlSize::Small, true);
+                if button.has_focus() {
+                    button.scroll_to_me(None);
+                }
+                picked = button.clicked();
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = space::S2;
+                    ui.add(egui::Label::new(text(&name, font::BODY, Weight::Semibold)).truncate())
+                        .on_hover_text(name);
+                    ui.add(
+                        egui::Label::new(RichText::new(&meta).size(font::SMALL).color(p.muted))
+                            .truncate(),
+                    )
+                    .on_hover_text(meta);
+                });
+            });
+        },
+    );
+    let bounds = row.response.rect;
+    ui.painter().hline(
+        (bounds.left() + space::S36)..=bounds.right(),
+        bounds.bottom() - 0.5,
+        egui::Stroke::new(size::LINE, p.line_soft),
+    );
+    picked
+}
+
 impl TerminalWindow {
     /// 创建（不打开）。`no_cjk_font` 是字体装好后的结果。
     #[must_use]
@@ -200,7 +265,14 @@ impl TerminalWindow {
         if matches!(scenario, Preview::Connecting | Preview::WrongPassword) {
             self.preview_phase = Some(match scenario {
                 Preview::WrongPassword => ViewPhase::Ended {
-                    status: super::state::Status::error("密码不对"),
+                    // 预览沿用真实认证失败的本地化原因、处理建议和可复制详情。
+                    status: super::state::Status::failed(
+                        peerdesk_net::reason::Failure {
+                            reason: peerdesk_net::reason::Reason::WrongPassword,
+                            details: "wrong_password".into(),
+                        },
+                        self.s,
+                    ),
                     summary: None,
                     route: None,
                     notice: None,
@@ -523,10 +595,20 @@ impl TerminalWindow {
         let p = Palette::of(ctx);
         let s = self.s;
         let dark = ctx.style().visuals.dark_mode;
-        self.shortcuts(ctx, dark);
-        egui::TopBottomPanel::top("term-tabs")
-            .exact_height(36.0)
-            .show(ctx, |ui| self.tab_bar(ui, &p, dark));
+        if self.picker.is_none() {
+            self.shortcuts(ctx, dark);
+        }
+        if !self.tabs.is_empty() {
+            egui::TopBottomPanel::top("term-tabs")
+                .exact_height(space::S48)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.bg)
+                        .inner_margin(egui::Margin::symmetric(8, 8)),
+                )
+                .show(ctx, |ui| self.tab_bar(ui, &p, dark));
+        }
         if self.no_cjk_font
             || self
                 .tabs
@@ -552,16 +634,61 @@ impl TerminalWindow {
             });
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Scheme::for_dark(dark).bg))
+            .frame(egui::Frame::new().fill(if self.picker.is_some() {
+                p.bg
+            } else {
+                Scheme::for_dark(dark).bg
+            }))
             .show(ctx, |ui| {
                 if self.picker.is_some() {
-                    self.picker_ui(ui, &p, dark);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.picker_ui(ui, &p, dark);
+                        });
                 } else if self.tabs.is_empty() {
+                    ui.add_space(((ui.available_height() - 160.) / 2.).max(0.));
                     empty_state(ui, &p, icon::TERMINAL_WINDOW, s.term_no_tabs);
+                    ui.vertical_centered(|ui| {
+                        if secondary_button(ui, &p, s.close, ControlSize::Medium, true).clicked() {
+                            self.open = false;
+                        }
+                    });
                 } else {
                     self.terminal_ui(ui, &p, now);
                 }
             });
+        // 反馈独立于可滚动的标签，长错误不会挤掉右上角菜单。
+        if let Some((note, at)) = &self.note {
+            if let Some(left) = Duration::from_secs(3).checked_sub(at.elapsed()) {
+                egui::Area::new(egui::Id::new("terminal-note"))
+                    .anchor(
+                        egui::Align2::RIGHT_BOTTOM,
+                        egui::vec2(-space::S12, -space::S12),
+                    )
+                    .interactable(false)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.set_max_width(
+                            (ctx.screen_rect().width() - space::S36).clamp(120., 400.),
+                        );
+                        egui::Frame::popup(ui.style())
+                            .fill(p.surface)
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        text(note, font::SMALL, Weight::Medium).color(p.ink),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+                ctx.request_repaint_after(left);
+            } else {
+                self.note = None;
+            }
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
@@ -570,6 +697,12 @@ impl TerminalWindow {
             // Only the tab strip scrolls. Reserve both controls even when titles are long.
             let reserved = (ControlSize::Small.height() + ui.spacing().item_spacing.x) * 2.;
             let available = (ui.available_width() - reserved).max(0.);
+            ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                floating_allocated_width: 0.,
+                floating_width: space::S2,
+                bar_width: space::S4,
+                ..egui::style::ScrollStyle::thin()
+            };
             egui::ScrollArea::horizontal()
                 .id_salt("terminal-tabs")
                 .max_width(available)
@@ -577,40 +710,52 @@ impl TerminalWindow {
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| self.tabs_ui(ui, p));
                 });
+            if self.picker.is_some() {
+                return;
+            }
             if let Some(device) = self.current_device() {
-                if icon_button(ui, p, icon::PLUS, s.term_new_tab, ControlSize::Small).clicked() {
+                let hint = format!("{}  {}", s.term_new_tab, terminal_shortcut('T'));
+                if icon_button(ui, p, icon::PLUS, &hint, ControlSize::Small).clicked() {
                     self.add_tab(&device, Tab::open(), dark);
                 }
+            }
+            if self.tabs.is_empty() {
+                return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let more = icon_button(ui, p, icon::DOTS_THREE, s.term_more, ControlSize::Small);
                 egui::Popup::menu(&more).show(|ui| {
+                    ui.set_min_width(196.);
+                    ui.spacing_mut().interact_size.y = size::CONTROL_SMALL;
+                    if let Some(device) = self.current_device() {
+                        if ui.button(s.term_reattach_menu).clicked() {
+                            self.open_for(&device);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     let live = self
                         .tabs
                         .get(self.active)
                         .is_some_and(|e| e.view.tab().can_type());
                     if ui
-                        .add_enabled(live, egui::Button::new(s.term_end_session))
+                        .add_enabled(
+                            live,
+                            egui::Button::new(
+                                RichText::new(s.term_end_session).color(p.problem.text),
+                            ),
+                        )
                         .on_hover_text(s.term_end_hint)
                         .clicked()
                     {
+                        ui.close();
                         if let Some(e) = self.tabs.get_mut(self.active) {
                             if e.view.end_session() {
                                 self.detach(self.active);
                             }
                         }
                     }
-                    if let Some(device) = self.current_device() {
-                        if ui.button(s.term_reattach_menu).clicked() {
-                            self.open_for(&device);
-                        }
-                    }
                 });
-                if let Some((note, at)) = &self.note {
-                    if at.elapsed() < Duration::from_millis(1500) {
-                        ui.label(RichText::new(note).color(p.muted));
-                    }
-                }
             });
         });
     }
@@ -651,9 +796,11 @@ impl TerminalWindow {
             let galley = ui
                 .painter()
                 .layout_no_wrap(label.clone(), font.clone(), color);
-            let width = galley.size().x + space::S12 + space::S16 + space::S8 + 26.0;
-            let (rect, tab) =
-                ui.allocate_exact_size(egui::vec2(width.min(260.0), 28.0), egui::Sense::click());
+            let width = galley.size().x + space::S24 + space::S36;
+            let (rect, tab) = ui.allocate_exact_size(
+                egui::vec2(width.min(260.0), size::CONTROL_SMALL),
+                egui::Sense::click(),
+            );
             tab.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::Button, true, i == self.active, &label)
             });
@@ -661,21 +808,29 @@ impl TerminalWindow {
                 tab.scroll_to_me(None);
             }
             let close_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - 16.0, rect.center().y),
-                egui::Vec2::splat(20.0),
+                egui::pos2(rect.right() - space::S16, rect.center().y),
+                egui::Vec2::splat(space::S24),
             );
             let close_hit = ui.interact(close_rect, tab.id.with("close"), egui::Sense::click());
             close_hit.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s.term_close_tab)
             });
-            let fill = if i == self.active {
-                p.accent.soft
-            } else if tab.hovered() {
-                p.hover
-            } else {
-                egui::Color32::TRANSPARENT
-            };
-            ui.painter().rect_filled(rect, radius::CONTROL, fill);
+            let active = super::theme::transition(ui, tab.id.with("active-tab"), i == self.active);
+            let hover = super::theme::transition(ui, tab.id.with("pointed-tab"), tab.hovered());
+            let background = super::theme::lerp(p.bg, p.hover, hover);
+            ui.painter().rect_filled(
+                rect,
+                radius::CONTROL,
+                super::theme::lerp(background, p.surface, active),
+            );
+            if active > 0. {
+                let underline = egui::Rect::from_center_size(
+                    rect.center_bottom() - egui::vec2(0., 1.),
+                    egui::vec2((rect.width() - space::S16) * active, size::LINE_STRONG),
+                );
+                ui.painter()
+                    .rect_filled(underline, radius::PILL, p.accent.text);
+            }
             let dot_color = if live {
                 p.direct.solid
             } else if busy {
@@ -690,26 +845,37 @@ impl TerminalWindow {
                 ui.painter()
                     .circle_stroke(dot_at, 3.5, egui::Stroke::new(1.5_f32, dot_color));
             }
+            let label_at = egui::pos2(rect.left() + space::S24, rect.center().y);
+            let room = close_rect.left() - label_at.x - space::S4;
+            let shown = super::theme::middle_ellipsis(ui, &label, room, font.clone());
             ui.painter()
                 .with_clip_rect(ui.clip_rect().intersect(rect.with_max_x(close_rect.left())))
-                .text(
-                    egui::pos2(rect.left() + space::S12 + space::S12, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &label,
-                    font,
-                    color,
-                );
+                .text(label_at, egui::Align2::LEFT_CENTER, shown, font, color);
             if tab.has_focus() {
                 ui.painter().rect_stroke(
                     rect,
                     radius::CONTROL,
-                    egui::Stroke::new(super::theme::size::LINE_STRONG, p.ring),
+                    egui::Stroke::new(size::LINE_STRONG, p.ring),
                     egui::StrokeKind::Inside,
                 );
             }
-            if close_hit.hovered() || close_hit.has_focus() {
-                ui.painter()
-                    .rect_filled(close_rect, radius::CONTROL, p.hover);
+            if close_hit.has_focus() {
+                close_hit.scroll_to_me(None);
+            }
+            let hot = super::theme::transition(
+                ui,
+                close_hit.id.with("close-over"),
+                close_hit.hovered() || close_hit.has_focus(),
+            );
+            ui.painter()
+                .rect_filled(close_rect, radius::CONTROL, p.track.gamma_multiply(hot));
+            if close_hit.has_focus() {
+                ui.painter().rect_stroke(
+                    close_rect,
+                    radius::CONTROL,
+                    egui::Stroke::new(size::LINE_STRONG, p.ring),
+                    egui::StrokeKind::Inside,
+                );
             }
             ui.painter().text(
                 close_rect.center(),
@@ -718,13 +884,21 @@ impl TerminalWindow {
                 super::theme::font_id(font::SMALL, Weight::Regular),
                 p.muted,
             );
-            let _ = close_hit.clone().on_hover_text(s.term_close_tab);
+            let _ = close_hit
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{}  {}", s.term_close_tab, terminal_shortcut('W')));
             let hint = if several_devices {
                 label
             } else {
                 format!("{label} · {}", e.view.device)
             };
-            let _ = tab.clone().on_hover_text(hint);
+            if !close_hit.hovered() {
+                let _ = tab
+                    .clone()
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(hint);
+            }
             if close_hit.clicked() {
                 close = Some(i);
             } else if tab.clicked() {
@@ -745,32 +919,37 @@ impl TerminalWindow {
         };
         let device = picker.device.clone();
         let mut action: Option<Option<u32>> = None;
-        let mut cancel = false;
+        let mut cancel = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut retry = false;
-        ui.add_space(space::S36);
+        let width = (ui.available_width() - 2. * space::S16).clamp(180., 600.);
+        let short = ui.available_height() < 400.;
+        ui.add_space(if short { space::S12 } else { space::S36 });
         ui.vertical_centered(|ui| {
-            ui.set_max_width(560.0);
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0_f32, p.line))
-                .corner_radius(10.0)
-                .inner_margin(egui::Margin::symmetric(24, 20))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+            ui.set_max_width(width);
+            // 连接状态条已经带有底色、描边和内边距。直接展示，给设备码和错误原因留出空间。
+            let banner_phase = picker.phase.as_ref().filter(|phase| {
+                matches!(picker.listing, Listing::Waiting)
+                    && super::launch::banner(phase, &device, s).is_some()
+            });
+            let panel = if banner_phase.is_some() {
+                egui::Frame::new()
+            } else {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.line))
+                    .corner_radius(radius::PANEL)
+                    .inner_margin(egui::Margin::symmetric(20, if short { 12 } else { 16 }))
+            };
+            panel.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     match &picker.listing {
                         Listing::Waiting => {
                             // 连接的进度、没连上的原因（密码不对、对方不在线……）：这个窗口就是连接的界面，
                             // 没有远程画面窗口替它说
-                            let shown = picker
-                                .phase
-                                .as_ref()
-                                .is_some_and(|ph| super::launch::banner(ph, &device, s).is_some());
-                            if shown {
-                                if let Some(phase) = &picker.phase {
-                                    if super::tool_banner::show(ui, p, s, phase, &device).is_some()
-                                    {
-                                        cancel = true;
-                                    }
+                            if let Some(phase) = banner_phase {
+                                if super::tool_banner::show(ui, p, s, phase, &device).is_some() {
+                                    cancel = true;
                                 }
                             } else if picker.since.elapsed() > Duration::from_millis(300) {
                                 // 0.3 秒内不闪提示
@@ -808,14 +987,19 @@ impl TerminalWindow {
                                 ui.label(RichText::new(t.cause).color(colors.text));
                                 ui.label(RichText::new(t.fix).color(colors.text));
                             });
-                            ui.label(RichText::new(why).small().color(p.muted))
+                            if !why.is_empty() {
+                                ui.add(
+                                    egui::Label::new(RichText::new(why).small().color(p.muted))
+                                        .truncate(),
+                                )
                                 .on_hover_text(why);
+                            }
                             ui.add_space(space::S8);
                             ui.horizontal(|ui| {
                                 retry =
                                     primary_button(ui, p, s.term_retry, ControlSize::Medium, true)
                                         .clicked();
-                                cancel = secondary_button(
+                                cancel |= secondary_button(
                                     ui,
                                     p,
                                     s.term_pick_cancel,
@@ -826,50 +1010,53 @@ impl TerminalWindow {
                             });
                         }
                         Listing::Ready(list) => {
-                            ui.label(text(
-                                s.term_pick_title
-                                    .replace("{device}", &device)
-                                    .replace("{n}", &list.len().to_string()),
-                                font::SUBTITLE,
-                                Weight::Semibold,
-                            ));
-                            ui.label(RichText::new(s.term_pick_hint).color(p.muted));
-                            ui.add_space(space::S12);
-                            let now = unix_now();
-                            for info in list {
-                                ui.horizontal(|ui| {
-                                    ui.label(icon::TERMINAL_WINDOW);
-                                    ui.vertical(|ui| {
-                                        ui.label(text(
-                                            session_label(info, s),
-                                            font::BODY,
-                                            Weight::Semibold,
-                                        ));
-                                        ui.label(
-                                            RichText::new(session_meta(info, now, s))
-                                                .small()
-                                                .color(p.muted),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if secondary_button(
-                                                ui,
-                                                p,
-                                                s.term_pick_reattach,
-                                                ControlSize::Medium,
-                                                true,
-                                            )
-                                            .clicked()
-                                            {
-                                                action = Some(Some(info.id));
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.separator();
+                            if short {
+                                ui.spacing_mut().item_spacing.y = space::S4;
                             }
+                            let title = s
+                                .term_pick_title
+                                .replace("{device}", &device)
+                                .replace("{n}", &list.len().to_string());
+                            let title_size = if short { font::SUBTITLE } else { font::HEADING };
+                            let title_font = super::theme::font_id(title_size, Weight::Semibold);
+                            let shown = super::theme::middle_ellipsis(
+                                ui,
+                                &title,
+                                ui.available_width(),
+                                title_font,
+                            );
+                            ui.label(text(shown, title_size, Weight::Semibold))
+                                .on_hover_text(title);
+                            ui.label(
+                                RichText::new(s.term_pick_hint)
+                                    .size(font::SMALL)
+                                    .color(p.muted),
+                            );
+                            ui.separator();
+                            let now = unix_now();
+                            // 预留新建、取消以及边距，首屏不从标题或时间中间截断。
+                            let room = ui.available_height()
+                                - space::S48
+                                - if short { space::S8 } else { space::S24 };
+                            let height = (room / space::S48).floor().max(1.) * space::S48;
+                            ui.spacing_mut().scroll = super::theme::menu_scroll();
+                            ui.visuals_mut().clip_rect_margin = 0.;
+                            egui::ScrollArea::vertical()
+                                .id_salt(("term-session-list", &device))
+                                .min_scrolled_height(space::S48)
+                                .max_height(height)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.;
+                                    for info in list {
+                                        if ui
+                                            .push_id(info.id, |ui| session_row(ui, p, s, info, now))
+                                            .inner
+                                        {
+                                            action = Some(Some(info.id));
+                                        }
+                                    }
+                                });
                             ui.add_space(space::S8);
                             ui.horizontal(|ui| {
                                 if primary_button(ui, p, s.term_pick_new, ControlSize::Medium, true)
@@ -877,7 +1064,7 @@ impl TerminalWindow {
                                 {
                                     action = Some(None);
                                 }
-                                cancel = secondary_button(
+                                cancel |= secondary_button(
                                     ui,
                                     p,
                                     s.term_pick_cancel,
@@ -889,6 +1076,7 @@ impl TerminalWindow {
                         }
                     }
                 });
+            });
         });
         if retry {
             self.open_for(&device);
@@ -924,28 +1112,57 @@ impl TerminalWindow {
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     notice(ui, p, signal, |ui, colors| {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             if t.severity == Severity::Progress || t.severity == Severity::Warning {
-                                ui.add(egui::Spinner::new().size(14.0));
+                                ui.add(egui::Spinner::new().size(font::ICON));
                             }
-                            ui.label(RichText::new(&t.cause).color(colors.text));
-                            if let Some(fix) = &t.fix {
-                                ui.label(RichText::new(fix).color(colors.text));
-                            }
-                            if let Some(a) = t.action {
-                                if ui.button(action_label(a, s)).clicked() {
-                                    action = Some(a);
-                                }
-                            }
-                            if let Some(details) = &t.details {
-                                if ui
-                                    .small_button(icon::COPY)
-                                    .on_hover_text(details.as_str())
-                                    .clicked()
-                                {
-                                    copy_note = Some(clip::copy(&mut SystemTermClip, details));
-                                }
-                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if let Some(a) = t.action {
+                                        if secondary_button(
+                                            ui,
+                                            p,
+                                            action_label(a, s),
+                                            ControlSize::Small,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            action = Some(a);
+                                        }
+                                    }
+                                    if let Some(details) = &t.details {
+                                        if quiet_icon(ui, p, icon::COPY, s.copy_details)
+                                            .on_hover_text(details.as_str())
+                                            .clicked()
+                                        {
+                                            copy_note =
+                                                Some(clip::copy(&mut SystemTermClip, details));
+                                        }
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = space::S4;
+                                        ui.add(
+                                            egui::Label::new(
+                                                text(&t.cause, font::BODY, Weight::Semibold)
+                                                    .color(colors.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if let Some(fix) = &t.fix {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(fix)
+                                                        .size(font::SMALL)
+                                                        .color(colors.text),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                },
+                            );
                         });
                     });
                 });
@@ -964,13 +1181,21 @@ impl TerminalWindow {
         let mut refocus = false;
         if let Some(response) = &shown.response {
             response.context_menu(|ui| {
+                ui.set_max_width(300.);
+                ui.spacing_mut().interact_size.y = size::CONTROL_SMALL;
                 let selected = entry.view.selection_text();
                 let hint =
                     clip::copy_hint(s, selected.is_some(), entry.view.mouse_modes().reporting());
-                let copy = ui.add_enabled(selected.is_some(), egui::Button::new(s.term_copy));
+                let copy = ui.add_enabled(
+                    selected.is_some(),
+                    egui::Button::new(s.term_copy).shortcut_text(terminal_shortcut('C')),
+                );
                 if let Some(hint) = hint {
                     // 点不了时直接写在菜单里说为什么、怎么选（悬停才出的说明容易看不到）
-                    ui.label(RichText::new(hint).small().weak());
+                    ui.add(
+                        egui::Label::new(RichText::new(hint).size(font::SMALL).color(p.muted))
+                            .wrap(),
+                    );
                 }
                 if copy.clicked() {
                     // 和键盘复制、粘贴同一个系统剪贴板，当场写、读回核对（见 terminal/clip.rs）
@@ -980,7 +1205,10 @@ impl TerminalWindow {
                     ui.close();
                 }
                 if ui
-                    .add_enabled(entry.view.tab().can_type(), egui::Button::new(s.term_paste))
+                    .add_enabled(
+                        entry.view.tab().can_type(),
+                        egui::Button::new(s.term_paste).shortcut_text(terminal_shortcut('V')),
+                    )
                     .clicked()
                 {
                     // 点了才读剪贴板，读到就贴进这个终端；贴完把焦点还给终端，接着能打字
@@ -1057,17 +1285,13 @@ mod ui_tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(width, 100.),
+                    egui::vec2(width, 300.),
                 )),
                 events,
                 ..Default::default()
             };
             self.ctx.run(input, |ctx| {
-                egui::TopBottomPanel::top("term-tabs")
-                    .exact_height(36.)
-                    .show(ctx, |ui| {
-                        self.window.tab_bar(ui, &Palette::of(ctx), false);
-                    });
+                self.window.ui(ctx, Instant::now());
             })
         }
 
@@ -1133,5 +1357,96 @@ mod ui_tests {
             bar.window.picker.as_ref().unwrap().device,
             "Studio workstation 7"
         );
+    }
+
+    #[test]
+    fn the_smallest_picker_keeps_new_cancel_and_reattach_reachable() {
+        for s in [&EN, &crate::gui::i18n::ZH] {
+            let mut bar = Strip::new();
+            bar.window.set_strings(s);
+            bar.window.preview(Preview::Picker, b"", false);
+            let list = bar.window.preview_list.as_mut().unwrap();
+            let mut session = list.first().unwrap().clone();
+            session.title = "a long-running command with a long title ".repeat(12);
+            list.clear();
+            for id in 2..32 {
+                session.id = id;
+                list.push(session.clone());
+            }
+            bar.window.step_picker(&[], false);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 300.));
+            let mut frame = |events| bar.frame(480., events);
+            frame(vec![]);
+            let out = frame(vec![]);
+            let rows = out
+                .shapes
+                .iter()
+                .filter(|item| {
+                    let egui::Shape::Text(t) = &item.shape else {
+                        return false;
+                    };
+                    t.galley.text() == s.term_pick_reattach
+                        && screen
+                            .intersect(item.clip_rect)
+                            .contains_rect(t.visual_bounding_rect())
+                })
+                .count();
+            assert!(rows >= 2, "only {rows} complete sessions");
+            for label in [s.term_pick_reattach, s.term_pick_new, s.term_pick_cancel] {
+                assert!(
+                    out.shapes.iter().any(|item| {
+                        let egui::Shape::Text(t) = &item.shape else {
+                            return false;
+                        };
+                        t.galley.text() == label
+                            && screen
+                                .intersect(item.clip_rect)
+                                .contains_rect(t.visual_bounding_rect())
+                    }),
+                    "label {label:?} was clipped"
+                );
+            }
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(bar.window.picker.is_none());
+            assert_eq!(bar.window.tabs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn session_picker_buttons_preserve_the_requested_session() {
+        for s in [&EN, &crate::gui::i18n::ZH] {
+            for label in [s.term_pick_reattach, s.term_pick_cancel, s.term_pick_new] {
+                let mut bar = Strip::new();
+                bar.window.set_strings(s);
+                bar.window.preview(Preview::Picker, b"", false);
+                let first = bar
+                    .window
+                    .preview_list
+                    .as_ref()
+                    .unwrap()
+                    .first()
+                    .unwrap()
+                    .id;
+                bar.window.step_picker(&[], false);
+                bar.click(480., label);
+                assert!(bar.window.picker.is_none());
+                if label == s.term_pick_cancel {
+                    assert_eq!(bar.window.tabs.len(), 1);
+                } else {
+                    assert_eq!(bar.window.tabs.len(), 2);
+                    let current = bar.window.tabs.get(bar.window.active).unwrap();
+                    assert_eq!(
+                        current.view.tab().id(),
+                        (label == s.term_pick_reattach).then_some(first)
+                    );
+                }
+            }
+        }
     }
 }

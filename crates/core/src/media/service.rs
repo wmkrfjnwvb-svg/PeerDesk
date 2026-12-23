@@ -72,6 +72,7 @@ pub struct ServiceBudget {
     repair_pending: bool,
     pub(super) has_input: bool,
     sample: QueueSample,
+    startup: StartupBudget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,12 @@ struct PacketCost {
 }
 
 impl ServiceBudget {
+    /// 静止首屏允许用于选 QP 的净字节数。不会改变拥塞控制或交网速度。
+    #[must_use]
+    pub const fn startup(self) -> StartupBudget {
+        self.startup
+    }
+
     #[must_use]
     pub const fn pending(self) -> PendingReference {
         self.pending
@@ -267,7 +274,8 @@ impl MediaSender {
             return None;
         }
         let (pending, sample) = self.queue_evidence();
-        Some(ServiceBudget {
+        let mut service = ServiceBudget {
+            startup: StartupBudget::default(),
             link_bps: plan.inputs.link_bps,
             queue_us: plan.inputs.queue_delay_us(),
             reserved_bytes: start.reserved_bytes,
@@ -284,7 +292,122 @@ impl MediaSender {
                     .is_some_and(|at| start.at.since(at) < plan.interval_us),
             repair_pending: self.repair_pending(pending),
             fec_permille,
-        })
+        };
+        if self.reports
+            && self.stats.lost == 0
+            && self.scale.permille() == crate::scale::FULL_PERMILLE
+            && !self.key_pending()
+        {
+            service.startup = self.startup.allowance(start.at, plan, service);
+        }
+        Some(service)
+    }
+}
+
+/// 首屏原尺寸关键帧和静止细化各自的预算。均为净码流字节，零表示不加量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartupBudget {
+    pub key_bytes: u64,
+    pub refine_bytes: u64,
+}
+
+/// 只跟踪首次采集后未变化的同一幅画面。首帧在编码时又采到变化也不能重开窗口。
+#[derive(Default, Debug)]
+pub(super) enum Startup {
+    #[default]
+    Waiting,
+    Still {
+        since: Time,
+        busy_us: u64,
+        probe_bps: u64,
+    },
+    Done,
+}
+
+impl Startup {
+    pub(super) fn changed(&mut self, now: Time) {
+        *self = match self {
+            Self::Waiting => Self::Still {
+                since: now,
+                busy_us: 0,
+                probe_bps: 0,
+            },
+            Self::Still { .. } | Self::Done => Self::Done,
+        };
+    }
+
+    pub(super) const fn stop(&mut self) {
+        *self = Self::Done;
+    }
+
+    /// 仅接受逐包报告结算的起步探测。只作为上界，不能代替当前反馈或抬高码率。
+    pub(super) fn confirmed(&mut self, bps: u64) {
+        if let Self::Still { probe_bps, .. } = self {
+            *probe_bps = bps;
+        }
+    }
+
+    pub(super) fn observe(&mut self, us: u64) {
+        if let Self::Still { busy_us, .. } = self {
+            let sample = us.min(REFINE_STEP_US);
+            *busy_us = if *busy_us == 0 {
+                sample
+            } else {
+                (*busy_us * 3 + sample) / 4
+            };
+        }
+    }
+
+    fn allowance(&self, now: Time, plan: &FrameBudget, service: ServiceBudget) -> StartupBudget {
+        let Self::Still {
+            since,
+            busy_us,
+            probe_bps,
+        } = *self
+        else {
+            return StartupBudget::default();
+        };
+        let elapsed = now.since(since);
+        if probe_bps == 0
+            || busy_us == 0
+            || elapsed >= crate::scale::LONG_IDLE_US
+            // 未预留纠错时，额外的大帧一旦需要重传就会挤占下一次切屏。
+            // 这类低排队预算路径保留原有的逐帧细化额度。
+            || service.fec_permille == 0
+            || service.has_input
+            || service.repair_pending
+            || !service.queue_sampled()
+            || service.queue_full()
+            || service.reserved_bytes != 0
+            || plan.big_frame_us == 0
+            || plan.inputs.feedback.is_none_or(|f| f.loss_permille != 0)
+            || plan
+                .rate_age_us
+                .is_none_or(|age| age > plan.rate_stale_after_us.min(crate::scale::IDLE_AFTER_US))
+        {
+            return StartupBudget::default();
+        }
+        // 编码能跟上帧率时沿用逐帧细化节奏，只有已经排空的路径可以直出高清关键帧。
+        // 编码落后时，合并两次实测忙时的额度，仍受单步 200 ms 和纠错封包约束。
+        let slow = busy_us > plan.encoder_interval_us;
+        if !slow && !service.idle() {
+            return StartupBudget::default();
+        }
+        let horizon = if slow {
+            busy_us.saturating_mul(2)
+        } else {
+            plan.big_frame_us
+        }
+        .min(REFINE_STEP_US);
+        let bytes = plan.encoder_bps.min(probe_bps).saturating_mul(horizon) / 8_000_000;
+        let fits = usize::try_from(bytes)
+            .ok()
+            .and_then(|n| service.wire_bytes(n))
+            .is_some_and(|n| n <= service.available(horizon));
+        StartupBudget {
+            key_bytes: if fits && service.idle() { bytes } else { 0 },
+            refine_bytes: if fits && slow { bytes } else { 0 },
+        }
     }
 }
 
@@ -297,16 +420,28 @@ pub(super) enum Resume {
     Normal,
     Published,
     Serving,
+    /// 等到新的速度证据后重报过价的同源静止帧。正常发送，只沿用已测回程。
+    Repriced,
 }
 
 impl Resume {
-    pub(super) fn published(job: &super::FrameJob, resumed: bool, bytes: u64) -> Self {
-        if resumed
+    pub(super) fn published(
+        job: &super::FrameJob,
+        background: bool,
+        deferred: bool,
+        bytes: u64,
+    ) -> Self {
+        if !background {
+            return Self::Normal;
+        }
+        if deferred
             && job
                 .service
                 .is_some_and(|b| bytes > b.available(REFINE_STEP_US))
         {
             Self::Published
+        } else if job.retry_refine {
+            Self::Repriced
         } else {
             Self::Normal
         }
@@ -331,5 +466,183 @@ impl ServiceBudget {
     #[must_use]
     pub const fn prior_parity(self) -> bool {
         self.prior_parity && self.queue_us > 0
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::adaptive::{Feedback, Profile};
+    use crate::media::{budget, SenderConfig};
+    use crate::policy::ContentPolicy;
+
+    fn setup(us: u64) -> (Startup, FrameBudget, ServiceBudget) {
+        let mut startup = Startup::default();
+        startup.changed(Time::ZERO);
+        startup.observe(us);
+        startup.confirmed(8_000_000);
+        let inputs = budget::Inputs {
+            link_bps: 6_000_000,
+            fps: 30,
+            profile: Profile::WIRELESS,
+            feedback: Some(Feedback::default()),
+            prior_age_us: 0,
+        };
+        let plan = inputs.allocate(33_333, None, Some(0), ContentPolicy::OFFICE);
+        let mut sender = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        sender.set_fec(Fec::Rs);
+        let mut service = sender
+            .service_budget(Time::ZERO.into(), &plan, 150)
+            .unwrap();
+        service.sample = QueueSample::Other;
+        (startup, plan, service)
+    }
+
+    #[test]
+    fn fast_encoding_keeps_regular_refinement_and_slow_encoding_has_a_wire_cap() {
+        let (mut startup, plan, service) = setup(9_413);
+        let quote = |s: &Startup| s.allowance(Time(600_000), &plan, service);
+        let fast = quote(&startup);
+        assert!(fast.key_bytes > 0);
+        assert_eq!(fast.refine_bytes, 0);
+        startup.observe(200_000);
+        let slower = quote(&startup);
+        assert!(slower.refine_bytes > fast.key_bytes);
+        for _ in 0..5 {
+            startup.observe(u64::MAX);
+        }
+        let slow = quote(&startup);
+        assert!(slow.refine_bytes > slower.refine_bytes);
+        assert_eq!(
+            slow.refine_bytes,
+            plan.encoder_bps * REFINE_STEP_US / 8_000_000
+        );
+        let cost = service
+            .wire_bytes(usize::try_from(slow.refine_bytes).unwrap())
+            .unwrap();
+        assert!(cost <= service.available(REFINE_STEP_US));
+    }
+
+    #[test]
+    fn fresh_feedback_alone_does_not_replace_a_failed_start_probe() {
+        let (_, plan, service) = setup(150_000);
+        let mut startup = Startup::default();
+        startup.changed(Time::ZERO);
+        startup.observe(150_000);
+        let quote = |s: &Startup| s.allowance(Time(600_000), &plan, service);
+        assert_eq!(quote(&startup), StartupBudget::default());
+        startup.confirmed(2_000_000);
+        assert_eq!(quote(&startup).refine_bytes, 50_000);
+        startup.stop();
+        startup.confirmed(8_000_000);
+        assert_eq!(quote(&startup), StartupBudget::default());
+    }
+
+    #[test]
+    fn unprotected_startup_preserves_the_switch_budget_even_after_a_good_probe() {
+        let (startup, plan, service) = setup(150_000);
+        let mut inputs = plan.inputs;
+        inputs.profile = Profile::STABLE;
+        let plan = inputs.allocate(33_333, None, Some(0), ContentPolicy::OFFICE);
+        let service = ServiceBudget {
+            fec_permille: 0,
+            ..service
+        };
+        assert!(service.idle());
+        assert_eq!(
+            startup.allowance(Time(900_000), &plan, service),
+            StartupBudget::default()
+        );
+    }
+
+    #[test]
+    fn startup_requires_recent_delivery_and_clean_queues() {
+        let (startup, plan, service) = setup(150_000);
+        let now = Time(900_000);
+        let no = StartupBudget::default();
+        assert_ne!(startup.allowance(now, &plan, service), no);
+        for blocked in [
+            ServiceBudget {
+                reserved_bytes: 1,
+                ..service
+            },
+            ServiceBudget {
+                sample: QueueSample::Empty,
+                ..service
+            },
+            ServiceBudget {
+                repair_pending: true,
+                ..service
+            },
+            ServiceBudget {
+                has_input: true,
+                ..service
+            },
+            ServiceBudget {
+                queue_us: budget::QUEUE_TARGET_US,
+                ..service
+            },
+            ServiceBudget {
+                fec_permille: 1000,
+                ..service
+            },
+        ] {
+            assert_eq!(startup.allowance(now, &plan, blocked), no);
+        }
+        let mut loss = plan;
+        loss.inputs.feedback = Some(Feedback {
+            loss_permille: 1,
+            ..Feedback::default()
+        });
+        assert_eq!(startup.allowance(now, &loss, service), no);
+        for rate_age_us in [None, Some(crate::scale::IDLE_AFTER_US + 1)] {
+            assert_eq!(
+                startup.allowance(
+                    now,
+                    &FrameBudget {
+                        rate_age_us,
+                        ..plan
+                    },
+                    service
+                ),
+                no
+            );
+        }
+        assert_eq!(
+            startup.allowance(Time(crate::scale::LONG_IDLE_US), &plan, service),
+            no
+        );
+        let in_flight = ServiceBudget {
+            pending: PendingReference::Previous,
+            ..service
+        };
+        assert_eq!(startup.allowance(now, &plan, in_flight).key_bytes, 0);
+    }
+
+    #[test]
+    fn input_second_capture_or_path_change_ends_the_window_even_during_encode() {
+        let (_, plan, service) = setup(150_000);
+        for reason in 0..4 {
+            let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+            tx.screen_changed(Time::ZERO);
+            let now = Time(50_000);
+            match reason {
+                0 => tx.end_startup_refinement(),
+                1 => tx.screen_changed(now),
+                2 => tx.delivery_path_changed(now),
+                _ => {
+                    tx.last_frame = 1;
+                    tx.set_view(Some((720, 450)));
+                }
+            }
+            tx.startup.observe(150_000);
+            assert_eq!(
+                tx.startup.allowance(now, &plan, service),
+                StartupBudget::default()
+            );
+            tx.screen_changed(Time(300_000));
+            assert!(matches!(tx.startup, Startup::Done));
+        }
     }
 }

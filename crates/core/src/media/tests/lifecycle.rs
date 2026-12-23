@@ -168,16 +168,18 @@ fn reservation_covers_data_parity_repairs_and_unfinished_probes_until_dispatch()
 
 #[test]
 fn empty_reports_do_not_erase_a_measured_return_time_for_the_unreported_tail() {
+    use crate::media::service::Resume;
     for (resume, now, scheduled) in [
-        (false, 129_938, true),
-        (true, 129_938, false),
-        (true, 181_281, false),
-        (true, 181_282, true),
+        (Resume::Normal, 129_938, true),
+        (Resume::Serving, 129_938, false),
+        (Resume::Serving, 181_281, false),
+        (Resume::Serving, 181_282, true),
+        (Resume::Repriced, 129_938, false),
+        (Resume::Repriced, 181_281, false),
+        (Resume::Repriced, 181_282, true),
     ] {
         let mut tx = awaiting_receipt();
-        if resume {
-            tx.recent.back_mut().unwrap().resume = crate::media::service::Resume::Serving;
-        }
+        tx.recent.back_mut().unwrap().resume = resume;
         tx.network.attempts.publish(1, 4);
         let originals = tx.recent.back().unwrap().packets.clone();
         tx.on_packet_sent(Time(1), 10, &originals[0]);
@@ -186,7 +188,7 @@ fn empty_reports_do_not_erase_a_measured_return_time_for_the_unreported_tail() {
             .unwrap();
         let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
         let out = tx.on_feedback_datagram(Time(now), &nack).unwrap();
-        assert_eq!(!out.is_empty(), scheduled, "resume={resume} at={now}");
+        assert_eq!(!out.is_empty(), scheduled, "resume={resume:?} at={now}");
     }
 }
 

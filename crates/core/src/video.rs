@@ -135,6 +135,8 @@ pub enum RefineStatus {
     Idle,
     Pending,
     Deferred,
+    /// 静止细化的下一档超过当前限额。额度未恢复时不要求再开编。
+    WaitingForRate(u64),
 }
 
 impl From<bool> for RefineStatus {
@@ -226,6 +228,9 @@ pub trait VideoEncoder: Send {
     /// 本次开编允许借用的大帧字节上限。None 仍按原时限估算。
     /// 只约束估算目标，实际大小由编码器和图像内容决定。
     fn set_burst_limit(&mut self, _bytes: Option<usize>) {}
+
+    /// 仅本任务可以复核一档因额度不足而停下的静止细化。
+    fn set_refine_retry(&mut self, _retry: bool) {}
 
     /// 此任务的交网试算。传入 None 时清除上次任务的预算。
     fn set_service_budget(&mut self, _budget: Option<crate::media::ServiceBudget>) {}

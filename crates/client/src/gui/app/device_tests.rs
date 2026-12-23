@@ -214,3 +214,98 @@ fn status_and_last_connection_stay_aligned_across_button_states() {
         }
     }
 }
+
+/// 首页最近记录和设备管理行共用一套列，但移除的含义不同。右键展开时不可连接，
+/// 菜单中只允许移出历史；长名称也不得挤掉完整设备码。
+#[test]
+fn home_row_keeps_the_code_and_only_removes_history() {
+    for s in [&ZH, &crate::gui::i18n::EN] {
+        for (width, wide) in [(762., true), (470., false)] {
+            let ctx = egui::Context::default();
+            let _ = theme::install(&ctx);
+            let mut device = fixture();
+            device.name = "Studio Office Floor Three – PC-031".to_owned();
+            let row = history::row(&device, &Presence::Online, 123, s);
+            let mut actions = Vec::new();
+            let mut draw = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(width, 480.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            if wide {
+                                history_row(
+                                    ui,
+                                    &Palette::LIGHT,
+                                    s,
+                                    &row,
+                                    (true, OpenState::default()),
+                                    None,
+                                    &mut actions,
+                                );
+                            } else {
+                                recent_cards::grid(
+                                    ui,
+                                    &Palette::LIGHT,
+                                    s,
+                                    std::slice::from_ref(&row),
+                                    480.,
+                                    |_| OpenState::default(),
+                                    &mut actions,
+                                );
+                            }
+                        });
+                })
+            };
+            let normal = draw(vec![]);
+            let shown: Vec<String> = normal
+                .shapes
+                .iter()
+                .filter_map(|entry| {
+                    let egui::Shape::Text(label) = &entry.shape else {
+                        return None;
+                    };
+                    Some(
+                        label
+                            .galley
+                            .rows
+                            .iter()
+                            .flat_map(|line| line.glyphs.iter().map(|g| g.chr))
+                            .collect(),
+                    )
+                })
+                .collect();
+            assert!(shown.iter().any(|s| s.contains("123 456 789")));
+            assert!(
+                shown
+                    .iter()
+                    .any(|s| s.starts_with("Studio") && s.contains('…') && s.ends_with("031")),
+                "{shown:?}"
+            );
+            let hit = if wide { pos2(96., 18.) } else { pos2(8., 62.) };
+            let _ = draw(click(hit, PointerButton::Secondary));
+            let _ = draw(vec![]);
+            let popup = draw(vec![]);
+            let target = |text: &str| {
+                popup.shapes.iter().find_map(|entry| {
+                    let egui::Shape::Text(label) = &entry.shape else {
+                        return None;
+                    };
+                    (label.galley.text().trim() == text)
+                        .then(|| label.visual_bounding_rect().center())
+                })
+            };
+            assert!(target(s.forget_device).is_none());
+            let remove = target(s.recent_remove_tip).unwrap();
+            let _ = draw(click(remove, PointerButton::Primary));
+            assert!(matches!(actions.as_slice(), [Act::RemoveHistory(id)] if *id == device.id));
+        }
+    }
+}

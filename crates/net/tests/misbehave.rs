@@ -664,3 +664,25 @@ async fn host_answering_hello_with_nonsense_is_a_protocol_error() {
 
 #[path = "misbehave/session.rs"]
 mod session;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_keepalives_cannot_mask_a_lost_media_feedback_path() {
+    let (_nodes, host_link, raw) = links().await;
+    let task = tokio::spawn(host::serve(
+        host_link,
+        HostOptions::new(cfg(), 5, temp_dir("no-feedback")),
+        Box::new(DemoDesktop::new(320, 240, 1)),
+        Box::new(Null),
+    ));
+    let (_send, _recv) = raw_controller_handshake(&raw).await;
+    let feedback = peerdesk_core::media::encode_feedback_v2(&Default::default(), &[], None);
+    raw.send(Channel::Control, &feedback).unwrap();
+    // 保留 QUIC 连接和控制流，不再提交任何媒体反馈。
+    let reason = tokio::time::timeout(Duration::from_secs(12), raw.closed())
+        .await
+        .unwrap();
+    assert_eq!(Reason::of_text(&reason), Reason::NetworkLost);
+    let report = task.await.unwrap().unwrap();
+    assert_eq!(raw.lost_reason().as_deref(), Some(report.end.as_str()));
+    assert_eq!(Reason::of_text(&report.end), Reason::NetworkLost);
+}

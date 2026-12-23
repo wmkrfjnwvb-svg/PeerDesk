@@ -10,7 +10,6 @@ import android.view.View
 import android.view.ViewConfiguration
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -19,7 +18,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -68,6 +66,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -307,11 +307,11 @@ internal fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
         else -> stringResource(R.string.session_connecting)
     }
     BoxWithConstraints(
-        Modifier.fillMaxSize().background(Color(0xFF101C30))
+        Modifier.fillMaxSize().background(PeerDeskDarkColors.background)
             .windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        val showIllustration = maxHeight >= 280.dp && maxWidth >= 160.dp
+        val showIdentity = maxHeight >= 220.dp && maxWidth >= 160.dp
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -322,15 +322,16 @@ internal fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (showIllustration) Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null)
+                if (showIdentity) Icon(painterResource(R.drawable.ic_desktop), null,
+                    Modifier.size(44.dp), tint = PeerDeskDarkColors.primary)
                 if (ui.code.isNotEmpty()) {
                     Text(formatCode(ui.code), style = MaterialTheme.typography.headlineSmall, color = Color.White)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFF85BCFF), strokeWidth = 2.dp)
+                    CircularProgressIndicator(Modifier.size(16.dp), color = PeerDeskDarkColors.primary, strokeWidth = 2.dp)
                     Text(
                         message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3),
+                        style = MaterialTheme.typography.bodyMedium, color = PeerDeskDarkColors.onSurfaceVariant,
                     )
                 }
             }
@@ -359,7 +360,7 @@ internal fun SessionToolbar(
         // 重连时保留上一帧画面，也要让用户看见状态并能马上断开。
         if (!ui.toolbarVisible && ui.reconnecting == null) {
             Row(
-                Modifier.align(Alignment.TopEnd).padding(6.dp).background(ToolbarBackground, CircleShape),
+                Modifier.align(Alignment.TopEnd).padding(8.dp).background(ToolbarBackground, ControlShape),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (ui.verified && ui.input == null) {
@@ -387,7 +388,7 @@ internal fun SessionToolbar(
                 .background(ToolbarBackground)
                 // 状态文字和按钮之间的空隙也要接住触摸，避免命中下层 AndroidView。
                 .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
-                .padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
+                .padding(start = 16.dp, top = 4.dp, end = 8.dp, bottom = 10.dp),
         ) {
             SessionControls(ui, imeVisible, onKeyboard, onToggle, onViewOnly, onDisconnect)
             StatusLine(ui)
@@ -396,7 +397,7 @@ internal fun SessionToolbar(
 }
 
 // 工具条直接叠在远端桌面上。无论系统主题和远端壁纸如何，前景都使用浅色。
-private val ToolbarBackground = Color(0xF2121E31)
+private val ToolbarBackground = PeerDeskDarkColors.surface.copy(alpha = .97f)
 
 @Composable
 private fun SessionControls(
@@ -412,48 +413,53 @@ private fun SessionControls(
     val collapse = ui.reconnecting == null
     val buttons = listOf(watch, keyboard, collapse).count { it }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        // 优先保留 48dp 的操作区。超窄分屏折叠设备名、改用挂断图标，断开始终固定在末端。
+        // 操作区保留 48dp。窄屏把设备名移到上一行，断开操作固定在末端。
         val toolsWidth = 48.dp * buttons
-        val compact = maxWidth - toolsWidth < 24.dp + 96.dp * LocalDensity.current.fontScale
+        val scale = LocalDensity.current.fontScale
+        val compact = maxWidth - toolsWidth < 24.dp + 96.dp * scale ||
+            (keyboard && maxWidth - toolsWidth < 218.dp * scale)
         val disconnect = stringResource(R.string.toolbar_disconnect)
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            BoxWithConstraints(Modifier.weight(1f)) {
-                val nameWidth = maxWidth - toolsWidth
-                Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                    if (nameWidth >= 48.dp) {
-                        val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
-                        Text(
-                            name, Modifier.width(nameWidth.coerceAtMost(240.dp)).padding(end = 8.dp),
-                            color = Color.White, style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
+        val stacked = maxWidth - toolsWidth - (if (compact) 48.dp else 112.dp * scale) < 70.dp * scale
+        @Composable fun identity(modifier: Modifier) {
+            Text(name, modifier.padding(end = 8.dp), color = PeerDeskDarkColors.onSurface,
+                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+        }
+        Column {
+            if (stacked) identity(Modifier.fillMaxWidth().padding(top = 4.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f), contentAlignment = if (stacked) Alignment.CenterStart else Alignment.CenterEnd) {
+                    if (!stacked) identity(Modifier.fillMaxWidth().padding(end = toolsWidth))
+                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                        if (watch) WatchControl(ui, onViewOnly)
+                        if (keyboard) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }, modifier = Modifier.size(48.dp)) {
+                            ToolIcon(R.drawable.ic_keys, R.string.toolbar_keyboard, imeVisible)
+                        }
+                        if (collapse) IconButton(onClick = onToggle, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
+                        }
+                    }
+                }
+                if (compact) {
+                    IconButton(onClick = onDisconnect, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            painterResource(R.drawable.ic_session_disconnect), disconnect,
+                            Modifier.size(38.dp).background(PeerDeskDarkColors.errorContainer, RoundedCornerShape(10.dp)).padding(7.dp),
+                            tint = PeerDeskDarkColors.onErrorContainer,
                         )
                     }
-                    if (watch) WatchControl(ui, onViewOnly)
-                    if (keyboard) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }, modifier = Modifier.size(48.dp)) {
-                        ToolIcon(R.drawable.ic_keys, R.string.toolbar_keyboard, imeVisible)
-                    }
-                    if (collapse) IconButton(onClick = onToggle, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
-                    }
+                } else {
+                    TextButton(
+                        onClick = onDisconnect,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.textButtonColors(
+                            containerColor = PeerDeskDarkColors.errorContainer, contentColor = PeerDeskDarkColors.onErrorContainer,
+                        ),
+                    ) { Text(disconnect, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
-            }
-            if (compact) {
-                IconButton(onClick = onDisconnect, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        painterResource(R.drawable.ic_session_disconnect), disconnect,
-                        Modifier.background(Color(0xFF4B2736), RoundedCornerShape(10.dp)).padding(7.dp),
-                        tint = Color(0xFFFFC2C6),
-                    )
-                }
-            } else {
-                TextButton(
-                    onClick = onDisconnect,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = Color(0xFF4B2736), contentColor = Color(0xFFFFC2C6),
-                    ),
-                ) { Text(disconnect, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
     }
@@ -463,7 +469,7 @@ private fun SessionControls(
 private fun ToolIcon(icon: Int, label: Int, active: Boolean) {
     Icon(
         painterResource(icon), stringResource(label),
-        Modifier.size(38.dp).background(if (active) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
+        Modifier.size(38.dp).background(feedbackColor(if (active) PeerBlue else Color.Transparent), ControlShape)
             .padding(7.dp),
         tint = Color.White,
     )
@@ -475,7 +481,7 @@ private fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
     val restricted = ui.hostViewOnly ?: return
     if (restricted) {
         Icon(Icons.Filled.Lock, stringResource(R.string.view_only_host),
-            modifier = Modifier.padding(12.dp), tint = Color(0xFFFFCE86))
+            modifier = Modifier.padding(12.dp), tint = PeerDeskDarkColors.tertiary)
         return
     }
     val watching = ui.localViewOnly
@@ -515,15 +521,15 @@ private fun StatusLine(ui: UiState) {
         }
     }
     val status = when {
-        r != null || q == null -> Color(0xFFFFCE7A)
-        ui.route == Route.Relay -> Color(0xFF89BEFF)
-        else -> Color(0xFF4BDBA4)
+        r != null || q == null -> PeerDeskDarkColors.tertiary
+        ui.route == Route.Relay -> PeerDeskDarkColors.tertiary
+        else -> PeerDeskDarkColors.connected
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.size(6.dp).background(status, CircleShape))
+        Box(Modifier.size(7.dp).background(feedbackColor(status), CircleShape))
         Text(
             line, if (r == null) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = Color(0xFFD4E1F3), style = MaterialTheme.typography.bodySmall,
+            color = if (r != null) status else PeerDeskDarkColors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
         )
     }
     if (ui.verified && ui.input == null) {
@@ -535,7 +541,7 @@ private fun StatusLine(ui: UiState) {
         Text(
             stringResource(message),
             Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = Color(0xFFA8D0FF), style = MaterialTheme.typography.labelMedium,
+            color = PeerDeskDarkColors.primary, style = MaterialTheme.typography.labelLarge,
         )
     }
     val problem = q?.let(::diagnoseNetwork)
@@ -577,7 +583,7 @@ internal fun SessionShortcutBar(
     ) {
         // 快捷键可以横向滑动，收起键盘操作留在原位。
         Row(
-            Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+            Modifier.weight(1f).padding(horizontal = 4.dp).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -619,10 +625,10 @@ private fun KeyButton(
         modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .semantics { if (locked != null) this.selected = locked },
         shape = RoundedCornerShape(8.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (selected) colors.primary else colors.surfaceVariant,
-            contentColor = if (selected) colors.onPrimary else colors.onSurface,
+            containerColor = feedbackColor(if (selected) PeerBlue else colors.surfaceVariant),
+            contentColor = if (selected) Color.White else colors.onSurface,
         ),
     ) {
         if (description == null) {
@@ -725,8 +731,17 @@ private fun VirtualMouse(m: VMouse, down: Set<Int>) {
 /** 点击水波：左键一圈实心加描边，右键双圈。不接收触摸。 */
 @Composable
 private fun RippleLayer(ripples: List<Ripple>, onIdle: () -> Unit) {
+    val context = LocalContext.current
+    val reduced = remember(context, ripples) { context.reducedMotion() }
     var now by remember { mutableStateOf(SystemClock.uptimeMillis()) }
-    LaunchedEffect(ripples) {
+    LaunchedEffect(ripples, reduced) {
+        if (reduced) {
+            // Keep a stationary click mark, with one wakeup per expiry instead of one per frame.
+            val expires = ripples.minOfOrNull { it.startMs } ?: return@LaunchedEffect
+            delay((expires + RIPPLE_DURATION_MS - SystemClock.uptimeMillis()).coerceAtLeast(1))
+            onIdle()
+            return@LaunchedEffect
+        }
         while (true) {
             withFrameMillis { now = SystemClock.uptimeMillis() }
             if (ripples.all { isExpired(it, now) }) {
@@ -739,7 +754,7 @@ private fun RippleLayer(ripples: List<Ripple>, onIdle: () -> Unit) {
     Canvas(Modifier.fillMaxSize()) {
         for (r in ripples) {
             if (isExpired(r, now)) continue
-            val p = rippleProgress(r, now)
+            val p = if (reduced) .22f else rippleProgress(r, now)
             val radius = rippleRadiusDp(p) * d
             val a = rippleAlpha(p)
             val c = Offset(r.x, r.y)

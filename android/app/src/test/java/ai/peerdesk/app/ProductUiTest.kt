@@ -53,7 +53,13 @@ class ProductUiTest {
     @Test fun deviceBookAcceptsFormattedCodesAndPromptsBeforeOpeningEachTool() {
         ready()
         addDevice()
-        icon(R.string.book_favorite, "Studio").performClick()
+        app.runOnIdle {
+            val book = ViewModelProvider(app.activity)[AccountModel::class.java]
+            book.editLocal(BookDevice("456789012", "Office PC", true), delete = false)
+            book.editLocal(BookDevice("567890123", "Build server", true), delete = false)
+            book.editLocal(BookDevice("678901234", "Lab workstation", false), delete = false)
+        }
+        icon(R.string.book_favorite, "Studio").assertHeightIsAtLeast(48.dp).performClick()
         text(R.string.device_starred).performClick()
         icon(R.string.book_unfavorite, "Studio").assertIsDisplayed()
         app.saveUiShot("devices-favorites-en")
@@ -62,6 +68,7 @@ class ProductUiTest {
             app.onNode(hasText(app.activity.getString(action)) and hasAnyAncestor(isPopup())).performClick()
             text(R.string.connect_password).assertIsDisplayed()
             text(R.string.connect_button).assertIsNotEnabled()
+            if (action == R.string.device_terminal) app.saveUiShot("terminal-login-en")
             app.onNodeWithText("123 456 789").assertIsDisplayed()
             text(R.string.session_cancel).performClick()
         }
@@ -73,6 +80,18 @@ class ProductUiTest {
         text(R.string.book_delete).performClick()
         app.onNode(hasText(app.activity.getString(R.string.book_delete)) and hasClickAction()).performClick()
         app.onNodeWithText("Studio").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-xhdpi")
+    fun preparedDeviceShowsAllToolsWithoutConnecting() {
+        ready()
+        text(R.string.connect_code).performTextInput("123 456 789")
+        text(R.string.connect_password).performTextInput("sample-only")
+        text(R.string.device_control).assertIsEnabled()
+        icon(R.string.device_terminal).assertIsEnabled().assertHeightIsAtLeast(48.dp)
+        icon(R.string.device_files).assertIsEnabled().assertHeightIsAtLeast(48.dp)
+        app.saveUiShot("home-ready-zh")
     }
 
     @Test fun returningToTheSameDevicePreservesInputAndSwitchingServerClearsIt() {

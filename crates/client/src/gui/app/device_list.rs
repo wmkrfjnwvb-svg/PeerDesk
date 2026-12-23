@@ -19,8 +19,8 @@ impl Columns {
     pub(super) fn new(rect: Rect, lang: Lang) -> Self {
         // 给终端、文件及已打开标记留位。缩窄时先截断设备名，完整名称悬停可见。
         let (status_width, last_width, actions_width) = match lang {
-            Lang::Zh => (114., 118., 294.),
-            Lang::En => (136., 124., 366.),
+            Lang::Zh => (114., 102., 294.),
+            Lang::En => (136., 108., 366.),
         };
         // 设备码的末三位常是同名设备的唯一区别。优先保留完整标识和状态；
         // 列宽不足时只将两个次要操作切成带说明的图标，不按单行按钮状态重新分列。

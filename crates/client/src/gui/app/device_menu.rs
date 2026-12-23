@@ -28,8 +28,20 @@ pub(super) fn remove(p: &Palette, label: &str) -> Button<'static> {
 
 pub(super) fn layout(ui: &mut Ui) {
     theme::menu_spacing(ui);
-    ui.set_min_width(196.);
+    ui.set_min_width(214.);
     ui.spacing_mut().item_spacing.x = space::S10;
+}
+
+/// 最近连接的两个入口只允许操作历史，任何宽度都不提供移除设备的命令。
+pub(super) fn recent(ui: &mut Ui, p: &Palette, s: &Strings, id: Id, acts: &mut Vec<Act>) {
+    layout(ui);
+    if ui.add(item(p, icon::COPY, s.copy_address)).clicked() {
+        acts.push(Act::Copy(id));
+    }
+    ui.separator();
+    if ui.add(item(p, icon::X, s.recent_remove_tip)).clicked() {
+        acts.push(Act::RemoveHistory(id));
+    }
 }
 
 impl DeviceMenu<'_> {
@@ -41,7 +53,12 @@ impl DeviceMenu<'_> {
         } else {
             s.add_favorite
         };
-        if ui.add(item(p, icon::STAR, favorite)).clicked() {
+        let mut favorite_button = item(p, icon::STAR, favorite);
+        if self.device.favorite {
+            favorite_button = favorite_button
+                .right_text(text(icon::CHECK, font::BODY, Weight::Medium).color(p.link()));
+        }
+        if ui.add(favorite_button).clicked() {
             acts.push(Act::Favorite(id, !self.device.favorite));
         }
         if ui.add(item(p, icon::COPY, s.copy_address)).clicked() {
@@ -95,18 +112,46 @@ impl DeviceMenu<'_> {
 
     fn group_choices(&self, ui: &mut Ui, p: &Palette, s: &Strings, acts: &mut Vec<Act>) {
         layout(ui);
-        let mut destination = |ui: &mut Ui, id, label| {
-            let mut button = Button::new(label);
+        let mut destination = |ui: &mut Ui, id, label: String| {
+            let shown = theme::middle_ellipsis(
+                ui,
+                &label,
+                172.,
+                theme::font_id(font::BODY, Weight::Regular),
+            );
+            let mut button = Button::new(text(&shown, font::BODY, Weight::Regular));
             if self.device.group == id {
-                button = button.right_text(icon::CHECK);
+                button = button
+                    .right_text(text(icon::CHECK, font::BODY, Weight::Medium).color(p.link()));
             }
-            if ui.add(button).clicked() {
+            let response = ui.add(button);
+            if response.clicked() {
                 acts.push(Act::Move(self.device.id, id));
+            }
+            if shown != label {
+                response.on_hover_text(label);
             }
         };
         destination(ui, None, s.ungrouped.to_owned());
-        for (id, depth, name) in self.groups {
-            destination(ui, Some(*id), format!("{}{name}", "    ".repeat(*depth)));
+        if !self.groups.is_empty() {
+            ui.spacing_mut().scroll = theme::menu_scroll();
+            let height = (ui.ctx().screen_rect().height() - 146.).clamp(64., 272.);
+            egui::ScrollArea::vertical()
+                .id_salt(("device-destinations", self.device.id))
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show_rows(
+                    ui,
+                    theme::size::CONTROL_SMALL,
+                    self.groups.len(),
+                    |ui, range| {
+                        for (id, depth, name) in
+                            self.groups.iter().skip(range.start).take(range.len())
+                        {
+                            destination(ui, Some(*id), format!("{}{name}", "    ".repeat(*depth)));
+                        }
+                    },
+                );
         }
         ui.separator();
         if ui.add(item(p, icon::FOLDER_PLUS, s.new_group)).clicked() {

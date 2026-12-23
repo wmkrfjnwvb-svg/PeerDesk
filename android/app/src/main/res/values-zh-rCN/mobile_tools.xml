@@ -32,4 +32,7 @@
     <string name="mt_hide">隐藏输入</string>
     <string name="mt_unhide">显示输入</string>
     <string name="mt_no_locations">对方没有可访问的位置</string>
+    <string name="mt_backspace">退格键</string>
+    <string name="mt_hidden">输入已隐藏</string>
+    <string name="mt_dismiss">关闭提示</string>
 </resources>
