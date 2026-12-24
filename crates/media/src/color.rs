@@ -4,6 +4,9 @@
 //! 这里用同一套 BT.601 有限范围系数（都是 1/256 的整数倍）做整数运算、按行遍历，
 //! 与 openh264 的结果逐字节核对。复用输出平面，先确定长度再连续写入，便于编译器并行计算。
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// 把 `0x00RRGGBB` 像素（宽高都是偶数）转成 I420 的三个平面，覆盖 `y`、`u`、`v`。
 pub fn rgb_to_i420(
     pixels: &[u32],
@@ -21,10 +24,18 @@ pub fn rgb_to_i420(
     }
     let rows = pixels.chunks_exact(pair);
     let chroma_width = width / 2;
+    // 首次分配或输出平面长度变化时走通用转换。等面积换尺寸时仍会完整重算。
+    #[cfg(target_arch = "x86_64")]
+    let reuse =
+        y.len() == rows.len() * pair && u.len() == rows.len() * chroma_width && v.len() == u.len();
     y.resize_with(rows.len() * pair, u8::default);
     u.resize_with(rows.len() * chroma_width, u8::default);
     v.resize_with(u.len(), u8::default);
 
+    #[cfg(target_arch = "x86_64")]
+    if reuse && avx2::convert(None, pixels, width, y, u, v) {
+        return;
+    }
     luma(pixels, y);
     if chroma_width == 0 {
         return;
@@ -62,6 +73,10 @@ pub(super) fn update_i420(
     debug_assert_eq!(y.len(), pixels.len());
     debug_assert_eq!(u.len() * 4, y.len());
     debug_assert_eq!(v.len(), u.len());
+    #[cfg(target_arch = "x86_64")]
+    if avx2::convert(Some(previous), pixels, width, y, u, v) {
+        return;
+    }
     for (((now, old), ys), (us, vs)) in pixels
         .chunks_exact(two)
         .zip(previous.chunks_exact(two))
@@ -127,6 +142,56 @@ mod conversion_tests {
         assert_eq!(y, [81, 144, 40, 235]);
         assert_eq!(u, [128]);
         assert_eq!(v, [128]);
+    }
+
+    #[test]
+    fn full_and_partial_row_pairs_agree_with_scalar_conversion() {
+        let mut seed = 71_u32;
+        for width in [6, 8, 10, 14, 16, 18, 30, 32, 34, 1366] {
+            let mut current: Vec<_> = (0..width * 6)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    seed
+                })
+                .collect();
+            let mut planes = (vec![], vec![], vec![]);
+            let mut expected = (
+                vec![0; width * 6],
+                vec![0; width * 6 / 4],
+                vec![0; width * 6 / 4],
+            );
+            for step in 0..5 {
+                if step == 0 || step == 4 {
+                    if step == 4 {
+                        // 复用完整平面，不能保留上一幅画面的任何像素。
+                        current.rotate_left(3);
+                    }
+                    rgb_to_i420(&current, width, &mut planes.0, &mut planes.1, &mut planes.2);
+                } else {
+                    let old = current.clone();
+                    // 只改一对行里的一个像素，覆盖整块、行尾以及最高字节。
+                    let offset = match step {
+                        1 => 0,
+                        2 => 4 * width - 1,
+                        _ => 5 * width,
+                    };
+                    if let Some(px) = current.get_mut(offset) {
+                        *px ^= if step == 3 { 0xff00_0000 } else { 0xff72_e41a };
+                    }
+                    super::update_i420(&old, &current, width, &mut planes);
+                }
+                super::luma(&current, &mut expected.0);
+                for ((rows, u), v) in current
+                    .chunks_exact(2 * width)
+                    .zip(expected.1.chunks_exact_mut(width / 2))
+                    .zip(expected.2.chunks_exact_mut(width / 2))
+                {
+                    let (top, bottom) = rows.split_at(width);
+                    super::chroma_line(top, bottom, u, v);
+                }
+                assert_eq!(planes, expected, "width={width} step={step}");
+            }
+        }
     }
 
     #[test]
