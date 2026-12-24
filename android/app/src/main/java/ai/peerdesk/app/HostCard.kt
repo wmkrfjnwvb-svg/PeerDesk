@@ -22,6 +22,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -255,9 +257,20 @@ internal fun HostPanel(
     }
     Surface(
         modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
-        color = colors.surface,
+        color = colors.surfaceContainerLow,
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.drawBehind {
+            val w = size.width
+            val h = size.height
+            val wave = Path().apply {
+                moveTo(0f, h * .80f)
+                cubicTo(.52f * w, h * 1.15f, .64f * w, h * .56f, w, h * .60f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(wave, colors.primary.copy(alpha = .065f))
+        }.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.size(22.dp), tint = colors.primary)
                 Text(
@@ -292,7 +305,8 @@ internal fun HostPanel(
                 if (failure == R.string.share_notify_needed) {
                     TextButton(onNotifications, Modifier.fillMaxWidth()) { Text(stringResource(R.string.share_notify_settings)) }
                 }
-                FilledTonalButton(start, action, enabled = !pending, shape = shape) { Text(stringResource(R.string.share_start)) }
+                OutlinedButton(start, Modifier.heightIn(min = 48.dp), enabled = !pending, shape = shape,
+                    colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.surface)) { Text(stringResource(R.string.share_start)) }
             }
         }
     }

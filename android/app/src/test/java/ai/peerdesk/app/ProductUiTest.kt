@@ -38,9 +38,19 @@ class ProductUiTest {
     private fun icon(id: Int, vararg args: Any) =
         app.onNodeWithContentDescription(app.activity.getString(id, *args))
 
+    private fun requestPassword() = app.onNodeWithTag("request-password").performClick()
+    private fun dismissPassword() = icon(R.string.mt_cancel).performClick()
+    private fun verifyPassword(present: Boolean) {
+        requestPassword()
+        if (present) text(R.string.device_control).assertIsEnabled()
+        else text(R.string.device_control).assertIsNotEnabled()
+        dismissPassword()
+    }
+
     private fun ready() {
         app.waitUntil(10_000) { app.onAllNodesWithText("PeerDesk").fetchSemanticsNodes().isNotEmpty() }
-        text(R.string.device_control).assertIsNotEnabled()
+        text(R.string.connect_password).assertDoesNotExist()
+        app.onNodeWithTag("target-code").assertExists()
     }
 
     private fun addDevice(code: String = "123 456 789", name: String = "Studio") {
@@ -88,9 +98,11 @@ class ProductUiTest {
     @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-xhdpi")
     fun preparedDeviceShowsAllToolsWithoutConnecting() {
         ready()
-        text(R.string.connect_code).performTextInput("123 456 789")
+        app.onNodeWithTag("target-code").performTextInput("123 456 789")
+        requestPassword()
         text(R.string.connect_password).performTextInput("sample-only")
-        text(R.string.device_control).assertIsEnabled()
+        dismissPassword()
+        verifyPassword(true)
         icon(R.string.device_terminal).assertIsEnabled().assertHeightIsAtLeast(48.dp)
         icon(R.string.device_files).assertIsEnabled().assertHeightIsAtLeast(48.dp)
         app.saveUiShot("home-ready-zh")
@@ -100,16 +112,18 @@ class ProductUiTest {
         ready()
         addDevice("987-654-321", "Office")
         app.onNodeWithText("Office").performClick()
+        requestPassword()
         text(R.string.connect_password).performTextInput("test-only")
-        text(R.string.device_control).assertIsEnabled()
+        dismissPassword()
+        verifyPassword(true)
         text(R.string.tab_devices).performClick()
         app.onNodeWithText("Office").performClick()
-        text(R.string.device_control).assertIsEnabled()
-        text(R.string.tab_settings).performClick()
+        verifyPassword(true)
+        icon(R.string.tab_settings).performClick()
         text(R.string.mobile_settings_network).performClick()
         text(R.string.connect_server).performTextInput("test.invalid")
         text(R.string.tab_connect).performClick()
-        text(R.string.device_control).assertIsNotEnabled()
+        verifyPassword(false)
     }
 
     @Test fun appearanceAndAboutRemainReachableOnSmallScreens() {
@@ -118,7 +132,7 @@ class ProductUiTest {
         for (action in listOf(R.string.device_files, R.string.device_terminal)) {
             icon(action).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
         }
-        text(R.string.tab_settings).performClick()
+        icon(R.string.tab_settings).performClick()
         text(R.string.account_login).assertIsDisplayed()
         text(R.string.mobile_dark).performClick()
         text(R.string.mobile_dark).assertIsSelected()
@@ -135,13 +149,13 @@ class ProductUiTest {
         ready()
         RuntimeEnvironment.setFontScale(2f)
         try {
-            text(R.string.device_control).performScrollTo().assertIsDisplayed()
+            app.onNodeWithTag("request-password").performScrollTo().assertIsDisplayed()
             app.saveUiShot("home-dark-zh-large")
             text(R.string.tab_devices).performClick()
             text(R.string.book_add).assertIsDisplayed()
             app.saveUiShot("devices-empty-dark-zh-large")
             text(R.string.device_empty_title).assertIsDisplayed()
-            text(R.string.tab_settings).performClick()
+            icon(R.string.tab_settings).performClick()
             text(R.string.mobile_settings_about).assertIsDisplayed().performClick()
             text(R.string.mobile_check).performScrollTo().assertIsDisplayed()
         } finally {
@@ -153,7 +167,7 @@ class ProductUiTest {
     @Config(qualifiers = "w812dp-h375dp-land-xhdpi")
     fun landscapeHasRoomForSettingsAndNavigation() {
         ready()
-        text(R.string.tab_settings).performClick()
+        icon(R.string.tab_settings).performClick()
         text(R.string.mobile_settings_network).performClick()
         text(R.string.connect_server).performScrollTo().assertIsDisplayed()
         app.saveUiShot("settings-network-landscape")
@@ -195,9 +209,11 @@ class ProductUiTest {
 
     @Test fun officialSiteRoundTripKeepsOnlyTheCurrentTemporaryPassword() {
         ready()
-        text(R.string.connect_code).performTextInput("123 456 789")
+        app.onNodeWithTag("target-code").performTextInput("123 456 789")
+        requestPassword()
         text(R.string.connect_password).performTextInput("sample-only")
-        text(R.string.tab_settings).performClick()
+        dismissPassword()
+        icon(R.string.tab_settings).performClick()
         text(R.string.mobile_settings_about).performClick()
         text(R.string.mobile_website).performClick()
         val intent = shadowOf(app.activity).nextStartedActivity
@@ -207,10 +223,10 @@ class ProductUiTest {
         scenario.moveToState(Lifecycle.State.CREATED)
         scenario.moveToState(Lifecycle.State.RESUMED)
         text(R.string.tab_connect).performClick()
-        text(R.string.device_control).assertIsEnabled()
+        verifyPassword(true)
         scenario.moveToState(Lifecycle.State.CREATED)
         scenario.moveToState(Lifecycle.State.RESUMED)
-        text(R.string.device_control).assertIsNotEnabled()
+        verifyPassword(false)
     }
 
     @Test
@@ -224,5 +240,63 @@ class ProductUiTest {
                 .assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         }
         app.saveUiShot("device-menu-tablet-zh")
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
+    fun homeLayoutPhonePortrait() = homeLayout("PhonePortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun homeLayoutPhoneLandscape() = homeLayout("PhoneLandscape")
+
+    @Test @Config(qualifiers = "zh-rCN-w820dp-h1180dp-port-hdpi")
+    fun homeLayoutPadPortrait() = homeLayout("PadPortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
+    fun homeLayoutPadLandscape() = homeLayout("PadLandscape")
+
+    private fun homeLayout(size: String) {
+        ready()
+        val fixture = listOf(
+            RecentDevice("", "261783502", "办公室工作站", PeerOs.Windows),
+            RecentDevice("", "392045768", "MacBook Pro", PeerOs.MacOs),
+            RecentDevice("", "854613290", "开发服务器", PeerOs.Linux),
+        )
+        app.runOnIdle {
+            val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            // Inject only the synthetic peer metadata. No network connection or saved credentials.
+            @Suppress("UNCHECKED_CAST")
+            val input = PeerDeskViewModel::class.java.getDeclaredField("_ui").apply {
+                isAccessible = true
+            }.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<UiState>
+            input.value = vm.ui.value.copy(recent = fixture)
+            vm.setCode(fixture.first().code)
+            vm.setPassword("fixture")
+            vm.launchAction(DeviceAction.Files)
+            val tool = checkNotNull(vm.ui.value.tool)
+            vm.completed(tool, "项目进度.xlsx", false)
+            vm.completed(tool, "产品设计.pdf", true)
+            vm.closeTool(tool)
+            vm.setCode("")
+            val book = ViewModelProvider(app.activity)[AccountModel::class.java]
+            fixture.forEach { book.editLocal(BookDevice(it.code, it.name, it == fixture.first()), delete = false) }
+        }
+        app.mainClock.advanceTimeBy(160)
+        app.saveUiShot("home-$size")
+        app.onNodeWithText("MacBook Pro").assertExists()
+        requestPassword()
+        text(R.string.connect_bad_code).assertExists()
+        app.saveUiShot("invalid-$size")
+        app.onNodeWithTag("target-code").performTextInput("012 345 678")
+        app.saveUiShot("entered-$size")
+        requestPassword()
+        text(R.string.connect_password).assertExists()
+        app.saveUiShot("password-$size")
+        dismissPassword()
+        text(R.string.tab_devices).performClick()
+        app.saveUiShot("devices-$size")
+        text(R.string.workspace_transfers).performClick()
+        app.saveUiShot("transfers-$size")
+        icon(R.string.tab_settings).performClick()
+        app.saveUiShot("settings-$size")
     }
 }

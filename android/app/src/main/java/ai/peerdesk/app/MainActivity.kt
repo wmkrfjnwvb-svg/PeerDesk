@@ -121,17 +121,17 @@ class MainActivity : ComponentActivity() {
 
 // Material 色彩角色在设备、远控和文件工具中共用。
 internal val PeerDeskLightColors = lightColorScheme(
-    primary = Color(0xFF1858CE), onPrimary = Color.White,
+    primary = Color(0xFF195BC7), onPrimary = Color.White,
     primaryContainer = Color(0xFFE5EFFF), onPrimaryContainer = Color(0xFF164FB5),
-    secondary = Color(0xFF52657D), onSecondary = Color.White,
+    secondary = Color(0xFF536279), onSecondary = Color.White,
     secondaryContainer = Color(0xFFE5EFFF), onSecondaryContainer = Color(0xFF164FB5),
     tertiary = Color(0xFF925103),
-    background = Color(0xFFF3F6FA), onBackground = Color(0xFF18263A),
-    surface = Color.White, onSurface = Color(0xFF18263A),
-    surfaceContainerLow = Color(0xFFF3F6FA), surfaceContainer = Color(0xFFF3F6FA),
-    surfaceContainerHigh = Color.White, surfaceContainerHighest = Color(0xFFE8EEF6),
-    surfaceVariant = Color(0xFFE8EEF6), onSurfaceVariant = Color(0xFF52657D),
-    outline = Color(0xFF77889D), outlineVariant = Color(0xFFDCE4EE),
+    background = Color.White, onBackground = Color(0xFF182335),
+    surface = Color.White, onSurface = Color(0xFF182335),
+    surfaceContainerLow = Color(0xFFF6F8FA), surfaceContainer = Color(0xFFF6F8FA),
+    surfaceContainerHigh = Color.White, surfaceContainerHighest = Color(0xFFEEF2F7),
+    surfaceVariant = Color(0xFFEEF2F7), onSurfaceVariant = Color(0xFF536279),
+    outline = Color(0xFF77889D), outlineVariant = Color(0xFFDFE5EC),
     error = Color(0xFFB62C43), errorContainer = Color(0xFFFFE8EC), onErrorContainer = Color(0xFF862238),
 )
 

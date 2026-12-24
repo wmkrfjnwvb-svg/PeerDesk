@@ -339,6 +339,27 @@ fn launch_navigation(s: &'static Strings) {
         app,
         frame: eframe::Frame::_new_kittest(),
     };
+    for (name, intent) in [
+        (s.row_files, Intent::Files),
+        (s.row_terminal, Intent::Terminal),
+        (s.remote_control, Intent::Remote),
+    ] {
+        shell.choose(name);
+        assert_eq!(shell.app.connect_mode, intent);
+    }
+    // Submitting the target must not start a connection before password confirmation.
+    shell.app.form.addr = "987654321".to_owned();
+    shell.app.focus_addr = true;
+    shell.draw(vec![]);
+    shell.draw(vec![press(Key::Enter)]);
+    shell.draw(vec![]);
+    assert!(shell.app.password_prompt);
+    assert!(shell.app.views.is_empty());
+    shell.app.form_password = "unsaved-test".to_owned();
+    shell.draw(vec![press(Key::Escape)]);
+    assert!(!shell.app.password_prompt);
+    assert!(shell.app.form_password.is_empty());
+    shell.app.form.addr.clear();
     shell.choose(s.nav_transfers);
     shell.choose(s.connect);
     assert_eq!(shell.app.page, super::Page::Home);
@@ -365,7 +386,7 @@ fn launch_navigation(s: &'static Strings) {
             "device code is clipped: {code}, {labels:?}"
         );
     }
-    shell.choose(s.nav_settings);
+    shell.choose(icon::GEAR_SIX);
     for group in [
         SettingsGroup::About,
         SettingsGroup::Network,

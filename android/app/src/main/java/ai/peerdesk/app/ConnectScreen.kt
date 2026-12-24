@@ -1,11 +1,16 @@
 package ai.peerdesk.app
 
 import android.content.ClipData
+import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -22,6 +27,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -90,44 +102,27 @@ fun ConnectScreen(
     onAccount: (() -> Unit)? = null,
     onNetwork: () -> Unit = vm::openAdvanced,
     onAction: (DeviceAction) -> Unit = vm::launchAction,
+    onPrompt: (DeviceAction) -> Unit = onAction,
     host: (@Composable () -> Unit)? = null,
 ) {
     val canConnect = canStartConnection(ui.code, ui.password)
     val scroll = rememberScrollState()
     val context = LocalContext.current
-    val passwordFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
-    Box(
+    BoxWithConstraints(
         modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
         contentAlignment = Alignment.TopCenter,
     ) {
+        val paired = host != null && maxWidth >= 718.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val low = paired && maxHeight < 460.dp && LocalDensity.current.fontScale <= 1.1f
         Column(
             Modifier
-                .widthIn(max = 640.dp)
+                .widthIn(max = if (paired) 1060.dp else 640.dp)
                 .fillMaxWidth()
                 .verticalScroll(scroll)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 16.dp, vertical = if (low) 2.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (low) 2.dp else 12.dp),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Image(painterResource(R.drawable.peerdesk_mark), contentDescription = null, modifier = Modifier.size(28.dp))
-                Text(
-                    stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                if (onAccount != null) {
-                    androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onAccount) {
-                        Icon(Icons.Filled.Person, null, Modifier.size(18.dp))
-                        Text(stringResource(R.string.account), Modifier.padding(start = 6.dp))
-                    }
-                }
-            }
-
             // 失败原因直接写在页面上，不弹窗
             ui.notice?.let { n ->
                 NoticeBlock(
@@ -138,8 +133,15 @@ fun ConnectScreen(
                 )
             }
 
-            CredentialsCard(ui, vm, canConnect, passwordFocus, onAction)
-            host?.invoke()
+            if (paired) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                    Box(Modifier.weight(1.15f)) { CredentialsCard(ui, vm, onPrompt, low) }
+                    Box(Modifier.weight(1f)) { host.invoke() }
+                }
+            } else {
+                CredentialsCard(ui, vm, onPrompt)
+                host?.invoke()
+            }
             if (ui.recent.isNotEmpty()) {
                 val focus = LocalFocusManager.current
                 RecentDevicesView(ui.recent, { device ->
@@ -147,7 +149,7 @@ fun ConnectScreen(
                     vm.chooseRecent(device)
                     scope.launch {
                         if (context.reducedMotion()) scroll.scrollTo(0) else scroll.animateScrollTo(0)
-                        if (vm.ui.value.password.isEmpty()) passwordFocus.requestFocus()
+
                     }
                 }, vm::removeRecent, onAction = { device, action ->
                     vm.chooseRecent(device)
@@ -170,77 +172,164 @@ fun ConnectScreen(
 internal fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
 
 @Composable
-private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean, passwordFocus: FocusRequester, onAction: (DeviceAction) -> Unit) {
+private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, onAction: (DeviceAction) -> Unit, low: Boolean = false) {
     val focusManager = LocalFocusManager.current
+    var action by rememberSaveable(ui.profile) { mutableStateOf(DeviceAction.Control) }
+    var attempted by remember(ui.code) { mutableStateOf(false) }
+    fun ask() {
+        focusManager.clearFocus()
+        attempted = ui.code.length != 9
+        if (!attempted) onAction(action)
+    }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
+        color = MaterialTheme.colorScheme.workspaceSurface,
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(vertical = if (low) 0.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (low) 3.dp else 10.dp),
         ) {
             Text(stringResource(R.string.connect_title), Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                style = if (low) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                for (target in listOf(DeviceAction.Control, DeviceAction.Files, DeviceAction.Terminal)) {
+                    val active = target == action
+                    val ink = feedbackColor(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                    val label = stringResource(target.title)
+                    Column(Modifier.selectable(active, role = Role.Tab) { action = target }) {
+                        Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(painterResource(target.icon), label, Modifier.size(18.dp), tint = ink)
+                            Text(label, Modifier.padding(start = 5.dp).clearAndSetSemantics {},
+                                color = ink, style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.size(36.dp, 2.dp).background(if (active) ink else androidx.compose.ui.graphics.Color.Transparent))
+                    }
+                }
+            }
             var editingCode by remember { mutableStateOf(false) }
-            val incomplete = !editingCode && ui.code.length in 1..8
+            val incomplete = !editingCode && (attempted || ui.code.length in 1..8)
             val largeType = LocalDensity.current.fontScale > 1.3f
+            val clipboard = LocalClipboard.current
+            val scope = rememberCoroutineScope()
             OutlinedTextField(
                 value = ui.code,
+                colors = workspaceFieldColors(),
                 shape = ControlShape,
-                textStyle = (if (largeType) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
-                    .copy(letterSpacing = 1.sp, fontFamily = FontFamily.Monospace),
-                leadingIcon = if (largeType) null else {{ Icon(painterResource(R.drawable.ic_desktop), null, Modifier.size(21.dp)) }},
+                textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
                 onValueChange = vm::setCode,
-                label = { Text(stringResource(R.string.connect_code)) },
+                placeholder = { Text(stringResource(R.string.workspace_hint), maxLines = 1) },
                 singleLine = true,
                 visualTransformation = CodeTransformation,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.NumberPassword,
-                    imeAction = ImeAction.Next,
-                ),
-                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
-                isError = incomplete,
-                supportingText = if (incomplete) {
-                    { Text(stringResource(R.string.connect_bad_code)) }
-                } else null,
-                modifier = Modifier.fillMaxWidth().onFocusChanged { editingCode = it.isFocused },
-            )
-            var showPassword by remember(ui.profile, ui.code, ui.server) { mutableStateOf(false) }
-            androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
-                showPassword = false
-            }
-            OutlinedTextField(
-                value = ui.password,
-                shape = ControlShape,
-                onValueChange = vm::setPassword,
-                leadingIcon = if (largeType) null else {{ Icon(painterResource(R.drawable.ic_privacy_lock), null, Modifier.size(21.dp)) }},
-                label = { Text(stringResource(R.string.connect_password)) },
-                singleLine = true,
-                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Next),
+                keyboardActions = KeyboardActions(onNext = { ask() }),
                 trailingIcon = {
-                    IconButton(onClick = { showPassword = !showPassword }, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            painter = painterResource(if (showPassword) R.drawable.ic_eye_off else R.drawable.ic_eye),
-                            contentDescription = stringResource(
-                                if (showPassword) R.string.connect_hide_password else R.string.connect_show_password,
-                            ),
-                        )
+                    Row(Modifier.padding(end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (!largeType && !low) {
+                            if (ui.code.isNotEmpty()) IconButton({ vm.setCode("") }) {
+                                Icon(Icons.Default.Close, stringResource(R.string.workspace_clear))
+                            } else IconButton({
+                                scope.launch {
+                                    val clip = clipboard.getClipEntry()?.clipData ?: return@launch
+                                    if (clip.itemCount > 0) {
+                                        val code = clip.getItemAt(0).text?.toString() ?: return@launch
+                                        if (code.count { it in '0'..'9' } in 1..9) vm.setCode(code)
+                                    }
+                                }
+                            }) {
+                                Icon(painterResource(R.drawable.ic_paste_code), stringResource(R.string.workspace_paste))
+                            }
+                        }
+                        Button(::ask, shape = RoundedCornerShape(9.dp), colors = actionColors(),
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("request-password"),
+                            contentPadding = PaddingValues(horizontal = 14.dp)) {
+                            Text(stringResource(R.string.connect_button), maxLines = 1)
+                        }
                     }
                 },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Password,
-                    imeAction = ImeAction.Done,
-                ),
-                keyboardActions = KeyboardActions(onDone = {
-                    if (canConnect) vm.connect() else focusManager.clearFocus()
-                }),
-                supportingText = { Text(stringResource(R.string.connect_password_note), style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)) },
-                modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
+                isError = incomplete,
+                supportingText = if (incomplete) {{ Text(stringResource(R.string.connect_bad_code)) }} else null,
+                modifier = Modifier.fillMaxWidth().testTag("target-code").onFocusChanged { editingCode = it.isFocused },
             )
-            RememberChoice(ui, vm)
-            DeviceActions(onAction, canConnect = canConnect, canUseTools = ui.code.length == 9, primary = true)
+        }
+    }
+}
+
+@Composable
+internal fun PasswordPrompt(ui: UiState, vm: PeerDeskViewModel, action: DeviceAction, onDismiss: () -> Unit) {
+    val focusManager = LocalFocusManager.current
+    val passwordFocus = remember { FocusRequester() }
+    val largeType = LocalDensity.current.fontScale > 1.3f
+    val canLaunch = canStartConnection(ui.code, ui.password)
+    fun submit() {
+        if (canLaunch) {
+            onDismiss()
+            vm.launchAction(action)
+        } else focusManager.clearFocus()
+    }
+    androidx.activity.compose.BackHandler(onBack = onDismiss)
+    BoxWithConstraints(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black.copy(alpha = .35f))
+            .clickable(onClick = onDismiss).clearAndSetSemantics {})
+        val low = maxHeight < 410.dp && !largeType
+        Surface(Modifier.widthIn(max = 420.dp).padding(14.dp), shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(formatCode(ui.code), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    IconButton(onDismiss) {
+                        Icon(Icons.Default.Close, stringResource(R.string.mt_cancel))
+                    }
+                }
+                var showPassword by remember(ui.profile, ui.code, ui.server) { mutableStateOf(false) }
+                androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                    showPassword = false
+                }
+                OutlinedTextField(
+                    value = ui.password,
+                    shape = ControlShape,
+                    onValueChange = vm::setPassword,
+                    leadingIcon = if (largeType) null else {{ Icon(painterResource(R.drawable.ic_privacy_lock), null, Modifier.size(21.dp)) }},
+                    label = { Text(stringResource(R.string.connect_password)) },
+                    singleLine = true,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }, modifier = Modifier.size(48.dp)) {
+                            Icon(
+                                painter = painterResource(if (showPassword) R.drawable.ic_eye_off else R.drawable.ic_eye),
+                                contentDescription = stringResource(
+                                    if (showPassword) R.string.connect_hide_password else R.string.connect_show_password,
+                                ),
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = {
+                        submit()
+                    }),
+                    supportingText = { Text(stringResource(R.string.connect_password_note), style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)) },
+                    modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
+                )
+                @Composable fun launchButton(modifier: Modifier) {
+                    androidx.compose.material3.Button(onClick = ::submit, enabled = canLaunch, shape = ControlShape,
+                        colors = actionColors(), modifier = modifier.heightIn(min = 50.dp)) {
+                        Text(stringResource(action.title), fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (low) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(Modifier.weight(1f)) { RememberChoice(ui, vm) }
+                        launchButton(Modifier.weight(1f))
+                    }
+                } else {
+                    RememberChoice(ui, vm)
+                    launchButton(Modifier.fillMaxWidth())
+                }
+            }
         }
     }
 }

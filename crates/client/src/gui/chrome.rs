@@ -3,7 +3,7 @@ use super::i18n::Strings;
 use super::theme::{font, icon, size, space, text, Palette, Weight};
 use eframe::egui::{self, Align, Layout, Sense, Ui, ViewportBuilder, ViewportCommand};
 
-/// macOS 保留原生红绿灯，其他平台的固定尺寸窗口自行绘制标题栏。
+/// macOS 保留原生红绿灯，其他平台自行绘制标题栏和调整大小热区。
 pub fn configure(viewport: ViewportBuilder) -> ViewportBuilder {
     if cfg!(target_os = "macos") {
         viewport
@@ -16,8 +16,65 @@ pub fn configure(viewport: ViewportBuilder) -> ViewportBuilder {
     }
 }
 
+/// Borderless desktop windows need explicit edge hit testing.
+fn edge(r: egui::Rect, pos: egui::Pos2) -> Option<(egui::ResizeDirection, egui::CursorIcon)> {
+    use egui::{CursorIcon as C, ResizeDirection as D};
+    if !r.contains(pos) || r.shrink(5.).contains(pos) {
+        return None;
+    }
+    let x = pos.x - r.left();
+    let y = pos.y - r.top();
+    let right = r.width() - x;
+    let bottom = r.height() - y;
+    Some(if x < 12. && y < 12. {
+        (D::NorthWest, C::ResizeNwSe)
+    } else if right < 12. && y < 12. {
+        (D::NorthEast, C::ResizeNeSw)
+    } else if x < 12. && bottom < 12. {
+        (D::SouthWest, C::ResizeNeSw)
+    } else if right < 12. && bottom < 12. {
+        (D::SouthEast, C::ResizeNwSe)
+    } else if x < 5. {
+        (D::West, C::ResizeHorizontal)
+    } else if right < 5. {
+        (D::East, C::ResizeHorizontal)
+    } else if y < 5. {
+        (D::North, C::ResizeVertical)
+    } else {
+        (D::South, C::ResizeVertical)
+    })
+}
+
+fn maximized(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().maximized.unwrap_or(false))
+}
+
+pub fn resize_edges(ctx: &egui::Context) {
+    if cfg!(target_os = "macos") || maximized(ctx) || ctx.memory(|m| m.top_modal_layer().is_some())
+    {
+        return;
+    }
+    let Some(pos) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    if let Some((direction, cursor)) = edge(ctx.screen_rect(), pos) {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
 pub fn drag_space(ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
+    if !rect.is_positive() {
+        return;
+    }
+    let rect = if cfg!(target_os = "macos") {
+        rect
+    } else {
+        rect.intersect(ui.ctx().screen_rect().shrink(5.))
+    };
     if !rect.is_positive() {
         return;
     }
@@ -53,6 +110,19 @@ pub fn controls(ui: &mut Ui, p: &Palette, s: &Strings) {
             {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
+            let large = maximized(ui.ctx());
+            if btn(
+                ui,
+                if large {
+                    icon::CORNERS_IN
+                } else {
+                    icon::CORNERS_OUT
+                },
+                if large { s.restore_window } else { s.maximize },
+            ) {
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::Maximized(!large));
+            }
             if btn(ui, "−", s.minimize) {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
             }
@@ -64,9 +134,24 @@ pub fn controls(ui: &mut Ui, p: &Palette, s: &Strings) {
 mod tests {
     use super::*;
     #[test]
-    fn fixed_window_has_only_one_title_bar() {
-        let window = configure(ViewportBuilder::default().with_resizable(false));
-        assert_eq!(window.resizable, Some(false));
+    fn only_edges_start_native_resize() {
+        let r = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 680.));
+        assert!(edge(r, r.center()).is_none());
+        assert!(edge(r, r.right_center()).is_some());
+        assert!(matches!(
+            edge(r, r.left_top()),
+            Some((egui::ResizeDirection::NorthWest, _))
+        ));
+        assert!(matches!(
+            edge(r, r.right_bottom()),
+            Some((egui::ResizeDirection::SouthEast, _))
+        ));
+    }
+
+    #[test]
+    fn resizable_window_has_only_one_title_bar() {
+        let window = configure(ViewportBuilder::default().with_resizable(true));
+        assert_eq!(window.resizable, Some(true));
         if cfg!(target_os = "macos") {
             assert_eq!(window.fullsize_content_view, Some(true));
             assert_eq!(window.title_shown, Some(false));
@@ -83,7 +168,8 @@ mod tests {
         for (x, expected) in [
             (74., ViewportCommand::StartDrag),
             (944., ViewportCommand::Close),
-            (902., ViewportCommand::Minimized(true)),
+            (902., ViewportCommand::Maximized(true)),
+            (865., ViewportCommand::Minimized(true)),
         ] {
             let ctx = egui::Context::default();
             let frame = |events| {
@@ -129,6 +215,7 @@ mod tests {
                     v,
                     ViewportCommand::StartDrag
                         | ViewportCommand::Close
+                        | ViewportCommand::Maximized(_)
                         | ViewportCommand::Minimized(_)
                 )
             });

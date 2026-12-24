@@ -28,4 +28,16 @@ class ConnectFormTest {
         assertEquals("secret", saved.editTarget(code = "123-456-789").password)
         assertEquals("secret", saved.editTarget(server = " local:9000 ").password)
     }
+
+    @Test fun confirmedToolSwitchIsOneShotAndNeverBypassesViewOnlyOrBackground() {
+        val active = UiState(phase = Phase.Session, code = "123456789", password = "fixture",
+            hostViewOnly = false, nextTool = DeviceAction.Files).acceptPeer(CoreEvent.Peer(PeerOs.MacOs, "Mac"))
+        val next = active.returnToForm(null, false)
+        assertEquals(DeviceAction.Files, next.tool?.action)
+        assertEquals(null, next.nextTool)
+        assertEquals(null, active.hostRestriction(true, 2L).returnToForm(null, false).tool)
+        assertEquals(null, active.returnToForm(null, true).tool)
+        assertEquals(null, active.returnToForm(EndNotice.NoSurface, false).tool)
+        assertEquals(null, active.copy(password = "").returnToForm(null, false).tool)
+    }
 }

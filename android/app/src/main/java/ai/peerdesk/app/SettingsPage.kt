@@ -6,6 +6,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalDensity
@@ -71,7 +73,7 @@ internal fun SectionTabs(items: List<Int>, selected: Int, select: (Int) -> Unit)
 internal fun SettingsPage(
     ui: UiState, vm: PeerDeskViewModel, account: AccountModel, tab: SettingsTab, select: (SettingsTab) -> Unit,
 ) {
-    Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 640.dp).fillMaxSize()
+    Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 840.dp).fillMaxSize()
         .padding(horizontal = 16.dp)) {
         Text(stringResource(R.string.tab_settings), Modifier.padding(top = 20.dp, bottom = 10.dp),
             style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
@@ -85,6 +87,14 @@ internal fun SettingsPage(
                         PreferenceCard(R.string.mobile_appearance) {
                             AppearanceSelector(ui.appearance, vm::theme)
                         }
+                        PreferenceLink(R.drawable.ic_privacy_lock, R.string.mobile_credentials,
+                            pluralStringResource(R.plurals.mobile_credential_count, vm.savedCount(), vm.savedCount())) {
+                            select(SettingsTab.Phone)
+                        }
+                        PreferenceLink(R.drawable.ic_server, R.string.mobile_server_title,
+                            ui.server.ifBlank { stringResource(R.string.connect_server_official) }) {
+                            select(SettingsTab.Network)
+                        }
                     }
                     SettingsTab.Phone -> {
                         HostCard(ui.server)
@@ -95,6 +105,7 @@ internal fun SettingsPage(
                     }
                     SettingsTab.Network -> PreferenceCard(R.string.mobile_server_title) {
                         OutlinedTextField(ui.server, vm::setServer, Modifier.fillMaxWidth(), singleLine = true,
+                            colors = workspaceFieldColors(),
                             shape = RoundedCornerShape(8.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                             leadingIcon = { Icon(painterResource(R.drawable.ic_server), null, Modifier.size(20.dp)) },
                             label = { Text(stringResource(R.string.connect_server)) },
@@ -160,12 +171,36 @@ private fun AppearancePreview(mode: Appearance) {
 }
 
 @Composable
-private fun PreferenceCard(title: Int, body: @Composable ColumnScope.() -> Unit) {
-    Surface(shape = RoundedCornerShape(16.dp)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+private fun PreferenceLink(icon: Int, title: Int, note: String, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    HorizontalDivider(color = colors.outlineVariant)
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Icon(painterResource(icon), null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
+        Column(Modifier.weight(1f)) {
             Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            body()
+            Hint(note)
         }
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun PreferenceCard(title: Int, body: @Composable ColumnScope.() -> Unit) {
+    val icon = when (title) {
+        R.string.mobile_server_title -> R.drawable.ic_server
+        R.string.mobile_gestures -> R.drawable.ic_gestures
+        R.string.mobile_credentials -> R.drawable.ic_privacy_lock
+        else -> R.drawable.ic_settings_outline
+    }
+    val colors = MaterialTheme.colorScheme
+    HorizontalDivider(color = colors.outlineVariant)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(painterResource(icon), null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
+            Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        }
+        body()
     }
 }
 
@@ -207,7 +242,7 @@ private fun AboutApp(vm: PeerDeskViewModel) {
     fun open(url: String) {
         browserFailed = !vm.openPublicPage { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
     }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+    Surface(Modifier.fillMaxWidth(), shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(52.dp))

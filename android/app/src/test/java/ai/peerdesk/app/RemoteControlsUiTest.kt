@@ -305,4 +305,50 @@ class RemoteControlsUiTest {
             manager.setIsPowerSaveMode(before)
         }
     }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
+    fun floatingToolsPhonePortrait() = floatingTools("PhonePortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun floatingToolsPhoneLandscape() = floatingTools("PhoneLandscape")
+
+    @Test @Config(qualifiers = "zh-rCN-w820dp-h1180dp-port-hdpi")
+    fun floatingToolsPadPortrait() = floatingTools("PadPortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
+    fun floatingToolsPadLandscape() = floatingTools("PadLandscape")
+
+    private fun floatingTools(size: String) {
+        var state by mutableStateOf(session().copy(quality = quality))
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                SampleDesktop {
+                    SessionToolbar(
+                        state, false, onBottom = { assertEquals(0f, it) }, onKeyboard = {},
+                        onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
+                        onViewOnly = { false }, onDisconnect = {}, onTool = {},
+                    )
+                }
+            }
+        }
+        icon(R.string.toolbar_keyboard).assertIsDisplayed()
+        app.saveUiShot("assistant-$size")
+        icon(R.string.toolbar_axis).performClick()
+        app.saveUiShot("assistant-alt-$size")
+        icon(R.string.toolbar_axis).performClick()
+        icon(R.string.workspace_more).performClick()
+        icon(R.string.toolbar_info).assertIsDisplayed()
+        app.saveUiShot("assistant-more-$size")
+        icon(R.string.toolbar_info).performClick()
+        app.saveUiShot("assistant-detail-$size")
+        icon(R.string.workspace_back).performClick()
+        icon(R.string.toolbar_hide).performClick()
+        app.waitForIdle()
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2200))
+        app.mainClock.advanceTimeBy(2200)
+        icon(R.string.toolbar_show).assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        app.saveUiShot("assistant-edge-$size")
+        icon(R.string.toolbar_show).performClick()
+        icon(R.string.toolbar_keyboard).assertIsDisplayed()
+    }
 }

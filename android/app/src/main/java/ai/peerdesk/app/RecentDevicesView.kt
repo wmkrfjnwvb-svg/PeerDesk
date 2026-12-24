@@ -4,7 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,19 +22,44 @@ internal fun RecentDevicesView(
     onAction: (RecentDevice, DeviceAction) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf<PeerOs?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    val matches = devices.filter { d ->
+        (filter == null || filter == d.os) && (query.isBlank() || d.name.contains(query, true)
+            || d.code.contains(query.filterNot(Char::isWhitespace)) || d.server.contains(query, true))
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.recent_devices), Modifier.weight(1f),
-                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            if (devices.size > 3) {
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(stringResource(if (expanded) R.string.recent_collapse else R.string.recent_all))
+                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            IconButton({ search = !search; query = "" }) {
+                Icon(if (search) Icons.Default.Close else Icons.Default.Search, stringResource(R.string.workspace_search))
+            }
+            Box {
+                TextButton({ menu = true }) {
+                    Text(filter?.caption ?: stringResource(R.string.workspace_all))
+                    Icon(Icons.Default.ArrowDropDown, stringResource(R.string.workspace_filter))
+                }
+                DropdownMenu(menu, { menu = false }) {
+                    DropdownMenuItem({ Text(stringResource(R.string.workspace_all)) }, { filter = null; menu = false })
+                    devices.map { it.os }.distinct().filter { it.caption.isNotBlank() }.forEach { os ->
+                        DropdownMenuItem({ Text(os.caption) }, { filter = os; menu = false })
+                    }
                 }
             }
         }
-        Surface(shape = RoundedCornerShape(12.dp), border = thinBorder()) {
+        if (search) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text(stringResource(R.string.workspace_search)) }, colors = workspaceFieldColors(), shape = ControlShape)
+        if (matches.size > 3) {
+            TextButton(onClick = { expanded = !expanded }) {
+                Text(stringResource(if (expanded) R.string.recent_collapse else R.string.recent_all))
+            }
+        }
+        Surface(color = MaterialTheme.colorScheme.workspaceSurface) {
             Column {
-                val shown = if (expanded) devices else devices.take(3)
+                val shown = if (expanded) matches else matches.take(3)
                 shown.forEachIndexed { i, d ->
                     key(d.server, d.code) {
                         if (i > 0) HorizontalDivider(Modifier.padding(start = 68.dp),
@@ -63,7 +88,7 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
     }
     Row(
         Modifier.fillMaxWidth().clickable(onClickLabel = stringResource(R.string.recent_select)) { select(d) }
-            .padding(start = 16.dp, end = 4.dp).heightIn(min = 68.dp),
+            .heightIn(min = 78.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         DeviceBadge(d.os)
@@ -71,6 +96,19 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
             Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 720) {
+            for (tool in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
+                TextButton({ action(d, tool) }) {
+                    Icon(androidx.compose.ui.res.painterResource(tool.icon), null, Modifier.size(18.dp))
+                    Text(stringResource(tool.title), Modifier.padding(start = 5.dp))
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+        }
+        if (androidx.compose.ui.platform.LocalDensity.current.fontScale <= 1.3f) {
+            OutlinedButton({ action(d, DeviceAction.Control) }, shape = ControlShape,
+                contentPadding = PaddingValues(horizontal = 14.dp)) { Text(stringResource(R.string.connect_button)) }
         }
         Box {
             IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {

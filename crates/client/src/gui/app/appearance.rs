@@ -105,18 +105,18 @@ fn mini_window(painter: &Painter, rect: Rect, mode: Appearance) {
     painter.circle_filled(rect.min + vec2(6., 4.5), space::S2, left.accent.solid);
     painter.rect_filled(block(11., 3., 14., 3.), space::S2, left.muted);
     // 与首页共享本机底色，复现双栏和最近记录的占位，不画任何真实值。
-    painter.rect_filled(
-        block(4., 13., 46., 22.),
-        space::S2,
-        super::home_art::host_fill(&left),
-    );
-    painter.rect_filled(block(9., 18., 27., 4.), space::S2, left.link());
-    painter.rect_filled(block(9., 26., 16., 3.), space::S2, left.muted);
-    painter.rect_filled(block(50., 13., 46., 22.), space::S2, right.surface);
+    painter.rect_filled(block(4., 13., 46., 22.), space::S2, left.surface);
     for y in [15., 21.] {
-        painter.rect_filled(block(55., y, 36., 4.), space::S2, right.track);
+        painter.rect_filled(block(9., y, 36., 4.), space::S2, left.track);
     }
-    painter.rect_filled(block(55., 27., 36., 6.), space::S2, right.accent.solid);
+    painter.rect_filled(block(9., 27., 36., 6.), space::S2, left.accent.solid);
+    painter.rect_filled(
+        block(50., 13., 46., 22.),
+        space::S2,
+        super::home_art::host_fill(&right),
+    );
+    painter.rect_filled(block(55., 18., 27., 4.), space::S2, right.ink);
+    painter.rect_filled(block(55., 26., 16., 3.), space::S2, right.muted);
     for (x, p) in [(4., left), (50., right)] {
         painter.rect_filled(block(x, 39., 46., 6.), space::S2, p.surface);
     }

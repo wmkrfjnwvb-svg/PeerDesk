@@ -64,6 +64,8 @@ struct AccountScreen: View {
             Text("Sign in on multiple devices to share your account list. Connecting still requires remote authorization.")
                 .font(.footnote).foregroundStyle(Color.peerMuted)
         }
+        .scrollContentBackground(.hidden)
+        .background(Color.peerBackground)
         .disabled(account.busy)
         .navigationTitle("Account")
         .task(id: account.profile?.session) {

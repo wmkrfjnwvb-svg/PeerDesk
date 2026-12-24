@@ -50,3 +50,9 @@ The **About** panel can check the current App Store version and open the officia
 2. Open a terminal on an authorized host. Check UTF-8 input, Tab, arrows, Ctrl+C, private input, rotation and disconnect. Verify that a host with terminal access disabled rejects the request.
 3. On the files screen, browse to a remote folder before uploading. Pick one regular file in the system document picker and confirm the target. Repeat with a same-name file and verify the actual saved name. Download a file and select its local destination with the system export picker. Test cancellation and insufficient storage. The app does not request broad storage access at launch.
 4. Verify dark and light themes, larger text and small screens in both languages. iOS can initiate control of an authorized remote device. This target does not provide cross-application input injection into an iPhone or iPad.
+
+## Phone and tablet UI captures
+
+Run `ios/capture-ui.sh` from the repository root on macOS with Xcode 16 or newer. It runs the simulator XCTest suite on one iPhone and one iPad and exports both result bundles and attachments into a new temporary directory. To choose specific devices, set `IPHONE_SIMULATOR_UDID` and `IPAD_SIMULATOR_UDID` from `xcrun simctl list devices available`. An optional first argument sets a fresh output directory.
+
+The rotation tests cover remote toolbar expansion and collapse, switching its direction, terminal draft retention, and the remote folder path. The remote toolbar fixture requires both `PEERDESK_OFFLINE_UI=1` and `PEERDESK_PREVIEW_CONNECTED=1` in a Debug simulator. It displays the native toolbar over a blank video surface. These captures validate layout and controls only. Verify actual video, reconnection, permissions and input forwarding with an authorized host.

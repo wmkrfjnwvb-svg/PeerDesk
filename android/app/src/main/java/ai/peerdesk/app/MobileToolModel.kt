@@ -28,6 +28,7 @@ internal object ToolNative : ToolConnection {
 }
 
 internal data class MobileEntry(val name: String, val folder: Boolean, val size: Long, val modified: Long)
+internal data class SelectedDocument(val uri: Uri, val name: String, val size: Long?)
 internal data class MobilePlace(val label: String, val path: String)
 internal data class TerminalPage(val text: String, val row: Int, val col: Int, val cursor: Boolean)
 internal data class TransferStatus(val name: String, val done: Long = 0L, val total: Long = 0L)
@@ -53,6 +54,18 @@ internal fun verifiedDownload(directory: File, path: String, name: String): File
 /** The Activity-scoped state survives rotation and the document picker, never process death. */
 internal class MobileToolModel(
     private val application: Application, private val connection: ToolConnection,
+    private val metadataDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val documentInfo: (Uri) -> SelectedDocument? = { uri ->
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        application.contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) null else {
+                val name = cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val size = if (index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else null
+                SelectedDocument(uri, name, size)
+            }
+        }
+    },
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, ToolNative)
 
@@ -60,6 +73,9 @@ internal class MobileToolModel(
     private var session = 0L
     private var polling: Job? = null
     private var localCopy: Job? = null
+    private var selection: Job? = null
+    var documents by mutableStateOf(emptyList<SelectedDocument>()); private set
+    var readingSelection by mutableStateOf(false); private set
     private var staging: File? = null
     private var stack = listOf<String>()
     private var nextStack = listOf<String>()
@@ -72,6 +88,7 @@ internal class MobileToolModel(
     var path by mutableStateOf(""); private set
     var loading by mutableStateOf(false); private set
     var truncated by mutableStateOf(false); private set
+    var onCompleted: ((String, Boolean) -> Unit)? = null
     var transfer by mutableStateOf<TransferStatus?>(null); private set
     var toSave by mutableStateOf<File?>(null); private set
     var promptSave by mutableStateOf(false); private set
@@ -132,6 +149,7 @@ internal class MobileToolModel(
             "uploaded" -> {
                 transfer = null
                 cleanStage()
+                onCompleted?.invoke(event.getString("name"), true)
                 notice = ToolNotice(message(R.string.mt_uploaded, event.getString("name")))
                 list(path, stack)
             }
@@ -202,8 +220,55 @@ internal class MobileToolModel(
         else cleanStage()
     }
 
+    // Only keep metadata for explicitly granted content URIs, for this session.
+    // Never scan storage or take persistent grants. Reading a selection sends nothing.
+    fun selectDocuments(uris: List<Uri>) {
+        if (uris.isEmpty() || !idle) return
+        if (uris.size > 50) {
+            notice = ToolNotice(message(R.string.workspace_limit), true)
+            return
+        }
+        selection?.cancel()
+        readingSelection = true
+        val stamp = session
+        selection = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val requested = uris.distinct()
+                val items = withContext(metadataDispatcher) {
+                    requested.mapNotNull { uri ->
+                        ensureActive()
+                        if (uri.scheme != "content") return@mapNotNull null
+                        try {
+                            documentInfo(uri)?.takeIf { it.uri == uri && safeMobileName(it.name) }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                    }
+                }
+                if (session == stamp) {
+                    documents = items
+                    if (items.size < requested.size) notice = ToolNotice(message(R.string.workspace_revoked), true)
+                }
+            } finally {
+                if (selection == coroutineContext[Job]) readingSelection = false
+            }
+        }
+        selection?.start()
+    }
+
+    fun clearDocuments() {
+        selection?.cancel()
+        readingSelection = false
+        documents = emptyList()
+    }
+
     /** Only copy the URI explicitly returned by the system picker. Never request global storage access. */
-    fun upload(uri: Uri?) {
+    fun upload(uri: Uri?) = upload(uri, null)
+
+    fun uploadSelected(document: SelectedDocument) {
+        if (document in documents) upload(document.uri, document.name)
+    }
+
+    private fun upload(uri: Uri?, expectedName: String?) {
         if (uri == null || !idle || path.isEmpty()) return
         val selected = path
         val resolver = application.contentResolver
@@ -217,7 +282,7 @@ internal class MobileToolModel(
                     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                         if (it.moveToFirst()) it.getString(0) else null
                     }.orEmpty()
-                    require(safeMobileName(name))
+                    require(safeMobileName(name) && (expectedName == null || name == expectedName))
                     val file = File(dir, name)
                     val input = requireNotNull(resolver.openInputStream(uri))
                     input.use { source -> file.outputStream().use { output -> copyDocument(source, output) } }
@@ -262,6 +327,7 @@ internal class MobileToolModel(
                     output.use { out -> source.inputStream().use { input -> copyDocument(input, out) } }
                 }
                 if (stamp == session) {
+                    onCompleted?.invoke(source.name, false)
                     notice = ToolNotice(message(R.string.mt_saved, source.name))
                     discard()
                 }
@@ -271,6 +337,7 @@ internal class MobileToolModel(
         }
     }
     fun close() {
+        clearDocuments()
         session++
         polling?.cancel()
         localCopy?.cancel()

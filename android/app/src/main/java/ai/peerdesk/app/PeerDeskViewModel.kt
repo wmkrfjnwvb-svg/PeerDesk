@@ -31,11 +31,14 @@ sealed interface EndNotice {
     data object NoSurface : EndNotice
 }
 
+data class CompletedTransfer(val name: String, val code: String, val upload: Boolean)
+
 data class UiState(
     val phase: Phase = Phase.Connect,
     val profile: String = profileKey(null),
     val appearance: Appearance = Appearance.System,
     val tool: ToolSession? = null,
+    val nextTool: DeviceAction? = null,
     val saveFailed: Boolean = false,
     /** 自己的服务器；空着用官方服务器（核心里的 OFFICIAL_SERVER）。 */
     val server: String = "",
@@ -43,6 +46,7 @@ data class UiState(
     val password: String = "",
     val rememberPassword: Boolean = false,
     val recent: List<RecentDevice> = emptyList(),
+    val transfers: List<CompletedTransfer> = emptyList(),
     val notice: EndNotice? = null,
     /** 连接页的“高级：使用自己的服务器”是否展开。 */
     val advancedOpen: Boolean = false,
@@ -175,7 +179,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val verifiedServer = store.getString(KEY_SERVER, "").orEmpty()
         val configured = store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
         _ui.value = credentials.restore(current.copy(
-            profile = profile, password = "", rememberPassword = false,
+            profile = profile, transfers = emptyList(), password = "", rememberPassword = false,
             saveFailed = false, notice = null, advancedOpen = false,
             server = configured,
             code = if (configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
@@ -241,6 +245,12 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         rememberVerified(updated)
     }
 
+    // Keep only completed operations in memory. Never retain a URI, a path or credentials.
+    fun completed(tool: ToolSession, name: String, upload: Boolean) = _ui.update { state ->
+        if (state.tool !== tool) state else state.copy(
+            transfers = (listOf(CompletedTransfer(name, state.code, upload)) + state.transfers).take(40))
+    }
+
     fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null) else it }
 
     fun removeRecent(device: RecentDevice) {
@@ -285,7 +295,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.password)) return
         _ui.update {
             it.copy(
-                phase = Phase.Session, notice = null, route = Route.Unknown,
+                phase = Phase.Session, notice = null, route = Route.Unknown, toolbarVisible = true, nextTool = null,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
                 view = ViewState(),
             ).endInput()
@@ -402,6 +412,16 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun browse(factor: Float, cx: Float, cy: Float, dx: Float, dy: Float) {
         _ui.update { it.browse(factor, cx, cy, dx, dy) }
         pushView()
+    }
+
+    /** Confirmed by the user. Open an independently authorized tool only after the viewer has closed. */
+    @Synchronized
+    internal fun switchToTool(action: DeviceAction) {
+        val current = _ui.value
+        if (action == DeviceAction.Control || current.phase != Phase.Session || session == null ||
+            current.input == null || !canStartConnection(current.code, current.password) || stopRequestedAt != 0L) return
+        _ui.update { s -> if (s.input === current.input) s.copy(nextTool = action) else s }
+        disconnect()
     }
 
     /** 用户点 Disconnect。 */

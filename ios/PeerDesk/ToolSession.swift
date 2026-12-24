@@ -159,6 +159,15 @@ enum ToolFiles {
     }
 }
 
+// Keep only successful transfers in the running app. Never expose temporary URLs.
+struct TransferRecord: Identifiable {
+    let id = UUID()
+    let name: String
+    let device: String
+    let upload: Bool
+    let date = Date()
+}
+
 struct ToolTransfer: Identifiable {
     enum Phase { case preparing, sending, receiving, cancelling, saving }
     let id = UUID()
@@ -179,6 +188,7 @@ final class ToolSession: ObservableObject {
     let action: DeviceAction
     let device: String
     var onReady: (() -> Void)?
+    var onCompleted: ((TransferRecord) -> Void)?
     @Published private(set) var ready = false
     @Published private(set) var ended = false
     @Published private(set) var message = ""
@@ -288,6 +298,7 @@ final class ToolSession: ObservableObject {
             transfer?.total = total
         case .uploaded(let name):
             guard let job = transfer, job.phase == .sending || job.phase == .cancelling else { return }
+            onCompleted?(TransferRecord(name: name, device: device, upload: true))
             cleanTransfer()
             refresh()
             message = String(localized: "Uploaded") + " · " + name
@@ -346,6 +357,11 @@ final class ToolSession: ObservableObject {
     func enter(_ path: String) {
         guard !path.isEmpty else { return }
         browse(trail + [path])
+    }
+
+    func openPlace(_ place: RemotePlace) {
+        guard places.contains(where: { $0.path == place.path }), !place.path.isEmpty else { return }
+        browse([place.path])
     }
 
     func back() {
@@ -420,7 +436,8 @@ final class ToolSession: ObservableObject {
     }
 
     func finishExport(saved: Bool) {
-        guard transfer?.phase == .saving else { return }
+        guard let job = transfer, job.phase == .saving else { return }
+        if saved { onCompleted?(TransferRecord(name: job.name, device: device, upload: false)) }
         message = saved ? String(localized: "Saved") : String(localized: "Save cancelled.")
         cleanTransfer()
     }

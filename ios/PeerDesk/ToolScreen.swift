@@ -4,54 +4,163 @@ import UIKit
 
 struct ToolScreen: View {
     @ObservedObject var tool: ToolSession
+    let switchTool: (DeviceAction) -> Void
     let done: () -> Void
-    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var destination: DeviceAction?
+    @State private var textScale: CGFloat = 1
     @State private var confirm = false
 
+    @State private var switching = false
+    @State private var history = false
+    @State private var importing = false
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if tool.ended {
-                    ContentUnavailableView {
-                        Label("Session ended", systemImage: "network.slash")
-                    } description: {
-                        Text(verbatim: tool.message)
-                    } actions: {
-                        Button("Done", action: done).buttonStyle(PeerActionStyle())
-                    }
-                } else if !tool.ready {
-                    VStack(spacing: 18) {
-                        DevicePair()
-                        ProgressView("Connecting…")
-                        Text(verbatim: tool.device).monospacedDigit().foregroundStyle(Color.peerMuted)
-                        if !tool.message.isEmpty { Text(verbatim: tool.message).font(.footnote) }
-                    }.padding()
-                } else if tool.action == .terminal {
-                    TerminalScreen(tool: tool)
-                } else {
-                    FileBrowser(tool: tool)
+        VStack(spacing: 0) {
+            bar
+            Divider()
+            if tool.ended {
+                ContentUnavailableView {
+                    Label("Session ended", systemImage: "network.slash")
+                } description: {
+                    Text(verbatim: tool.message)
+                } actions: {
+                    Button("Done", action: done).buttonStyle(PeerActionStyle())
                 }
+            } else if !tool.ready {
+                VStack(spacing: 18) {
+                    DevicePair()
+                    ProgressView("Connecting…")
+                    Text(verbatim: tool.device).monospacedDigit().foregroundStyle(Color.peerMuted)
+                    if !tool.message.isEmpty { Text(verbatim: tool.message).font(.footnote) }
+                }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if tool.action == .terminal {
+                TerminalScreen(tool: tool, textScale: textScale)
+            } else {
+                FileBrowser(tool: tool, importing: $importing, history: $history)
             }
-            .navigationTitle(tool.action.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        if tool.transfer != nil { confirm = true }
-                        else { done() }
-                    } label: {
-                        if typeSize.isAccessibilitySize {
-                            Image(systemName: "xmark.circle")
-                                .accessibilityLabel(tool.ready ? Text("Disconnect") : Text("Close"))
-                        } else if tool.ready { Text("Disconnect") }
-                        else { Text("Close") }
+        }
+        .background(Color.peerSurface)
+        .confirmationDialog("Switch tools and end this session?", isPresented: Binding(
+            get: { destination != nil }, set: { if !$0 { destination = nil } }
+        ), titleVisibility: .visible, presenting: destination) { action in
+            Button(action.title) { switchTool(action) }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var bar: some View {
+        HStack(spacing: 6) {
+            if tool.ready && !tool.ended {
+                Button { switching.toggle() } label: {
+                    Image(systemName: switching ? "chevron.left" : "desktopcomputer").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Switch tools")
+                Divider().frame(height: 22)
+                if switching {
+                    ForEach(DeviceAction.allCases.filter { $0 != tool.action }) { action in
+                        Button { destination = action } label: {
+                            ViewThatFits(in: .horizontal) {
+                                Label(action.title, systemImage: action.icon).fixedSize()
+                                Image(systemName: action.icon).frame(width: 44, height: 44)
+                            }.frame(minHeight: 44)
+                        }
+                        .accessibilityLabel(Text(action.title))
+                        .disabled(tool.transfer != nil)
                     }
-                    .confirmationDialog("Stop the transfer and disconnect?", isPresented: $confirm, titleVisibility: .visible) {
-                        Button("Disconnect", role: .destructive, action: done)
+                    Spacer(minLength: 0)
+                } else if tool.action == .terminal {
+                    Button { switching = true } label: {
+                        HStack(spacing: 6) {
+                            Text(verbatim: "Shell")
+                            Image(systemName: "chevron.down").font(.caption)
+                        }
+                        .padding(.horizontal, 10).frame(minHeight: 44)
+                        .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 8))
+                    }.accessibilityLabel("Terminal")
+                    Spacer(minLength: 0)
+                    Button { textScale = max(0.8, textScale - 0.1) } label: {
+                        Text(verbatim: "A−").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Smaller text").disabled(textScale <= 0.8)
+                    Button { textScale = min(1.8, textScale + 0.1) } label: {
+                        Text(verbatim: "A+").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Larger text").disabled(textScale >= 1.8)
+                } else {
+                    Text(verbatim: tool.device).font(.subheadline.monospacedDigit()).lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Button { history.toggle() } label: {
+                        Image(systemName: history ? "folder" : "clock.arrow.circlepath")
+                            .frame(width: 44, height: 44)
+                    }.accessibilityLabel(history ? Text("Files") : Text("Transfers"))
+                    if tool.folder != nil && !history {
+                        Button {
+                            if !AppRuntime.offline { importing = true }
+                        } label: {
+                            Image(systemName: "arrow.up.to.line").frame(width: 44, height: 44)
+                                .foregroundStyle(Color.peerOnBlue)
+                                .background(Color.peerBlue, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .accessibilityLabel("Upload").disabled(!tool.canBrowse)
                     }
                 }
+            } else {
+                Text(tool.action.title).font(.headline)
+                Spacer(minLength: 0)
+            }
+            Button {
+                if tool.transfer != nil { confirm = true }
+                else { done() }
+            } label: {
+                Image(systemName: "power").foregroundStyle(.red).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(tool.ready ? Text("Disconnect") : Text("Close"))
+            .confirmationDialog("Stop the transfer and disconnect?", isPresented: $confirm, titleVisibility: .visible) {
+                Button("Disconnect", role: .destructive, action: done)
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Color.peerSurface)
+    }
+}
+
+struct TransfersScreen: View {
+    var isTab = false
+    @Environment(\.colorScheme) private var scheme
+    private var lightTab: Bool { isTab && scheme == .light }
+    @EnvironmentObject private var session: Session
+
+    var body: some View {
+        Group {
+            if session.transfers.isEmpty {
+                ContentUnavailableView("No completed transfers", systemImage: "arrow.up.arrow.down")
+            } else {
+                List(session.transfers) { record in
+                    HStack(spacing: 14) {
+                        Image(systemName: record.upload ? "arrow.up.to.line" : "arrow.down.to.line")
+                            .foregroundStyle(Color.peerAction)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: record.name).lineLimit(1).truncationMode(.middle)
+                            HStack {
+                                Text(verbatim: record.device)
+                                Text(record.date, style: .time)
+                            }.font(.caption).foregroundStyle(Color.peerMuted)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "checkmark.circle").foregroundStyle(Color.peerSuccess)
+                    }.frame(minHeight: 56)
+                        .listRowBackground(lightTab ? Color.peerPage : nil)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(lightTab ? .hidden : .automatic)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(MainPageBackground(enabled: isTab))
+        .navigationTitle("Transfers")
+        .toolbar {
+            if !session.transfers.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
-                    Text(verbatim: tool.device).font(.footnote.monospacedDigit()).foregroundStyle(Color.peerMuted)
+                    Button("Clear") { session.clearTransfers() }
                 }
             }
         }
@@ -77,32 +186,51 @@ private enum TransferChoice {
 
 private struct FileBrowser: View {
     @ObservedObject var tool: ToolSession
-    @State private var importing = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Binding var importing: Bool
+    @Binding var history: Bool
+    @State private var local = false
+    @State private var authorized: URL?
     @State private var choice: TransferChoice?
     @State private var confirmCancel = false
 
     var body: some View {
         VStack(spacing: 0) {
-            actions
-            Divider()
             if let job = tool.transfer { transfer(job) }
             if !tool.message.isEmpty {
                 Label(tool.message, systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(Color.peerMuted)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
-            if tool.loading {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if tool.folder == nil {
-                places
+            if history {
+                TransfersScreen()
             } else {
-                listing
+                GeometryReader { proxy in
+                    if proxy.size.width >= 610 && !typeSize.isAccessibilitySize {
+                        HStack(spacing: 0) {
+                            localPane
+                            Divider()
+                            remotePane
+                        }
+                    } else {
+                        VStack(spacing: 0) {
+                            Picker("Files", selection: $local) {
+                                Text("This device").tag(true)
+                                Text("Remote files").tag(false)
+                            }.pickerStyle(.segmented).padding(.horizontal, 14).padding(.vertical, 8)
+                            if local { localPane } else { remotePane }
+                        }
+                    }
+                }
             }
         }
+        .listStyle(.plain)
         .background(Color.peerBackground)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             switch result {
-            case .success(let file): choice = .upload(file)
+            case .success(let file):
+                authorized = file
+                if tool.folder != nil { choice = .upload(file) }
             case .failure(let error):
                 if (error as NSError).code != NSUserCancelledError { tool.pickerFailed() }
             }
@@ -124,34 +252,67 @@ private struct FileBrowser: View {
         }
     }
 
-    private var actions: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
-                if tool.folder != nil {
+    private var localPane: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("This device", systemImage: UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")
+                    .font(.headline).lineLimit(2)
+                Spacer()
+                Button { if !AppRuntime.offline { importing = true } } label: {
+                    Label("Choose a file", systemImage: "folder.badge.plus").frame(minHeight: 44)
+                }.disabled(!tool.canBrowse)
+            }.padding(.horizontal, 14)
+            Divider()
+            if let file = authorized {
+                Button { choice = .upload(file) } label: {
+                    HStack {
+                        Image(systemName: "doc")
+                        Text(verbatim: file.lastPathComponent).lineLimit(2).truncationMode(.middle)
+                        Spacer()
+                        Image(systemName: "arrow.up.circle")
+                    }
+                    .padding(.horizontal, 14).frame(minHeight: 58)
+                }.disabled(!tool.canBrowse || tool.folder == nil)
+                if tool.folder == nil {
+                    Text("Choose a remote folder before uploading.").font(.footnote)
+                        .foregroundStyle(Color.peerMuted).padding()
+                }
+            } else {
+                Text("Only files you choose are shown here.").font(.footnote)
+                    .foregroundStyle(Color.peerMuted).padding()
+            }
+            Spacer(minLength: 0)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var remotePane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                if let path = tool.folder {
                     Button(action: tool.back) {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }.accessibilityLabel("Back")
+                    Text(verbatim: path).lineLimit(1).truncationMode(.middle)
+                        .font(.footnote.monospaced()).textSelection(.enabled)
                 } else {
-                    Text("Remote files").font(.headline)
+                    Label("Remote files", systemImage: "desktopcomputer").font(.headline)
                 }
                 Spacer(minLength: 0)
                 Button(action: tool.refresh) {
                     Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                 }.accessibilityLabel("Refresh")
-                if tool.folder != nil {
-                    Button { if !AppRuntime.offline { importing = true } } label: {
-                        Label("Upload", systemImage: "square.and.arrow.up").frame(minHeight: 30)
-                    }.buttonStyle(PeerActionStyle())
-                }
             }
-            if let path = tool.folder {
-                Text(verbatim: path).lineLimit(2).truncationMode(.middle)
-                    .font(.footnote.monospaced()).foregroundStyle(Color.peerMuted).textSelection(.enabled)
+            .disabled(!tool.canBrowse)
+            .padding(.horizontal, 14)
+            Divider()
+            if tool.loading {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if tool.folder == nil {
+                places
+            } else {
+                listing
             }
-        }
-        .disabled(!tool.canBrowse)
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(Color.peerSurface)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder private var places: some View {
@@ -159,7 +320,7 @@ private struct FileBrowser: View {
             ContentUnavailableView("No locations available", systemImage: "externaldrive.badge.questionmark")
         } else {
             List(tool.places) { place in
-                Button { tool.enter(place.path) } label: {
+                Button { tool.openPlace(place) } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "externaldrive").foregroundStyle(.tint)
                         VStack(alignment: .leading, spacing: 4) {
@@ -171,6 +332,7 @@ private struct FileBrowser: View {
                         Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
                     }.frame(minHeight: 50).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityIdentifier("files.place")
+                    .listRowBackground(tool.trail.first == place.path ? Color.peerSoft : Color.peerSurface)
             }.disabled(!tool.canBrowse)
         }
     }
@@ -275,11 +437,13 @@ private struct ExportFile: UIViewControllerRepresentable {
 
 private struct TerminalScreen: View {
     @ObservedObject var tool: ToolSession
+    let textScale: CGFloat
     @State private var draft = ""
     @State private var hidden = false
     @FocusState private var typing: Bool
     @Environment(\.verticalSizeClass) private var heightClass
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var baseSize: CGFloat = 14
+    private var size: CGFloat { baseSize * textScale }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -287,10 +451,10 @@ private struct TerminalScreen: View {
             if !tool.message.isEmpty {
                 Text(verbatim: tool.message).font(.footnote).foregroundStyle(Color.peerMuted).padding(8)
             }
-            if heightClass != .compact { shortcuts }
+            if heightClass != .compact || !typing { shortcuts }
             Divider()
             HStack(spacing: 8) {
-                if heightClass == .compact {
+                if heightClass == .compact && typing {
                     Menu {
                         if typing { Button("Hide keyboard") { typing = false } }
                         keyButtons
@@ -308,14 +472,16 @@ private struct TerminalScreen: View {
                 .accessibilityIdentifier("terminal.input")
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .font(.body.monospaced()).focused($typing).submitLabel(.send)
-                .frame(minHeight: 44)
+                .padding(.horizontal, 10).frame(minHeight: 44)
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
                 .onSubmit { submit() }
                 Button { submit() } label: {
                     Image(systemName: "arrow.turn.down.left").frame(width: 44, height: 44)
-                        .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(Color.peerOnBlue)
+                        .background(Color.peerBlue, in: RoundedRectangle(cornerRadius: 8))
                 }.accessibilityLabel("Send").accessibilityIdentifier("terminal.send")
-            }.padding(.horizontal, 10).padding(.vertical, 8)
-        }.privacySensitive().onDisappear { draft = "" }
+            }.padding(.horizontal, 10).padding(.vertical, 4)
+        }.background(Color.peerSurface).privacySensitive().onDisappear { draft = "" }
     }
 
     private var display: some View {
@@ -331,7 +497,7 @@ private struct TerminalScreen: View {
                         .fixedSize().foregroundStyle(Color.terminalInk).textSelection(.enabled)
                     if let frame = tool.screen, frame.cursorVisible == true, let col = frame.cursorCol,
                        let row = frame.cursorRow, (0..<frame.cols).contains(col), (0..<frame.rows).contains(row) {
-                        Rectangle().fill(Color.peerBlue).frame(width: cell, height: 2)
+                        Rectangle().fill(Color.mint).frame(width: cell, height: 2)
                             .offset(x: cell * CGFloat(col), y: font.lineHeight * CGFloat(row + 1) - 2)
                             .allowsHitTesting(false)
                     }
@@ -339,7 +505,9 @@ private struct TerminalScreen: View {
                 .frame(minWidth: width, minHeight: height, alignment: .topLeading)
                 .padding(10)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color.terminalBackground)
+            .accessibilityIdentifier("terminal.viewport")
             .onChange(of: CGSize(width: width / cell, height: height / font.lineHeight),
                       initial: true) { _, cells in
                 tool.resize(columns: Int(cells.width), rows: Int(cells.height))
@@ -361,12 +529,12 @@ private struct TerminalScreen: View {
     }
 
     @ViewBuilder private var keyButtons: some View {
-        key("Ctrl+C", "\u{03}")
         key("Esc", "\u{1b}")
         key("Tab", "\t")
+        key("Ctrl+C", "\u{03}")
+        key("←", "\u{1b}[D")
         key("↑", "\u{1b}[A")
         key("↓", "\u{1b}[B")
-        key("←", "\u{1b}[D")
         key("→", "\u{1b}[C")
         key("⌫", "\u{7f}")
         key("Ctrl+D", "\u{04}")
@@ -377,7 +545,8 @@ private struct TerminalScreen: View {
             Text(verbatim: label).font(.subheadline.monospaced().weight(.medium))
                 .frame(minWidth: 32, minHeight: 44)
                 .padding(.horizontal, 8)
-                .background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.peerMuted.opacity(0.24)))
         }.buttonStyle(.plain).accessibilityLabel(shortcutName(label))
     }
 

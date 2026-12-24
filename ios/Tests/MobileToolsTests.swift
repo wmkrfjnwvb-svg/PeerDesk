@@ -110,6 +110,24 @@ final class MobileToolsTests: XCTestCase {
     }
 
     @MainActor
+    func testSelectingToolBeforeEnteringCodeKeepsModeAndResetsSecret() async throws {
+        let suite = "PeerDeskTest." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = Session(defaults: defaults, passwords: MockDevicePasswords())
+        session.selectTool(.files)
+        session.edit(code: "123456789")
+        session.form.password = "temporary"
+        session.edit(code: "123456780")
+        XCTAssertEqual(session.action, .files)
+        XCTAssertTrue(session.idle)
+        XCTAssertTrue(session.form.password.isEmpty)
+        session.selectTool(.terminal)
+        XCTAssertTrue(session.idle)
+        XCTAssertEqual(session.action, .terminal)
+    }
+
+    @MainActor
     func testFailedDeleteAndAccountSwitchDoNotLeakCredentials() async throws {
         let suite = "PeerDeskTest." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

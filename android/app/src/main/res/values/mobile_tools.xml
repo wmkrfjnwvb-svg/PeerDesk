@@ -25,7 +25,7 @@
     <string name="mt_cancel">Cancel</string>
     <string name="mt_discard">Discard</string>
     <string name="mt_save">Save to device</string>
-    <string name="mt_upload">Upload a file here</string>
+    <string name="mt_upload">Upload</string>
     <string name="mt_download">Download</string>
     <string name="mt_input">Enter a command</string>
     <string name="mt_send">Send</string>

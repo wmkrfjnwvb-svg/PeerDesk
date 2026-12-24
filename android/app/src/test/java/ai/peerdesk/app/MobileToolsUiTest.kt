@@ -72,17 +72,21 @@ class MobileToolsUiTest {
     }
 
     private val peer = Peer()
+    private lateinit var tools: MobileToolModel
     private val viewport = mutableStateOf<DpSize?>(null)
     private fun show(terminal: Boolean, dark: Boolean = terminal) {
         val context: Application = RuntimeEnvironment.getApplication()
-        val model = MobileToolModel(context, peer)
+        val model = MobileToolModel(context, peer, kotlinx.coroutines.Dispatchers.Main.immediate) { uri ->
+            SelectedDocument(uri, requireNotNull(uri.lastPathSegment), 183_172L)
+        }
+        tools = model
         app.setContent {
             MaterialTheme(colorScheme = if (dark) PeerDeskDarkColors else PeerDeskLightColors) {
                 androidx.compose.material3.Surface(
                     modifier = viewport.value?.let { Modifier.size(it) } ?: Modifier,
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    MobileToolsScreen("", "123456789", "fixture", terminal, model = model, onClose = {})
+                    MobileToolsScreen("", "123456789", "fixture", terminal, model = model, onSwitch = {}, onClose = {})
                 }
             }
         }
@@ -387,5 +391,96 @@ class MobileToolsUiTest {
         input.performTextInput("dir")
         app.onNodeWithText("Tab").performClick()
         assertEquals("dir\t", peer.actions.last { it.first == "input" }.second)
+    }
+
+    @Test fun fileSelectionRejectsNonProviderUrisAndInvalidNames() {
+        show(false)
+        app.runOnIdle {
+            tools.selectDocuments(listOf(android.net.Uri.parse("file:///a"), android.net.Uri.parse("content://fixture/..")))
+        }
+        app.waitUntil(5_000) { !tools.readingSelection }
+        assertTrue(tools.documents.isEmpty())
+        assertTrue(peer.actions.none { it.first == "upload" })
+        text(R.string.workspace_revoked).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
+    fun toolFilesPhonePortrait() = toolFiles("PhonePortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun toolFilesPhoneLandscape() = toolFiles("PhoneLandscape")
+
+    @Test @Config(qualifiers = "zh-rCN-w820dp-h1180dp-port-hdpi")
+    fun toolFilesPadPortrait() = toolFiles("PadPortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
+    fun toolFilesPadLandscape() = toolFiles("PadLandscape")
+
+    private fun toolFiles(size: String) {
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        val local = listOf("项目概览.pdf", "设计规范.zip", "会议记录.txt").map {
+            android.net.Uri.parse("content://fixture/$it")
+        }
+        app.runOnIdle { tools.selectDocuments(local + local.first()) }
+        app.waitUntil(5_000) { tools.documents.size == 3 }
+        app.saveUiShot("files-$size")
+        if (size == "PhonePortrait") text(R.string.workspace_local).performClick()
+        app.onNodeWithText("项目概览.pdf").assertIsDisplayed()
+        app.saveUiShot("files-local-$size")
+        app.onNodeWithText("项目概览.pdf").performClick()
+        text(R.string.mt_cancel).performClick()
+        assertTrue(peer.actions.none { it.first == "upload" })
+        if (size == "PhonePortrait") text(R.string.workspace_remote).performClick()
+        button(R.string.mt_refresh).assertIsDisplayed()
+        app.onNodeWithText(peer.file).performClick()
+        receive()
+        app.saveUiShot("progress-$size")
+        button(R.string.workspace_menu).performClick()
+        app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(
+            R.string.workspace_switch, RuntimeEnvironment.getApplication().getString(R.string.device_control)
+        )).assertIsNotEnabled()
+        button(R.string.workspace_back).performClick()
+        text(R.string.mt_cancel).performClick()
+        receive()
+        assertTrue(peer.actions.any { it.first == "cancel" })
+        button(R.string.mt_dismiss).performClick()
+        button(R.string.workspace_menu).performClick()
+        button(R.string.workspace_rotate).assertIsDisplayed()
+        app.saveUiShot("files-menu-$size")
+        button(R.string.workspace_back).performClick()
+        button(R.string.mt_refresh).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
+    fun toolShellPhonePortrait() = toolShell("PhonePortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun toolShellPhoneLandscape() = toolShell("PhoneLandscape")
+
+    @Test @Config(qualifiers = "zh-rCN-w820dp-h1180dp-port-hdpi")
+    fun toolShellPadPortrait() = toolShell("PadPortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
+    fun toolShellPadLandscape() = toolShell("PadLandscape")
+
+    private fun toolShell(size: String) {
+        peer.history = true
+        show(true, dark = false)
+        app.saveUiShot("terminal-$size")
+        button(R.string.mt_larger).assertIsDisplayed().performClick()
+        receive()
+        button(R.string.mt_smaller).assertIsDisplayed().performClick()
+        button(R.string.workspace_menu).performClick()
+        app.saveUiShot("terminal-menu-$size")
+        app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(
+            R.string.workspace_switch, RuntimeEnvironment.getApplication().getString(R.string.device_files)
+        )).performClick()
+        text(R.string.workspace_warn).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        button(R.string.workspace_back).performClick()
+        button(R.string.mt_larger).assertIsDisplayed()
+        assertEquals(1, peer.sessions)
     }
 }

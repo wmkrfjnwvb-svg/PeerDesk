@@ -102,6 +102,11 @@ pub struct Viewer {
     quality: Option<peerdesk_net::controller::LinkQuality>,
     /// 浮动助手是否展开。
     assistant: bool,
+    assistant_vertical: bool,
+    orientation_set: bool,
+    assistant_options: bool,
+    assistant_collapsed: Option<Instant>,
+    confirm_stop: bool,
     /// 助手的位置（顶边中点）；没拖过时在画面顶部居中。
     assistant_at: Option<Pos2>,
     /// 是否全屏。
@@ -329,6 +334,11 @@ impl Viewer {
             net: NetMeter::default(),
             quality: None,
             assistant: true,
+            assistant_vertical: false,
+            orientation_set: false,
+            assistant_options: false,
+            assistant_collapsed: None,
+            confirm_stop: false,
             assistant_at: None,
             fullscreen: false,
             original: false,
@@ -866,448 +876,711 @@ impl Viewer {
         self.power_step(ctx, s, live);
         let counts = self.counts();
         let kind = self.server_kind();
-        // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认在顶部居中，
+        // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认靠下或使用右侧留白，
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
         let screen = ctx.screen_rect();
         let mut control = live && !waiting && !self.handle.view_only();
-        let at = self
-            .assistant_at
-            .unwrap_or_else(|| screen.center_top() + vec2(0.0, 8.0));
-        egui::Area::new(egui::Id::new(("assistant", self.id)))
-            .pivot(Align2::CENTER_TOP)
-            .current_pos(at)
-            .constrain(true)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                // 工具条上的字不能被选中（选字会吃掉拖动）
-                ui.style_mut().interaction.selectable_labels = false;
-                // 紧凑的居中条：最宽 TOOLBAR_MAX_WIDTH，窗口更窄时两边各留一点
-                // （减去外框的左右内边距，整条含外框不超过 TOOLBAR_MAX_WIDTH）
-                ui.set_max_width(toolbar_width(screen.width()));
-                let frame = Frame::new()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0_f32, p.line))
-                    .corner_radius(14)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 7],
-                        blur: 26,
-                        spread: 0,
-                        color: Color32::from_black_alpha(52),
+        let picture_visible = !waiting;
+        if !self.orientation_set && picture_visible {
+            // Prefer the pillarbox gutter on wide windows; otherwise use the lower edge.
+            let frame = fit(screen, self.size, ctx.pixels_per_point(), self.original);
+            self.assistant_vertical = screen.height() >= 400.
+                && (screen.width() > 1.9 * screen.height()
+                    || screen.right() - frame.right() >= 105.);
+        }
+        let vertical = self.assistant && self.assistant_vertical;
+        let hidden = !self.assistant
+            && self.assistant_collapsed.is_some_and(|when| {
+                if let Some(left) = Duration::from_secs(2).checked_sub(when.elapsed()) {
+                    ctx.request_repaint_after(left);
+                    false
+                } else {
+                    true
+                }
+            });
+        let mut at = self.assistant_at.unwrap_or_else(|| {
+            if hidden {
+                pos2(screen.right() - 22., screen.center().y - 38.)
+            } else if vertical && !self.assistant_options {
+                pos2(screen.right() - 36., screen.center().y - 184.)
+            } else if picture_visible {
+                let h = if screen.width() < STACKED_TOOLBAR {
+                    100.
+                } else {
+                    68.
+                };
+                pos2(screen.center().x, screen.bottom() - h)
+            } else {
+                screen.center_top() + vec2(0.0, 8.0)
+            }
+        });
+        if hidden {
+            at.x = if at.x < screen.center().x {
+                screen.left() + 22.
+            } else {
+                screen.right() - 22.
+            };
+            at.y =
+                at.y.clamp(screen.top(), (screen.bottom() - 76.).max(screen.top()));
+        }
+        let mut request_disconnect = false;
+        egui::Area::new(egui::Id::new((
+            "assistant",
+            self.id,
+            vertical,
+            hidden,
+            self.assistant_options,
+            self.confirm_stop,
+        )))
+        .movable(false)
+        .pivot(Align2::CENTER_TOP)
+        .current_pos(at)
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            // 工具条上的字不能被选中（选字会吃掉拖动）
+            ui.style_mut().interaction.selectable_labels = false;
+            // 紧凑的居中条：最宽 TOOLBAR_MAX_WIDTH，窗口更窄时两边各留一点
+            // （减去外框的左右内边距，整条含外框不超过 TOOLBAR_MAX_WIDTH）
+            if hidden {
+                let glyph = if at.x < screen.center().x {
+                    icon::CARET_RIGHT
+                } else {
+                    "‹"
+                };
+                let wake = ui
+                    .add_sized(
+                        vec2(44., 76.),
+                        egui::Button::new(text_color(glyph, font::ICON_LARGE, p.link()))
+                            .fill(p.accent.soft)
+                            .corner_radius(10)
+                            .sense(egui::Sense::click_and_drag()),
+                    )
+                    .on_hover_text(s.expand);
+                if wake.dragged() {
+                    let moved = at + wake.drag_delta();
+                    self.assistant_at = Some(pos2(
+                        at.x,
+                        moved
+                            .y
+                            .clamp(screen.top(), (screen.bottom() - 76.).max(screen.top())),
+                    ));
+                }
+                if wake.clicked() {
+                    self.assistant = true;
+                    self.assistant_collapsed = None;
+                }
+                return;
+            }
+            // Area defaults to the previous frame's height, which can strand the
+            // last controls inside a scroll viewport after rotating the window.
+            if vertical {
+                ui.set_max_height((screen.height() - space::S16).max(space::S48));
+            }
+            ui.set_max_width(
+                if vertical && !self.assistant_options && !self.confirm_stop {
+                    56.
+                } else {
+                    toolbar_width(screen.width())
+                },
+            );
+            let frame = Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.line))
+                .corner_radius(11)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 7],
+                    blur: 26,
+                    spread: 0,
+                    color: Color32::from_black_alpha(52),
+                });
+            frame.show(ui, |ui| {
+                // 窄窗把状态和操作分成两行，避免文件、终端、断开藏在横向滚动区外。
+                if self.confirm_stop {
+                    ui.horizontal_wrapped(|ui| {
+                        if secondary_button(ui, &p, s.cancel, ControlSize::Small, true).clicked() {
+                            self.confirm_stop = false;
+                        }
+                        if super::theme::danger_button(ui, &p, s.disconnect, ControlSize::Small)
+                            .clicked()
+                        {
+                            self.confirm_stop = false;
+                            request_disconnect = true;
+                        }
                     });
-                frame.show(ui, |ui| {
-                    // 窄窗把状态和操作分成两行，避免文件、终端、断开藏在横向滚动区外。
-                    let stacked = self.assistant && screen.width() < STACKED_TOOLBAR;
-                    let compact = screen.width() < 480.;
-                    let tiny = screen.width() < TINY_TOOLBAR;
-                    // 双行时右侧留出外框内边距，不能把状态或额度挤到操作行。
-                    let rest = if stacked {
-                        space::S28
+                    return;
+                }
+                if self.assistant_options {
+                    if screen.width() < 540. {
+                        ui.set_width(244.);
+                        if menus::display(ui, &p, s, &mut self.original, &mut self.overlay) {
+                            self.assistant_options = false;
+                        }
+                        return;
+                    }
+                    ui.set_max_width(500.);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        if icon_button(ui, &p, icon::CARET_RIGHT, s.close, ControlSize::Small)
+                            .clicked()
+                        {
+                            self.assistant_options = false;
+                        }
+                        let restricted = self.handle.host_view_only();
+                        if let Some(route) = counts.route.or(self.phase.route()) {
+                            let title = relay::badge(route, None, s);
+                            let badge = ui.add_enabled(
+                                live,
+                                egui::Button::new(format!("{}  {title}", icon::WIFI_HIGH))
+                                    .frame_when_inactive(false),
+                            );
+                            let mut change = None;
+                            let _ = egui::Popup::from_toggle_button_response(&badge)
+                                .frame(menus::frame(ctx, &p))
+                                .show(|ui| {
+                                    change = self.path_panel(ui, &p, s, &counts, kind, route, None);
+                                });
+                            if let Some(to) = change {
+                                self.handle.switch_path(to);
+                                self.mover.start(to, Instant::now());
+                            }
+                        }
+                        let sound = self.handle.sound() && !restricted;
+                        if toolbar_toggle(
+                            ui,
+                            &p,
+                            if sound {
+                                icon::SPEAKER_HIGH
+                            } else {
+                                icon::SPEAKER_SLASH
+                            },
+                            if sound { s.mute_sound } else { s.sound },
+                            sound,
+                            live && !restricted,
+                        )
+                        .clicked()
+                        {
+                            self.handle.set_sound(!sound);
+                        }
+                        if toolbar_toggle(
+                            ui,
+                            &p,
+                            if self.fullscreen {
+                                icon::CORNERS_IN
+                            } else {
+                                icon::CORNERS_OUT
+                            },
+                            if self.fullscreen {
+                                s.exit_fullscreen
+                            } else {
+                                s.fullscreen
+                            },
+                            self.fullscreen,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.fullscreen = !self.fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                self.fullscreen,
+                            ));
+                        }
+                        if ui
+                            .selectable_label(self.overlay, s.details)
+                            .on_hover_text("F12")
+                            .clicked()
+                        {
+                            self.overlay = !self.overlay;
+                            self.assistant_options = false;
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(self.original, s.original_size)
+                            .clicked()
+                        {
+                            self.original = !self.original;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.original,
+                                if self.original { icon::CHECK } else { "1:1" },
+                            )
+                            .clicked()
+                        {
+                            self.original = !self.original;
+                        }
+                    });
+                    return;
+                }
+                let stacked = self.assistant && !vertical && screen.width() < STACKED_TOOLBAR;
+                let compact = vertical || screen.width() < 480.;
+                let tiny = vertical || screen.width() < TINY_TOOLBAR;
+                // toolbar_width 是外框宽度。单行也要扣掉边框、左右内边距和
+                // 控件间距，否则临界宽度时英文额度会把末尾的收起按钮挤出视口。
+                let rest = space::S28 + if stacked { 0. } else { self.toolbar_rest };
+                let drag_handle = |this: &mut Self, ui: &mut egui::Ui| {
+                    // 拖动把手：按住拖整个助手（收起时也能拖）
+                    let grip = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(icon::DOTS_SIX_VERTICAL)
+                                    .size(font::ICON)
+                                    .color(p.muted),
+                            )
+                            .selectable(false)
+                            .sense(egui::Sense::click_and_drag()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::Grab)
+                        .on_hover_text(if s.lang == super::i18n::Lang::Zh {
+                            "拖动以移动助手，单击切换横排或竖排"
+                        } else {
+                            "Drag to move, click to switch orientation"
+                        });
+                    if grip.clicked() {
+                        this.orientation_set = true;
+                        this.assistant_vertical = !this.assistant_vertical;
+                        this.assistant = true;
+                        this.assistant_collapsed = None;
+                    }
+                    if grip.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if !this.assistant {
+                            this.assistant_collapsed = Some(Instant::now());
+                        }
+                        let moved = at + grip.drag_delta();
+                        // 不拖出窗口：顶边中点留在画面里
+                        this.assistant_at = Some(pos2(
+                            moved.x.clamp(screen.left() + 40.0, screen.right() - 40.0),
+                            moved.y.clamp(screen.top(), screen.bottom() - 40.0),
+                        ));
+                    }
+                };
+                if vertical {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        drag_handle(self, ui);
+                        if icon_button(ui, &p, icon::CARET_UP, s.collapse, ControlSize::Small)
+                            .clicked()
+                        {
+                            self.assistant = false;
+                            self.assistant_collapsed = Some(Instant::now());
+                        }
+                    });
+                    if !self.assistant {
+                        return;
+                    }
+                }
+                // Keep the exit and collapse controls outside the scroller even
+                // when a vertical strip is dragged into a very short window.
+                egui::ScrollArea::new([!vertical, vertical])
+                    .max_height(if vertical {
+                        (screen.height() - 128.).max(space::S48)
+                    } else if stacked {
+                        2. * space::S44
                     } else {
-                        self.toolbar_rest
-                    };
-                    egui::ScrollArea::horizontal()
-                        .max_height(if stacked { 2. * space::S44 } else { space::S44 })
-                        .auto_shrink([true, true])
-                        .show(ui, |ui| {
-                            let layout = egui::Layout::left_to_right(egui::Align::Center)
-                                .with_main_wrap(stacked);
-                            ui.with_layout(layout, |ui| {
-                                ui.spacing_mut().item_spacing =
-                                    vec2(if stacked { space::S2 } else { space::S4 }, space::S4);
+                        space::S44
+                    })
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        let layout = if vertical {
+                            ui.set_width(38.);
+                            egui::Layout::top_down(egui::Align::Center)
+                        } else {
+                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(stacked)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            ui.spacing_mut().item_spacing =
+                                vec2(if stacked { space::S2 } else { space::S4 }, space::S4);
+                            if !vertical {
                                 ui.set_row_height(space::S36);
-                                // 拖动把手：按住拖整个助手（收起时也能拖）
-                                let grip = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(icon::DOTS_SIX_VERTICAL)
-                                                .size(font::ICON)
-                                                .color(p.muted),
-                                        )
-                                        .selectable(false)
-                                        .sense(egui::Sense::drag()),
+                            }
+                            if !vertical {
+                                drag_handle(self, ui);
+                            }
+                            let watching = self.handle.view_only();
+                            let restricted = self.handle.host_view_only();
+                            if !self.assistant {
+                                // 收起后仍要看得出模式。点击只展开，不会意外恢复控制。
+                                let open = if watching {
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "{}  {}  {}",
+                                            icon::EYE,
+                                            if restricted {
+                                                s.host_view_only_badge
+                                            } else {
+                                                s.view_only
+                                            },
+                                            icon::CARET_DOWN
+                                        ))
+                                        .color(p.accent.text),
                                     )
-                                    .on_hover_cursor(egui::CursorIcon::Grab);
-                                if grip.dragged() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                                    let moved = at + grip.drag_delta();
-                                    // 不拖出窗口：顶边中点留在画面里
-                                    self.assistant_at = Some(pos2(
-                                        moved.x.clamp(screen.left() + 40.0, screen.right() - 40.0),
-                                        moved.y.clamp(screen.top(), screen.bottom() - 40.0),
-                                    ));
-                                }
-                                let watching = self.handle.view_only();
-                                let restricted = self.handle.host_view_only();
-                                if !self.assistant {
-                                    // 收起后仍要看得出模式。点击只展开，不会意外恢复控制。
-                                    let open = if watching {
-                                        egui::Button::new(
-                                            RichText::new(format!(
-                                                "{}  {}  {}",
-                                                icon::EYE,
-                                                if restricted {
-                                                    s.host_view_only_badge
-                                                } else {
-                                                    s.view_only
-                                                },
-                                                icon::CARET_DOWN
-                                            ))
-                                            .color(p.accent.text),
-                                        )
-                                        .fill(p.accent.soft)
-                                        .corner_radius(10)
-                                    } else {
-                                        egui::Button::new(
-                                            RichText::new(format!(
-                                                "{}  {}",
-                                                icon::MONITOR,
-                                                icon::CARET_DOWN
-                                            ))
-                                            .size(font::ICON)
-                                            .color(p.ink),
-                                        )
-                                        .frame(false)
-                                    };
-                                    if ui.add(open).on_hover_text(s.expand).clicked() {
-                                        self.assistant = true;
-                                    }
-                                    return;
-                                }
-                                if restricted {
-                                    let _ = pill(ui, &p, s.host_view_only_badge, Signal::Relay)
-                                        .on_hover_text(s.host_view_only_remote);
-                                } else if view_only_button(ui, &p, s, watching).clicked() {
-                                    self.handle.toggle_view_only();
-                                    self.power.cancel();
-                                    self.clip_toast = None;
-                                    control = false;
-                                    if self.handle.view_only() {
-                                        outcome.need_files = false;
-                                        if let Some(request) = self.clipboard_channel.take() {
-                                            request.cancel();
-                                        }
-                                        if let Some(window) = &self.paste_window {
-                                            window.task.cancel();
-                                        }
-                                    }
-                                    ctx.request_repaint();
-                                }
-                                ui.separator();
-                                // 设备名；后面是连接徽标（直连 · 58 ms / 中继 · 22 ms）、建议、本次中继流量、额度
-                                let name = if self.demo.is_some() {
-                                    self.device_name()
+                                    .fill(p.accent.soft)
+                                    .corner_radius(10)
                                 } else {
-                                    self.title().trim_start_matches("PeerDesk — ").to_owned()
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "{}  {}",
+                                            icon::MONITOR,
+                                            icon::CARET_DOWN
+                                        ))
+                                        .size(font::ICON)
+                                        .color(p.ink),
+                                    )
+                                    .frame(false)
                                 };
-                                if !tiny {
-                                    ui.scope(|ui| {
-                                        ui.set_max_width(toolbar_name_width(screen.width()));
-                                        ui.add(
-                                            egui::Label::new(text(
-                                                &name,
-                                                font::BODY,
-                                                Weight::Semibold,
-                                            ))
+                                if ui.add(open).on_hover_text(s.expand).clicked() {
+                                    self.assistant = true;
+                                    self.assistant_collapsed = None;
+                                }
+                                return;
+                            }
+                            let mode = if vertical {
+                                let tip = if restricted {
+                                    s.host_view_only_remote
+                                } else if watching {
+                                    s.view_only_resume
+                                } else {
+                                    s.view_only_hint
+                                };
+                                toolbar_toggle(ui, &p, icon::EYE, tip, watching, !restricted)
+                            } else if restricted {
+                                pill(ui, &p, s.host_view_only_badge, Signal::Relay)
+                                    .on_hover_text(s.host_view_only_remote)
+                            } else {
+                                view_only_button(ui, &p, s, watching)
+                            };
+                            if !restricted && mode.clicked() {
+                                self.handle.toggle_view_only();
+                                self.power.cancel();
+                                self.clip_toast = None;
+                                control = false;
+                                if self.handle.view_only() {
+                                    outcome.need_files = false;
+                                    if let Some(request) = self.clipboard_channel.take() {
+                                        request.cancel();
+                                    }
+                                    if let Some(window) = &self.paste_window {
+                                        window.task.cancel();
+                                    }
+                                }
+                                ctx.request_repaint();
+                            }
+                            ui.separator();
+                            // 设备名；后面是连接徽标（直连 · 58 ms / 中继 · 22 ms）、建议、本次中继流量、额度
+                            let name = if self.demo.is_some() {
+                                self.device_name()
+                            } else {
+                                self.title().trim_start_matches("PeerDesk — ").to_owned()
+                            };
+                            if !tiny {
+                                ui.scope(|ui| {
+                                    ui.set_max_width(toolbar_name_width(screen.width()));
+                                    ui.add(
+                                        egui::Label::new(text(&name, font::BODY, Weight::Semibold))
                                             .truncate()
                                             .selectable(false),
-                                        )
-                                        .on_hover_text(&name);
-                                    });
-                                    ui.add_space(space::S4);
+                                    )
+                                    .on_hover_text(&name);
+                                });
+                                ui.add_space(space::S4);
+                            }
+                            // 连接状态
+                            let mut net_hint: Option<String> = None;
+                            let (state, color) = match &self.phase {
+                                ViewPhase::Connected { .. } if waiting => {
+                                    (s.connecting.to_owned(), Signal::Idle)
                                 }
-                                // 连接状态
-                                let mut net_hint: Option<String> = None;
-                                let (state, color) = match &self.phase {
-                                    ViewPhase::Connected { .. } if waiting => {
-                                        (s.connecting.to_owned(), Signal::Idle)
-                                    }
-                                    ViewPhase::Connecting => {
-                                        (s.connecting.to_owned(), Signal::Idle)
-                                    }
-                                    ViewPhase::Reconnecting { .. } => {
-                                        (self.phase.headline(s), Signal::Relay)
-                                    }
-                                    ViewPhase::Connected { route, .. } => {
-                                        let route = counts.route.unwrap_or(*route);
-                                        let base = relay::badge(route, counts.rtt, s);
-                                        let calm = match route {
-                                            Route::Direct => Signal::Direct,
-                                            Route::Relay => Signal::Relay,
-                                        };
-                                        // 网络差时标签变色，并写上主要原因（例如“丢包 6%”）
-                                        match self.net.shown() {
-                                            (NetLevel::Good, _) | (_, None) => (base, calm),
-                                            (level, Some(cause)) => {
-                                                let (short, hint) = net_texts(cause, s);
-                                                net_hint = Some(hint);
-                                                let color = if level == NetLevel::Poor {
-                                                    Signal::Problem
-                                                } else {
-                                                    Signal::Relay
-                                                };
-                                                (format!("{base} · {short}"), color)
-                                            }
+                                ViewPhase::Connecting => (s.connecting.to_owned(), Signal::Idle),
+                                ViewPhase::Reconnecting { .. } => {
+                                    (self.phase.headline(s), Signal::Relay)
+                                }
+                                ViewPhase::Connected { route, .. } => {
+                                    let route = counts.route.unwrap_or(*route);
+                                    let base = relay::badge(route, counts.rtt, s);
+                                    let calm = match route {
+                                        Route::Direct => Signal::Direct,
+                                        Route::Relay => Signal::Relay,
+                                    };
+                                    // 网络差时标签变色，并写上主要原因（例如“丢包 6%”）
+                                    match self.net.shown() {
+                                        (NetLevel::Good, _) | (_, None) => (base, calm),
+                                        (level, Some(cause)) => {
+                                            let (short, hint) = net_texts(cause, s);
+                                            net_hint = Some(hint);
+                                            let color = if level == NetLevel::Poor {
+                                                Signal::Problem
+                                            } else {
+                                                Signal::Relay
+                                            };
+                                            (format!("{base} · {short}"), color)
                                         }
                                     }
-                                    // 工具条只放短状态；完整原因在悬停提示和画面中间
-                                    ViewPhase::Ended { status, .. } => (
-                                        if status.error {
-                                            s.view_state_failed.to_owned()
-                                        } else {
-                                            s.view_state_ended.to_owned()
-                                        },
-                                        if status.error {
-                                            Signal::Problem
-                                        } else {
-                                            Signal::Idle
-                                        },
-                                    ),
-                                };
-                                // 状态文字最宽 TOOLBAR_STATE_WIDTH；总宽放不下时先缩状态（设备名优先），全文在悬停提示里
-                                let room =
-                                    toolbar_width(screen.width()) - ui.min_rect().width() - rest;
-                                let route = counts.route.or(self.phase.route());
-                                // 超窄窗口只显示完整路径名，延迟和网络提示保留在悬停说明与路径面板。
-                                let compact_state = if tiny && live && !waiting {
-                                    route.map(|r| relay::badge(r, None, s))
-                                } else {
-                                    None
-                                };
-                                let shown = pill_within(
+                                }
+                                // 工具条只放短状态；完整原因在悬停提示和画面中间
+                                ViewPhase::Ended { status, .. } => (
+                                    if status.error {
+                                        s.view_state_failed.to_owned()
+                                    } else {
+                                        s.view_state_ended.to_owned()
+                                    },
+                                    if status.error {
+                                        Signal::Problem
+                                    } else {
+                                        Signal::Idle
+                                    },
+                                ),
+                            };
+                            // 状态文字最宽 TOOLBAR_STATE_WIDTH；总宽放不下时先缩状态（设备名优先），全文在悬停提示里
+                            let room = if vertical {
+                                92.
+                            } else {
+                                toolbar_width(screen.width()) - ui.min_rect().width() - rest
+                            };
+                            let route = counts.route.or(self.phase.route());
+                            // 超窄窗口只显示完整路径名，延迟和网络提示保留在悬停说明与路径面板。
+                            let compact_state = if tiny && live && !waiting {
+                                route.map(|r| relay::badge(r, None, s))
+                            } else {
+                                None
+                            };
+                            let shown = if vertical {
+                                ui.add(
+                                    egui::Label::new(text_color(
+                                        icon::WIFI_HIGH,
+                                        font::ICON,
+                                        p.signal(color).text,
+                                    ))
+                                    .selectable(false),
+                                )
+                            } else {
+                                pill_within(
                                     ui,
                                     &p,
                                     compact_state.as_deref().unwrap_or(&state),
                                     color,
                                     (room - PILL_PADDING).clamp(40.0, TOOLBAR_STATE_WIDTH),
-                                );
-                                let mut tip = if let Some(hint) = net_hint {
-                                    format!("{state}\n{hint}")
-                                } else if let ViewPhase::Ended { status, .. } = &self.phase {
-                                    // 完整原因、办法和核心的原文悬停可见
-                                    ended_report(status, s)
+                                )
+                            };
+                            let mut tip = if let Some(hint) = net_hint {
+                                format!("{state}\n{hint}")
+                            } else if let ViewPhase::Ended { status, .. } = &self.phase {
+                                // 完整原因、办法和核心的原文悬停可见
+                                ended_report(status, s)
+                            } else {
+                                state.clone()
+                            };
+                            // 徽标后面：建议（或换路径的进度）、本次中继流量、额度。工具条宽度有限，
+                            // 放不下的不截断，挪进徽标的悬停提示
+                            let now = Instant::now();
+                            // 只建议能换过去的路径（设置是“不用中继”时不建议改用中继）
+                            let setting = self.handle.relay_setting();
+                            let can = route.and_then(|r| relay::switch_to(r, kind, setting));
+                            let suggestion = if live {
+                                Suggestion::of(&counts, kind, self.mover.moving(now).is_some())
+                                    .filter(|g| Some(g.to()) == can)
+                            } else {
+                                None
+                            };
+                            let progress = self.mover.progress(now, s);
+                            let chip = progress.or(suggestion.map(|g| g.chip(s)));
+                            let used = if live {
+                                relay::relay_used(&counts, s)
+                            } else {
+                                None
+                            };
+                            let quota =
+                                (kind == ServerKind::Official).then_some(s.relay_preview_short);
+                            let width = |ui: &egui::Ui, t: &str, size: f32| {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        t.to_owned(),
+                                        super::theme::font_id(size, Weight::Medium),
+                                        p.ink,
+                                    )
+                                    .size()
+                                    .x
+                            };
+                            let only = |full| Width {
+                                full,
+                                compact: None,
+                            };
+                            let mut items = Vec::new();
+                            if let Some(t) = chip {
+                                // 放不下时建议只留图标（换路径的进度只留转圈），文字在它自己的悬停提示里
+                                let compact = if progress.is_some() {
+                                    font::SMALL + space::S4
                                 } else {
-                                    state.clone()
+                                    width(ui, icon::ARROWS_LEFT_RIGHT, font::ICON) + CHIP_PADDING
                                 };
-                                // 徽标后面：建议（或换路径的进度）、本次中继流量、额度。工具条宽度有限，
-                                // 放不下的不截断，挪进徽标的悬停提示
-                                let now = Instant::now();
-                                // 只建议能换过去的路径（设置是“不用中继”时不建议改用中继）
-                                let setting = self.handle.relay_setting();
-                                let can = route.and_then(|r| relay::switch_to(r, kind, setting));
-                                let suggestion = if live {
-                                    Suggestion::of(&counts, kind, self.mover.moving(now).is_some())
-                                        .filter(|g| Some(g.to()) == can)
-                                } else {
-                                    None
+                                items.push((
+                                    Extra::Suggest,
+                                    Width {
+                                        full: width(ui, t, font::SMALL) + CHIP_PADDING,
+                                        compact: Some(compact),
+                                    },
+                                ));
+                            }
+                            if let Some(t) = &used {
+                                items.push((Extra::Used, only(width(ui, t, font::SMALL))));
+                            }
+                            if let Some(t) = quota {
+                                items.push((Extra::Quota, only(width(ui, t, font::CAPTION))));
+                            }
+                            let room = toolbar_width(screen.width()) - ui.min_rect().width() - rest;
+                            let (fits, hidden) =
+                                relay::fit(if vertical { 0. } else { room }, &items, space::S12);
+                            let shown_as = |extra| {
+                                fits.iter().find(|&&(e, _)| e == extra).map(|&(_, how)| how)
+                            };
+                            for extra in hidden {
+                                let line = match extra {
+                                    Extra::Suggest => suggestion
+                                        .map(|g| g.headline(s))
+                                        .or(progress.map(str::to_owned)),
+                                    Extra::Used => used.clone(),
+                                    Extra::Quota => quota.map(str::to_owned),
                                 };
-                                let progress = self.mover.progress(now, s);
-                                let chip = progress.or(suggestion.map(|g| g.chip(s)));
-                                let used = if live {
-                                    relay::relay_used(&counts, s)
-                                } else {
-                                    None
-                                };
-                                let quota =
-                                    (kind == ServerKind::Official).then_some(s.relay_preview_short);
-                                let width = |ui: &egui::Ui, t: &str, size: f32| {
-                                    ui.painter()
-                                        .layout_no_wrap(
-                                            t.to_owned(),
-                                            super::theme::font_id(size, Weight::Medium),
-                                            p.ink,
+                                if let Some(line) = line {
+                                    tip = format!("{tip}\n{line}");
+                                }
+                            }
+                            // 连着时点徽标：路径的详情、额度、本次中继流量，换到另一条路径
+                            if tiny {
+                                tip = format!("{name}\n{tip}");
+                            }
+                            let badge = if live {
+                                shown
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            } else {
+                                shown
+                            };
+                            let badge = badge.on_hover_text(tip);
+                            let mut go = None;
+                            if live {
+                                if let Some(route) = route {
+                                    let _ = egui::Popup::from_toggle_button_response(&badge)
+                                        .frame(menus::frame(ctx, &p))
+                                        .close_behavior(
+                                            egui::PopupCloseBehavior::CloseOnClickOutside,
                                         )
-                                        .size()
-                                        .x
-                                };
-                                let only = |full| Width {
-                                    full,
-                                    compact: None,
-                                };
-                                let mut items = Vec::new();
-                                if let Some(t) = chip {
-                                    // 放不下时建议只留图标（换路径的进度只留转圈），文字在它自己的悬停提示里
-                                    let compact = if progress.is_some() {
-                                        font::SMALL + space::S4
-                                    } else {
-                                        width(ui, icon::ARROWS_LEFT_RIGHT, font::ICON)
-                                            + CHIP_PADDING
-                                    };
-                                    items.push((
-                                        Extra::Suggest,
-                                        Width {
-                                            full: width(ui, t, font::SMALL) + CHIP_PADDING,
-                                            compact: Some(compact),
-                                        },
-                                    ));
+                                        .gap(space::S6)
+                                        .show(|ui| {
+                                            go = self
+                                                .path_panel(ui, &p, s, &counts, kind, route, None);
+                                        });
                                 }
-                                if let Some(t) = &used {
-                                    items.push((Extra::Used, only(width(ui, t, font::SMALL))));
-                                }
-                                if let Some(t) = quota {
-                                    items.push((Extra::Quota, only(width(ui, t, font::CAPTION))));
-                                }
-                                let room =
-                                    toolbar_width(screen.width()) - ui.min_rect().width() - rest;
-                                let (fits, hidden) = relay::fit(room, &items, space::S8);
-                                let shown_as = |extra| {
-                                    fits.iter().find(|&&(e, _)| e == extra).map(|&(_, how)| how)
-                                };
-                                for extra in hidden {
-                                    let line = match extra {
-                                        Extra::Suggest => suggestion
-                                            .map(|g| g.headline(s))
-                                            .or(progress.map(str::to_owned)),
-                                        Extra::Used => used.clone(),
-                                        Extra::Quota => quota.map(str::to_owned),
-                                    };
-                                    if let Some(line) = line {
-                                        tip = format!("{tip}\n{line}");
-                                    }
-                                }
-                                // 连着时点徽标：路径的详情、额度、本次中继流量，换到另一条路径
-                                if tiny {
-                                    tip = format!("{name}\n{tip}");
-                                }
-                                let badge = if live {
-                                    shown
-                                        .interact(egui::Sense::click())
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                } else {
-                                    shown
-                                };
-                                let badge = badge.on_hover_text(tip);
-                                let mut go = None;
-                                if live {
-                                    if let Some(route) = route {
-                                        let _ = egui::Popup::from_toggle_button_response(&badge)
-                                            .frame(menus::frame(ctx, &p))
-                                            .close_behavior(
-                                                egui::PopupCloseBehavior::CloseOnClickOutside,
-                                            )
-                                            .gap(space::S6)
-                                            .show(|ui| {
-                                                go = self.path_panel(
-                                                    ui, &p, s, &counts, kind, route, None,
-                                                );
-                                            });
-                                    }
-                                }
-                                if let Some(how) = shown_as(Extra::Suggest) {
-                                    ui.add_space(space::S6);
-                                    if let Some(t) = progress {
-                                        let spin = ui.add(
-                                            egui::Spinner::new().size(font::SMALL).color(p.muted),
-                                        );
-                                        match how {
-                                            Shown::Full => {
-                                                ui.label(
-                                                    text(t, font::SMALL, Weight::Medium)
-                                                        .color(p.muted),
-                                                );
-                                            }
-                                            Shown::Compact => {
-                                                let _ = spin.on_hover_text(t);
-                                            }
+                            }
+                            if let Some(how) = shown_as(Extra::Suggest) {
+                                ui.add_space(space::S6);
+                                if let Some(t) = progress {
+                                    let spin = ui
+                                        .add(egui::Spinner::new().size(font::SMALL).color(p.muted));
+                                    match how {
+                                        Shown::Full => {
+                                            ui.label(
+                                                text(t, font::SMALL, Weight::Medium).color(p.muted),
+                                            );
                                         }
-                                        ctx.request_repaint_after(Duration::from_secs(1));
-                                    } else if let (Some(g), Some(route)) = (suggestion, route) {
-                                        let label = match how {
-                                            Shown::Full => {
-                                                text(g.chip(s), font::SMALL, Weight::Medium)
-                                            }
-                                            Shown::Compact => {
-                                                RichText::new(icon::ARROWS_LEFT_RIGHT)
-                                                    .size(font::ICON)
-                                            }
-                                        };
-                                        let chip = egui::Button::new(label.color(p.accent.text))
-                                            .fill(p.accent.soft)
-                                            .stroke(egui::Stroke::NONE)
-                                            .corner_radius(10)
-                                            .min_size(vec2(0.0, 24.0));
-                                        let chip = ui.add(chip).on_hover_text(g.headline(s));
-                                        let demo_open = matches!(
-                                            self.demo,
-                                            Some(RelayDemo::Suggest | RelayDemo::Back)
-                                        );
-                                        let _ = egui::Popup::from_toggle_button_response(&chip)
-                                            .frame(menus::frame(ctx, &p))
-                                            .open_memory(
-                                                demo_open
-                                                    .then_some(egui::SetOpenCommand::Bool(true)),
-                                            )
-                                            .close_behavior(
-                                                egui::PopupCloseBehavior::CloseOnClickOutside,
-                                            )
-                                            .gap(space::S6)
-                                            .show(|ui| {
-                                                go = self.path_panel(
-                                                    ui,
-                                                    &p,
-                                                    s,
-                                                    &counts,
-                                                    kind,
-                                                    route,
-                                                    Some(g),
-                                                );
-                                            });
+                                        Shown::Compact => {
+                                            let _ = spin.on_hover_text(t);
+                                        }
                                     }
-                                }
-                                if let (Some(_), Some(t)) = (shown_as(Extra::Used), &used) {
-                                    ui.add_space(space::S6);
-                                    ui.label(
-                                        text(t, font::SMALL, Weight::Medium).color(p.relay.text),
+                                    ctx.request_repaint_after(Duration::from_secs(1));
+                                } else if let (Some(g), Some(route)) = (suggestion, route) {
+                                    let label = match how {
+                                        Shown::Full => text(g.chip(s), font::SMALL, Weight::Medium),
+                                        Shown::Compact => {
+                                            RichText::new(icon::ARROWS_LEFT_RIGHT).size(font::ICON)
+                                        }
+                                    };
+                                    let chip = egui::Button::new(label.color(p.accent.text))
+                                        .fill(p.accent.soft)
+                                        .stroke(egui::Stroke::NONE)
+                                        .corner_radius(10)
+                                        .min_size(vec2(0.0, 24.0));
+                                    let chip = ui.add(chip).on_hover_text(g.headline(s));
+                                    let demo_open = matches!(
+                                        self.demo,
+                                        Some(RelayDemo::Suggest | RelayDemo::Back)
                                     );
+                                    let _ = egui::Popup::from_toggle_button_response(&chip)
+                                        .frame(menus::frame(ctx, &p))
+                                        .open_memory(
+                                            demo_open.then_some(egui::SetOpenCommand::Bool(true)),
+                                        )
+                                        .close_behavior(
+                                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                                        )
+                                        .gap(space::S6)
+                                        .show(|ui| {
+                                            go = self.path_panel(
+                                                ui,
+                                                &p,
+                                                s,
+                                                &counts,
+                                                kind,
+                                                route,
+                                                Some(g),
+                                            );
+                                        });
                                 }
-                                if let (Some(_), Some(t)) = (shown_as(Extra::Quota), quota) {
-                                    ui.add_space(space::S6);
-                                    ui.label(text(t, font::CAPTION, Weight::Medium).color(p.muted))
-                                        .on_hover_text(s.relay_hint);
+                            }
+                            if let (Some(_), Some(t)) = (shown_as(Extra::Used), &used) {
+                                ui.add_space(space::S6);
+                                ui.label(text(t, font::SMALL, Weight::Medium).color(p.relay.text));
+                            }
+                            if let (Some(_), Some(t)) = (shown_as(Extra::Quota), quota) {
+                                ui.add_space(space::S6);
+                                ui.label(text(t, font::CAPTION, Weight::Medium).color(p.muted))
+                                    .on_hover_text(s.relay_hint);
+                            }
+                            if let Some(to) = go {
+                                self.handle.switch_path(to);
+                                self.mover.start(to, now);
+                            }
+                            let rest_from = ui.min_rect().max.x;
+                            if stacked {
+                                ui.end_row();
+                                if tiny {
+                                    ui.spacing_mut().item_spacing.x = 0.;
                                 }
-                                if let Some(to) = go {
-                                    self.handle.switch_path(to);
-                                    self.mover.start(to, now);
+                            } else {
+                                ui.separator();
+                            }
+                            // 快捷键菜单（按被控端系统选键）
+                            let keys = toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, control);
+                            if let Some(sc) = menus::shortcuts(&keys, &p, s, self.peer_os) {
+                                for event in sc.events(self.peer_os) {
+                                    let _ = self.handle.send(event);
                                 }
-                                let rest_from = ui.min_rect().max.x;
-                                if stacked {
-                                    ui.end_row();
-                                    if tiny {
-                                        ui.spacing_mut().item_spacing.x = 0.;
-                                    }
-                                } else {
-                                    ui.separator();
-                                }
-                                // 快捷键菜单（按被控端系统选键）
-                                let keys =
-                                    toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, control);
-                                if let Some(sc) = menus::shortcuts(&keys, &p, s, self.peer_os) {
-                                    for event in sc.events(self.peer_os) {
-                                        let _ = self.handle.send(event);
-                                    }
-                                }
-                                // 电源：重启、关闭对方电脑（对方版本支持才能点；只在连着时）
-                                let power_ok = caps.is_some_and(|c| c.has(Caps::POWER));
-                                let idle = self.power.can_ask();
-                                let tip = if live && !power_ok {
-                                    s.power_unsupported
-                                } else {
-                                    s.power_menu
-                                };
-                                let power = toolbar_menu(
-                                    ui,
-                                    &p,
-                                    icon::ARROWS_CLOCKWISE,
-                                    tip,
-                                    control && power_ok && idle,
-                                );
-                                if let Some(action) = menus::power(&power, &p, s) {
-                                    self.power.ask(action);
-                                }
-                                if !tiny {
-                                    ui.separator();
-                                }
+                            }
+                            // 电源：重启、关闭对方电脑（对方版本支持才能点；只在连着时）
+                            let power_ok = caps.is_some_and(|c| c.has(Caps::POWER));
+                            let idle = self.power.can_ask();
+                            let tip = if live && !power_ok {
+                                s.power_unsupported
+                            } else {
+                                s.power_menu
+                            };
+                            let power = toolbar_menu(
+                                ui,
+                                &p,
+                                icon::ARROWS_CLOCKWISE,
+                                tip,
+                                control && power_ok && idle,
+                            );
+                            if let Some(action) = menus::power(&power, &p, s) {
+                                self.power.ask(action);
+                            }
+                            if !tiny {
+                                ui.separator();
+                            }
+                            // 竖条给结束会话留出空间，线路、声音和全屏可从更多直接切换。
+                            if !vertical || screen.width() < 540. {
                                 // 声音：默认关
                                 let sound = self.handle.sound() && !restricted;
                                 let (glyph, tip) = if sound {
@@ -1344,87 +1617,64 @@ impl Viewer {
                                         self.fullscreen,
                                     ));
                                 }
-                                // 原始大小和统计属于低频操作，收进更多菜单，为窄窗口留出空间。
-                                let more = toolbar_toggle(
+                            }
+                            // 原始大小和统计属于低频操作，收进更多菜单，为窄窗口留出空间。
+                            let more =
+                                toolbar_toggle(ui, &p, icon::DOTS_THREE, s.more_menu, false, true);
+                            if more.clicked() {
+                                self.assistant_options = true;
+                            }
+                            if !tiny {
+                                ui.separator();
+                            }
+                            // 文件管理（对方支持时可点）
+                            let files_ok = control && caps.is_some();
+                            if toolbar_toggle(
+                                ui,
+                                &p,
+                                icon::FOLDER_OPEN,
+                                s.fm_toolbar_files,
+                                false,
+                                files_ok,
+                            )
+                            .clicked()
+                            {
+                                self.keep_files = true;
+                                outcome.open_files = true;
+                            }
+                            // 终端（走同一条连接；对方没打开终端权限时，终端窗口里说原因和办法）
+                            if toolbar_toggle(
+                                ui,
+                                &p,
+                                icon::TERMINAL_WINDOW,
+                                s.row_terminal,
+                                false,
+                                files_ok,
+                            )
+                            .clicked()
+                            {
+                                outcome.open_terminal = true;
+                            }
+                            if !tiny {
+                                ui.separator();
+                            }
+                            if !vertical
+                                && disconnect_button(
                                     ui,
                                     &p,
-                                    icon::DOTS_THREE,
-                                    s.more_menu,
-                                    false,
-                                    true,
-                                );
-                                menus::display(&more, &p, s, &mut self.original, &mut self.overlay);
-                                if !tiny {
-                                    ui.separator();
-                                }
-                                // 文件管理（对方支持时可点）
-                                let files_ok = control && caps.is_some();
-                                if toolbar_toggle(
-                                    ui,
-                                    &p,
-                                    icon::FOLDER_OPEN,
-                                    s.fm_toolbar_files,
-                                    false,
-                                    files_ok,
+                                    s,
+                                    self.phase.is_ended(),
+                                    compact || (!stacked && screen.width() < 930.),
                                 )
-                                .clicked()
-                                {
-                                    self.keep_files = true;
-                                    outcome.open_files = true;
-                                }
-                                // 终端（走同一条连接；对方没打开终端权限时，终端窗口里说原因和办法）
-                                if toolbar_toggle(
-                                    ui,
-                                    &p,
-                                    icon::TERMINAL_WINDOW,
-                                    s.row_terminal,
-                                    false,
-                                    files_ok,
-                                )
-                                .clicked()
-                                {
-                                    outcome.open_terminal = true;
-                                }
-                                if !tiny {
-                                    ui.separator();
-                                }
-                                let (label, glyph) = if self.phase.is_ended() {
-                                    (s.close, icon::X_CIRCLE)
+                            {
+                                if self.phase.is_ended() {
+                                    request_disconnect = true;
                                 } else {
-                                    (s.disconnect, icon::PHONE_DISCONNECT)
-                                };
-                                let stop = if compact || (!stacked && screen.width() < 930.) {
-                                    ui.spacing_mut().button_padding.x = space::S4;
-                                    let button = egui::Button::new(text_color(
-                                        glyph,
-                                        font::ICON,
-                                        Color32::WHITE,
-                                    ))
-                                    .fill(p.danger_fill)
-                                    .corner_radius(super::theme::radius::CONTROL)
-                                    .min_size(egui::Vec2::splat(ControlSize::Small.height()));
-                                    let stop = ui.add(button);
-                                    stop.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            true,
-                                            label,
-                                        )
-                                    });
-                                    stop.on_hover_text(label)
-                                } else {
-                                    super::theme::danger_button(
-                                        ui,
-                                        &p,
-                                        &format!("{glyph}  {label}"),
-                                        ControlSize::Small,
-                                    )
-                                };
-                                if stop.clicked() {
-                                    self.stop();
-                                    outcome.open = false;
+                                    self.confirm_stop = true;
                                 }
-                                if icon_button(
+                            }
+                            if !vertical
+                                && icon_button(
                                     ui,
                                     &p,
                                     icon::CARET_UP,
@@ -1432,47 +1682,59 @@ impl Viewer {
                                     ControlSize::Small,
                                 )
                                 .clicked()
-                                {
-                                    self.assistant = false;
-                                }
-                                if screen.width() >= STACKED_TOOLBAR {
-                                    self.toolbar_rest = ui.min_rect().max.x - rest_from;
-                                }
-                            });
+                            {
+                                self.assistant = false;
+                                self.assistant_collapsed = Some(Instant::now());
+                            }
+                            if !vertical && screen.width() >= STACKED_TOOLBAR {
+                                self.toolbar_rest = ui.min_rect().max.x - rest_from;
+                            }
                         });
-                });
-                // 剪贴板提示：工具条下方显示 6 秒
-                if let Some((text, at)) = &self.clip_toast {
-                    if at.elapsed() < Duration::from_secs(6) {
-                        ui.add_space(space::S6);
-                        Frame::new()
-                            .fill(p.relay.soft)
-                            .stroke(egui::Stroke::new(1.0_f32, p.relay.solid))
-                            .corner_radius(super::theme::radius::CONTROL)
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(text).color(p.relay.text));
-                            });
-                        ctx.request_repaint_after(Duration::from_millis(500));
-                    } else {
-                        self.clip_toast = None;
-                    }
-                }
-                // 换路径没换成：说原因，会话留在原来的路径上（原文悬停可见）
-                if let Some((line, why)) = self.mover.failure(Instant::now(), s) {
-                    ui.add_space(space::S6);
-                    Frame::new()
-                        .fill(p.surface)
-                        .stroke(egui::Stroke::new(1.0_f32, p.problem.solid))
-                        .corner_radius(10)
-                        .inner_margin(egui::Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(line).color(p.ink)).wrap())
-                                .on_hover_text(why);
-                        });
-                    ctx.request_repaint_after(Duration::from_secs(1));
+                    });
+                if vertical {
+                    ui.vertical_centered(|ui| {
+                        if disconnect_button(ui, &p, s, self.phase.is_ended(), true) {
+                            if self.phase.is_ended() {
+                                request_disconnect = true;
+                            } else {
+                                self.confirm_stop = true;
+                            }
+                        }
+                    });
                 }
             });
+            // 剪贴板提示：工具条下方显示 6 秒
+            if let Some((text, at)) = &self.clip_toast {
+                if at.elapsed() < Duration::from_secs(6) {
+                    ui.add_space(space::S6);
+                    Frame::new()
+                        .fill(p.relay.soft)
+                        .stroke(egui::Stroke::new(1.0_f32, p.relay.solid))
+                        .corner_radius(super::theme::radius::CONTROL)
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(text).color(p.relay.text));
+                        });
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                } else {
+                    self.clip_toast = None;
+                }
+            }
+            // 换路径没换成：说原因，会话留在原来的路径上（原文悬停可见）
+            if let Some((line, why)) = self.mover.failure(Instant::now(), s) {
+                ui.add_space(space::S6);
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.problem.solid))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(line).color(p.ink)).wrap())
+                            .on_hover_text(why);
+                    });
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        });
 
         self.power_ui(ctx, s, &p);
         self.relay_dialog(ctx, s, &mut outcome);
@@ -1715,12 +1977,22 @@ impl Viewer {
             }
         }
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
+        if self.closing || self.confirm_stop || request_disconnect {
+            // A remote key can still be held down when the close prompt opens.
+            if let Some(event) = self.input.release_all() {
+                let _ = self.handle.send(event);
+            }
+            control = false;
+        }
         control &= matches!(self.phase, ViewPhase::Connected { .. });
         self.forward_input(ctx, picture, control);
-        if ctx.input(|i| i.viewport().close_requested()) {
+        let window_close = ctx.input(|i| i.viewport().close_requested());
+        if request_disconnect || window_close {
             if super::paste::ask_on_close(self.busy_transfers) {
                 // 这台设备上还有文件在传：先问继续在后台传，还是结束
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if window_close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
                 self.closing = true;
             } else {
                 self.stop();
@@ -2055,6 +2327,37 @@ fn text_color(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).size(size).color(color)
 }
 
+fn disconnect_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    ended: bool,
+    compact: bool,
+) -> bool {
+    let (label, glyph) = if ended {
+        (s.close, icon::X_CIRCLE)
+    } else {
+        (s.disconnect, icon::PHONE_DISCONNECT)
+    };
+    let stop = if compact {
+        ui.spacing_mut().button_padding.x = space::S4;
+        let button = egui::Button::new(text_color(glyph, font::ICON, p.problem.text))
+            .fill(p.surface)
+            .corner_radius(super::theme::radius::CONTROL)
+            .min_size(egui::Vec2::splat(ControlSize::Small.height()));
+        let stop = ui.add(button);
+        stop.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        stop.on_hover_text(label)
+    } else {
+        ui.add(
+            egui::Button::new(RichText::new(format!("{glyph}  {label}")).color(p.problem.text))
+                .min_size(vec2(0., ControlSize::Small.height()))
+                .frame_when_inactive(false),
+        )
+    };
+    stop.clicked()
+}
+
 /// 常驻文字和选中标记，触屏不需要悬停就能找到开关。
 fn view_only_button(ui: &mut egui::Ui, p: &Palette, s: &Strings, watching: bool) -> egui::Response {
     let (glyph, fill, ink, tip) = if watching {
@@ -2121,8 +2424,9 @@ fn toolbar_toggle(
     enabled: bool,
 ) -> egui::Response {
     let width = ui.ctx().screen_rect().width();
-    let named =
-        width >= NAMED_TOOLBAR && matches!(glyph, icon::FOLDER_OPEN | icon::TERMINAL_WINDOW);
+    let named = ui.layout().main_dir() == egui::Direction::LeftToRight
+        && width >= NAMED_TOOLBAR
+        && matches!(glyph, icon::FOLDER_OPEN | icon::TERMINAL_WINDOW);
     let title = named.then(|| {
         ui.painter().layout_no_wrap(
             tip.into(),
@@ -2340,6 +2644,7 @@ mod control_flow_tests {
             let mut screen = Screen::connected(s, PeerOs::Windows);
             screen.click(icon::DOTS_THREE);
             assert!(screen.labels().iter().any(|v| v == "1:1"));
+            assert!(!egui::Popup::is_any_open(&screen.ctx));
             screen.click(s.original_size);
             assert!(screen.viewer.original);
             assert!(screen.labels().iter().any(|v| v == icon::CHECK));
@@ -2415,7 +2720,69 @@ mod control_flow_tests {
             screen.click(s.view_only);
             assert!(!screen.viewer.handle.view_only());
             screen.click(icon::PHONE_DISCONNECT);
+            assert!(screen.viewer.confirm_stop);
+            screen.click(s.cancel);
+            assert!(screen.last.as_ref().is_some_and(|o| o.open));
+            screen.click(icon::PHONE_DISCONNECT);
+            screen.click(s.disconnect);
             assert!(screen.last.as_ref().is_some_and(|o| !o.open));
+        }
+    }
+
+    #[test]
+    fn vertical_toolbar_rotates_and_wakes_at_the_edge_without_losing_controls() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.click(icon::DOTS_SIX_VERTICAL);
+            assert!(screen.viewer.assistant_vertical);
+            screen.size = vec2(640., 960.);
+            assert!(screen.position(icon::KEYBOARD).y < screen.position(icon::FOLDER_OPEN).y);
+            screen.click(icon::TERMINAL_WINDOW);
+            assert!(screen.last.as_ref().is_some_and(|o| o.open_terminal));
+            screen.click(icon::CARET_UP);
+            screen.viewer.assistant_collapsed = Some(Instant::now() - Duration::from_secs(3));
+            screen.size = vec2(960., 640.);
+            let grip = screen.position("‹");
+            assert!(grip.x >= screen.size.x - 45.);
+            screen.click("‹");
+            assert!(screen.viewer.assistant);
+            assert!(screen.viewer.assistant_vertical);
+            screen.click(icon::DOTS_SIX_VERTICAL);
+            assert!(!screen.viewer.assistant_vertical);
+            screen.click(icon::FOLDER_OPEN);
+            assert!(screen.last.as_ref().is_some_and(|o| o.open_files));
+        }
+    }
+
+    #[test]
+    fn wide_picture_keeps_disconnect_visible_in_the_side_strip() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.size = vec2(1160., 410.);
+            screen.viewer.size = [1160, 410];
+            assert!(screen.position(icon::PHONE_DISCONNECT).x > 1080.);
+            screen.click(icon::DOTS_THREE);
+            screen.position(icon::CORNERS_OUT);
+            screen.position(icon::SPEAKER_SLASH);
+        }
+    }
+
+    #[test]
+    fn vertical_short_window_keeps_disconnect_and_transfer_guard() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.click(icon::DOTS_SIX_VERTICAL);
+            screen.size = vec2(320., 240.);
+            screen.position(icon::CARET_UP);
+            screen.viewer.set_busy_transfers(1);
+            screen.click(icon::PHONE_DISCONNECT);
+            assert!(screen.viewer.confirm_stop);
+            screen.click(s.disconnect);
+            assert!(screen.viewer.closing);
+            assert!(screen
+                .last
+                .as_ref()
+                .is_some_and(|out| out.open && !out.stop_transfers));
         }
     }
 
@@ -2424,7 +2791,7 @@ mod control_flow_tests {
         for s in [&EN, &ZH] {
             let mut screen = Screen::connected(s, PeerOs::Linux);
             let from = screen.position(icon::DOTS_SIX_VERTICAL);
-            let to = from + vec2(4., 82.);
+            let to = from + vec2(4., -82.);
             let press = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 pressed,
@@ -2435,7 +2802,7 @@ mod control_flow_tests {
             screen.draw(vec![egui::Event::PointerMoved(to)]);
             screen.draw(vec![press(to, false)]);
             let after = screen.position(icon::DOTS_SIX_VERTICAL);
-            assert!(after.y >= from.y + 72.);
+            assert!(after.y <= from.y - 72.);
             screen.click(icon::CARET_UP);
             assert!(!screen.viewer.assistant);
             screen.click(icon::CARET_DOWN);
@@ -2637,11 +3004,12 @@ mod control_flow_tests {
     fn compact_assistant_keeps_the_tools_in_sight_without_scrolling() {
         for s in [&ZH, &EN] {
             for width in [
-                320., 360., 380., 420., 480., 520., 680., 760., 800., 820., 860., 890., 930.,
-                1000., 1080., 1200.,
+                320., 360., 380., 420., 480., 520., 680., 760., 800., 820., 859., 860., 890., 930.,
+                980., 989., 990., 991., 1000., 1024., 1079., 1080., 1081., 1200., 1440.,
             ] {
                 let mut screen = Screen::connected(s, PeerOs::Windows);
-                screen.size = vec2(width, 340.);
+                screen.size = vec2(width, if width == 990. { 640. } else { 340. });
+                let grip = screen.position(icon::DOTS_SIX_VERTICAL);
                 for glyph in [
                     icon::KEYBOARD,
                     icon::FOLDER_OPEN,
@@ -2650,7 +3018,7 @@ mod control_flow_tests {
                     icon::CARET_UP,
                 ] {
                     assert!(
-                        screen.position(glyph).y < 104.,
+                        (screen.position(glyph).y - grip.y).abs() < 56.,
                         "third row at {width} for {glyph} in {}",
                         s.view_only
                     );

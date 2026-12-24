@@ -397,3 +397,16 @@ fn narrow_transfers_display_the_next_task_and_expand_inline() {
         assert_eq!(page.window.queue.get(first).unwrap().state, State::Queued);
     }
 }
+
+#[test]
+fn select_all_from_header_keeps_the_other_pane_untouched() {
+    for s in [&EN, &ZH] {
+        let mut page = Page::new("header-selection", s, false);
+        page.click(s.sc_select_all, PointerButton::Primary);
+        assert_eq!(page.window.local.picked().len(), 2);
+        assert!(page.window.remote.picked().is_empty());
+        page.size = egui::vec2(740., 920.);
+        page.render();
+        assert_eq!(page.window.local.picked().len(), 2);
+    }
+}

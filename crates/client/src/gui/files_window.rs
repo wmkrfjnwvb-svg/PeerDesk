@@ -36,7 +36,7 @@ use super::theme::{font, icon, pad, radius, secondary_button, size, space, Contr
 use super::transfers::{Direction, Queue, Runner, State};
 
 /// 一行的高度。
-const ROW_H: f32 = 36.0;
+const ROW_H: f32 = 46.0;
 /// 大小、修改时间两列的宽度。
 const SIZE_W: f32 = 84.0;
 const TIME_W: f32 = 148.0;
@@ -280,6 +280,9 @@ enum RowEvent {
 pub struct FilesWindow {
     /// 是否显示。
     pub open: bool,
+    switch: Option<(String, &'static str)>,
+    session_tools: bool,
+    history: Option<bool>,
     id: ViewportId,
     local: Pane,
     remote: Pane,
@@ -370,6 +373,9 @@ impl FilesWindow {
         }
         let mut window = Self {
             open: false,
+            switch: None,
+            session_tools: false,
+            history: None,
             id: ViewportId::from_hash_of("peerdesk-files"),
             local,
             remote: Pane::default(),
@@ -578,8 +584,13 @@ impl FilesWindow {
         self.id
     }
 
+    pub(super) fn take_switch(&mut self) -> Option<(String, &'static str)> {
+        self.switch.take()
+    }
+
     /// 打开，并选中这个会话（助手上的“文件”按钮）。
     pub fn open_for(&mut self, title: &str) {
+        self.session_tools = false;
         self.open = true;
         if self.session.as_deref() != Some(title) {
             self.session = Some(title.to_owned());
@@ -884,6 +895,8 @@ impl FilesWindow {
             remote_dir.to_owned(),
             names,
         );
+        // 拖放、粘贴、右键菜单和顶部按钮都要显示新任务和失败原因。
+        self.history = None;
         // 记下走哪台设备：关了窗口、或者窗口换了设备，任务还是传给它
         if let Some(device) = self.session.clone() {
             self.queue.set_device(id, &device);
@@ -1796,7 +1809,153 @@ impl FilesWindow {
             }
         }
 
-        if !self.queue.tasks().is_empty() || self.runner.is_err() {
+        let s = self.s;
+        let pending = !self.queue.tasks().is_empty();
+
+        egui::TopBottomPanel::top("files-tools")
+            .exact_height(54.)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if super::theme::quiet_icon(
+                        ui,
+                        &p,
+                        if self.session_tools {
+                            icon::CARET_RIGHT
+                        } else {
+                            icon::MONITOR
+                        },
+                        s.fm_title,
+                    )
+                    .clicked()
+                    {
+                        self.session_tools = !self.session_tools;
+                    }
+                    ui.separator();
+                    if self.session_tools {
+                        for (target, glyph, label) in [
+                            ("desktop", icon::DESKTOP, s.remote_control),
+                            ("terminal", icon::TERMINAL_WINDOW, s.row_terminal),
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    self.session.is_some() && link.is_some(),
+                                    egui::Button::new(format!("{glyph}  {label}"))
+                                        .frame_when_inactive(false),
+                                )
+                                .clicked()
+                            {
+                                self.switch = self.session.clone().map(|device| (device, target));
+                                self.session_tools = false;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{}  {}", icon::X, s.close))
+                                            .color(p.problem.text),
+                                    )
+                                    .frame_when_inactive(false),
+                                )
+                                .clicked()
+                            {
+                                self.session_tools = false;
+                                if paste::ask_on_close(self.queue.active_count()) {
+                                    self.closing = true;
+                                } else {
+                                    self.open = false;
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    let label = self.session.as_deref().unwrap_or(s.fm_title);
+                    let label = self
+                        .roster
+                        .iter()
+                        .find(|item| item.title == label && !item.name.is_empty())
+                        .map_or(label, |item| item.name.as_str());
+                    let title_w = (ui.available_width() - 400.).clamp(48., 320.);
+                    ui.scope(|ui| {
+                        ui.set_max_width(title_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(label).size(16.).strong()).truncate(),
+                        )
+                        .on_hover_text(label);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let side = self.focus;
+                        let selected = self.pane_ref(side).picked();
+                        let online = link.is_some() && !self.remote.path.is_empty();
+                        let (arrow, caption, tip) = match side {
+                            Side::Local => (icon::UPLOAD_SIMPLE, s.fm_send_file, s.fm_upload_tip),
+                            Side::Remote => {
+                                (icon::DOWNLOAD_SIMPLE, s.fm_receive_file, s.fm_download_tip)
+                            }
+                        };
+                        if super::theme::primary_button(
+                            ui,
+                            &p,
+                            &format!("{arrow}  {caption}"),
+                            ControlSize::Medium,
+                            online && !selected.is_empty(),
+                        )
+                        .on_disabled_hover_text(if online { s.fm_none } else { s.fm_offline })
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
+                            self.send_selection(side);
+                        }
+                        let history = if s.lang == super::i18n::Lang::Zh {
+                            "传输记录"
+                        } else {
+                            s.nav_transfers
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(format!(
+                                    "{}  {history}",
+                                    icon::CLOCK_COUNTER_CLOCKWISE
+                                ))
+                                .frame_when_inactive(false),
+                            )
+                            .clicked()
+                        {
+                            self.history = Some(!self.history.unwrap_or(pending));
+                        }
+                        let clear = !selected.is_empty();
+                        let caption = if clear {
+                            format!("{} {}  {}", s.fm_p_selected, selected.len(), icon::X)
+                        } else {
+                            s.sc_select_all.to_owned()
+                        };
+                        if ui
+                            .add_enabled(
+                                (side == Side::Local || link.is_some())
+                                    && self.pane_ref(side).rename.is_none(),
+                                egui::Button::new(caption)
+                                    .frame_when_inactive(false)
+                                    .min_size(egui::vec2(0., size::CONTROL_SMALL)),
+                            )
+                            .clicked()
+                        {
+                            if clear {
+                                self.pane(side).selection.clear();
+                            } else {
+                                let rows = self.pane_ref(side).rows();
+                                self.pane(side).selection.select_all(&rows);
+                            }
+                        }
+                    });
+                })
+            });
+        if self.history.unwrap_or(pending) || self.runner.is_err() {
             egui::TopBottomPanel::bottom("files-transfers")
                 .resizable(true)
                 .default_height(200.0)
@@ -1812,21 +1971,26 @@ impl FilesWindow {
         }
 
         self.drop_why = None;
-        // 底色是灰的，两栏各是一张带边框的面（拿着键盘焦点的那栏边框是主色），栏与栏、栏与传输列表之间有空隙
+        // 两栏共用同一工作面，中央细线区分本机与远端。
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(pad(space::S8, space::S8)),
+                    .fill(p.surface)
+                    .inner_margin(pad(space::S4, space::S4)),
             )
             .show(ctx, |ui| {
+                let bounds = ui.available_rect_before_wrap();
+                ui.painter().vline(
+                    bounds.center().x,
+                    bounds.y_range(),
+                    egui::Stroke::new(size::LINE, p.line),
+                );
                 ui.columns(2, |cols| {
                     if let [left, right] = cols {
                         for (col, side) in [(left, Side::Local), (right, Side::Remote)] {
                             let height = col.available_height();
                             egui::Frame::new()
                                 .fill(p.surface)
-                                .corner_radius(radius::PANEL)
                                 .inner_margin(pad(space::S12, space::S12))
                                 .show(col, |ui| {
                                     ui.set_min_height(height - 2.0 * space::S12);
@@ -1908,25 +2072,13 @@ impl FilesWindow {
             Side::Local => self.s.fm_local,
             Side::Remote => self.s.fm_remote,
         };
-        let connected = side == Side::Local || link.is_some();
         let focused = self.focus == side;
-        let selected = self.pane_ref(side).picked();
-        let online = link.is_some() && !self.remote.path.is_empty();
-        let (device, arrow, label, tip) = match side {
-            Side::Local => (
-                icon::DESKTOP,
-                icon::UPLOAD_SIMPLE,
-                self.s.fm_send_file,
-                self.s.fm_upload_tip,
-            ),
-            Side::Remote => (
-                icon::MONITOR,
-                icon::DOWNLOAD_SIMPLE,
-                self.s.fm_receive_file,
-                self.s.fm_download_tip,
-            ),
+        let connected = side == Side::Local || link.is_some();
+        let device = if side == Side::Local {
+            icon::DESKTOP
+        } else {
+            icon::MONITOR
         };
-        // 首行始终保持操作对象与传输方向对齐。两侧即使有长路径也不会推动按钮。
         ui.horizontal(|ui| {
             let (rect, _) = ui
                 .allocate_exact_size(egui::Vec2::splat(size::CONTROL_SMALL), egui::Sense::hover());
@@ -1953,25 +2105,6 @@ impl FilesWindow {
                     .on_hover_text(title);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let enabled = online && !selected.is_empty();
-                let disabled = if !online {
-                    self.s.fm_offline
-                } else {
-                    self.s.fm_none
-                };
-                if super::theme::primary_button(
-                    ui,
-                    p,
-                    &format!("{arrow}  {label}"),
-                    ControlSize::Small,
-                    enabled,
-                )
-                .on_disabled_hover_text(disabled)
-                .on_hover_text(tip)
-                .clicked()
-                {
-                    self.send_selection(side);
-                }
                 if self.pane_ref(side).loading {
                     ui.add(egui::Spinner::new());
                 }
@@ -2212,12 +2345,16 @@ impl FilesWindow {
         let sort = self.pane_ref(side).tree.sort();
         let width = ui.available_width();
         let compact_time = width < 420.0;
-        let (size_w, time_w) = if compact_time {
+        let (size_w, time_w) = if width < 350. {
+            (68.0, 72.0)
+        } else if compact_time {
             (68.0, 102.0)
         } else {
             (SIZE_W, TIME_W)
         };
-        let name_w = (width - size_w - time_w).max(72.0);
+        let checkable = width >= 350.;
+        let right_gap = if checkable { space::S28 } else { 0. };
+        let name_w = (width - size_w - time_w - right_gap).max(72.0);
         let mut events: Vec<RowEvent> = Vec::new();
 
         // 列标题：点一下按这一列排，再点翻转
@@ -2359,7 +2496,7 @@ impl FilesWindow {
                     ui.allocate_exact_size(egui::vec2(row_w, ROW_H), egui::Sense::click_and_drag());
                 let selected = sel.contains(&item.path);
                 let cy = rect.center().y;
-                let name_right = rect.right() - time_w - size_w - space::S8;
+                let name_right = rect.right() - right_gap - time_w - size_w - space::S8;
                 let indent = item.depth.to_f32().unwrap_or(0.0) * INDENT;
                 let mut x = rect.left() + space::S6 + indent.min((name_w - 102.).max(0.));
                 // 底色：选中、悬停、可以放的文件夹
@@ -2422,6 +2559,38 @@ impl FilesWindow {
                         egui::StrokeKind::Inside,
                     );
                 }
+                // 直接复用 Ctrl/Cmd 多选逻辑。窄栏仍留出足够宽的文件名区域。
+                let pick = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - space::S28, rect.top()),
+                    egui::vec2(space::S24, ROW_H),
+                );
+
+                if checkable {
+                    let mark =
+                        egui::Rect::from_center_size(pick.center(), egui::Vec2::splat(space::S16));
+                    if selected {
+                        ui.painter().rect_filled(mark, space::S4, p.accent.solid);
+                        ui.painter().text(
+                            mark.center(),
+                            Align2::CENTER_CENTER,
+                            icon::CHECK,
+                            egui::FontId::proportional(font::SMALL),
+                            p.on_accent,
+                        );
+                    } else {
+                        let line = if ui.rect_contains_pointer(pick) {
+                            p.link()
+                        } else {
+                            p.line_strong
+                        };
+                        ui.painter().rect_stroke(
+                            mark,
+                            space::S4,
+                            egui::Stroke::new(size::LINE, line),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
                 // 展开三角
                 let tri = egui::Rect::from_min_size(
                     egui::pos2(x - 2.0, rect.top()),
@@ -2453,14 +2622,15 @@ impl FilesWindow {
                     } else {
                         icon::FILE
                     },
-                    egui::FontId::proportional(font::ICON),
-                    if item.entry.dir {
-                        p.accent.text
-                    } else {
-                        p.muted
-                    },
+                    egui::FontId::proportional(21.),
+                    p.accent.text,
                 );
-                x += 22.0;
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom(),
+                    egui::Stroke::new(1.0_f32, p.line),
+                );
+                x += 28.0;
                 let renaming = rename
                     .as_mut()
                     .filter(|e| e.dir == item.dir && e.from == item.entry.name);
@@ -2551,7 +2721,7 @@ impl FilesWindow {
                 );
                 if !item.entry.dir {
                     ui.painter().text(
-                        egui::pos2(rect.right() - time_w - 10.0, cy),
+                        egui::pos2(rect.right() - right_gap - time_w - 10.0, cy),
                         Align2::RIGHT_CENTER,
                         size_text(item.entry.size),
                         egui::FontId::proportional(font::SMALL),
@@ -2559,13 +2729,15 @@ impl FilesWindow {
                     );
                 }
                 let full_time = time_text(item.entry.modified);
-                let time = if compact_time {
+                let time = if width < 350. {
+                    full_time.get(5..10).unwrap_or(&full_time)
+                } else if compact_time {
                     full_time.get(5..).unwrap_or(&full_time)
                 } else {
                     &full_time
                 };
                 let stamp = ui.painter().text(
-                    egui::pos2(rect.right() - time_w + 6.0, cy),
+                    egui::pos2(rect.right() - right_gap - time_w + 6.0, cy),
                     Align2::LEFT_CENTER,
                     time,
                     egui::FontId::proportional(font::SMALL),
@@ -2578,18 +2750,21 @@ impl FilesWindow {
                 let on_tri = r
                     .interact_pointer_pos()
                     .is_some_and(|pos| item.entry.dir && tri.contains(pos));
+                let toggle_pick = checkable
+                    && r.interact_pointer_pos()
+                        .is_some_and(|pos| pick.contains(pos));
                 let mods = ui.input(|i| Mods {
-                    ctrl: i.modifiers.command,
+                    ctrl: toggle_pick || i.modifiers.command,
                     shift: i.modifiers.shift,
                 });
                 if r.clicked() {
-                    events.push(if on_tri {
+                    events.push(if on_tri && !toggle_pick {
                         RowEvent::Toggle(item.path.clone())
                     } else {
                         RowEvent::Click(item.path.clone(), mods)
                     });
                 }
-                if r.double_clicked() && !on_tri {
+                if r.double_clicked() && !on_tri && !toggle_pick {
                     events.push(RowEvent::Open(item.path.clone()));
                 }
                 if r.secondary_clicked() {

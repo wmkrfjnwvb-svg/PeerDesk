@@ -34,7 +34,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -74,8 +76,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
@@ -160,7 +165,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
         onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
     }
 
-    // 刘海和工具条下沿：画面平移要避开它们（上边距 = 工具条下沿和刘海上沿里大的那个）
+    // 浮动助手不改变远程画面可用空间，只避开系统切口。
     val layoutDirection = LocalLayoutDirection.current
     val cutoutInsets = WindowInsets.displayCutout
     val cutout = Edges(
@@ -271,10 +276,30 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             }
         }
 
+        var switchTo by remember(grant) { mutableStateOf<DeviceAction?>(null) }
+        switchTo?.let { action ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { switchTo = null },
+                title = { Text(stringResource(action.title)) },
+                text = { Text(stringResource(R.string.toolbar_reconnect)) },
+                confirmButton = { TextButton(onClick = {
+                    switchTo = null
+                    vm.switchToTool(action)
+                }) { Text(stringResource(R.string.connect_button)) } },
+                dismissButton = { TextButton(onClick = { switchTo = null }) { Text(stringResource(R.string.session_cancel)) } },
+            )
+        }
+        var disconnect by remember { mutableStateOf(false) }
+        if (disconnect) androidx.compose.material3.AlertDialog(
+            onDismissRequest = { disconnect = false },
+            title = { Text(stringResource(R.string.toolbar_confirm, ui.peer?.name.orEmpty())) },
+            confirmButton = { TextButton(onClick = vm::disconnect) { Text(stringResource(R.string.toolbar_disconnect)) } },
+            dismissButton = { TextButton(onClick = { disconnect = false }) { Text(stringResource(R.string.session_cancel)) } },
+        )
         SessionToolbar(
             ui, imeVisible, onBottom = { toolbarBottom = it },
             onKeyboard = ::toggleKeyboard, onToggle = vm::toggleToolbar,
-            onViewOnly = vm::changeViewOnly, onDisconnect = vm::disconnect,
+            onTool = { switchTo = it }, onViewOnly = vm::changeViewOnly, onDisconnect = { disconnect = true },
         )
         if (grant == null) return@Box
         key(grant) {
@@ -355,110 +380,191 @@ internal fun SessionToolbar(
     onToggle: () -> Unit,
     onViewOnly: (Boolean) -> Boolean,
     onDisconnect: () -> Unit,
+    onTool: ((DeviceAction) -> Unit)? = null,
 ) {
-    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
-        // 重连时保留上一帧画面，也要让用户看见状态并能马上断开。
-        if (!ui.toolbarVisible && ui.reconnecting == null) {
-            Row(
-                Modifier.align(Alignment.TopEnd).padding(8.dp).background(ToolbarBackground, ControlShape),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (ui.verified && ui.input == null) {
-                    val label = when (ui.hostViewOnly) {
-                        true -> R.string.view_only_host
-                        false -> R.string.view_only
-                        null -> R.string.view_only_pending
-                    }
-                    Text(
-                        stringResource(label), Modifier.weight(1f, fill = false).padding(start = 12.dp),
-                        color = Color.White, style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                IconButton(onClick = onToggle, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
-                }
-            }
-            return@Box
-        }
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .onGloballyPositioned { onBottom(it.boundsInRoot().bottom) }
-                .background(ToolbarBackground)
-                // 状态文字和按钮之间的空隙也要接住触摸，避免命中下层 AndroidView。
-                .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
-                .padding(start = 16.dp, top = 4.dp, end = 8.dp, bottom = 10.dp),
-        ) {
-            SessionControls(ui, imeVisible, onKeyboard, onToggle, onViewOnly, onDisconnect)
-            StatusLine(ui)
+    // The assistant floats over the existing projection, never changes its input transform.
+    LaunchedEffect(Unit) { onBottom(0f) }
+    val colors = MaterialTheme.colorScheme
+    val retry = ui.reconnecting != null
+    var axis by remember { mutableStateOf<Boolean?>(null) }
+    var showInfo by remember { mutableStateOf(false) }
+    var edge by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(false) }
+    var anchor by remember { mutableStateOf<Offset?>(null) }
+    val expanded = ui.toolbarVisible || retry
+    LaunchedEffect(expanded, dragging) {
+        edge = false
+        if (!expanded && !dragging) {
+            delay(2000L)
+            edge = true
         }
     }
-}
-
-// 工具条直接叠在远端桌面上。无论系统主题和远端壁纸如何，前景都使用浅色。
-private val ToolbarBackground = PeerDeskDarkColors.surface.copy(alpha = .97f)
-
-@Composable
-private fun SessionControls(
-    ui: UiState,
-    imeVisible: Boolean,
-    onKeyboard: () -> Unit,
-    onToggle: () -> Unit,
-    onViewOnly: (Boolean) -> Boolean,
-    onDisconnect: () -> Unit,
-) {
-    val watch = ui.verified && ui.hostViewOnly != null
-    val keyboard = ui.input != null
-    val collapse = ui.reconnecting == null
-    val buttons = listOf(watch, keyboard, collapse).count { it }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        // 操作区保留 48dp。窄屏把设备名移到上一行，断开操作固定在末端。
-        val toolsWidth = 48.dp * buttons
-        val scale = LocalDensity.current.fontScale
-        val compact = maxWidth - toolsWidth < 24.dp + 96.dp * scale ||
-            (keyboard && maxWidth - toolsWidth < 218.dp * scale)
-        val disconnect = stringResource(R.string.toolbar_disconnect)
-        val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
-        val stacked = maxWidth - toolsWidth - (if (compact) 48.dp else 112.dp * scale) < 70.dp * scale
-        @Composable fun identity(modifier: Modifier) {
-            Text(name, modifier.padding(end = 8.dp), color = PeerDeskDarkColors.onSurface,
-                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+    val readonly = ui.verified && ui.input == null
+    var more by remember(expanded, readonly, retry) { mutableStateOf(false) }
+    LaunchedEffect(more) { if (!more) showInfo = false }
+    val detail = expanded && (showInfo || retry || readonly || ui.coreNotice != null || ui.quality?.let(::diagnoseNetwork) != null)
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
+        .padding(bottom = if (imeVisible) 56.dp else 0.dp)) {
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val toolCount = if (onTool != null && ui.input != null) 2 else 0
+        val (fitW, fitH) = fitSize(width.toFloat(), height.toFloat(), ui.aspect)
+        val side = (width - fitW) / 2
+        val bottom = (height - fitH) / 2
+        val vertical = expanded && !detail && (axis ?: (side > bottom)) && maxHeight >= 288.dp
+        var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+        val w = (width - size.width).coerceAtLeast(0)
+        val h = (height - size.height).coerceAtLeast(0)
+        // Place the assistant just outside the fitted desktop if the letterbox allows.
+        // Keep the user's anchor normalized across rotations and viewport resizes.
+        val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 10.dp.toPx() }
+        val pos = anchor ?: when {
+            !expanded -> Offset(1f, .5f)
+            vertical -> Offset(((width - maxOf(side - gap, size.width + gap)) / w.coerceAtLeast(1)).coerceIn(.5f, 1f), .5f)
+            else -> Offset(.5f, ((height - maxOf(bottom - gap, size.height + gap)) / h.coerceAtLeast(1)).coerceIn(.5f, 1f))
         }
-        Column {
-            if (stacked) identity(Modifier.fillMaxWidth().padding(top = 4.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f), contentAlignment = if (stacked) Alignment.CenterStart else Alignment.CenterEnd) {
-                    if (!stacked) identity(Modifier.fillMaxWidth().padding(end = toolsWidth))
-                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        if (watch) WatchControl(ui, onViewOnly)
-                        if (keyboard) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }, modifier = Modifier.size(48.dp)) {
-                            ToolIcon(R.drawable.ic_keys, R.string.toolbar_keyboard, imeVisible)
+        val x = if (expanded || dragging) pos.x else if (pos.x < .5f) 0f else 1f
+        val y = pos.y
+        val drag = Modifier.pointerInput(w, h, vertical, expanded) {
+            detectDragGestures(
+                onDragStart = { dragging = true },
+                onDragCancel = { dragging = false },
+                onDragEnd = { dragging = false },
+            ) { change, delta ->
+                change.consume()
+                val from = anchor ?: pos
+                anchor = Offset(
+                    (from.x + delta.x / w.coerceAtLeast(1)).coerceIn(0f, 1f),
+                    (from.y + delta.y / h.coerceAtLeast(1)).coerceIn(0f, 1f),
+                )
+            }
+        }
+        androidx.compose.material3.Surface(
+            modifier = Modifier.offset { IntOffset((x * w).roundToInt(), (y * h).roundToInt()) }
+                .onSizeChanged { size = it }.widthIn(max = if (detail) 410.dp else 480.dp),
+            shape = RoundedCornerShape(14.dp), shadowElevation = if (edge) 0.dp else 5.dp,
+            color = if (edge) colors.primaryContainer.copy(alpha = .95f) else colors.surface.copy(alpha = .98f),
+            contentColor = colors.onSurface,
+        ) {
+            if (!expanded) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (readonly) {
+                        val label = when (ui.hostViewOnly) {
+                            true -> R.string.view_only_host
+                            false -> R.string.view_only
+                            null -> R.string.view_only_pending
                         }
-                        if (collapse) IconButton(onClick = onToggle, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
+                        Text(stringResource(label), Modifier.weight(1f, fill = false).padding(start = 10.dp),
+                            style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    IconButton(onClick = onToggle, modifier = drag.size(48.dp, 72.dp)) {
+                        Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show),
+                            Modifier.rotate(if (edge) (if (x < .5f) -90f else 90f) else 0f), tint = colors.primary)
+                    }
+                }
+            } else {
+                @Composable fun actions() {
+                    if (more && !retry && !readonly) {
+                        IconButton({
+                            more = false
+                            showInfo = false
+                        }, modifier = drag.size(48.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.workspace_back),
+                                tint = colors.primary)
+                        }
+                        @Composable fun option(caption: Int, onClick: () -> Unit, icon: @Composable () -> Unit) {
+                            val labels = LocalDensity.current.fontScale <= 1.25f
+                            Column(Modifier.size(56.dp, 48.dp).clickable(onClick = onClick),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally) {
+                                icon()
+                                if (labels) Text(stringResource(caption), Modifier.clearAndSetSemantics {},
+                                    fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onTool != null && ui.input != null) {
+                            for (tool in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
+                                option(tool.title, { onTool(tool) }) {
+                                    Icon(painterResource(tool.icon), stringResource(tool.title), Modifier.size(20.dp))
+                                }
+                            }
+                        }
+                        option(R.string.workspace_stats, { showInfo = !showInfo }) {
+                            Icon(Icons.Filled.Info, stringResource(R.string.toolbar_info), Modifier.size(20.dp),
+                                tint = if (showInfo) colors.primary else colors.onSurface)
+                        }
+                        if (maxHeight >= 288.dp && maxWidth >= 290.dp) {
+                            option(R.string.workspace_axis, { axis = !vertical; more = false; showInfo = false }) {
+                                Icon(Icons.Filled.Refresh, stringResource(R.string.toolbar_axis), Modifier.size(20.dp))
+                            }
+                        }
+                        IconButton(onDisconnect, modifier = Modifier.size(48.dp)) {
+                            Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.toolbar_disconnect),
+                                tint = colors.error)
+                        }
+                        return
+                    }
+                    val collapse = stringResource(R.string.toolbar_hide)
+                    if (!retry) IconButton(onClick = onToggle, modifier = drag.size(48.dp)
+                        .semantics { contentDescription = collapse }) {
+                        Box(contentAlignment = Alignment.Center) {
+                            androidx.compose.foundation.Canvas(Modifier.size(18.dp, 22.dp)) {
+                                for (i in 0..1) for (j in 0..2) {
+                                    drawCircle(colors.onSurfaceVariant, 1.5.dp.toPx(),
+                                        Offset(this.size.width * (.30f + .40f * i), this.size.height * (.17f + .33f * j)))
+                                }
+                            }
+                        }
+                    }
+                    if (ui.verified) WatchControl(ui, onViewOnly)
+                    if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }, modifier = Modifier.size(48.dp)) {
+                        ToolIcon(R.drawable.ic_keys, R.string.toolbar_keyboard, imeVisible)
+                    }
+                    if (onTool != null && ui.input != null && (showInfo || (if (vertical) maxHeight else maxWidth) >= 384.dp)) {
+                        for (action in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
+                            IconButton(onClick = { onTool(action) }, modifier = Modifier.size(48.dp)) {
+                                Icon(painterResource(action.icon), stringResource(action.title))
+                            }
+                        }
+                    }
+                    if (!retry && !readonly) {
+                        IconButton(onClick = { more = true }, modifier = Modifier.size(48.dp)) {
+                            Icon(painterResource(R.drawable.ic_settings_outline), stringResource(R.string.workspace_more))
+                        }
+                        if (maxHeight >= 288.dp && maxWidth >= 290.dp) {
+                            IconButton(onClick = { axis = !vertical; showInfo = false }, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Filled.Refresh, stringResource(R.string.toolbar_axis))
+                            }
+                        }
+                    }
+                    if (detail && toolCount == 0 && maxWidth >= 320.dp || retry) {
+                        TextButton(onClick = onDisconnect, colors = ButtonDefaults.textButtonColors(contentColor = colors.error)) {
+                            Text(stringResource(R.string.toolbar_disconnect), maxLines = 1)
+                        }
+                    } else {
+                        IconButton(onClick = onDisconnect, modifier = Modifier.size(48.dp)) {
+                            Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.toolbar_disconnect), tint = colors.error)
                         }
                     }
                 }
-                if (compact) {
-                    IconButton(onClick = onDisconnect, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            painterResource(R.drawable.ic_session_disconnect), disconnect,
-                            Modifier.size(38.dp).background(PeerDeskDarkColors.errorContainer, RoundedCornerShape(10.dp)).padding(7.dp),
-                            tint = PeerDeskDarkColors.onErrorContainer,
-                        )
-                    }
+                if (vertical) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) { actions() }
                 } else {
-                    TextButton(
-                        onClick = onDisconnect,
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.textButtonColors(
-                            containerColor = PeerDeskDarkColors.errorContainer, contentColor = PeerDeskDarkColors.onErrorContainer,
-                        ),
-                    ) { Text(disconnect, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    Column {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) { actions() }
+                        if (detail) {
+                            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                                if (showInfo) Text(ui.peer?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                    overflow = TextOverflow.MiddleEllipsis)
+                                StatusLine(ui)
+                                if (showInfo) ui.quality?.let { q ->
+                                    Text(stringResource(R.string.workspace_performance, q.width, q.height,
+                                        q.decodeMs, q.queueMs), style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -471,7 +577,7 @@ private fun ToolIcon(icon: Int, label: Int, active: Boolean) {
         painterResource(icon), stringResource(label),
         Modifier.size(38.dp).background(feedbackColor(if (active) PeerBlue else Color.Transparent), ControlShape)
             .padding(7.dp),
-        tint = Color.White,
+        tint = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
     )
 }
 
@@ -481,7 +587,7 @@ private fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
     val restricted = ui.hostViewOnly ?: return
     if (restricted) {
         Icon(Icons.Filled.Lock, stringResource(R.string.view_only_host),
-            modifier = Modifier.padding(12.dp), tint = PeerDeskDarkColors.tertiary)
+            modifier = Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.tertiary)
         return
     }
     val watching = ui.localViewOnly
@@ -521,15 +627,15 @@ private fun StatusLine(ui: UiState) {
         }
     }
     val status = when {
-        r != null || q == null -> PeerDeskDarkColors.tertiary
-        ui.route == Route.Relay -> PeerDeskDarkColors.tertiary
-        else -> PeerDeskDarkColors.connected
+        r != null || q == null -> MaterialTheme.colorScheme.tertiary
+        ui.route == Route.Relay -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.connected
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(Modifier.size(7.dp).background(feedbackColor(status), CircleShape))
         Text(
             line, if (r == null) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = if (r != null) status else PeerDeskDarkColors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+            color = if (r != null) status else MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
         )
     }
     if (ui.verified && ui.input == null) {
@@ -541,7 +647,7 @@ private fun StatusLine(ui: UiState) {
         Text(
             stringResource(message),
             Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = PeerDeskDarkColors.primary, style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge,
         )
     }
     val problem = q?.let(::diagnoseNetwork)
@@ -551,13 +657,13 @@ private fun StatusLine(ui: UiState) {
             NetworkProblem.Internet -> stringResource(R.string.diag_internet)
             NetworkProblem.Unmeasured -> stringResource(R.string.diag_unmeasured)
         }
-        Text(why, color = Color(0xFFFFC857), style = MaterialTheme.typography.bodySmall)
+        Text(why, color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodySmall)
     }
     // 服务器的通知（例如免费中继额度用完）：按原因说；认不出原因时才用服务器的原文
     ui.coreNotice?.let { n ->
         val text = if (n.reason == Reason.Other) n.text
         else stringResource(n.reason.cause) + " " + stringResource(n.reason.fix)
-        Text(text, color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.bodySmall)
+        Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
 }
 

@@ -34,6 +34,15 @@ enum OfflinePeer {
         book.save(BookEntry(code: code, name: "Studio", favorite: true)!)
         book.save(BookEntry(code: "000000002", name: "Lab Desktop · Test workspace", favorite: false)!)
         defaults.set(try! JSONEncoder().encode(book), forKey: "localBook")
+        var recent = DeviceHistory()
+        for (digits, name, os) in [("000000003", "Build host", "Linux"),
+                                    ("000000002", "Lab Desktop", "macOS"),
+                                    (code, "Studio", "Windows")] {
+            var form = ConnectionForm()
+            form.code = digits
+            recent.record(RecentDevice(form: form, name: name, os: os))
+        }
+        defaults.set(recent.data, forKey: "recent")
         defaults.set(code, forKey: "code")
         defaults.set("light", forKey: "appearance")
         return defaults

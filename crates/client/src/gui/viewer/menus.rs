@@ -235,42 +235,45 @@ pub(super) fn power(anchor: &Response, p: &Palette, s: &Strings) -> Option<Power
 }
 
 pub(super) fn display(
-    anchor: &Response,
+    ui: &mut Ui,
     p: &Palette,
     s: &Strings,
     original: &mut bool,
     overlay: &mut bool,
-) {
-    panel(anchor, p, 232., |ui| {
-        heading(ui, p, icon::MONITOR, s.d_picture, "");
-        for (glyph, label, key, value, dismiss) in [
-            (
-                icon::NUMBER_SQUARE_ONE,
-                s.original_size,
-                "1:1",
-                original,
-                false,
-            ),
-            (icon::CHART_BAR, s.details, "F12", overlay, true),
-        ] {
-            if row(
-                ui,
-                p,
-                label,
-                Action::Display {
-                    glyph,
-                    key,
-                    checked: *value,
-                },
-            )
-            .clicked()
-            {
-                *value = !*value;
-                if dismiss {
-                    ui.close();
-                }
-                ui.ctx().request_repaint();
-            }
-        }
+) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        close = icon_button(ui, p, icon::CARET_RIGHT, s.close, ControlSize::Small).clicked();
+        ui.label(text(s.d_picture, font::BODY, Weight::Semibold));
     });
+    for (glyph, label, key, value, dismiss) in [
+        (
+            icon::NUMBER_SQUARE_ONE,
+            s.original_size,
+            "1:1",
+            original,
+            false,
+        ),
+        (icon::CHART_BAR, s.details, "F12", overlay, true),
+    ] {
+        if row(
+            ui,
+            p,
+            label,
+            Action::Display {
+                glyph,
+                key,
+                checked: *value,
+            },
+        )
+        .clicked()
+        {
+            *value = !*value;
+            if dismiss {
+                close = true;
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    close
 }

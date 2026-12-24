@@ -5,4 +5,10 @@
     <string name="session_key_right">Right arrow</string>
     <string name="session_key_down">Down arrow</string>
     <string name="session_hide_keyboard">Hide keyboard</string>
+    <string name="toolbar_info">Connection details</string>
+    <string name="toolbar_axis">Rotate toolbar</string>
+    <string name="toolbar_confirm">Disconnect from %1$s?</string>
+    <string name="mt_smaller">Decrease font size</string>
+    <string name="mt_larger">Increase font size</string>
+    <string name="toolbar_reconnect">End remote control and reconnect to the same device for this tool? The host must authorize the new connection.</string>
 </resources>

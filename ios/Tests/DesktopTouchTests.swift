@@ -7,6 +7,27 @@ final class DesktopTouchTests: XCTestCase {
     private let top = CGPoint(x: 100, y: 30)
     private let center = CGPoint(x: 195, y: 400)
 
+    func testAssistantAvoidsPortraitPictureAndKeepsTheHandleReachable() {
+        let toolbar = CGSize(width: 370, height: 50)
+        let point = AssistantPlacement.center(canvas: canvas, video: video, toolbar: toolbar,
+                                              vertical: false, collapsed: false, anchor: nil)
+        XCTAssertEqual(point.x, canvas.width / 2)
+        var view = DesktopGeometry()
+        view.resize(canvas: canvas, video: video)
+        XCTAssertGreaterThan(point.y - toolbar.height / 2, view.rect.maxY)
+        for area in [canvas, CGSize(width: 844, height: 390), CGSize(width: 820, height: 1180),
+                     CGSize(width: 1180, height: 820), CGSize(width: 320, height: 160)] {
+            for edge in [CGFloat(0), CGFloat(1)] {
+                let handle = AssistantPlacement.center(canvas: area, video: .zero,
+                                                      toolbar: CGSize(width: 44, height: 76),
+                                                      vertical: false, collapsed: true,
+                                                      anchor: CGPoint(x: edge, y: edge))
+                XCTAssertEqual(handle.x, edge == 0 ? 22 : area.width - 22)
+                XCTAssertEqual(handle.y, edge == 0 ? 38 : area.height - 38)
+            }
+        }
+    }
+
     func testZoomedLetterboxAndClippedPicture() {
         var view = DesktopGeometry()
         view.resize(canvas: canvas, video: video)

@@ -41,6 +41,25 @@ extension String {
     }
 }
 
+enum AssistantPlacement {
+    // Use bottom letterboxing on tall screens and the trailing edge on wide
+    // screens. Clamping never modifies the video or its touch coordinates.
+    static func center(canvas: CGSize, video: CGSize, toolbar: CGSize, vertical: Bool,
+                       collapsed: Bool, anchor: CGPoint?) -> CGPoint {
+        let aspect: CGFloat = video.width > 0 && video.height > 0 ? video.width / video.height : 16.0 / 9.0
+        let bottom = (canvas.height + min(canvas.height, canvas.width / aspect)) / 2
+        let defaultY = bottom + 64 < canvas.height ? bottom + 34 : canvas.height - 34
+        let initial = vertical ? CGPoint(x: canvas.width - 32, y: canvas.height / 2) :
+            CGPoint(x: canvas.width / 2, y: defaultY)
+        let point = anchor.map { CGPoint(x: $0.x * canvas.width, y: $0.y * canvas.height) } ?? initial
+        let halfWidth = min(canvas.width, max(44, toolbar.width)) / 2
+        let halfHeight = min(canvas.height, max(44, toolbar.height)) / 2
+        let edge = point.x < canvas.width / 2 ? halfWidth : canvas.width - halfWidth
+        return CGPoint(x: collapsed ? edge : min(canvas.width - halfWidth, max(halfWidth, point.x)),
+                       y: min(canvas.height - halfHeight, max(halfHeight, point.y)))
+    }
+}
+
 struct DesktopGeometry {
     private(set) var rect: CGRect = .zero
     private var canvas: CGSize = .zero

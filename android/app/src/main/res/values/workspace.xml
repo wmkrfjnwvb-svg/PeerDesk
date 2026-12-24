@@ -1,0 +1,34 @@
+<resources>
+    <string name="workspace_paste">Paste device code</string>
+    <string name="workspace_clear">Clear</string>
+    <string name="workspace_search">Search devices</string>
+    <string name="workspace_filter">Filter by platform</string>
+    <string name="workspace_all">All platforms</string>
+    <string name="workspace_local">This device</string>
+    <string name="workspace_remote">Remote</string>
+    <string name="workspace_picker">Choose a file in the system picker. Only the document you select is shared.</string>
+    <string name="workspace_destination">Open a remote folder first.</string>
+    <string name="workspace_transfers">Transfers</string>
+    <string name="workspace_history">Transfers from this visit will appear here.</string>
+    <string name="workspace_hint">Enter device code</string>
+    <string name="workspace_menu">Session actions</string>
+    <string name="workspace_warn">This will end the current session. Authenticate again to switch tools.</string>
+    <string name="workspace_switch">Switch to %1$s</string>
+    <string name="workspace_end">End session</string>
+    <string name="workspace_back">Back to tools</string>
+    <string name="workspace_rotate">Rotate screen</string>
+    <string name="workspace_end_title">End this session?</string>
+    <string name="workspace_my_devices">My devices</string>
+    <string name="workspace_more">More actions</string>
+    <string name="workspace_stats">Stats</string>
+    <string name="workspace_upload">Uploads</string>
+    <string name="workspace_choose">Choose files</string>
+    <string name="workspace_select_note">Choose files with Android. Select a remote folder, then tap a file to upload.</string>
+    <string name="workspace_upload_confirm">Upload %1$s to %2$s?</string>
+    <string name="workspace_selected">Selected files</string>
+    <string name="workspace_deselect">Clear selection</string>
+    <string name="workspace_revoked">Permission unavailable. Choose the file again.</string>
+    <string name="workspace_limit">Select up to 50 documents at once.</string>
+    <string name="workspace_axis">Rotate</string>
+    <string name="workspace_performance">%1$d × %2$d  ·  Decode %3$d ms  ·  Queue %4$d ms</string>
+</resources>

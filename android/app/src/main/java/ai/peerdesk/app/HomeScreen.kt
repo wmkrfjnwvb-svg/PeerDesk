@@ -3,7 +3,10 @@ package ai.peerdesk.app
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.font.FontWeight
@@ -37,8 +40,22 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
+internal val ColorScheme.workspaceCanvas: Color
+    get() = if (background == Color.White) Color(0xFFEDF1F6) else background
+
+internal val ColorScheme.workspaceSurface: Color
+    get() = if (background == Color.White) workspaceCanvas else surface
+
+@Composable
+internal fun workspaceFieldColors(): TextFieldColors {
+    val fill = if (MaterialTheme.colorScheme.background == Color.White) Color.White else Color.Transparent
+    return OutlinedTextFieldDefaults.colors(
+        unfocusedContainerColor = fill, focusedContainerColor = fill, errorContainerColor = fill,
+    )
+}
+
 private enum class Page(val title: Int) {
-    Connect(R.string.tab_connect), Devices(R.string.tab_devices), Settings(R.string.tab_settings)
+    Connect(R.string.tab_connect), Devices(R.string.tab_devices), Transfers(R.string.workspace_transfers), Settings(R.string.tab_settings)
 }
 
 @Composable
@@ -46,11 +63,21 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     var page by rememberSaveable { mutableStateOf(Page.Connect) }
     var settings by rememberSaveable { mutableStateOf(SettingsTab.General) }
     var pending by remember(ui.profile) { mutableStateOf<DeviceAction?>(null) }
+    var prompt by rememberSaveable(ui.profile, ui.server, ui.code) { mutableStateOf<DeviceAction?>(null) }
     val tool = ui.tool
     if (tool != null) {
+        val model = androidx.lifecycle.viewmodel.compose.viewModel<MobileToolModel>()
+        DisposableEffect(model, tool) {
+            model.onCompleted = { name, upload -> vm.completed(tool, name, upload) }
+            onDispose { model.onCompleted = null }
+        }
         MobileToolsScreen(
             ui.server.trim(), ui.code, ui.password, tool.action == DeviceAction.Terminal,
-            onAuthenticated = { vm.toolReady(tool) }, onClose = { vm.closeTool(tool) },
+            onSwitch = { action ->
+                vm.closeTool(tool)
+                pending = action
+            },
+            model = model, onAuthenticated = { vm.toolReady(tool) }, onClose = { vm.closeTool(tool) },
         )
         return
     }
@@ -76,76 +103,96 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         return
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val rail = maxWidth >= 600.dp || maxHeight < 430.dp && maxWidth > maxHeight
-        Row(Modifier.fillMaxSize()) {
-            if (rail) PageNavigation(page, true) { page = it }
-            Column(Modifier.weight(1f).fillMaxHeight()) {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                    when (page) {
-                        Page.Connect -> ConnectScreen(ui, vm,
-                            onAccount = { settings = SettingsTab.General; page = Page.Settings },
-                            onNetwork = { settings = SettingsTab.Network; page = Page.Settings },
-                            onAction = ::launch, host = { HostCard(ui.server) },
-                        )
-                        Page.Settings -> SettingsPage(ui, vm, account, settings, { settings = it })
-                        Page.Devices -> Devices(account, ui, choose = { code ->
-                            vm.chooseBookDevice(code)
-                            page = Page.Connect
-                        }, launch = { code, action ->
-                            vm.chooseBookDevice(code)
-                            launch(action)
-                        })
-                    }
+        val top = maxWidth >= 590.dp && LocalDensity.current.fontScale <= 1.25f
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = if (top) 26.dp else 16.dp)
+                .heightIn(min = if (top) 60.dp else 54.dp), verticalAlignment = Alignment.CenterVertically) {
+                androidx.compose.foundation.Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(26.dp))
+                Text(stringResource(R.string.app_name), Modifier.padding(start = 8.dp).weight(1f),
+                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (top) {
+                    PageNavigation(page, true) { page = it }
+                    Spacer(Modifier.weight(1f))
                 }
-                if (!rail) PageNavigation(page, false) { page = it }
+                IconButton({ settings = SettingsTab.General; page = Page.Settings }) {
+                    Icon(painterResource(R.drawable.ic_settings_outline), stringResource(R.string.tab_settings))
+                }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.workspaceCanvas), contentAlignment = Alignment.TopCenter) {
+                when (page) {
+                    Page.Connect -> ConnectScreen(ui, vm,
+                        onAccount = { settings = SettingsTab.General; page = Page.Settings },
+                        onNetwork = { settings = SettingsTab.Network; page = Page.Settings },
+                        onAction = ::launch, onPrompt = { prompt = it }, host = { HostCard(ui.server) },
+                    )
+                    Page.Transfers -> TransferHistory(ui.transfers)
+                    Page.Settings -> SettingsPage(ui, vm, account, settings, { settings = it })
+                    Page.Devices -> Devices(account, ui, choose = { code ->
+                        vm.chooseBookDevice(code)
+                        page = Page.Connect
+                    }, launch = { code, action ->
+                        vm.chooseBookDevice(code)
+                        launch(action)
+                    })
+                }
+            }
+            if (!top) PageNavigation(page, false) { page = it }
+        }
+        prompt?.let { PasswordPrompt(ui, vm, it) { prompt = null } }
+    }
+}
+
+@Composable
+private fun TransferHistory(transfers: List<CompletedTransfer>) {
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(Modifier.widthIn(max = 1060.dp).fillMaxSize(), contentPadding = PaddingValues(20.dp)) {
+        item {
+            Text(stringResource(R.string.workspace_transfers), Modifier.padding(bottom = 20.dp).semantics { heading() },
+                style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+        }
+        if (transfers.isEmpty()) item {
+            Text(stringResource(R.string.workspace_history), color = colors.onSurfaceVariant)
+        }
+        items(transfers) { task ->
+            Row(Modifier.fillMaxWidth().heightIn(min = 76.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(if (task.upload) R.drawable.ic_tool_upload else R.drawable.ic_tool_download),
+                    null, tint = colors.primary)
+                Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
+                    Text(stringResource(if (task.upload) R.string.mt_uploaded else R.string.mt_saved, task.name),
+                        maxLines = 2, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleMedium)
+                    Text(formatCode(task.code), color = colors.onSurfaceVariant)
+                }
+                Icon(Icons.Default.Check, null, tint = colors.primary)
+            }
+            HorizontalDivider(color = colors.outlineVariant)
         }
     }
 }
 
-/** 竖屏单手操作用底栏，横屏与平板使用左侧栏，把可用高度留给表单和键盘。 */
 @Composable
-private fun PageNavigation(page: Page, rail: Boolean, select: (Page) -> Unit) {
+private fun PageNavigation(page: Page, top: Boolean, select: (Page) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    @Composable fun item(destination: Page, modifier: Modifier) {
-        val active = destination == page
-        val ink = feedbackColor(if (active) colors.onPrimaryContainer else colors.onSurfaceVariant)
-        val icon = when (destination) {
-            Page.Connect -> R.drawable.ic_desktop
-            Page.Devices -> R.drawable.ic_devices_outline
-            Page.Settings -> R.drawable.ic_settings_outline
-        }
-        Column(modifier.heightIn(min = 64.dp)
-            .selectable(active, role = Role.Tab) { select(destination) }
-            .padding(vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Surface(shape = RoundedCornerShape(10.dp),
-                color = feedbackColor(if (active) colors.primaryContainer else colors.surface)) {
-                Box(Modifier.size(52.dp, 30.dp), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(icon), null, Modifier.size(22.dp), tint = ink)
-                }
+    if (!top) HorizontalDivider(color = colors.outlineVariant)
+    Row((if (top) Modifier else Modifier.fillMaxWidth()).selectableGroup()) {
+        for (destination in listOf(Page.Connect, Page.Devices, Page.Transfers)) {
+            val active = destination == page
+            val ink = feedbackColor(if (active) colors.primary else colors.onSurfaceVariant)
+            val icon = when (destination) {
+                Page.Connect -> R.drawable.ic_desktop
+                Page.Devices -> R.drawable.ic_devices_outline
+                else -> R.drawable.ic_tool_download
             }
-            Text(stringResource(destination.title), color = ink, textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
-        }
-    }
-    Surface(color = colors.surface) {
-        if (rail) {
-            Row {
-                Column(Modifier.width(if (LocalDensity.current.fontScale > 1.3f) 128.dp else 96.dp)
-                    .fillMaxHeight().safeDrawingPadding().verticalScroll(rememberScrollState())
-                    .padding(vertical = 12.dp).selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (destination in Page.entries) item(destination, Modifier.fillMaxWidth())
-                }
-                VerticalDivider(color = colors.outlineVariant)
-            }
-        } else {
-            Column {
-                HorizontalDivider(color = colors.outlineVariant)
-                Row(Modifier.fillMaxWidth().navigationBarsPadding().selectableGroup()) {
-                    for (destination in Page.entries) item(destination, Modifier.weight(1f))
-                }
+            val target = (if (top) Modifier.width(88.dp) else Modifier.weight(1f))
+                .heightIn(min = if (top) 56.dp else 64.dp)
+                .selectable(active, role = Role.Tab) { select(destination) }
+            Column(target, horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center) {
+                if (!top) Icon(painterResource(icon), null, Modifier.size(22.dp), tint = ink)
+                Text(stringResource(destination.title), color = ink, textAlign = TextAlign.Center,
+                    style = if (top) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
             }
         }
     }
@@ -157,15 +204,23 @@ internal fun AccountCard(model: AccountModel) {
     val current = model.owner
     val approval = model.pending
     val methods = model.methods
-    Surface(shape = RoundedCornerShape(16.dp)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Surface(color = MaterialTheme.colorScheme.workspaceSurface) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                    Icon(Icons.Default.Person, null, Modifier.padding(8.dp).size(24.dp),
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                Icon(Icons.Default.Person, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.account), style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold)
+                    if (current == null && approval == null) {
+                        Text(stringResource(R.string.account_note), style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
-                Text(stringResource(R.string.account), style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold)
+                if (current == null && approval == null && methods == null) {
+                    OutlinedButton(model::discover, enabled = !model.busy, shape = ControlShape) {
+                        Text(stringResource(if (model.issue == null) R.string.account_login else R.string.action_retry))
+                    }
+                }
             }
             if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             model.issue?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
@@ -192,7 +247,6 @@ internal fun AccountCard(model: AccountModel) {
                     }
                 }
                 else -> {
-                    Text(stringResource(R.string.account_note), style = MaterialTheme.typography.bodyMedium)
                     if (methods != null) {
                         val label = when {
                             methods.sms && methods.wechat -> R.string.account_both
@@ -205,12 +259,7 @@ internal fun AccountCard(model: AccountModel) {
                             model.start { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it))) }
                         }, Modifier.fillMaxWidth(), enabled = !model.busy) { Text(stringResource(label)) }
                     }
-                    if (methods == null) {
-                        FilledTonalButton(model::discover, enabled = !model.busy, shape = ControlShape,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                            Text(stringResource(if (model.issue == null) R.string.account_login else R.string.action_retry))
-                        }
-                    } else {
+                    if (methods != null) {
                         TextButton(model::discover, enabled = !model.busy) { Text(stringResource(R.string.account_refresh)) }
                     }
                 }
@@ -232,6 +281,7 @@ private fun Devices(
     var edit by remember(owner, cloud) { mutableStateOf<Edit?>(null) }
     val devices = if (cloud) model.remote.orEmpty() else model.local
     val ready = !cloud || (!model.busy && model.remote != null && model.issue == null)
+    val wide = LocalConfiguration.current.screenWidthDp >= 720 && LocalDensity.current.fontScale <= 1.3f
     val filtered = remember(devices, query, favorites) { devices.visibleDevices(query, favorites) }
     fun change(d: BookDevice, remove: Boolean) {
         if (cloud) model.sync(d, remove) else model.editLocal(d, remove)
@@ -244,13 +294,13 @@ private fun Devices(
         return
     }
     LazyColumn(
-        modifier = Modifier.safeDrawingPadding().imePadding().widthIn(max = 640.dp).fillMaxSize(),
+        modifier = Modifier.safeDrawingPadding().imePadding().widthIn(max = 1060.dp).fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.tab_devices), Modifier.weight(1f),
+                Text(stringResource(R.string.workspace_my_devices), Modifier.weight(1f),
                     style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                 if (cloud) IconButton({ model.sync() }, enabled = !model.busy, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Default.Refresh, stringResource(R.string.account_refresh))
@@ -269,26 +319,39 @@ private fun Devices(
             }
         }
         item {
-            OutlinedTextField(query, { query = it.take(128) }, Modifier.fillMaxWidth(), singleLine = true,
-                shape = RoundedCornerShape(8.dp),
-                colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline),
-                leadingIcon = { Icon(Icons.Default.Search, null) },
-                trailingIcon = if (query.isNotEmpty()) {{
-                    IconButton({ query = "" }, modifier = Modifier.size(48.dp)) { Icon(Icons.Default.Close, stringResource(R.string.device_clear_search)) }
-                }} else null,
-                placeholder = { Text(stringResource(R.string.book_search), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodyMedium) })
-        }
-        item {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(!favorites, { favorites = false }, { Text(stringResource(R.string.device_all)) })
-                FilterChip(favorites, { favorites = true }, { Text(stringResource(R.string.device_starred)) },
-                    leadingIcon = { Icon(Icons.Default.Star, null, Modifier.size(16.dp)) })
-                Text(pluralStringResource(R.plurals.device_sort_count, filtered.size, filtered.size),
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            @Composable fun search(modifier: Modifier) {
+                OutlinedTextField(query, { query = it.take(128) }, modifier, singleLine = true,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        focusedContainerColor = if (MaterialTheme.colorScheme.background == Color.White) Color.White else Color.Transparent,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline),
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    trailingIcon = if (query.isNotEmpty()) {{
+                        IconButton({ query = "" }, modifier = Modifier.size(48.dp)) { Icon(Icons.Default.Close, stringResource(R.string.device_clear_search)) }
+                    }} else null,
+                    placeholder = { Text(stringResource(R.string.book_search), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium) })
             }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (starred in listOf(false, true)) {
+                        val active = favorites == starred
+                        TextButton({ favorites = starred }, modifier = Modifier.heightIn(min = 48.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = if (active) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant)) {
+                            if (starred) Icon(painterResource(R.drawable.ic_star_outline), null, Modifier.size(17.dp))
+                            Text(stringResource(if (starred) R.string.device_starred else R.string.device_all),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
+                        }
+                    }
+                    Text(pluralStringResource(R.plurals.device_sort_count, filtered.size, filtered.size),
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (wide) search(Modifier.width(280.dp))
+            }
+            if (!wide) search(Modifier.fillMaxWidth())
         }
         if (cloud && model.busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         if (cloud || model.issue == R.string.account_expired) model.issue?.let { issue ->
@@ -300,7 +363,7 @@ private fun Devices(
                 favorites -> R.string.device_no_favorites to R.string.device_star_note
                 else -> R.string.device_empty_title to R.string.device_empty_note
             }
-            Surface(shape = RoundedCornerShape(16.dp)) {
+            Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 36.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     DeviceBadge(PeerOs.Unknown)
@@ -313,46 +376,56 @@ private fun Devices(
         items(filtered, key = { it.code }) { device ->
             val known = ui.recent.firstOrNull { it.matches(ui.server, device.code) }
             val os = known?.os ?: PeerOs.Unknown
-            Surface(shape = RoundedCornerShape(16.dp)) {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClickLabel = stringResource(R.string.recent_select)) {
-                            choose(device.code)
-                        }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            DeviceBadge(os)
-                            Column(Modifier.weight(1f)) {
-                                Text(device.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                val caption = listOf(formatCode(device.code), os.caption).filter(String::isNotBlank).joinToString("  ·  ")
-                                Text(caption, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        IconButton({ change(device.copy(favorite = !device.favorite), false) }, enabled = ready, modifier = Modifier.size(48.dp)) {
-                            if (device.favorite) Icon(Icons.Default.Star, stringResource(R.string.book_unfavorite, device.name),
-                                tint = MaterialTheme.colorScheme.primary)
-                            else Icon(painterResource(R.drawable.ic_star_outline), stringResource(R.string.book_favorite, device.name),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Box {
-                            var menu by remember { mutableStateOf(false) }
-                            IconButton({ menu = true }, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.Default.MoreVert, stringResource(R.string.recent_more, device.name))
-                            }
-                            DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(10.dp),
-                                containerColor = MaterialTheme.colorScheme.surface) {
-                                ActionMenuItems { action -> menu = false; launch(device.code, action) }
-                                DropdownMenuItem({ Text(stringResource(R.string.book_edit)) }, { menu = false; edit = Edit(device) },
-                                    leadingIcon = { Icon(Icons.Default.Edit, null, Modifier.size(19.dp)) }, enabled = ready)
-                                DropdownMenuItem({ Text(stringResource(R.string.book_delete), color = MaterialTheme.colorScheme.error) },
-                                    { menu = false; edit = Edit(device, true) }, enabled = ready,
-                                    leadingIcon = { Icon(Icons.Default.Delete, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.error) })
-                            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 74.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClickLabel = stringResource(R.string.recent_select)) {
+                    choose(device.code)
+                }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    DeviceBadge(os)
+                    Column(Modifier.weight(1f)) {
+                        Text(device.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        val caption = listOf(formatCode(device.code), os.caption).filter(String::isNotBlank).joinToString("  ·  ")
+                        Text(caption, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (wide) {
+                    for (action in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
+                        TextButton({ launch(device.code, action) }) {
+                            Icon(painterResource(action.icon), null, Modifier.size(18.dp))
+                            Text(stringResource(action.title), Modifier.padding(start = 5.dp))
                         }
                     }
-                    DeviceActions({ action -> launch(device.code, action) })
+                }
+                if (LocalDensity.current.fontScale <= 1.3f) {
+                    OutlinedButton({ launch(device.code, DeviceAction.Control) }, shape = ControlShape,
+                        contentPadding = PaddingValues(horizontal = 10.dp)) {
+                        Text(stringResource(R.string.connect_button), maxLines = 1)
+                    }
+                }
+                IconButton({ change(device.copy(favorite = !device.favorite), false) }, enabled = ready, modifier = Modifier.size(48.dp)) {
+                    if (device.favorite) Icon(Icons.Default.Star, stringResource(R.string.book_unfavorite, device.name),
+                        tint = MaterialTheme.colorScheme.primary)
+                    else Icon(painterResource(R.drawable.ic_star_outline), stringResource(R.string.book_favorite, device.name),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Box {
+                    var menu by remember { mutableStateOf(false) }
+                    IconButton({ menu = true }, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Default.MoreVert, stringResource(R.string.recent_more, device.name))
+                    }
+                    DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(10.dp),
+                        containerColor = MaterialTheme.colorScheme.surface) {
+                        ActionMenuItems { action -> menu = false; launch(device.code, action) }
+                        DropdownMenuItem({ Text(stringResource(R.string.book_edit)) }, { menu = false; edit = Edit(device) },
+                            leadingIcon = { Icon(Icons.Default.Edit, null, Modifier.size(19.dp)) }, enabled = ready)
+                        DropdownMenuItem({ Text(stringResource(R.string.book_delete), color = MaterialTheme.colorScheme.error) },
+                            { menu = false; edit = Edit(device, true) }, enabled = ready,
+                            leadingIcon = { Icon(Icons.Default.Delete, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.error) })
+                    }
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
     edit?.device?.let { device ->
@@ -384,7 +457,7 @@ private fun DeviceEditor(
                 fontWeight = FontWeight.SemiBold)
             TextButton(dismiss) { Text(stringResource(R.string.session_cancel)) }
         }
-        Surface(shape = RoundedCornerShape(16.dp)) {
+        Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 OutlinedTextField(code, {
                     val digits = it.filterNot { c -> c.isWhitespace() || c == '-' }

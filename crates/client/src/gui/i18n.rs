@@ -285,6 +285,16 @@ pub struct Strings {
     pub relay: &'static str,
     pub not_available: &'static str,
     pub live_stats_pending: &'static str,
+    /// 最大化主窗口。
+    pub maximize: &'static str,
+    /// 恢复窗口大小。
+    pub restore_window: &'static str,
+    /// 设备列表标题。
+    pub devices_title: &'static str,
+    /// 设备页连接入口。
+    pub new_connection: &'static str,
+    /// 传输页标题。
+    pub transfer_history: &'static str,
     /// 最小化主窗口。
     pub minimize: &'static str,
     pub close: &'static str,
@@ -1495,6 +1505,11 @@ pub const ZH: Strings = Strings {
     relay: "中继",
     not_available: "暂无",
     live_stats_pending: "会话结束时给出",
+    maximize: "最大化",
+    restore_window: "还原窗口",
+    devices_title: "我的设备",
+    new_connection: "新连接",
+    transfer_history: "传输记录",
     minimize: "最小化",
     close: "关闭",
     fps_limit: "帧率上限",
@@ -1608,7 +1623,7 @@ pub const ZH: Strings = Strings {
     nav_settings: "设置",
     remote_card: "远程控制设备",
     this_device_hint: "把设备码和密码告诉对方，对方就能连接本机",
-    code_hint: "输入对方设备码或 IP 地址",
+    code_hint: "输入设备码或 IP 地址",
     password_input_hint: "连接密码",
     remember_password: "记住密码",
     remember_password_tip: "加密保存在本机",
@@ -1858,7 +1873,7 @@ pub const ZH: Strings = Strings {
     security_mismatch: "两次输入的密码不一致",
     security_only: "只允许使用安全密码连接",
     home_password_note: "重启或刷新后临时密码会更换，已连接的会话不受影响。",
-    home_connect_title: "连接远程电脑",
+    home_connect_title: "连接远程设备",
     paste_no_target: "剪贴板里没有可用的设备码或 IP 地址",
     home_code_or_addr: "设备码或地址",
     home_password_hint: "临时密码或安全密码",
@@ -2173,6 +2188,11 @@ pub const EN: Strings = Strings {
     relay: "relay",
     not_available: "n/a",
     live_stats_pending: "shown when the session ends",
+    maximize: "Maximize",
+    restore_window: "Restore window",
+    devices_title: "My devices",
+    new_connection: "New connection",
+    transfer_history: "Transfer history",
     minimize: "Minimize",
     close: "Close",
     fps_limit: "Max fps",

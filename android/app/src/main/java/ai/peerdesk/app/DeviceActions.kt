@@ -32,7 +32,7 @@ internal val DeviceAction.title: Int get() = when (this) {
     DeviceAction.Files -> R.string.device_files
 }
 
-private val DeviceAction.icon: Int get() = when (this) {
+internal val DeviceAction.icon: Int get() = when (this) {
     DeviceAction.Control -> R.drawable.ic_desktop
     DeviceAction.Terminal -> R.drawable.ic_terminal_outline
     DeviceAction.Files -> R.drawable.ic_folder_outline
