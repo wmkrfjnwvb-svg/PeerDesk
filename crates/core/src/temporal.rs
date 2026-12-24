@@ -120,6 +120,19 @@ impl Source {
 }
 
 impl Hint {
+    /// Exact lineage of an independent display layer. Bit j of the mask invalidates
+    /// grid cell j of a 4×4 grid. A move excludes newly exposed or occluded pixels.
+    #[cfg(feature = "h264-probe-text")]
+    #[must_use]
+    pub fn overlay_proof(self, distance: u32, key: bool) -> Option<(u16, Option<motion::Visible>)> {
+        match self.proof {
+            Proof::Whole(span) if distance > 0 && distance <= u32::from(span) => Some((0, None)),
+            Proof::Adjacent(rect) if !key && distance == 1 => Some((rect.mask(), None)),
+            Proof::Moved(m, _) if !key && distance == 1 => Some((0, Some(m))),
+            Proof::Whole(_) | Proof::Adjacent(_) | Proof::Moved(..) => None,
+        }
+    }
+
     pub(crate) const fn same_as_previous(self) -> bool {
         matches!(self.proof, Proof::Whole(1..))
     }

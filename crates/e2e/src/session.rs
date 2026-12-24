@@ -332,6 +332,8 @@ struct Pair<'a> {
     fb_seq: u32,
     overall_wait: u64,
     features: Vec<FeatureRow>,
+    #[cfg(feature = "h264-probe-text")]
+    patch: probe_text::Sender,
     source_history: Option<peerdesk_core::temporal::Source>,
     quality: Option<quality::Trace>,
     frame_path: Option<frame_path::FramePath>,
@@ -420,6 +422,8 @@ impl<'a> Pair<'a> {
             ),
             CodecKind::Tile | CodecKind::H264 => (
                 Box::new(PixelStage {
+                    #[cfg(feature = "h264-probe-text")]
+                    patch: probe_text::Receiver::default(),
                     temporal: s.temporal.then(peerdesk_core::temporal::Filter::default),
                     desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
                     shown: None,
@@ -516,6 +520,8 @@ impl<'a> Pair<'a> {
             displayed_psnr: None,
             shown_since: Time::ZERO,
             results: Vec::new(),
+            #[cfg(feature = "h264-probe-text")]
+            patch: probe_text::Sender::new(s.temporal && s.codec == CodecKind::H264),
             seq: 0,
             fb_seq: 0,
             overall_wait: 0,
@@ -701,6 +707,8 @@ impl<'a> Pair<'a> {
         self.pending |= changed;
         // 和产品一样：画面变了就告诉发送端（编不编这一帧另说），判断画面是不是停下了
         if changed {
+            #[cfg(feature = "h264-probe-text")]
+            self.patch.changed();
             self.tx.screen_changed(now);
         }
         // 在途数据超过上限，或上一帧还没发完（发送队列最多放一帧）：这一帧不编，
@@ -772,6 +780,10 @@ impl<'a> Pair<'a> {
                 let job = self.tx.start_frame(start, rtt);
                 let changed = std::mem::take(&mut self.pending);
                 let input = self.stage.capture_input()?;
+                #[cfg(feature = "h264-probe-text")]
+                if let CapturedInput::Pixels(rgb) = &input {
+                    self.patch.prepare(job.frame_id, now.micros(), rgb);
+                }
                 let encoding = self.profile.start();
                 let wall = video.map(|_| std::time::Instant::now());
                 let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
@@ -865,6 +877,8 @@ impl<'a> Pair<'a> {
     fn send(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
         let sending = self.profile.start();
         let mut tagged = Tagged {
+            #[cfg(feature = "h264-probe-text")]
+            patch: &mut self.patch,
             path: self.frame_path.as_mut(),
             net,
             pair: self.index,
@@ -1725,6 +1739,8 @@ impl<S> Steps<S> {
 
 /// 一对往共享网络里发包：数据报包上对号，从这一对的被控端发往控制端。
 pub(crate) struct Tagged<'n, N> {
+    #[cfg(feature = "h264-probe-text")]
+    patch: &'n mut probe_text::Sender,
     net: &'n mut N,
     path: Option<&'n mut frame_path::FramePath>,
     pair: usize,
@@ -1753,6 +1769,20 @@ impl<N: Network<Packet>> Tagged<'_, N> {
         now: Time,
         packet: &peerdesk_core::media::Outgoing,
     ) {
+        #[cfg(feature = "h264-probe-text")]
+        let bytes = {
+            let mut bytes = bytes;
+            if packet.flags & peerdesk_core::pacer::FLAG_PADDING != 0 {
+                if let Some(body) = bytes
+                    .len()
+                    .checked_sub(packet.body.len())
+                    .and_then(|head| bytes.get_mut(head..))
+                {
+                    self.patch.fill(body, now.micros());
+                }
+            }
+            bytes
+        };
         let size_bytes = bytes.len();
         let before = self.path.as_ref().map(|_| self.net.stats());
         self.packets += 1;
