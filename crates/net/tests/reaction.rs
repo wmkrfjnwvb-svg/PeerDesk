@@ -39,7 +39,7 @@ impl log::Log for Lines {
     }
     fn log(&self, record: &log::Record<'_>) {
         let line = record.args().to_string();
-        if line.contains("操作") {
+        if line.contains("操作") || line.contains("latency_ab") {
             self.0.lock().unwrap().push(line);
         }
     }
@@ -172,7 +172,7 @@ struct Run {
 /// 跑一次会话：每 1.25 秒按一次键（每秒最多一次，每秒报告的中位数就是那一次）；按键之前 [`BEFORE`]
 /// 提示标记变一下（和操作无关的变化），再往前 [`SCROLL_BEFORE`] 旁边的窗口滚一下
 /// （大变化，把码率用紧）。最后打一个字（旧算法不算打字）。
-async fn run(ctrl_caps: Caps, keys: u16) -> Run {
+async fn run(ctrl_caps: Caps, keys: u16, close_window: bool) -> Run {
     let any: SocketAddr = ([127, 0, 0, 1], 0).into();
     let policy = Policy::recommended();
     let (host_id, ctrl_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
@@ -256,9 +256,23 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
             tx.send(InputEvent::Text("好".into())).await.unwrap();
         }
     }
-    let report = ctrl_task.await.unwrap().unwrap();
+    if close_window {
+        // 模拟关闭桌面窗口时 tokio::select! 丢弃控制任务，不走 run 的正常返回。
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while seen.lock().unwrap().len() != sent.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ctrl_task.abort();
+        assert!(ctrl_task.await.is_err_and(|e| e.is_cancelled()));
+    } else {
+        let report = ctrl_task.await.unwrap().unwrap();
+        assert_eq!(report.input_unacked, 0);
+    }
     host_task.abort();
-    assert_eq!(report.input_unacked, 0);
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), sent.len(), "每次操作的字块都显示出来了");
@@ -285,8 +299,43 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
     }
     let render = u32::try_from(RENDER.as_millis()).unwrap();
     let keys = 6u16;
-    let new = run(Caps::H264.with(Caps::INPUT_STAMP), keys).await;
-    for line in LINES.0.lock().unwrap().drain(..) {
+    // serve 不确认桌面对照能力。即使旧被控端支持输入戳，日志也必须标明本次只请求了 B。
+    let new = run(
+        Caps::H264.with(Caps::INPUT_STAMP).with_latency_trial(true),
+        keys,
+        false,
+    )
+    .await;
+    let lines: Vec<_> = LINES.0.lock().unwrap().drain(..).collect();
+    let totals: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("latency_ab_summary "))
+        .collect();
+    assert_eq!(totals.len(), 1);
+    let total = totals[0];
+    assert!(
+        total.contains("ab_group=B host_ack=0 stamped=true responses=7 "),
+        "{total}"
+    );
+    let id = total
+        .split_whitespace()
+        .find(|s| s.starts_with("ab_id="))
+        .unwrap();
+    let mut samples = 0;
+    for line in &lines {
+        if let Some((_, values)) = line.split_once("response_frame_us=") {
+            assert!(line.contains(id) && line.contains("ab_group=B host_ack=0"));
+            samples += values
+                .split(' ')
+                .next()
+                .unwrap()
+                .split(',')
+                .filter(|v| !v.is_empty())
+                .count();
+        }
+    }
+    assert_eq!(samples, 7);
+    for line in lines {
         eprintln!("{line}");
     }
     eprintln!(
@@ -318,11 +367,14 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
     }
 
     // 老版本的控制端（不带输入序号）：被控端不发戳，控制端用旧算法，日志里写明
-    let old = run(Caps::H264, 1).await;
+    let old = run(Caps::H264, 1, false).await;
     assert_eq!(old.reaction_ms, old.next_frame_ms);
     assert_eq!(old.reaction_ms.len(), 1);
     let lines: Vec<String> = LINES.0.lock().unwrap().drain(..).collect();
     assert!(lines.iter().any(|l| l.contains("操作到画面（旧算法")));
+    assert!(!lines
+        .iter()
+        .any(|l| l.contains("latency_ab") || l.contains("ab_id=")));
     assert!(
         !lines.iter().any(|l| l.starts_with("操作响应 ")),
         "没有戳就没有新算法的行"
@@ -331,4 +383,31 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
         lines.iter().any(|l| l.starts_with("操作响应（被控端）")),
         "被控端自己那一行照常有"
     );
+
+    let _ = run(
+        Caps::H264.with(Caps::INPUT_STAMP).with_latency_trial(false),
+        0,
+        true,
+    )
+    .await;
+    let lines: Vec<_> = LINES.0.lock().unwrap().drain(..).collect();
+    let mut ends = lines
+        .iter()
+        .filter(|l| l.starts_with("latency_ab_summary "));
+    let end = ends.next().unwrap();
+    assert!(ends.next().is_none());
+    assert!(
+        end.contains("ab_group=A host_ack=0 stamped=true responses=1 "),
+        "{end}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("response_frame_us="))
+            .count(),
+        1
+    );
+    for line in lines {
+        eprintln!("{line}");
+    }
 }

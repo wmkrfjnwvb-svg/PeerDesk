@@ -204,6 +204,17 @@ pub fn open_screen(opts: CaptureOptions) -> Result<Box<dyn ScreenSource>, Platfo
     Ok(Box::new(ScreenCapture::open(opts)?))
 }
 
+/// 按本次连接协商的模式采集屏幕。macOS 上控制采集调度和刷新余量，其他平台沿用原采集路径。
+pub fn open_screen_with_latency(
+    opts: CaptureOptions,
+    low_latency: bool,
+) -> Result<Box<dyn ScreenSource>, PlatformError> {
+    Ok(Box::new(ScreenCapture::open_session(
+        opts,
+        Some(low_latency),
+    )?))
+}
+
 /// 打开键鼠注入，绝对坐标对应主显示器（序号 0）。
 pub fn open_input() -> Result<Box<dyn InputSink>, PlatformError> {
     open_input_on(0)
@@ -212,6 +223,22 @@ pub fn open_input() -> Result<Box<dyn InputSink>, PlatformError> {
 /// 打开键鼠注入，绝对坐标对应第 `display` 个显示器（应当与采集的显示器一致）。
 pub fn open_input_on(display: usize) -> Result<Box<dyn InputSink>, PlatformError> {
     sys::open_input(display)
+}
+
+/// 与 [`open_screen_with_latency`] 使用相同的连接选项。macOS 可在首个事件前预建输入源。
+pub fn open_input_on_with_latency(
+    display: usize,
+    low_latency: bool,
+) -> Result<Box<dyn InputSink>, PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        sys::open_input_with_latency(display, low_latency)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = low_latency;
+        open_input_on(display)
+    }
 }
 
 /// 列出所有显示器：主显示器排第一，其余按位置从左到右。列不出来时为空。

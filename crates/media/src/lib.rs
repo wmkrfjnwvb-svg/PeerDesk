@@ -30,6 +30,8 @@ mod d3d11dec;
 #[cfg(windows)]
 mod d3d_readback;
 pub mod dec_surface;
+mod direct_status;
+pub use direct_status::{DirectState, DirectStatus};
 #[cfg(any(windows, target_os = "linux"))]
 pub mod dxva_h264;
 pub mod fake;
@@ -457,14 +459,43 @@ impl HardwareDecoder for d3d11dec::D3d11Decoder {
 /// D3D11 解码器打不开（原因里写明）。
 #[cfg(windows)]
 pub fn open_d3d11_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String> {
+    let status = DirectStatus::default();
+    status.request(None);
+    d3d11_chain(status)
+}
+
+#[cfg(windows)]
+fn d3d11_chain(status: DirectStatus) -> Result<Box<dyn HardwareDecoder>, String> {
     let first = d3d11dec::D3d11Decoder::open()?;
+    #[cfg(feature = "soft")]
+    let first = first.with_direct(status.clone());
     Ok(Box::new(hw_chain::HardwareChain::new(
         Box::new(first),
-        Box::new(|| mf::MfDecoder::open().map(|m| -> Box<dyn HardwareDecoder> { Box::new(m) })),
+        Box::new(move || {
+            status.fallback("D3D11 硬件解码故障，切换备用解码器");
+            mf::MfDecoder::open().map(|m| -> Box<dyn HardwareDecoder> { Box::new(m) })
+        }),
     )))
 }
 
-/// 本系统的硬件解码器（目前只有 macOS）。`PEERDESK_HW=0` 关掉。
+#[cfg(windows)]
+fn windows_decoder(status: DirectStatus) -> Result<Box<dyn HardwareDecoder>, String> {
+    // D3D11 → Media Foundation → OpenH264（最后一级由 AutoH264Decoder 接手）。
+    if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref()) {
+        match d3d11_chain(status.clone()) {
+            Ok(d) => return Ok(d),
+            Err(why) => {
+                status.fallback(&why);
+                log::warn!("D3D11 硬件解码打不开，改用系统解码器（Media Foundation）：{why}");
+            }
+        }
+    } else {
+        status.fallback("已用 PEERDESK_D3D11_DECODE=0 关掉 D3D11 硬解");
+    }
+    Ok(Box::new(mf::MfDecoder::open()?))
+}
+
+/// 本系统的硬件解码器。`PEERDESK_HW=0` 关掉。
 ///
 /// # Errors
 /// 被关掉，或者这个系统还没接硬件解码。
@@ -478,18 +509,9 @@ pub fn open_system_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String
     }
     #[cfg(windows)]
     {
-        // 我们自己的 D3D11 解码器，默认打开（`PEERDESK_D3D11_DECODE=0` 关掉），预览版让 NVIDIA、AMD 机器实测。
-        // 降级链：D3D11 → 系统解码器（Media Foundation）→ OpenH264（由 `AutoH264Decoder` 接），每一级失败都写原因。
-        if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref())
-        {
-            match open_d3d11_hardware_decoder() {
-                Ok(d) => return Ok(d),
-                Err(why) => {
-                    log::warn!("D3D11 硬件解码打不开，改用系统解码器（Media Foundation）：{why}");
-                }
-            }
-        }
-        Ok(Box::new(mf::MfDecoder::open()?))
+        let status = DirectStatus::default();
+        status.request(None);
+        windows_decoder(status)
     }
     #[cfg(target_os = "linux")]
     {
@@ -534,11 +556,36 @@ impl AutoH264Decoder {
     /// # Errors
     /// 软件解码器创建失败。
     pub fn for_display() -> Result<Self, Error> {
-        #[cfg(target_os = "macos")]
-        if !hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
-            return Self::with_hardware(Some(Box::new(vt::VtDecoder::for_display())));
+        Self::for_display_with_direct(None, DirectStatus::default())
+    }
+
+    /// 为本次连接选择 Windows 直显。None 沿用环境默认值，显式开关仅覆盖本次会话。
+    /// 硬解关闭和驱动降级优先于直显请求。其他平台保持原来的显示路径。
+    ///
+    /// # Errors
+    /// 软件解码器创建失败。
+    pub fn for_display_with_direct(
+        direct: Option<bool>,
+        status: DirectStatus,
+    ) -> Result<Self, Error> {
+        #[cfg(windows)]
+        {
+            status.request(direct);
+            if hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
+                status.fallback("已用 PEERDESK_HW=0 关掉硬件解码");
+                return Self::with_hardware(None);
+            }
+            Self::with_hardware(windows_decoder(status).ok())
         }
-        Self::new()
+        #[cfg(not(windows))]
+        {
+            let _ = (direct, status);
+            #[cfg(target_os = "macos")]
+            if !hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
+                return Self::with_hardware(Some(Box::new(vt::VtDecoder::for_display())));
+            }
+            Self::new()
+        }
     }
 
     /// 指定硬件解码器（测试用假的）。
@@ -1399,10 +1446,12 @@ impl H264Encoder {
     /// 仅供实时会话的独立编码线程启用。离线仿真、硬件自检沿用原路径。
     pub fn live_capture_pressure(
         &mut self,
+        trial: Option<bool>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Option<CapturePressure> {
         if cfg!(target_os = "macos")
-            && std::env::var("PEERDESK_VT_CALLBACK").is_ok_and(|s| s == "1")
+            && trial
+                .unwrap_or_else(|| std::env::var("PEERDESK_VT_CALLBACK").is_ok_and(|s| s == "1"))
         {
             Some(
                 self.pressure

@@ -557,13 +557,26 @@ pub struct ScreenCapture {
 impl ScreenCapture {
     /// 开始采集，等到第一帧画面到手才返回（最多 [`FIRST_FRAME_TIMEOUT`]）。
     pub fn open(opts: CaptureOptions) -> Result<Self, PlatformError> {
+        Self::open_session(opts, None)
+    }
+
+    pub(crate) fn open_session(
+        opts: CaptureOptions,
+        low_latency: Option<bool>,
+    ) -> Result<Self, PlatformError> {
         opts.validate()?;
-        Self::start_with_timer(
-            opts.max_fps,
-            Box::new(move || crate::sys::open_grabber(&opts)),
-            FIRST_FRAME_TIMEOUT,
-            FineTimer::hold(),
-        )
+        #[cfg(target_os = "macos")]
+        let opener: Opener = {
+            // 只在建立会话时选一次。采集线程重试、切换尺寸时不重新读取其他连接的选项。
+            let settings = low_latency.map_or_else(sck::Settings::from_env, sck::Settings::session);
+            Box::new(move || crate::sys::open_grabber(&opts, settings))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let opener: Opener = {
+            let _ = low_latency;
+            Box::new(move || crate::sys::open_grabber(&opts))
+        };
+        Self::start_with_timer(opts.max_fps, opener, FIRST_FRAME_TIMEOUT, FineTimer::hold())
     }
 
     /// 不调定时器精度的 [`Self::start_with_timer`]（测试用假读取器，不碰系统设置）。

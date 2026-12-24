@@ -60,6 +60,9 @@ pub trait ScreenSink: Send {
     /// 认证后由被控端声明的限制。每条新连接单独通知，独立于本地暂停输入。
     fn host_view_only(&mut self, _restricted: bool) {}
 
+    /// 只通知选了 A/B 的桌面会话。短会话号与录制文件使用同一前缀。
+    fn latency_trial(&mut self, _id: u32, _host_accepted: bool) {}
+
     /// 默认直接呈现。需要等待的窗口只缓存最新候选，不阻塞解码和反馈。
     fn startup_probe(&self) -> Option<StartupProbe> {
         None
@@ -263,6 +266,8 @@ struct StatsWindow {
     duplicates: u64,
     stale: u64,
 }
+
+mod trial;
 
 /// 按键或点击之后这么久还没有新画面，就不算这一次（多半是操作没有改变画面）。
 const REACTION_LIMIT_US: u64 = peerdesk_core::reaction::REACTION_LIMIT_US;
@@ -573,6 +578,21 @@ pub async fn run(
         handshake(&link, &mut session, &mut tracer).await?;
     let view_only = session.peer_purpose() == Purpose::VIEW_ONLY;
     sink.host_view_only(view_only);
+    let trial = opts.session.caps.hello_latency_trial().map(|enabled| {
+        let sid = link
+            .session_id()
+            .map_or(0, |[a, b, c, d, ..]| u32::from_be_bytes([a, b, c, d]));
+        let accepted = caps.has(Caps::LATENCY_TRIAL);
+        sink.latency_trial(sid, accepted);
+        crate::note!(
+            info,
+            "latency_ab v=1 role=controller id={sid:08x} group={} host_ack={} host_os={:?}",
+            if enabled { "B" } else { "A" },
+            u8::from(accepted),
+            caps.os()
+        );
+        trial::Summary::new(sid, enabled, accepted)
+    });
     if view_only && upload.is_some() {
         return Err(NetError::Protocol("被控端仅允许观看画面"));
     }
@@ -705,7 +725,6 @@ pub async fn run(
     // 每秒一行统计：收到几帧、码率、两帧之间最长隔了多久（卡顿）、作废和纠错。
     let mut stats_tick = tokio::time::interval(STATS_EVERY);
     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut window = StatsWindow::default();
     let mut receive_work = crate::diag::WorkTime::default();
     let mut single_ready = crate::diag::WorkTime::default();
     let mut large_ready = crate::diag::WorkTime::default();
@@ -714,12 +733,13 @@ pub async fn run(
     let mut waiting_input: Option<peerdesk_core::time::Time> = None;
     // 操作到画面的新算法（见 peerdesk_core::reaction）：对方随帧发“包含到第几个输入”时才有
     let stamped = caps.has(Caps::INPUT_STAMP);
-    let mut tracker = ReactionTracker::new();
     let mut last_shown = link.now();
     let session_start = link.now();
     let mut first_overlay = None;
     let mut first_frame: Option<u64> = None;
-    let mut max_gap_us = 0u64;
+    let mut counters = trial::Session::new(trial, stamped, &link);
+    let tracker = &mut counters.tracker;
+    let window = &mut counters.window;
     // 会话记录：握手完成、循环开始时打开（见 crate::view_record）。`failed` 是本端自己出的错，
     // `silent` 是对端太久没有任何数据（还没等到连接层报断开），一起决定结束原因。
     let mut journal = opts.record.as_ref().and_then(|setup| {
@@ -785,7 +805,7 @@ pub async fn run(
                     window.frames = window.frames.saturating_add(1);
                     window.max_gap_us = window.max_gap_us.max(now.since(last_shown));
                     if first_frame.is_some() {
-                        max_gap_us = max_gap_us.max(now.since(last_shown));
+                        counters.max_gap_us = counters.max_gap_us.max(now.since(last_shown));
                     } else {
                         first_frame = Some(now.since(session_start));
                     }
@@ -1005,6 +1025,10 @@ pub async fn run(
                 let stats = media.stats();
                 window.reaction.add_unanswered(tracker.expire(now));
                 // 对方随帧发输入序号时用新算法；老版本的对方只能用旧算法，日志里写明
+                if let Some(ab) = &mut counters.summary {
+                    ab.add(window);
+                }
+                let ab_label = counters.summary.as_ref().map_or("",|ab|ab.label.as_str());
                 let (reactions, reaction_label) = if stamped {
                     (window.reaction.totals(), "操作到画面")
                 } else {
@@ -1012,7 +1036,7 @@ pub async fn run(
                 };
                 let (middle,worst)=reaction_summary(reactions);
                 crate::note!(info, target: "peerdesk::stats",
-                    "接收 帧 {} 画面 {} kbps 最长间隔 {} ms 作废 {} 纠错恢复 {} 坏帧 {} RTT {} ms 输入未确认 {} {} {} 次 中位 {} ms 最大 {} ms office_rx rgb={} repair={} early_jobs={} stamped={} responses={} response_p95_us={} input_gap_gt200={} decode_overflows={} overlays={} first_overlay_us={}",
+                    "接收 帧 {} 画面 {} kbps 最长间隔 {} ms 作废 {} 纠错恢复 {} 坏帧 {} RTT {} ms 输入未确认 {} {} {} 次 中位 {} ms 最大 {} ms office_rx rgb={} repair={} early_jobs={} stamped={} responses={} response_p95_us={} input_gap_gt200={} decode_overflows={} overlays={} first_overlay_us={}{ab_label}",
                     window.frames,
                     stats.video_bytes.saturating_sub(window.bytes) * 8 / 1000,
                     gap / 1000,
@@ -1029,14 +1053,14 @@ pub async fn run(
                 );
                 // 新算法的分段，和旧算法的数放在一起对照
                 if let Some(line) = window.reaction.line().filter(|_| stamped) {
-                    crate::note!(info, target: "peerdesk::stats", "{line}");
+                    crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
                 }
                 // 接收端各步骤（见 crate::diag）：收齐一帧用了多久、请求了多少重传、解码和显示各花多少
                 let assembled = stats.assembled.saturating_sub(window.assembled);
                 crate::note!(info, target: "peerdesk::stats",
                     "接收端 收齐 {} 帧，收齐用时 平均 {} ms、最长 {} ms；发出重传请求 {} 片；重复分片 {}，过期分片 {}；\
                      等关键帧跳过 {} 帧；解码 {} ms（{} 次）；交给界面显示 {} ms；\
-                     解码排队 {} ms、交回等待 {} ms（平均/最长），队列溢出 {} 次",
+                     解码排队 {} ms、交回等待 {} ms（平均/最长），队列溢出 {} 次{ab_label}",
                     assembled,
                     crate::diag::tenth_ms(stats.assembly_us_sum.saturating_sub(window.assembly_us).checked_div(u64::from(assembled)).unwrap_or(0)),
                     crate::diag::tenth_ms(media.take_assembly_max()),
@@ -1056,13 +1080,13 @@ pub async fn run(
                 let large = std::mem::take(&mut large_ready);
                 let report = std::mem::take(&mut report_work);
                 crate::note!(info, target: "peerdesk::stats",
-                    "接收同步耗时 次数/均值ns/最大ns receive_datagram={} feedback_poll={} quic_rtt_us={} receive_single_ready={} receive_large_ready={}",
+                    "接收同步耗时 次数/均值ns/最大ns receive_datagram={} feedback_poll={} quic_rtt_us={} receive_single_ready={} receive_large_ready={}{ab_label}",
                     rx, report, link.rtt().as_micros(), single, large);
                 let quic = link.quic_stats();
-                crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
+                crate::note!(info, target: "peerdesk::stats", "{}{ab_label}", crate::diag::quic_line(&last_quic, &quic));
                 last_quic = quic;
                 if let Some(host) = host_stats.as_ref().filter(|_| std::mem::take(&mut host_fresh)) {
-                    crate::note!(info, target: "peerdesk::stats", "{}", host.line());
+                    crate::note!(info, target: "peerdesk::stats", "{}{ab_label}", host.line());
                 }
                 if let Some(hook) = &opts.on_quality {
                     let fb = media.last_feedback().unwrap_or_default();
@@ -1089,7 +1113,7 @@ pub async fn run(
                 if let Some(j) = journal.as_mut() {
                     j.second(now, quic, input_sent, reactions);
                 }
-                window = StatsWindow {
+                *window = StatsWindow {
                     office_early:stats.office_early,
                     bytes: stats.video_bytes,
                     expired: reassembly.expired,
@@ -1255,7 +1279,7 @@ pub async fn run(
         end,
         trace: tracer.dump(),
         first_frame: first_frame.map(Duration::from_micros),
-        max_gap: Duration::from_micros(max_gap_us),
+        max_gap: Duration::from_micros(counters.max_gap_us),
     })
 }
 

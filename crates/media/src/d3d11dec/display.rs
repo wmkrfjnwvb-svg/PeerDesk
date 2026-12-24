@@ -1,7 +1,6 @@
 //! 只把独立的 NV12 快照交给显示线程。解码器的 Rc<Slot>、参考帧和纹理数组绝不跨线程。
 //! 同一立即上下文保证先拷贝再复用解码槽，先提交采样再复用快照。所有外部 Arc 释放后才能重写。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,12 +20,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
 
 use crate::d3d_readback::StagingReader;
 use crate::dec_surface::ReadbackMode;
+use crate::{DirectState, DirectStatus};
 
 const MAX_SNAPSHOTS: usize = 3;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Pool {
-    disabled: Arc<AtomicBool>,
+    status: DirectStatus,
     slots: Vec<Arc<Snapshot>>,
 }
 
@@ -38,16 +38,17 @@ pub(crate) struct Snapshot {
     shown: (u16, u16),
     pub(crate) views: [Option<ID3D11ShaderResourceView>; 2],
     pub(crate) started: Instant,
-    disabled: Arc<AtomicBool>,
-}
-
-fn disable(flag: &AtomicBool, why: &str) {
-    if !flag.swap(true, Ordering::AcqRel) {
-        log::warn!("D3D11 直显停用，未交付的画面改为读回：{why}");
-    }
+    status: DirectStatus,
 }
 
 impl Pool {
+    pub(crate) fn new(status: DirectStatus) -> Self {
+        Self {
+            status,
+            slots: Vec::new(),
+        }
+    }
+
     pub(crate) fn snapshot(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -56,7 +57,7 @@ impl Pool {
         size: (u16, u16),
         started: Instant,
     ) -> Option<Arc<Snapshot>> {
-        if self.disabled.load(Ordering::Acquire) {
+        if self.status.state() == DirectState::Fallback {
             return None;
         }
         if usize::from(size.0) > shown.0
@@ -65,13 +66,13 @@ impl Pool {
             || size.1 == 0
             || (size.0 | size.1) & 1 != 0
         {
-            disable(&self.disabled, "帧头与解码输出尺寸不符");
+            self.status.fallback("帧头与解码输出尺寸不符");
             return None;
         }
         match self.copy(texture, slice, size, started) {
             Ok(image) => Some(image),
             Err(why) => {
-                disable(&self.disabled, &why);
+                self.status.fallback(&why);
                 None
             }
         }
@@ -104,14 +105,14 @@ impl Pool {
         let image = if let Some(i) = slot {
             let entry = self.slots.get_mut(i).ok_or("无法复用快照")?;
             if entry.device != device || entry.coded != coded {
-                *entry = Arc::new(Snapshot::new(device, desc, started, self.disabled.clone())?);
+                *entry = Arc::new(Snapshot::new(device, desc, started, self.status.clone())?);
             }
             entry
         } else {
             if self.slots.len() >= MAX_SNAPSHOTS {
                 return Err("三张快照仍在使用，不再排队".into());
             }
-            let image = Snapshot::new(device, desc, started, self.disabled.clone())?;
+            let image = Snapshot::new(device, desc, started, self.status.clone())?;
             self.slots.push(Arc::new(image));
             self.slots.last_mut().ok_or("无法取得快照")?
         };
@@ -129,7 +130,7 @@ impl Snapshot {
         device: ID3D11Device,
         mut desc: D3D11_TEXTURE2D_DESC,
         started: Instant,
-        disabled: Arc<AtomicBool>,
+        status: DirectStatus,
     ) -> Result<Self, String> {
         // SAFETY: 在解码线程打开保护，只有确认成功才允许别的线程访问立即上下文。
         unsafe {
@@ -183,16 +184,20 @@ impl Snapshot {
             shown: (0, 0),
             views,
             started,
-            disabled,
+            status,
         })
     }
 
+    pub(crate) fn activate(&self) {
+        self.status.activate();
+    }
+
     pub(crate) fn disable(&self, why: &str) {
-        disable(&self.disabled, why);
+        self.status.fallback(why);
     }
 
     pub(crate) fn disabled(&self) -> bool {
-        self.disabled.load(Ordering::Acquire)
+        self.status.state() == DirectState::Fallback
     }
 }
 
@@ -275,7 +280,9 @@ mod tests {
         // SAFETY: 两个切片均按 32 字节一行，16 行亮度、8 行色度，创建期间持续有效。
         unsafe { device.CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut texture)) }.unwrap();
         let texture = texture.unwrap();
-        let mut pool = Pool::default();
+        let status = DirectStatus::default();
+        status.request(Some(true));
+        let mut pool = Pool::new(status.clone());
         let capture =
             |pool: &mut Pool| pool.snapshot(&texture, 1, (32, 16), (26, 10), Instant::now());
         let reference = StagingReader::new(ReadbackMode::Staging)
@@ -302,6 +309,7 @@ mod tests {
         assert_eq!(pool.slots.len(), MAX_SNAPSHOTS);
         assert!(capture(&mut pool).is_none());
         assert!(original.disabled());
+        assert_eq!(status.state(), DirectState::Fallback);
         drop(pool);
         assert_eq!(original.read_nv12().unwrap(), reference);
     }

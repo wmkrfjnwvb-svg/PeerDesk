@@ -356,6 +356,31 @@ impl Caps {
     /// 其他分支上 27 是音画同步、28 是模式、29 是挪过位置的 `PROBE_TRAIN`、30 是剪贴板按需取。
     pub const PROBE_ID: Caps = Caps(1 << 31);
 
+    /// 桌面低延迟对照。使用预留给模式的第 28 位，只由接入开关的两端显式声明。
+    /// 不放进 ALL，工具、旧版和未接入的实现都不自动请求或确认。
+    pub const LATENCY_TRIAL: Caps = Caps(1 << 28);
+
+    /// 仅控制端 Hello 使用第 25、26 位作互斥的 A/B 选择。这两位在 Accept
+    /// 仍然只表示被控端系统。保留第 24 位的探测能力，不改变既有报文长度。
+    #[must_use]
+    pub const fn with_latency_trial(self, enabled: bool) -> Caps {
+        let selector = if enabled { 1 << 26 } else { 1 << 25 };
+        Caps((self.0 & !(3 << 25)) | Self::LATENCY_TRIAL.0 | selector)
+    }
+
+    /// 只解析控制端 Hello。缺少支持位或选择不唯一时沿用原来的默认策略。
+    #[must_use]
+    pub const fn hello_latency_trial(self) -> Option<bool> {
+        if self.0 & Self::LATENCY_TRIAL.0 == 0 {
+            return None;
+        }
+        match (self.0 >> 25) & 3 {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
     // 第 24–26 位不是能力，是被控端在 Accept 里告诉控制端自己的系统（见 [`PeerOs`]），
     // 控制端据此把快捷键里的 Ctrl 换成 Cmd 等。老版本只看能力位，会忽略这几位。
     const OS_SHIFT: u32 = 24;
@@ -1287,5 +1312,30 @@ mod tests {
         let bytes = w.into_vec();
         assert_eq!(bytes.len(), VIDEO_HEADER_LEN);
         assert_eq!(VideoHeader::decode(&mut Reader::new(&bytes)).unwrap(), vh);
+    }
+}
+
+#[cfg(test)]
+mod latency_trial_tests {
+    use super::*;
+
+    #[test]
+    fn mode_is_explicit_and_does_not_consume_os_or_probe_bits() {
+        let base = Caps::ALL;
+        assert_eq!(base.hello_latency_trial(), None);
+        assert_eq!(base.with(Caps::LATENCY_TRIAL).hello_latency_trial(), None);
+        for enabled in [true, false] {
+            let hello = base.with_latency_trial(enabled);
+            assert_eq!(hello.hello_latency_trial(), Some(enabled));
+            assert_eq!(hello.common(base), base);
+            assert_eq!(hello.has(Caps::PROBE_TRAIN), base.has(Caps::PROBE_TRAIN));
+            assert!(!hello.common(base).has(Caps::LATENCY_TRIAL));
+            let selected = hello.common(base.with(Caps::LATENCY_TRIAL));
+            for os in [PeerOs::Mac, PeerOs::Windows, PeerOs::Linux] {
+                let ack = selected.with_os(os);
+                assert_eq!(ack.os(), os);
+                assert!(ack.has(Caps::LATENCY_TRIAL));
+            }
+        }
     }
 }

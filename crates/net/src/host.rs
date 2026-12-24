@@ -692,6 +692,7 @@ pub struct Accepted {
     ctrl_rx: mpsc::Receiver<Control>,
     suite: Suite,
     caps: Caps,
+    trial: Option<bool>,
     purpose: Purpose,
     tracer: Tracer,
     trace: TraceId,
@@ -733,8 +734,35 @@ impl Accepted {
 /// （见 `gui/host_slots.rs`）。`link` 可以是共享的：被控端留一份，好在被替换时关掉它。
 pub async fn admit<T, F>(
     link: impl Into<Arc<Link>>,
-    mut opts: HostOptions,
+    opts: HostOptions,
     open: impl FnOnce(Purpose) -> F,
+) -> Result<Admission<T>, NetError>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    admit_inner(link, opts, false, |purpose, _| open(purpose)).await
+}
+
+/// 桌面被控端按连接选择采集、输入和编码策略。旧控制端没有试验选择。
+///
+/// # Errors
+/// 握手和本地资源错误同 [`admit`]。
+pub async fn admit_with_latency<T, F>(
+    link: impl Into<Arc<Link>>,
+    opts: HostOptions,
+    open: impl FnOnce(Purpose, Option<bool>) -> F,
+) -> Result<Admission<T>, NetError>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    admit_inner(link, opts, true, open).await
+}
+
+async fn admit_inner<T, F>(
+    link: impl Into<Arc<Link>>,
+    mut opts: HostOptions,
+    allow_trial: bool,
+    open: impl FnOnce(Purpose, Option<bool>) -> F,
 ) -> Result<Admission<T>, NetError>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -770,6 +798,10 @@ where
         config.auth = Auth::Open;
     }
     let needs_password = !matches!(config.auth, Auth::Open);
+    let mut trial = None;
+    if allow_trial {
+        config.caps = config.caps.with(Caps::LATENCY_TRIAL);
+    }
     let mut session = Session::host(config, trace);
     session.set_name(&opts.name);
 
@@ -802,7 +834,15 @@ where
             .await
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
-        if let (Control::Hello { purpose, .. }, Some(open)) = (&mut msg, open.take()) {
+        if let (
+            Control::Hello {
+                purpose,
+                caps: hello,
+                ..
+            },
+            Some(open),
+        ) = (&mut msg, open.take())
+        {
             // VIEW_ONLY 是被控端的决定，不能由 Hello 指定。拒绝混合用途和独立工具连接，
             // 不让它们占用现有会话的位置，也不打开输入或文件资源。
             if *purpose == Purpose::VIEW_ONLY || (opts.view_only && *purpose != Purpose::PICTURE) {
@@ -813,7 +853,10 @@ where
             if opts.view_only {
                 *purpose = Purpose::VIEW_ONLY;
             }
-            match open(*purpose).await {
+            if purpose.picture() && allow_trial {
+                trial = hello.hello_latency_trial();
+            }
+            match open(*purpose, trial).await {
                 Ok(ready) => opened = Some(ready),
                 Err(why) => {
                     crate::note!(warn, "被控：拒绝 {}：{why}", link.remote_addr());
@@ -881,6 +924,7 @@ where
             ctrl_rx,
             suite,
             caps,
+            trial,
             purpose,
             tracer,
             trace,
@@ -927,6 +971,7 @@ impl Accepted {
             mut tracer,
             trace,
             purpose: _,
+            trial,
         } = self;
         let mut source = PictureSource::new(source);
         // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
@@ -970,12 +1015,20 @@ impl Accepted {
             let mut h264 =
                 H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy);
             let wake = Arc::clone(&frame_wake);
-            pressure = h264.live_capture_pressure(move || wake.notify_one());
+            pressure = h264.live_capture_pressure(trial, move || wake.notify_one());
             Box::new(h264)
         } else {
             Box::new(TileEncoder::new())
         };
         let codec = encoder.codec();
+        let ab_label = trial.map_or_else(String::new, |enabled| {
+            let sid = link
+                .session_id()
+                .map_or(0, |[a, b, c, d, ..]| u32::from_be_bytes([a, b, c, d]));
+            crate::note!(info, "latency_ab v=1 role=host id={sid:08x} group={} codec={codec:?} mac_capture={} vt_requested={}",
+                if enabled { "B" } else { "A" }, u8::from(enabled && cfg!(target_os="macos")),u8::from(pressure.is_some()));
+            format!(" ab_id={sid:08x} ab_group={}",if enabled { "B" } else { "A" })
+        });
         let backend = Arc::new(Mutex::new(String::new()));
         let (office, probes) = crate::office_session::sender(caps, link.now());
         let (jobs, encoded_rx) =
@@ -1355,7 +1408,7 @@ impl Accepted {
                     let mut work = std::mem::take(&mut send_work);
                     send_work.office=std::mem::take(&mut work.office);
                     crate::note!(info, target: "peerdesk::stats",
-                        "发送同步耗时 次数/均值ns/最大ns feedback={} cc_tick={} finish_frame={} dispatch={} submit_batch={} office_tx rgb={} repair={} probes={} strips={} edits={} drags={} refine_frames={} protection={} resyncs={}",
+                        "发送同步耗时 次数/均值ns/最大ns feedback={} cc_tick={} finish_frame={} dispatch={} submit_batch={} office_tx rgb={} repair={} probes={} strips={} edits={} drags={} refine_frames={} protection={} resyncs={}{ab_label}",
                         work.feedback, work.tick, work.packetize, work.dispatch, work.submit,
                         caps.has(Caps::OFFICE_RGB),caps.has(Caps::OFFICE_REPAIR),work.probes,work.strips,work.edits,work.drags,work.refinements,
                         media.stats().office_protection.saturating_sub(last_stats.office_protection),work.resyncs);
@@ -1367,7 +1420,7 @@ impl Accepted {
                     };
                     window = (0, 0, 0);
                     crate::note!(info, target: "peerdesk::stats",
-                        "发送 帧 {} 关键帧 {} 画面 {} kbps 线上 {} kbps 目标 {} kbps 帧率上限 {} 编码 {} ms（其中准备画面 {} ms） 在途 {} KB 丢失 {} 重传 {} RTT {} ms 估计器 {} 纠错 {}‰ 画像 {}",
+                        "发送 帧 {} 关键帧 {} 画面 {} kbps 线上 {} kbps 目标 {} kbps 帧率上限 {} 编码 {} ms（其中准备画面 {} ms） 在途 {} KB 丢失 {} 重传 {} RTT {} ms 估计器 {} 纠错 {}‰ 画像 {}{ab_label}",
                         now.frames.saturating_sub(last_stats.frames),
                         now.keyframes.saturating_sub(last_stats.keyframes),
                         now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000,
@@ -1386,20 +1439,20 @@ impl Accepted {
                     );
                     // 各模块这一秒的细节（见 crate::diag）：采集、编码、发送端、码率估计、QUIC，加上各模块的决定
                     if let Some(line) = source.inner.stats_line() {
-                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                        crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
                     }
                     if let Some(line) = encode_window.take_line() {
-                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                        crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
                     }
                     if let Some(line) = change_wait.take_line() {
-                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                        crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
                     }
                     if let Some(line) = stamper.take_line() {
-                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                        crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
                     }
                     crate::note!(info, target: "peerdesk::stats",
                         "发送端 每帧预算 {} KB，在途 {} KB，排队待发 {} KB；收到重传请求 {} 片，重传 {} 片，\
-                         没重传（刚重传过、可能还在路上）{} 片，没重传（这轮额度用完）{} 片；判定丢帧 {}",
+                         没重传（刚重传过、可能还在路上）{} 片，没重传（这轮额度用完）{} 片；判定丢帧 {}{ab_label}",
                         last_budget / 1024,
                         media.in_flight() / 1024,
                         pacer.queued_bytes() / 1024,
@@ -1410,10 +1463,10 @@ impl Accepted {
                         now.lost.saturating_sub(last_stats.lost),
                     );
                     if let Some(line) = media.controller_line() {
-                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                        crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
                     } else if let Some(o) = media.last_observation() {
                         crate::note!(info, target: "peerdesk::stats",
-                            "码率估计 最近反馈：排队 {} ms，延迟趋势 {} ms，丢包 {}‰，送达 {} kbps，包串测速 {} kbps",
+                            "码率估计 最近反馈：排队 {} ms，延迟趋势 {} ms，丢包 {}‰，送达 {} kbps，包串测速 {} kbps{ab_label}",
                             o.feedback.queue_delay_us / 1000,
                             crate::diag::signed_tenths(o.ext.trend_tenth_ms),
                             o.feedback.loss_permille,
@@ -1422,7 +1475,7 @@ impl Accepted {
                         );
                     }
                     let quic = link.quic_stats();
-                    crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
+                    crate::note!(info, target: "peerdesk::stats", "{}{ab_label}", crate::diag::quic_line(&last_quic, &quic));
                     last_quic = quic;
                     if let Some(j) = journal.as_mut() {
                         j.second(link.now(), now, quic, input_events.saturating_add(input_denied));
@@ -1432,7 +1485,7 @@ impl Accepted {
                         j.decisions(&events);
                     }
                     for (_, event) in events {
-                        crate::note!(info, target: "peerdesk::stats", "决定 {event}");
+                        crate::note!(info, target: "peerdesk::stats", "决定 {event}{ab_label}");
                     }
                     if let (Some(hook), Some(scale)) = (&opts.on_picture, picture_scale) {
                         (hook.0)(scale,
@@ -1602,7 +1655,7 @@ impl Accepted {
         let last_decode = media.last_decode(link.now());
         buffer.flush(link.now(), true);
         if let Some(line) = change_wait.take_line() {
-            crate::note!(info, target: "peerdesk::stats", "{line}");
+            crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
         }
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
         let end = if link.peer_quit() {
@@ -1815,6 +1868,7 @@ impl Accepted {
             mut tracer,
             purpose,
             trace: _,
+            trial: _,
         } = self;
         crate::note!(
             info,

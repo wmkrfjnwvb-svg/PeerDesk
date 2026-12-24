@@ -145,6 +145,25 @@ pub(super) fn gunzip(data: &[u8]) -> String {
 }
 
 #[test]
+fn latency_trial_survives_export_with_identifiers_redacted() {
+    let dir = temp("ab");
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let tag = "ab_id=0a1234bc ab_group=B host_ack=1";
+    let detail = format!("response_frame_us=2/75000,3/210000 omitted=0 {tag}");
+    let end = format!("latency_ab_summary v=1 {tag} stamped=true responses=2 p50_ceil_ms=75 p95_ceil_ms=210 le75=1 gt200=1 unanswered=0");
+    let mut text = log_line(T0, "203.0.113.9:51234");
+    text.push_str(&log_line(T0 + 119, &detail));
+    text.push_str(&log_line(T0 + 120, &end));
+    std::fs::write(logs.join(crate::logfile::FILE), text).unwrap();
+    let prepared = prepare(&dir, Role::Controller, &window()).unwrap();
+    let log = gunzip(&prepared.upload.parts[0].data);
+    assert!(log.contains(&detail) && log.contains(&end));
+    assert!(!log.contains("203.0.113.9"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn prepare_redacts_compresses_and_attaches_records() {
     let dir = temp("prepare");
     write_logs(&dir);

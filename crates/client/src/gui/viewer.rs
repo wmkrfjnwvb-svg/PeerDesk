@@ -1981,7 +1981,31 @@ impl Viewer {
                 detail => format!("{route} · {detail}"),
             };
             let fps = u32::try_from(self.fps.fps(now)).unwrap_or(u32::MAX);
-            let rows = detail_rows(self.quality.as_ref(), &self.net, fps, s);
+            let mut rows = detail_rows(self.quality.as_ref(), &self.net, fps, s);
+            if let (Some(rows), Some((enabled, ack, state))) =
+                (&mut rows, self.handle.trial_status())
+            {
+                use peerdesk_media::DirectState;
+                let value = if enabled {
+                    let display = match state {
+                        DirectState::Trying => Some(s.trial_trying),
+                        DirectState::Active => Some(s.trial_active),
+                        DirectState::Fallback => Some(s.trial_fallback),
+                        DirectState::Off | DirectState::Unsupported => None,
+                    };
+                    let host = if ack {
+                        s.trial_host
+                    } else {
+                        s.trial_unconfirmed
+                    };
+                    display.map_or_else(|| format!("B · {host}"), |d| format!("B · {host} · {d}"))
+                } else if ack {
+                    s.trial_off.to_owned()
+                } else {
+                    format!("{} · {}", s.trial_off, s.trial_unconfirmed)
+                };
+                rows.local.push((s.low_latency_test, value));
+            }
             self.overlay = details::show(ctx, self.id, s, &p, &path, rows.as_ref());
         }
         if let Some(window) = &mut self.paste_window {

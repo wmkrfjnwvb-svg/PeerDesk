@@ -1,6 +1,35 @@
 //! ScreenCaptureKit 使用的时间换算。Linux 上也测试刷新率边界和两种 Mach 时基。
 use std::time::Duration;
 
+/// 每次打开会话时选定，采集线程重开读取器时继续使用自己的副本。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Settings {
+    pub low_latency: bool,
+    exact: bool,
+}
+
+impl Settings {
+    pub(crate) fn session(low_latency: bool) -> Self {
+        Self {
+            low_latency,
+            exact: false,
+        }
+    }
+
+    /// 仅旧入口允许用环境变量做开发对照。显式协商的连接不会读写它们。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_env() -> Self {
+        Self {
+            low_latency: std::env::var_os("PEERDESK_SCK_BASELINE").is_none(),
+            exact: std::env::var_os("PEERDESK_SCK_EXACT_INTERVAL").is_some(),
+        }
+    }
+
+    pub(crate) fn interval(self, fps: i32, hz: f64) -> (i64, i32) {
+        interval(fps, hz, self.exact, !self.low_latency)
+    }
+}
+
 /// 参照 OBS #11896，每隔 n 次刷新取一帧时只让出 0.1 个刷新周期。
 /// 例如 120 Hz 采 60 fps 允许间隔为 1.9 个刷新周期，仍挡住第 1 次刷新。
 /// 刷新率未知、不接近整数倍、低帧率或强制精确间隔时保持原值。
@@ -31,6 +60,23 @@ pub(crate) fn age(display: u64, now: u64, numer: u32, denom: u32) -> Option<Dura
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_open_retains_its_session_settings() {
+        let opener = |low_latency| {
+            let settings = Settings::session(low_latency);
+            move |hz| (settings.low_latency, settings.interval(60, hz))
+        };
+        let fast = opener(true);
+        let normal = opener(false);
+        for _ in 0..3 {
+            assert_eq!(normal(120.0), (false, (1, 60)));
+            assert_eq!(fast(120.0), (true, (19, 1200)));
+            // 关闭新优化仍然保留基准版的同频保护。
+            assert_eq!(normal(60.0), (false, (9, 600)));
+            assert_eq!(fast(0.0), (true, (1, 60)));
+        }
+    }
 
     #[test]
     fn margin_only_for_matched_refresh_or_close_multiples() {

@@ -555,12 +555,10 @@ fn capture_worker_qos() -> &'static str {
     }
 }
 
-/// 同一个被控端进程对照旧的输入初始化、采集优先级与刷新间隔。
-fn sck_baseline() -> bool {
-    std::env::var_os("PEERDESK_SCK_BASELINE").is_some()
-}
-
-pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
+pub(crate) fn open_grabber(
+    opts: &CaptureOptions,
+    settings: sck::Settings,
+) -> Result<Box<dyn Grabber>, PlatformError> {
     require_screen_permission()?;
     let d = display(opts.display)?;
     let target = shareable_display(d.id)?;
@@ -568,9 +566,8 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     let native = native_even(&d);
     let mode = CGDisplayCopyDisplayMode(d.id);
     let hz = CGDisplayMode::refresh_rate(mode.as_deref());
-    let exact = std::env::var_os("PEERDESK_SCK_EXACT_INTERVAL").is_some();
-    let baseline = sck_baseline();
-    let interval = sck::interval(fps, hz, exact, baseline);
+    let baseline = !settings.low_latency;
+    let interval = settings.interval(fps, hz);
     let config = stream_config(native, interval);
     let inbox = Arc::new(Inbox::new());
     let (rx, stop) = (Arc::clone(&inbox), Arc::clone(&inbox));
@@ -629,10 +626,16 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     } else {
         capture_worker_qos()
     };
+    let callback = if baseline {
+        "default"
+    } else {
+        "user_initiated"
+    };
     log::info!(
-        "sck_refresh_hz={hz:.3} sck_fps={fps} sck_interval={}/{} sck_baseline={baseline} sck_worker_qos={worker}",
+        "sck_refresh_hz={hz:.3} sck_fps={fps} sck_interval={}/{} sck_baseline={baseline} sck_worker_qos={worker} sck_callback_qos={callback} sck_low_latency={}",
         interval.0,
-        interval.1
+        interval.1,
+        settings.low_latency
     );
     Ok(Box::new(SckGrabber {
         stream,
@@ -835,13 +838,25 @@ struct MacInput {
 }
 
 pub(crate) fn open_input(index: usize) -> Result<Box<dyn InputSink>, PlatformError> {
+    open_input_with_latency(index, sck::Settings::from_env().low_latency)
+}
+
+pub(crate) fn open_input_with_latency(
+    index: usize,
+    low_latency: bool,
+) -> Result<Box<dyn InputSink>, PlatformError> {
     let display = display(index)?;
     if !input_allowed() {
         return Err(E::Permission(INPUT_PERMISSION_HINT.into()));
     }
+    // 在会话准备阶段初始化，避免首条输入占用网络收包循环。失败仍在注入时重试。
+    let source = if low_latency { Source::new() } else { None };
+    log::info!(
+        "mac_input_low_latency={low_latency} mac_input_prepared={}",
+        source.is_some()
+    );
     Ok(Box::new(MacInput {
-        // 在会话准备阶段初始化，避免首条输入占用网络收包循环。失败仍在注入时重试。
-        source: if sck_baseline() { None } else { Source::new() },
+        source,
         index,
         display,
         refreshed: Instant::now(),

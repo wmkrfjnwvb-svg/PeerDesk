@@ -691,14 +691,23 @@ impl D3d11Decoder {
             )?),
             staging: StagingReader::new(ReadbackMode::Staging),
             #[cfg(feature = "soft")]
-            snapshots: on("PEERDESK_D3D11_DIRECT").then(|| {
-                crate::gl::dx::prepare();
-                display::Pool::default()
-            }),
+            snapshots: None,
             next_timestamp: 0,
             faults: FaultCounter::default(),
             read_time: Duration::ZERO,
         })
+    }
+
+    #[cfg(feature = "soft")]
+    pub(crate) fn with_direct(mut self, status: crate::DirectStatus) -> Self {
+        if matches!(
+            status.state(),
+            crate::DirectState::Trying | crate::DirectState::Active
+        ) {
+            crate::gl::dx::prepare();
+            self.snapshots = Some(display::Pool::new(status));
+        }
+        self
     }
 
     /// 名称（日志、详情面板用）。

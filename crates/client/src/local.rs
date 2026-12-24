@@ -13,6 +13,7 @@ use peerdesk_platform::{CaptureOptions, PlatformError};
 
 use crate::unattended::SasDetector;
 
+type SessionDevices = (Box<dyn ScreenSource>, Box<dyn InputSink>);
 type OpenScreen = fn(CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformError>;
 type OpenInput = fn() -> Result<Box<dyn InputSink>, PlatformError>;
 
@@ -56,6 +57,31 @@ pub fn host_input(tap: Arc<Tap>, view_only: bool) -> Result<Box<dyn InputSink>, 
     } else {
         local_input(tap)
     }
+}
+
+/// 仅真实桌面会话可以选择本连接的采集和键鼠策略。测试仍使用合成源。
+pub(crate) fn session_devices(
+    data_dir: &std::path::Path,
+    tap: Arc<Tap>,
+    view_only: bool,
+    trial: Option<bool>,
+) -> Result<SessionDevices, String> {
+    if let Some(enabled) = trial.filter(|_| !cfg!(test)) {
+        let screen = opened_screen(peerdesk_platform::open_screen_with_latency(
+            CaptureOptions::default(),
+            enabled,
+        ))?;
+        let input = if view_only {
+            host_input(tap, true)?
+        } else {
+            opened_input(
+                tap,
+                peerdesk_platform::open_input_on_with_latency(0, enabled),
+            )?
+        };
+        return Ok((screen, input));
+    }
+    Ok((local_screen_in(data_dir)?, host_input(tap, view_only)?))
 }
 
 /// 仅观看和测试共用的空输入设备。

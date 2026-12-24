@@ -469,6 +469,12 @@ impl Direct {
             bridge.release(gl);
             return Err(why);
         }
+        image.activate();
+        if image.disabled() {
+            // 可能在逐字节校验期间已由解码线程降级，不再记录启用日志。
+            bridge.release(gl);
+            return Err("解码线程已经停用直显".into());
+        }
         self.slow_updates = 0;
         self.bridge = Some(bridge);
         log::info!(

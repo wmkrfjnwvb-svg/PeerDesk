@@ -561,6 +561,12 @@ impl ReactionWindow {
         self.unanswered = self.unanswered.saturating_add(n);
     }
 
+    /// 这一秒等到超时、没有匹配到画面的操作数。
+    #[must_use]
+    pub const fn unanswered(&self) -> u32 {
+        self.unanswered
+    }
+
     /// 新算法这一秒各次的总时间（微秒）。
     #[must_use]
     pub fn totals(&self) -> &[u64] {
