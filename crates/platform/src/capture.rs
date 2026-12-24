@@ -65,6 +65,28 @@ pub(crate) fn ask_until<T>(
     }
 }
 
+/// 仅用于诊断，随同一画面一起替换，不进入网络协议。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Presentation {
+    composed: Instant,
+    acquired: Instant,
+}
+
+#[cfg(any(windows, test))]
+impl Presentation {
+    /// QPC 只计算时长，不把其绝对值当作 Instant。两次单调钟读数夹住取 QPC 的时刻。
+    /// 调度抢占使区间过宽时不记录。用较早端估计，避免将输入前的旧桌面算作响应。
+    pub(crate) fn sample(acquired: Instant, sampled: Instant, age: Duration) -> Option<Self> {
+        if sampled.checked_duration_since(acquired)? > Duration::from_micros(100) {
+            return None;
+        }
+        Some(Self {
+            composed: acquired.checked_sub(age)?,
+            acquired,
+        })
+    }
+}
+
 /// 各系统的画面读取器。只在采集线程上创建和使用，不需要 `Send`。
 pub(crate) trait Grabber {
     /// 等待画面变化，最多 `timeout`。返回 `true` 表示画面（可能）变了，接着会调用 [`Grabber::grab`]。
@@ -92,6 +114,11 @@ pub(crate) trait Grabber {
 
     /// 取走上次以来系统那一层的计数（见 [`SysCounts`]）；系统不告诉我们这些时为 `None`。
     fn take_counts(&mut self) -> Option<SysCounts> {
+        None
+    }
+
+    /// 取走同一次成功读取的系统合成时间。无系统时戳、静态重采均不报告。
+    fn take_presentation(&mut self) -> Option<Presentation> {
         None
     }
 
@@ -354,6 +381,7 @@ impl Shared {
         frame: Frame,
         waiting: Instant,
         ready: Instant,
+        presentation: Option<Presentation>,
         resumed: bool,
     ) -> Option<Screen> {
         let took = ready.elapsed();
@@ -382,6 +410,7 @@ impl Shared {
                 waiting,
                 ready,
                 published: Instant::now(),
+                presentation,
             });
             st.seq = st.seq.saturating_add(1);
             st.stats.frames = st.seq;
@@ -488,7 +517,7 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         match result {
             Ok(Some((frame, started))) => {
                 next = started + g.pacing().read_gap(interval);
-                spare = shared.publish(frame, now, started, failures != 0);
+                spare = shared.publish(frame, now, started, g.take_presentation(), failures != 0);
                 failures = 0;
             }
             Ok(None) => {}

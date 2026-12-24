@@ -822,24 +822,30 @@ impl Viewer {
             let (w, h) = picture.size();
             self.size = [w, h];
             // NV12 交给显卡转颜色；显卡用不了（OpenGL 太老）时才在 CPU 上转（日志写明原因）
-            let cpu = match picture {
+            let image = match picture {
                 Picture::Nv12(_) | Picture::Gpu(_) if self.yuv.failed().is_none() => {
                     self.yuv.set(picture);
                     self.showing_yuv = true;
                     None
                 }
-                Picture::Gpu(ref image) => {
-                    peerdesk_media::gl::Nv12Renderer::disable_direct(image.as_ref());
-                    picture.to_screen().ok()
-                }
-                Picture::Nv12(_)
-                | Picture::Rgb(_)
+                // 条带解码的画面与参考帧共享，只借像素生成纹理，避免复制整屏。
+                Picture::Rgb(screen) => Some(super::session::to_color_image(&screen)),
+                Picture::Gpu(_)
+                | Picture::Nv12(_)
                 | Picture::Described(_)
-                | Picture::Presented { .. } => picture.to_screen().ok(),
+                | Picture::Presented { .. } => {
+                    if let Picture::Gpu(image) = &picture {
+                        peerdesk_media::gl::Nv12Renderer::disable_direct(image.as_ref());
+                    }
+                    picture
+                        .to_screen()
+                        .ok()
+                        .as_ref()
+                        .map(super::session::to_color_image)
+                }
             };
-            if let Some(screen) = cpu {
+            if let Some(image) = image {
                 self.showing_yuv = false;
-                let image = super::session::to_color_image(&screen);
                 let converted = Instant::now();
                 match &mut self.texture {
                     Some(texture) => texture.set(image, TextureOptions::LINEAR),

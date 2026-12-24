@@ -153,7 +153,8 @@ impl Display {
 struct Decoder {
     inner: Box<dyn VideoDecoder>,
     view: Display,
-    output: Option<Screen>,
+    // The display anchor, decoder and GUI all read the same immutable pixels.
+    output: Option<Arc<Screen>>,
 }
 impl VideoDecoder for Decoder {
     fn backend(&self) -> String {
@@ -168,9 +169,10 @@ impl VideoDecoder for Decoder {
         data: &[u8],
     ) -> Result<Option<peerdesk_core::frame::Picture>, Error> {
         if !h.key && data.starts_with(TAG) {
-            return self
-                .decode(h, data)
-                .map(|s| s.map(|s| peerdesk_core::frame::Picture::Rgb(Arc::new(s.clone()))));
+            if self.decode(h, data)?.is_none() {
+                return Ok(None);
+            }
+            return Ok(self.output.clone().map(peerdesk_core::frame::Picture::Rgb));
         }
         {
             let mut v = self.view.0.lock().map_err(|_| BAD)?;
@@ -184,7 +186,7 @@ impl VideoDecoder for Decoder {
         self.inner.decode_picture(h, data)
     }
     fn screen(&self) -> Option<&Screen> {
-        self.output.as_ref().or_else(|| self.inner.screen())
+        self.output.as_deref().or_else(|| self.inner.screen())
     }
     fn decode(&mut self, h: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
         let mut v = self.view.0.lock().map_err(|_| BAD)?;
@@ -235,8 +237,61 @@ impl VideoDecoder for Decoder {
             Screen::from_pixels(h.width, h.height, dst)?
         };
         v.active = true;
-        v.anchor = Some(Arc::new(out.clone()));
+        let out = Arc::new(out);
+        v.anchor = Some(Arc::clone(&out));
         self.output = Some(out);
-        Ok(self.output.as_ref())
+        Ok(self.output.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use peerdesk_core::{
+        frame::Picture,
+        video::{Codec, TileDecoder},
+    };
+
+    #[test]
+    fn shared_anchor_survives_a_bad_patch_and_held_frames_stay_immutable() {
+        let display = Display::default();
+        let mut decoder = display.wrap(Box::new(TileDecoder::new()), true);
+        display.update(&Arc::new(Screen::new(8, 8, 0)));
+        display.0.lock().unwrap().active = true;
+        let h = FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 8,
+            height: 8,
+        };
+        let patch = |color| {
+            let block = background::encode(&Screen::new(8, 8, color)).pop().unwrap();
+            let mut body = TAG.to_vec();
+            body.extend([0, 0, 24, 0]);
+            body.extend(block);
+            body
+        };
+        let Some(Picture::Rgb(first)) = decoder.decode_picture(&h, &patch(0x134758)).unwrap()
+        else {
+            panic!("expected RGB output");
+        };
+        let is_anchor =
+            |s: &Arc<Screen>| Arc::ptr_eq(display.0.lock().unwrap().anchor.as_ref().unwrap(), s);
+        assert!(is_anchor(&first));
+        assert!(std::ptr::eq(decoder.screen().unwrap(), first.as_ref()));
+
+        let mut truncated = patch(0x246879);
+        truncated.pop();
+        assert!(decoder.decode_picture(&h, &truncated).is_err());
+        assert!(is_anchor(&first));
+        let Some(Picture::Rgb(second)) = decoder.decode_picture(&h, &patch(0x246879)).unwrap()
+        else {
+            panic!("expected RGB output");
+        };
+        assert!(is_anchor(&second));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, Screen::new(8, 8, 0x144859));
+        assert_eq!(*second, Screen::new(8, 8, 0x25697a));
     }
 }

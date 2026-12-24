@@ -73,7 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::capture::{Grabber, Pacing, SysCounts, Wake};
+use crate::capture::{Grabber, Pacing, Presentation, SysCounts, Wake};
 use crate::desktop_update::{Update, LIMIT};
 use crate::dxgi_copy::copy_regions;
 use crate::keymap::{to_windows, WinKey};
@@ -270,6 +270,7 @@ struct DxgiGrabber {
     interrupted: Arc<AtomicBool>,
     /// 上一次问完 `AcquireNextFrame` 的时间。
     last_ask: Option<Instant>,
+    presentation: Option<Presentation>,
     /// 性能计数器每秒走多少（`LastPresentTime` 用它计时）；拿不到时为 0，不算“晚了多久”。
     qpc_hz: i64,
     /// 采集期间显示器保持亮着；读取器关掉时放开。
@@ -502,6 +503,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         counts: SysCounts::default(),
         interrupted: Arc::default(),
         last_ask: None,
+        presentation: None,
         qpc_hz: qpc_hz(),
         _awake: awake,
     }))
@@ -792,6 +794,7 @@ impl Grabber for DxgiGrabber {
         if !matches!(self.pending, Pending::Nothing) {
             return Ok(true);
         }
+        self.presentation = None;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // 第一帧让系统等 50 ms（DXGI 没有现成的画面就改用 GDI；这时还没有编码线程来抢锁）。
@@ -850,6 +853,9 @@ impl Grabber for DxgiGrabber {
                 .saturating_add(u64::from(info.AccumulatedFrames));
             if let Some(late) = qpc_since(info.LastPresentTime, self.qpc_hz) {
                 self.counts.max_late = self.counts.max_late.max(late);
+                self.presentation = self
+                    .last_ask
+                    .and_then(|acquired| Presentation::sample(acquired, Instant::now(), late));
             }
         }
         let staged = match resource.take() {
@@ -935,6 +941,10 @@ impl Grabber for DxgiGrabber {
 
     fn native_size(&self) -> Option<(u16, u16)> {
         Some(self.native)
+    }
+
+    fn take_presentation(&mut self) -> Option<Presentation> {
+        self.presentation.take()
     }
 
     fn take_counts(&mut self) -> Option<SysCounts> {
