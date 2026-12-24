@@ -965,8 +965,13 @@ impl Accepted {
         let mut input_denied = 0u64;
         let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
         // 两端都支持 H.264 就用它，否则用块编码。
+        let mut pressure = None;
         let encoder: Box<dyn VideoEncoder> = if caps.common(Caps::H264) == Caps::H264 {
-            Box::new(H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy))
+            let mut h264 =
+                H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy);
+            let wake = Arc::clone(&frame_wake);
+            pressure = h264.live_capture_pressure(move || wake.notify_one());
+            Box::new(h264)
         } else {
             Box::new(TileEncoder::new())
         };
@@ -1268,6 +1273,12 @@ impl Accepted {
                     last_encode_us = done.took;
                     window = (window.0.saturating_add(done.took), window.1.saturating_add(done.convert), window.2 + 1);
                     let encoded_bytes = encoded_info(&done.result).map(|info| info.0);
+                    let timing = done.timing;
+                    if timing.awaiting_output {
+                        if let Some(p) = &pressure {
+                            p.watch_late_output();
+                        }
+                    }
                     encode_window.add(done.took, &done.timing, encoded_bytes);
                     if let Ok((Some(encoded),_))=&done.result {
                         if let Ok((_,data))=FrameHeader::parse(&encoded.payload){
@@ -1300,7 +1311,7 @@ impl Accepted {
                         frame_log.compressed(frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
                     }
                     // 这一帧第一次带上新输入（或者是它后面重复的几帧）：戳先于画面的分片发出
-                    if let Some(stamp) = stamper.encoded(link.now(), frame_id).filter(|_| send_stamps) {
+                    if let Some(stamp) = stamper.encoded_output(link.now(), frame_id, &timing, !out.is_empty()).filter(|_| send_stamps) {
                         let _ = link.send(Channel::Control, &stamp.encode());
                     }
                     if out.is_empty() {
@@ -1523,6 +1534,11 @@ impl Accepted {
                     let allocation = media.send_budget(&pacer);
                     let pacer_busy = media.pacer_busy(allocation, pacing);
                     if encoding {
+                        if changed {
+                            if let Some(p) = &pressure {
+                                p.set_newer(true);
+                            }
+                        }
                         change_wait.gate(captured_at, change_wait::Gate::Encoder);
                         continue;
                     }
@@ -1566,6 +1582,9 @@ impl Accepted {
                     change_wait.dispatched(dispatched, job.frame_id);
                     motion_change = false;
                     encoding_changed = std::mem::take(&mut pending_change);
+                    if let Some(p) = &pressure {
+                        p.set_newer(false);
+                    }
                     if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();

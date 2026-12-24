@@ -123,12 +123,27 @@ pub struct EncodeWindow {
     budget: u64,
     /// 给硬件编码器设属性（码率、QP）失败的次数。
     set_failures: u64,
+    submissions: u64,
+    empty: u64,
+    older: u64,
+    polls: u64,
+    waiting: Stat,
 }
 
 impl EncodeWindow {
     /// 记一次编码任务。`bytes` 是编出来的帧大小（这次没有出帧时为 `None`）。
     pub fn add(&mut self, took_us: u64, t: &EncodeTiming, bytes: Option<usize>) {
         self.total.add(took_us);
+        match (t.submitted, t.completed) {
+            (Some(id), output) => {
+                self.submissions += 1;
+                self.empty += u64::from(output.is_none());
+                self.older += u64::from(output.is_some_and(|old| old != id));
+                self.waiting.add(t.wait_us);
+            }
+            (None, Some(_)) => self.polls += 1,
+            (None, None) => {}
+        }
         if t.width > 0 {
             self.scale.add(t.scale_us);
             self.convert.add(t.convert_us);
@@ -178,11 +193,23 @@ impl EncodeWindow {
         } else {
             w.keys.join("、")
         };
+        let callback = if w.submissions + w.polls > 0 {
+            format!(
+                " vt_jobs={} vt_no_output={} vt_older={} vt_poll_output={} vt_worker_wait_ms={}",
+                w.submissions,
+                w.empty,
+                w.older,
+                w.polls,
+                w.waiting.ms()
+            )
+        } else {
+            String::new()
+        };
         // “准备画面”是交给编码器之前的那一步，是什么看后面的交法：CPU 转颜色、显卡画面读回内存，或在显卡上拷给编码器
         Some(format!(
             "编码 任务 {} 次（其中转换并编码 {} 次）：总耗时 {} ms，缩放 {} ms，准备画面 {} ms，编码器 {} ms；\
              出帧 {} 个，帧大小 {}/{} KB；尺寸 {}×{}，{}，{}；关键帧 {} 个（{}）；\
-             {qp}，用了预算的 {used}，填充数据 {} B，设属性失败 {} 次",
+             {qp}，用了预算的 {used}，填充数据 {} B，设属性失败 {} 次{callback}",
             w.total.count(),
             w.encode.count(),
             w.total.ms(),
@@ -250,6 +277,27 @@ mod tests {
     }
 
     #[test]
+    fn async_jobs_count_previous_and_polled_results_separately() {
+        let mut w = EncodeWindow::default();
+        for (submitted, completed) in [(Some(10), None), (Some(11), Some(10)), (None, Some(11))] {
+            w.add(
+                8000,
+                &EncodeTiming {
+                    submitted,
+                    completed,
+                    ..EncodeTiming::default()
+                },
+                completed.map(|_| 32),
+            );
+        }
+        assert!(w
+            .take_line()
+            .unwrap()
+            .contains("vt_jobs=2 vt_no_output=1 vt_older=1 vt_poll_output=1"));
+        assert!(w.take_line().is_none());
+    }
+
+    #[test]
     fn encode_window_line() {
         let mut w = EncodeWindow::default();
         assert!(w.take_line().is_none(), "这一秒没有编码");
@@ -269,6 +317,7 @@ mod tests {
             filler_bytes: 500,
             budget_bytes: 200 * 1024,
             set_failures: 1,
+            ..EncodeTiming::default()
         };
         w.add(65_000, &t, Some(80 * 1024));
         // 只取硬件攒着的帧（没有转换）；设属性失败不出帧也要算

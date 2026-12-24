@@ -87,6 +87,19 @@ impl HardwareDecoder for HardwareChain {
         }
     }
 
+    // 这里必须转发显示接口。默认实现会调用 decode_nv12_classified，绕过显卡直显。
+    #[cfg(feature = "soft")]
+    fn decode_display(
+        &mut self,
+        data: &[u8],
+        size: (u16, u16),
+    ) -> Result<Option<peerdesk_core::frame::Picture>, HwError> {
+        match self.current.decode_display(data, size) {
+            Err(HwError::Hardware(why)) => Err(self.step_down(why)),
+            other => other,
+        }
+    }
+
     fn gives_nv12(&self) -> bool {
         self.current.gives_nv12()
     }
@@ -147,6 +160,51 @@ mod tests {
             script,
             log: Arc::clone(log),
         })
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn display_preserves_native_frame_then_falls_back_to_nv12() {
+        use peerdesk_core::frame::{Picture, TestGpuFrame};
+
+        #[derive(Debug)]
+        struct Native(Arc<TestGpuFrame>);
+
+        impl HardwareDecoder for Native {
+            fn name(&self) -> &str {
+                "native"
+            }
+            fn decode(&mut self, _: &[u8]) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
+                Err("不应转 RGB".into())
+            }
+            fn decode_display(
+                &mut self,
+                data: &[u8],
+                size: (u16, u16),
+            ) -> Result<Option<Picture>, HwError> {
+                assert_eq!(size, (2, 2));
+                if data.is_empty() {
+                    return Err(HwError::Hardware("设备丢失".into()));
+                }
+                Ok(Some(Picture::Gpu(self.0.clone())))
+            }
+        }
+
+        let bytes = Nv12::new(2, 2, vec![16, 63, 171, 235, 23, 203]).unwrap();
+        let image = Arc::new(TestGpuFrame::new(bytes.clone()));
+        let next = scripted("staging", vec![Ok(Some(bytes.clone()))], &Log::default());
+        let mut chain =
+            HardwareChain::new(Box::new(Native(image.clone())), Box::new(move || Ok(next)));
+        let frame = chain.decode_display(b"x", (2, 2)).unwrap().unwrap();
+        assert_eq!(image.reads(), 0);
+        assert!(matches!(frame, Picture::Gpu(ref gpu) if gpu.read_nv12().unwrap() == bytes));
+        assert_eq!(image.reads(), 1);
+        assert!(matches!(
+            chain.decode_display(&[], (2, 2)),
+            Err(HwError::Stream(_))
+        ));
+        let next = chain.decode_display(b"k", (2, 2)).unwrap().unwrap();
+        assert!(matches!(next, Picture::Nv12(ref pixels) if **pixels == bytes));
     }
 
     #[test]

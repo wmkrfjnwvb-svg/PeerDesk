@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod direct;
+#[cfg(all(windows, feature = "soft"))]
+pub(crate) mod dx;
 
 /// 画一个铺满视口的矩形，顶点由 `gl_VertexID` 生成（不需要顶点缓冲）。
 const VERTEX: &str = r"
@@ -113,6 +115,8 @@ pub struct Nv12Renderer {
     size: (i32, i32),
     #[cfg(target_os = "macos")]
     direct: direct::Direct,
+    #[cfg(all(windows, feature = "soft"))]
+    direct: dx::Direct,
 }
 
 impl Nv12Renderer {
@@ -143,6 +147,8 @@ impl Nv12Renderer {
                 size: (0, 0),
                 #[cfg(target_os = "macos")]
                 direct: direct::Direct::new(version),
+                #[cfg(all(windows, feature = "soft"))]
+                direct: dx::Direct::new(program),
             })
         }
     }
@@ -156,7 +162,11 @@ impl Nv12Renderer {
                 image.disable();
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(windows, feature = "soft"))]
+        if let Some(image) = dx::snapshot(frame) {
+            image.disable("窗口不支持 GL 着色器");
+        }
+        #[cfg(not(any(target_os = "macos", all(windows, feature = "soft"))))]
         let _ = frame;
     }
 
@@ -169,7 +179,7 @@ impl Nv12Renderer {
         gl: &glow::Context,
         frame: Arc<dyn GpuFrame>,
     ) -> Result<Option<std::time::Instant>, peerdesk_core::error::Error> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "soft")))]
         if let Some(start) = self.direct.try_surface(gl, &frame) {
             return Ok(Some(start));
         }
@@ -179,7 +189,7 @@ impl Nv12Renderer {
 
     /// 上传一帧（尺寸变了重新分配纹理）。
     pub fn upload(&mut self, gl: &glow::Context, frame: &Nv12) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "soft")))]
         self.direct.retire(gl);
         let (w, h) = (i32::from(frame.width()), i32::from(frame.height()));
         let (luma, chroma) = frame.planes();
@@ -228,7 +238,7 @@ impl Nv12Renderer {
     /// 比画面大（放大显示）时亮度用三次插值。还没有上传过画面时什么都不画。
     pub fn paint(&self, gl: &glow::Context, viewport: (i32, i32)) {
         let textures = (self.program, self.y, self.uv, glow::TEXTURE_2D, self.size);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "soft")))]
         let textures = self.direct.bindings().unwrap_or(textures);
         let (program, y, uv, target, size) = textures;
         if size == (0, 0) {
@@ -258,7 +268,7 @@ impl Nv12Renderer {
 
     /// 在同一个上下文上删除程序和纹理。
     pub fn destroy(self, gl: &glow::Context) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "soft")))]
         self.direct.destroy(gl);
         // SAFETY: 这些对象是本结构在同一个上下文上建的，删除后不再使用（self 被消耗）。
         unsafe {
@@ -324,6 +334,17 @@ unsafe fn texture(gl: &glow::Context, target: u32) -> Result<glow::Texture, Stri
     unsafe {
         let tex = gl.create_texture()?;
         gl.bind_texture(target, Some(tex));
+        texture_params(gl, target);
+        gl.bind_texture(target, None);
+        Ok(tex)
+    }
+}
+
+/// # Safety
+/// 当前 GL 上下文已绑定目标纹理。
+unsafe fn texture_params(gl: &glow::Context, target: u32) {
+    // SAFETY: 同上。共享纹理和普通纹理使用同一组过滤参数。
+    unsafe {
         for (param, value) in [
             (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
             (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
@@ -332,7 +353,5 @@ unsafe fn texture(gl: &glow::Context, target: u32) -> Result<glow::Texture, Stri
         ] {
             gl.tex_parameter_i32(target, param, i32::try_from(value).unwrap_or(0));
         }
-        gl.bind_texture(target, None);
-        Ok(tex)
     }
 }

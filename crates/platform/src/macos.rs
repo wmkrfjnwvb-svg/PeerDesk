@@ -29,7 +29,7 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentifier};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
@@ -525,6 +525,41 @@ fn native_even(d: &Display) -> (u16, u16) {
     (one(d.info.width).max(2), one(d.info.height).max(2))
 }
 
+/// 只在 peerdesk-capture 专用线程上调用。该线程等待回调、检查并发布显存句柄，
+/// 不读像素或编码。UserInitiated 低于 UI 的 UserInteractive，不设置实时优先级。
+fn capture_worker_qos() -> &'static str {
+    use libc::qos_class_t::{
+        QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
+    };
+
+    let mut current = QOS_CLASS_UNSPECIFIED;
+    let mut relative = 0;
+    // SAFETY: 查询当前存活线程，两个本地输出变量在调用期间可写。
+    let rc = unsafe {
+        libc::pthread_get_qos_class_np(libc::pthread_self(), &mut current, &mut relative)
+    };
+    if rc != 0 {
+        return "query_failed";
+    }
+    if matches!(
+        current,
+        QOS_CLASS_USER_INTERACTIVE | QOS_CLASS_USER_INITIATED
+    ) {
+        return "inherited";
+    }
+    // SAFETY: 只影响当前专用线程，参数是系统支持的 QoS 和相对优先级。
+    if unsafe { libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) } == 0 {
+        "user_initiated"
+    } else {
+        "unchanged"
+    }
+}
+
+/// 同一个被控端进程对照旧的输入初始化、采集优先级与刷新间隔。
+fn sck_baseline() -> bool {
+    std::env::var_os("PEERDESK_SCK_BASELINE").is_some()
+}
+
 pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
     require_screen_permission()?;
     let d = display(opts.display)?;
@@ -533,13 +568,9 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     let native = native_even(&d);
     let mode = CGDisplayCopyDisplayMode(d.id);
     let hz = CGDisplayMode::refresh_rate(mode.as_deref());
-    let legacy = std::env::var_os("PEERDESK_SCK_EXACT_INTERVAL").is_some();
-    let interval = sck::interval(fps, hz, legacy);
-    log::info!(
-        "sck_refresh_hz={hz:.3} sck_fps={fps} sck_interval={}/{}",
-        interval.0,
-        interval.1
-    );
+    let exact = std::env::var_os("PEERDESK_SCK_EXACT_INTERVAL").is_some();
+    let baseline = sck_baseline();
+    let interval = sck::interval(fps, hz, exact, baseline);
     let config = stream_config(native, interval);
     let inbox = Arc::new(Inbox::new());
     let (rx, stop) = (Arc::clone(&inbox), Arc::clone(&inbox));
@@ -558,7 +589,15 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         }),
         on_stop: Box::new(move |why| stop.stop(why)),
     });
-    let queue = DispatchQueue::new("com.peerdesk.capture", None);
+    // 保留独立串行队列和单槽交接，避免并发回调乱序。音频和控制线程不变。
+    let queue = if baseline {
+        DispatchQueue::new("com.peerdesk.capture", None)
+    } else {
+        let target = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::UserInitiated,
+        ));
+        DispatchQueue::new_with_target("com.peerdesk.capture", None, Some(&target))
+    };
     // SAFETY: 用整个显示器（不排除任何窗口）、上面的配置和回调对象创建采集流。
     let stream = unsafe {
         let filter = SCContentFilter::initWithDisplay_excludingWindows(
@@ -585,6 +624,16 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     // SAFETY: 完成回调是有效的 block。
     wait_completion(|done| unsafe { stream.startCaptureWithCompletionHandler(Some(done)) })
         .map_err(|e| E::Os(format!("无法开始 ScreenCaptureKit 采集：{e}")))?;
+    let worker = if baseline {
+        "default"
+    } else {
+        capture_worker_qos()
+    };
+    log::info!(
+        "sck_refresh_hz={hz:.3} sck_fps={fps} sck_interval={}/{} sck_baseline={baseline} sck_worker_qos={worker}",
+        interval.0,
+        interval.1
+    );
     Ok(Box::new(SckGrabber {
         stream,
         _output: output,
@@ -761,6 +810,16 @@ struct Source(CFRetained<CGEventSource>);
 // SAFETY: 事件源只被持有它的注入器使用，注入器同一时间只在一个线程上（`&mut self`）。
 unsafe impl Send for Source {}
 
+impl Source {
+    fn new() -> Option<Self> {
+        let s = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)?;
+        // 默认注入之后会屏蔽本地键鼠 0.25 秒；远程控制时本地用户也可能在操作，不屏蔽
+        CGEventSource::set_local_events_suppression_interval(Some(&s), 0.0);
+        CGEventSource::set_pixels_per_line(Some(&s), PIXELS_PER_LINE);
+        Some(Self(s))
+    }
+}
+
 struct MacInput {
     source: Option<Source>,
     index: usize,
@@ -781,7 +840,8 @@ pub(crate) fn open_input(index: usize) -> Result<Box<dyn InputSink>, PlatformErr
         return Err(E::Permission(INPUT_PERMISSION_HINT.into()));
     }
     Ok(Box::new(MacInput {
-        source: None,
+        // 在会话准备阶段初始化，避免首条输入占用网络收包循环。失败仍在注入时重试。
+        source: if sck_baseline() { None } else { Source::new() },
         index,
         display,
         refreshed: Instant::now(),
@@ -809,11 +869,7 @@ fn cg_button(button: u8) -> CGMouseButton {
 impl MacInput {
     fn source(&mut self) -> Option<CFRetained<CGEventSource>> {
         if self.source.is_none() {
-            let s = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)?;
-            // 默认注入之后会屏蔽本地键鼠 0.25 秒；远程控制时本地用户也可能在操作，不屏蔽
-            CGEventSource::set_local_events_suppression_interval(Some(&s), 0.0);
-            CGEventSource::set_pixels_per_line(Some(&s), PIXELS_PER_LINE);
-            self.source = Some(Source(s));
+            self.source = Source::new();
         }
         self.source.as_ref().map(|s| s.0.clone())
     }

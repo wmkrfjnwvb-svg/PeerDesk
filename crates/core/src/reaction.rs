@@ -219,6 +219,8 @@ pub struct HostStamper {
     uncovered: VecDeque<Time>,
     pending: Option<Pending>,
     flying: Option<Flying>,
+    /// 异步编码可能连续多次空返回，帧号此时会复用，必须按真实提交号归属。
+    in_encoder: VecDeque<(u64, Flying)>,
     /// 最近一条戳和还要重复的次数。
     announce: Option<(FrameStamp, u8)>,
     window: HostWindow,
@@ -289,6 +291,47 @@ impl HostStamper {
                 dispatched_at: now,
             });
         }
+    }
+
+    /// 硬编出帧和提交不是一一同步。只在真实出帧时发戳，把原始操作对应到
+    /// 本次实际发送的帧号，避免把先前排队的图像误当作对新输入的响应。
+    pub fn encoded_output(
+        &mut self,
+        now: Time,
+        frame_id: u32,
+        timing: &crate::video::EncodeTiming,
+        sent: bool,
+    ) -> Option<FrameStamp> {
+        if let Some(id) = timing.submitted {
+            if let Some(f) = self.flying.take_if(|f| f.frame_id == frame_id) {
+                // 硬件队列本身有界。额外限制跨会话重建时没有得到回执的诊断记录。
+                if self.in_encoder.len() >= MAX_INPUTS {
+                    self.in_encoder.pop_front();
+                }
+                self.in_encoder.push_back((id, f));
+            }
+        }
+        if !sent {
+            return None;
+        }
+        // 纯同步输出（含切换到软件编码）使用这次的源图，覆盖此前的待确认输入。
+        let covered = timing
+            .completed
+            .or_else(|| timing.submitted.is_none().then_some(u64::MAX))?;
+        let mut matched = None;
+        while self
+            .in_encoder
+            .front()
+            .is_some_and(|(id, _)| *id <= covered)
+        {
+            matched = self.in_encoder.pop_front();
+        }
+        if let Some((_, f)) = matched {
+            if self.flying.is_none() {
+                self.flying = Some(Flying { frame_id, ..f });
+            }
+        }
+        self.encoded(now, frame_id)
     }
 
     /// 第 `frame_id` 帧编完了。要随这一帧发戳时返回它（第一帧带上新输入的帧，以及之后重复的几帧）。
@@ -707,6 +750,65 @@ mod tests {
         assert!(!includes(u32::MAX, 2));
         assert!(not_before(7, 7) && not_before(8, 7) && !not_before(6, 7));
         assert!(not_before(1, u32::MAX) && !not_before(u32::MAX, 1));
+    }
+
+    #[test]
+    fn async_results_stamp_their_own_input_even_when_wire_frame_ids_repeat() {
+        let mut h = HostStamper::new();
+        let result = |submitted, completed| crate::video::EncodeTiming {
+            submitted,
+            completed,
+            ..Default::default()
+        };
+        h.injected(t(0), 1);
+        h.changed(t(2), Busy::Idle);
+        h.dispatched(t(3), 10);
+        assert_eq!(
+            h.encoded_output(t(23), 10, &result(Some(90), None), false),
+            None
+        );
+        h.injected(t(24), 2);
+        h.changed(t(25), Busy::Idle);
+        h.dispatched(t(26), 10);
+        let first = h
+            .encoded_output(t(28), 10, &result(Some(91), Some(90)), true)
+            .unwrap();
+        assert_eq!(
+            (first.frame_id, first.inputs, first.encode_us),
+            (10, 1, 25_000)
+        );
+        let next = h
+            .encoded_output(t(50), 11, &result(None, Some(91)), true)
+            .unwrap();
+        assert_eq!(
+            (next.frame_id, next.inputs, next.encode_us),
+            (11, 2, 24_000)
+        );
+    }
+
+    #[test]
+    fn empty_and_dropped_results_do_not_send_stamps_before_recovery() {
+        let mut h = HostStamper::new();
+        h.injected(t(1), 8);
+        h.changed(t(3), Busy::Idle);
+        h.dispatched(t(5), 12);
+        let timing = crate::video::EncodeTiming {
+            submitted: Some(2),
+            completed: Some(2),
+            dropped: true,
+            ..Default::default()
+        };
+        assert!(h.encoded_output(t(10), 12, &timing, false).is_none());
+        assert!(h
+            .encoded_output(t(11), 12, &Default::default(), false)
+            .is_none());
+        let stamp = h
+            .encoded_output(t(14), 13, &Default::default(), true)
+            .unwrap();
+        assert_eq!(
+            (stamp.frame_id, stamp.inputs, stamp.encode_us),
+            (13, 8, 9_000)
+        );
     }
 
     #[test]

@@ -274,12 +274,19 @@ impl DisplayLog {
             return None;
         }
         let (upload, submitted, over_16) = yuv.take_upload();
+        let surface = if cfg!(windows) {
+            "D3D11 直显"
+        } else if cfg!(target_os = "macos") {
+            "IOSurface"
+        } else {
+            "原生表面"
+        };
         let line = (self.frames > 0).then(|| {
             format!(
                 "界面显示（近 {:.1} s）：换上 {} 帧（{:.1} 帧/秒），相邻间隔 {} ms；CPU 路径（RGB）{} 帧：\
                  整幅复制并转成界面图片 {} ms、交给 egui {} ms（RGBA 上传在绘制时，未计入）；\
                  显卡路径（NV12）导入或上传 {} 次 {} ms；\
-                 IOSurface 解码开始至首次提交绘制 {} 帧，平均/最长 {} ms，超过 16 ms 共 {over_16} 帧",
+                 {surface} 解码开始至首次提交绘制 {} 帧，平均/最长 {} ms，超过 16 ms 共 {over_16} 帧",
                 wall.as_secs_f64(),
                 self.frames,
                 self.frames as f64 / wall.as_secs_f64(),

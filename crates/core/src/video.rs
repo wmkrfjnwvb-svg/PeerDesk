@@ -286,6 +286,12 @@ impl InputPath {
 /// 一次编码各步骤的耗时和情况（诊断日志用：看时间花在缩放、准备画面还是编码器本身）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncodeTiming {
+    /// 异步硬编的本次提交号、实际取出的提交号。只在被控端内部关联输入，不进协议。
+    pub submitted: Option<u64>,
+    /// 仅轮询旧结果时 submitted 为空。没出帧时 completed 为空。
+    pub completed: Option<u64>,
+    /// 结束当前任务后仍有硬编在途。用于唤醒会话重查，不绕开网络准入。
+    pub awaiting_output: bool,
     /// 缩放（CPU 上把采集的画面缩到要编的尺寸）的微秒数；采集时已经缩好时为 0。
     pub scale_us: u64,
     /// 交给编码器之前准备画面的微秒数，是哪一步看 [`Self::input`]：CPU 上转颜色（RGB → YUV、打包 NV12）、
@@ -293,7 +299,7 @@ pub struct EncodeTiming {
     pub convert_us: u64,
     /// 编码器本身（交给硬件编码器并取回、或软件编码）的微秒数。
     pub encode_us: u64,
-    /// 其中在等显卡的微秒数，已经包含在 `convert_us` 里：读回内存时等显卡把活干完、等它的锁；
+    /// 其中在等显卡的微秒数，已含在准备或编码时间里，包括异步硬编回调、等待显卡读回和等锁，
     /// 在显卡上拷贝时等采集那边放开纹理的键控互斥锁。
     /// 这段时间 CPU 是闲的，判断“CPU 跟不上”时要扣掉（2026-11-27 用户日志：读回等锁 200 ms 一帧，
     /// 被算成“编码占用 94%”，帧率 60 → 30 → 20）。
