@@ -21,7 +21,7 @@ pub(super) struct Packet {
 }
 
 type Rect = (u16, u16, u16, u16);
-const TAG: u8 = 0x72;
+pub(super) const TAG: u8 = 0x72;
 const HEADER: usize = 26;
 const LIMIT: usize = 32768;
 const MAX_PERIOD: usize = 16;
@@ -455,6 +455,23 @@ pub(super) fn apply(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "h264-scroll-strip")]
+pub(super) fn pack_strip(
+    width: u16,
+    height: u16,
+    px: &[u32],
+    area: (u16, u16, u16, u16),
+) -> Option<Vec<u8>> {
+    Image {
+        source: 0,
+        width,
+        height,
+        px,
+    }
+    .pack(area)
+    .map(|p| p.bytes)
 }
 
 #[cfg(test)]

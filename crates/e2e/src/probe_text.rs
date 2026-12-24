@@ -2,8 +2,18 @@
 //! This module is only compiled for the e2e experiment. The first twelve
 //! bytes of each probe belong to the estimator. No new packet, request,
 //! retransmission, or extra media sequence number is allowed.
+#[cfg(feature = "h264-scroll-strip")]
+mod background;
+#[cfg(feature = "h264-scroll-strip")]
+pub(crate) mod delta;
+#[cfg(feature = "h264-scroll-strip")]
+mod drag;
+#[cfg(feature = "h264-scroll-strip")]
+mod edit;
 #[cfg(feature = "h264-startup-text")]
 mod startup;
+#[cfg(feature = "h264-scroll-strip")]
+mod strip;
 mod tile;
 use super::{Arc, Screen};
 const TAG: &[u8; 4] = b"PTS1";
@@ -185,6 +195,8 @@ impl Sender {
 }
 #[derive(Default)]
 pub(super) struct Receiver {
+    #[cfg(feature = "h264-scroll-strip")]
+    progress: startup::Progress,
     src: u32,
     image: Vec<u32>,
     size: (u16, u16),
@@ -321,7 +333,7 @@ impl Receiver {
         }
         base
     }
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.expired = true;
         self.image = Vec::new();
         self.rows.clear();
@@ -477,7 +489,18 @@ mod tests {
             assert_eq!(&copy[MARK..BEGIN], TAG);
             assert_eq!(&copy[BEGIN..], &idle[BEGIN..]);
         }
+        #[cfg(not(feature = "h264-scroll-strip"))]
         assert_eq!(probe(&mut sender, group, 7, false)[MARK], 0);
+        #[cfg(feature = "h264-scroll-strip")]
+        {
+            assert_eq!(&probe(&mut sender, group, 7, false)[MARK..BEGIN], b"PTX2");
+            let mut full = initial(group);
+            for i in 4..8 {
+                let b = probe(&mut full, group, i, false);
+                assert_eq!(&b[MARK..BEGIN], if i < 6 { TAG } else { b"PTX2" });
+            }
+            assert_eq!(probe(&mut full, group, 7, false)[MARK], 0);
+        }
         let mut other = initial(group);
         for i in 0..4 {
             assert_eq!(

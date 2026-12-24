@@ -334,6 +334,10 @@ struct Pair<'a> {
     features: Vec<FeatureRow>,
     #[cfg(feature = "h264-probe-text")]
     patch: probe_text::Sender,
+    #[cfg(feature = "h264-scroll-strip")]
+    delta: probe_text::delta::Sender,
+    #[cfg(feature = "h264-scroll-strip")]
+    strip_enabled: bool,
     source_history: Option<peerdesk_core::temporal::Source>,
     quality: Option<quality::Trace>,
     frame_path: Option<frame_path::FramePath>,
@@ -390,6 +394,15 @@ impl<'a> Pair<'a> {
         let tag = Arc::new(AtomicU64::new(0));
         let feed = ChangeFeed::default();
         let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
+        #[cfg(feature = "h264-scroll-strip")]
+        let display = probe_text::delta::Display::default();
+        #[cfg(feature = "h264-scroll-strip")]
+        let strip_enabled = s.temporal
+            && s.codec == CodecKind::H264
+            && !matches!(s.encode_time, encode_time::EncodeTime::Zero)
+            && s.decode_time == decode_time::DecodeTime::Zero;
+        #[cfg(feature = "h264-scroll-strip")]
+        let decoder = display.wrap(decoder, strip_enabled);
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
             CodecKind::H264L0 => {
@@ -422,6 +435,8 @@ impl<'a> Pair<'a> {
             ),
             CodecKind::Tile | CodecKind::H264 => (
                 Box::new(PixelStage {
+                    #[cfg(feature = "h264-scroll-strip")]
+                    display,
                     #[cfg(feature = "h264-probe-text")]
                     patch: probe_text::Receiver::default(),
                     temporal: s.temporal.then(peerdesk_core::temporal::Filter::default),
@@ -526,6 +541,10 @@ impl<'a> Pair<'a> {
             displayed_psnr: None,
             shown_since: Time::ZERO,
             results: Vec::new(),
+            #[cfg(feature = "h264-scroll-strip")]
+            delta: Default::default(),
+            #[cfg(feature = "h264-scroll-strip")]
+            strip_enabled,
             #[cfg(feature = "h264-probe-text")]
             patch: probe_text::Sender::new(s.temporal && s.codec == CodecKind::H264),
             seq: 0,
@@ -793,6 +812,24 @@ impl<'a> Pair<'a> {
                 let encoding = self.profile.start();
                 let wall = video.map(|_| std::time::Instant::now());
                 let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
+                #[cfg(feature = "h264-scroll-strip")]
+                let (encoded, refine) = {
+                    let mut output = encoded;
+                    let mut status = refine;
+                    if self.strip_enabled {
+                        if let (CapturedInput::Pixels(rgb), Some(f)) = (&input, output.as_mut()) {
+                            if !self.delta.adapt(rgb, f, job.started.micros()) {
+                                encoder.on_lost(job.frame_id);
+                                (output, status) = input.encode(encoder.as_mut(), &job, true)?;
+                                if !output.as_ref().is_some_and(|f| f.key) {
+                                    return Err(Error::Inconsistent("scroll resync needs key"));
+                                }
+                                self.delta = Default::default();
+                            }
+                        }
+                    }
+                    (output, status)
+                };
                 if let (Some(start), Some(c)) = (wall, self.opportunities.last_mut()) {
                     c.wall_us = Some(start.elapsed().as_micros());
                     c.budget = Some(motion::Budget {
