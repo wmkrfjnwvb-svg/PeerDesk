@@ -12,14 +12,19 @@ from replay import pct, read, sha
 from frame_quality import evaluate
 
 
-def metrics(root, row):
+def metrics(root, row, verified=None):
     path = root / row['group'] / row['case'] / 'frames.csv'
     if sha(path) != row['frames_sha']:
         raise ValueError(f'frames changed for {path}')
-    with path.open(newline='') as f:
-        responses, _, _ = evaluate(csv.DictReader(f))
-    waits = [r['wait_us'] for r in responses[1:] if r['wait_us'] is not None]
-    if len(waits) != int(row['delivered']) or len(responses) - 1 != int(row['changes']):
+    if verified is None:
+        with path.open(newline='') as f:
+            responses, _, _ = evaluate(csv.DictReader(f))
+        changes = len(responses) - 1
+        waits = [r['wait_us'] for r in responses[1:] if r['wait_us'] is not None]
+    else:
+        # Both files have independently verified, equal hashes.
+        changes, waits = verified
+    if len(waits) != int(row['delivered']) or changes != int(row['changes']):
         raise ValueError(f'inconsistent change count for {path}')
     return waits
 
@@ -41,7 +46,8 @@ def summarize(baseline, trial, dest):
             if before[name + '_sha'] != row['before_' + name]:
                 raise ValueError(f'control changed for {key}')
         old = metrics(baseline, before)
-        new = metrics(trial, row)
+        reuse = (int(before['changes']), old) if row['frames_sha'] == before['frames_sha'] else None
+        new = metrics(trial, row, reuse)
         item = (before, row, old, new)
         groups[row['group']].append(item)
         groups['all-entries'].append(item)

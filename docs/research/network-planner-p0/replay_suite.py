@@ -6,6 +6,7 @@ A failed job can be rerun. No scores or outcomes from old releases enter the run
 import argparse
 import concurrent.futures
 import csv
+from functools import partial
 import gzip
 import json
 import os
@@ -174,6 +175,8 @@ def main():
     p.add_argument('--shuffle', action='store_true')
     p.add_argument('--partial', action='store_true', help='verify finished jobs only')
     args = p.parse_args()
+    if args.jobs < 1:
+        p.error('jobs must be positive')
     tasks = list(controls(args.inputs, args.history))
     if len(tasks) != 5097 or len({(g, k) for g, k, _ in tasks}) != len(tasks):
         p.error('incomplete or duplicated input index')
@@ -220,7 +223,15 @@ def main():
             raise ValueError('binary changed')
     kind = 'partial' if args.partial else ('selected' if args.groups else 'all')
     dest = args.out / (kind + ('-paired.csv' if args.before else '-scores.csv'))
-    rows = [assess(t, args.out, args.before, expected) for t in sorted(tasks)]
+    # Scoring is CPU-bound. Preserve manifest order even when individual
+    # worlds finish out of order, and send the index only once per chunk.
+    check = partial(assess, out=args.out, before=args.before, expected=expected)
+    if args.jobs == 1 or len(tasks) < 2:
+        rows = list(map(check, sorted(tasks)))
+    else:
+        chunk = min(32, max(1, len(tasks) // (4 * args.jobs)))
+        with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as workers:
+            rows = list(workers.map(check, sorted(tasks), chunksize=chunk))
     if len({(r['binary'], r['policy'], r.get('before_binary')) for r in rows}) != 1:
         raise ValueError('mixed binaries or policies')
     with dest.open('w', newline='') as f:
