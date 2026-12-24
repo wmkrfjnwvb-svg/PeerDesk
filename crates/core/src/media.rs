@@ -3112,6 +3112,11 @@ impl std::fmt::Debug for DecodeWorker {
 }
 
 impl DecodeWorker {
+    /// 调用方已经交出上一幅结果，当前没有待解帧。
+    pub fn prepare_output(&mut self) {
+        self.decoder.prepare_output();
+    }
+
     /// 创建。
     #[must_use]
     pub fn new(decoder: Box<dyn VideoDecoder>) -> Self {

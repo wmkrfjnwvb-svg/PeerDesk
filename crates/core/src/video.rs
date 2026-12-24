@@ -333,6 +333,9 @@ impl EncodeTiming {
 
 /// 视频解码器。
 pub trait VideoDecoder: Send {
+    /// 交出解码结果且队列空闲时，可准备下一幅的输出存储。不能改变解码参考。
+    fn prepare_output(&mut self) {}
+
     /// 输出像素确定属于本次输入的帧。异步、平台直显和无法核对归属时不得沿用旧图。
     fn synchronous_pixels(&self) -> bool {
         false

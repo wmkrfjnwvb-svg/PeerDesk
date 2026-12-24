@@ -408,6 +408,7 @@ fn spawn_decoder(
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         let mut worker = DecodeWorker::new(decoder);
+        let prepare = std::env::var_os("PEERDESK_PREPARE_NV12").is_some_and(|v| v == "1");
         while let Some(task) = job_rx.blocking_recv() {
             if task.job.frame_id < resume_at.load(Ordering::Relaxed) {
                 continue;
@@ -478,6 +479,13 @@ fn spawn_decoder(
                 .is_err()
             {
                 break;
+            }
+            if prepare
+                && matches!(outcome, DecodeResult::Picture)
+                && job_rx.is_empty()
+                && !job_rx.is_closed()
+            {
+                worker.prepare_output();
             }
         }
     });

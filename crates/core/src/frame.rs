@@ -254,9 +254,25 @@ impl Nv12 {
         u: (&[u8], usize),
         v: (&[u8], usize),
     ) -> Result<Self, Error> {
+        Self::from_i420_in(width, height, y, u, v, Vec::new())
+    }
+
+    /// 与 [`Self::from_i420`] 一致，接管调用方提供的存储。包括不完整的行在内，全部像素重新写入。
+    ///
+    /// # Errors
+    /// 补齐平面后的尺寸无效。
+    pub fn from_i420_in(
+        width: u16,
+        height: u16,
+        y: (&[u8], usize),
+        u: (&[u8], usize),
+        v: (&[u8], usize),
+        mut data: Vec<u8>,
+    ) -> Result<Self, Error> {
         let (width, height) = (width & !1, height & !1);
         let (w, h) = (usize::from(width), usize::from(height));
-        let mut data = Vec::with_capacity(w * h * 3 / 2);
+        data.clear();
+        data.reserve_exact(w * h * 3 / 2);
         copy_rows(&mut data, y.0, y.1, w, h, 16);
         // 色度按行一次写完。正常平面只检查行宽，短行单独补中性色。
         let luma = data.len();
@@ -543,6 +559,27 @@ mod tests {
         let n = Nv12::from_i420(4, 2, (&[7; 8], 4), (&[], 2), (&[], 2)).unwrap();
         assert_eq!(&n.data()[8..], &[128, 128, 128, 128]);
         assert!(Nv12::from_i420(1, 1, (&[], 0), (&[], 0), (&[], 0)).is_err());
+    }
+
+    #[test]
+    fn i420_replaces_every_byte_of_prepared_storage() {
+        let mut storage = vec![0xee; 200];
+        for (w, h) in [(8, 4), (5, 3), (24, 10)] {
+            let old = storage.as_ptr();
+            let capacity = storage.capacity();
+            let y = (&[17_u8, 33, 49, 65, 81, 97][..], 5);
+            let u = (&[22_u8, 44, 66][..], 1);
+            let v = (&[23_u8][..], usize::MAX);
+            let expected = Nv12::from_i420(w, h, y, u, v).unwrap();
+            let got = Nv12::from_i420_in(w, h, y, u, v, storage).unwrap();
+            assert_eq!(got, expected);
+            assert!(!got.data().contains(&0xee));
+            if got.data().len() <= capacity {
+                assert_eq!(got.data().as_ptr(), old);
+            }
+            storage = got.data;
+            storage.fill(0xee);
+        }
     }
 
     #[test]

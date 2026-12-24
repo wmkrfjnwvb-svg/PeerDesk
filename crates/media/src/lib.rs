@@ -539,6 +539,12 @@ impl AutoH264Decoder {
 
 #[cfg(feature = "soft")]
 impl VideoDecoder for AutoH264Decoder {
+    fn prepare_output(&mut self) {
+        if self.hw.is_none() {
+            self.soft.prepare_output();
+        }
+    }
+
     fn synchronous_pixels(&self) -> bool {
         self.hw.is_none()
     }
@@ -2932,6 +2938,8 @@ impl VideoEncoder for H264Encoder {
 /// H.264 解码器（OpenH264）。
 #[cfg(feature = "soft")]
 pub struct H264Decoder {
+    last_nv12_bytes: usize,
+    spare: Vec<u8>,
     decoder: Decoder,
     rgb: Vec<u8>,
     screen: Option<Screen>,
@@ -2949,6 +2957,8 @@ impl H264Decoder {
     /// 创建。
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
+            last_nv12_bytes: 0,
+            spare: Vec::new(),
             decoder: Decoder::new().map_err(codec_error("创建 H.264 解码器失败"))?,
             rgb: Vec::new(),
             screen: None,
@@ -2958,6 +2968,15 @@ impl H264Decoder {
 
 #[cfg(feature = "soft")]
 impl VideoDecoder for H264Decoder {
+    fn prepare_output(&mut self) {
+        // 仅预备上一幅实际解出的大小，永远不按未经验证的帧头分配。
+        // 写入非零值让首次触页发生在空闲段。内存不足时仍走原有按需分配。
+        let n = self.last_nv12_bytes;
+        if n > 0 && self.spare.is_empty() && self.spare.try_reserve_exact(n).is_ok() {
+            self.spare.resize(n, 128);
+        }
+    }
+
     fn synchronous_pixels(&self) -> bool {
         true
     }
@@ -3013,13 +3032,15 @@ impl VideoDecoder for H264Decoder {
         #[cfg(feature = "input-trace")]
         log::info!(target: "peerdesk::input_trace", "h264,0,0");
         let (ys, us, vs) = yuv.strides();
-        let nv12 = Nv12::from_i420(
+        let nv12 = Nv12::from_i420_in(
             header.width,
             header.height,
             (yuv.y(), ys),
             (yuv.u(), us),
             (yuv.v(), vs),
+            std::mem::take(&mut self.spare),
         )?;
+        self.last_nv12_bytes = nv12.data().len();
         #[cfg(feature = "input-trace")]
         log::info!(target: "peerdesk::input_trace", "nv12,0,0");
         Ok(Some(Picture::Nv12(std::sync::Arc::new(nv12))))
@@ -3037,6 +3058,49 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+
+    #[test]
+    fn prepared_software_output_matches_regular_decode_and_preserves_held_pictures() {
+        let mut regular = H264Decoder::new().unwrap();
+        let mut ready = AutoH264Decoder::with_hardware(None).unwrap();
+        ready.prepare_output();
+        assert!(ready.soft.spare.is_empty());
+        let mut held = Vec::new();
+        for (w, h) in [(320, 192), (320, 192), (128, 96), (640, 360)] {
+            let frame = H264Encoder::new(30)
+                .with_hardware(fake_none)
+                .encode(1, &picture(w, h), true, 50_000)
+                .unwrap()
+                .unwrap();
+            let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
+            let Picture::Nv12(expected) = regular.decode_picture(&header, data).unwrap().unwrap()
+            else {
+                unreachable!()
+            };
+            let old = ready.soft.spare.as_ptr();
+            let available = ready.soft.spare.capacity();
+            let Picture::Nv12(got) = ready.decode_picture(&header, data).unwrap().unwrap() else {
+                unreachable!()
+            };
+            assert!(ready.soft.spare.is_empty());
+            assert_eq!(expected, got);
+            if available >= got.data().len() {
+                assert_eq!(got.data().as_ptr(), old);
+            }
+            held.push((expected, got));
+            ready.prepare_output();
+            let prepared = ready.soft.spare.as_ptr();
+            assert_eq!(
+                ready.soft.spare.len(),
+                usize::from(w) * usize::from(h) * 3 / 2
+            );
+            ready.prepare_output();
+            assert_eq!(prepared, ready.soft.spare.as_ptr());
+        }
+        for (expected, got) in held {
+            assert_eq!(expected, got);
+        }
+    }
 
     #[test]
     fn even_rgb_respects_copy_mode_and_odd_edges_are_replicated() {
