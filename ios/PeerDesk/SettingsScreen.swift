@@ -25,6 +25,7 @@ struct SettingsScreen: View {
     @State private var confirmRecent = false
     @State private var confirmPasswords = false
     @State private var server = ""
+    @State private var customServer = false
     @State private var saved = false
     @State private var update: UpdateCheck?
     @State private var checking = false
@@ -45,10 +46,13 @@ struct SettingsScreen: View {
                 }.frame(maxWidth: 720).padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity)
             }.id(page).scrollDismissesKeyboard(.interactively)
         }
+        .modifier(MainPageBackground())
         .background(Color.peerBackground)
         .navigationTitle("Settings")
-        .onAppear { server = session.form.endpoint }
-        .onChange(of: session.form.endpoint) { _, value in server = value }
+        .onChange(of: session.form.endpoint, initial: true) { _, value in
+            server = value
+            customServer = !value.isEmpty
+        }
     }
 
     private var tabs: some View {
@@ -105,7 +109,7 @@ struct SettingsScreen: View {
         VStack(alignment: .leading, spacing: 16) {
             NavigationLink { AccountScreen() } label: {
                 HStack(spacing: 14) {
-                    Image(systemName: "person.crop.circle.fill").font(.largeTitle).foregroundStyle(.tint)
+                    Image(systemName: "person.crop.circle").font(.title2).frame(width: 24)
                     VStack(alignment: .leading, spacing: 4) {
                         if let user = account.profile {
                             Text(verbatim: user.name).font(.headline).foregroundStyle(.primary)
@@ -180,26 +184,47 @@ struct SettingsScreen: View {
 
     private var network: some View {
         VStack(alignment: .leading, spacing: 14) {
-            caption("PeerDesk server", "server.rack")
-            Text("Server address").font(.subheadline.weight(.medium))
-            TextField("Server address", text: $server)
-                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                .focused($editingAddress).fieldStyle(editingAddress)
-                .onChange(of: server) { _, _ in saved = false }
-                .accessibilityIdentifier("network.server")
-            Text("Leave blank to use the PeerDesk server.").font(.subheadline).foregroundStyle(Color.peerMuted)
+            Toggle(isOn: $customServer) {
+                HStack(spacing: 12) {
+                    Image(systemName: "network").frame(width: 24)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Use a custom server").font(.body.weight(.medium))
+                        Text("Network").font(.footnote).foregroundStyle(Color.peerMuted)
+                    }
+                }
+            }
+            .frame(minHeight: 52)
+            .accessibilityIdentifier("network.custom")
+            .onChange(of: customServer) { _, enabled in
+                saved = false
+                if !enabled { editingAddress = false }
+            }
+            if customServer {
+                TextField("Server address", text: $server)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    .focused($editingAddress).fieldStyle(editingAddress)
+                    .onChange(of: server) { _, value in if value != session.form.endpoint { saved = false } }
+                    .accessibilityIdentifier("network.server")
+            } else {
+                Label("PeerDesk server", systemImage: "server.rack")
+                    .font(.subheadline).foregroundStyle(Color.peerMuted)
+            }
             Text("Account services always use peerdesk.cn.").font(.footnote).foregroundStyle(Color.peerMuted)
             let layout = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 14))
             layout {
                 Button {
                     editingAddress = false
+                    server = customServer ? server.trimmingCharacters(in: .whitespacesAndNewlines) : ""
                     session.saveServer(server)
                     saved = true
                 } label: {
                     Label("Save", systemImage: "checkmark")
-                }.buttonStyle(PeerActionStyle()).disabled(server.utf8.contains(0))
-                Button { server = "" } label: { Text("Use default").frame(minHeight: 44) }
+                }.buttonStyle(PeerActionStyle())
+                .disabled(customServer && (server.utf8.contains(0) || server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                if customServer {
+                    Button { customServer = false } label: { Text("Use default").frame(minHeight: 44) }
+                }
             }
             if saved { Label("Saved", systemImage: "checkmark.circle.fill").font(.footnote).foregroundStyle(Color.peerSuccess) }
         }.card()
@@ -257,6 +282,9 @@ struct SettingsScreen: View {
     }
 
     private func caption(_ title: LocalizedStringKey, _ icon: String) -> some View {
-        Label { Text(title).font(.headline) } icon: { Image(systemName: icon).foregroundStyle(.tint) }
+        HStack(spacing: 12) {
+            Image(systemName: icon).frame(width: 24).accessibilityHidden(true)
+            Text(title).font(.body.weight(.medium))
+        }.accessibilityAddTraits(.isHeader)
     }
 }

@@ -34,7 +34,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -398,6 +400,8 @@ internal fun SessionToolbar(
         }
     }
     val readonly = ui.verified && ui.input == null
+    var more by remember(expanded, readonly, retry) { mutableStateOf(false) }
+    LaunchedEffect(more) { if (!more) showInfo = false }
     val detail = expanded && (showInfo || retry || readonly || ui.coreNotice != null || ui.quality?.let(::diagnoseNetwork) != null)
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
         .padding(bottom = if (imeVisible) 56.dp else 0.dp)) {
@@ -460,6 +464,46 @@ internal fun SessionToolbar(
                 }
             } else {
                 @Composable fun actions() {
+                    if (more && !retry && !readonly) {
+                        IconButton({
+                            more = false
+                            showInfo = false
+                        }, modifier = drag.size(48.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.workspace_back),
+                                tint = colors.primary)
+                        }
+                        @Composable fun option(caption: Int, onClick: () -> Unit, icon: @Composable () -> Unit) {
+                            val labels = LocalDensity.current.fontScale <= 1.25f
+                            Column(Modifier.size(56.dp, 48.dp).clickable(onClick = onClick),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally) {
+                                icon()
+                                if (labels) Text(stringResource(caption), Modifier.clearAndSetSemantics {},
+                                    fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onTool != null && ui.input != null) {
+                            for (tool in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
+                                option(tool.title, { onTool(tool) }) {
+                                    Icon(painterResource(tool.icon), stringResource(tool.title), Modifier.size(20.dp))
+                                }
+                            }
+                        }
+                        option(R.string.workspace_stats, { showInfo = !showInfo }) {
+                            Icon(Icons.Filled.Info, stringResource(R.string.toolbar_info), Modifier.size(20.dp),
+                                tint = if (showInfo) colors.primary else colors.onSurface)
+                        }
+                        if (maxHeight >= 288.dp && maxWidth >= 290.dp) {
+                            option(R.string.workspace_axis, { axis = !vertical; more = false; showInfo = false }) {
+                                Icon(Icons.Filled.Refresh, stringResource(R.string.toolbar_axis), Modifier.size(20.dp))
+                            }
+                        }
+                        IconButton(onDisconnect, modifier = Modifier.size(48.dp)) {
+                            Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.toolbar_disconnect),
+                                tint = colors.error)
+                        }
+                        return
+                    }
                     val collapse = stringResource(R.string.toolbar_hide)
                     if (!retry) IconButton(onClick = onToggle, modifier = drag.size(48.dp)
                         .semantics { contentDescription = collapse }) {
@@ -484,8 +528,8 @@ internal fun SessionToolbar(
                         }
                     }
                     if (!retry && !readonly) {
-                        IconButton(onClick = { showInfo = !showInfo }, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Filled.Info, stringResource(R.string.toolbar_info), tint = if (showInfo) colors.primary else colors.onSurface)
+                        IconButton(onClick = { more = true }, modifier = Modifier.size(48.dp)) {
+                            Icon(painterResource(R.drawable.ic_settings_outline), stringResource(R.string.workspace_more))
                         }
                         if (maxHeight >= 288.dp && maxWidth >= 290.dp) {
                             IconButton(onClick = { axis = !vertical; showInfo = false }, modifier = Modifier.size(48.dp)) {
@@ -499,7 +543,7 @@ internal fun SessionToolbar(
                         }
                     } else {
                         IconButton(onClick = onDisconnect, modifier = Modifier.size(48.dp)) {
-                            Icon(painterResource(R.drawable.ic_session_disconnect), stringResource(R.string.toolbar_disconnect), tint = colors.error)
+                            Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.toolbar_disconnect), tint = colors.error)
                         }
                     }
                 }
@@ -513,6 +557,11 @@ internal fun SessionToolbar(
                                 if (showInfo) Text(ui.peer?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1,
                                     overflow = TextOverflow.MiddleEllipsis)
                                 StatusLine(ui)
+                                if (showInfo) ui.quality?.let { q ->
+                                    Text(stringResource(R.string.workspace_performance, q.width, q.height,
+                                        q.decodeMs, q.queueMs), style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant)
+                                }
                             }
                         }
                     }

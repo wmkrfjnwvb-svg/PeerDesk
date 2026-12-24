@@ -18,4 +18,17 @@
     <string name="workspace_back">返回工具栏</string>
     <string name="workspace_rotate">切换横竖屏</string>
     <string name="workspace_end_title">结束当前会话？</string>
+    <string name="workspace_my_devices">我的设备</string>
+    <string name="workspace_more">更多操作</string>
+    <string name="workspace_stats">统计</string>
+    <string name="workspace_upload">上传</string>
+    <string name="workspace_choose">选择文件</string>
+    <string name="workspace_select_note">通过系统选择文件，打开远端目标文件夹后点按文件上传。</string>
+    <string name="workspace_upload_confirm">将 %1$s 上传至 %2$s？</string>
+    <string name="workspace_selected">已选文件</string>
+    <string name="workspace_deselect">清空选择</string>
+    <string name="workspace_revoked">授权不可用，请重新选择文件。</string>
+    <string name="workspace_limit">一次最多可选择 50 个文件。</string>
+    <string name="workspace_axis">换向</string>
+    <string name="workspace_performance">%1$d × %2$d  ·  解码 %3$d ms  ·  排队 %4$d ms</string>
 </resources>

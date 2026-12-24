@@ -386,7 +386,7 @@ fn launch_navigation(s: &'static Strings) {
             "device code is clipped: {code}, {labels:?}"
         );
     }
-    shell.choose(s.nav_settings);
+    shell.choose(icon::GEAR_SIX);
     for group in [
         SettingsGroup::About,
         SettingsGroup::Network,

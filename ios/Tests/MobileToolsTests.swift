@@ -110,7 +110,7 @@ final class MobileToolsTests: XCTestCase {
     }
 
     @MainActor
-    func testSelectingToolBeforeEnteringCodeKeepsModeAndResetsSecret() throws {
+    func testSelectingToolBeforeEnteringCodeKeepsModeAndResetsSecret() async throws {
         let suite = "PeerDeskTest." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }

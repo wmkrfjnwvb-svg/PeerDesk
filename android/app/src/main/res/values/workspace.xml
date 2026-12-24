@@ -18,4 +18,17 @@
     <string name="workspace_back">Back to tools</string>
     <string name="workspace_rotate">Rotate screen</string>
     <string name="workspace_end_title">End this session?</string>
+    <string name="workspace_my_devices">My devices</string>
+    <string name="workspace_more">More actions</string>
+    <string name="workspace_stats">Stats</string>
+    <string name="workspace_upload">Uploads</string>
+    <string name="workspace_choose">Choose files</string>
+    <string name="workspace_select_note">Choose files with Android. Select a remote folder, then tap a file to upload.</string>
+    <string name="workspace_upload_confirm">Upload %1$s to %2$s?</string>
+    <string name="workspace_selected">Selected files</string>
+    <string name="workspace_deselect">Clear selection</string>
+    <string name="workspace_revoked">Permission unavailable. Choose the file again.</string>
+    <string name="workspace_limit">Select up to 50 documents at once.</string>
+    <string name="workspace_axis">Rotate</string>
+    <string name="workspace_performance">%1$d × %2$d  ·  Decode %3$d ms  ·  Queue %4$d ms</string>
 </resources>

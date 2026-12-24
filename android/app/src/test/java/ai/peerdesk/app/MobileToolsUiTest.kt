@@ -72,10 +72,14 @@ class MobileToolsUiTest {
     }
 
     private val peer = Peer()
+    private lateinit var tools: MobileToolModel
     private val viewport = mutableStateOf<DpSize?>(null)
     private fun show(terminal: Boolean, dark: Boolean = terminal) {
         val context: Application = RuntimeEnvironment.getApplication()
-        val model = MobileToolModel(context, peer)
+        val model = MobileToolModel(context, peer, kotlinx.coroutines.Dispatchers.Main.immediate) { uri ->
+            SelectedDocument(uri, requireNotNull(uri.lastPathSegment), 183_172L)
+        }
+        tools = model
         app.setContent {
             MaterialTheme(colorScheme = if (dark) PeerDeskDarkColors else PeerDeskLightColors) {
                 androidx.compose.material3.Surface(
@@ -389,6 +393,17 @@ class MobileToolsUiTest {
         assertEquals("dir\t", peer.actions.last { it.first == "input" }.second)
     }
 
+    @Test fun fileSelectionRejectsNonProviderUrisAndInvalidNames() {
+        show(false)
+        app.runOnIdle {
+            tools.selectDocuments(listOf(android.net.Uri.parse("file:///a"), android.net.Uri.parse("content://fixture/..")))
+        }
+        app.waitUntil(5_000) { !tools.readingSelection }
+        assertTrue(tools.documents.isEmpty())
+        assertTrue(peer.actions.none { it.first == "upload" })
+        text(R.string.workspace_revoked).assertIsDisplayed()
+    }
+
     @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
     fun toolFilesPhonePortrait() = toolFiles("PhonePortrait")
 
@@ -405,7 +420,19 @@ class MobileToolsUiTest {
         show(false)
         app.onNodeWithText("Documents").performClick()
         receive()
+        val local = listOf("项目概览.pdf", "设计规范.zip", "会议记录.txt").map {
+            android.net.Uri.parse("content://fixture/$it")
+        }
+        app.runOnIdle { tools.selectDocuments(local + local.first()) }
+        app.waitUntil(5_000) { tools.documents.size == 3 }
         app.saveUiShot("files-$size")
+        if (size == "PhonePortrait") text(R.string.workspace_local).performClick()
+        app.onNodeWithText("项目概览.pdf").assertIsDisplayed()
+        app.saveUiShot("files-local-$size")
+        app.onNodeWithText("项目概览.pdf").performClick()
+        text(R.string.mt_cancel).performClick()
+        assertTrue(peer.actions.none { it.first == "upload" })
+        if (size == "PhonePortrait") text(R.string.workspace_remote).performClick()
         button(R.string.mt_refresh).assertIsDisplayed()
         app.onNodeWithText(peer.file).performClick()
         receive()

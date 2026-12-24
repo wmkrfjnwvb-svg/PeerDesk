@@ -61,12 +61,13 @@ struct DevicesScreen: View {
                 }
             }
             .frame(maxWidth: 960)
-            .padding(.horizontal, 18).padding(.vertical, 12)
+            .padding(.horizontal, widthClass == .regular ? 36 : 20).padding(.vertical, 12)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
+        .modifier(MainPageBackground())
         .background(Color.peerBackground)
-        .navigationTitle("Devices")
+        .navigationTitle("My devices")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -115,16 +116,15 @@ struct DevicesScreen: View {
                 }
             }
             .padding(.leading, 12).padding(.trailing, search.isEmpty ? 12 : 2).frame(minHeight: 46)
-            .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(
-                searching ? Color.peerBlue : Color.peerMuted.opacity(0.45), lineWidth: searching ? 2 : 1))
+            .background(Color.peerField, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(
+                searching ? Color.peerBlue : Color.clear, lineWidth: 2))
             Button { favorites.toggle() } label: {
                 Image(systemName: favorites ? "star.fill" : "star").font(.title3)
                     .foregroundStyle(favorites ? Color.peerAction : Color.peerMuted)
                     .frame(width: 46, height: 46)
-                    .background(favorites ? Color.peerSoft : Color.peerSurface, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(
-                        favorites ? Color.peerBlue : Color.peerMuted.opacity(0.45)))
+                    .background(favorites ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Favorites only")
             .accessibilityAddTraits(favorites ? .isSelected : [])
@@ -136,7 +136,10 @@ struct DevicesScreen: View {
         let suspended = owner != nil && (account.busy || !account.loaded)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                if owner == nil { Text("On this device").font(.headline) }
+                if owner == nil {
+                    if account.profile == nil { Text("All devices").font(.headline) }
+                    else { Text("On this device").font(.headline) }
+                }
                 else { Text("Account devices").font(.headline) }
                 Text(verbatim: "\(entries.count)").font(.subheadline.monospacedDigit()).foregroundStyle(Color.peerMuted)
                 Spacer(minLength: 0)
@@ -183,8 +186,16 @@ struct DevicesScreen: View {
 
     private func deviceCard(_ entry: BookEntry, owner: String?) -> some View {
         let recent = session.history.devices.first { $0.code == entry.code && $0.server == session.form.endpoint }
-        let code = [entry.code.prefix(3), entry.code.dropFirst(3).prefix(3), entry.code.suffix(3)].joined(separator: " ")
-        let icon = recent?.os == "macOS" ? "apple.logo" : recent?.os == "Android" ? "smartphone" : "desktopcomputer"
+        let code: String = [entry.code.prefix(3), entry.code.dropFirst(3).prefix(3), entry.code.suffix(3)].joined(separator: " ")
+        let icon: String
+        switch recent?.os {
+        case "macOS": icon = "laptopcomputer"
+        case "Android": icon = "smartphone"
+        case "Linux": icon = "server.rack"
+        default: icon = "desktopcomputer"
+        }
+        let os = recent?.os ?? ""
+        let detail = os.isEmpty ? code : os + "   " + code
         let wide = (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize
         return VStack(spacing: 6) {
             HStack(spacing: 6) {
@@ -203,8 +214,8 @@ struct DevicesScreen: View {
                                         .accessibilityLabel("Favorite")
                                 }
                             }
-                            Text(verbatim: code).font(.subheadline.monospacedDigit()).foregroundStyle(Color.peerMuted)
-                                .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).minimumScaleFactor(0.9)
+                            Text(verbatim: detail).font(.footnote.monospacedDigit()).foregroundStyle(Color.peerMuted)
+                                .lineLimit(typeSize.isAccessibilitySize ? 3 : 2).minimumScaleFactor(0.9)
                         }
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())

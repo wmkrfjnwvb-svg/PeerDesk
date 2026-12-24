@@ -258,6 +258,18 @@ private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inli
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::upload)
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream"), model::save)
+    val chooseDocuments = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::selectDocuments)
+    var selected by remember(model, model.path) { mutableStateOf<SelectedDocument?>(null) }
+    selected?.let { document ->
+        AlertDialog(onDismissRequest = { selected = null },
+            title = { Text(stringResource(R.string.workspace_upload)) },
+            text = { Text(stringResource(R.string.workspace_upload_confirm, document.name, model.path)) },
+            confirmButton = {
+                TextButton({ selected = null; model.uploadSelected(document) },
+                    enabled = model.idle && document in model.documents) { Text(stringResource(R.string.workspace_upload)) }
+            },
+            dismissButton = { TextButton({ selected = null }) { Text(stringResource(R.string.mt_cancel)) } })
+    }
     val staged = model.toSave
     LaunchedEffect(model.promptSave, staged) {
         if (model.promptSave && staged != null) {
@@ -378,22 +390,48 @@ private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inli
 
     // The document provider, not a guessed path, grants access to each local file.
     @Composable fun localFiles() {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = if (compact) 8.dp else 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (paired) Text(stringResource(R.string.workspace_local), Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            if (model.transfer == null && staged == null) {
-                Text(stringResource(if (path.isEmpty()) R.string.workspace_destination else R.string.workspace_picker),
-                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-                if (path.isNotEmpty()) UploadButton(upload, model.idle, Modifier.heightIn(min = 48.dp))
+        val docs = model.documents
+        val busy = model.transfer != null || staged != null
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 4.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.size(20.dp))
+                Text(stringResource(if (paired) R.string.workspace_local else R.string.workspace_selected),
+                    Modifier.weight(1f).padding(start = 8.dp).semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                if (docs.isNotEmpty()) IconButton(model::clearDocuments, enabled = !busy) {
+                    Icon(Icons.Default.Close, stringResource(R.string.workspace_deselect))
+                }
             }
+            if (!busy) {
+                if (docs.isEmpty()) Text(stringResource(R.string.workspace_select_note),
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton({ chooseDocuments.launch(arrayOf("*/*")) }, enabled = idle && !model.readingSelection,
+                        modifier = Modifier.heightIn(min = 48.dp), shape = ControlShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        Text(stringResource(R.string.workspace_choose))
+                    }
+                    if (path.isNotEmpty() && paired) UploadButton(upload, model.idle, Modifier.heightIn(min = 48.dp))
+                }
+                if (path.isEmpty()) Text(stringResource(R.string.workspace_destination),
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            }
+            if (model.readingSelection) LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+    }
+    @Composable fun authorizedFiles() {
+        model.documents.forEach { doc ->
+            FileRow(doc.name, doc.size?.takeIf { it >= 0 }?.let { size(it) }.orEmpty(),
+                false, idle && path.isNotEmpty(), compact, local = true) { selected = doc }
         }
     }
     if (paired) {
         Row(Modifier.weight(1f).fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth(.39f).fillMaxHeight().verticalScroll(rememberScrollState())) {
+            Column(Modifier.fillMaxWidth(.46f).fillMaxHeight().verticalScroll(rememberScrollState())) {
                 localFiles()
                 transferStatus()
+                authorizedFiles()
             }
             VerticalDivider(color = colors.outlineVariant)
             Column(Modifier.weight(1f).fillMaxHeight()) { folderList() }
@@ -418,6 +456,7 @@ private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inli
         if (!compact && local) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 localFiles()
+                authorizedFiles()
                 if (path.isNotEmpty() && model.transfer == null && staged == null) {
                     TextButton({ local = false }, Modifier.padding(horizontal = 12.dp)) {
                         Text(stringResource(R.string.workspace_remote) + "  ·  " + path, maxLines = 2,
@@ -453,9 +492,9 @@ private fun FileEmpty(message: Int, compact: Boolean, retry: (() -> Unit)? = nul
 }
 
 @Composable
-private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean, compact: Boolean, choose: () -> Unit) {
+private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean, compact: Boolean, local: Boolean = false, choose: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val download = stringResource(R.string.mt_download)
+    val download = stringResource(if (local) R.string.workspace_upload else R.string.mt_download)
     Row(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button,
         onClickLabel = if (folder) null else download, onClick = choose)
         .heightIn(min = if (compact) 48.dp else 66.dp).padding(horizontal = 20.dp, vertical = if (compact) 4.dp else 10.dp),
@@ -470,7 +509,7 @@ private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean
         }
         val action = Modifier.size(22.dp).alpha(if (enabled) 1f else .48f)
         if (folder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, action, tint = colors.onSurfaceVariant)
-        else Icon(painterResource(R.drawable.ic_tool_download), download, action, tint = colors.primary)
+        else Icon(painterResource(if (local) R.drawable.ic_tool_upload else R.drawable.ic_tool_download), download, action, tint = colors.primary)
     }
     HorizontalDivider(Modifier.padding(start = 62.dp, end = 20.dp), color = colors.outlineVariant)
 }

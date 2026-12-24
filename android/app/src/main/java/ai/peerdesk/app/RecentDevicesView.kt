@@ -51,13 +51,13 @@ internal fun RecentDevicesView(
             }
         }
         if (search) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
-            label = { Text(stringResource(R.string.workspace_search)) }, shape = ControlShape)
+            label = { Text(stringResource(R.string.workspace_search)) }, colors = workspaceFieldColors(), shape = ControlShape)
         if (matches.size > 3) {
             TextButton(onClick = { expanded = !expanded }) {
                 Text(stringResource(if (expanded) R.string.recent_collapse else R.string.recent_all))
             }
         }
-        Surface(color = MaterialTheme.colorScheme.surface) {
+        Surface(color = MaterialTheme.colorScheme.workspaceSurface) {
             Column {
                 val shown = if (expanded) matches else matches.take(3)
                 shown.forEachIndexed { i, d ->

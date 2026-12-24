@@ -184,7 +184,7 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, onAction: (Devic
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
+        color = MaterialTheme.colorScheme.workspaceSurface,
     ) {
         Column(
             modifier = Modifier.padding(vertical = if (low) 0.dp else 8.dp),
@@ -215,6 +215,7 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, onAction: (Devic
             val scope = rememberCoroutineScope()
             OutlinedTextField(
                 value = ui.code,
+                colors = workspaceFieldColors(),
                 shape = ControlShape,
                 textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
                 onValueChange = vm::setCode,

@@ -876,12 +876,12 @@ impl Viewer {
         self.power_step(ctx, s, live);
         let counts = self.counts();
         let kind = self.server_kind();
-        // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认在顶部居中，
+        // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认靠下或使用右侧留白，
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
         let screen = ctx.screen_rect();
         let mut control = live && !waiting && !self.handle.view_only();
-        let picture_visible = self.texture.is_some() || self.showing_yuv;
+        let picture_visible = !waiting;
         if !self.orientation_set && picture_visible {
             // Prefer the pillarbox gutter on wide windows; otherwise use the lower edge.
             let frame = fit(screen, self.size, ctx.pixels_per_point(), self.original);
@@ -924,6 +924,7 @@ impl Viewer {
             at.y =
                 at.y.clamp(screen.top(), (screen.bottom() - 76.).max(screen.top()));
         }
+        let mut request_disconnect = false;
         egui::Area::new(egui::Id::new((
             "assistant",
             self.id,
@@ -1006,8 +1007,7 @@ impl Viewer {
                             .clicked()
                         {
                             self.confirm_stop = false;
-                            self.stop();
-                            outcome.open = false;
+                            request_disconnect = true;
                         }
                     });
                     return;
@@ -1172,9 +1172,11 @@ impl Viewer {
                         return;
                     }
                 }
+                // Keep the exit and collapse controls outside the scroller even
+                // when a vertical strip is dragged into a very short window.
                 egui::ScrollArea::new([!vertical, vertical])
                     .max_height(if vertical {
-                        (screen.height() - 90.).max(space::S48)
+                        (screen.height() - 128.).max(space::S48)
                     } else if stacked {
                         2. * space::S44
                     } else {
@@ -1656,40 +1658,17 @@ impl Viewer {
                             if !tiny {
                                 ui.separator();
                             }
-                            let (label, glyph) = if self.phase.is_ended() {
-                                (s.close, icon::X_CIRCLE)
-                            } else {
-                                (s.disconnect, icon::PHONE_DISCONNECT)
-                            };
-                            let stop = if compact || (!stacked && screen.width() < 930.) {
-                                ui.spacing_mut().button_padding.x = space::S4;
-                                let button = egui::Button::new(text_color(
-                                    glyph,
-                                    font::ICON,
-                                    p.problem.text,
-                                ))
-                                .fill(p.surface)
-                                .corner_radius(super::theme::radius::CONTROL)
-                                .min_size(egui::Vec2::splat(ControlSize::Small.height()));
-                                let stop = ui.add(button);
-                                stop.widget_info(|| {
-                                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
-                                });
-                                stop.on_hover_text(label)
-                            } else {
-                                ui.add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{glyph}  {label}"))
-                                            .color(p.problem.text),
-                                    )
-                                    .min_size(vec2(0., ControlSize::Small.height()))
-                                    .frame_when_inactive(false),
+                            if !vertical
+                                && disconnect_button(
+                                    ui,
+                                    &p,
+                                    s,
+                                    self.phase.is_ended(),
+                                    compact || (!stacked && screen.width() < 930.),
                                 )
-                            };
-                            if stop.clicked() {
+                            {
                                 if self.phase.is_ended() {
-                                    self.stop();
-                                    outcome.open = false;
+                                    request_disconnect = true;
                                 } else {
                                     self.confirm_stop = true;
                                 }
@@ -1712,6 +1691,17 @@ impl Viewer {
                             }
                         });
                     });
+                if vertical {
+                    ui.vertical_centered(|ui| {
+                        if disconnect_button(ui, &p, s, self.phase.is_ended(), true) {
+                            if self.phase.is_ended() {
+                                request_disconnect = true;
+                            } else {
+                                self.confirm_stop = true;
+                            }
+                        }
+                    });
+                }
             });
             // 剪贴板提示：工具条下方显示 6 秒
             if let Some((text, at)) = &self.clip_toast {
@@ -1987,12 +1977,22 @@ impl Viewer {
             }
         }
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
+        if self.closing || self.confirm_stop || request_disconnect {
+            // A remote key can still be held down when the close prompt opens.
+            if let Some(event) = self.input.release_all() {
+                let _ = self.handle.send(event);
+            }
+            control = false;
+        }
         control &= matches!(self.phase, ViewPhase::Connected { .. });
         self.forward_input(ctx, picture, control);
-        if ctx.input(|i| i.viewport().close_requested()) {
+        let window_close = ctx.input(|i| i.viewport().close_requested());
+        if request_disconnect || window_close {
             if super::paste::ask_on_close(self.busy_transfers) {
                 // 这台设备上还有文件在传：先问继续在后台传，还是结束
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if window_close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
                 self.closing = true;
             } else {
                 self.stop();
@@ -2325,6 +2325,37 @@ fn ended_report(status: &super::state::Status, s: &Strings) -> String {
 
 fn text_color(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).size(size).color(color)
+}
+
+fn disconnect_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    ended: bool,
+    compact: bool,
+) -> bool {
+    let (label, glyph) = if ended {
+        (s.close, icon::X_CIRCLE)
+    } else {
+        (s.disconnect, icon::PHONE_DISCONNECT)
+    };
+    let stop = if compact {
+        ui.spacing_mut().button_padding.x = space::S4;
+        let button = egui::Button::new(text_color(glyph, font::ICON, p.problem.text))
+            .fill(p.surface)
+            .corner_radius(super::theme::radius::CONTROL)
+            .min_size(egui::Vec2::splat(ControlSize::Small.height()));
+        let stop = ui.add(button);
+        stop.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        stop.on_hover_text(label)
+    } else {
+        ui.add(
+            egui::Button::new(RichText::new(format!("{glyph}  {label}")).color(p.problem.text))
+                .min_size(vec2(0., ControlSize::Small.height()))
+                .frame_when_inactive(false),
+        )
+    };
+    stop.clicked()
 }
 
 /// 常驻文字和选中标记，触屏不需要悬停就能找到开关。
@@ -2733,6 +2764,25 @@ mod control_flow_tests {
             screen.click(icon::DOTS_THREE);
             screen.position(icon::CORNERS_OUT);
             screen.position(icon::SPEAKER_SLASH);
+        }
+    }
+
+    #[test]
+    fn vertical_short_window_keeps_disconnect_and_transfer_guard() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.click(icon::DOTS_SIX_VERTICAL);
+            screen.size = vec2(320., 240.);
+            screen.position(icon::CARET_UP);
+            screen.viewer.set_busy_transfers(1);
+            screen.click(icon::PHONE_DISCONNECT);
+            assert!(screen.viewer.confirm_stop);
+            screen.click(s.disconnect);
+            assert!(screen.viewer.closing);
+            assert!(screen
+                .last
+                .as_ref()
+                .is_some_and(|out| out.open && !out.stop_transfers));
         }
     }
 

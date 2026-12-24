@@ -25,7 +25,7 @@
     <string name="mt_cancel">取消</string>
     <string name="mt_discard">放弃保存</string>
     <string name="mt_save">保存到本机</string>
-    <string name="mt_upload">上传本机文件到此处</string>
+    <string name="mt_upload">上传</string>
     <string name="mt_download">下载</string>
     <string name="mt_input">输入命令</string>
     <string name="mt_send">发送</string>

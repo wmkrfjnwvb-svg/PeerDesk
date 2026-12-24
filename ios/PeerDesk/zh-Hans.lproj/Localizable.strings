@@ -192,3 +192,5 @@
 "Choose a remote folder before uploading." = "请先选择远端文件夹。";
 "Only files you choose are shown here." = "这里只显示你选择的本机文件。";
 "New connection" = "新连接";
+"My devices" = "我的设备";
+"Use a custom server" = "使用自定义服务器";

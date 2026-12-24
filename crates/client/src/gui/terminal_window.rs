@@ -111,6 +111,7 @@ pub struct TerminalWindow {
     pub open: bool,
     switch: Option<(String, &'static str)>,
     session_tools: bool,
+    end_requested: Option<(String, u32)>,
     id: ViewportId,
     tabs: Vec<Entry>,
     active: usize,
@@ -216,6 +217,7 @@ impl TerminalWindow {
             open: false,
             switch: None,
             session_tools: false,
+            end_requested: None,
             id: ViewportId::from_hash_of("peerdesk-terminal"),
             tabs: Vec::new(),
             active: 0,
@@ -243,7 +245,6 @@ impl TerminalWindow {
         self.s = s;
     }
 
-    /// 打开这台设备的终端：先列出它上面的会话，有就让用户选接回哪个，没有就新开一个。
     pub(super) fn take_switch(&mut self) -> Option<(String, &'static str)> {
         self.switch.take()
     }
@@ -271,6 +272,7 @@ impl TerminalWindow {
         }
     }
 
+    /// 打开这台设备的终端：先列出它上面的会话，有就让用户选接回哪个，没有就新开一个。
     pub fn open_for(&mut self, device: &str) {
         self.session_tools = false;
         self.open = true;
@@ -483,6 +485,9 @@ impl TerminalWindow {
         let scheme = *Scheme::for_dark(dark);
         let active = self.active;
         for (i, e) in self.tabs.iter_mut().enumerate() {
+            if i != active || self.picker.is_some() || !e.view.tab().can_type() {
+                e.cache.next_key = egui::Modifiers::NONE;
+            }
             if i != active {
                 let mut clock = Instant::now;
                 e.view.pump(now, Duration::from_millis(1), &mut clock);
@@ -579,6 +584,7 @@ impl TerminalWindow {
             .with_min_inner_size([480.0, 300.0]);
         ctx.show_viewport_immediate(self.id, builder, |ctx, _| {
             if ctx.input(|i| i.viewport().close_requested()) {
+                self.end_requested = None;
                 // 关窗口：所有标签脱离，会话留在对方电脑上，下次打开可以接回
                 self.open = false;
                 self.tabs.clear();
@@ -776,6 +782,7 @@ impl TerminalWindow {
             return;
         };
         if !entry.view.tab().can_type() {
+            entry.cache.next_key = egui::Modifiers::NONE;
             ui.disable();
         }
         ui.horizontal_centered(|ui| {
@@ -834,9 +841,46 @@ impl TerminalWindow {
         });
     }
 
+    fn request_end(&mut self) {
+        self.end_requested = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.view.tab().id().map(|id| (tab.view.device.clone(), id)));
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
         let s = self.s;
         ui.horizontal_centered(|ui| {
+            if let Some((device, id)) = self.end_requested.take() {
+                let same_shell = self.picker.is_none()
+                    && self.tabs.get(self.active).is_some_and(|tab| {
+                        tab.view.device == device
+                            && tab.view.tab().id() == Some(id)
+                            && tab.view.tab().can_type()
+                    });
+                if same_shell {
+                    let cancel =
+                        secondary_button(ui, p, s.cancel, ControlSize::Small, true).clicked();
+                    let end =
+                        super::theme::danger_button(ui, p, s.term_end_session, ControlSize::Small)
+                            .on_hover_text(s.term_end_hint)
+                            .clicked();
+                    ui.add(egui::Label::new(format!("{device} · Shell {id}")).truncate())
+                        .on_hover_text(s.term_end_hint);
+                    if end {
+                        if self
+                            .tabs
+                            .get_mut(self.active)
+                            .is_some_and(|tab| tab.view.end_session())
+                        {
+                            self.detach(self.active);
+                        }
+                    } else if !cancel {
+                        self.end_requested = Some((device, id));
+                    }
+                    return;
+                }
+            }
             if self.picker.is_none() {
                 if quiet_icon(
                     ui,
@@ -891,9 +935,7 @@ impl TerminalWindow {
                             .clicked()
                         {
                             self.session_tools = false;
-                            if self.tabs[self.active].view.end_session() {
-                                self.detach(self.active);
-                            }
+                            self.request_end();
                         }
                     });
                     return;
@@ -990,11 +1032,7 @@ impl TerminalWindow {
                         .clicked()
                     {
                         ui.close();
-                        if let Some(e) = self.tabs.get_mut(self.active) {
-                            if e.view.end_session() {
-                                self.detach(self.active);
-                            }
-                        }
+                        self.request_end();
                     }
                 });
             });
@@ -1572,6 +1610,23 @@ mod ui_tests {
         assert_eq!(bar.window.current_device().as_deref(), Some("A"));
         bar.window.focus_for("unrelated");
         assert_eq!(bar.window.current_device().as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn end_session_is_confirmed_only_for_the_requested_shell() {
+        let mut bar = Strip::new();
+        bar.window.preview(Preview::Live, b"$ ", true);
+        bar.click(520., icon::MONITOR);
+        bar.click(520., icon::PHONE_DISCONNECT);
+        assert!(bar.window.end_requested.is_some());
+        bar.click(520., EN.cancel);
+        assert!(bar.window.end_requested.is_none());
+        assert_eq!(bar.window.tabs.len(), 1);
+        bar.window.request_end();
+        bar.window.add_tab("other", Tab::open(), false);
+        bar.frame(520., vec![]);
+        assert!(bar.window.end_requested.is_none());
+        assert_eq!(bar.window.tabs.len(), 2);
     }
 
     #[test]

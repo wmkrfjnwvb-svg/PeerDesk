@@ -584,11 +584,11 @@ impl FilesWindow {
         self.id
     }
 
-    /// 打开，并选中这个会话（助手上的“文件”按钮）。
     pub(super) fn take_switch(&mut self) -> Option<(String, &'static str)> {
         self.switch.take()
     }
 
+    /// 打开，并选中这个会话（助手上的“文件”按钮）。
     pub fn open_for(&mut self, title: &str) {
         self.session_tools = false;
         self.open = true;
@@ -895,6 +895,8 @@ impl FilesWindow {
             remote_dir.to_owned(),
             names,
         );
+        // 拖放、粘贴、右键菜单和顶部按钮都要显示新任务和失败原因。
+        self.history = None;
         // 记下走哪台设备：关了窗口、或者窗口换了设备，任务还是传给它
         if let Some(device) = self.session.clone() {
             self.queue.set_device(id, &device);
@@ -1909,7 +1911,6 @@ impl FilesWindow {
                         .clicked()
                         {
                             self.send_selection(side);
-                            self.history = Some(true);
                         }
                         let history = if s.lang == super::i18n::Lang::Zh {
                             "传输记录"

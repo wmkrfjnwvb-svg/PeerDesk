@@ -12,6 +12,8 @@ extension Color {
         })
     }
 
+    static let peerPage = peer(light: 0xEDF1F6, dark: 0x111318)
+    static let peerField = peer(light: 0xFFFFFF, dark: 0x20242B)
     static let peerBackground = peer(light: 0xFFFFFF, dark: 0x111318)
     static let peerSurface = peer(light: 0xFFFFFF, dark: 0x1A1D23)
     static let peerInset = peer(light: 0xF6F8FA, dark: 0x20242B)
@@ -24,6 +26,22 @@ extension Color {
     static let peerWarning = peer(light: 0x854D0E, dark: 0xFACC6B)
     static let terminalBackground = peer(light: 0x142031, dark: 0x101A28)
     static let terminalInk = peer(light: 0xE6EDF7, dark: 0xE6EDF7)
+}
+
+// Keep the system navigation appearance in dark mode.
+struct MainPageBackground: ViewModifier {
+    var enabled = true
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        if enabled && scheme == .light {
+            content.background(Color.peerPage)
+                .toolbarBackground(Color.white, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+        } else {
+            content
+        }
+    }
 }
 
 struct PeerActionStyle: ButtonStyle {

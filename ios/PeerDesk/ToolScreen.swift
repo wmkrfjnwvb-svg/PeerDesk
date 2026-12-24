@@ -124,6 +124,9 @@ struct ToolScreen: View {
 }
 
 struct TransfersScreen: View {
+    var isTab = false
+    @Environment(\.colorScheme) private var scheme
+    private var lightTab: Bool { isTab && scheme == .light }
     @EnvironmentObject private var session: Session
 
     var body: some View {
@@ -145,9 +148,14 @@ struct TransfersScreen: View {
                         Spacer(minLength: 0)
                         Image(systemName: "checkmark.circle").foregroundStyle(Color.peerSuccess)
                     }.frame(minHeight: 56)
-                }.listStyle(.plain)
+                        .listRowBackground(lightTab ? Color.peerPage : nil)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(lightTab ? .hidden : .automatic)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(MainPageBackground(enabled: isTab))
         .navigationTitle("Transfers")
         .toolbar {
             if !session.transfers.isEmpty {

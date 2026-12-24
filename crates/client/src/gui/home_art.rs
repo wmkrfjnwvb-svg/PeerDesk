@@ -16,10 +16,11 @@ pub(super) fn workspace(rect: Rect, split: f32, p: &Palette) -> Shape {
 /// Two translucent ribbons beneath the credentials, clipped to the card corners.
 pub(super) fn waves(rect: Rect, p: &Palette) -> Shape {
     let mut mesh = egui::Mesh::default();
+    const STEPS: u32 = 80;
     for band in [0_u32, 1] {
-        let offset = mesh.vertices.len() as u32;
-        for step in 0..=80 {
-            let t = step as f32 / 80.;
+        let offset = band * (STEPS + 1) * 2;
+        for step in 0..=STEPS {
+            let t = step as f32 / STEPS as f32;
             let x = t * rect.width();
             let inset = (12. - x.min(rect.width() - x)).max(0.);
             let corner = 12. - (144. - inset * inset).sqrt();

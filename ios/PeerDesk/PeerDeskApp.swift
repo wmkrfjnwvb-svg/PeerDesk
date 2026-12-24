@@ -74,24 +74,21 @@ struct DevicePair: View {
 
 private struct ConnectScreen: View {
     @ObservedObject var session: Session
-    @Environment(\.scenePhase) private var scene
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.verticalSizeClass) private var heightClass
-    @State private var reveal = false
     @State private var serverOpen = false
     @Binding var askingPassword: Bool
     @State private var search = ""
     @State private var expanded = false
     @State private var platform = ""
     @State private var showCodeError = false
-    @State private var confirmStart = false
     @FocusState private var field: Field?
-    private enum Field { case password, code, server }
+    private enum Field { case code, server }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: heightClass == .compact ? 12 : 24) {
+            VStack(spacing: 0) {
                 HStack {
                     Brand()
                     Spacer()
@@ -102,45 +99,40 @@ private struct ConnectScreen: View {
                         }.frame(minWidth: 44, minHeight: 44)
                     }.accessibilityIdentifier("home.account")
                 }
-                if !session.notice.isEmpty {
-                    Label(session.notice, systemImage: "info.circle")
-                        .font(.callout).foregroundStyle(Color.peerMuted)
-                }
-                let wide = (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize
-                let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 40)) :
-                    AnyLayout(VStackLayout(alignment: .leading, spacing: 24))
-                layout {
-                    credentials.frame(maxWidth: .infinity, alignment: .leading)
-                    options.frame(maxWidth: wide ? 380 : .infinity, alignment: .leading)
-                }
-                recent
-                Text("Leaving PeerDesk ends the session.")
-                    .font(.footnote).foregroundStyle(Color.peerMuted)
+                .frame(maxWidth: (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize ? 1120 : 560)
+                .padding(.horizontal, widthClass == .regular ? 36 : 20)
+                .padding(.vertical, heightClass == .compact ? 6 : 8)
+                .frame(maxWidth: .infinity)
+                .background(Color.peerBackground)
+                content
             }
-            .frame(maxWidth: (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize ? 1120 : 560)
-            .padding(.horizontal, widthClass == .regular ? 36 : 20)
-            .padding(.vertical, heightClass == .compact ? 6 : 14)
-            .frame(maxWidth: .infinity)
         }
-        .background(Color.peerBackground)
+        .background(Color.peerPage)
         .scrollDismissesKeyboard(.interactively)
-        .sheet(isPresented: $askingPassword, onDismiss: {
-            reveal = false
-            field = nil
-            if confirmStart {
-                confirmStart = false
-                if scene == .active { session.start() }
+        .onChange(of: session.form.code) { _, _ in showCodeError = false }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: heightClass == .compact ? 12 : 24) {
+            if !session.notice.isEmpty {
+                Label(session.notice, systemImage: "info.circle")
+                    .font(.callout).foregroundStyle(Color.peerMuted)
             }
-        }) { passwordSheet }
-        .onDisappear { reveal = false }
-        .onChange(of: session.form.code) { _, _ in
-            showCodeError = false
-            reveal = false
+            let wide = (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize
+            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 40)) :
+                AnyLayout(VStackLayout(alignment: .leading, spacing: 24))
+            layout {
+                credentials.frame(maxWidth: .infinity, alignment: .leading)
+                options.frame(maxWidth: wide ? 380 : .infinity, alignment: .leading)
+            }
+            recent
+            Text("Leaving PeerDesk ends the session.")
+                .font(.footnote).foregroundStyle(Color.peerMuted)
         }
-        .onChange(of: session.form.endpoint) { _, _ in reveal = false }
-        .onChange(of: scene) { _, state in
-            if state != .active { reveal = false }
-        }
+        .frame(maxWidth: (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize ? 1120 : 560)
+        .padding(.horizontal, widthClass == .regular ? 36 : 20)
+        .padding(.vertical, heightClass == .compact ? 6 : 14)
+        .frame(maxWidth: .infinity)
     }
 
     private func requestPassword() {
@@ -151,12 +143,6 @@ private struct ConnectScreen: View {
         }
         field = nil
         askingPassword = true
-    }
-
-    private func submitPassword() {
-        guard session.form.ready else { field = .password; return }
-        confirmStart = true
-        askingPassword = false
     }
 
     private var modePicker: some View {
@@ -244,74 +230,6 @@ private struct ConnectScreen: View {
         }
     }
 
-    private var passwordSheet: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Label(session.action.title, systemImage: session.action.icon).font(.title3.bold())
-                    Text(verbatim: RecentDevice(form: session.form, name: nil, os: nil).formattedCode)
-                        .font(.title.monospacedDigit())
-                    if !session.form.endpoint.isEmpty {
-                        Text(verbatim: session.form.endpoint).font(.footnote).foregroundStyle(Color.peerMuted)
-                    }
-                    password
-                    Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
-                        .font(.subheadline).frame(minHeight: 44)
-                        .disabled(session.form.code.count != 9)
-                    if session.passwordNotice.isEmpty {
-                        Text("Use a temporary or security password.").font(.footnote).foregroundStyle(Color.peerMuted)
-                    } else {
-                        Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
-                            .font(.footnote).foregroundStyle(Color.peerWarning)
-                    }
-                    Button(action: submitPassword) {
-                        Text("Connect").font(.headline).frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(PeerActionStyle())
-                    .disabled(!session.form.ready)
-                    .accessibilityIdentifier("home.authenticate")
-                }
-                .padding(20)
-            }
-            .navigationTitle("Password").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { askingPassword = false }
-                }
-            }
-            .onAppear { if session.form.password.isEmpty { field = .password } }
-        }
-        .presentationDetents([.height(448), .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private var password: some View {
-        HStack {
-            Group {
-                if reveal {
-                    TextField("Password", text: $session.form.password)
-                } else {
-                    SecureField("Password", text: $session.form.password)
-                }
-            }
-            .accessibilityIdentifier("home.password")
-            .textContentType(.password)
-            .privacySensitive()
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .focused($field, equals: .password)
-            .submitLabel(.go)
-            .onSubmit { submitPassword() }
-            Button { reveal.toggle() } label: {
-                Image(systemName: reveal ? "eye.slash" : "eye")
-                    .frame(width: 44, height: 44)
-            }
-            .foregroundStyle(Color.peerMuted)
-            .accessibilityLabel(reveal ? Text("Hide password") : Text("Show password"))
-        }
-        .fieldStyle(field == .password)
-    }
-
     private func connect(_ device: RecentDevice, action: DeviceAction) {
         session.select(device)
         session.selectTool(action)
@@ -345,7 +263,7 @@ private struct ConnectScreen: View {
                     }
                 }
                 .font(.subheadline).padding(.horizontal, 8).frame(maxWidth: wide ? 230 : 142, minHeight: 44)
-                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.peerField, in: RoundedRectangle(cornerRadius: 8))
                 Menu {
                     Button("All devices") { platform = "" }
                     ForEach(platforms, id: \.self) { option in
@@ -488,7 +406,7 @@ extension View {
     func fieldStyle(_ focused: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         return self.padding(.horizontal, 12).frame(minHeight: 52)
-            .background(Color.peerInset, in: shape)
+            .background(Color.peerField, in: shape)
             .overlay(shape.strokeBorder(focused ? Color.peerBlue : Color.peerMuted.opacity(0.42),
                                         lineWidth: focused ? 2 : 1))
     }
@@ -499,7 +417,102 @@ extension View {
     }
 }
 
+// Present above the tab container. Device selection can change the selected
+// tab in the same transaction, before its navigation stack is visible.
+private struct PasswordPrompt: View {
+    @ObservedObject var session: Session
+    @Binding var askingPassword: Bool
+    @Binding var confirmStart: Bool
+    @Environment(\.scenePhase) private var scene
+    @FocusState private var focused: Bool
+    @State private var reveal = false
+
+    private func submitPassword() {
+        guard session.form.ready else { focused = true; return }
+        confirmStart = true
+        askingPassword = false
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Label(session.action.title, systemImage: session.action.icon).font(.title3.bold())
+                    Text(verbatim: RecentDevice(form: session.form, name: nil, os: nil).formattedCode)
+                        .font(.title.monospacedDigit())
+                    if !session.form.endpoint.isEmpty {
+                        Text(verbatim: session.form.endpoint).font(.footnote).foregroundStyle(Color.peerMuted)
+                    }
+                    password
+                    Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
+                        .font(.subheadline).frame(minHeight: 44)
+                        .disabled(session.form.code.count != 9)
+                    if session.passwordNotice.isEmpty {
+                        Text("Use a temporary or security password.").font(.footnote).foregroundStyle(Color.peerMuted)
+                    } else {
+                        Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
+                            .font(.footnote).foregroundStyle(Color.peerWarning)
+                    }
+                    Button(action: submitPassword) {
+                        Text("Connect").font(.headline).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PeerActionStyle())
+                    .disabled(!session.form.ready)
+                    .accessibilityIdentifier("home.authenticate")
+                }
+                .padding(20)
+            }
+            .navigationTitle("Password").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { askingPassword = false }
+                }
+            }
+            .onAppear { if session.form.password.isEmpty { focused = true } }
+        }
+        .onChange(of: scene) { _, phase in
+            if phase != .active { reveal = false }
+        }
+        .overlay {
+            if scene != .active {
+                Color.peerSurface.ignoresSafeArea().overlay { Brand() }
+            }
+        }
+        .presentationDetents([.height(448), .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var password: some View {
+        HStack {
+            Group {
+                if reveal {
+                    TextField("Password", text: $session.form.password)
+                } else {
+                    SecureField("Password", text: $session.form.password)
+                }
+            }
+            .accessibilityIdentifier("home.password")
+            .textContentType(.password)
+            .privacySensitive()
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused($focused)
+            .submitLabel(.go)
+            .onSubmit { submitPassword() }
+            Button { reveal.toggle() } label: {
+                Image(systemName: reveal ? "eye.slash" : "eye")
+                    .frame(width: 44, height: 44)
+            }
+            .foregroundStyle(Color.peerMuted)
+            .accessibilityLabel(reveal ? Text("Hide password") : Text("Show password"))
+        }
+        .fieldStyle(focused)
+    }
+}
+
 private struct Home: View {
+    @Environment(\.scenePhase) private var scene
+    @State private var confirmStart = false
     @ObservedObject var session: Session
     @State private var tab = 0
     @State private var askingPassword = false
@@ -519,10 +532,17 @@ private struct Home: View {
                     if session.idle && session.form.code.count == 9 { askingPassword = true }
                 }
             }.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag(1)
-            NavigationStack { TransfersScreen() }
+            NavigationStack { TransfersScreen(isTab: true) }
                 .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }.tag(3)
             NavigationStack { SettingsScreen(session: session) }
                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
+        }
+        .sheet(isPresented: $askingPassword, onDismiss: {
+            guard confirmStart else { return }
+            confirmStart = false
+            if scene == .active { session.start() }
+        }) {
+            PasswordPrompt(session: session, askingPassword: $askingPassword, confirmStart: $confirmStart)
         }
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarBackground(Color(uiColor: .systemBackground), for: .tabBar)

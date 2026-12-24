@@ -285,6 +285,16 @@ pub struct Strings {
     pub relay: &'static str,
     pub not_available: &'static str,
     pub live_stats_pending: &'static str,
+    /// 最大化主窗口。
+    pub maximize: &'static str,
+    /// 恢复窗口大小。
+    pub restore_window: &'static str,
+    /// 设备列表标题。
+    pub devices_title: &'static str,
+    /// 设备页连接入口。
+    pub new_connection: &'static str,
+    /// 传输页标题。
+    pub transfer_history: &'static str,
     /// 最小化主窗口。
     pub minimize: &'static str,
     pub close: &'static str,
@@ -1495,6 +1505,11 @@ pub const ZH: Strings = Strings {
     relay: "中继",
     not_available: "暂无",
     live_stats_pending: "会话结束时给出",
+    maximize: "最大化",
+    restore_window: "还原窗口",
+    devices_title: "我的设备",
+    new_connection: "新连接",
+    transfer_history: "传输记录",
     minimize: "最小化",
     close: "关闭",
     fps_limit: "帧率上限",
@@ -2173,6 +2188,11 @@ pub const EN: Strings = Strings {
     relay: "relay",
     not_available: "n/a",
     live_stats_pending: "shown when the session ends",
+    maximize: "Maximize",
+    restore_window: "Restore window",
+    devices_title: "My devices",
+    new_connection: "New connection",
+    transfer_history: "Transfer history",
     minimize: "Minimize",
     close: "Close",
     fps_limit: "Max fps",
