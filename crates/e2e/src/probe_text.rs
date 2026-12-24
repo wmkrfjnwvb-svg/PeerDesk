@@ -2,6 +2,8 @@
 //! This module is only compiled for the e2e experiment. The first twelve
 //! bytes of each probe belong to the estimator. No new packet, request,
 //! retransmission, or extra media sequence number is allowed.
+#[cfg(feature = "h264-startup-text")]
+mod startup;
 mod tile;
 use super::{Arc, Screen};
 const TAG: &[u8; 4] = b"PTS1";
@@ -27,6 +29,8 @@ pub(super) struct Sender {
     ready: u64,
     blocks: Vec<tile::Packet>,
     remaining: u64,
+    #[cfg(feature = "h264-startup-text")]
+    copies: startup::CopyBurst,
     #[cfg(feature = "h264-idle-text")]
     idle: IdleBurst,
 }
@@ -39,6 +43,8 @@ impl Sender {
             blocks: Vec::new(),
             // One minimum pacing burst, optionally followed by one idle burst.
             remaining: peerdesk_core::pacer::MIN_BURST_PACKETS,
+            #[cfg(feature = "h264-startup-text")]
+            copies: startup::CopyBurst::default(),
             #[cfg(feature = "h264-idle-text")]
             idle: IdleBurst::Waiting,
         }
@@ -122,6 +128,11 @@ impl Sender {
         };
         #[cfg(feature = "h264-idle-text")]
         self.observe_probe(_header);
+        #[cfg(feature = "h264-startup-text")]
+        if self.remaining == 0 && matches!(self.idle, IdleBurst::Waiting) {
+            self.copies.fill(_header, padding, &self.blocks);
+            return;
+        }
         if self.remaining == 0 || padding.iter().any(|&x| x != 0) {
             return;
         }
@@ -451,6 +462,32 @@ mod tests {
             assert_eq!(&probe(&mut s, group, i, false)[MARK..BEGIN], TAG);
         }
         s
+    }
+
+    #[cfg(feature = "h264-startup-text")]
+    #[test]
+    fn copies_are_bounded_and_do_not_consume_the_idle_queue() {
+        let group = 0x4000_0001;
+        let mut sender = initial(group);
+        let mut control = initial(group);
+        assert_eq!(probe(&mut sender, group, 4, true)[MARK], 1);
+        for i in [5, 6] {
+            let copy = probe(&mut sender, group, i, false);
+            let idle = probe(&mut control, 0x8000_0001, i - 5, false);
+            assert_eq!(&copy[MARK..BEGIN], TAG);
+            assert_eq!(&copy[BEGIN..], &idle[BEGIN..]);
+        }
+        assert_eq!(probe(&mut sender, group, 7, false)[MARK], 0);
+        let mut other = initial(group);
+        for i in 0..4 {
+            assert_eq!(
+                probe(&mut sender, 0x8000_0001, i, false),
+                probe(&mut other, 0x8000_0001, i, false)
+            );
+        }
+        let mut cancelled = initial(group);
+        cancelled.changed();
+        assert_eq!(probe(&mut cancelled, group, 4, false)[MARK], 0);
     }
 
     #[test]

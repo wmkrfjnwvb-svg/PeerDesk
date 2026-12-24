@@ -1,6 +1,7 @@
 //! Experimental cross-frame repair for the synchronous H.264 simulator.
 //! The encoder only changes two existing 1+1 RS protection packets. Each
-//! contains its usual duplicate XOR half of row zero of a static reference.
+//! contains its usual duplicate XOR half of an independent RS row for
+//! a static reference. A full field keeps the original row-zero fallback.
 //! The 6 redundant length bytes describe the older row. Sequence positions,
 //! lengths and the primary reassembler's ordinary delivery schedule stay put.
 use super::{DeliveryLog, MediaReceiver, MediaSender};
@@ -48,15 +49,15 @@ impl Shape {
         if bytes.len() != (usize::from(self.k) - 1) * WIDTH + usize::from(self.tail) {
             return Err(INVALID);
         }
-        Ok(crate::rs::first_repair_row(
-            bytes,
+        Ok(crate::rs::preview_row(
+            bytes.chunks(WIDTH),
             WIDTH,
             usize::from(self.m),
         ))
     }
     fn header(self, pos: u8) -> [u8; 6] {
         let [hi, lo] = self.tail.to_be_bytes();
-        [self.k, self.m, hi, lo, pos, 1]
+        [self.k, self.m, hi, lo, pos, 2]
     }
 }
 
@@ -107,9 +108,12 @@ impl Encoder {
                 && first.data.len() == WIDTH
                 && row.data.len() == WIDTH + RS_PARITY_PREFIX
             {
-                if let Some(bytes) = row.data.get(RS_PARITY_PREFIX..) {
-                    self.next = Some((h.frame_id, shape, bytes.to_vec()));
-                }
+                let extra = crate::rs::preview_row(
+                    originals.iter().map(|p| p.data.as_slice()),
+                    WIDTH,
+                    usize::from(m),
+                );
+                self.next = Some((h.frame_id, shape, extra));
             }
             return false;
         }
@@ -165,7 +169,7 @@ impl Mixed {
             m,
             tail: u16::from_be_bytes([hi, lo]),
         };
-        if ver != 1 || pos > 1 || !shape.valid() || !(HALF..=WIDTH).contains(&data.len()) {
+        if ver != 2 || pos > 1 || !shape.valid() || !(HALF..=WIDTH).contains(&data.len()) {
             return Err(INVALID);
         }
         let base = h
@@ -602,9 +606,89 @@ mod tests {
     }
 
     #[test]
+    fn independent_row_works_when_the_original_first_parity_is_present() {
+        // One missing data symbol beyond the ordinary protection budget.
+        // Exercise zero, one, and multiple missing parity rows, including a short tail.
+        for lost in [
+            &[2usize, 5, 7, 8, 11][..],
+            &[2, 5, 7, 26, 27],
+            &[2, 5, 7, 25, 27],
+            &[2, 24, 26, 27, 28],
+        ] {
+            let mut encoder = Encoder::default();
+            let mut wire = Vec::new();
+            let mut expected = Vec::new();
+            for (id, n) in [(2u32, 24 * WIDTH + 307), (3, 699), (4, 1090)] {
+                let bytes = (0..n)
+                    .map(|i| (i * 173 + i / 19 + usize::try_from(id).unwrap()).to_le_bytes()[0])
+                    .collect::<Vec<_>>();
+                let orig = fragment(id, id - 1, &bytes, WIDTH).unwrap();
+                let mut parity = rs_parity_for(&orig, 150);
+                let before = parity.clone();
+                let mixed = encoder.protect(&orig, &mut parity, id == 2);
+                if id == 2 {
+                    assert_eq!(before, parity);
+                    assert_eq!(parity.len(), 4);
+                }
+                expected.push(bytes);
+                wire.extend(orig.into_iter().map(|x| (x, false)));
+                wire.extend(parity.into_iter().map(|x| (x, mixed)));
+            }
+            let mut rx = Reassembler::new(200_000, 16);
+            rx.set_keyframe_grace(true);
+            rx.set_fec(Fec::Rs);
+            let key = fragment(1, 1, b"start", WIDTH).unwrap().remove(0);
+            rx.push(Time::ZERO, key).unwrap().unwrap();
+            let mut assist = Decoder::default();
+            let mut log = DeliveryLog::new();
+            log.delivered(1);
+            let mut decoded = 1;
+            let mut delivered = 0;
+            for (i, (packet, mixed)) in wire.iter().enumerate() {
+                if lost.contains(&i) {
+                    continue;
+                }
+                for frame in assist
+                    .receive(
+                        Time(1),
+                        &mut rx,
+                        packet.clone(),
+                        *mixed,
+                        &mut log,
+                        Some(decoded),
+                    )
+                    .unwrap()
+                {
+                    delivered += 1;
+                    decoded += 1;
+                    assert_eq!(frame.frame_id, decoded);
+                    assert_eq!(frame.data, expected[delivered - 1]);
+                    assert!(assist.decoded(decoded));
+                }
+            }
+            assert_eq!(delivered, 3);
+            assert_eq!(rx.floor(), Some(1));
+            assert_eq!(log.snapshot(), (1, 1));
+            assert!(assist
+                .receive(
+                    Time(2),
+                    &mut rx,
+                    wire[lost[0]].0.clone(),
+                    false,
+                    &mut log,
+                    Some(decoded)
+                )
+                .unwrap()
+                .is_empty());
+            assert_eq!(rx.floor(), Some(4));
+            assert_eq!(log.snapshot(), (4, 15));
+        }
+    }
+
+    #[test]
     fn malformed_joint_is_rejected_before_it_can_advance_the_floor() {
         let (_, packets) = packets();
-        for (i, bad) in [(0, 0), (1, 0), (2, 255), (4, 2), (5, 0)] {
+        for (i, bad) in [(0, 0), (1, 0), (2, 255), (4, 2), (5, 1)] {
             let mut p = packets[5].0.clone();
             p.data[i] = bad;
             let mut rx = Reassembler::new(200_000, 16);
