@@ -129,3 +129,24 @@ W18 的逐帧输出保持不变。共 2,434 次变化全部交付，P95 / P99 �
 | `slow_software_wan_clears_within_500ms_after_first_picture` | 206.894 ms 出首图，模糊期 2,360.184 ms |
 
 同一工作区原始材料在 `/workspace/p3`，包括 `archive`、`final31`、`slow`、`golden31.log`、`golden31-temporal.log`、`basetest8-build.log` 和 `ref8-*`。最初共用 target 的一次对照由 Cargo 直接复用了当前程序，已排除。独立目录名为 `old8` 和 `old8-target`。以上四项只能确认在接手时已经存在，仍需分别定位首个失败版本。
+
+## 多流仿真与网络抽样
+
+单独运行 [RFC 8867 场景定义](../../../crates/e2e/src/rfc8867.rs)第 5.1 至 5.8 节的 15 个变体，以及 `pd-video-call` 窄上行加视频通话。保留完整时长，640×360，使用种子 1。原计划的 3 种子试跑只完成部分，未纳入结果。每组在相同种子下各跑一次关闭策略的对照和一次开策略的候选。按组检查报告，去掉含主机运行耗时的标题后，9 组 16 项的报告正文均逐字一致。这里的比较精度以报告输出为准。多流的普通视频路径没有激活同源滚动表示，不能从这组得出交互延迟改善的结论。
+
+[对照报告](evidence/t9-rfc-base.md.gz) · [候选报告](evidence/t9-rfc-trial.md.gz) · [各场所属组及报告正文摘要](evidence/t9-rfc.csv)
+
+两份 RFC 程序为工作区内的 `/workspace/p3/bin/rfc8867` 和 `/workspace/p3/bin/rfc31`，SHA-256 分别为 `540cd00cf4b42c876c627861c883a1185f00b16fa310468375a85f8dda5fd6da` 和 `2788b93374504d18b533273ddc88798b8d6eb903adfcd9628910fc6de8475acb`。同样检查 `nettype_check` 的网络类型抽样，输出一致。独立对照与候选的二进制分别传入以下循环，复用上文的策略设置。用同一版参数复现可以在同一个构建上切换开关。
+
+```bash
+cargo build --locked -p peerdesk-e2e --features "$features" --example rfc8867 --example nettype_check
+for group in 5.1 5.2 5.3 5.4 5.5 5.6 5.7 5.8 pd-video-call; do
+  for side in base trial; do
+    mode=off
+    if [[ "$side" == trial ]]; then mode="$policy"; fi
+    PEERDESK_SIM_PLANNER="$mode" "$CARGO_TARGET_DIR/debug/examples/rfc8867" \
+      --only "$group" --seeds 1 --jobs 1 --out "$j/$group-$side.md"
+  done
+  diff <(tail -n +2 "$j/$group-base.md") <(tail -n +2 "$j/$group-trial.md")
+done
+```
