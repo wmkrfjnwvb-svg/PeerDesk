@@ -5,6 +5,10 @@
 mod tile;
 use super::{Arc, Screen};
 const TAG: &[u8; 4] = b"PTS1";
+// Supplemental text held until a real desktop change. This is distinct
+// from the initial tag even when probe groups arrive out of order.
+#[cfg(feature = "h264-idle-text")]
+const HOLD: &[u8; 4] = b"PTI1";
 const MARK: usize = 12;
 const BEGIN: usize = MARK + 4;
 const LIMIT: usize = 256;
@@ -148,6 +152,15 @@ impl Sender {
         }
         if filled {
             *tag = *TAG;
+            // Do not flash an entire second layer right before scrolling.
+            // Spend just one idle packet on static text. The rest can help
+            // retain detail when the user resumes interacting.
+            #[cfg(feature = "h264-idle-text")]
+            if matches!(self.idle, IdleBurst::Active { .. })
+                && self.remaining < peerdesk_core::pacer::MIN_BURST_PACKETS
+            {
+                *tag = *HOLD;
+            }
             self.remaining -= 1;
             if self.remaining == 0 {
                 #[cfg(feature = "h264-idle-text")]
@@ -172,7 +185,11 @@ pub(super) struct Receiver {
 }
 impl Receiver {
     pub(super) fn receive(&mut self, b: &[u8]) {
-        if self.sealed || self.expired || b.get(MARK..BEGIN) != Some(TAG) {
+        #[cfg(feature = "h264-idle-text")]
+        let deferred = b.get(MARK..BEGIN) == Some(HOLD);
+        #[cfg(not(feature = "h264-idle-text"))]
+        let deferred = false;
+        if self.sealed || self.expired || (!deferred && b.get(MARK..BEGIN) != Some(TAG)) {
             return;
         }
         let Some(mut payload) = b.get(BEGIN..) else {
@@ -218,6 +235,8 @@ impl Receiver {
                     x,
                     y: row,
                     len: width,
+                    #[cfg(feature = "h264-idle-text")]
+                    deferred,
                     off: usize::from(row) * usize::from(w) + usize::from(x),
                 });
             }
@@ -275,6 +294,12 @@ impl Receiver {
         let dst = Arc::make_mut(&mut base);
 
         for r in &self.rows {
+            // Sealing happens after an overlay proof. The rows left at
+            // that point exclude every uncovered or overwritten pixel.
+            #[cfg(feature = "h264-idle-text")]
+            if r.deferred && !self.sealed {
+                continue;
+            }
             let Some(src) = self.image.get(r.off..r.off + usize::from(r.len)) else {
                 continue;
             };
@@ -297,6 +322,8 @@ struct Line {
     y: u16,
     len: u16,
     off: usize,
+    #[cfg(feature = "h264-idle-text")]
+    deferred: bool,
 }
 impl Line {
     fn intersect(self, left: u16, right: u16) -> Option<Self> {
@@ -310,6 +337,8 @@ impl Line {
             y: self.y,
             len,
             off: self.off + usize::from(x - self.x),
+            #[cfg(feature = "h264-idle-text")]
+            deferred: self.deferred,
         })
     }
     fn retain(self, (w, h): (u16, u16), mask: u16, out: &mut Vec<Self>) {
@@ -369,6 +398,8 @@ impl Line {
             y,
             len,
             off: src.off + skip,
+            #[cfg(feature = "h264-idle-text")]
+            deferred: src.deferred,
         };
         if let Some(ex) = v.exclude.filter(|r| y >= r.top && y < r.bottom) {
             out.extend(line.intersect(0, ex.left));
@@ -408,7 +439,7 @@ mod tests {
         let old = b.clone();
         s.fill(&mut b, 2_500_000);
         assert_eq!(&b[..MARK], &old[..MARK]);
-        if occupied || b[MARK..BEGIN] != *TAG {
+        if occupied || b[MARK..BEGIN] == [0; 4] {
             assert_eq!(b, old);
         }
         b
@@ -425,7 +456,7 @@ mod tests {
     #[test]
     fn only_one_later_idle_group_can_extend_the_initial_burst() {
         let mut s = initial(0x4000_0001);
-        let sent = |b: Vec<u8>| b[MARK..BEGIN] == *TAG;
+        let sent = |b: Vec<u8>| b[MARK..BEGIN] != [0; 4];
         assert!(!sent(probe(&mut s, 0x2000_0002, 0, false)));
         assert!(!sent(probe(&mut s, 0x8000_0002, 1, false)));
         for i in 0..8 {
@@ -469,6 +500,37 @@ mod tests {
         s.changed();
         assert!(s.blocks.is_empty());
         assert_eq!(probe(&mut s, 0x8000_0001, 2, false)[MARK], 0);
+    }
+
+    #[cfg(feature = "h264-idle-text")]
+    #[test]
+    fn deferred_text_waits_for_a_proven_change_even_when_it_arrives_first() {
+        let mut s = initial(0x4000_0001);
+        let first = probe(&mut s, 0x8000_0001, 0, false);
+        let second = probe(&mut s, 0x8000_0001, 1, false);
+        assert_eq!(&first[MARK..BEGIN], TAG);
+        assert_eq!(&second[MARK..BEGIN], HOLD);
+        let mut rx = Receiver::default();
+        rx.receive(&second);
+        assert!(!rx.rows.is_empty());
+        rx.previous = Some(3);
+        let blank = Arc::new(Screen::new(1440, 900, 0xff0000));
+        assert_eq!(rx.compose(3, blank.clone()).pixels(), blank.pixels());
+        rx.receive(&first);
+        let mut control = Receiver::default();
+        control.receive(&first);
+        control.previous = Some(3);
+        assert_eq!(
+            rx.compose(3, blank.clone()).pixels(),
+            control.compose(3, blank.clone()).pixels()
+        );
+        rx.sealed = true;
+        assert_ne!(
+            rx.compose(3, blank.clone()).pixels(),
+            control.compose(3, blank.clone()).pixels()
+        );
+        rx.advance(4, (false, None), (1440, 900));
+        assert!(rx.expired && rx.rows.is_empty());
     }
 
     #[test]
@@ -517,6 +579,8 @@ mod tests {
             y: 2,
             len: 14,
             off: 50,
+            #[cfg(feature = "h264-idle-text")]
+            deferred: false,
         };
         let v = Visible {
             motion: Motion {
@@ -569,6 +633,8 @@ mod tests {
             y: 7,
             len: 15,
             off: 105,
+            #[cfg(feature = "h264-idle-text")]
+            deferred: false,
         };
         let mut out = Vec::new();
         line.retain((15, 11), 1 << 9, &mut out);
