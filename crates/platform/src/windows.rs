@@ -268,6 +268,7 @@ struct DxgiGrabber {
     /// 上次取走以来系统那一层的计数（见 [`SysCounts`]）。
     counts: SysCounts,
     interrupted: Arc<AtomicBool>,
+    queries: Option<Arc<crate::capture::InputQueries>>,
     /// 上一次问完 `AcquireNextFrame` 的时间。
     last_ask: Option<Instant>,
     /// 性能计数器每秒走多少（`LastPresentTime` 用它计时）；拿不到时为 0，不算“晚了多久”。
@@ -501,6 +502,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         rect,
         counts: SysCounts::default(),
         interrupted: Arc::default(),
+        queries: None,
         last_ask: None,
         qpc_hz: qpc_hz(),
         _awake: awake,
@@ -814,16 +816,24 @@ impl Grabber for DxgiGrabber {
         let acquired = if first {
             ask(50)
         } else {
-            crate::capture::ask_until(timeout, crate::capture::ASK_EVERY, || {
-                // 改尺寸时退出旧等待。升档时仍须先问一次有没有最新桌面。
-                if self.interrupted.swap(false, Ordering::Relaxed) && !timeout.is_zero() {
-                    return Some(Err(DXGI_ERROR_WAIT_TIMEOUT.into()));
-                }
-                match ask(0) {
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
-                    other => Some(other),
-                }
-            })
+            crate::capture::ask_until(
+                timeout,
+                || {
+                    self.queries
+                        .as_ref()
+                        .map_or(crate::capture::ASK_EVERY, |q| q.gap(Instant::now()))
+                },
+                || {
+                    // 改尺寸时退出旧等待。升档时仍须先问一次有没有最新桌面。
+                    if self.interrupted.swap(false, Ordering::Relaxed) && !timeout.is_zero() {
+                        return Some(Err(DXGI_ERROR_WAIT_TIMEOUT.into()));
+                    }
+                    match ask(0) {
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
+                        other => Some(other),
+                    }
+                },
+            )
             .unwrap_or_else(|| Err(DXGI_ERROR_WAIT_TIMEOUT.into()))
         };
         if let Err(e) = acquired {
@@ -939,6 +949,10 @@ impl Grabber for DxgiGrabber {
 
     fn take_counts(&mut self) -> Option<SysCounts> {
         Some(std::mem::take(&mut self.counts))
+    }
+
+    fn set_input_queries(&mut self, queries: Arc<crate::capture::InputQueries>) {
+        self.queries = Some(queries);
     }
 
     fn control_wake(&self) -> Option<Wake> {

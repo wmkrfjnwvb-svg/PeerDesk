@@ -21,8 +21,13 @@ use peerdesk_net::host::{self, HostOptions, InputSink, ScreenSource};
 use peerdesk_net::{Identity, Node};
 use tokio::sync::mpsc;
 
+#[path = "office_latency/path.rs"]
+mod path;
+
 #[derive(Default)]
 struct Desk {
+    notify: Option<bool>,
+    trace: path::Trace,
     value: u8,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -32,6 +37,10 @@ struct Keys(Arc<Mutex<Desk>>);
 impl InputSink for Keys {
     fn inject(&mut self, event: &InputEvent) {
         if let InputEvent::Text(text) = event {
+            let notify = self.0.lock().unwrap().notify;
+            if let Some(notify) = notify {
+                return path::draw(self.0.clone(), text.parse().unwrap(), notify);
+            }
             let mut desk = self.0.lock().unwrap();
             desk.value = text.parse().unwrap();
             (desk.wake.as_ref().unwrap())();
@@ -47,15 +56,16 @@ struct Capture {
 
 impl ScreenSource for Capture {
     fn frame(&mut self) -> Option<Frame> {
-        let value = self.desk.lock().unwrap().value;
-        if self.sampled != Some(value) {
-            let mut image = Screen::new(640, 360, 0xffffff);
-            for bit in 0..8 {
-                if value & (1 << bit) != 0 {
-                    image.fill(bit * 64, 64, 64, 64, 0);
-                }
+        let (value, detail) = {
+            let mut desk = self.desk.lock().unwrap();
+            let value = desk.value;
+            if desk.notify.is_some() && self.sampled != Some(value) {
+                desk.trace.picked.push((value, Instant::now()));
             }
-            self.frame = Frame::rgb(image);
+            (value, desk.notify.is_some())
+        };
+        if self.sampled != Some(value) {
+            self.frame = Frame::rgb(screen(value, detail));
             self.sampled = Some(value);
         }
         Some(self.frame.clone())
@@ -70,11 +80,25 @@ impl ScreenSource for Capture {
     }
 }
 
+fn screen(value: u8, detail: bool) -> Screen {
+    let mut image = Screen::new(640, 360, 0xffffff);
+    for bit in 0..8 {
+        if value & (1 << bit) != 0 {
+            image.fill(bit * 64, 64, 64, 64, 0);
+        }
+    }
+    if detail {
+        path::detail(&mut image, value);
+    }
+    image
+}
+
 #[derive(Clone, Default)]
-struct Output(Arc<Mutex<Vec<(u8, Instant)>>>);
+struct Output(Arc<Mutex<Vec<(u8, Instant)>>>, Option<Arc<Mutex<Desk>>>);
 
 impl ScreenSink for Output {
     fn present(&mut self, picture: &Picture) {
+        let at = Instant::now();
         // 原生表面在一次测试取样中最多读回一次。
         let readback = if let Picture::Gpu(image) = picture {
             image.read_nv12().ok()
@@ -100,7 +124,14 @@ impl ScreenSink for Output {
         }
         let mut seen = self.0.lock().unwrap();
         if seen.last().map(|p| p.0) != Some(value) {
-            seen.push((value, Instant::now()));
+            seen.push((value, at));
+            if let Some(desk) = &self.1 {
+                desk.lock()
+                    .unwrap()
+                    .trace
+                    .shown
+                    .push((value, at, picture.clone()));
+            }
         }
     }
 }
@@ -108,7 +139,7 @@ impl ScreenSink for Output {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "真实时钟对照，单独运行并保留输出"]
 async fn input_to_decoded_pixels() {
-    run_office(None).await;
+    run_office(None, None).await;
 }
 
 // 只记录低频统计，避免逐帧写日志扰动真实时钟。单独运行此测试，避免串入其他会话。
@@ -122,7 +153,9 @@ impl log::Log for Stats {
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
             let text = record.args().to_string();
-            if text.starts_with("画面变化待编 ") || text.starts_with("发送 帧 ") {
+            if text.contains("input_polls=") {
+                eprintln!("{text}");
+            } else if text.starts_with("画面变化待编 ") || text.starts_with("发送 帧 ") {
                 eprintln!("stats_us={} {text}", peerdesk_net::framelog::unix_us());
             }
         }
@@ -134,15 +167,27 @@ impl log::Log for Stats {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "合成 40 Hz 画面，单独运行，对照回环派发与可读像素"]
 async fn animation_to_decoded_pixels() {
-    log::set_logger(&Stats).unwrap();
+    let _ = log::set_logger(&Stats);
     log::set_max_level(log::LevelFilter::Info);
     for fps in [20, 30, 60] {
         eprintln!("animation_fps_limit={fps}");
-        run_office(Some(fps)).await;
+        run_office(Some(fps), None).await;
     }
 }
 
-async fn run_office(animation: Option<u32>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "双向各延迟 20 ms，带采集通知，单独运行"]
+async fn callback_rtt40() {
+    run_office(None, Some(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "双向各延迟 20 ms，只有变化序号，单独运行"]
+async fn pull_rtt40() {
+    run_office(None, Some(false)).await;
+}
+
+async fn run_office(animation: Option<u32>, notify: Option<bool>) {
     let policy = Policy::recommended();
     let any = ([127, 0, 0, 1], 0).into();
     let host_id = Identity::generate().unwrap();
@@ -150,10 +195,15 @@ async fn run_office(animation: Option<u32>) {
     let host = Node::bind(any, &host_id, &policy).unwrap();
     let ctrl = Node::bind(any, &ctrl_id, &policy).unwrap();
     let pin = host_id.fingerprint();
-    let (c, h) = tokio::join!(
-        ctrl.connect(host.local_addr().unwrap(), Some(&pin)),
-        host.accept()
-    );
+    let addr = host.local_addr().unwrap();
+    let target = if notify.is_some() {
+        let _ = log::set_logger(&Stats);
+        log::set_max_level(log::LevelFilter::Info);
+        path::relay(addr, ctrl.local_addr().unwrap()).await
+    } else {
+        addr
+    };
+    let (c, h) = tokio::join!(ctrl.connect(target, Some(&pin)), host.accept());
     let session = |id: &Identity| SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
@@ -162,7 +212,10 @@ async fn run_office(animation: Option<u32>) {
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
     };
-    let desk = Arc::new(Mutex::new(Desk::default()));
+    let desk = Arc::new(Mutex::new(Desk {
+        notify,
+        ..Desk::default()
+    }));
     let capture = Capture {
         desk: desk.clone(),
         sampled: None,
@@ -171,11 +224,15 @@ async fn run_office(animation: Option<u32>) {
     let root = std::env::temp_dir().join(format!("peerdesk-office-{}", std::process::id()));
     let server = tokio::spawn(host::serve(
         h.unwrap().unwrap(),
-        HostOptions::new(session(&host_id), animation.unwrap_or(30), root),
+        HostOptions::new(
+            session(&host_id),
+            animation.unwrap_or(if notify.is_some() { 60 } else { 30 }),
+            root,
+        ),
         Box::new(capture),
         Box::new(Keys(desk.clone())),
     ));
-    let output = Output::default();
+    let output = Output(Default::default(), notify.map(|_| desk.clone()));
     let (tx, rx) = mpsc::channel(16);
     let viewer = tokio::spawn(controller::run(
         c.unwrap(),
@@ -217,7 +274,13 @@ async fn run_office(animation: Option<u32>) {
         let start = tokio::time::Instant::now() + Duration::from_secs(2);
         // 互质步长覆盖不同时钟相位。第二组紧随输入，用来检查被节拍挡住的末帧。
         for i in 0..48 {
-            for &delta in if i < 24 { &[0][..] } else { &[0, 24][..] } {
+            for &delta in if i < 24 {
+                &[0][..]
+            } else if notify.is_some() {
+                &[0, 43][..]
+            } else {
+                &[0, 24][..]
+            } {
                 tokio::time::sleep_until(start + Duration::from_millis(i * 173 + delta)).await;
                 sent.push(Instant::now());
                 tx.send(InputEvent::Text(sent.len().to_string()))
@@ -229,6 +292,20 @@ async fn run_office(animation: Option<u32>) {
     let report = viewer.await.unwrap().unwrap();
     server.abort();
     assert_eq!(report.input_unacked, 0);
+    if notify.is_some() {
+        eprintln!(
+            "rtt_us={} delivered={} expired={} bad={} bytes={}",
+            report.rtt.as_micros(),
+            report.frames_delivered,
+            report.frames_expired,
+            report.bad_frames,
+            report.video_bytes
+        );
+        desk.lock().unwrap().trace.report(&sent);
+        assert_eq!(report.bad_frames, 0);
+        assert_eq!(report.frames_expired, 0);
+        return;
+    }
     let seen = output.0.lock().unwrap();
     if animation.is_some() {
         // 连续变化会合并。每次变化对应首个能涵盖它的可读画面，另记实际画面序号。

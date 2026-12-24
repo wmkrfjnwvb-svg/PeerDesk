@@ -2,7 +2,15 @@
 
 ## 当前分支交接 · 2026-12-24　统一网络调度 P0
 
-接手请选 `perf/unified-network-planner`。本轮从 `e2180d90` 继续，第一阶段基线为 `bfd3b88d`。先读[第 6 轮结果、证据和复现步骤](research/network-planner-p0/README.md)和[统一调度职责](research/unified-network-planner.md)。优先复用已有日志，不需要重跑 5,173 场。
+在 `perf/unified-network-planner` 上从 `192db2c` 继续了第 7 轮。先读[输入驱动采集与前台调度](research/network-planner-p0/input.md)。当前目标为 RTT 40 ms 左右的真机操作到交付 P50 ≤ 65 ms、P95 ≤ 90 ms，再冲 P95 ≤ 75 ms。双机基线仍为 84.875 / 123.889 ms，不能用仿真数据替换。
+
+- 仅被控端设 `PEERDESK_FOREGROUND=1` 试验。Windows 输入后短时缩短 DXGI 询问间隔，未见回调的序号来源有四次取图复查，纯静态补清最多让出 16 ms。不开时保留旧调度，未开启滚动预览。会话计数见 `input_polls`、`input_hits` 和 `refine_holds`。
+- 同一二进制、双向各延迟 20 ms 的合成 QUIC 会话，每种配置 144 次操作。仅序号 P50 / P95 为 67.606 / 84.742 → 60.851 / 83.366 ms。回调为 58.488 / 73.138 → 57.707 / 68.749 ms，但两次开启的回调会话均没有提前命中或补清让位，最长等待增加 12.083 ms。逐次首幅 PSNR 相同，无遗漏，两条路径分别有 37、81 次更晚。**局部通过，未达到真机或无回退验收，默认关闭。**
+- 先查 `/workspace/p1/notes.md` 和[逐次回调日志](research/network-planner-p0/evidence/t7-callback.csv)。下一步同一对 Mac / Windows 的静止后点击、切窗，记录输入到 DXGI 就绪、读回、开编、末包与界面交付，核对第一处差异、停手补清与显示间隔。优先复查第 1 轮操作 42 取图后 92.420 ms 的等待。真实会话没有离散仿真的逻辑时钟，十倍慢放仅用于可复现的离散世界。
+
+## 第 6 轮 · 动画冻结
+
+该轮从 `e2180d90` 继续，第一阶段基线为 `bfd3b88d`。先读[第 6 轮结果、证据和复现步骤](research/network-planner-p0/README.md)和[统一调度职责](research/unified-network-planner.md)。优先复用已有日志，不需要重跑 5,173 场。
 
 - 仅在双端 H.264 像素仿真单开 `PEERDESK_SIM_PLANNER=scroll`。默认关闭，正式客户端没有开启，未改 WebRTC。关闭后 98 场三列摘要与归档一致。
 - 第 6 轮 98 场冻结 48 → 15，其中 48 场动画 35 → 2，动画 288 次源变化到显示 P95 从 246.955 降至 188.233 ms。全部场次 198 次变化更快，无变晚、遗漏。6,955 幅同采集实显无变晚、降质或遗漏。W18 零冻结，亮度 PSNR P10 / 中位数 43.093155 / 47.328292 dB。见[逐场](research/network-planner-p0/evidence/t6-scroll.csv)和[逐采集汇总](research/network-planner-p0/evidence/t6-captures.csv)。

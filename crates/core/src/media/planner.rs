@@ -6,6 +6,9 @@ use super::admission::{Decision, Demand, Opportunity};
 use super::{FrameStart, MediaSender, SendBudget, Time};
 use crate::pacer::Pacer;
 
+/// 输入后的短等待不超过 60 Hz 的一个常规帧间隔。
+const INPUT_WINDOW_US: u64 = 16_000;
+const INPUT_CHECK_US: u64 = INPUT_WINDOW_US / 4;
 const RECOVERY_US: u64 = 2_000_000;
 
 /// 会话级策略。开关相互独立，旧版默认不启用新动作。
@@ -46,6 +49,7 @@ pub(super) struct Timing {
     pub(super) scroll: Scroll,
     pub(super) coexisting: Option<Time>,
     inter: Option<(Time, u64)>,
+    interaction: Option<Time>,
     pub(super) last_change: Option<Time>,
 }
 
@@ -391,6 +395,22 @@ impl FramePlan {
 }
 
 impl MediaSender {
+    /// 输入已注入，应用可能稍后才重绘。等待窗口与已观察到变化的 input_since 分开，
+    /// 既不生成画面需求，也不借在途额度。没有观察到变化时，重复输入不能延长窗口。
+    pub fn note_interaction(&mut self, now: Time) {
+        if self.codec == super::Codec::H264 && self.cfg.fps <= 60 && self.input_since.is_none() {
+            self.timing.interaction.get_or_insert(now);
+        }
+    }
+
+    /// 没有通知的序号来源，在输入后至多复查四次。只读最新槽位，错过的点不补跑。
+    #[must_use]
+    pub fn input_poll_at(&self, now: Time) -> Option<Time> {
+        let at = self.timing.interaction?;
+        let step = now.since(at) / INPUT_CHECK_US + 1;
+        (step <= 4).then(|| at.plus(step * INPUT_CHECK_US))
+    }
+
     /// 用同一次路径快照决定开编、等待和重查。调用前完成本轮反馈与超时结算。
     pub fn plan_frame(
         &mut self,
@@ -409,16 +429,34 @@ impl MediaSender {
         let pacing_bps = self.pacing_bps(pacing);
         let local_queue_us = grant.occupancy_us(pacing_bps);
         let local_limit_us = self.queue_limit_us(grant);
-        let slot = self.record_opportunity(
-            now,
-            Opportunity {
-                wanted: demand.wanted(),
-                due: self.due(now),
-                encoding,
-                pacer_busy: local_queue_us > local_limit_us,
-                admission: self.planned_admission(now, path, grant, demand.changed),
-            },
-        );
+        let mut slot = Opportunity {
+            wanted: demand.wanted(),
+            due: self.due(now),
+            encoding,
+            pacer_busy: local_queue_us > local_limit_us,
+            admission: self.planned_admission(now, path, grant, demand.changed),
+        };
+        // 只推迟本来可以开编的静态补清。首屏、丢失通知、参考恢复、升档和尺寸请求照旧处理。
+        let mut resume = None;
+        if let Some(start) = self.timing.interaction {
+            let until = start.plus(INPUT_WINDOW_US);
+            if demand.changed || now >= until {
+                self.timing.interaction = None;
+            } else if slot.decision() == Decision::Start
+                && demand.encoder
+                && !demand.loss_notice
+                && demand.refresh == super::Refresh::default()
+                && !slot.admission.key_pending
+                && self.network.recovery_drain(now).is_none()
+                && !self.deferred
+                && self.sent_start.is_some()
+                && self.encoder.is_none()
+            {
+                slot.due = false;
+                resume = Some(until);
+            }
+        }
+        let slot = self.record_opportunity(now, slot);
         let deadline = Deadline {
             rtt_us: path.rtt_us,
             encode_us: self.timing.estimate(now),
@@ -452,11 +490,10 @@ impl MediaSender {
                 };
                 Recheck::later(input, self.decode_retry_at(now))
             }
-            Decision::Start
-            | Decision::Encoding
-            | Decision::Unchanged
-            | Decision::Cadence
-            | Decision::Network(_) => Recheck::Normal,
+            Decision::Cadence => resume.map_or(Recheck::Normal, Recheck::Cadence),
+            Decision::Start | Decision::Encoding | Decision::Unchanged | Decision::Network(_) => {
+                Recheck::Normal
+            }
         };
         FramePlan {
             at: now,
@@ -500,6 +537,160 @@ mod tests {
 
     fn sender() -> MediaSender {
         MediaSender::detached(SenderConfig::default(), Codec::H264)
+    }
+
+    #[test]
+    fn input_wait_does_not_create_a_frame_or_renew_on_repeats() {
+        let mut tx = sender();
+        let pacer = Pacer::new(Time::ZERO);
+        tx.note_interaction(Time(40_000));
+        assert_eq!(tx.input_poll_at(Time(40_000)), Some(Time(44_000)));
+        assert_eq!(tx.input_poll_at(Time(49_100)), Some(Time(52_000)));
+        let idle = tx.plan_frame(Time(50_000), &pacer, true, Capture::Idle, false);
+        assert_eq!(idle.opportunity().decision(), Decision::Unchanged);
+        assert_eq!(tx.input_since, None);
+        tx.sent_start = Some(Time::ZERO);
+        tx.refine = true;
+        tx.note_interaction(Time(51_000));
+        let wait = tx.plan_frame(Time(52_000), &pacer, true, Capture::Idle, false);
+        assert!(wait.demand().encoder);
+        assert_eq!(wait.recheck(), Recheck::Cadence(Time(56_000)));
+        assert!(wait.into_start().is_none());
+        assert_eq!(tx.input_poll_at(Time(56_000)), None);
+        tx.note_interaction(Time(56_000));
+        let resume = tx.plan_frame(Time(56_000), &pacer, true, Capture::Idle, false);
+        assert_eq!(resume.recheck(), Recheck::Normal);
+        assert!(resume.into_start().is_some());
+    }
+
+    #[test]
+    fn foreground_skips_only_the_competing_static_slot() {
+        let pacer = Pacer::new(Time::ZERO);
+        let mut tx = sender();
+        tx.refine = true;
+        tx.sent_start = Some(Time::ZERO);
+        tx.note_interaction(Time(40_000));
+        let idle = tx.plan_frame(Time(41_000), &pacer, true, Capture::Idle, false);
+        assert!(idle.into_start().is_none());
+        tx.screen_changed(Time(44_000));
+        let ready = tx.plan_frame(Time(44_000), &pacer, true, Capture::Interactive, false);
+        assert_eq!(ready.resources().change_age_us, Some(0));
+        assert!(ready.into_start().is_some());
+        assert_eq!(tx.input_poll_at(Time(44_001)), None);
+        assert_eq!(tx.input_since, Some(Time(44_000)));
+
+        for i in 0..5 {
+            let mut tx = sender();
+            tx.refine = true;
+            tx.sent_start = Some(Time::ZERO);
+            tx.note_interaction(Time(40_000));
+            match i {
+                0 => tx.set_view(Some((800, 600))),
+                1 => tx.notes.0.push(3),
+                2 => tx.sent_start = None,
+                3 => tx.deferred = true,
+                _ => tx.refresh.restore = true,
+            }
+            let plan = tx.plan_frame(Time(41_000), &pacer, true, Capture::Idle, false);
+            assert!(plan.into_start().is_some(), "{i}");
+        }
+    }
+
+    #[test]
+    fn background_timeout_revalidates_network_and_encoder() {
+        let mut tx = sender();
+        tx.refine = true;
+        tx.sent_start = Some(Time::ZERO);
+        tx.note_interaction(Time(40_000));
+        let mut pacer = Pacer::new(Time::ZERO);
+        let held = tx.plan_frame(Time(43_000), &pacer, true, Capture::Idle, false);
+        assert_eq!(held.recheck(), Recheck::Cadence(Time(56_000)));
+        pacer.push_probe(ProbeCluster {
+            id: 1,
+            packets: 20,
+            target_bps: 200_000,
+        });
+        for (busy, reason) in [
+            (true, Decision::Encoding),
+            (false, Decision::Network(Block::Pacer)),
+        ] {
+            let plan = tx.plan_frame(Time(56_000), &pacer, true, Capture::Idle, busy);
+            assert_eq!(plan.opportunity().decision(), reason);
+            assert!(plan.into_start().is_none());
+        }
+    }
+
+    // 同一输入、就绪时刻、采样相位。只量到开编，不把理想时钟折算成真机操作延迟。
+    // 固定 60 Hz，静止工作如获准则占用一拍。不替代有实际丢包和编解码耗时的回放。
+    #[test]
+    fn foreground_phase_sweep_never_postpones_changes_ready_inside_the_window() {
+        fn start(foreground: bool, phase: u64, draw: u64, callback: bool, refine: bool) -> Time {
+            let mut tx = MediaSender::detached(
+                SenderConfig {
+                    fps: 60,
+                    ..SenderConfig::default()
+                },
+                Codec::H264,
+            );
+            tx.sent_start = Some(Time::ZERO);
+            tx.refine = refine;
+            let input = Time(100_000);
+            let ready = input.plus(draw);
+            let pacer = Pacer::new(input);
+            if foreground {
+                tx.note_interaction(input);
+            }
+            let mut tick = input.plus(phase);
+            let mut now = input;
+            loop {
+                let probe = (!callback).then(|| tx.input_poll_at(now)).flatten();
+                let next = if callback {
+                    tick.min(ready)
+                } else {
+                    probe.map_or(tick, |p| tick.min(p))
+                };
+                now = next;
+                if now >= ready {
+                    break;
+                }
+                if tick == now {
+                    let plan = tx.plan_frame(now, &pacer, true, Capture::Idle, false);
+                    if plan.into_start().is_some() {
+                        tx.governor.on_frame(now, 0, true, 100, 100, None);
+                    }
+                    tick = tick.plus(16_666);
+                }
+            }
+            tx.screen_changed(now);
+            let plan = tx.plan_frame(now, &pacer, true, Capture::Interactive, false);
+            if let Recheck::Cadence(at) = plan.recheck() {
+                assert!(tx
+                    .plan_frame(at, &pacer, true, Capture::Interactive, false)
+                    .into_start()
+                    .is_some());
+                at
+            } else {
+                assert!(plan.into_start().is_some());
+                now
+            }
+        }
+        for callback in [false, true] {
+            for refine in [false, true] {
+                let mut earlier = 0;
+                for phase in 0..=16 {
+                    for draw in 1..=15 {
+                        let run = |on| start(on, phase * 1000, draw * 1000, callback, refine);
+                        let (old, new) = (run(false), run(true));
+                        assert!(
+                            new <= old,
+                            "callback={callback} refine={refine} phase={phase} draw={draw}"
+                        );
+                        earlier += usize::from(new < old);
+                    }
+                }
+                assert_eq!(earlier > 0, !callback || refine);
+            }
+        }
     }
 
     #[test]

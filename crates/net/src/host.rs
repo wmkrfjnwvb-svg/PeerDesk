@@ -5,6 +5,7 @@ mod change_wait;
 mod plan_log;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -132,21 +133,35 @@ impl PictureSource {
     }
 }
 
+/// 被控端采集线程和会话使用同一个试验开关。旧版行为是默认值。
+#[must_use]
+pub fn foreground_enabled() -> bool {
+    std::env::var_os("PEERDESK_FOREGROUND").is_some_and(|v| v == "1")
+}
+
+fn deadline(now: Time, at: Time) -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_micros(at.since(now))
+}
+
 /// 等下一个节拍，或者来源说有新画面了，先到先算。两者都不会丢：节拍错过了按 `Skip` 补一次，
 /// `Notify::notify_one` 在没人等时留一张票，下次一等就到。
 async fn tick_or_wake(
     ticker: &mut tokio::time::Interval,
     wake: &tokio::sync::Notify,
     retry_at: Option<tokio::time::Instant>,
-) {
+    poll_at: Option<tokio::time::Instant>,
+) -> bool {
+    // 仅额外取样返回 true。补清恢复或正常节拍先到时仍要走完整规划。
+    let poll = poll_at.is_some_and(|p| retry_at.is_none_or(|r| p < r));
+    let timer = if poll { poll_at } else { retry_at };
     tokio::select! {
-        _ = ticker.tick() => {}
-        () = wake.notified() => {}
+        _ = ticker.tick() => false,
+        () = wake.notified() => false,
         () = async {
-            if let Some(at) = retry_at {
+            if let Some(at) = timer {
                 tokio::time::sleep_until(at).await;
             }
-        }, if retry_at.is_some() => {}
+        }, if timer.is_some() => poll,
     }
 }
 
@@ -939,11 +954,18 @@ impl Accepted {
         // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
         // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
         let frame_wake = Arc::new(tokio::sync::Notify::new());
+        // 看到真实回调后就停止备用取样，不让会话轮询与系统通知长期并行。
+        let foreground = foreground_enabled();
+        let notified = Arc::new(AtomicBool::new(false));
         {
             let wake = Arc::clone(&frame_wake);
-            source
-                .inner
-                .on_new_frame(Arc::new(move || wake.notify_one()));
+            let seen = notified.clone();
+            source.inner.on_new_frame(Arc::new(move || {
+                if foreground {
+                    seen.store(true, Ordering::Relaxed);
+                }
+                wake.notify_one();
+            }));
         }
         let mut receiver = InputReceiver::new();
         let mut input = SessionInput::new(sink);
@@ -1032,6 +1054,7 @@ impl Accepted {
         let mut change_wait = change_wait::ChangeWait::default();
         let mut planning = plan_log::PlanLog::default();
         let mut retry_at = None;
+        let mut poll_at = None;
         let mut blocked_change = false;
         let mut motion_change = false;
         let mut feedback_watch = FeedbackWatch::default();
@@ -1119,6 +1142,13 @@ impl Accepted {
                                     }
                                     if discrete || motion {
                                         source.inner.on_interaction();
+                                        if foreground && last_seq.is_some() && !pending_change {
+                                            let now = link.now();
+                                            media.note_interaction(now);
+                                            if poll_at.is_none() && !notified.load(Ordering::Relaxed) {
+                                                poll_at = media.input_poll_at(now).map(|at| deadline(now, at));
+                                            }
+                                        }
                                     }
                                     input_events = input_events.saturating_add(count);
                                 } else {
@@ -1213,7 +1243,7 @@ impl Accepted {
                                 StreamKind::View => {
                                     let mut buf = [0u8; 4];
                                     while recv.read_exact(&mut buf).await.is_ok() {
-                                        view.store(u32::from_be_bytes(buf), std::sync::atomic::Ordering::Relaxed);
+                                        view.store(u32::from_be_bytes(buf), Ordering::Relaxed);
                                     }
                                     drop(send);
                                     Ok(Vec::new())
@@ -1443,7 +1473,7 @@ impl Accepted {
                             sent_kbps: u32::try_from(now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000).unwrap_or(u32::MAX),
                             fec_permille: media.fec_permille(),
                             profile: media.profile_name().to_owned(),
-                            router_ms: u16::try_from(router_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(peerdesk_core::stats::UNKNOWN),
+                            router_ms: u16::try_from(router_ms.load(Ordering::Relaxed)).unwrap_or(peerdesk_core::stats::UNKNOWN),
                         };
                         if let Ok(bytes) = stats.encode() {
                             let _ = link.send(Channel::Control, &bytes);
@@ -1451,9 +1481,8 @@ impl Accepted {
                     }
                     last_stats = now;
                 }
-                () = tick_or_wake(&mut ticker, &frame_wake, retry_at) => {
-                    retry_at = None;
-                    blocked_change = false;
+                poll_only = tick_or_wake(&mut ticker, &frame_wake, retry_at, poll_at) => {
+                    poll_at = None;
                     let pickup_start = link.now();
                     let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,
@@ -1492,6 +1521,18 @@ impl Accepted {
                             changed
                         }
                     };
+                    if poll_only {
+                        planning.polled(changed);
+                    }
+                    // 额外查槽未命中时不启动后台工作，不改已约好的节拍、反馈和超时。
+                    if foreground && !changed && !pending_change && seq.is_some() && !notified.load(Ordering::Relaxed) {
+                        poll_at = media.input_poll_at(captured_at).map(|at| deadline(captured_at, at));
+                    }
+                    if poll_only && !changed && !pending_change {
+                        continue;
+                    }
+                    retry_at = None;
+                    blocked_change = false;
                     if changed && media.stats().frames>0 {send_work.office.cancel();}
                     change_wait.pickup(captured_at, generation, changed);
                     pending_change |= changed;
@@ -1504,7 +1545,7 @@ impl Accepted {
                     // 每一轮都检查迟迟没有确认的帧（不能只在编帧时查：关键帧没确认时根本不编帧）
                     media.expire_unacked(link.now());
                     // 控制端窗口大小（变了的话画面不动也要按新尺寸编一帧）
-                    let packed = view.load(std::sync::atomic::Ordering::Relaxed);
+                    let packed = view.load(Ordering::Relaxed);
                     media.set_view(Some((
                         u16::try_from(packed >> 16).unwrap_or(0),
                         u16::try_from(packed & 0xffff).unwrap_or(0),
@@ -1548,12 +1589,11 @@ impl Accepted {
                                     change_wait::Gate::Cadence
                                 };
                                 change_wait.gate(now, gate);
-                                if let Recheck::Decoder(at) | Recheck::Cadence(at) = recheck {
-                                    retry_at = Some(tokio::time::Instant::now()
-                                        + Duration::from_micros(at.since(link.now())));
-                                }
                             }
                             Decision::Unchanged | Decision::Cadence | Decision::Start => {}
+                        }
+                        if let Recheck::Decoder(at) | Recheck::Cadence(at) = recheck {
+                            retry_at = Some(deadline(link.now(), at));
                         }
                         continue;
                     };
@@ -2017,14 +2057,36 @@ mod tests {
         let wake = tokio::sync::Notify::new();
         let at = start + Duration::from_millis(11);
         wake.notify_one();
-        tick_or_wake(&mut ticker, &wake, Some(at)).await;
+        assert!(!tick_or_wake(&mut ticker, &wake, Some(at), None).await);
         assert_eq!(tokio::time::Instant::now(), start);
-        tick_or_wake(&mut ticker, &wake, Some(at)).await;
+        assert!(!tick_or_wake(&mut ticker, &wake, Some(at), None).await);
         assert_eq!(tokio::time::Instant::now(), at);
-        tick_or_wake(&mut ticker, &wake, None).await;
+        assert!(!tick_or_wake(&mut ticker, &wake, None, None).await);
         assert_eq!(
             tokio::time::Instant::now(),
             start + Duration::from_millis(33)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_polls_keep_the_original_static_deadline_and_tick() {
+        let start = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_millis(17));
+        ticker.tick().await;
+        let wake = tokio::sync::Notify::new();
+        let resume = Some(start + Duration::from_millis(16));
+        for ms in [4, 8, 12, 16] {
+            let at = start + Duration::from_millis(ms);
+            assert_eq!(
+                tick_or_wake(&mut ticker, &wake, resume, Some(at)).await,
+                ms < 16
+            );
+            assert_eq!(tokio::time::Instant::now(), at);
+        }
+        assert!(!tick_or_wake(&mut ticker, &wake, None, None).await);
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start + Duration::from_millis(17)
         );
     }
 
@@ -2037,7 +2099,7 @@ mod tests {
         }
         impl ScreenSource for Desktop {
             fn frame(&mut self) -> Option<Frame> {
-                self.sampled = self.latest.load(std::sync::atomic::Ordering::Relaxed);
+                self.sampled = self.latest.load(Ordering::Relaxed);
                 Some(Frame::rgb(peerdesk_core::screen::Screen::new(16, 16, 0)))
             }
             fn change_seq(&self) -> Option<u64> {
@@ -2050,7 +2112,7 @@ mod tests {
             sampled: 1,
         }));
         assert_eq!(source.frame().map(|(_, seq)| seq), Ok(Some(1)));
-        latest.store(2, std::sync::atomic::Ordering::Relaxed);
+        latest.store(2, Ordering::Relaxed);
         assert_eq!(
             source.frame().map(|(_, seq)| seq),
             Ok(Some(2)),

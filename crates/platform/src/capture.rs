@@ -39,16 +39,63 @@ const RETRY_MAX: Duration = Duration::from_secs(2);
 /// 的每一步都要排在它后面：2026-11-27 两台 Intel 核显的日志里，读回一帧 200–390 ms（画面一直在变时只要 20–50 ms），
 /// 软件编码因此只有每秒 4–5 帧（`docs/research/P-fps-bitrate.md` W2）。
 /// 做法和 WebRTC 的桌面采集一样（`AcquireNextFrame` 超时给 0），等待放在锁外面；Sunshine 在帧间隔里也是不带超时地问。
-/// 2 ms：发现新画面最多晚 2 ms（一帧 16.7 ms 的八分之一），每秒最多醒 500 次，几乎不占 CPU。
+/// 平时每 2 ms 询问一次。输入后的短窗口最多增加 8 次无阻塞查询，不提高抓图帧率。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const ASK_EVERY: Duration = Duration::from_millis(2);
+
+/// 会话线程只发提示。采集线程沿用锁外等待，限帧、重开和尺寸控制各走原路径。
+/// 以注入时刻为准，避免在重开或半帧冷却结束后兑现陈旧的提示。
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(crate) struct InputQueries {
+    origin: Instant,
+    until_us: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(windows, test))]
+impl Default for InputQueries {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            until_us: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl InputQueries {
+    const WINDOW_US: u64 = 16_000;
+
+    fn elapsed(&self, now: Instant) -> u64 {
+        u64::try_from(now.duration_since(self.origin).as_micros()).unwrap_or(u64::MAX)
+    }
+
+    // 只有会话线程写。连发按键不能续期，最少留一个等长的普通查询窗口。
+    fn input(&self, now: Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.elapsed(now);
+        let until = self.until_us.load(Relaxed);
+        if until == 0 || at >= until.saturating_add(Self::WINDOW_US) {
+            self.until_us
+                .store(at.saturating_add(Self::WINDOW_US), Relaxed);
+        }
+    }
+
+    pub(crate) fn gap(&self, now: Instant) -> Duration {
+        if self.elapsed(now) < self.until_us.load(std::sync::atomic::Ordering::Relaxed) {
+            ASK_EVERY / 2
+        } else {
+            ASK_EVERY
+        }
+    }
+}
 
 /// 不让系统拿着锁等：反复“问一次（不等）→ 没有就睡 `every`”，直到问到了或过了 `timeout`。
 /// `ask` 返回 `Some` 表示有结果（新画面，或者出错），`None` 表示现在还没有。至少问一次。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn ask_until<T>(
     timeout: Duration,
-    every: Duration,
+    every: impl Fn() -> Duration,
     mut ask: impl FnMut() -> Option<T>,
 ) -> Option<T> {
     let started = Instant::now();
@@ -60,8 +107,8 @@ pub(crate) fn ask_until<T>(
         if left.is_zero() {
             return None;
         }
-        // 只在 DXGI 两次无阻塞查询之间等待。输入可提前唤醒一次，未变化仍按原间隔等待。
-        std::thread::park_timeout(every.min(left));
+        // 只在 DXGI 两次无阻塞查询之间等待。输入可提前唤醒，未变化时重新读取间隔。
+        std::thread::park_timeout(every().min(left));
     }
 }
 
@@ -99,6 +146,9 @@ pub(crate) trait Grabber {
     fn control_wake(&self) -> Option<Wake> {
         None
     }
+
+    #[cfg(windows)]
+    fn set_input_queries(&mut self, _queries: Arc<InputQueries>) {}
 
     fn pacing(&self) -> Pacing {
         Pacing::Poll
@@ -305,6 +355,8 @@ impl std::fmt::Debug for Wake {
 
 #[derive(Debug, Default)]
 struct Shared {
+    #[cfg(windows)]
+    queries: Option<Arc<InputQueries>>,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -450,6 +502,14 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
             None => match opener() {
                 Ok(g) => {
                     applied = None;
+                    #[cfg(windows)]
+                    let g = {
+                        let mut g = g;
+                        if let Some(queries) = &shared.queries {
+                            g.set_input_queries(queries.clone());
+                        }
+                        g
+                    };
                     let wake = g.control_wake();
                     let mut st = shared.lock();
                     st.native = g.native_size();
@@ -553,7 +613,11 @@ impl ScreenCapture {
         timer: FineTimer,
     ) -> Result<Self, PlatformError> {
         let interval = Duration::from_secs(1) / max_fps.max(1);
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            #[cfg(windows)]
+            queries: peerdesk_net::host::foreground_enabled().then(Arc::default),
+            ..Shared::default()
+        });
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("peerdesk-capture".into())
@@ -633,9 +697,13 @@ impl ScreenCapture {
 
 impl ScreenSource for ScreenCapture {
     fn on_interaction(&self) {
-        self.response.input(Instant::now());
+        let now = Instant::now();
+        self.response.input(now);
         #[cfg(windows)]
         if let Some(worker) = &self.thread {
+            if let Some(queries) = &self.shared.queries {
+                queries.input(now);
+            }
             worker.thread().unpark();
         }
     }
@@ -1337,18 +1405,40 @@ mod tests {
     }
 
     #[test]
+    fn input_sampling_expires_even_under_repeated_input() {
+        let q = InputQueries::default();
+        let at = |ms| q.origin + Duration::from_millis(ms);
+        assert_eq!(q.gap(at(0)), ASK_EVERY);
+        q.input(at(0));
+        for ms in 1..32 {
+            q.input(at(ms));
+            assert_eq!(
+                q.gap(at(ms)),
+                if ms < 16 { ASK_EVERY / 2 } else { ASK_EVERY }
+            );
+        }
+        q.input(at(32));
+        assert_eq!(q.gap(at(33)), ASK_EVERY / 2);
+        assert_eq!(q.gap(at(200)), ASK_EVERY);
+    }
+
+    #[test]
     fn interaction_can_wake_the_next_nonblocking_query() {
         let mut n = 0;
         let start = Instant::now();
-        let result = ask_until(Duration::from_secs(2), Duration::from_secs(2), || {
-            n += 1;
-            if n == 1 {
-                std::thread::current().unpark();
-                None
-            } else {
-                Some(n)
-            }
-        });
+        let result = ask_until(
+            Duration::from_secs(2),
+            || Duration::from_secs(2),
+            || {
+                n += 1;
+                if n == 1 {
+                    std::thread::current().unpark();
+                    None
+                } else {
+                    Some(n)
+                }
+            },
+        );
         assert_eq!(result, Some(2));
         assert!(start.elapsed() < Duration::from_secs(1));
     }
@@ -1359,19 +1449,26 @@ mod tests {
     fn waiting_for_a_change_asks_repeatedly_instead_of_blocking() {
         // 第 3 次问到了
         let mut asked = 0;
-        let got = ask_until(Duration::from_secs(5), Duration::from_millis(1), || {
-            asked += 1;
-            (asked == 3).then_some("新画面")
-        });
+        let got = ask_until(
+            Duration::from_secs(5),
+            || Duration::from_millis(1),
+            || {
+                asked += 1;
+                (asked == 3).then_some("新画面")
+            },
+        );
         assert_eq!((got, asked), (Some("新画面"), 3));
         // 一直没有：到时间返回，中间问了不止一次，也没有死等
         let mut asked = 0;
         let started = Instant::now();
-        let got: Option<()> =
-            ask_until(Duration::from_millis(30), Duration::from_millis(2), || {
+        let got: Option<()> = ask_until(
+            Duration::from_millis(30),
+            || Duration::from_millis(2),
+            || {
                 asked += 1;
                 None
-            });
+            },
+        );
         assert!(got.is_none() && asked >= 2, "{asked}");
         let took = started.elapsed();
         assert!(
@@ -1380,10 +1477,14 @@ mod tests {
         );
         // 时间给 0：只问一次
         let mut asked = 0;
-        let got: Option<()> = ask_until(Duration::ZERO, ASK_EVERY, || {
-            asked += 1;
-            None
-        });
+        let got: Option<()> = ask_until(
+            Duration::ZERO,
+            || ASK_EVERY,
+            || {
+                asked += 1;
+                None
+            },
+        );
         assert!(got.is_none());
         assert_eq!(asked, 1);
     }

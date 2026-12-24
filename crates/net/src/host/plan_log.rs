@@ -1,11 +1,14 @@
 //! 按会话每秒聚合一次。检查次数不是等待时长，实际等待由 change_wait 单独计时。
 //! 快照只记录同一次检查的量，避免把不同时刻的峰值拼在一起。
 use peerdesk_core::media::admission::{Block, Decision};
-use peerdesk_core::media::planner::FramePlan;
+use peerdesk_core::media::planner::{FramePlan, Recheck};
 use std::fmt::Write;
 
 #[derive(Default)]
 pub(super) struct PlanLog {
+    polls: u32,
+    hits: u32,
+    held: u32,
     starts: u32,
     busy: u32,
     cadence: u32,
@@ -31,8 +34,16 @@ struct Sample {
 }
 
 impl PlanLog {
+    pub(super) fn polled(&mut self, changed: bool) {
+        self.polls += 1;
+        self.hits += u32::from(changed);
+    }
+
     pub(super) fn observe(&mut self, plan: &FramePlan) {
         if !plan.demand().changed {
+            if matches!(plan.recheck(), Recheck::Cadence(_)) {
+                self.held += 1;
+            }
             return;
         }
         let slot = plan.opportunity();
@@ -84,7 +95,15 @@ impl PlanLog {
 
     pub(super) fn take_line(&mut self) -> Option<String> {
         let w = std::mem::take(self);
-        let s = w.worst?;
+        let checks = || {
+            format!(
+                "input_polls={} input_hits={} refine_holds={}",
+                w.polls, w.hits, w.held
+            )
+        };
+        let Some(s) = w.worst else {
+            return (w.polls != 0 || w.held != 0).then(|| format!("foreground v=1 {}", checks()));
+        };
         let mut line = format!(
             "frame_plan v=1 start={} encoding={} cadence={} reference={} flight={} pacer={} concurrent_limits={} over_window_queue_empty={}",
             w.starts, w.busy, w.cadence, w.reference, w.flight, w.pacer, w.combined, w.flight_without_queue
@@ -95,6 +114,9 @@ impl PlanLog {
             let _ = write!(line, "{age}");
         } else {
             line.push_str("NA");
+        }
+        if w.polls != 0 || w.held != 0 {
+            let _ = write!(line, " {}", checks());
         }
         Some(line)
     }
@@ -116,6 +138,12 @@ mod tests {
         let mut pacer = Pacer::new(Time::ZERO);
         log.observe(&tx.plan_frame(Time(1), &pacer, true, Capture::Idle, false));
         assert!(log.take_line().is_none());
+        log.polled(false);
+        log.polled(true);
+        assert_eq!(
+            log.take_line().as_deref(),
+            Some("foreground v=1 input_polls=2 input_hits=1 refine_holds=0")
+        );
         tx.screen_changed(Time(10));
         log.observe(&tx.plan_frame(Time(20), &pacer, true, Capture::Changed, false));
         pacer.push_probe(ProbeCluster {
