@@ -4,13 +4,51 @@ use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, Stro
 
 /// 只给本机信息铺一层底色。连接目标的表单保留普通输入框的背景和焦点颜色。
 pub(super) fn host_fill(p: &Palette) -> Color32 {
-    lerp(p.surface, p.accent.soft, 0.65)
+    lerp(p.surface, p.accent.soft, 0.48)
 }
 
 /// 右侧只为本机凭据着色，跟随连接表单实际高度。
 pub(super) fn workspace(rect: Rect, split: f32, p: &Palette) -> Shape {
     let host = Rect::from_min_max(rect.left_top() + vec2(split, 0.), rect.right_bottom());
     Shape::rect_filled(host, radius::PANEL, host_fill(p))
+}
+
+/// Two translucent ribbons beneath the credentials, clipped to the card corners.
+pub(super) fn waves(rect: Rect, p: &Palette) -> Shape {
+    let mut mesh = egui::Mesh::default();
+    for band in [0_u32, 1] {
+        let offset = mesh.vertices.len() as u32;
+        for step in 0..=80 {
+            let t = step as f32 / 80.;
+            let x = t * rect.width();
+            let inset = (12. - x.min(rect.width() - x)).max(0.);
+            let corner = 12. - (144. - inset * inset).sqrt();
+            let bottom = rect.bottom() - corner;
+            let z = (t * 5.0 - 0.3).cos();
+            let depth = if band == 0 {
+                (24. + 24. * z - 35. * t).max(0.)
+            } else {
+                8. + 75. * t * t
+            };
+            let tone = p
+                .link()
+                .gamma_multiply(if band == 0 { 0.12 } else { 0.065 });
+            mesh.colored_vertex(
+                egui::pos2(rect.left() + x, bottom),
+                tone.gamma_multiply(0.12),
+            );
+            mesh.colored_vertex(
+                egui::pos2(rect.left() + x, (rect.bottom() - depth).min(bottom)),
+                tone,
+            );
+            if step > 0 {
+                let i = offset + 2 * step;
+                mesh.add_triangle(i - 2, i - 1, i);
+                mesh.add_triangle(i, i - 1, i + 1);
+            }
+        }
+    }
+    Shape::mesh(mesh)
 }
 
 /// 悬停只调整背景，不改动设备行高度、图标位置和右键菜单热区。

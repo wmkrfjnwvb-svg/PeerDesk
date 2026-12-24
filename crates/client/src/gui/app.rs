@@ -282,6 +282,7 @@ struct App {
     focus_addr: bool,
     connect_mode: Intent,
     focus_password: bool,
+    password_prompt: bool,
     views: Vec<(Viewer, Option<Remember>)>,
     /// 文件管理窗口。
     files: super::files_window::FilesWindow,
@@ -502,13 +503,19 @@ impl App {
 
     /// 宽窗将导航并入标题栏，窄窗另起一行，给系统按钮和拖动区留出空间。
     fn app_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let inline = ui.available_width() >= INLINE_NAV_WIDTH;
+        let inline = ui.ctx().screen_rect().width() >= INLINE_NAV_WIDTH;
         let s = self.s;
         ui.horizontal(|ui| {
-            ui.set_height(size::TITLE_BAR);
+            ui.set_height(if ui.available_width() > 1150. {
+                82.
+            } else {
+                size::TITLE_BAR
+            });
             ui.spacing_mut().item_spacing.x = space::S4;
             ui.add_space(if cfg!(target_os = "macos") {
                 82.0
+            } else if ui.available_width() > 1150. {
+                66.
             } else {
                 space::S20
             });
@@ -574,12 +581,6 @@ impl App {
                 super::chrome::drag_space(ui);
             });
         });
-        if !inline {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(space::S12);
-                self.app_navigation(ui, p);
-            });
-        }
     }
 
     fn app_navigation(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -821,9 +822,9 @@ impl App {
         egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: if host { 24 } else { 0 },
-                right: if host { 24 } else { 28 },
-                top: 20,
-                bottom: 20,
+                right: if host { 24 } else { 0 },
+                top: if host { 20 } else { 0 },
+                bottom: if host { 20 } else { 0 },
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -867,7 +868,7 @@ impl App {
         });
     }
 
-    /// 首页左栏“这台电脑”：状态、设备码、密码（默认遮住）、允许别人连接的开关。
+    /// 首页本机栏“这台电脑”：状态、设备码、密码（默认遮住）、允许别人连接的开关。
     fn this_pc_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         // 无人值守服务在跑：设备码是服务的，本程序不自己当被控端，也没有开关和临时密码
@@ -916,7 +917,8 @@ impl App {
         Self::home_column(ui, true, |ui| {
             ui.horizontal(|ui| {
                 ui.set_height(size::CONTROL_SMALL);
-                ui.label(text(icon::MONITOR, font::ICON_LARGE, Weight::Regular).color(p.link()));
+                let _ = dot(ui, p, badge.signal)
+                    .on_hover_text(format!("{}  {}\n{}", badge.label, self.name, badge.hint));
                 ui.label(text(s.this_pc, font::HEADING, Weight::Semibold));
                 if service.is_none() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -933,31 +935,11 @@ impl App {
                     });
                 }
             });
-            ui.horizontal(|ui| {
-                ui.set_height(space::S20);
-                ui.spacing_mut().item_spacing.x = space::S6;
-                let _ = dot(ui, p, badge.signal);
-                ui.label(
-                    text(badge.label, font::SMALL, Weight::Medium)
-                        .color(p.signal(badge.signal).text),
-                );
-                if service.is_none() && self.host_view_only && self.phase.is_on() {
-                    let _ = pill(ui, p, s.view_only, Signal::Relay)
-                        .on_hover_text(s.host_view_only_hint);
-                }
-                if !self.name.is_empty() {
-                    ui.add_space(space::S4);
-                    ui.add(
-                        egui::Label::new(
-                            text(&self.name, font::SMALL, Weight::Regular).color(p.muted),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.name);
-                }
-            });
-            ui.add_space(space::S12);
-            let _ = muted(ui, p, s.device_code);
+            if self.host_view_only && self.phase.is_on() {
+                let _ =
+                    pill(ui, p, s.view_only, Signal::Relay).on_hover_text(s.host_view_only_hint);
+            }
+            ui.add_space(space::S8);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S8;
                 ui.set_min_height(size::CONTROL_LARGE);
@@ -986,9 +968,11 @@ impl App {
                 .map(str::to_owned)
             {
                 ui.add_space(space::S8);
-                let _ = muted(ui, p, s.temporary);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S8;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.available_width() > 320. {
+                        let _ = muted(ui, p, s.temporary);
+                    }
+                    ui.spacing_mut().item_spacing.x = space::S4;
                     ui.set_min_height(size::CONTROL);
                     let shown = if self.password_visible_since.is_some() {
                         password.clone()
@@ -1033,23 +1017,21 @@ impl App {
                     self.go_to_settings(SettingsGroup::ThisPc);
                 }
             }
-            ui.add_space(space::S8);
-            ui.painter().hline(
-                ui.max_rect().x_range(),
-                ui.cursor().top(),
-                egui::Stroke::new(size::LINE, p.line),
-            );
-            ui.add_space(space::S8);
-            self.host_status_detail(ui, p, &badge);
+            if !matches!(self.phase, HostPhase::Listening { .. })
+                || self.server.server(s).is_err()
+                || self.register_failed
+            {
+                self.host_status_detail(ui, p, &badge);
+            }
         });
         if toggled {
             self.set_hosting(on);
         }
     }
 
-    fn address_entry(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn address_entry(&mut self, ui: &mut egui::Ui, p: &Palette) -> (bool, bool) {
         let s = self.s;
-        theme::field_label(ui, p, s.home_code_or_addr, self.form_error.as_deref());
+        let mut entered = false;
         let action = if self.form.addr.is_empty() {
             s.sc_paste
         } else {
@@ -1064,12 +1046,13 @@ impl App {
                 self.form.addr = format_code(code);
             }
             if !clicked && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                self.focus_password = true;
+                entered = true;
             }
         }
         if std::mem::take(&mut self.focus_addr) {
             edit.request_focus();
         }
+        (entered, edit.has_focus())
     }
 
     fn paste_or_clear_target(&mut self) -> bool {
@@ -1089,7 +1072,7 @@ impl App {
             return false;
         };
         self.form.addr = addr;
-        self.focus_password = true;
+        self.focus_addr = true;
         true
     }
 
@@ -1129,7 +1112,19 @@ impl App {
             .unwrap_or_default();
         let open = self.open_snapshot().of(&form_title);
         Self::home_column(ui, false, |ui| {
-            ui.label(text(s.home_connect_title, font::SECRET, Weight::Semibold).color(p.ink));
+            let width = ui.available_width();
+            let title_size =
+                (width / 14.7)
+                    .clamp(26., 42.)
+                    .min(if s.lang == super::i18n::Lang::En {
+                        width / 15.
+                    } else {
+                        42.
+                    });
+            ui.label(
+                text(s.home_connect_title, title_size.max(18.), Weight::Semibold).color(p.ink),
+            );
+            ui.add_space(if width > 500. { 24. } else { 12. });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S4;
                 let compact = ui.available_width() < 390.;
@@ -1143,7 +1138,11 @@ impl App {
                     (
                         Intent::Files,
                         icon::FOLDER,
-                        s.row_files,
+                        if width >= 500. {
+                            s.fm_toolbar_files
+                        } else {
+                            s.row_files
+                        },
                         s.files_after_connect,
                     ),
                     (
@@ -1165,47 +1164,79 @@ impl App {
                     }
                 }
             });
-            ui.add_space(space::S4);
-            self.address_entry(ui, p);
-            ui.add_space(space::S4);
-            submit = self.password_entry(ui, p);
-            ui.add_space(space::S2);
-            // 即使上次解锁失败，也允许用户取消保存或在下次连接时重试。
-            ui.horizontal(|ui| {
-                let _ = theme::checkbox(
-                    ui,
-                    p,
-                    &mut self.remember_password,
-                    s.remember_password,
-                    true,
-                )
-                .on_hover_text(s.remember_password_tip);
-            });
-            ui.add_space(space::S2);
+            ui.add_space(if width > 500. { 13. } else { 10. });
             let (opened, label) = match self.connect_mode {
                 Intent::Remote => (open.remote, s.remote_control),
                 Intent::Files => (open.files, s.row_files),
                 Intent::Terminal => (open.terminal, s.row_terminal),
             };
-            submit |= ui
-                .horizontal(|ui| {
-                    if opened {
-                        open_button(ui, p, label, ControlSize::Large)
-                            .on_hover_text(s.open_tip.replace("{name}", label))
-                            .clicked()
-                    } else {
-                        theme::primary_button_width(
-                            ui,
-                            p,
-                            &format!("{}  {}", s.connect, icon::ARROW_RIGHT),
-                            ControlSize::Large,
-                            true,
-                            ui.available_width(),
-                        )
-                        .clicked()
-                    }
+            let mut focused = false;
+            let tall = width >= 380. && ui.ctx().screen_rect().width() > 740.;
+            let height = if tall { 62. } else { 54. };
+            let stroke = ui.painter().add(egui::Shape::Noop);
+            let rect = egui::Frame::new()
+                .inner_margin(if tall { 7 } else { 5 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    ui.horizontal(|ui| {
+                        ui.set_height(height - if tall { 14. } else { 10. });
+                        let button = if width > 480. { 105. } else { 82. };
+                        let w = (ui.available_width() - button - 4.).max(60.);
+                        let entry = ui.allocate_ui_with_layout(
+                            egui::vec2(w, 44.),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(w);
+                                self.address_entry(ui, p)
+                            },
+                        );
+                        submit |= entry.inner.0;
+                        focused = entry.inner.1;
+                        if opened {
+                            submit |= open_button(ui, p, label, ControlSize::Large)
+                                .on_hover_text(s.open_tip.replace("{name}", label))
+                                .clicked();
+                        } else {
+                            let title = if width > 350. {
+                                format!("{}  {}", s.connect, icon::ARROW_RIGHT)
+                            } else {
+                                s.connect.to_owned()
+                            };
+                            submit |= theme::connect_action(ui, p, &title, button, tall).clicked();
+                        }
+                    });
                 })
-                .inner;
+                .response
+                .rect;
+            let border = if self.form_error.is_some() {
+                p.problem.text
+            } else if focused {
+                p.link()
+            } else {
+                p.line_strong
+            };
+            ui.painter().set(
+                stroke,
+                egui::Shape::rect_stroke(
+                    rect.expand(1.),
+                    12,
+                    egui::Stroke::new(
+                        if focused { 3.0_f32 } else { 1.0_f32 },
+                        border.gamma_multiply(if focused { 0.18 } else { 0.12 }),
+                    ),
+                    egui::StrokeKind::Outside,
+                ),
+            );
+            ui.painter().rect_stroke(
+                rect,
+                12,
+                egui::Stroke::new(1.0_f32, border),
+                egui::StrokeKind::Inside,
+            );
+            if let Some(error) = self.form_error.as_ref() {
+                ui.colored_label(p.problem.text, error);
+            }
             self.connect_feedback(ui, p);
         });
         // 没填就点：错误显示在输入框标签处，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
@@ -1229,16 +1260,90 @@ impl App {
             }
             self.launch.set(&self.form.remembered(), intent);
         }
-        self.connect_from_form();
+        if let Err(err) = self.form.target(s, self.server.server(s)) {
+            self.form_error = Some(err);
+            self.focus_addr = true;
+        } else {
+            self.focus_password = true;
+        }
+    }
+
+    fn connection_prompt(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.focus_password {
+            self.password_prompt = true;
+        }
+        if !self.password_prompt {
+            return;
+        }
+        let s = self.s;
+        let modal = egui::Modal::new(egui::Id::new("connection-password"))
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(24., 24.)))
+            .backdrop_color(p.ink.gamma_multiply(0.26))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.screen_rect().width() - 64.).clamp(180., 388.));
+                ui.spacing_mut().item_spacing.y = 8.;
+                ui.horizontal(|ui| {
+                    ui.label(text(s.home_connect_title, font::TITLE, Weight::Semibold));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::quiet_icon(ui, p, icon::X, s.cancel).clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                let mode = match self.connect_mode {
+                    Intent::Remote => s.remote_control,
+                    Intent::Files => s.row_files,
+                    Intent::Terminal => s.row_terminal,
+                };
+                ui.label(
+                    text(
+                        format!("{} · {}", self.form.addr, mode),
+                        font::BODY,
+                        Weight::Regular,
+                    )
+                    .color(p.muted),
+                );
+                ui.add_space(6.);
+                let enter = self.password_entry(ui, p);
+                theme::checkbox(
+                    ui,
+                    p,
+                    &mut self.remember_password,
+                    s.remember_password,
+                    true,
+                )
+                .on_hover_text(s.remember_password_tip);
+                ui.add_space(8.);
+                let clicked = ui
+                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let clicked =
+                            primary_button(ui, p, s.connect, ControlSize::Medium, true).clicked();
+                        if secondary_button(ui, p, s.cancel, ControlSize::Medium, true).clicked() {
+                            ui.close();
+                        }
+                        clicked
+                    })
+                    .inner;
+                clicked || enter
+            });
+        if modal.inner {
+            self.connect_from_form();
+            self.password_prompt = self.password_error.is_some();
+        } else if modal.should_close() {
+            self.password_prompt = false;
+            self.form_password.clear();
+            self.password_error = None;
+            self.launch.clear();
+            self.focus_addr = true;
+        }
     }
 
     fn history_search(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let width = (ui.available_width() - space::S12).clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
         let search = ui
             .scope(|ui| {
-                ui.visuals_mut().extreme_bg_color = p.surface;
-                ui.visuals_mut().widgets.inactive.bg_stroke =
-                    egui::Stroke::new(size::LINE, p.line_strong);
+                ui.visuals_mut().extreme_bg_color = p.bg;
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
                 search_input(ui, p, &mut self.history_query, self.s, width)
             })
             .inner;
@@ -1254,13 +1359,21 @@ impl App {
 
     fn recent_filter_menu(&mut self, ui: &mut egui::Ui, p: &Palette, acts: &mut Vec<Act>) {
         let s = self.s;
-        let label = format!(
-            "{}  {}  {}",
-            icon::SLIDERS_HORIZONTAL,
-            self.history_filter.label(s),
-            icon::CARET_DOWN
-        );
-        let filter = secondary_button(ui, p, &label, ControlSize::Medium, true);
+        let filter = if self.history_filter == history::Filter::All {
+            theme::quiet_icon(
+                ui,
+                p,
+                icon::SLIDERS_HORIZONTAL,
+                self.history_filter.label(s),
+            )
+        } else {
+            let label = format!(
+                "{}  {}",
+                icon::SLIDERS_HORIZONTAL,
+                self.history_filter.label(s)
+            );
+            secondary_button(ui, p, &label, ControlSize::Medium, true)
+        };
         let _ = egui::Popup::menu(&filter).show(|ui| {
             ui.set_min_width(176.);
             theme::menu_spacing(ui);
@@ -1333,7 +1446,7 @@ impl App {
                 if on_devices_page {
                     self.device_count(ui, p, &rows, total, server_only);
                 } else {
-                    ui.label(text(s.recent_title, font::HEADING, Weight::Semibold));
+                    ui.label(text(s.recent_title, font::SECRET, Weight::Semibold));
                     if total > 0 {
                         let _ = muted(ui, p, &history::count_text(total, shown, s));
                     }
@@ -1445,7 +1558,7 @@ impl App {
                     self.history_filter = history::Filter::All;
                 }
             }
-            history::Content::List if !on_devices_page && ui.available_width() < HISTORY_WIDE => {
+            history::Content::List if !on_devices_page && ui.available_width() < 480. => {
                 let height = self.panel_height - (ui.cursor().top() - ui.min_rect().top());
                 let snapshot = self.open_snapshot();
                 recent_cards::grid(
@@ -1581,6 +1694,14 @@ impl App {
     /// 设备页：设备簿（最近、收藏、分组、同一网络）。
     fn devices_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
+        if ui.available_height() > 450. {
+            ui.label(text(
+                self.s.nav_devices,
+                font::CODE_COMPACT,
+                Weight::Semibold,
+            ));
+            ui.add_space(space::S12);
+        }
         // 最近、收藏的列表自己滚；分组、同一网络没有内层滚动，这里整块滚（始终只有一个滚动区域）
         if matches!(self.tab, Tab::Recent | Tab::Favorites) {
             self.devices_section(ui, p);
@@ -1607,7 +1728,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.set_height(size::NAV_ITEM);
-            ui.label(text(s.xfer_title, font::TITLE, Weight::Semibold));
+            ui.label(text(s.xfer_title, font::CODE_COMPACT, Weight::Semibold));
         });
         ui.add_space(((ui.available_height() - 206.) * 0.42).max(0.));
         ui.vertical_centered(|ui| {
@@ -1724,6 +1845,7 @@ impl App {
             focus_addr,
             connect_mode: Intent::Remote,
             focus_password: false,
+            password_prompt: false,
             server: server.unwrap_or_default(),
             host_view_only,
             confirm_view_only: false,
@@ -2470,7 +2592,7 @@ impl App {
         let service = self.service.as_ref().is_some_and(|st| st.running);
         let enabled = !service && !matches!(self.phase, HostPhase::Stopping | HostPhase::Starting);
         let mut on = self.host_view_only;
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             section_title(ui, s.host_view_only, |ui| {
                 if toggle(ui, p, &mut on, s.host_view_only, enabled).changed() {
                     self.confirm_view_only = true;
@@ -2708,6 +2830,8 @@ impl App {
                 // 文件管理窗口是几台设备共用的：切到前台的同时选中这台设备
                 if intent == Intent::Files {
                     self.files.open_for(title);
+                } else if intent == Intent::Terminal {
+                    self.terminal.focus_for(title);
                 }
                 if let Some(target) = focus_target(intent, title, &snapshot) {
                     self.focus_queue.push(target);
@@ -2766,6 +2890,7 @@ impl App {
             self.launch.set(&device.addr, intent);
         }
         if self.form_password.is_empty() {
+            self.connect_mode = intent;
             self.page = Page::Home;
             self.focus_password = true;
         } else {
@@ -3050,14 +3175,20 @@ impl App {
         self.permission_guide(ui, p);
         let wide = ui.available_width() >= HOME_CARDS_WIDE;
         let tint = ui.painter().add(egui::Shape::Noop);
+        let ribbon = ui.painter().add(egui::Shape::Noop);
         let width = ui.available_width();
         if wide {
-            let left = (width * 0.55).round().min(width - 378.);
-            let minimum = super::home::card_min_height(self.panel_height) + 2. * space::S20;
+            let gap = (width * 0.08).clamp(24., 92.);
+            let left = (width * 0.5365).round().min(width - 378. - gap);
+            ui.add_space(if width > 1000. { 44. } else { 14. });
+            let minimum = super::home::card_min_height(self.panel_height).min(200.);
             let rect = ui
                 .horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
-                    for (w, host) in [(left, false), (width - left, true)] {
+                    for (w, host) in [(left, false), (width - left - gap, true)] {
+                        if host {
+                            ui.add_space(gap);
+                        }
                         ui.allocate_ui_with_layout(
                             egui::vec2(w, 0.),
                             Layout::top_down(Align::LEFT),
@@ -3075,17 +3206,24 @@ impl App {
                 })
                 .response
                 .rect;
-            ui.painter().set(tint, home_art::workspace(rect, left, p));
+            ui.painter()
+                .set(tint, home_art::workspace(rect, left + gap, p));
+            ui.painter().set(
+                ribbon,
+                home_art::waves(rect.with_min_x(rect.left() + left + gap), p),
+            );
         } else {
             self.connect_card(ui, p);
             ui.add_space(space::S12);
-            egui::Frame::new()
+            let host = egui::Frame::new()
                 .fill(home_art::host_fill(p))
                 .corner_radius(radius::PANEL)
                 .show(ui, |ui| self.this_pc_card(ui, p));
+            ui.painter()
+                .set(ribbon, home_art::waves(host.response.rect, p));
         }
         self.terminal_in_use(ui, p);
-        ui.add_space(space::S8);
+        ui.add_space(if width > 1000. { 48. } else { 20. });
         self.recent_section(ui, p, None);
     }
 
@@ -3122,7 +3260,15 @@ impl App {
 
     /// 宽窗口保留设置目录，窄窗口用顶部标签给表单留足宽度。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        if ui.available_width() >= 850. {
+        if ui.available_height() > 450. {
+            ui.label(text(
+                self.s.nav_settings,
+                font::CODE_COMPACT,
+                Weight::Semibold,
+            ));
+            ui.add_space(space::S16);
+        }
+        if ui.available_width() >= 1120. {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(184.);
@@ -3181,7 +3327,11 @@ impl App {
     /// 设置·通用：开机自启、语言、外观、日志。
     fn settings_general(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        panel(ui, p, |ui| {
+        if let Some(status) = self.bg.settings_card(ui, p, s) {
+            self.status = status;
+        }
+        self.view_only_settings(ui, p);
+        theme::settings_section(ui, p, |ui| {
             if self.font_fallback_missing {
                 notice(ui, p, Signal::Relay, |ui, colors| {
                     ui.add(
@@ -3215,10 +3365,7 @@ impl App {
             ui.separator();
             section_title(ui, s.language, |ui| self.language_menu(ui, p));
         });
-        if let Some(status) = self.bg.settings_card(ui, p, s) {
-            self.status = status;
-        }
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             let mut records = self.diag_records;
             section_title(ui, s.diag_records, |ui| {
                 let _ = toggle(ui, p, &mut records, s.diag_records, true)
@@ -3955,9 +4102,20 @@ impl eframe::App for App {
                     .inner_margin(pad(space::S24, 0.0)),
             )
             .show(ctx, |ui| self.footer(ui, &p));
+        if ctx.available_rect().width() < INLINE_NAV_WIDTH {
+            egui::TopBottomPanel::bottom("compact-navigation")
+                .resizable(false)
+                .frame(egui::Frame::new().fill(p.surface).inner_margin(pad(8., 4.)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(((ui.available_width() - 370.) / 2.).max(0.));
+                        self.app_navigation(ui, &p);
+                    });
+                });
+        }
         let body = ctx.available_rect();
         // Keep the workspace centered even when the content width is capped.
-        let gutter = if matches!(self.page, Page::Home | Page::Devices) {
+        let gutter = if self.page != Page::Permissions {
             ((body.width() - PAGE_MAX_WIDTH) * 0.5)
                 .round()
                 .clamp(f32::from(MAIN_MARGIN), 127.) as i8
@@ -3967,7 +4125,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(if self.page == Page::Home || self.page == Page::Devices {
+                    .fill(if self.page != Page::Permissions {
                         p.surface
                     } else {
                         p.bg
@@ -4114,6 +4272,42 @@ impl eframe::App for App {
             })
             .collect();
         self.terminal.show(ctx, &remotes);
+        for (request, source) in [
+            (self.files.take_switch(), Tool::Files),
+            (self.terminal.take_switch(), Tool::Terminal),
+        ] {
+            let Some((title, action)) = request else {
+                continue;
+            };
+            let intent = match action {
+                "files" => Intent::Files,
+                "terminal" => Intent::Terminal,
+                "desktop" => Intent::Remote,
+                _ => continue,
+            };
+            if self.focus_if_open(&title, intent) {
+                continue;
+            }
+            // Only use the originating live tool connection, never an unrelated remembered host.
+            let origin = self
+                .views
+                .iter()
+                .find(|(v, _)| {
+                    v.title() == title
+                        && source.serves(v.purpose())
+                        && matches!(v.phase(), super::state::ViewPhase::Connected { .. })
+                        && v.files_link().is_some()
+                })
+                .and_then(|(v, _)| v.origin())
+                .cloned();
+            if let Some(origin) = origin {
+                self.open_beside(&title, Some(origin), intent);
+            } else {
+                self.page = Page::Devices;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        self.connection_prompt(ctx, &p);
         self.book_or_update_prompt(ctx, &p);
         self.run_focus_queue(ctx);
         self.close_idle_quiet();
@@ -4246,13 +4440,7 @@ fn history_row(
         egui::pos2(rect.left() + space::S36, mid),
         egui::Vec2::splat(space::S36),
     );
-    let (base, ink) = match row.os {
-        PeerOs::Windows => (p.accent.soft, p.accent.text),
-        PeerOs::Mac => (p.hover, p.ink),
-        PeerOs::Linux => (p.relay.soft, p.relay.text),
-        PeerOs::Unknown => (p.track, p.muted),
-    };
-    ui.painter().rect_filled(tile, radius::CONTROL, base);
+    let ink = p.ink;
     ui.painter().text(
         tile.center(),
         egui::Align2::CENTER_CENTER,
@@ -4294,30 +4482,6 @@ fn history_row(
         let _ = egui::Popup::menu(&more).show(|ui| device_menu::recent(ui, p, s, row.id, acts));
         response.context_menu(|ui| device_menu::recent(ui, p, s, row.id, acts));
     }
-    if wide || menu.is_none() {
-        let compact = !wide || device_list::Columns::new(rect, s.lang).compact;
-        let mut side = |label, opened: bool, action| {
-            let enabled = row.side_enabled || opened;
-            let response = if compact {
-                cell.add_enabled_ui(enabled, |ui| side_icon_button(ui, p, s, label, opened))
-                    .inner
-            } else {
-                side_button(&mut cell, p, s, label, opened, row)
-            };
-            if response.clicked() && enabled {
-                acts.push(action);
-            }
-            if !enabled {
-                response.on_disabled_hover_text(s.offline_cause_unknown);
-            }
-        };
-        side((icon::FOLDER, s.row_files), open.files, Act::Files(row.id));
-        side(
-            (icon::TERMINAL_WINDOW, s.row_terminal),
-            open.terminal,
-            Act::Terminal(row.id),
-        );
-    }
     if open.remote {
         let tip = s.open_tip.replace("{name}", s.remote_control);
         if open_button(&mut cell, p, s.remote_control, ControlSize::Small)
@@ -4330,9 +4494,7 @@ fn history_row(
         match row.primary {
             history::Primary::Connect => {
                 // 悬停的那一行是实心主按钮，其余行描边；尺寸一样，悬停不跳
-                if row_primary_button(&mut cell, p, s.remote_control, ControlSize::Small, hot)
-                    .clicked()
-                {
+                if row_primary_button(&mut cell, p, s.connect, ControlSize::Small, hot).clicked() {
                     acts.push(Act::Connect(row.id));
                 }
             }
@@ -4351,6 +4513,30 @@ fn history_row(
                 }
             }
         }
+    }
+    if wide || menu.is_none() {
+        let compact = !wide || device_list::Columns::new(rect, s.lang).compact;
+        let mut side = |label, opened: bool, action| {
+            let enabled = row.side_enabled || opened;
+            let response = if compact {
+                cell.add_enabled_ui(enabled, |ui| side_icon_button(ui, p, s, label, opened))
+                    .inner
+            } else {
+                side_button(&mut cell, p, s, label, opened, row)
+            };
+            if response.clicked() && enabled {
+                acts.push(action);
+            }
+            if !enabled {
+                response.on_disabled_hover_text(s.offline_cause_unknown);
+            }
+        };
+        side(
+            (icon::TERMINAL_WINDOW, s.row_terminal),
+            open.terminal,
+            Act::Terminal(row.id),
+        );
+        side((icon::FOLDER, s.row_files), open.files, Act::Files(row.id));
     }
     let actions_left = cell.min_rect().left();
     let right = if wide {

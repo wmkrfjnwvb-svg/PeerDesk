@@ -49,10 +49,10 @@ impl Scheme {
     /// 深色：底色接近界面的深色窗口，16 色取 One Dark 一类的柔和色（数值是我们自己定的）。
     pub const DARK: Self = Self {
         dark: true,
-        fg: rgb(0xD8_DB_E0),
-        bg: rgb(0x15_17_1C),
+        fg: rgb(0xDF_E8_F2),
+        bg: rgb(0x14_20_31),
         cursor: rgb(0x3C_C5_B8),
-        cursor_text: rgb(0x15_17_1C),
+        cursor_text: rgb(0x14_20_31),
         // 界面的直连青绿，约 35% 不透明（预乘）
         selection: Color32::from_rgba_premultiplied(0x15, 0x45, 0x40, 0x59),
         ansi: [
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(*Scheme::for_dark(true), Scheme::DARK);
         assert_eq!(*Scheme::for_dark(false), Scheme::LIGHT);
         let t = Scheme::DARK.to_theme();
-        assert_eq!(t.bg, [0x15, 0x17, 0x1c]);
+        assert_eq!(t.bg, [0x14, 0x20, 0x31]);
         assert_eq!(t.palette[1], [0xe0, 0x6c, 0x75]);
         assert_eq!(t.cursor, [0x3c, 0xc5, 0xb8]);
     }

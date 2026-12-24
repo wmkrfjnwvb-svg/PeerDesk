@@ -72,6 +72,7 @@ internal class MobileToolModel(
     var path by mutableStateOf(""); private set
     var loading by mutableStateOf(false); private set
     var truncated by mutableStateOf(false); private set
+    var onCompleted: ((String, Boolean) -> Unit)? = null
     var transfer by mutableStateOf<TransferStatus?>(null); private set
     var toSave by mutableStateOf<File?>(null); private set
     var promptSave by mutableStateOf(false); private set
@@ -132,6 +133,7 @@ internal class MobileToolModel(
             "uploaded" -> {
                 transfer = null
                 cleanStage()
+                onCompleted?.invoke(event.getString("name"), true)
                 notice = ToolNotice(message(R.string.mt_uploaded, event.getString("name")))
                 list(path, stack)
             }
@@ -262,6 +264,7 @@ internal class MobileToolModel(
                     output.use { out -> source.inputStream().use { input -> copyDocument(input, out) } }
                 }
                 if (stamp == session) {
+                    onCompleted?.invoke(source.name, false)
                     notice = ToolNotice(message(R.string.mt_saved, source.name))
                     discard()
                 }

@@ -1,0 +1,21 @@
+<resources>
+    <string name="workspace_paste">粘贴设备码</string>
+    <string name="workspace_clear">清空</string>
+    <string name="workspace_search">搜索设备</string>
+    <string name="workspace_filter">按系统筛选</string>
+    <string name="workspace_all">全部系统</string>
+    <string name="workspace_local">本机</string>
+    <string name="workspace_remote">远端</string>
+    <string name="workspace_picker">通过系统文件选择器上传，只会共享你选择的文件。</string>
+    <string name="workspace_destination">请先打开远端目标文件夹。</string>
+    <string name="workspace_transfers">传输</string>
+    <string name="workspace_history">本次使用期间的传输记录会显示在这里。</string>
+    <string name="workspace_hint">输入设备码</string>
+    <string name="workspace_menu">会话操作</string>
+    <string name="workspace_warn">切换后会结束当前会话，需重新验证身份。</string>
+    <string name="workspace_switch">切换到%1$s</string>
+    <string name="workspace_end">结束会话</string>
+    <string name="workspace_back">返回工具栏</string>
+    <string name="workspace_rotate">切换横竖屏</string>
+    <string name="workspace_end_title">结束当前会话？</string>
+</resources>

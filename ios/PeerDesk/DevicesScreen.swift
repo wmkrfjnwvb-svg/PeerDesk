@@ -8,7 +8,10 @@ private struct Selection: Identifiable {
 
 struct DevicesScreen: View {
     @ObservedObject var session: Session
+    let newConnection: () -> Void
     let select: (String, DeviceAction) -> Void
+    @Environment(\.horizontalSizeClass) private var widthClass
+    @Environment(\.verticalSizeClass) private var heightClass
     @EnvironmentObject private var account: Account
     @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var searching: Bool
@@ -25,7 +28,18 @@ struct DevicesScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                filters
+                if (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize {
+                    HStack(spacing: 16) {
+                        newButton.fixedSize()
+                        Spacer(minLength: 0)
+                        filters.frame(maxWidth: 330)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        newButton
+                        filters
+                    }
+                }
                 group(local, owner: nil)
                 if let user = account.profile {
                     group(account.book, owner: user.session)
@@ -78,6 +92,11 @@ struct DevicesScreen: View {
             Text(verbatim: target.entry?.name ?? "")
             if target.owner != nil { Text("This removes it from the account on all devices.") }
         }
+    }
+
+    private var newButton: some View {
+        Button(action: newConnection) { Label("New connection", systemImage: "plus") }
+            .buttonStyle(PeerActionStyle())
     }
 
     private var filters: some View {
@@ -153,8 +172,7 @@ struct DevicesScreen: View {
                     }
                 }.frame(maxWidth: .infinity).padding(.vertical, 8).card()
             } else {
-                let column = GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 580 : 350), spacing: 28)
-                LazyVGrid(columns: [column], alignment: .leading, spacing: 4) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(entries) { entry in
                         deviceCard(entry, owner: owner)
                     }
@@ -167,14 +185,14 @@ struct DevicesScreen: View {
         let recent = session.history.devices.first { $0.code == entry.code && $0.server == session.form.endpoint }
         let code = [entry.code.prefix(3), entry.code.dropFirst(3).prefix(3), entry.code.suffix(3)].joined(separator: " ")
         let icon = recent?.os == "macOS" ? "apple.logo" : recent?.os == "Android" ? "smartphone" : "desktopcomputer"
-        return VStack(spacing: 12) {
-            HStack(spacing: 10) {
+        let wide = (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
                 Button { select(entry.code, .desktop) } label: {
                     HStack(spacing: 12) {
                         if !typeSize.isAccessibilitySize {
-                            Image(systemName: icon).font(.title3.weight(.medium)).foregroundStyle(.tint)
-                                .frame(width: 44, height: 44)
-                                .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
+                            Image(systemName: icon).font(.title2)
+                                .frame(width: 32, height: 44)
                                 .accessibilityHidden(true)
                         }
                         VStack(alignment: .leading, spacing: 4) {
@@ -191,6 +209,28 @@ struct DevicesScreen: View {
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityHint("Remote control")
+                if wide {
+                    ForEach([DeviceAction.files, .terminal]) { action in
+                        Button { select(entry.code, action) } label: {
+                            Label(action.title, systemImage: action.icon)
+                                .font(.subheadline).fixedSize().frame(minHeight: 44)
+                        }
+                        .foregroundStyle(Color.peerMuted)
+                        .accessibilityIdentifier("device.inline." + action.rawValue)
+                    }
+                }
+                if !typeSize.isAccessibilitySize {
+                    Button { select(entry.code, .desktop) } label: {
+                        HStack(spacing: 4) {
+                            Text("Connect")
+                            Image(systemName: "arrow.up.right")
+                        }
+                        .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                        .padding(.horizontal, wide ? 14 : 0)
+                        .overlay(RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.peerMuted.opacity(wide ? 0.28 : 0)))
+                    }.accessibilityIdentifier("device.inline.desktop")
+                }
                 Menu {
                     ForEach(DeviceAction.allCases) { action in
                         Button { select(entry.code, action) } label: { Label(action.title, systemImage: action.icon) }
@@ -214,7 +254,9 @@ struct DevicesScreen: View {
                 }.accessibilityLabel("More actions")
                     .accessibilityIdentifier("device.more")
             }
-            ConnectionActions(primary: .desktop, home: false) { select(entry.code, $0) }
+            if typeSize.isAccessibilitySize {
+                ConnectionActions(primary: .desktop, home: false) { select(entry.code, $0) }
+            }
         }.card()
     }
 

@@ -10,7 +10,7 @@ use eframe::egui;
 
 use super::i18n::Strings;
 use super::state::Status;
-use super::theme::{muted, panel, section_title, toggle, Palette};
+use super::theme::{muted, section_title, settings_section, toggle, Palette};
 use super::tray::{self, Tray};
 use super::tray_logic::{self, CloseAction, Lifecycle, TrayCommand, WindowAction};
 use crate::{autostart, instance};
@@ -206,7 +206,7 @@ impl Background {
         s: &'static Strings,
     ) -> Option<Status> {
         let mut on = self.autostart;
-        panel(ui, p, |ui| {
+        settings_section(ui, p, |ui| {
             section_title(ui, s.autostart_label, |ui| {
                 let _ = toggle(ui, p, &mut on, s.autostart_label, true);
             });

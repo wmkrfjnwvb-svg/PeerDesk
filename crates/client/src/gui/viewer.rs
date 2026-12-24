@@ -103,6 +103,7 @@ pub struct Viewer {
     /// 浮动助手是否展开。
     assistant: bool,
     assistant_vertical: bool,
+    orientation_set: bool,
     assistant_options: bool,
     assistant_collapsed: Option<Instant>,
     confirm_stop: bool,
@@ -334,6 +335,7 @@ impl Viewer {
             quality: None,
             assistant: true,
             assistant_vertical: false,
+            orientation_set: false,
             assistant_options: false,
             assistant_collapsed: None,
             confirm_stop: false,
@@ -879,6 +881,14 @@ impl Viewer {
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
         let screen = ctx.screen_rect();
         let mut control = live && !waiting && !self.handle.view_only();
+        let picture_visible = self.texture.is_some() || self.showing_yuv;
+        if !self.orientation_set && picture_visible {
+            // Prefer the pillarbox gutter on wide windows; otherwise use the lower edge.
+            let frame = fit(screen, self.size, ctx.pixels_per_point(), self.original);
+            self.assistant_vertical = screen.height() >= 400.
+                && (screen.width() > 1.9 * screen.height()
+                    || screen.right() - frame.right() >= 105.);
+        }
         let vertical = self.assistant && self.assistant_vertical;
         let hidden = !self.assistant
             && self.assistant_collapsed.is_some_and(|when| {
@@ -890,8 +900,17 @@ impl Viewer {
                 }
             });
         let mut at = self.assistant_at.unwrap_or_else(|| {
-            if vertical {
-                pos2(screen.right() - 54., screen.center().y - 236.)
+            if hidden {
+                pos2(screen.right() - 22., screen.center().y - 38.)
+            } else if vertical && !self.assistant_options {
+                pos2(screen.right() - 36., screen.center().y - 184.)
+            } else if picture_visible {
+                let h = if screen.width() < STACKED_TOOLBAR {
+                    100.
+                } else {
+                    68.
+                };
+                pos2(screen.center().x, screen.bottom() - h)
             } else {
                 screen.center_top() + vec2(0.0, 8.0)
             }
@@ -924,17 +943,17 @@ impl Viewer {
             // 紧凑的居中条：最宽 TOOLBAR_MAX_WIDTH，窗口更窄时两边各留一点
             // （减去外框的左右内边距，整条含外框不超过 TOOLBAR_MAX_WIDTH）
             if hidden {
-                let glyph = if self.handle.view_only() {
-                    icon::EYE
+                let glyph = if at.x < screen.center().x {
+                    icon::CARET_RIGHT
                 } else {
-                    icon::DOTS_SIX_VERTICAL
+                    "‹"
                 };
                 let wake = ui
                     .add_sized(
                         vec2(44., 76.),
                         egui::Button::new(text_color(glyph, font::ICON_LARGE, p.link()))
-                            .fill(p.surface)
-                            .corner_radius(12)
+                            .fill(p.accent.soft)
+                            .corner_radius(10)
                             .sense(egui::Sense::click_and_drag()),
                     )
                     .on_hover_text(s.expand);
@@ -958,11 +977,13 @@ impl Viewer {
             if vertical {
                 ui.set_max_height((screen.height() - space::S16).max(space::S48));
             }
-            ui.set_max_width(if vertical {
-                92.
-            } else {
-                toolbar_width(screen.width())
-            });
+            ui.set_max_width(
+                if vertical && !self.assistant_options && !self.confirm_stop {
+                    56.
+                } else {
+                    toolbar_width(screen.width())
+                },
+            );
             let frame = Frame::new()
                 .fill(p.surface)
                 .stroke(egui::Stroke::new(1.0_f32, p.line))
@@ -992,10 +1013,105 @@ impl Viewer {
                     return;
                 }
                 if self.assistant_options {
-                    ui.set_width(244.);
-                    if menus::display(ui, &p, s, &mut self.original, &mut self.overlay) {
-                        self.assistant_options = false;
+                    if screen.width() < 540. {
+                        ui.set_width(244.);
+                        if menus::display(ui, &p, s, &mut self.original, &mut self.overlay) {
+                            self.assistant_options = false;
+                        }
+                        return;
                     }
+                    ui.set_max_width(500.);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        if icon_button(ui, &p, icon::CARET_RIGHT, s.close, ControlSize::Small)
+                            .clicked()
+                        {
+                            self.assistant_options = false;
+                        }
+                        let restricted = self.handle.host_view_only();
+                        if let Some(route) = counts.route.or(self.phase.route()) {
+                            let title = relay::badge(route, None, s);
+                            let badge = ui.add_enabled(
+                                live,
+                                egui::Button::new(format!("{}  {title}", icon::WIFI_HIGH))
+                                    .frame_when_inactive(false),
+                            );
+                            let mut change = None;
+                            let _ = egui::Popup::from_toggle_button_response(&badge)
+                                .frame(menus::frame(ctx, &p))
+                                .show(|ui| {
+                                    change = self.path_panel(ui, &p, s, &counts, kind, route, None);
+                                });
+                            if let Some(to) = change {
+                                self.handle.switch_path(to);
+                                self.mover.start(to, Instant::now());
+                            }
+                        }
+                        let sound = self.handle.sound() && !restricted;
+                        if toolbar_toggle(
+                            ui,
+                            &p,
+                            if sound {
+                                icon::SPEAKER_HIGH
+                            } else {
+                                icon::SPEAKER_SLASH
+                            },
+                            if sound { s.mute_sound } else { s.sound },
+                            sound,
+                            live && !restricted,
+                        )
+                        .clicked()
+                        {
+                            self.handle.set_sound(!sound);
+                        }
+                        if toolbar_toggle(
+                            ui,
+                            &p,
+                            if self.fullscreen {
+                                icon::CORNERS_IN
+                            } else {
+                                icon::CORNERS_OUT
+                            },
+                            if self.fullscreen {
+                                s.exit_fullscreen
+                            } else {
+                                s.fullscreen
+                            },
+                            self.fullscreen,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.fullscreen = !self.fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                self.fullscreen,
+                            ));
+                        }
+                        if ui
+                            .selectable_label(self.overlay, s.details)
+                            .on_hover_text("F12")
+                            .clicked()
+                        {
+                            self.overlay = !self.overlay;
+                            self.assistant_options = false;
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(self.original, s.original_size)
+                            .clicked()
+                        {
+                            self.original = !self.original;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.original,
+                                if self.original { icon::CHECK } else { "1:1" },
+                            )
+                            .clicked()
+                        {
+                            self.original = !self.original;
+                        }
+                    });
                     return;
                 }
                 let stacked = self.assistant && !vertical && screen.width() < STACKED_TOOLBAR;
@@ -1023,6 +1139,7 @@ impl Viewer {
                             "Drag to move, click to switch orientation"
                         });
                     if grip.clicked() {
+                        this.orientation_set = true;
                         this.assistant_vertical = !this.assistant_vertical;
                         this.assistant = true;
                         this.assistant_collapsed = None;
@@ -1041,7 +1158,8 @@ impl Viewer {
                     }
                 };
                 if vertical {
-                    ui.horizontal(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
                         drag_handle(self, ui);
                         if icon_button(ui, &p, icon::CARET_UP, s.collapse, ControlSize::Small)
                             .clicked()
@@ -1056,7 +1174,7 @@ impl Viewer {
                 }
                 egui::ScrollArea::new([!vertical, vertical])
                     .max_height(if vertical {
-                        (screen.height() - space::S48 - space::S28).max(space::S48)
+                        (screen.height() - 90.).max(space::S48)
                     } else if stacked {
                         2. * space::S44
                     } else {
@@ -1065,7 +1183,7 @@ impl Viewer {
                     .auto_shrink([true, true])
                     .show(ui, |ui| {
                         let layout = if vertical {
-                            ui.set_width(92.);
+                            ui.set_width(38.);
                             egui::Layout::top_down(egui::Align::Center)
                         } else {
                             egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(stacked)
@@ -1117,10 +1235,22 @@ impl Viewer {
                                 }
                                 return;
                             }
-                            if restricted {
-                                let _ = pill(ui, &p, s.host_view_only_badge, Signal::Relay)
-                                    .on_hover_text(s.host_view_only_remote);
-                            } else if view_only_button(ui, &p, s, watching).clicked() {
+                            let mode = if vertical {
+                                let tip = if restricted {
+                                    s.host_view_only_remote
+                                } else if watching {
+                                    s.view_only_resume
+                                } else {
+                                    s.view_only_hint
+                                };
+                                toolbar_toggle(ui, &p, icon::EYE, tip, watching, !restricted)
+                            } else if restricted {
+                                pill(ui, &p, s.host_view_only_badge, Signal::Relay)
+                                    .on_hover_text(s.host_view_only_remote)
+                            } else {
+                                view_only_button(ui, &p, s, watching)
+                            };
+                            if !restricted && mode.clicked() {
                                 self.handle.toggle_view_only();
                                 self.power.cancel();
                                 self.clip_toast = None;
@@ -1214,13 +1344,24 @@ impl Viewer {
                             } else {
                                 None
                             };
-                            let shown = pill_within(
-                                ui,
-                                &p,
-                                compact_state.as_deref().unwrap_or(&state),
-                                color,
-                                (room - PILL_PADDING).clamp(40.0, TOOLBAR_STATE_WIDTH),
-                            );
+                            let shown = if vertical {
+                                ui.add(
+                                    egui::Label::new(text_color(
+                                        icon::WIFI_HIGH,
+                                        font::ICON,
+                                        p.signal(color).text,
+                                    ))
+                                    .selectable(false),
+                                )
+                            } else {
+                                pill_within(
+                                    ui,
+                                    &p,
+                                    compact_state.as_deref().unwrap_or(&state),
+                                    color,
+                                    (room - PILL_PADDING).clamp(40.0, TOOLBAR_STATE_WIDTH),
+                                )
+                            };
                             let mut tip = if let Some(hint) = net_hint {
                                 format!("{state}\n{hint}")
                             } else if let ViewPhase::Ended { status, .. } = &self.phase {
@@ -1436,40 +1577,44 @@ impl Viewer {
                             if !tiny {
                                 ui.separator();
                             }
-                            // 声音：默认关
-                            let sound = self.handle.sound() && !restricted;
-                            let (glyph, tip) = if sound {
-                                (icon::SPEAKER_HIGH, s.mute_sound)
-                            } else {
-                                (icon::SPEAKER_SLASH, s.sound)
-                            };
-                            let b = toolbar_toggle(ui, &p, glyph, tip, sound, live && !restricted);
-                            if b.clicked() {
-                                self.handle.set_sound(!sound);
-                            }
-                            let glyph = if self.fullscreen {
-                                icon::CORNERS_IN
-                            } else {
-                                icon::CORNERS_OUT
-                            };
-                            if toolbar_toggle(
-                                ui,
-                                &p,
-                                glyph,
-                                if self.fullscreen {
-                                    s.exit_fullscreen
+                            // 竖条给结束会话留出空间，线路、声音和全屏可从更多直接切换。
+                            if !vertical || screen.width() < 540. {
+                                // 声音：默认关
+                                let sound = self.handle.sound() && !restricted;
+                                let (glyph, tip) = if sound {
+                                    (icon::SPEAKER_HIGH, s.mute_sound)
                                 } else {
-                                    s.fullscreen
-                                },
-                                self.fullscreen,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.fullscreen = !self.fullscreen;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                    (icon::SPEAKER_SLASH, s.sound)
+                                };
+                                let b =
+                                    toolbar_toggle(ui, &p, glyph, tip, sound, live && !restricted);
+                                if b.clicked() {
+                                    self.handle.set_sound(!sound);
+                                }
+                                let glyph = if self.fullscreen {
+                                    icon::CORNERS_IN
+                                } else {
+                                    icon::CORNERS_OUT
+                                };
+                                if toolbar_toggle(
+                                    ui,
+                                    &p,
+                                    glyph,
+                                    if self.fullscreen {
+                                        s.exit_fullscreen
+                                    } else {
+                                        s.fullscreen
+                                    },
                                     self.fullscreen,
-                                ));
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.fullscreen = !self.fullscreen;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                        self.fullscreen,
+                                    ));
+                                }
                             }
                             // 原始大小和统计属于低频操作，收进更多菜单，为窄窗口留出空间。
                             let more =
@@ -1521,9 +1666,9 @@ impl Viewer {
                                 let button = egui::Button::new(text_color(
                                     glyph,
                                     font::ICON,
-                                    Color32::WHITE,
+                                    p.problem.text,
                                 ))
-                                .fill(p.danger_fill)
+                                .fill(p.surface)
                                 .corner_radius(super::theme::radius::CONTROL)
                                 .min_size(egui::Vec2::splat(ControlSize::Small.height()));
                                 let stop = ui.add(button);
@@ -1532,11 +1677,13 @@ impl Viewer {
                                 });
                                 stop.on_hover_text(label)
                             } else {
-                                super::theme::danger_button(
-                                    ui,
-                                    &p,
-                                    &format!("{glyph}  {label}"),
-                                    ControlSize::Small,
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{glyph}  {label}"))
+                                            .color(p.problem.text),
+                                    )
+                                    .min_size(vec2(0., ControlSize::Small.height()))
+                                    .frame_when_inactive(false),
                                 )
                             };
                             if stop.clicked() {
@@ -2564,9 +2711,9 @@ mod control_flow_tests {
             screen.click(icon::CARET_UP);
             screen.viewer.assistant_collapsed = Some(Instant::now() - Duration::from_secs(3));
             screen.size = vec2(960., 640.);
-            let grip = screen.position(icon::DOTS_SIX_VERTICAL);
-            assert!(grip.x <= 45. || grip.x >= screen.size.x - 45.);
-            screen.click(icon::DOTS_SIX_VERTICAL);
+            let grip = screen.position("‹");
+            assert!(grip.x >= screen.size.x - 45.);
+            screen.click("‹");
             assert!(screen.viewer.assistant);
             assert!(screen.viewer.assistant_vertical);
             screen.click(icon::DOTS_SIX_VERTICAL);
@@ -2577,11 +2724,24 @@ mod control_flow_tests {
     }
 
     #[test]
+    fn wide_picture_keeps_disconnect_visible_in_the_side_strip() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.size = vec2(1160., 410.);
+            screen.viewer.size = [1160, 410];
+            assert!(screen.position(icon::PHONE_DISCONNECT).x > 1080.);
+            screen.click(icon::DOTS_THREE);
+            screen.position(icon::CORNERS_OUT);
+            screen.position(icon::SPEAKER_SLASH);
+        }
+    }
+
+    #[test]
     fn moving_the_assistant_keeps_controls_attached_and_usable() {
         for s in [&EN, &ZH] {
             let mut screen = Screen::connected(s, PeerOs::Linux);
             let from = screen.position(icon::DOTS_SIX_VERTICAL);
-            let to = from + vec2(4., 82.);
+            let to = from + vec2(4., -82.);
             let press = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 pressed,
@@ -2592,7 +2752,7 @@ mod control_flow_tests {
             screen.draw(vec![egui::Event::PointerMoved(to)]);
             screen.draw(vec![press(to, false)]);
             let after = screen.position(icon::DOTS_SIX_VERTICAL);
-            assert!(after.y >= from.y + 72.);
+            assert!(after.y <= from.y - 72.);
             screen.click(icon::CARET_UP);
             assert!(!screen.viewer.assistant);
             screen.click(icon::CARET_DOWN);
@@ -2799,6 +2959,7 @@ mod control_flow_tests {
             ] {
                 let mut screen = Screen::connected(s, PeerOs::Windows);
                 screen.size = vec2(width, if width == 990. { 640. } else { 340. });
+                let grip = screen.position(icon::DOTS_SIX_VERTICAL);
                 for glyph in [
                     icon::KEYBOARD,
                     icon::FOLDER_OPEN,
@@ -2807,7 +2968,7 @@ mod control_flow_tests {
                     icon::CARET_UP,
                 ] {
                     assert!(
-                        screen.position(glyph).y < 104.,
+                        (screen.position(glyph).y - grip.y).abs() < 56.,
                         "third row at {width} for {glyph} in {}",
                         s.view_only
                     );

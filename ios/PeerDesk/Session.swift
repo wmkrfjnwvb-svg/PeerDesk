@@ -30,6 +30,10 @@ final class Session: ObservableObject {
     @Published var form = ConnectionForm()
     @Published private(set) var video: PDVideo?
     @Published private(set) var tool: ToolSession?
+    @Published private(set) var transfers: [TransferRecord] = []
+
+    func clearTransfers() { transfers.removeAll() }
+
     @Published private(set) var remember = false
     @Published private(set) var action = DeviceAction.desktop
     @Published private(set) var passwordNotice = ""
@@ -65,6 +69,7 @@ final class Session: ObservableObject {
     func setOwner(_ value: String?) {
         guard owner != value else { return }
         stop()
+        clearTransfers()
         owner = value
         pausedDraft = nil
         form.password = ""
@@ -147,6 +152,7 @@ final class Session: ObservableObject {
     }
 
     func deviceLocked() {
+        clearTransfers()
         pausedDraft = nil
         form.password = ""
         stop(String(localized: "Session ended in the background."))
@@ -242,6 +248,11 @@ final class Session: ObservableObject {
             guard let client = ToolSession(storage: storage, form: form, action: action) else {
                 notice = String(localized: "Check the device code and password.")
                 return
+            }
+            client.onCompleted = { [weak self] record in
+                guard let self else { return }
+                self.transfers.insert(record, at: 0)
+                self.transfers = Array(self.transfers.prefix(50))
             }
             client.onReady = { [weak self] in self?.authenticated(name: nil, os: nil) }
             tool = client

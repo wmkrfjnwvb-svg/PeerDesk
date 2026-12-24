@@ -338,6 +338,8 @@ class RemoteControlsUiTest {
         icon(R.string.toolbar_info).performClick()
         app.saveUiShot("assistant-detail-$size")
         icon(R.string.toolbar_hide).performClick()
+        app.waitForIdle()
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2200))
         app.mainClock.advanceTimeBy(2200)
         icon(R.string.toolbar_show).assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
         app.saveUiShot("assistant-edge-$size")

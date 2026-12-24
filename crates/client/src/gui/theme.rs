@@ -148,7 +148,7 @@ pub mod size {
     /// 开关里的圆钮离边的距离。
     pub const TOGGLE_INSET: f32 = 3.0;
     /// 设备行、最近连接的行高（两行文字）。
-    pub const DEVICE_ROW: f32 = 56.0;
+    pub const DEVICE_ROW: f32 = 82.0;
     /// 普通输入框的默认宽度。
     pub const INPUT_WIDTH: f32 = 240.0;
 }
@@ -402,8 +402,8 @@ impl Palette {
 }
 
 /// 两行操作靠右对齐，显隐和换密码时图标留在原位。遮住时只排版圆点。
-const PASSWORD_WIDTH: f32 = 8. * font::SECRET;
-const LOCAL_CODE_WIDTH: f32 = PASSWORD_WIDTH + 2. * (size::CONTROL_SMALL + space::S8);
+const PASSWORD_WIDTH: f32 = 144.;
+const LOCAL_CODE_WIDTH: f32 = 272.;
 
 fn credential(ui: &mut Ui, width: f32, job: egui::text::LayoutJob) {
     ui.allocate_ui_with_layout(
@@ -436,7 +436,7 @@ pub(super) fn local_secret(ui: &mut Ui, p: &Palette, shown: &str) {
         PASSWORD_WIDTH,
         spaced(
             shown,
-            font::SECRET,
+            font::HEADING,
             Weight::Medium,
             font::SECRET_TRACKING,
             p.ink,
@@ -652,6 +652,23 @@ pub(super) fn reduce_motion_option(
             log::warn!("Saving motion preference: {e}");
         }
     }
+}
+
+/// 设置分组以细线分隔，让各行对齐。
+pub(super) fn settings_section(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
+    let rect = Frame::new()
+        .inner_margin(pad(space::S12, space::S16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        })
+        .response
+        .rect;
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        Stroke::new(size::LINE, p.line_soft),
+    );
 }
 
 /// 面板：承载一组内容的白底区域（深色时深灰），细边框、圆角。
@@ -1025,6 +1042,29 @@ pub fn primary_button(
     primary_button_width(ui, p, label, size, enabled, 0.)
 }
 
+/// 内嵌连接按钮在宽屏上高 48 点，窄屏留出 44 点点击区。
+pub(super) fn connect_action(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    width: f32,
+    tall: bool,
+) -> Response {
+    let button = egui::Button::new(text(label, 15., Weight::Medium).color(p.on_accent))
+        .fill(p.accent.solid)
+        .stroke(Stroke::NONE)
+        .corner_radius(radius::CONTROL);
+    let response = add_button(
+        ui,
+        button,
+        Vec2::new(width, if tall { 48. } else { 44. }),
+        space::S8,
+        true,
+    );
+    hover_wash(ui, &response, p.on_accent);
+    response
+}
+
 /// 指定主操作在表单中独占的宽度。
 pub fn primary_button_width(
     ui: &mut Ui,
@@ -1124,7 +1164,7 @@ pub fn radio<T: PartialEq>(
     .inner
 }
 
-/// 列表行里的主动作按钮：悬停或选中的那一行是实心主按钮，其余行是淡蓝底。
+/// 列表行里的主操作在悬停时填充主色，静止时只保留描边。
 /// 字重、内边距和高度和 `primary_button` 完全一样，悬停时界面不会跳动。
 pub fn row_primary_button(
     ui: &mut Ui,
@@ -1137,8 +1177,8 @@ pub fn row_primary_button(
         return primary_button(ui, p, label, size, true);
     }
     let button = egui::Button::new(text(label, size.font(), Weight::Semibold).color(p.accent.text))
-        .fill(p.accent.soft)
-        .stroke(Stroke::NONE)
+        .fill(p.surface)
+        .stroke(Stroke::new(size::LINE, p.line_strong))
         .corner_radius(radius::CONTROL);
     add_button(
         ui,
@@ -1412,20 +1452,68 @@ pub(super) fn target_input(
     hint: &str,
     action: &str,
 ) -> (Response, bool) {
-    let mut margin = pad(space::S14, space::S10);
-    margin.right = 64;
-    let edit = field(ui, p, value, hint, false, margin);
-    let center = edit.rect.right_center() - Vec2::new(space::S36, 0.);
-    let rect = egui::Rect::from_center_size(center, Vec2::new(56., size::CONTROL_SMALL));
-    let button = egui::Button::new(text(action, font::SMALL, Weight::Medium).color(p.link()))
-        .corner_radius(radius::CONTROL)
-        .frame_when_inactive(false);
-    let padding = ui.spacing().button_padding;
-    ui.spacing_mut().button_padding = Vec2::new(space::S4, 0.);
-    let click = ui
-        .place(rect, button.wrap_mode(egui::TextWrapMode::Extend))
-        .clicked();
-    ui.spacing_mut().button_padding = padding;
+    let width = ui.available_width();
+    let mut margin = pad(11., 10.);
+    margin.right = 48;
+    let edit = ui.add(
+        egui::TextEdit::singleline(value)
+            .frame(false)
+            .hint_text(
+                RichText::new(hint)
+                    .size(if width > 390. { 17. } else { 15. })
+                    .color(p.muted),
+            )
+            .font(font_id(17., Weight::Regular))
+            .margin(margin)
+            .vertical_align(Align::Center)
+            .min_size(Vec2::new(0., 44.))
+            .desired_width(f32::INFINITY),
+    );
+    let rect = egui::Rect::from_center_size(
+        edit.rect.right_center() - Vec2::new(24., 0.),
+        Vec2::splat(44.),
+    );
+    let action_button = ui
+        .place(
+            rect,
+            egui::Button::new("")
+                .min_size(rect.size())
+                .frame_when_inactive(false),
+        )
+        .on_hover_text(action);
+    action_button
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, action_button.enabled(), action));
+    let center = action_button.rect.center();
+    let color = if action_button.hovered() {
+        p.link()
+    } else {
+        p.ink
+    };
+    if value.is_empty() {
+        let stroke = Stroke::new(1.5_f32, color);
+        ui.painter().rect_stroke(
+            egui::Rect::from_center_size(center, Vec2::new(13., 16.)),
+            2,
+            stroke,
+            StrokeKind::Middle,
+        );
+        ui.painter().rect(
+            egui::Rect::from_center_size(center - Vec2::new(0., 8.), Vec2::new(7., 4.)),
+            1,
+            p.surface,
+            stroke,
+            StrokeKind::Middle,
+        );
+    } else {
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            icon::X,
+            font_id(font::ICON, Weight::Regular),
+            color,
+        );
+    }
+    let click = action_button.clicked();
     (edit, click)
 }
 

@@ -285,6 +285,25 @@ fn rows_are_cached_and_reused_when_they_only_move() {
 }
 
 #[test]
+fn shortcut_strip_ctrl_applies_to_one_keystroke_only() {
+    let mut h = Harness::new();
+    h.cache.next_key.ctrl = true;
+    let none = Modifiers::NONE;
+    h.frame(
+        vec![
+            key(Key::C, none),
+            Event::Text("c".into()),
+            key(Key::X, none),
+            Event::Text("x".into()),
+        ],
+        none,
+        false,
+    );
+    assert_eq!(h.rec.take(), [3, b'x']);
+    assert_eq!(h.cache.next_key, none);
+}
+
+#[test]
 fn keyboard_text_and_shortcuts() {
     let mut h = Harness::new();
     let none = Modifiers::NONE;

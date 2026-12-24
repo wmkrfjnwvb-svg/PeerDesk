@@ -82,7 +82,7 @@ class MobileToolsUiTest {
                     modifier = viewport.value?.let { Modifier.size(it) } ?: Modifier,
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    MobileToolsScreen("", "123456789", "fixture", terminal, model = model, onClose = {})
+                    MobileToolsScreen("", "123456789", "fixture", terminal, model = model, onSwitch = {}, onClose = {})
                 }
             }
         }
@@ -407,6 +407,23 @@ class MobileToolsUiTest {
         receive()
         app.saveUiShot("files-$size")
         button(R.string.mt_refresh).assertIsDisplayed()
+        app.onNodeWithText(peer.file).performClick()
+        receive()
+        app.saveUiShot("progress-$size")
+        button(R.string.workspace_menu).performClick()
+        app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(
+            R.string.workspace_switch, RuntimeEnvironment.getApplication().getString(R.string.device_control)
+        )).assertIsNotEnabled()
+        button(R.string.workspace_back).performClick()
+        text(R.string.mt_cancel).performClick()
+        receive()
+        assertTrue(peer.actions.any { it.first == "cancel" })
+        button(R.string.mt_dismiss).performClick()
+        button(R.string.workspace_menu).performClick()
+        button(R.string.workspace_rotate).assertIsDisplayed()
+        app.saveUiShot("files-menu-$size")
+        button(R.string.workspace_back).performClick()
+        button(R.string.mt_refresh).assertIsDisplayed()
     }
 
     @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
@@ -428,6 +445,15 @@ class MobileToolsUiTest {
         button(R.string.mt_larger).assertIsDisplayed().performClick()
         receive()
         button(R.string.mt_smaller).assertIsDisplayed().performClick()
+        button(R.string.workspace_menu).performClick()
+        app.saveUiShot("terminal-menu-$size")
+        app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(
+            R.string.workspace_switch, RuntimeEnvironment.getApplication().getString(R.string.device_files)
+        )).performClick()
+        text(R.string.workspace_warn).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        button(R.string.workspace_back).performClick()
+        button(R.string.mt_larger).assertIsDisplayed()
         assertEquals(1, peer.sessions)
     }
 }

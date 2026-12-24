@@ -10,7 +10,7 @@ struct RemoteScreen: View {
     @State private var tucked = false
     @State private var information = false
     @State private var verticalOverride: Bool?
-    @State private var anchor = CGPoint(x: 0.97, y: 0.22)
+    @State private var anchor: CGPoint?
     @State private var moving = false
     @State private var dragOrigin: CGPoint?
     @State private var destination: DeviceAction?
@@ -109,11 +109,10 @@ struct RemoteScreen: View {
     private func assistant(in area: CGSize) -> some View {
         let vertical = !information && (verticalOverride ?? (area.width > area.height)) && area.height >= 198
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-        let left = anchor.x < 0.5
-        let w = min(area.width, max(44, toolbarBounds.width))
-        let h = min(area.height, max(44, toolbarBounds.height))
-        let x = collapsed ? (left ? w / 2 : area.width - w / 2) : area.width * anchor.x
-        let y = area.height * anchor.y
+        let center = AssistantPlacement.center(canvas: area, video: video.pictureSize,
+                                               toolbar: toolbarBounds.size, vertical: vertical,
+                                               collapsed: collapsed, anchor: anchor)
+        let left = center.x < area.width / 2
         return Group {
             if collapsed {
                 Button(action: reveal) {
@@ -140,10 +139,10 @@ struct RemoteScreen: View {
                         layout { toolbar(vertical: vertical) }
                     }
                     .scrollBounceBehavior(.basedOnSize)
-                    .frame(width: vertical ? 44 : min(264, max(44, area.width - 150)),
-                           height: vertical ? min(264, max(44, area.height - 150)) : (information ? min(112, max(44, area.height - 12)) : 44))
+                    .frame(width: vertical ? 44 : min(264, max(44, area.width - 142)),
+                           height: vertical ? min(264, max(44, area.height - 142)) : (information ? min(112, max(44, area.height - 12)) : 44))
                     Button { collapsed = true; information = false } label: {
-                        Image(systemName: left ? "chevron.left" : "chevron.right")
+                        Image(systemName: "chevron.down")
                             .frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Hide toolbar")
@@ -165,8 +164,7 @@ struct RemoteScreen: View {
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("remoteCanvas"))
         } action: { toolbarBounds = $0 }
-        .position(x: min(area.width - w / 2, max(w / 2, x)),
-                  y: min(area.height - h / 2, max(h / 2, y)))
+        .position(center)
     }
 
     private func drag(in area: CGSize) -> some Gesture {
@@ -227,7 +225,7 @@ struct RemoteScreen: View {
                 Image(systemName: "arrow.triangle.2.circlepath").frame(width: 44, height: 44)
             }.accessibilityLabel("Rotate toolbar").accessibilityIdentifier("assistant.rotate")
             Button { information = true } label: {
-                Image(systemName: "info.circle").frame(width: 44, height: 44)
+                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
             }.accessibilityLabel("Connection details")
         }
     }

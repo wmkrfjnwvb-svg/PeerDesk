@@ -348,6 +348,8 @@ pub fn paste_from_menu(
 /// 行缓存和跨帧的小状态（滚轮的零头、焦点、闪烁）。每个标签一份。
 #[derive(Debug, Default)]
 pub struct RowCache {
+    /// One-shot modifier toggles from the on-screen key strip, scoped to this tab.
+    pub next_key: Modifiers,
     /// Per-session font size. A change also invalidates glyph metrics and row caches.
     pub points: Option<f32>,
     key: Option<CacheKey>,
@@ -599,6 +601,10 @@ fn handle_input(
                 modifiers,
                 ..
             } if focused => {
+                let latch = std::mem::take(&mut cache.next_key);
+                let mut modifiers = modifiers;
+                modifiers.ctrl |= latch.ctrl;
+                modifiers.alt |= latch.alt;
                 if view.key(key, modifiers) {
                     cache.last_activity = Some(opts.now);
                 }

@@ -404,11 +404,21 @@ internal fun SessionToolbar(
         val width = constraints.maxWidth
         val height = constraints.maxHeight
         val toolCount = if (onTool != null && ui.input != null) 2 else 0
-        val vertical = expanded && !detail && (axis ?: (maxWidth > maxHeight)) && maxHeight >= 288.dp
+        val (fitW, fitH) = fitSize(width.toFloat(), height.toFloat(), ui.aspect)
+        val side = (width - fitW) / 2
+        val bottom = (height - fitH) / 2
+        val vertical = expanded && !detail && (axis ?: (side > bottom)) && maxHeight >= 288.dp
         var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
         val w = (width - size.width).coerceAtLeast(0)
         val h = (height - size.height).coerceAtLeast(0)
-        val pos = anchor ?: if (vertical || !expanded) Offset(1f, .5f) else Offset(.5f, .12f)
+        // Place the assistant just outside the fitted desktop if the letterbox allows.
+        // Keep the user's anchor normalized across rotations and viewport resizes.
+        val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 10.dp.toPx() }
+        val pos = anchor ?: when {
+            !expanded -> Offset(1f, .5f)
+            vertical -> Offset(((width - maxOf(side - gap, size.width + gap)) / w.coerceAtLeast(1)).coerceIn(.5f, 1f), .5f)
+            else -> Offset(.5f, ((height - maxOf(bottom - gap, size.height + gap)) / h.coerceAtLeast(1)).coerceIn(.5f, 1f))
+        }
         val x = if (expanded || dragging) pos.x else if (pos.x < .5f) 0f else 1f
         val y = pos.y
         val drag = Modifier.pointerInput(w, h, vertical, expanded) {
@@ -429,7 +439,7 @@ internal fun SessionToolbar(
             modifier = Modifier.offset { IntOffset((x * w).roundToInt(), (y * h).roundToInt()) }
                 .onSizeChanged { size = it }.widthIn(max = if (detail) 410.dp else 480.dp),
             shape = RoundedCornerShape(14.dp), shadowElevation = if (edge) 0.dp else 5.dp,
-            color = colors.surface.copy(alpha = if (edge) .78f else .98f),
+            color = if (edge) colors.primaryContainer.copy(alpha = .95f) else colors.surface.copy(alpha = .98f),
             contentColor = colors.onSurface,
         ) {
             if (!expanded) {
@@ -450,8 +460,17 @@ internal fun SessionToolbar(
                 }
             } else {
                 @Composable fun actions() {
-                    if (!retry) IconButton(onClick = onToggle, modifier = drag.size(48.dp)) {
-                        Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide))
+                    val collapse = stringResource(R.string.toolbar_hide)
+                    if (!retry) IconButton(onClick = onToggle, modifier = drag.size(48.dp)
+                        .semantics { contentDescription = collapse }) {
+                        Box(contentAlignment = Alignment.Center) {
+                            androidx.compose.foundation.Canvas(Modifier.size(18.dp, 22.dp)) {
+                                for (i in 0..1) for (j in 0..2) {
+                                    drawCircle(colors.onSurfaceVariant, 1.5.dp.toPx(),
+                                        Offset(this.size.width * (.30f + .40f * i), this.size.height * (.17f + .33f * j)))
+                                }
+                            }
+                        }
                     }
                     if (ui.verified) WatchControl(ui, onViewOnly)
                     if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }, modifier = Modifier.size(48.dp)) {

@@ -1,6 +1,8 @@
 package ai.peerdesk.app
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -54,7 +56,8 @@ import java.util.Date
 @Composable
 internal fun MobileToolsScreen(
     server: String, code: String, password: String, terminal: Boolean,
-    onAuthenticated: () -> Unit = {}, model: MobileToolModel = viewModel(), onClose: () -> Unit,
+    onAuthenticated: () -> Unit = {}, model: MobileToolModel = viewModel(),
+    onSwitch: ((DeviceAction) -> Unit)? = null, onClose: () -> Unit,
 ) {
     val context = LocalContext.current
     val auth by rememberUpdatedState(onAuthenticated)
@@ -64,6 +67,7 @@ internal fun MobileToolsScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(model, context, lifecycle, terminal) {
         val activity = context as? Activity
+        val originalOrientation = activity?.requestedOrientation
         val window = activity?.window
         val protect = window != null && (window.attributes.flags and FLAG_SECURE) == 0
         if (protect) window.addFlags(FLAG_SECURE)
@@ -78,6 +82,8 @@ internal fun MobileToolsScreen(
         onDispose {
             lifecycle.removeObserver(observer)
             if (protect) window.clearFlags(FLAG_SECURE)
+            if (activity != null && originalOrientation != null && !activity.isChangingConfigurations &&
+                activity.requestedOrientation != originalOrientation) activity.requestedOrientation = originalOrientation
             if (activity?.isChangingConfigurations != true) model.close()
         }
     }
@@ -104,7 +110,7 @@ internal fun MobileToolsScreen(
         val width = maxWidth
         var typeSize by remember { mutableIntStateOf(14) }
         Column(Modifier.fillMaxSize()) {
-            if (!short) ToolHeader(model, terminal, code, compact, ::close, typeSize) { typeSize = it }
+            if (!short) ToolHeader(model, terminal, code, compact, ::close, typeSize, onSwitch, width) { typeSize = it }
             if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             model.notice?.let {
                 Surface(color = if (it.error) colors.errorContainer else colors.primaryContainer,
@@ -128,7 +134,7 @@ internal fun MobileToolsScreen(
                 TerminalPanel(model, compact, inlineClose, keyWidth, typeSize)
             } else {
                 FilePanel(model, compact, inlineClose, showUploadLabel = width >= 460.dp * LocalDensity.current.fontScale,
-                    paired = width >= 760.dp && !compact && LocalDensity.current.fontScale <= 1.4f)
+                    paired = width >= 740.dp && !short && LocalDensity.current.fontScale <= 1.4f)
             }
         }
     }
@@ -142,7 +148,7 @@ private fun CloseTool(close: () -> Unit) {
 }
 
 @Composable
-private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, compact: Boolean, close: () -> Unit, typeSize: Int, resize: (Int) -> Unit) {
+private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, compact: Boolean, close: () -> Unit, typeSize: Int, onSwitch: ((DeviceAction) -> Unit)?, width: Dp, resize: (Int) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val label = stringResource(when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait })
     val color = when {
@@ -154,16 +160,77 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, 
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp,
         top = if (compact) 0.dp else 6.dp, bottom = if (compact) 0.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        CloseTool(close)
-        val large = !compact && LocalDensity.current.fontScale > 1.3f
+        if (onSwitch != null) {
+            var menu by remember { mutableStateOf(false) }
+            var switching by remember { mutableStateOf<DeviceAction?>(null) }
+            var ending by remember { mutableStateOf(false) }
+            if (menu) {
+                BackHandler { menu = false }
+                val wide = width >= 640.dp * LocalDensity.current.fontScale
+                IconButton({ menu = false }, Modifier.size(48.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.workspace_back))
+                }
+                VerticalDivider(Modifier.height(20.dp), color = colors.outlineVariant)
+                val other = if (terminal) DeviceAction.Files else DeviceAction.Terminal
+                for (action in listOf(DeviceAction.Control, other)) {
+                    val caption = stringResource(action.title)
+                    val description = stringResource(R.string.workspace_switch, caption)
+                    TextButton(
+                        onClick = { switching = action }, enabled = model.transfer == null && model.toSave == null,
+                        modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+                        contentPadding = PaddingValues(horizontal = if (wide) 16.dp else 8.dp),
+                    ) {
+                        Icon(painterResource(action.icon), description)
+                        if (wide) Text(caption, Modifier.padding(start = 8.dp).clearAndSetSemantics {})
+                    }
+                }
+                val activity = LocalContext.current as? Activity
+                val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+                IconButton({
+                    activity?.requestedOrientation = if (portrait) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                }, enabled = activity != null && !activity.isInMultiWindowMode, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Default.Refresh, stringResource(R.string.workspace_rotate))
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton({
+                    if (model.transfer != null || model.toSave != null) close() else ending = true
+                }, colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
+                    modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.workspace_end))
+                    if (wide) Text(stringResource(R.string.workspace_end), Modifier.padding(start = 8.dp).clearAndSetSemantics {})
+                }
+                if (ending) AlertDialog(onDismissRequest = { ending = false },
+                    title = { Text(stringResource(R.string.workspace_end_title)) },
+                    confirmButton = { TextButton({ ending = false; close() }) { Text(stringResource(R.string.workspace_end)) } },
+                    dismissButton = { TextButton({ ending = false }) { Text(stringResource(R.string.mt_cancel)) } })
+            } else IconButton({ menu = true }, Modifier.size(48.dp)) {
+                Icon(painterResource(R.drawable.ic_desktop), stringResource(R.string.workspace_menu))
+            }
+            switching?.let { destination ->
+                val title = stringResource(R.string.workspace_switch, stringResource(destination.title))
+                AlertDialog(onDismissRequest = { switching = null },
+                    title = { Text(title) },
+                    text = { Text(stringResource(R.string.workspace_warn)) },
+                    confirmButton = {
+                        TextButton({ switching = null; onSwitch(destination) },
+                            enabled = model.transfer == null && model.toSave == null) { Text(title) }
+                    },
+                    dismissButton = { TextButton({ switching = null }) { Text(stringResource(R.string.mt_cancel)) } })
+            }
+            if (menu) return@Row
+        } else CloseTool(close)
+        val large = !compact && (LocalDensity.current.fontScale > 1.3f || terminal && width < 390.dp)
         if (compact) {
             Text("$title   ${formatCode(code)}", Modifier.weight(1f).semantics { heading() },
                 style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
         } else {
             Column(Modifier.weight(1f).padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
+                Text(title, Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
                     fontWeight = FontWeight.SemiBold)
-                Text(formatCode(code), style = MaterialTheme.typography.bodyMedium,
+                Text(formatCode(code), maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace)
                 if (large) ConnectionLabel(label, color)
             }
@@ -178,6 +245,9 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, 
                     Text(if (delta < 0) "A−" else "A+", maxLines = 1, fontSize = 14.sp)
                 }
             }
+        }
+        if (onSwitch != null) IconButton(close, Modifier.size(48.dp)) {
+            Icon(Icons.Default.Close, stringResource(R.string.mt_close))
         }
     }
     HorizontalDivider(color = colors.outlineVariant)
@@ -212,7 +282,8 @@ private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inli
             } else Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 val title = if (compact) path else leaf.ifEmpty { path }
-                Text(title.ifBlank { stringResource(R.string.mt_locations) }, maxLines = 1,
+                val name = title.ifBlank { stringResource(R.string.mt_locations) }
+                Text(if (paired) stringResource(R.string.workspace_remote) + "  ·  " + name else name, maxLines = 1,
                     overflow = TextOverflow.MiddleEllipsis, fontWeight = FontWeight.SemiBold,
                     style = MaterialTheme.typography.titleMedium)
                 if (!compact && leaf.isNotEmpty() && path.trim('/', '\\') != leaf) {
@@ -223,7 +294,7 @@ private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inli
             IconButton(onClick = model::refresh, enabled = model.idle, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Default.Refresh, stringResource(R.string.mt_refresh))
             }
-            if (path.isNotEmpty() && model.transfer == null && staged == null) {
+            if (!paired && path.isNotEmpty() && model.transfer == null && staged == null) {
                 if (showUploadLabel || !compact && LocalDensity.current.fontScale <= 1.3f) UploadButton(upload, model.idle, Modifier.heightIn(min = 48.dp))
                 else FilledIconButton(upload, enabled = model.idle, shape = ControlShape, modifier = Modifier.size(48.dp)) {
                     Icon(painterResource(R.drawable.ic_tool_upload), stringResource(R.string.mt_upload))
@@ -305,28 +376,56 @@ private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inli
         }
     }
 
-    // Android's document provider owns the local picker. Only the peer advertises folders.
-    if (paired && path.isNotBlank()) {
-        Row(Modifier.weight(1f).fillMaxWidth()) {
-            Column(Modifier.width(256.dp).fillMaxHeight().background(colors.surfaceContainerLow)
-                .verticalScroll(rememberScrollState())) {
-                Text(stringResource(R.string.mt_locations), Modifier.padding(20.dp).semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                transferStatus()
-                model.places.forEach { place ->
-                    val selected = path == place.path
-                    Surface(color = if (selected) colors.primaryContainer else Color.Transparent) {
-                        FileRow(place.label, place.path, true, idle, compact) { model.select(place.path) }
-                    }
-                }
-                Text(stringResource(R.string.mt_location_hint), Modifier.padding(20.dp),
+    // The document provider, not a guessed path, grants access to each local file.
+    @Composable fun localFiles() {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = if (compact) 8.dp else 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            if (paired) Text(stringResource(R.string.workspace_local), Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            if (model.transfer == null && staged == null) {
+                Text(stringResource(if (path.isEmpty()) R.string.workspace_destination else R.string.workspace_picker),
                     style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                if (path.isNotEmpty()) UploadButton(upload, model.idle, Modifier.heightIn(min = 48.dp))
+            }
+        }
+    }
+    if (paired) {
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth(.39f).fillMaxHeight().verticalScroll(rememberScrollState())) {
+                localFiles()
+                transferStatus()
             }
             VerticalDivider(color = colors.outlineVariant)
             Column(Modifier.weight(1f).fillMaxHeight()) { folderList() }
         }
     } else {
-        folderList()
+        var local by remember { mutableStateOf(false) }
+        if (!compact) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                for (isLocal in listOf(true, false)) {
+                    Tab(selected = local == isLocal, onClick = { local = isLocal }, modifier = Modifier.weight(1f),
+                        selectedContentColor = colors.primary, unselectedContentColor = colors.onSurfaceVariant,
+                        text = { Text(stringResource(if (isLocal) R.string.workspace_local else R.string.workspace_remote)) })
+                }
+            }
+            Row {
+                repeat(2) { index ->
+                    HorizontalDivider(Modifier.weight(1f), thickness = 2.dp,
+                        color = if ((index == 0) == local) colors.primary else colors.outlineVariant)
+                }
+            }
+        }
+        if (!compact && local) {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                localFiles()
+                if (path.isNotEmpty() && model.transfer == null && staged == null) {
+                    TextButton({ local = false }, Modifier.padding(horizontal = 12.dp)) {
+                        Text(stringResource(R.string.workspace_remote) + "  ·  " + path, maxLines = 2,
+                            overflow = TextOverflow.MiddleEllipsis)
+                    }
+                }
+            }
+        } else folderList()
         transferStatus()
     }
 }

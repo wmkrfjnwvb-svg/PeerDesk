@@ -347,6 +347,19 @@ fn launch_navigation(s: &'static Strings) {
         shell.choose(name);
         assert_eq!(shell.app.connect_mode, intent);
     }
+    // Submitting the target must not start a connection before password confirmation.
+    shell.app.form.addr = "987654321".to_owned();
+    shell.app.focus_addr = true;
+    shell.draw(vec![]);
+    shell.draw(vec![press(Key::Enter)]);
+    shell.draw(vec![]);
+    assert!(shell.app.password_prompt);
+    assert!(shell.app.views.is_empty());
+    shell.app.form_password = "unsaved-test".to_owned();
+    shell.draw(vec![press(Key::Escape)]);
+    assert!(!shell.app.password_prompt);
+    assert!(shell.app.form_password.is_empty());
+    shell.app.form.addr.clear();
     shell.choose(s.nav_transfers);
     shell.choose(s.connect);
     assert_eq!(shell.app.page, super::Page::Home);

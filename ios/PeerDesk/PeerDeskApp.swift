@@ -34,6 +34,7 @@ struct PeerDeskApp: App {
                 session.deviceLocked()
             }
             .environmentObject(account)
+            .environmentObject(session)
             .defaultAppStorage(AppRuntime.defaults)
             .transformEnvironment(\.openURL) { action in
                 if AppRuntime.offline { action = OpenURLAction { _ in .discarded } }
@@ -79,13 +80,18 @@ private struct ConnectScreen: View {
     @Environment(\.verticalSizeClass) private var heightClass
     @State private var reveal = false
     @State private var serverOpen = false
+    @Binding var askingPassword: Bool
+    @State private var search = ""
     @State private var expanded = false
+    @State private var platform = ""
+    @State private var showCodeError = false
+    @State private var confirmStart = false
     @FocusState private var field: Field?
     private enum Field { case password, code, server }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: heightClass == .compact ? 12 : 24) {
                 HStack {
                     Brand()
                     Spacer()
@@ -105,28 +111,31 @@ private struct ConnectScreen: View {
                     AnyLayout(VStackLayout(alignment: .leading, spacing: 24))
                 layout {
                     credentials.frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 18) {
-                        if !session.history.devices.isEmpty { recent }
-                        options
-                        Text("Leaving PeerDesk ends the session.")
-                            .font(.footnote).foregroundStyle(Color.peerMuted)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    options.frame(maxWidth: wide ? 380 : .infinity, alignment: .leading)
                 }
+                recent
+                Text("Leaving PeerDesk ends the session.")
+                    .font(.footnote).foregroundStyle(Color.peerMuted)
             }
-            .frame(maxWidth: (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize ? 1056 : 560)
-            .padding(20)
+            .frame(maxWidth: (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize ? 1120 : 560)
+            .padding(.horizontal, widthClass == .regular ? 36 : 20)
+            .padding(.vertical, heightClass == .compact ? 6 : 14)
             .frame(maxWidth: .infinity)
         }
         .background(Color.peerBackground)
         .scrollDismissesKeyboard(.interactively)
-        .onAppear {
-            if session.form.code.count == 9 && !session.form.ready { field = .password }
-        }
-        .onDisappear { reveal = false }
-        .onChange(of: session.form.code) { _, value in
+        .sheet(isPresented: $askingPassword, onDismiss: {
             reveal = false
-            if value.count == 9 && field == .code { field = .password }
+            field = nil
+            if confirmStart {
+                confirmStart = false
+                if scene == .active { session.start() }
+            }
+        }) { passwordSheet }
+        .onDisappear { reveal = false }
+        .onChange(of: session.form.code) { _, _ in
+            showCodeError = false
+            reveal = false
         }
         .onChange(of: session.form.endpoint) { _, _ in reveal = false }
         .onChange(of: scene) { _, state in
@@ -134,58 +143,146 @@ private struct ConnectScreen: View {
         }
     }
 
+    private func requestPassword() {
+        guard session.form.code.count == 9 else {
+            showCodeError = true
+            field = .code
+            return
+        }
+        field = nil
+        askingPassword = true
+    }
+
+    private func submitPassword() {
+        guard session.form.ready else { field = .password; return }
+        confirmStart = true
+        askingPassword = false
+    }
+
     private var modePicker: some View {
-        Picker("Connect", selection: Binding(get: { session.action }, set: session.selectTool)) {
-            ForEach([DeviceAction.desktop, .files, .terminal]) { action in
-                Text(action.title).tag(action)
+        let actions: [DeviceAction] = [.desktop, .files, .terminal]
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 18) {
+                ForEach(actions) { action in
+                    let selected = session.action == action
+                    Button { session.selectTool(action) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: action.icon)
+                            Text(action.title)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(selected ? Color.peerAction : Color.peerMuted)
+                        .frame(minHeight: 44)
+                        .overlay(alignment: .bottom) {
+                            if selected { Capsule().fill(Color.peerAction).frame(height: 3) }
+                        }
+                    }
+                    .accessibilityIdentifier("home.mode." + action.rawValue)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
             }
         }
-        .accessibilityIdentifier("home.mode")
+        .scrollBounceBehavior(.basedOnSize)
     }
 
     private var credentials: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Connect to a device").font(.largeTitle.bold())
+        VStack(alignment: .leading, spacing: heightClass == .compact ? 6 : 14) {
+            Text("Connect to a device")
+                .font(heightClass == .compact ? .title2.bold() : .largeTitle.bold())
                 .fixedSize(horizontal: false, vertical: true)
-            if typeSize.isAccessibilitySize || (heightClass == .compact && widthClass == .compact) {
-                modePicker.pickerStyle(.menu)
-            } else {
-                modePicker.pickerStyle(.segmented)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Device code").font(.subheadline.weight(.medium))
+            modePicker
+            HStack(spacing: 4) {
                 TextField("Device code", text: Binding(get: { session.form.code }, set: { session.edit(code: $0) }),
                           prompt: Text("9 digits"))
                     .keyboardType(.numberPad).textContentType(.none)
-                    .font(.body.monospacedDigit()).tracking(1.4)
-                    .focused($field, equals: .code).fieldStyle(field == .code)
+                    .font(.body.monospacedDigit()).tracking(0.6)
+                    .focused($field, equals: .code).onSubmit { requestPassword() }
                     .accessibilityIdentifier("home.code")
+                if !session.form.code.isEmpty {
+                    Button {
+                        session.edit(code: "")
+                        field = .code
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                    }
+                    .foregroundStyle(Color.peerMuted).accessibilityLabel("Clear device code")
+                } else {
+                    PasteButton(payloadType: String.self) { values in
+                        guard let raw = values.first else { return }
+                        let digits = raw.filter { !$0.isWhitespace }
+                        guard digits.count == 9, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                            showCodeError = true
+                            return
+                        }
+                        session.edit(code: digits)
+                    }
+                    .labelStyle(.iconOnly).buttonBorderShape(.roundedRectangle)
+                }
+                Button(action: requestPassword) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            Text("Connect")
+                            Image(systemName: "arrow.right")
+                        }.fixedSize()
+                        Image(systemName: "arrow.right").accessibilityLabel("Connect")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(PeerActionStyle()).accessibilityIdentifier("connect")
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Password").font(.subheadline.weight(.medium))
-                password
-            }
-            Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
-                .font(.subheadline).frame(minHeight: 44)
-                .disabled(session.form.code.count != 9)
-            if session.passwordNotice.isEmpty {
-                Text("Use a temporary or security password.").font(.footnote).foregroundStyle(Color.peerMuted)
-            } else {
-                Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
+            .padding(.leading, 14).padding(.trailing, 5).padding(.vertical, 5)
+            .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(showCodeError ? Color.peerWarning :
+                              (field == .code ? Color.peerAction : Color.peerMuted.opacity(0.44))))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.peerAction.opacity(field == .code ? 0.14 : 0), lineWidth: 4))
+            if showCodeError {
+                Label("Enter a 9-digit device code.", systemImage: "exclamationmark.circle")
                     .font(.footnote).foregroundStyle(Color.peerWarning)
             }
-            Button {
-                reveal = false
-                field = nil
-                session.start()
-            } label: {
-                Label("Connect", systemImage: "arrow.right")
-                    .font(.headline).frame(maxWidth: .infinity)
-            }
-            .buttonStyle(PeerActionStyle())
-            .accessibilityIdentifier("connect")
-            .disabled(!session.form.ready)
         }
+    }
+
+    private var passwordSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Label(session.action.title, systemImage: session.action.icon).font(.title3.bold())
+                    Text(verbatim: RecentDevice(form: session.form, name: nil, os: nil).formattedCode)
+                        .font(.title.monospacedDigit())
+                    if !session.form.endpoint.isEmpty {
+                        Text(verbatim: session.form.endpoint).font(.footnote).foregroundStyle(Color.peerMuted)
+                    }
+                    password
+                    Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
+                        .font(.subheadline).frame(minHeight: 44)
+                        .disabled(session.form.code.count != 9)
+                    if session.passwordNotice.isEmpty {
+                        Text("Use a temporary or security password.").font(.footnote).foregroundStyle(Color.peerMuted)
+                    } else {
+                        Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
+                            .font(.footnote).foregroundStyle(Color.peerWarning)
+                    }
+                    Button(action: submitPassword) {
+                        Text("Connect").font(.headline).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PeerActionStyle())
+                    .disabled(!session.form.ready)
+                    .accessibilityIdentifier("home.authenticate")
+                }
+                .padding(20)
+            }
+            .navigationTitle("Password").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { askingPassword = false }
+                }
+            }
+            .onAppear { if session.form.password.isEmpty { field = .password } }
+        }
+        .presentationDetents([.height(448), .large])
+        .presentationDragIndicator(.visible)
     }
 
     private var password: some View {
@@ -204,7 +301,7 @@ private struct ConnectScreen: View {
             .autocorrectionDisabled()
             .focused($field, equals: .password)
             .submitLabel(.go)
-            .onSubmit { session.start() }
+            .onSubmit { submitPassword() }
             Button { reveal.toggle() } label: {
                 Image(systemName: reveal ? "eye.slash" : "eye")
                     .frame(width: 44, height: 44)
@@ -215,55 +312,115 @@ private struct ConnectScreen: View {
         .fieldStyle(field == .password)
     }
 
+    private func connect(_ device: RecentDevice, action: DeviceAction) {
+        session.select(device)
+        session.selectTool(action)
+        serverOpen = false
+        requestPassword()
+    }
+
     private var recent: some View {
-        let devices = session.history.devices
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Recent devices").font(.headline)
-                Spacer()
-                if devices.count > 3 {
-                    Button { expanded.toggle() } label: {
-                        if expanded { Text("Show less").frame(minHeight: 44) } else { Text("Show all").frame(minHeight: 44) }
-                    }
-                }
-            }
-            VStack(spacing: 8) {
-                ForEach(devices.prefix(expanded ? devices.count : 3)) { device in
-                    if device.id != devices.first?.id { Divider().padding(.leading, 52) }
-                    HStack(spacing: 4) {
-                        Button {
-                            session.select(device)
-                            serverOpen = false
-                            field = .password
-                        } label: {
-                            deviceLabel(device)
-                        }
-                        .buttonStyle(.plain)
-                        Menu {
-                            ForEach(DeviceAction.allCases) { action in
-                                Button {
-                                    session.choose(action, code: device.code, server: device.server)
-                                    if !session.form.ready { field = .password }
-                                } label: { Label(action.title, systemImage: action.icon) }
-                            }
-                            Divider()
-                            Button("Remove from recent devices", role: .destructive) { session.remove(device) }
-                        } label: {
-                            Image(systemName: "ellipsis").frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("More actions")
-                    }
-                }
-            }
-            .card()
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let devices = session.history.devices.filter { device in
+            (platform.isEmpty || device.os == platform) &&
+                (query.isEmpty || device.name.localizedCaseInsensitiveContains(query) ||
+                 device.code.contains(query.filter { !$0.isWhitespace }) ||
+                 device.server.localizedCaseInsensitiveContains(query))
         }
+        let platforms = Set(session.history.devices.map(\.os).filter { !$0.isEmpty }).sorted()
+        let wide = (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize
+        return VStack(alignment: .leading, spacing: 0) {
+            let heading = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 6))
+            heading {
+                Text("Recent devices").font(.headline).lineLimit(2)
+                Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                    TextField("Search", text: $search).textInputAutocapitalization(.never)
+                        .autocorrectionDisabled().accessibilityIdentifier("home.search")
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Clear search")
+                    }
+                }
+                .font(.subheadline).padding(.horizontal, 8).frame(maxWidth: wide ? 230 : 142, minHeight: 44)
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
+                Menu {
+                    Button("All devices") { platform = "" }
+                    ForEach(platforms, id: \.self) { option in
+                        Button { platform = option } label: {
+                            if platform == option { Label(option, systemImage: "checkmark") }
+                            else { Text(verbatim: option) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: platform.isEmpty ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+                        .frame(width: 44, height: 44)
+                }.accessibilityLabel("Filter devices")
+            }
+            .padding(.bottom, 10)
+            Divider()
+            if devices.isEmpty {
+                Group {
+                    if session.history.devices.isEmpty { Text("No recent devices") }
+                    else { Text("No matching devices") }
+                }
+                    .font(.subheadline).foregroundStyle(Color.peerMuted).padding(.vertical, 18)
+            }
+            ForEach(devices.prefix(expanded ? devices.count : 3)) { device in
+                recentRow(device, wide: wide)
+                Divider()
+            }
+            if devices.count > 3 {
+                Button { expanded.toggle() } label: {
+                    if expanded { Text("Show less") } else { Text("Show all") }
+                }.frame(minHeight: 44)
+            }
+        }
+    }
+
+    private func recentRow(_ device: RecentDevice, wide: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                session.select(device)
+                field = .code
+            } label: { deviceLabel(device) }
+            .buttonStyle(.plain)
+            if wide {
+                ForEach([DeviceAction.files, .terminal]) { action in
+                    Button { connect(device, action: action) } label: {
+                        Label(action.title, systemImage: action.icon)
+                            .font(.subheadline).fixedSize().frame(minHeight: 44)
+                    }.foregroundStyle(Color.peerMuted)
+                }
+            }
+            Button { connect(device, action: .desktop) } label: {
+                HStack(spacing: 4) { Text("Connect"); Image(systemName: "arrow.up.right") }
+                    .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                    .padding(.horizontal, wide ? 12 : 0)
+                    .overlay(RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.peerMuted.opacity(wide ? 0.25 : 0)))
+            }
+            Menu {
+                ForEach(DeviceAction.allCases) { action in
+                    Button { connect(device, action: action) } label: {
+                        Label(action.title, systemImage: action.icon)
+                    }
+                }
+                Divider()
+                Button("Remove from recent devices", role: .destructive) { session.remove(device) }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 44, height: 44)
+            }.accessibilityLabel("More actions")
+        }
+        .frame(minHeight: wide ? 82 : 76)
     }
 
     private func deviceLabel(_ device: RecentDevice) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: "desktopcomputer").foregroundStyle(.tint)
-                .frame(width: 40, height: 40)
-                .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
+            Image(systemName: device.os == "macOS" ? "laptopcomputer" : "desktopcomputer")
+                .font(.title2).frame(width: 32)
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: device.name.isEmpty ? device.formattedCode : device.name)
                     .font(.subheadline.bold()).lineLimit(1).truncationMode(.middle)
@@ -303,7 +460,27 @@ private struct ConnectScreen: View {
                 Label("Touch gestures", systemImage: "hand.tap").frame(minHeight: 44)
             }
         }
-        .card()
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .background {
+            ZStack(alignment: .bottom) {
+                Color.peerSoft
+                Canvas { context, size in
+                    let w = size.width, h = size.height
+                    for index in 0..<20 {
+                        let t = CGFloat(index) / 20
+                        var line = Path()
+                        line.move(to: CGPoint(x: 0, y: h * (0.6 + t * 0.4)))
+                        line.addCurve(to: CGPoint(x: w, y: h * t),
+                                      control1: CGPoint(x: w * 0.5, y: h * (1.6 - t)),
+                                      control2: CGPoint(x: w * 0.7, y: h * (0.2 + t)))
+                        context.stroke(line, with: .color(Color.peerAction.opacity(0.12)), lineWidth: 0.7)
+                    }
+                }
+                .frame(height: 35)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .allowsHitTesting(false)
+        }
     }
 }
 
@@ -325,17 +502,25 @@ extension View {
 private struct Home: View {
     @ObservedObject var session: Session
     @State private var tab = 0
+    @State private var askingPassword = false
 
     var body: some View {
         TabView(selection: $tab) {
-            NavigationStack { ConnectScreen(session: session) }
+            NavigationStack { ConnectScreen(session: session, askingPassword: $askingPassword) }
                 .tabItem { Label("Connect", systemImage: "desktopcomputer") }.tag(0)
             NavigationStack {
-                DevicesScreen(session: session) { code, action in
+                DevicesScreen(session: session, newConnection: {
+                    session.edit(code: "")
+                    session.selectTool(.desktop)
+                    tab = 0
+                }) { code, action in
                     session.choose(action, code: code)
                     tab = 0
+                    if session.idle && session.form.code.count == 9 { askingPassword = true }
                 }
             }.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag(1)
+            NavigationStack { TransfersScreen() }
+                .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }.tag(3)
             NavigationStack { SettingsScreen(session: session) }
                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
         }

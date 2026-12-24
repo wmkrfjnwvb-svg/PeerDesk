@@ -54,17 +54,21 @@ final class PeerDeskUITests: XCTestCase {
     @MainActor
     func testRemoteControlCancelKeepsSameDevicePassword() async throws {
         let app = try launch()
-        XCTAssertTrue(app.secureTextFields["home.password"].exists)
+        XCTAssertFalse(app.secureTextFields["home.password"].exists)
         capture(app, "Connect")
+        tap(app.buttons["connect"])
+        XCTAssertTrue(app.secureTextFields["home.password"].waitForExistence(timeout: 4))
+        capture(app, "Password")
         tap(app.buttons["Show password"])
         XCTAssertEqual(app.textFields["home.password"].value as? String, "fixture-only")
         tap(app.buttons["Hide password"])
-        tap(app.buttons["connect"])
+        tap(app.buttons["home.authenticate"])
         XCTAssertTrue(app.staticTexts["Connecting…"].waitForExistence(timeout: 5))
         tap(app.buttons["Cancel"])
         choose("Remote control", in: app)
         XCTAssertTrue(app.staticTexts["Connecting…"].waitForExistence(timeout: 5))
         tap(app.buttons["Cancel"])
+        tap(app.buttons["connect"])
         tap(app.buttons["Show password"])
         XCTAssertEqual(app.textFields["home.password"].value as? String, "fixture-only")
     }
@@ -83,12 +87,14 @@ final class PeerDeskUITests: XCTestCase {
         XCTAssertTrue(app.buttons["device.inline.desktop"].firstMatch.waitForExistence(timeout: 4))
         XCTAssertEqual(app.buttons.matching(identifier: "device.more").count, 1)
         tap(app.buttons["device.inline.desktop"].firstMatch)
+        XCTAssertTrue(app.secureTextFields["home.password"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["home.authenticate"].isEnabled)
+        tap(app.buttons["Show password"])
+        XCTAssertNotEqual(app.textFields["home.password"].value as? String, "fixture-only")
+        tap(app.buttons["Cancel"])
         let code = app.textFields["home.code"]
         XCTAssertTrue(code.waitForExistence(timeout: 4))
         XCTAssertEqual(code.value as? String, "000000002")
-        XCTAssertFalse(app.buttons["connect"].isEnabled)
-        tap(app.buttons["Show password"])
-        XCTAssertNotEqual(app.textFields["home.password"].value as? String, "fixture-only")
     }
 
     @MainActor
@@ -175,11 +181,31 @@ final class PeerDeskUITests: XCTestCase {
     }
 
     @MainActor
+    func testHomeLayoutAndValidation() throws {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = try launch()
+        XCTAssertTrue(app.textFields["home.search"].waitForExistence(timeout: 4))
+        capture(app, "Home with recent devices")
+        tap(app.tabBars.buttons["Transfers"])
+        XCTAssertTrue(app.staticTexts["No completed transfers"].waitForExistence(timeout: 4))
+        capture(app, "Transfers")
+        tap(app.tabBars.buttons["Connect"])
+        XCUIDevice.shared.orientation = .landscapeLeft
+        capture(app, "Home with recent devices landscape")
+        tap(app.buttons["Clear device code"])
+        tap(app.buttons["connect"])
+        XCTAssertTrue(app.staticTexts["Enter a 9-digit device code."].waitForExistence(timeout: 4))
+        capture(app, "Code validation")
+    }
+
+    @MainActor
     func testAssistantAcrossRotations() throws {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = try launch(connected: true)
         tap(app.buttons["connect"])
+        tap(app.buttons["home.authenticate"])
         let collapse = app.buttons["assistant.hide"]
         XCTAssertTrue(collapse.waitForExistence(timeout: 5))
         capture(app, "Assistant portrait")
@@ -204,6 +230,10 @@ final class PeerDeskUITests: XCTestCase {
         let app = try launch()
         choose("Terminal", in: app)
         tap(app.buttons["Larger text"])
+        tap(app.buttons["Switch tools"])
+        XCTAssertTrue(app.buttons["Files"].waitForExistence(timeout: 4))
+        capture(app, "Terminal inline navigation")
+        tap(app.buttons["Switch tools"])
         let command = app.textFields["terminal.input"]
         tap(command)
         command.typeText("echo mobile")

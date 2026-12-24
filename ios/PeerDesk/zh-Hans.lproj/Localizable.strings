@@ -179,3 +179,16 @@
 "Connection details" = "连接详情";
 "Smaller text" = "缩小字号";
 "Larger text" = "放大字号";
+"Clear device code" = "清空设备码";
+"Enter a 9-digit device code." = "请输入 9 位设备码。";
+"Search" = "搜索设备";
+"Filter devices" = "筛选设备";
+"All devices" = "全部设备";
+"No recent devices" = "暂无最近连接";
+"Transfers" = "传输";
+"No completed transfers" = "暂无已完成的传输";
+"Clear" = "清空";
+"Choose a file" = "选择文件";
+"Choose a remote folder before uploading." = "请先选择远端文件夹。";
+"Only files you choose are shown here." = "这里只显示你选择的本机文件。";
+"New connection" = "新连接";

@@ -38,7 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 private enum class Page(val title: Int) {
-    Connect(R.string.tab_connect), Devices(R.string.tab_devices), Settings(R.string.tab_settings)
+    Connect(R.string.tab_connect), Devices(R.string.tab_devices), Transfers(R.string.workspace_transfers), Settings(R.string.tab_settings)
 }
 
 @Composable
@@ -46,11 +46,21 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     var page by rememberSaveable { mutableStateOf(Page.Connect) }
     var settings by rememberSaveable { mutableStateOf(SettingsTab.General) }
     var pending by remember(ui.profile) { mutableStateOf<DeviceAction?>(null) }
+    var prompt by rememberSaveable(ui.profile, ui.server, ui.code) { mutableStateOf<DeviceAction?>(null) }
     val tool = ui.tool
     if (tool != null) {
+        val model = androidx.lifecycle.viewmodel.compose.viewModel<MobileToolModel>()
+        DisposableEffect(model, tool) {
+            model.onCompleted = { name, upload -> vm.completed(tool, name, upload) }
+            onDispose { model.onCompleted = null }
+        }
         MobileToolsScreen(
             ui.server.trim(), ui.code, ui.password, tool.action == DeviceAction.Terminal,
-            onAuthenticated = { vm.toolReady(tool) }, onClose = { vm.closeTool(tool) },
+            onSwitch = { action ->
+                vm.closeTool(tool)
+                pending = action
+            },
+            model = model, onAuthenticated = { vm.toolReady(tool) }, onClose = { vm.closeTool(tool) },
         )
         return
     }
@@ -76,76 +86,96 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         return
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val rail = maxWidth >= 600.dp || maxHeight < 430.dp && maxWidth > maxHeight
-        Row(Modifier.fillMaxSize()) {
-            if (rail) PageNavigation(page, true) { page = it }
-            Column(Modifier.weight(1f).fillMaxHeight()) {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                    when (page) {
-                        Page.Connect -> ConnectScreen(ui, vm,
-                            onAccount = { settings = SettingsTab.General; page = Page.Settings },
-                            onNetwork = { settings = SettingsTab.Network; page = Page.Settings },
-                            onAction = ::launch, host = { HostCard(ui.server) },
-                        )
-                        Page.Settings -> SettingsPage(ui, vm, account, settings, { settings = it })
-                        Page.Devices -> Devices(account, ui, choose = { code ->
-                            vm.chooseBookDevice(code)
-                            page = Page.Connect
-                        }, launch = { code, action ->
-                            vm.chooseBookDevice(code)
-                            launch(action)
-                        })
-                    }
+        val top = maxWidth >= 590.dp && LocalDensity.current.fontScale <= 1.25f
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = if (top) 26.dp else 16.dp)
+                .heightIn(min = if (top) 60.dp else 54.dp), verticalAlignment = Alignment.CenterVertically) {
+                androidx.compose.foundation.Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(26.dp))
+                Text(stringResource(R.string.app_name), Modifier.padding(start = 8.dp).weight(1f),
+                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (top) {
+                    PageNavigation(page, true) { page = it }
+                    Spacer(Modifier.weight(1f))
                 }
-                if (!rail) PageNavigation(page, false) { page = it }
+                IconButton({ settings = SettingsTab.General; page = Page.Settings }) {
+                    Icon(painterResource(R.drawable.ic_settings_outline), stringResource(R.string.tab_settings))
+                }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                when (page) {
+                    Page.Connect -> ConnectScreen(ui, vm,
+                        onAccount = { settings = SettingsTab.General; page = Page.Settings },
+                        onNetwork = { settings = SettingsTab.Network; page = Page.Settings },
+                        onAction = ::launch, onPrompt = { prompt = it }, host = { HostCard(ui.server) },
+                    )
+                    Page.Transfers -> TransferHistory(ui.transfers)
+                    Page.Settings -> SettingsPage(ui, vm, account, settings, { settings = it })
+                    Page.Devices -> Devices(account, ui, choose = { code ->
+                        vm.chooseBookDevice(code)
+                        page = Page.Connect
+                    }, launch = { code, action ->
+                        vm.chooseBookDevice(code)
+                        launch(action)
+                    })
+                }
+            }
+            if (!top) PageNavigation(page, false) { page = it }
+        }
+        prompt?.let { PasswordPrompt(ui, vm, it) { prompt = null } }
+    }
+}
+
+@Composable
+private fun TransferHistory(transfers: List<CompletedTransfer>) {
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(Modifier.widthIn(max = 1060.dp).fillMaxSize(), contentPadding = PaddingValues(20.dp)) {
+        item {
+            Text(stringResource(R.string.workspace_transfers), Modifier.padding(bottom = 20.dp).semantics { heading() },
+                style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+        }
+        if (transfers.isEmpty()) item {
+            Text(stringResource(R.string.workspace_history), color = colors.onSurfaceVariant)
+        }
+        items(transfers) { task ->
+            Row(Modifier.fillMaxWidth().heightIn(min = 76.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(if (task.upload) R.drawable.ic_tool_upload else R.drawable.ic_tool_download),
+                    null, tint = colors.primary)
+                Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
+                    Text(stringResource(if (task.upload) R.string.mt_uploaded else R.string.mt_saved, task.name),
+                        maxLines = 2, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleMedium)
+                    Text(formatCode(task.code), color = colors.onSurfaceVariant)
+                }
+                Icon(Icons.Default.Check, null, tint = colors.primary)
+            }
+            HorizontalDivider(color = colors.outlineVariant)
         }
     }
 }
 
-/** 竖屏单手操作用底栏，横屏与平板使用左侧栏，把可用高度留给表单和键盘。 */
 @Composable
-private fun PageNavigation(page: Page, rail: Boolean, select: (Page) -> Unit) {
+private fun PageNavigation(page: Page, top: Boolean, select: (Page) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    @Composable fun item(destination: Page, modifier: Modifier) {
-        val active = destination == page
-        val ink = feedbackColor(if (active) colors.primary else colors.onSurfaceVariant)
-        val icon = when (destination) {
-            Page.Connect -> R.drawable.ic_desktop
-            Page.Devices -> R.drawable.ic_devices_outline
-            Page.Settings -> R.drawable.ic_settings_outline
-        }
-        Column(modifier.heightIn(min = 64.dp)
-            .selectable(active, role = Role.Tab) { select(destination) }
-            .padding(vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Surface(shape = RoundedCornerShape(10.dp),
-                color = feedbackColor(if (active) colors.primaryContainer else colors.surface)) {
-                Box(Modifier.size(44.dp, 30.dp), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(icon), null, Modifier.size(22.dp), tint = ink)
-                }
+    if (!top) HorizontalDivider(color = colors.outlineVariant)
+    Row((if (top) Modifier else Modifier.fillMaxWidth()).selectableGroup()) {
+        for (destination in listOf(Page.Connect, Page.Devices, Page.Transfers)) {
+            val active = destination == page
+            val ink = feedbackColor(if (active) colors.primary else colors.onSurfaceVariant)
+            val icon = when (destination) {
+                Page.Connect -> R.drawable.ic_desktop
+                Page.Devices -> R.drawable.ic_devices_outline
+                else -> R.drawable.ic_tool_download
             }
-            Text(stringResource(destination.title), color = ink, textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
-        }
-    }
-    Surface(color = colors.surface) {
-        if (rail) {
-            Row {
-                Column(Modifier.width(if (LocalDensity.current.fontScale > 1.3f) 128.dp else 96.dp)
-                    .fillMaxHeight().safeDrawingPadding().verticalScroll(rememberScrollState())
-                    .padding(vertical = 12.dp).selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (destination in Page.entries) item(destination, Modifier.fillMaxWidth())
-                }
-                VerticalDivider(color = colors.outlineVariant)
-            }
-        } else {
-            Column {
-                HorizontalDivider(color = colors.outlineVariant)
-                Row(Modifier.fillMaxWidth().navigationBarsPadding().selectableGroup()) {
-                    for (destination in Page.entries) item(destination, Modifier.weight(1f))
-                }
+            val target = (if (top) Modifier.width(88.dp) else Modifier.weight(1f))
+                .heightIn(min = if (top) 56.dp else 64.dp)
+                .selectable(active, role = Role.Tab) { select(destination) }
+            Column(target, horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center) {
+                if (!top) Icon(painterResource(icon), null, Modifier.size(22.dp), tint = ink)
+                Text(stringResource(destination.title), color = ink, textAlign = TextAlign.Center,
+                    style = if (top) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
             }
         }
     }
@@ -244,7 +274,7 @@ private fun Devices(
         return
     }
     LazyColumn(
-        modifier = Modifier.safeDrawingPadding().imePadding().widthIn(max = 640.dp).fillMaxSize(),
+        modifier = Modifier.safeDrawingPadding().imePadding().widthIn(max = 1060.dp).fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
