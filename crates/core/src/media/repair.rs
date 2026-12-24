@@ -73,6 +73,8 @@ pub(super) struct Inventory<'a> {
     return_limit_us: u64,
     #[cfg(feature = "h264-plan-repair")]
     waiting_input: Option<Time>,
+    #[cfg(feature = "h264-plan-repair")]
+    scroll: Option<(u32, &'a [u8])>,
 }
 
 impl<'a> Inventory<'a> {
@@ -311,11 +313,33 @@ impl Round {
         // 整帧请求会展开为同一帧的连续缺片。计划期间缓存和在途快照只读，
         // 相邻片可复用查询结果，重传资格和计费仍逐片检查。
         #[cfg(feature = "h264-plan-repair")]
-        if let Some(k) = requests
+        if let Some((&id, k)) = requests
             .first()
-            .and_then(|&(id, _)| inventory.current(id).ok())
+            .and_then(|id| inventory.current(id.0).ok().map(|k| (id, k)))
         {
-            self.advancing_tail = inventory.advancing_tail(self.now, k, requests);
+            if inventory.advancing_tail(self.now, k, requests) {
+                // 只有原策略现在真会批准的第一片才能让位。其余片仍逐片检查，
+                // 再次收到相同缺口时不再有前沿进展，正常补发立即恢复。
+                if let Some((base, body)) = inventory.scroll {
+                    if id.0.checked_add(1) == Some(base)
+                        && self.used_bytes < self.allowance_bytes
+                        && self
+                            .check(id, inventory, &plan.reserved, Ok(k))
+                            .1
+                            .is_some_and(|p| body.len() <= p.body.len())
+                    {
+                        let packet = Outgoing {
+                            kind: PacketKind::Media,
+                            flags: super::planner::SCROLL_FLAG,
+                            body: body.to_vec(),
+                            fragment: None,
+                        };
+                        self.used_bytes = self.used_bytes.saturating_add(packet.body_bytes());
+                        plan.packets.push(packet);
+                    }
+                }
+                self.advancing_tail = true;
+            }
         }
         let mut cached = None;
         for (index, &id) in requests.iter().enumerate() {
@@ -367,16 +391,22 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) fn includes_scroll(&self) -> bool {
+        self.packets
+            .first()
+            .is_some_and(|p| p.flags == super::planner::SCROLL_FLAG)
+    }
+
     pub fn commit(self, attempts: &mut Attempts, stats: &mut SenderStats) -> Selection {
+        let retries = count(self.reserved.len());
         for id in self.reserved {
             attempts.queue(id, self.approved);
         }
         stats.resend_capped = stats.resend_capped.saturating_add(self.capped);
         stats.resend_skipped = stats.resend_skipped.saturating_add(self.skipped);
         stats.resend_unsent = stats.resend_unsent.saturating_add(self.unsent);
-        stats.retransmitted = stats
-            .retransmitted
-            .saturating_add(count(self.packets.len()));
+        stats.retransmitted = stats.retransmitted.saturating_add(retries);
         stats.wire_bytes = stats.wire_bytes.saturating_add(self.bytes);
         Selection {
             packets: self.packets,
@@ -434,6 +464,8 @@ impl super::MediaSender {
             attempts: &self.network.attempts,
             // 交网到处理回报包含往返路径，收端的组帧时限从到达后才开始。
             return_limit_us: self.cfg.deadline_us.saturating_add(self.rtt_us),
+            #[cfg(feature = "h264-plan-repair")]
+            scroll: self.ready_scroll(),
             #[cfg(feature = "h264-plan-repair")]
             waiting_input: if self.plan_tail_enabled()
                 && self.codec == super::Codec::H264

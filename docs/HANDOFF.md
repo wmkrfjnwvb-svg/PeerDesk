@@ -2,11 +2,12 @@
 
 ## 当前分支交接 · 2026-12-24　统一网络调度 P0
 
-接手请选 `perf/unified-network-planner`，从 `v1-codex@049576cd` 分出。先读[续做步骤、回退原因、复现命令](research/network-planner-p0/README.md)和[第一阶段的职责划分](research/unified-network-planner.md)。用户要求先保存进度，暂缓实验。下一轮从本分支继续，无需重做第一阶段或重跑 5,173 场。
+接手请选 `perf/unified-network-planner`。本轮从 `e2180d90` 继续，第一阶段基线为 `bfd3b88d`。先读[第 6 轮结果、证据和复现步骤](research/network-planner-p0/README.md)和[统一调度职责](research/unified-network-planner.md)。优先复用已有日志，不需要重跑 5,173 场。
 
-- `bfd3b88d` 是 98 场行为一致的对照点。此后的第二至四阶段为在研代码，策略默认关闭，正式客户端未开启。未合并、未打包。
-- `clock,repair` 在第 4 轮的 10 场对照中通过，6 次变化更快，动画冻结未解决。更激进的组合虽减少冻结但降低画质，禁止默认启用。第 5 轮尚未做行为验证。
-- 优先查动画 48 场中的 35 次冻结。保持 W18 画质和各场逐次画质，不增加卡顿和操作等待。75 ms 是真机操作目标。仿真统计源变化到显示，不能据此宣布真机达标。范围限自有媒体链路，暂不涉及 WebRTC。
+- 仅在双端 H.264 像素仿真单开 `PEERDESK_SIM_PLANNER=scroll`。默认关闭，正式客户端没有开启，未改 WebRTC。关闭后 98 场三列摘要与归档一致。
+- 第 6 轮 98 场冻结 48 → 15，其中 48 场动画 35 → 2，动画 288 次源变化到显示 P95 从 246.955 降至 188.233 ms。全部场次 198 次变化更快，无变晚、遗漏。6,955 幅同采集实显无变晚、降质或遗漏。W18 零冻结，亮度 PSNR P10 / 中位数 43.093155 / 47.328292 dB。见[逐场](research/network-planner-p0/evidence/t6-scroll.csv)和[逐采集汇总](research/network-planner-p0/evidence/t6-captures.csv)。
+- 优先追 `motion-00966` 和 `motion-03513` 的首批补发批准时刻。撤回旧批次会漏静态采集，未采用。旧的 `clock,repair` 不与新开关叠加。工作机逐帧证据在 `/workspace/p0/r6-off`、`/workspace/p0/r6`，过程记录在 `/workspace/p0/notes.md`。
+- 75 ms 是真机操作目标，动画输入的基础单程就有 90 ms。33 幅预览里 18 幅停留不足 16.667 ms。正式接入前要核实双端协商、真实计算成本、丢包恢复、重复滚动和最终刷新，不能将本轮 98 场当成完整验收。
 
 ## 历史记录 · 2026-12-23　保画质，降低操作和动画延迟
 

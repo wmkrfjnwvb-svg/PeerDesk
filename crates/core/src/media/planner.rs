@@ -6,9 +6,13 @@ use super::admission::{Decision, Demand, Opportunity};
 use super::{FrameStart, MediaSender, SendBudget, Time};
 use crate::pacer::Pacer;
 
+const RECOVERY_US: u64 = 2_000_000;
+
 /// 会话级策略。开关相互独立，旧版默认不启用新动作。
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
+    /// 实验性单包滚动预览，要求双方协商相同的表示。
+    pub scroll: bool,
     pub clock: bool,
     pub reserve: Reserve,
     pub repair: bool,
@@ -29,6 +33,7 @@ pub enum Reserve {
 /// 仅适用于已协商的办公增量表示。费用以整个编码载荷计。
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tiles {
+    pub predict: bool,
     pub exposed: bool,
     pub detail: bool,
     pub refine_budget: usize,
@@ -37,6 +42,8 @@ pub struct Tiles {
 /// 最近一次有效增量编码的占用。关键帧清除旧内容估计；静止补清不代表交互负载。
 #[derive(Debug, Default)]
 pub(super) struct Timing {
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) scroll: Scroll,
     pub(super) coexisting: Option<Time>,
     inter: Option<(Time, u64)>,
     pub(super) last_change: Option<Time>,
@@ -95,6 +102,9 @@ impl Deadline {
 impl MediaSender {
     /// 创建会话时设置。调度器只读本会话已经收到的信号。
     pub fn set_planner_policy(&mut self, policy: Policy) {
+        if self.plan_policy != policy {
+            self.timing = Timing::default();
+        }
         self.plan_policy = policy;
     }
 
@@ -110,18 +120,30 @@ impl MediaSender {
 
     #[cfg(feature = "h264-plan-repair")]
     pub(super) fn plan_tail_enabled(&self) -> bool {
-        self.plan_policy.tail && (!self.plan_policy.paired_only || self.in_recovery(self.clock))
+        (self.plan_policy.tail && (!self.plan_policy.paired_only || self.in_recovery(self.clock)))
+            || match self.timing.scroll {
+                Scroll::Idle => false,
+                Scroll::Watching | Scroll::Prepared { .. } => self.input_since.is_some_and(|t| {
+                    self.clock.since(t) <= Deadline::TARGET_US
+                        && !self.key_pending()
+                        && self.notes.0.is_empty()
+                        && self.refresh == super::Refresh::default()
+                }),
+                Scroll::Sent(at) => self.clock.since(at) < RECOVERY_US,
+            }
     }
 
     pub(super) fn in_recovery(&self, now: Time) -> bool {
         self.timing
             .coexisting
-            .is_some_and(|t| now.since(t) < 2_000_000)
+            .is_some_and(|t| now.since(t) < RECOVERY_US)
     }
 
     pub(super) fn note_overlap(&mut self, now: Time) {
         #[cfg(any(feature = "h264-plan-reserve", feature = "h264-plan-repair"))]
-        if (self.plan_policy.tail || self.plan_policy.reserve != Reserve::Off)
+        if (self.plan_policy.tail
+            || self.plan_policy.scroll
+            || self.plan_policy.reserve != Reserve::Off)
             && self.input_since.is_none()
             && self.rtt_us > self.cfg.deadline_us / 2
             && self.recent.len() >= 2
@@ -149,6 +171,13 @@ impl MediaSender {
             return Tiles::default();
         }
         let mut tiles = self.plan_policy.tiles;
+        #[cfg(feature = "h264-plan-repair")]
+        if matches!(self.timing.scroll, Scroll::Sent(at) if now.since(at)<RECOVERY_US) {
+            // 预览后的补清也要服从本次静态服务报价。最多给半个数据包。
+            tiles.predict = true;
+            tiles.detail = true;
+            tiles.refine_budget = 576;
+        }
         let limit = tiles.refine_budget.min(quota);
         tiles.refine_budget = service
             .filter(|s| !s.has_input && !s.queue_full())
@@ -178,6 +207,94 @@ impl MediaSender {
             return self.foreground_admission(now, path, _grant, admission);
         }
         admission
+    }
+}
+
+/// 仅用于双方选择滚动试验的会话。独立于视频帧号和参考链。
+#[cfg(feature = "h264-plan-repair")]
+pub const SCROLL_FLAG: u8 = 0x20;
+
+#[cfg(feature = "h264-plan-repair")]
+#[derive(Debug, Default)]
+pub(super) enum Scroll {
+    #[default]
+    Idle,
+    Watching,
+    Prepared {
+        base: u32,
+        ready: Time,
+        body: Vec<u8>,
+    },
+    Sent(Time),
+}
+
+#[cfg(feature = "h264-plan-repair")]
+impl MediaSender {
+    /// 首次只验证当前 RGB 变化是否能由一包表示。第二次仍被在途拦住，
+    /// 才为这个参考准备一份可独立显示的增量。遇到已批准的修复绝不撤回。
+    #[must_use]
+    pub fn wants_scroll(&self, now: Time) -> bool {
+        self.plan_policy.scroll
+            && self.timing.coexisting == self.input_since
+            && self.input_since.is_some_and(|t| match self.timing.scroll {
+                Scroll::Idle => now == t,
+                Scroll::Watching => {
+                    now > t
+                        && now.since(t) <= Deadline::TARGET_US
+                        && self.admission(now).over_window()
+                        && self
+                            .network
+                            .attempts
+                            .last_complete(self.last_frame)
+                            .is_some()
+                }
+                Scroll::Prepared { .. } | Scroll::Sent(_) => false,
+            })
+            && self.codec == super::Codec::H264
+            && self.reports
+            && self.fec == super::Fec::Rs
+            && !self.key_pending()
+            && self.notes.0.is_empty()
+            && self.refresh == super::Refresh::default()
+            && self
+                .last_observation()
+                .is_some_and(|o| o.feedback.loss_permille == 0)
+            && self.flight.frames().count() == 2
+            && self
+                .flight
+                .frames()
+                .next()
+                .is_some_and(|f| self.network.attempts.retries(f.id).next().is_none())
+    }
+
+    /// 返回是否需要为预览保留本次采集的量尺记录。
+    pub fn prepare_scroll(&mut self, now: Time, ready: Time, data: &[u8]) -> bool {
+        if !self.wants_scroll(now) || ready < now || data.is_empty() || data.len() > 1100 {
+            return false;
+        }
+        if matches!(self.timing.scroll, Scroll::Idle) {
+            self.timing.scroll = Scroll::Watching;
+            return false;
+        }
+        let base = self.last_frame;
+        let mut body = base.to_le_bytes().to_vec();
+        body.extend_from_slice(data);
+        self.timing.scroll = Scroll::Prepared { base, ready, body };
+        true
+    }
+
+    pub(super) fn ready_scroll(&self) -> Option<(u32, &[u8])> {
+        let Scroll::Prepared { base, ready, body } = &self.timing.scroll else {
+            return None;
+        };
+        let since = self.input_since?;
+        (self.last_frame == *base
+            && self.clock >= *ready
+            && self.clock.since(since) <= Deadline::TARGET_US
+            && !self.key_pending()
+            && self.notes.0.is_empty()
+            && self.refresh == super::Refresh::default())
+        .then_some((*base, body))
     }
 }
 

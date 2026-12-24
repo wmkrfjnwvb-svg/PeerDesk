@@ -386,6 +386,8 @@ struct Pair<'a> {
 impl<'a> Pair<'a> {
     fn new(spec: &Spec<'a>, index: usize, record: bool) -> Result<Self, Error> {
         let s = spec.s;
+        #[cfg(feature = "h264-plan-clock")]
+        let policy = planner_trials::policy()?;
         if s.decode_time != decode_time::DecodeTime::Zero && s.codec != CodecKind::H264 {
             return Err(Error::InvalidArgument(
                 "nonzero decode clock currently supports L1 H264 only",
@@ -406,6 +408,14 @@ impl<'a> Pair<'a> {
             && s.codec == CodecKind::H264
             && !matches!(s.encode_time, encode_time::EncodeTime::Zero)
             && s.decode_time == decode_time::DecodeTime::Zero;
+        #[cfg(all(
+            feature = "h264-scroll-strip",
+            feature = "h264-plan-clock",
+            feature = "h264-plan-repair"
+        ))]
+        if strip_enabled && policy.scroll {
+            display.enable_scroll();
+        }
         #[cfg(feature = "h264-scroll-strip")]
         let decoder = display.wrap(decoder, strip_enabled);
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
@@ -448,6 +458,10 @@ impl<'a> Pair<'a> {
                     desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
                     shown: None,
                     current: None,
+                    #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+                    scroll_source: None,
+                    #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+                    presented: None,
                     sources: std::collections::VecDeque::new(),
                 }),
                 Some(decoder),
@@ -517,7 +531,7 @@ impl<'a> Pair<'a> {
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
         #[cfg(feature = "h264-plan-clock")]
-        planner_trials::configure(&mut tx)?;
+        tx.set_planner_policy(policy);
         rx.set_probe_ids(s.probe_ids);
         let journal = record.then(|| Journal::new(s, tx.estimator()));
         let (host, viewer) = if spec.reverse { (1, 0) } else { (0, 1) };
@@ -811,6 +825,19 @@ impl<'a> Pair<'a> {
                 wall_us: None,
                 budget: None,
             });
+        }
+        #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+        if self.strip_enabled
+            && changed
+            && !self.encoding.busy()
+            && matches!(
+                slot.decision(),
+                peerdesk_core::media::admission::Decision::Cadence
+                    | peerdesk_core::media::admission::Decision::Network(Block::InFlight)
+            )
+            && self.tx.wants_scroll(now)
+        {
+            self.prepare_scroll(now)?;
         }
         if let Some(start) = plan.into_start() {
             let budget = self.frame_path.as_ref().map(|_| {
@@ -1466,12 +1493,44 @@ impl<'a> Pair<'a> {
         let Some(frame_id) = got else {
             return Ok(());
         };
-        let trigger = self.frame_path.as_ref().and_then(|_| {
-            peerdesk_core::proto::VideoHeader::decode(&mut peerdesk_core::wire::Reader::new(body))
+        let trigger = self
+            .frame_path
+            .as_ref()
+            .filter(|_| frame_id != 0)
+            .and_then(|_| {
+                peerdesk_core::proto::VideoHeader::decode(&mut peerdesk_core::wire::Reader::new(
+                    body,
+                ))
                 .ok()
                 .map(|v| v.frame_id)
-        });
+            });
         self.note_display(frame_id, trigger)
+    }
+
+    // 试验假设有独立的 RGB 工作线程。按本场声明的编码中位耗时计费，
+    // 不抽取下一帧的编码样本，也不消费普通开编的 pending 或帧号。
+    #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+    fn prepare_scroll(&mut self, now: Time) -> Result<(), Error> {
+        let Encoding::Delayed { captures, .. } = &mut self.encoding else {
+            return Ok(());
+        };
+        let input = self.stage.capture_input()?;
+        let CapturedInput::Pixels(rgb) = &input else {
+            return Ok(());
+        };
+        let Some(data) = self.delta.scroll(rgb, 1100) else {
+            return Ok(());
+        };
+        let delay = match self.s.encode_time {
+            encode_time::EncodeTime::Openh264Office { median_us }
+            | encode_time::EncodeTime::QsvWindows { median_us } => u64::from(median_us),
+            encode_time::EncodeTime::Zero => return Ok(()),
+        };
+        if self.tx.prepare_scroll(now, now.plus(delay), &data) {
+            captures.insert(SCROLL_ID, now);
+            self.stage.remember_input(SCROLL_ID, input)?;
+        }
+        Ok(())
     }
 
     fn start_decode(&mut self) {

@@ -1,14 +1,15 @@
 //! 仿真进程一次选定试验组合。产品和核心不读取环境变量。
 use peerdesk_core::media::planner::{Policy, Reserve};
-use peerdesk_core::media::MediaSender;
 
-pub(super) fn configure(tx: &mut MediaSender) -> Result<(), crate::Error> {
+pub(super) fn policy() -> Result<Policy, crate::Error> {
     let Ok(mode) = std::env::var("PEERDESK_SIM_PLANNER") else {
-        return Ok(());
+        return Ok(Policy::default());
     };
     let mut policy = Policy::default();
     for part in mode.split(',') {
         match part {
+            #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+            "scroll" => policy.scroll = true,
             "clock" => policy.clock = true,
             "progress" => policy.reserve = Reserve::Progress,
             "reserve" => policy.reserve = Reserve::Confirmed,
@@ -27,6 +28,5 @@ pub(super) fn configure(tx: &mut MediaSender) -> Result<(), crate::Error> {
             }
         }
     }
-    tx.set_planner_policy(policy);
-    Ok(())
+    Ok(policy)
 }

@@ -1209,6 +1209,10 @@ trait Stage {
     }
 }
 
+// 正常帧号从 1 开始。只供离线量尺关联本会话的一次预览，不在线上传输。
+#[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+const SCROLL_ID: u32 = 0;
+
 /// 像素版：合成桌面出真像素，编解码器是真的，清晰度按亮度信噪比判。
 struct PixelStage {
     #[cfg(feature = "h264-scroll-strip")]
@@ -1221,7 +1225,11 @@ struct PixelStage {
     shown: Option<Arc<Screen>>,
     /// 源画面的最新一份拷贝；画面变了就作废。没变的帧共用同一份，不重复拷贝。
     current: Option<Arc<Screen>>,
-    /// 编出来、还没（或刚刚）显示的帧各自对应的源画面（按帧号递增排列）。显示了第 n 帧就丢掉比 n 老的。
+    #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+    scroll_source: Option<Arc<Screen>>,
+    #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+    presented: Option<u32>,
+    /// 普通帧按帧号递增，预览不改变参考链和清理位置。
     sources: std::collections::VecDeque<(u32, Arc<Screen>)>,
 }
 
@@ -1257,6 +1265,11 @@ impl Stage for PixelStage {
         let CapturedInput::Pixels(source) = input else {
             return Err(Error::Inconsistent("像素量尺收到描述任务的源"));
         };
+        #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+        if frame_id == SCROLL_ID {
+            self.scroll_source = Some(source);
+            return Ok(());
+        }
         self.sources.push_back((frame_id, source));
         Ok(())
     }
@@ -1275,11 +1288,23 @@ impl Stage for PixelStage {
     }
 
     fn displayed_source(&self, frame_id: u32) -> Option<&Screen> {
+        #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+        if frame_id == SCROLL_ID {
+            return self.scroll_source.as_deref();
+        }
         let (id, source) = self.sources.front()?;
         (*id == frame_id).then_some(source.as_ref())
     }
 
     fn shown_psnr(&mut self, frame_id: u32) -> f64 {
+        #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+        if frame_id == SCROLL_ID {
+            return self
+                .scroll_source
+                .as_ref()
+                .zip(self.shown.as_ref())
+                .map_or(f64::NAN, |(s, v)| luma_psnr(v, s));
+        }
         while self.sources.front().is_some_and(|(id, _)| *id < frame_id) {
             self.sources.pop_front();
         }
@@ -1306,6 +1331,17 @@ impl Stage for PixelStage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32> {
+        #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+        if header.flags == peerdesk_core::media::planner::SCROLL_FLAG
+            && self.display.scroll_enabled()
+        {
+            rx.observe_scroll(now, header, body.len());
+            let view =
+                probe_text::delta::draw_scroll(self.presented?, self.shown.as_deref()?, body)?;
+            self.shown = Some(Arc::new(view));
+            self.presented = None;
+            return Some(SCROLL_ID);
+        }
         #[cfg(feature = "h264-probe-text")]
         if self.temporal.is_some() && header.flags & peerdesk_core::pacer::FLAG_PADDING != 0 {
             self.patch.receive(body);
@@ -1358,6 +1394,10 @@ impl Stage for PixelStage {
         let base = self.patch.compose(frame.frame_id, base);
         #[cfg(feature = "h264-scroll-strip")]
         self.display.update(&base);
+        #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+        {
+            self.presented = Some(frame.frame_id);
+        }
         self.shown = Some(base);
         Some(frame.frame_id)
     }

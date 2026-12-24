@@ -17,6 +17,7 @@ pub(crate) struct Sender {
     tiles: Option<Vec<tile::Packet>>,
     stable: u64,
     colors: Option<Vec<Vec<u8>>>,
+    predict: bool,
     detail_priority: bool,
     exposed: bool,
     refine_budget: usize,
@@ -24,6 +25,7 @@ pub(crate) struct Sender {
 impl Sender {
     pub(crate) fn plan(&mut self, plan: peerdesk_core::media::planner::Tiles) {
         self.set_detail_priority(plan.detail);
+        self.predict = plan.predict;
         self.set_exposed(plan.exposed);
         self.set_refine_budget(plan.refine_budget);
     }
@@ -42,6 +44,13 @@ impl Sender {
     #[allow(dead_code)] // Native encoder only.
     pub(crate) fn active(&self) -> bool {
         self.active
+    }
+    #[cfg(feature = "h264-plan-repair")]
+    pub(crate) fn scroll(&self, new: &Screen, room: usize) -> Option<Vec<u8>> {
+        if self.active {
+            return None;
+        }
+        strip::encode_preview(self.last.as_deref()?, new, room)
     }
     pub(crate) fn adapt(&mut self, rgb: &Arc<Screen>, f: &mut EncodedFrame, now: u64) -> bool {
         let Some(old) = self.last.replace(rgb.clone()) else {
@@ -66,7 +75,13 @@ impl Sender {
         let header = FRAME_HEADER_LEN + TAG.len() + 2;
         let budgeted = self.active && same && self.refine_budget > 0 && original >= header;
         if budgeted {
-            f.payload.resize(self.refine_budget.max(header), 0);
+            let cap = if self.predict && self.tiles.as_ref().is_some_and(Vec::is_empty) {
+                // Leave room for a single background block after text drains.
+                self.refine_budget.min(header + 26)
+            } else {
+                self.refine_budget
+            };
+            f.payload.resize(cap.max(header), 0);
         }
         let Some(payload) = f.payload.get_mut(FRAME_HEADER_LEN..) else {
             return false;
@@ -77,12 +92,18 @@ impl Sender {
         let Some((size, body)) = rest.split_first_chunk_mut::<2>() else {
             return !self.active;
         };
+        let mut compact = None;
         if same {
             *size = [0, 0];
             let tiles = self.tiles.get_or_insert_with(|| {
                 let mut t = tile::encode_priority(1, rgb.width(), rgb.height(), rgb.pixels())
                     .unwrap_or_default();
                 t.reverse();
+                #[cfg(feature = "h264-plan-repair")]
+                if self.predict {
+                    tile::refine::prepare(rgb, &mut t);
+                    return t;
+                }
                 if self.detail_priority {
                     // Startup favours large areas. On a stable screen, try the
                     // densest residuals first and break ties in startup order.
@@ -160,23 +181,52 @@ impl Sender {
             *code = kind;
             *size = n.to_le_bytes();
             head.copy_from_slice(&bytes);
-            tail.fill(0);
+            if self.predict && kind == 1 {
+                compact = Some(header + usize::from(n));
+            } else {
+                tail.fill(0);
+            }
             self.tiles = None;
             self.colors = None;
         }
         *tag = *TAG;
+        if let Some(length) = compact {
+            f.payload.truncate(length);
+        }
         self.active = true;
         true
     }
 }
+#[cfg(feature = "h264-plan-repair")]
+pub(crate) fn draw_scroll(base: u32, old: &Screen, body: &[u8]) -> Option<Screen> {
+    let (id, rest) = body.split_first_chunk::<4>()?;
+    if u32::from_le_bytes(*id) != base {
+        return None;
+    }
+    strip::apply(old, rest)
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Display(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "h264-plan-repair")]
+    scroll: bool,
     anchor: Option<Arc<Screen>>,
     active: bool,
 }
 impl Display {
+    #[cfg(all(feature = "h264-plan-repair", feature = "h264-plan-clock"))]
+    pub(crate) fn enable_scroll(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.scroll = true;
+        }
+    }
+    #[cfg(feature = "h264-plan-repair")]
+    pub(crate) fn scroll_enabled(&self) -> bool {
+        self.0.lock().is_ok_and(|s| s.scroll)
+    }
+
     pub(crate) fn wrap(&self, inner: Box<dyn VideoDecoder>, on: bool) -> Box<dyn VideoDecoder> {
         if on {
             Box::new(Decoder {
@@ -275,6 +325,12 @@ impl VideoDecoder for Decoder {
                 if patch.first() == Some(&background::TAG) {
                     background::apply(patch, h.width, h.height, &mut dst).ok_or(BAD)?;
                 } else {
+                    #[cfg(feature = "h264-plan-repair")]
+                    if v.scroll && patch.first() != Some(&tile::TAG) {
+                        tile::refine::apply(patch, h.width, h.height, &mut dst).ok_or(BAD)?;
+                        rest = next;
+                        continue;
+                    }
                     tile::apply(patch, 1, h.width, h.height, &mut dst).map_err(|_| BAD)?;
                 }
                 rest = next;

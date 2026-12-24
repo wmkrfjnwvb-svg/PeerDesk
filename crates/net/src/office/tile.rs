@@ -17,6 +17,8 @@ pub(super) struct Packet {
     y: u16,
     w: u16,
     h: u16,
+    #[cfg(all(feature = "h264-scroll-strip", feature = "h264-plan-repair"))]
+    model_offset: usize,
     pub(super) bytes: Vec<u8>,
 }
 
@@ -222,6 +224,10 @@ impl Image<'_> {
                 return None;
             }
         }
+        // The preview representation can omit the row masks without parsing
+        // the bitstream a second time. The model starts mid-byte.
+        #[cfg(all(feature = "h264-scroll-strip", feature = "h264-plan-repair"))]
+        let model_offset = (bits.bytes.len() - HEADER) * 8 + bits.count;
         let mut model = [0u8; 4 * MAX_PERIOD];
         for (entry, histogram) in model.iter_mut().zip(counts).take(4 * p) {
             let (id, _) = histogram
@@ -257,6 +263,8 @@ impl Image<'_> {
         }
         bytes.shrink_to_fit();
         Some(Packet {
+            #[cfg(all(feature = "h264-scroll-strip", feature = "h264-plan-repair"))]
+            model_offset,
             #[cfg(test)]
             x,
             #[cfg(test)]
@@ -378,12 +386,27 @@ pub(super) fn encode_priority(
     Ok(out)
 }
 
+#[cfg(all(feature = "h264-scroll-strip", feature = "h264-plan-repair"))]
+#[path = "tile/refine.rs"]
+pub(super) mod refine;
+
 pub(super) fn apply(
     bytes: &[u8],
     expected_source: u64,
     width: u16,
     height: u16,
     dst: &mut [u32],
+) -> Result<(), Error> {
+    apply_inner(bytes, expected_source, width, height, dst, None)
+}
+
+fn apply_inner(
+    bytes: &[u8],
+    expected_source: u64,
+    width: u16,
+    height: u16,
+    dst: &mut [u32],
+    hash: Option<&[u8]>,
 ) -> Result<(), Error> {
     let (x, y, w, h) = rect(bytes)?;
     let (header, input) = bytes.split_first_chunk::<HEADER>().ok_or(Error::Invalid)?;
@@ -404,7 +427,19 @@ pub(super) fn apply(
     };
     let n = usize::from(w);
     let mut raster = vec![1u8; n * usize::from(h)];
-    for line in raster.chunks_exact_mut(n) {
+    for (j, line) in raster.chunks_exact_mut(n).enumerate() {
+        if hash.is_some() {
+            // Only the darkest class is inferred. The full reconstructed
+            // interior is checked below before any pixels are committed.
+            let i = (usize::from(y) + j) * usize::from(width) + usize::from(x);
+            let cut = u16::from(header[22]) + u16::from(header[23]);
+            for (v, pixel) in line.iter_mut().zip(dst.get(i..i + n).ok_or(Error::Bounds)?) {
+                if 2 * u16::from(pixel.to_le_bytes()[1]) < cut {
+                    *v = 0
+                }
+            }
+            continue;
+        }
         if rd.take(1)? != 0 {
             let mask = rd.take(p)?;
             for (i, c) in line.iter_mut().enumerate() {
@@ -451,14 +486,28 @@ pub(super) fn apply(
         *raster.get_mut(pos).ok_or(Error::Invalid)? = id;
     }
     let colors = [header[22], header[23], header[24], header[25]].map(|c| u32::from(c) * 0x10101);
+    if let Some(expected) = hash {
+        let decoded = raster
+            .chunks_exact(n)
+            .flat_map(|v| v.iter().take(n - 1).skip(1))
+            .map(|&c| colors.get(usize::from(c)).map(|v| v.to_le_bytes()[0]))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Invalid)?;
+        if peerdesk_core::kv::content_hash(&decoded).as_bytes() != expected {
+            return Ok(());
+        }
+    }
     let start = usize::from(y) * usize::from(width) + usize::from(x);
     for (j, line) in raster.chunks_exact(n).enumerate() {
         let i = start + j * usize::from(width);
+        let inset = usize::from(hash.is_some());
         for (target, &c) in dst
             .get_mut(i..i + n)
             .ok_or(Error::Bounds)?
             .iter_mut()
             .zip(line)
+            .take(n - inset)
+            .skip(inset)
         {
             *target = *colors.get(usize::from(c)).ok_or(Error::Invalid)?;
         }

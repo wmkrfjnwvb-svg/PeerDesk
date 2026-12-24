@@ -212,6 +212,72 @@ mod tests {
     }
 
     #[test]
+    fn preview_uses_one_eligible_tail_slot_without_reserving_a_retry() {
+        use crate::media::planner::{Scroll, SCROLL_FLAG};
+        let (mut tx, _) = pair(10_549, 1_273);
+        let parent = tx.recent.front_mut().unwrap();
+        parent.input = FrameInput::Other;
+        parent.refinement = true;
+        let missing: Vec<_> = parent
+            .packets
+            .iter()
+            .skip(1)
+            .filter_map(|p| p.fragment)
+            .collect();
+        let now = Time(205_000);
+        tx.touch(now);
+        tx.plan_policy.scroll = true;
+        tx.input_since = Some(Time(155_000));
+        tx.timing.coexisting = tx.input_since;
+        tx.flight.report(now, &[(1, 1)], &missing);
+        tx.network
+            .attempts
+            .reported(now, Some((1, 0)), &result(1, true));
+        let select = |tx: &MediaSender, requests: &[(u32, u16)]| {
+            Round::new(now, 2_000_000, 180_000, 20_000).plan(
+                requests,
+                &tx.repair_inventory(),
+                |_| {},
+            )
+        };
+        let prepared = |base, ready, len| Scroll::Prepared {
+            base,
+            ready,
+            body: vec![1; len],
+        };
+        tx.timing.scroll = prepared(2, now.plus(1), 100);
+        assert!(!select(&tx, &missing).includes_scroll());
+        tx.timing.scroll = prepared(1, now, 100);
+        assert!(!select(&tx, &missing).includes_scroll());
+        tx.timing.scroll = prepared(2, now, 1_500);
+        assert!(!select(&tx, &missing).includes_scroll());
+        tx.timing.scroll = prepared(2, now, 100);
+        assert!(!select(&tx, missing.get(1..).unwrap()).includes_scroll());
+        let plan = select(&tx, &missing);
+        assert!(plan.includes_scroll());
+        let mut stats = crate::media::SenderStats::default();
+        let sent = plan.commit(&mut tx.network.attempts, &mut stats);
+        assert_eq!(sent.packets.len(), 1);
+        let preview = sent.packets.first().unwrap();
+        assert_eq!(preview.flags, SCROLL_FLAG);
+        assert_eq!(preview.fragment, None);
+        assert_eq!(stats.wire_bytes, 100);
+        assert_eq!(stats.retransmitted, 0);
+        assert!(tx.network.attempts.retries(1).next().is_none());
+        tx.touch(now.plus(26_000));
+        assert!(tx.ready_scroll().is_none());
+        let repair = Round::new(tx.clock, 2_000_000, 180_000, 20_000)
+            .plan(&missing, &tx.repair_inventory(), |_| {})
+            .commit(&mut tx.network.attempts, &mut stats);
+        assert!(repair
+            .packets
+            .first()
+            .is_some_and(|p| p.kind == PacketKind::Retransmit));
+        tx.delivery_path_changed(now.plus(27_000));
+        assert!(matches!(tx.timing.scroll, Scroll::Idle));
+    }
+
+    #[test]
     fn only_a_contiguous_new_prefix_can_defer_the_complete_static_suffix() {
         let (mut tx, _) = pair(10_549, 1_273);
         let parent = tx.recent.front_mut().unwrap();

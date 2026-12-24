@@ -2036,6 +2036,11 @@ impl MediaSender {
         let fec = self.fec_permille();
         // 开编时冻结输入归属。编码期间的下一次采集不能改变该任务。
         let service = self.service_budget(start, &plan, fec);
+        #[cfg(feature = "h264-plan-repair")]
+        if !matches!(self.timing.scroll, planner::Scroll::Sent(_)) {
+            // 正常开编已取走前台请求，晚到的反馈不能再为旧请求发预览。
+            self.timing.scroll = planner::Scroll::Idle;
+        }
         let delayed_window = self
             .input_since
             .take()
@@ -2717,6 +2722,10 @@ impl MediaSender {
             }
         }
         let plan = round.plan(&requests.missing, &inventory, observe);
+        #[cfg(feature = "h264-plan-repair")]
+        if plan.includes_scroll() {
+            self.timing.scroll = planner::Scroll::Sent(now);
+        }
         self.stats.nack_requests = self
             .stats
             .nack_requests
@@ -3430,6 +3439,19 @@ impl MediaReceiver {
             .collect())
     }
 
+    /// 独立预览走同一条网络和回报链，不进入参考帧重组。
+    #[cfg(feature = "h264-plan-repair")]
+    pub fn observe_scroll(&mut self, now: Time, header: &crate::proto::Header, size: usize) {
+        self.record_arrival(now, header.send_time, header.seq, size);
+    }
+
+    fn record_arrival(&mut self, now: Time, send_time: Time, seq: u32, size: usize) {
+        self.tracker.on_packet(now, send_time, seq, size);
+        if self.reports {
+            self.arrivals.on_packet(now, seq);
+        }
+    }
+
     /// 重组分片；收齐帧并且接得上时返回解码任务（按顺序）。
     fn assemble(
         &mut self,
@@ -3439,10 +3461,7 @@ impl MediaReceiver {
         flags: u8,
         body: &[u8],
     ) -> Result<Vec<DecodeJob>, Error> {
-        self.tracker.on_packet(now, send_time, seq, body.len());
-        if self.reports {
-            self.arrivals.on_packet(now, seq);
-        }
+        self.record_arrival(now, send_time, seq, body.len());
         // 探测用的填充包：记到达时间；开头 4 字节是组号，按组测包串速率（见 Caps::PROBE_TRAIN），
         // 第 9–12 字节是这一组一共几个包（老版本发的是 0：不知道）
         if flags & FLAG_PADDING != 0 {

@@ -32,17 +32,32 @@ fn bounds(old: &Screen, new: &Screen, (x, y, w, h): Rect) -> Option<Rect> {
 }
 
 pub(super) fn encode(old: &Screen, new: &Screen) -> Option<Vec<u8>> {
-    encode_with_budget(old, new, None)
+    encode_with_budget(old, new, None, false)
 }
 
 /// Encode additional exact source pixels only in the original strip budget.
 /// The sender's old screen can be sharper than the receiver's H.264 anchor.
 /// Pixel equality at the sender alone therefore cannot guarantee a clean gap.
 pub(super) fn encode_exposed(old: &Screen, new: &Screen, max_len: usize) -> Option<Vec<u8>> {
-    encode_with_budget(old, new, Some(max_len.min(usize::from(u16::MAX) - 1)))
+    encode_with_budget(
+        old,
+        new,
+        Some(max_len.min(usize::from(u16::MAX) - 1)),
+        false,
+    )
 }
 
-fn encode_with_budget(old: &Screen, new: &Screen, budget: Option<usize>) -> Option<Vec<u8>> {
+#[cfg(feature = "h264-plan-repair")]
+pub(super) fn encode_preview(old: &Screen, new: &Screen, room: usize) -> Option<Vec<u8>> {
+    encode_with_budget(old, new, Some(room), true)
+}
+
+fn encode_with_budget(
+    old: &Screen,
+    new: &Screen,
+    budget: Option<usize>,
+    preview: bool,
+) -> Option<Vec<u8>> {
     let Visible { motion: m, exclude } = Visible::detect(old, new)?;
     if m.dx != 0 || m.dy == 0 {
         return None;
@@ -52,10 +67,8 @@ fn encode_with_budget(old: &Screen, new: &Screen, budget: Option<usize>) -> Opti
     let ty = m.y + if m.dy > 0 { d } else { 0 };
     let h = m.height.checked_sub(d)?;
     let mut out = Vec::new();
-    let (l, t, r, b) = exclude.map_or((0, 0, 0, 0), |a| (a.left, a.top, a.right, a.bottom));
-    for v in [m.x, sy, ty, m.width, h, l, t, r, b] {
-        out.extend(v.to_le_bytes())
-    }
+    let (l, mut t, r, b) = exclude.map_or((0, 0, 0, 0), |a| (a.left, a.top, a.right, a.bottom));
+    const HEADER: usize = 9 * 2 + 1;
     let y = if m.dy < 0 { ty + h } else { m.y };
     // Visible::detect verifies every overlapping pixel outside the exclusion.
     // Both remaining regions are initially left in place. Encode their
@@ -67,7 +80,7 @@ fn encode_with_budget(old: &Screen, new: &Screen, budget: Option<usize>) -> Opti
     let mut strip = correction(new, tight)?;
     let mut cover = correction(new, hidden)?;
     if let Some(cap) = budget {
-        let space = cap.checked_sub(out.len() + 1)?;
+        let space = cap.checked_sub(HEADER)?;
         // Preserve all mandatory differences. A larger rectangle is always a
         // superset of the old correction, and fits together with the other one.
         expand(
@@ -86,9 +99,32 @@ fn encode_with_budget(old: &Screen, new: &Screen, budget: Option<usize>) -> Opti
                 &mut cover,
             );
         }
+        if let (Some((x, y, w, h)), Some((a, c, sw, sh))) = (occlusion, hidden) {
+            // Spend only preview headroom on a larger exact correction
+            // along the leading edge of the occluder. Extend the exclusion
+            // with it so the decoder never scrolls uncovered source pixels.
+            if preview && a == x && sw == w && c == y && h >= sh {
+                for extra in [256, 128, 64, 32, 16, 8] {
+                    let Some(top) = y.checked_sub(extra).filter(|v| *v >= ty) else {
+                        continue;
+                    };
+                    let rect = (x, top, w, sh + extra);
+                    if let Some(patch) =
+                        correction(new, Some(rect)).filter(|p| p.len() + strip.len() <= space)
+                    {
+                        t = top;
+                        cover = patch;
+                        break;
+                    }
+                }
+            }
+        }
         if strip.len() + cover.len() > space {
             return None;
         }
+    }
+    for v in [m.x, sy, ty, m.width, h, l, t, r, b] {
+        out.extend(v.to_le_bytes())
     }
     out.push(u8::from(!strip.is_empty()) + u8::from(!cover.is_empty()));
     out.extend(strip);
@@ -313,6 +349,26 @@ mod tests {
                     .all(|((got, before), source)| got == before || got == source));
             }
         }
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
+    #[test]
+    fn preview_requires_the_displayed_base_and_complete_corrections() {
+        use super::super::delta::draw_scroll;
+        let mut desk = crate::content::RealisticDesktop::new(1440, 900, 1).unwrap();
+        let old = desk.screen().clone();
+        for _ in 0..2 {
+            desk.step(crate::content::Action::Scrolling).unwrap();
+        }
+        let bytes = encode_preview(&old, desk.screen(), 1100).unwrap();
+        assert!(bytes.len() <= 1100);
+        let mut body = 9u32.to_le_bytes().to_vec();
+        body.extend(bytes);
+        assert!(draw_scroll(8, &old, &body).is_none());
+        assert_eq!(draw_scroll(9, &old, &body).unwrap().diff(desk.screen()), 0);
+        body.pop();
+        assert!(draw_scroll(9, &old, &body).is_none());
+        assert!(encode_preview(&old, desk.screen(), 1).is_none());
     }
 
     #[test]
