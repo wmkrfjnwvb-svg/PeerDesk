@@ -2,6 +2,8 @@
 
 ## 当前分支交接 · 2026-12-24　统一网络调度 P0
 
+第 10 轮从 `cfa3db6` 继续，先看[跨洋基线与逐事件证据](research/network-planner-p0/ocean.md)。本节点已复核 A3 的 4,035 次冻结，跨洋占 2,474 次。仍以第 9 轮为对照，尚未完成新候选验收。
+
 第 9 轮从 `perf/unified-network-planner@9579674` 接手。先看[完整输入清单与复现、回归定位](research/network-planner-p0/full.md)和[回环 219 ms 峰值复查](research/network-planner-p0/worker.md)。调度候选 `ecc4bd4` 仅在自有 H.264 仿真通过显式开关启用，产品和 WebRTC 默认路径未启用。RTT 约 40 ms 的双机目标仍是 P50 ≤ 65 ms、逐轮 P95 ≤ 75 ms，画质不降、卡顿不增。
 
 - [全量核验](research/network-planner-p0/evidence/t9-suite.csv)含 5,527 条、去重 5,517 个世界，冻结 4,464 → 4,419，主表 0 场退步。59 条输出改变。16 个 RFC 及附加多流用例使用同一个种子，指标不变。默认集成有 4 项未通过，均在接手版本复现，15 条指纹一致。未跑通 release 221 条指纹验收。
