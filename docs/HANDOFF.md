@@ -2,6 +2,14 @@
 
 ## 当前分支交接 · 2026-12-24　统一网络调度 P0
 
+第 8 轮从 `perf/unified-network-planner@ecc75d2` 接手。先读[回调峰值、编解码长尾与复查步骤](research/network-planner-p0/tail.md)和[每场结果](research/network-planner-p0/evidence/t8-runs.csv)。RTT 约 40 ms 的双机目标为 P50 ≤ 65 ms、P95 ≤ 90 ms，再冲 P95 ≤ 75 ms。真机基线仍为 84.875 / 123.889 ms。
+
+- 第 7 轮峰值差 12.083 ms 来自不同操作。取图点前差 8.313 ms，之后差 3.770 ms。与同轮同编号比，开启前台的 #42 在取图点之后多等 67.617 ms，与进程外 77.69 ms 采样空档大致重叠。原日志无法再细分。新日志发现编码完成后、QUIC 传输中和解码时均会出现长尾，单独开 `input-trace` 可按帧号和视频序号复查。
+- 固定前台开启、关闭追踪，交替各 288 次回调，整帧 RGB 借用使测试程序少一次整屏复制。操作 P50 / P95 实测 57.844 / 76.170 → 57.485 / 72.943 ms，但峰值 181.447 → 219.365 ms，超过 100 ms 的从 1 次到 4 次。逐次首图画质一致，W18 逐帧相同、零冻结。**局部通过，未通过卡顿和真机验收。** `peerdesk-media/borrow-rgb` 默认关闭，前台试验仍默认关闭。
+- 先查 `/workspace/p2/notes.md` 和[同场分段](research/network-planner-p0/evidence/t8-stages.csv)。重点复查关闭追踪时第 3 轮 #16 的 186.689 ms 取图点后等待，以及[内部计时](research/network-planner-p0/evidence/t8-codec.csv) final-1 的 #18 编码和 #68 解码。下一步在有稳定 CPU 的机器上对照同一场，保留异常和逐段数据，再在同一对 Mac / Windows 记录 DXGI、编解码、接收、交付与实显。不能按给定 RTT 抵扣等待，不要用离散慢放替代实时时钟。
+
+## 第 7 轮 · 输入驱动采集与前台调度
+
 在 `perf/unified-network-planner` 上从 `192db2c` 继续了第 7 轮。先读[输入驱动采集与前台调度](research/network-planner-p0/input.md)。当前目标为 RTT 40 ms 左右的真机操作到交付 P50 ≤ 65 ms、P95 ≤ 90 ms，再冲 P95 ≤ 75 ms。双机基线仍为 84.875 / 123.889 ms，不能用仿真数据替换。
 
 - 仅被控端设 `PEERDESK_FOREGROUND=1` 试验。Windows 输入后短时缩短 DXGI 询问间隔，未见回调的序号来源有四次取图复查，纯静态补清最多让出 16 ms。不开时保留旧调度，未开启滚动预览。会话计数见 `input_polls`、`input_hits` 和 `refine_holds`。
