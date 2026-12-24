@@ -153,8 +153,8 @@ struct DevicesScreen: View {
                     }
                 }.frame(maxWidth: .infinity).padding(.vertical, 8).card()
             } else {
-                let column = GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 440 : 306), spacing: 14)
-                LazyVGrid(columns: [column], alignment: .leading, spacing: 12) {
+                let column = GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 580 : 350), spacing: 28)
+                LazyVGrid(columns: [column], alignment: .leading, spacing: 4) {
                     ForEach(entries) { entry in
                         deviceCard(entry, owner: owner)
                     }
@@ -214,7 +214,6 @@ struct DevicesScreen: View {
                 }.accessibilityLabel("More actions")
                     .accessibilityIdentifier("device.more")
             }
-            Divider()
             ConnectionActions(primary: .desktop, home: false) { select(entry.code, $0) }
         }.card()
     }

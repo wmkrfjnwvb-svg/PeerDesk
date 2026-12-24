@@ -764,3 +764,18 @@ fn middle_button_moves_outside_and_events_for_others() {
     h.frame(vec![Event::PointerMoved(pos2(-50.0, -50.0))], none, false);
     assert!(h.rec.take().is_empty());
 }
+
+#[test]
+fn point_size_change_remeasures_the_grid_and_invalidates_rows_once() {
+    let mut h = Harness::new();
+    h.output(b"PeerDesk");
+    let before = h.cache.key.unwrap().metrics;
+    h.cache.points = Some(19.);
+    h.frame(vec![], Modifiers::NONE, false);
+    let after = h.cache.key.unwrap().metrics;
+    assert!(after.cell_w > before.cell_w);
+    assert!(after.cell_h > before.cell_h);
+    assert!(h.cache.rebuilt > 0);
+    h.frame(vec![], Modifiers::NONE, false);
+    assert_eq!(h.cache.rebuilt, 0);
+}

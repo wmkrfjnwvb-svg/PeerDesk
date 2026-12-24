@@ -116,6 +116,8 @@ pub struct TerminalWindow {
     picker: Option<Picker>,
     watch: HashMap<String, RemoteWatch>,
     focus_terminal: bool,
+    /// 只控制字符画布。None 跟随桌面主题，标题和工具始终使用界面主题。
+    canvas_dark: Option<bool>,
     /// 系统里没找到中日韩字体（终端里的生僻字会是方框）。
     no_cjk_font: bool,
     note: Option<(String, Instant)>,
@@ -217,6 +219,7 @@ impl TerminalWindow {
             picker: None,
             watch: HashMap::new(),
             focus_terminal: false,
+            canvas_dark: Some(true),
             no_cjk_font,
             note: None,
             preview_list: None,
@@ -525,7 +528,9 @@ impl TerminalWindow {
             return;
         }
         let now = Instant::now();
-        let dark = ctx.style().visuals.dark_mode;
+        let dark = self
+            .canvas_dark
+            .unwrap_or_else(|| ctx.style().visuals.dark_mode);
         self.step_picker(remotes, dark);
         self.step_tabs(remotes, now, dark);
         let busy = self.picker.is_some()
@@ -594,7 +599,9 @@ impl TerminalWindow {
     fn ui(&mut self, ctx: &egui::Context, now: Instant) {
         let p = Palette::of(ctx);
         let s = self.s;
-        let dark = ctx.style().visuals.dark_mode;
+        let dark = self
+            .canvas_dark
+            .unwrap_or_else(|| ctx.style().visuals.dark_mode);
         if self.picker.is_none() {
             self.shortcuts(ctx, dark);
         }
@@ -604,8 +611,8 @@ impl TerminalWindow {
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(p.bg)
-                        .inner_margin(egui::Margin::symmetric(8, 8)),
+                        .fill(p.surface)
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
                 )
                 .show(ctx, |ui| self.tab_bar(ui, &p, dark));
         }
@@ -634,11 +641,13 @@ impl TerminalWindow {
             });
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(if self.picker.is_some() {
-                p.bg
-            } else {
-                Scheme::for_dark(dark).bg
-            }))
+            .frame(
+                egui::Frame::new().fill(if self.picker.is_some() || self.tabs.is_empty() {
+                    p.surface
+                } else {
+                    Scheme::for_dark(dark).bg
+                }),
+            )
             .show(ctx, |ui| {
                 if self.picker.is_some() {
                     egui::ScrollArea::vertical()
@@ -691,11 +700,40 @@ impl TerminalWindow {
         }
     }
 
+    fn font_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let points = tab.cache.points.unwrap_or(render::FONT_SIZE);
+        let mut keys = [("A−", -1.), ("A+", 1.)];
+        if ui.layout().main_dir() == egui::Direction::RightToLeft {
+            keys.reverse();
+        }
+        for (label, step) in keys {
+            let next = points + step;
+            let response = ui.add_enabled(
+                (10.0..=26.0).contains(&next),
+                egui::Button::new(label)
+                    .frame_when_inactive(false)
+                    .min_size(egui::vec2(36., size::CONTROL_SMALL)),
+            );
+            if response
+                .on_hover_text(format!("{points} pt → {next} pt"))
+                .clicked()
+            {
+                tab.cache.points = Some(next);
+                self.focus_terminal = true;
+            }
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
         let s = self.s;
         ui.horizontal_centered(|ui| {
-            // Only the tab strip scrolls. Reserve both controls even when titles are long.
-            let reserved = (ControlSize::Small.height() + ui.spacing().item_spacing.x) * 2.;
+            // Session controls stay fixed when the tab titles scroll.
+            let show_size = ui.available_width() >= 440.;
+            let reserved = (ControlSize::Small.height() + ui.spacing().item_spacing.x) * 2.
+                + if show_size { 110. } else { 0. };
             let available = (ui.available_width() - reserved).max(0.);
             ui.spacing_mut().scroll = egui::style::ScrollStyle {
                 floating_allocated_width: 0.,
@@ -724,9 +762,43 @@ impl TerminalWindow {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let more = icon_button(ui, p, icon::DOTS_THREE, s.term_more, ControlSize::Small);
+                if show_size {
+                    self.font_controls(ui);
+                }
                 egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(196.);
+                    if !show_size {
+                        ui.horizontal(|ui| self.font_controls(ui));
+                        ui.separator();
+                    }
                     ui.spacing_mut().interact_size.y = size::CONTROL_SMALL;
+                    ui.horizontal(|ui| {
+                        for (choice, glyph, hint) in [
+                            (None, icon::CIRCLE_HALF, s.appearance_system),
+                            (Some(false), icon::SUN, s.appearance_light),
+                            (Some(true), icon::MOON, s.appearance_dark),
+                        ] {
+                            let response = ui.add(
+                                egui::Button::new(RichText::new(glyph).size(font::ICON))
+                                    .selected(self.canvas_dark == choice)
+                                    .min_size(egui::Vec2::splat(size::CONTROL_SMALL)),
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    self.canvas_dark == choice,
+                                    hint,
+                                )
+                            });
+                            if response.on_hover_text(hint).clicked() {
+                                self.canvas_dark = choice;
+                                self.focus_terminal = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
                     if let Some(device) = self.current_device() {
                         if ui.button(s.term_reattach_menu).clicked() {
                             self.open_for(&device);
@@ -817,11 +889,11 @@ impl TerminalWindow {
             });
             let active = super::theme::transition(ui, tab.id.with("active-tab"), i == self.active);
             let hover = super::theme::transition(ui, tab.id.with("pointed-tab"), tab.hovered());
-            let background = super::theme::lerp(p.bg, p.hover, hover);
+            let background = super::theme::lerp(p.surface, p.hover, hover);
             ui.painter().rect_filled(
                 rect,
                 radius::CONTROL,
-                super::theme::lerp(background, p.surface, active),
+                super::theme::lerp(background, p.accent.soft, active),
             );
             if active > 0. {
                 let underline = egui::Rect::from_center_size(
@@ -931,15 +1003,10 @@ impl TerminalWindow {
                 matches!(picker.listing, Listing::Waiting)
                     && super::launch::banner(phase, &device, s).is_some()
             });
-            let panel = if banner_phase.is_some() {
-                egui::Frame::new()
-            } else {
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0_f32, p.line))
-                    .corner_radius(radius::PANEL)
-                    .inner_margin(egui::Margin::symmetric(20, if short { 12 } else { 16 }))
-            };
+            let panel = egui::Frame::new().inner_margin(egui::Margin::symmetric(
+                if short { 8 } else { 20 },
+                if short { 10 } else { 16 },
+            ));
             panel.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1099,6 +1166,9 @@ impl TerminalWindow {
         let Some(entry) = self.tabs.get_mut(self.active) else {
             return;
         };
+        entry.view.set_scheme(*Scheme::for_dark(
+            self.canvas_dark.unwrap_or_else(|| ui.visuals().dark_mode),
+        ));
         let mut action = None;
         let mut copy_note = None;
         if let Some(t) = state_text(entry.view.tab().phase(), s) {
@@ -1335,6 +1405,37 @@ mod ui_tests {
         bar.window.active = 1;
         bar.click(1100., icon::X);
         assert_eq!(bar.window.tabs.len(), 2);
+        assert_eq!(bar.window.current_device().as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn terminal_color_can_follow_the_app_or_use_a_local_override() {
+        let mut bar = Strip::new();
+        bar.window.add_tab("A", Tab::open(), false);
+        bar.frame(480., vec![]);
+        assert!(bar.window.tabs[0].view.scheme().dark);
+        bar.click(480., icon::DOTS_THREE);
+        bar.click(480., icon::SUN);
+        bar.frame(480., vec![]);
+        assert!(!bar.window.tabs[0].view.scheme().dark);
+        bar.click(480., icon::DOTS_THREE);
+        bar.click(480., icon::CIRCLE_HALF);
+        assert_eq!(bar.window.canvas_dark, None);
+    }
+
+    #[test]
+    fn terminal_font_changes_are_scoped_to_the_current_tab() {
+        let mut bar = Strip::new();
+        bar.window.add_tab("A", Tab::open(), false);
+        bar.window.add_tab("B", Tab::open(), false);
+        bar.click(800., "A+");
+        assert_eq!(
+            bar.window.tabs[1].cache.points,
+            Some(render::FONT_SIZE + 1.)
+        );
+        assert_eq!(bar.window.tabs[0].cache.points, None);
+        bar.click(800., "A−");
+        assert_eq!(bar.window.tabs[1].cache.points, Some(render::FONT_SIZE));
         assert_eq!(bar.window.current_device().as_deref(), Some("B"));
     }
 

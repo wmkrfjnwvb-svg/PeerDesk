@@ -25,7 +25,7 @@ internal fun RecentDevicesView(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.recent_devices), Modifier.weight(1f),
-                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (devices.size > 3) {
                 TextButton(onClick = { expanded = !expanded }) {
                     Text(stringResource(if (expanded) R.string.recent_collapse else R.string.recent_all))

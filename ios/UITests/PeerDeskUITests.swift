@@ -1,13 +1,15 @@
 import XCTest
+import UIKit
 
 /// Exercise the actual app, controls, menus and presentations. Only the credential
 /// store, account and remote peer are replaced, exclusively on a Debug simulator.
 final class PeerDeskUITests: XCTestCase {
     @MainActor
-    private func launch(chinese: Bool = false, largeText: Bool = false) throws -> XCUIApplication {
+    private func launch(chinese: Bool = false, largeText: Bool = false, connected: Bool = false) throws -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["PEERDESK_OFFLINE_UI"] = "1"
+        if connected { app.launchEnvironment["PEERDESK_PREVIEW_CONNECTED"] = "1" }
         app.launchArguments = ["-AppleLanguages", chinese ? "(zh-Hans)" : "(en)",
                                "-AppleLocale", chinese ? "zh_CN" : "en_US"]
         if largeText {
@@ -170,5 +172,55 @@ final class PeerDeskUITests: XCTestCase {
         tap(app.tabBars.buttons["设备"])
         XCTAssertTrue(app.buttons["device.more"].firstMatch.waitForExistence(timeout: 4))
         capture(app, "设备大字深色")
+    }
+
+    @MainActor
+    func testAssistantAcrossRotations() throws {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = try launch(connected: true)
+        tap(app.buttons["connect"])
+        let collapse = app.buttons["assistant.hide"]
+        XCTAssertTrue(collapse.waitForExistence(timeout: 5))
+        capture(app, "Assistant portrait")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(collapse.isHittable)
+        capture(app, "Assistant landscape")
+        tap(app.buttons["assistant.rotate"])
+        capture(app, "Assistant alternate axis")
+        tap(collapse)
+        let reveal = app.buttons["assistant.show"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 4))
+        XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
+        tap(reveal)
+        XCTAssertTrue(collapse.waitForExistence(timeout: 4))
+    }
+
+    @MainActor
+    func testToolLayoutsAcrossRotations() throws {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = try launch()
+        choose("Terminal", in: app)
+        tap(app.buttons["Larger text"])
+        let command = app.textFields["terminal.input"]
+        tap(command)
+        command.typeText("echo mobile")
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            XCTAssertEqual(command.value as? String, "echo mobile")
+            XCTAssertTrue(app.buttons["terminal.send"].isHittable)
+            capture(app, "Terminal draft - \(orientation.rawValue)")
+        }
+        tap(app.buttons["Disconnect"])
+        choose("Files", in: app)
+        tap(app.buttons["files.place"].firstMatch)
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            XCTAssertTrue(app.staticTexts["/fixture"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["files.download"].firstMatch.exists)
+            capture(app, "Remote folder - \(orientation.rawValue)")
+        }
     }
 }

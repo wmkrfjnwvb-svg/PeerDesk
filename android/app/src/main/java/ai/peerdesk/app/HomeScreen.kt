@@ -109,7 +109,7 @@ private fun PageNavigation(page: Page, rail: Boolean, select: (Page) -> Unit) {
     val colors = MaterialTheme.colorScheme
     @Composable fun item(destination: Page, modifier: Modifier) {
         val active = destination == page
-        val ink = feedbackColor(if (active) colors.onPrimaryContainer else colors.onSurfaceVariant)
+        val ink = feedbackColor(if (active) colors.primary else colors.onSurfaceVariant)
         val icon = when (destination) {
             Page.Connect -> R.drawable.ic_desktop
             Page.Devices -> R.drawable.ic_devices_outline
@@ -121,7 +121,7 @@ private fun PageNavigation(page: Page, rail: Boolean, select: (Page) -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Surface(shape = RoundedCornerShape(10.dp),
                 color = feedbackColor(if (active) colors.primaryContainer else colors.surface)) {
-                Box(Modifier.size(52.dp, 30.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(44.dp, 30.dp), contentAlignment = Alignment.Center) {
                     Icon(painterResource(icon), null, Modifier.size(22.dp), tint = ink)
                 }
             }
@@ -157,7 +157,7 @@ internal fun AccountCard(model: AccountModel) {
     val current = model.owner
     val approval = model.pending
     val methods = model.methods
-    Surface(shape = RoundedCornerShape(16.dp)) {
+    Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.primaryContainer) {
@@ -300,7 +300,7 @@ private fun Devices(
                 favorites -> R.string.device_no_favorites to R.string.device_star_note
                 else -> R.string.device_empty_title to R.string.device_empty_note
             }
-            Surface(shape = RoundedCornerShape(16.dp)) {
+            Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 36.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     DeviceBadge(PeerOs.Unknown)
@@ -313,7 +313,7 @@ private fun Devices(
         items(filtered, key = { it.code }) { device ->
             val known = ui.recent.firstOrNull { it.matches(ui.server, device.code) }
             val os = known?.os ?: PeerOs.Unknown
-            Surface(shape = RoundedCornerShape(16.dp)) {
+            Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClickLabel = stringResource(R.string.recent_select)) {
@@ -384,7 +384,7 @@ private fun DeviceEditor(
                 fontWeight = FontWeight.SemiBold)
             TextButton(dismiss) { Text(stringResource(R.string.session_cancel)) }
         }
-        Surface(shape = RoundedCornerShape(16.dp)) {
+        Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 OutlinedTextField(code, {
                     val digits = it.filterNot { c -> c.isWhitespace() || c == '-' }

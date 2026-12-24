@@ -12,18 +12,18 @@ extension Color {
         })
     }
 
-    static let peerBackground = peer(light: 0xF4F5F7, dark: 0x111318)
+    static let peerBackground = peer(light: 0xFFFFFF, dark: 0x111318)
     static let peerSurface = peer(light: 0xFFFFFF, dark: 0x1A1D23)
-    static let peerInset = peer(light: 0xF7F8FA, dark: 0x20242B)
-    static let peerMuted = peer(light: 0x5A6270, dark: 0xA9B0BB)
-    static let peerAction = peer(light: 0x1257C7, dark: 0x8CC0FF)
+    static let peerInset = peer(light: 0xF6F8FA, dark: 0x20242B)
+    static let peerMuted = peer(light: 0x536279, dark: 0xA9B0BB)
+    static let peerAction = peer(light: 0x195BC7, dark: 0x8CC0FF)
     static let peerSoft = peer(light: 0xE8F1FF, dark: 0x13294A)
-    static let peerBlue = peer(light: 0x1667E8, dark: 0x4D9BFF)
+    static let peerBlue = peer(light: 0x195BC7, dark: 0x4D9BFF)
     static let peerOnBlue = peer(light: 0xFFFFFF, dark: 0x111318)
     static let peerSuccess = peer(light: 0x047857, dark: 0x34D399)
     static let peerWarning = peer(light: 0x854D0E, dark: 0xFACC6B)
-    static let terminalBackground = peer(light: 0xFFFFFF, dark: 0x0E1014)
-    static let terminalInk = peer(light: 0x1F2328, dark: 0xD8DEE9)
+    static let terminalBackground = peer(light: 0x142031, dark: 0x101A28)
+    static let terminalInk = peer(light: 0xE6EDF7, dark: 0xE6EDF7)
 }
 
 struct PeerActionStyle: ButtonStyle {

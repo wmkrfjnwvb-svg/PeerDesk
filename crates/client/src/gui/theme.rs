@@ -275,20 +275,20 @@ impl Palette {
     /// 浅色（设计稿）。
     pub const LIGHT: Self = Self {
         dark: false,
-        bg: Color32::from_rgb(0xF3, 0xF6, 0xFA),
+        bg: Color32::from_rgb(0xF6, 0xF8, 0xFA),
         surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ink: Color32::from_rgb(0x18, 0x26, 0x3A),
+        ink: Color32::from_rgb(0x18, 0x23, 0x35),
         on_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        muted: Color32::from_rgb(0x52, 0x65, 0x7D),
+        muted: Color32::from_rgb(0x53, 0x62, 0x79),
         disabled: Color32::from_rgb(0x69, 0x7A, 0x8E),
-        line: Color32::from_rgb(0xDC, 0xE4, 0xEE),
+        line: Color32::from_rgb(0xDF, 0xE5, 0xEC),
         line_strong: Color32::from_rgb(0xAF, 0xBF, 0xD3),
         line_soft: Color32::from_rgb(0xEA, 0xF0, 0xF6),
         hover: Color32::from_rgb(0xE6, 0xEE, 0xF9),
-        row_hover: Color32::from_rgb(0xF0, 0xF5, 0xFB),
+        row_hover: Color32::from_rgb(0xF5, 0xF7, 0xFA),
         track: Color32::from_rgb(0xE4, 0xEB, 0xF3),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x18, 0x58, 0xCE),
+            solid: Color32::from_rgb(0x19, 0x5B, 0xC7),
             soft: Color32::from_rgb(0xE5, 0xEF, 0xFF),
             text: Color32::from_rgb(0x15, 0x4F, 0xBF),
         },
@@ -312,7 +312,7 @@ impl Palette {
         idle: SignalColors {
             solid: Color32::from_rgb(0x78, 0x89, 0x9D),
             soft: Color32::from_rgb(0xEA, 0xF0, 0xF6),
-            text: Color32::from_rgb(0x52, 0x65, 0x7D),
+            text: Color32::from_rgb(0x53, 0x62, 0x79),
         },
         danger_fill: Color32::from_rgb(0xB6, 0x2C, 0x43),
         // 设计稿：rgba(21, 24, 29, 0.14)，这里是预乘后的值
@@ -490,7 +490,7 @@ pub fn visuals(p: &Palette) -> Visuals {
     };
     v.window_shadow = shadow;
     v.popup_shadow = shadow;
-    v.extreme_bg_color = p.row_hover;
+    v.extreme_bg_color = p.surface;
     v.faint_bg_color = p.row_hover;
     v.hyperlink_color = p.link();
     v.warn_fg_color = p.relay.text;

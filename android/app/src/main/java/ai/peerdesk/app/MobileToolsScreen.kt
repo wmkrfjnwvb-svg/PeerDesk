@@ -102,8 +102,9 @@ internal fun MobileToolsScreen(
         val compact = maxHeight < 430.dp
         val short = maxHeight < 220.dp
         val width = maxWidth
+        var typeSize by remember { mutableIntStateOf(14) }
         Column(Modifier.fillMaxSize()) {
-            if (!short) ToolHeader(model, terminal, code, compact, ::close)
+            if (!short) ToolHeader(model, terminal, code, compact, ::close, typeSize) { typeSize = it }
             if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             model.notice?.let {
                 Surface(color = if (it.error) colors.errorContainer else colors.primaryContainer,
@@ -124,9 +125,10 @@ internal fun MobileToolsScreen(
                 val keyWidth = if (short || (compact && width >= 480.dp)) {
                     (width - 300.dp - if (short) 48.dp else 0.dp).coerceAtLeast(76.dp)
                 } else null
-                TerminalPanel(model, compact, inlineClose, keyWidth)
+                TerminalPanel(model, compact, inlineClose, keyWidth, typeSize)
             } else {
-                FilePanel(model, compact, inlineClose, showUploadLabel = width >= 460.dp * LocalDensity.current.fontScale)
+                FilePanel(model, compact, inlineClose, showUploadLabel = width >= 460.dp * LocalDensity.current.fontScale,
+                    paired = width >= 760.dp && !compact && LocalDensity.current.fontScale <= 1.4f)
             }
         }
     }
@@ -140,7 +142,7 @@ private fun CloseTool(close: () -> Unit) {
 }
 
 @Composable
-private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, compact: Boolean, close: () -> Unit) {
+private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, compact: Boolean, close: () -> Unit, typeSize: Int, resize: (Int) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val label = stringResource(when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait })
     val color = when {
@@ -167,12 +169,22 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, 
             }
         }
         if (!large) ConnectionLabel(label, color)
+        if (terminal) {
+            for (delta in listOf(-1, 1)) {
+                val description = stringResource(if (delta < 0) R.string.mt_smaller else R.string.mt_larger)
+                TextButton(onClick = { resize(typeSize + delta) }, enabled = typeSize + delta in 11..22,
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = description },
+                    contentPadding = PaddingValues(0.dp)) {
+                    Text(if (delta < 0) "A−" else "A+", maxLines = 1, fontSize = 14.sp)
+                }
+            }
+        }
     }
     HorizontalDivider(color = colors.outlineVariant)
 }
 
 @Composable
-private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, showUploadLabel: Boolean) {
+private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, showUploadLabel: Boolean, paired: Boolean) {
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::upload)
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream"), model::save)
@@ -187,105 +199,135 @@ private fun ColumnScope.FilePanel(model: MobileToolModel, compact: Boolean, inli
     val path = model.path
     val leaf = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
     val upload = { picker.launch(arrayOf("*/*")) }
-    Row(Modifier.fillMaxWidth().background(colors.background).padding(horizontal = 8.dp, vertical = if (compact) 0.dp else 6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        if (inlineClose != null) CloseTool(inlineClose)
-        if (path.isNotEmpty()) IconButton(onClick = model::back, enabled = model.canGoBack, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Default.KeyboardArrowUp, stringResource(R.string.mt_up))
-        } else Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            val title = if (compact) path else leaf.ifEmpty { path }
-            Text(title.ifBlank { stringResource(R.string.mt_locations) }, maxLines = 1,
-                overflow = TextOverflow.MiddleEllipsis, fontWeight = FontWeight.SemiBold,
-                style = MaterialTheme.typography.titleMedium)
-            if (!compact && leaf.isNotEmpty() && path.trim('/', '\\') != leaf) {
-                Text(path, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-            }
-        }
-        IconButton(onClick = model::refresh, enabled = model.idle, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Default.Refresh, stringResource(R.string.mt_refresh))
-        }
-        if (compact && path.isNotEmpty() && model.transfer == null && staged == null) {
-            if (showUploadLabel) UploadButton(upload, model.idle, Modifier)
-            else FilledIconButton(upload, enabled = model.idle, shape = ControlShape, modifier = Modifier.size(48.dp)) {
-                Icon(painterResource(R.drawable.ic_tool_upload), stringResource(R.string.mt_upload))
-            }
-        }
-    }
     val size = { bytes: Long -> Formatter.formatShortFileSize(context, bytes) }
     val locale = LocalConfiguration.current.locales[0]
     val dates = remember(locale) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale) }
     val idle = model.idle
-    key(path) {
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 4.dp)) {
-            if (path.isBlank()) {
-                if (model.places.isEmpty() && idle && model.notice == null) item {
-                    FileEmpty(R.string.mt_no_locations, compact, retry = model::refresh)
-                }
-                items(model.places) { place ->
-                    FileRow(place.label, place.path, true, idle, compact) { model.select(place.path) }
-                }
-                if (model.places.isNotEmpty()) item {
-                    Text(stringResource(R.string.mt_location_hint), Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+    @Composable fun ColumnScope.folderList() {
+        Row(Modifier.fillMaxWidth().background(colors.background).padding(horizontal = 8.dp, vertical = if (compact) 0.dp else 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (inlineClose != null) CloseTool(inlineClose)
+            if (path.isNotEmpty()) IconButton(onClick = model::back, enabled = model.canGoBack, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Default.KeyboardArrowUp, stringResource(R.string.mt_up))
+            } else Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                val title = if (compact) path else leaf.ifEmpty { path }
+                Text(title.ifBlank { stringResource(R.string.mt_locations) }, maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis, fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleMedium)
+                if (!compact && leaf.isNotEmpty() && path.trim('/', '\\') != leaf) {
+                    Text(path, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                         style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 }
-            } else {
-                if (model.entries.isEmpty() && idle) item { FileEmpty(R.string.mt_empty, compact) }
-                items(model.entries) { entry ->
-                    val subtitle = remember(entry, dates) {
-                        buildList {
-                            if (!entry.folder) add(size(entry.size))
-                            if (entry.modified in 1..253402300799L) add(dates.format(Date(entry.modified * 1000)))
-                        }.joinToString("   ")
-                    }
-                    FileRow(entry.name, subtitle, entry.folder, idle, compact) { model.pick(entry) }
+            }
+            IconButton(onClick = model::refresh, enabled = model.idle, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Default.Refresh, stringResource(R.string.mt_refresh))
+            }
+            if (path.isNotEmpty() && model.transfer == null && staged == null) {
+                if (showUploadLabel || !compact && LocalDensity.current.fontScale <= 1.3f) UploadButton(upload, model.idle, Modifier.heightIn(min = 48.dp))
+                else FilledIconButton(upload, enabled = model.idle, shape = ControlShape, modifier = Modifier.size(48.dp)) {
+                    Icon(painterResource(R.drawable.ic_tool_upload), stringResource(R.string.mt_upload))
                 }
-                if (model.truncated) item { Text(stringResource(R.string.mt_truncated), Modifier.padding(16.dp)) }
+            }
+        }
+        key(path) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 4.dp)) {
+                if (path.isBlank()) {
+                    if (model.places.isEmpty() && idle && model.notice == null) item {
+                        FileEmpty(R.string.mt_no_locations, compact, retry = model::refresh)
+                    }
+                    items(model.places) { place ->
+                        FileRow(place.label, place.path, true, idle, compact) { model.select(place.path) }
+                    }
+                    if (model.places.isNotEmpty()) item {
+                        Text(stringResource(R.string.mt_location_hint), Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                    }
+                } else {
+                    if (model.entries.isEmpty() && idle) item { FileEmpty(R.string.mt_empty, compact) }
+                    items(model.entries) { entry ->
+                        val subtitle = remember(entry, dates) {
+                            buildList {
+                                if (!entry.folder) add(size(entry.size))
+                                if (entry.modified in 1..253402300799L) add(dates.format(Date(entry.modified * 1000)))
+                            }.joinToString("   ")
+                        }
+                        FileRow(entry.name, subtitle, entry.folder, idle, compact) { model.pick(entry) }
+                    }
+                    if (model.truncated) item { Text(stringResource(R.string.mt_truncated), Modifier.padding(16.dp)) }
+                }
             }
         }
     }
-    if ((!compact && path.isNotEmpty()) || model.transfer != null || staged != null) {
-        HorizontalDivider(color = colors.outlineVariant)
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 2.dp else 12.dp)) {
-            val task = model.transfer
-            when {
-                task != null -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(task.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                            style = MaterialTheme.typography.titleSmall)
-                        TextButton(onClick = model::cancel,
-                            colors = ButtonDefaults.textButtonColors(contentColor = colors.error)) {
-                            Text(stringResource(R.string.mt_cancel))
+
+    @Composable fun transferStatus() {
+        if (model.transfer != null || staged != null) {
+            HorizontalDivider(color = colors.outlineVariant)
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 2.dp else 12.dp)) {
+                val task = model.transfer
+                when {
+                    task != null -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(task.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                                style = MaterialTheme.typography.titleSmall)
+                            TextButton(onClick = model::cancel,
+                                colors = ButtonDefaults.textButtonColors(contentColor = colors.error)) {
+                                Text(stringResource(R.string.mt_cancel))
+                            }
+                        }
+                        if (task.total > 0) {
+                            val fraction = (task.done.toDouble() / task.total).coerceIn(0.0, 1.0)
+                            LinearProgressIndicator(progress = { fraction.toFloat() },
+                                modifier = Modifier.fillMaxWidth().height(6.dp), trackColor = colors.surfaceVariant,
+                                gapSize = 0.dp, drawStopIndicator = {})
+                            val percent = remember(locale) {
+                                java.text.NumberFormat.getPercentInstance(locale).apply { roundingMode = java.math.RoundingMode.DOWN }
+                            }
+                            Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("${size(task.done)} / ${size(task.total)}", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                                Text(percent.format(fraction),
+                                    style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    staged != null -> {
+                        Text(staged.name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleSmall)
+                        FlowRow(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = model::discard) { Text(stringResource(R.string.mt_discard)) }
+                            Button(onClick = { export.launch(staged.name) }, shape = ControlShape, colors = actionColors()) {
+                                Text(stringResource(R.string.mt_save))
+                            }
                         }
                     }
-                    if (task.total > 0) {
-                        val fraction = (task.done.toDouble() / task.total).coerceIn(0.0, 1.0)
-                        LinearProgressIndicator(progress = { fraction.toFloat() },
-                            modifier = Modifier.fillMaxWidth().height(6.dp), trackColor = colors.surfaceVariant,
-                            gapSize = 0.dp, drawStopIndicator = {})
-                        val percent = remember(locale) {
-                            java.text.NumberFormat.getPercentInstance(locale).apply { roundingMode = java.math.RoundingMode.DOWN }
-                        }
-                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("${size(task.done)} / ${size(task.total)}", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                            Text(percent.format(fraction),
-                                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                        }
-                    } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else -> Unit
                 }
-                staged != null -> {
-                    Text(staged.name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleSmall)
-                    FlowRow(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = model::discard) { Text(stringResource(R.string.mt_discard)) }
-                        Button(onClick = { export.launch(staged.name) }, shape = ControlShape, colors = actionColors()) {
-                            Text(stringResource(R.string.mt_save))
-                        }
-                    }
-                }
-                else -> UploadButton(upload, model.idle, Modifier.fillMaxWidth().heightIn(min = 50.dp))
             }
         }
+    }
+
+    // Android's document provider owns the local picker. Only the peer advertises folders.
+    if (paired && path.isNotBlank()) {
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            Column(Modifier.width(256.dp).fillMaxHeight().background(colors.surfaceContainerLow)
+                .verticalScroll(rememberScrollState())) {
+                Text(stringResource(R.string.mt_locations), Modifier.padding(20.dp).semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                transferStatus()
+                model.places.forEach { place ->
+                    val selected = path == place.path
+                    Surface(color = if (selected) colors.primaryContainer else Color.Transparent) {
+                        FileRow(place.label, place.path, true, idle, compact) { model.select(place.path) }
+                    }
+                }
+                Text(stringResource(R.string.mt_location_hint), Modifier.padding(20.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            }
+            VerticalDivider(color = colors.outlineVariant)
+            Column(Modifier.weight(1f).fillMaxHeight()) { folderList() }
+        }
+    } else {
+        folderList()
+        transferStatus()
     }
 }
 
@@ -340,7 +382,7 @@ private val terminalKeys = listOf("Ctrl+C" to "\u0003", "Tab" to "\t", "Esc" to 
 
 @Composable
 private fun ColumnScope.TerminalPanel(
-    model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, keyWidth: Dp?,
+    model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, keyWidth: Dp?, typeSize: Int,
 ) {
     var command by remember { mutableStateOf("") }
     var hidden by remember { mutableStateOf(false) }
@@ -348,12 +390,12 @@ private fun ColumnScope.TerminalPanel(
     fun submit() {
         if (model.send("input", command + "\r")) command = ""
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).background(Color(0xFF0D1726))
+    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).background(Color(0xFF142031))
         .padding(horizontal = if (compact) 8.dp else 16.dp, vertical = if (compact) 4.dp else 16.dp)) {
         val page = model.page
         val scale = LocalDensity.current.fontScale
-        val glyph = 8.45f * scale
-        val line = 20f * scale
+        val glyph = 8.45f * scale * typeSize / 14f
+        val line = (typeSize + 6) * scale
         val cols = (maxWidth.value / glyph).toInt().coerceIn(8, 256)
         val rows = (maxHeight.value / line).toInt().coerceIn(2, 128)
         LaunchedEffect(cols, rows, model.ready) {
@@ -377,7 +419,7 @@ private fun ColumnScope.TerminalPanel(
         }
         Box(Modifier.fillMaxSize().verticalScroll(scroll).horizontalScroll(rememberScrollState())) {
             SelectionContainer {
-                Text(page.text, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp,
+                Text(page.text, fontFamily = FontFamily.Monospace, fontSize = typeSize.sp, lineHeight = (typeSize + 6).sp,
                     color = Color(0xFFEDF3FC), softWrap = false, letterSpacing = 0.sp)
             }
             if (page.cursor && model.ready && page.col in 0 until cols && page.row in 0 until rows) {
@@ -411,7 +453,8 @@ private fun ColumnScope.TerminalPanel(
                         else -> model.send("input", key)
                     }
                 }, enabled = model.ready, contentPadding = PaddingValues(horizontal = 7.dp, vertical = 4.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceVariant, contentColor = colors.onSurface),
+                    border = thinBorder(),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.surface, contentColor = colors.onSurface),
                     shape = RoundedCornerShape(8.dp), modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
                     if (description != null) {
                         Text(label, Modifier.clearAndSetSemantics { contentDescription = description },

@@ -7,29 +7,10 @@ pub(super) fn host_fill(p: &Palette) -> Color32 {
     lerp(p.surface, p.accent.soft, 0.65)
 }
 
-/// 两栏只画一个边框。按当帧测量出的总高度绘制，错误提示出现或消失时没有一帧高差。
+/// 右侧只为本机凭据着色，跟随连接表单实际高度。
 pub(super) fn workspace(rect: Rect, split: f32, p: &Palette) -> Shape {
-    let mut left = rect;
-    left.set_width(split);
-    let corners = egui::CornerRadius {
-        ne: 0,
-        se: 0,
-        ..radius::PANEL.into()
-    };
-    Shape::Vec(vec![
-        Shape::rect_filled(rect, radius::PANEL, p.surface),
-        Shape::rect_filled(left, corners, host_fill(p)),
-        Shape::line_segment(
-            [left.right_top(), left.right_bottom()],
-            Stroke::new(size::LINE, p.line),
-        ),
-        Shape::rect_stroke(
-            rect,
-            radius::PANEL,
-            Stroke::new(size::LINE, p.line),
-            StrokeKind::Inside,
-        ),
-    ])
+    let host = Rect::from_min_max(rect.left_top() + vec2(split, 0.), rect.right_bottom());
+    Shape::rect_filled(host, radius::PANEL, host_fill(p))
 }
 
 /// 悬停只调整背景，不改动设备行高度、图标位置和右键菜单热区。
@@ -102,11 +83,8 @@ mod tests {
         for h in [320., 378., 320.] {
             let rect = Rect::from_min_size(egui::pos2(14., 25.), vec2(764., h));
             let shape = workspace(rect, 374., &Palette::LIGHT);
-            assert!(matches!(shape, Shape::Vec(shapes) if matches!(
-                shapes.as_slice(), [Shape::Rect(main), Shape::Rect(left), Shape::LineSegment { points, .. }, Shape::Rect(outline)]
-                if main.rect == rect && outline.rect == rect && left.rect.height() == h
-                    && left.rect.width() == 374. && *points == [left.rect.right_top(),left.rect.right_bottom()]
-            )));
+            assert!(matches!(shape, Shape::Rect(host)
+                if host.rect.height()==h && host.rect.width()==390. && host.rect.right_bottom()==rect.right_bottom()));
         }
     }
 

@@ -1812,21 +1812,26 @@ impl FilesWindow {
         }
 
         self.drop_why = None;
-        // 底色是灰的，两栏各是一张带边框的面（拿着键盘焦点的那栏边框是主色），栏与栏、栏与传输列表之间有空隙
+        // 两栏共用同一工作面，中央细线区分本机与远端。
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(pad(space::S8, space::S8)),
+                    .fill(p.surface)
+                    .inner_margin(pad(space::S4, space::S4)),
             )
             .show(ctx, |ui| {
+                let bounds = ui.available_rect_before_wrap();
+                ui.painter().vline(
+                    bounds.center().x,
+                    bounds.y_range(),
+                    egui::Stroke::new(size::LINE, p.line),
+                );
                 ui.columns(2, |cols| {
                     if let [left, right] = cols {
                         for (col, side) in [(left, Side::Local), (right, Side::Remote)] {
                             let height = col.available_height();
                             egui::Frame::new()
                                 .fill(p.surface)
-                                .corner_radius(radius::PANEL)
                                 .inner_margin(pad(space::S12, space::S12))
                                 .show(col, |ui| {
                                     ui.set_min_height(height - 2.0 * space::S12);
@@ -1971,6 +1976,31 @@ impl FilesWindow {
                 .clicked()
                 {
                     self.send_selection(side);
+                }
+                if connected && ui.available_width() > 136. && self.pane_ref(side).rename.is_none()
+                {
+                    let clear = !selected.is_empty();
+                    let caption = if clear {
+                        format!("{} {}  {}", self.s.fm_p_selected, selected.len(), icon::X)
+                    } else {
+                        self.s.sc_select_all.to_owned()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(caption)
+                                .frame_when_inactive(false)
+                                .min_size(egui::vec2(0., size::CONTROL_SMALL)),
+                        )
+                        .clicked()
+                    {
+                        if clear {
+                            self.pane(side).selection.clear();
+                        } else {
+                            let rows = self.pane_ref(side).rows();
+                            self.pane(side).selection.select_all(&rows);
+                        }
+                        self.focus = side;
+                    }
                 }
                 if self.pane_ref(side).loading {
                     ui.add(egui::Spinner::new());
@@ -2422,6 +2452,39 @@ impl FilesWindow {
                         egui::StrokeKind::Inside,
                     );
                 }
+                // 直接复用 Ctrl/Cmd 多选逻辑。窄栏仍留出足够宽的文件名区域。
+                let pick = egui::Rect::from_min_size(
+                    egui::pos2(x, rect.top()),
+                    egui::vec2(space::S24, ROW_H),
+                );
+                let checkable = width >= 380.;
+                if checkable {
+                    let mark =
+                        egui::Rect::from_center_size(pick.center(), egui::Vec2::splat(space::S16));
+                    if selected {
+                        ui.painter().rect_filled(mark, space::S4, p.accent.solid);
+                        ui.painter().text(
+                            mark.center(),
+                            Align2::CENTER_CENTER,
+                            icon::CHECK,
+                            egui::FontId::proportional(font::SMALL),
+                            p.on_accent,
+                        );
+                    } else {
+                        let line = if ui.rect_contains_pointer(pick) {
+                            p.link()
+                        } else {
+                            p.line_strong
+                        };
+                        ui.painter().rect_stroke(
+                            mark,
+                            space::S4,
+                            egui::Stroke::new(size::LINE, line),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    x += space::S24;
+                }
                 // 展开三角
                 let tri = egui::Rect::from_min_size(
                     egui::pos2(x - 2.0, rect.top()),
@@ -2578,18 +2641,21 @@ impl FilesWindow {
                 let on_tri = r
                     .interact_pointer_pos()
                     .is_some_and(|pos| item.entry.dir && tri.contains(pos));
+                let toggle_pick = checkable
+                    && r.interact_pointer_pos()
+                        .is_some_and(|pos| pick.contains(pos));
                 let mods = ui.input(|i| Mods {
-                    ctrl: i.modifiers.command,
+                    ctrl: toggle_pick || i.modifiers.command,
                     shift: i.modifiers.shift,
                 });
                 if r.clicked() {
-                    events.push(if on_tri {
+                    events.push(if on_tri && !toggle_pick {
                         RowEvent::Toggle(item.path.clone())
                     } else {
                         RowEvent::Click(item.path.clone(), mods)
                     });
                 }
-                if r.double_clicked() && !on_tri {
+                if r.double_clicked() && !on_tri && !toggle_pick {
                     events.push(RowEvent::Open(item.path.clone()));
                 }
                 if r.secondary_clicked() {

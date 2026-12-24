@@ -161,7 +161,7 @@ private fun AppearancePreview(mode: Appearance) {
 
 @Composable
 private fun PreferenceCard(title: Int, body: @Composable ColumnScope.() -> Unit) {
-    Surface(shape = RoundedCornerShape(16.dp)) {
+    Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             body()
@@ -207,7 +207,7 @@ private fun AboutApp(vm: PeerDeskViewModel) {
     fun open(url: String) {
         browserFailed = !vm.openPublicPage { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
     }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+    Surface(Modifier.fillMaxWidth(), shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(52.dp))

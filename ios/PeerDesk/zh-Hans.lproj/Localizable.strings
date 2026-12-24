@@ -173,3 +173,9 @@
 "Sign out on this device?" = "退出当前设备的账号？";
 "Checking sign-in options…" = "正在检查可用的登录方式…";
 "Keyboard shortcuts" = "键盘快捷键";
+"Switch tools and end this session?" = "结束当前会话并切换工具？";
+"Switch tools" = "切换工具";
+"Rotate toolbar" = "切换工具条方向";
+"Connection details" = "连接详情";
+"Smaller text" = "缩小字号";
+"Larger text" = "放大字号";

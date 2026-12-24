@@ -4,8 +4,10 @@ import UIKit
 
 struct ToolScreen: View {
     @ObservedObject var tool: ToolSession
+    let switchTool: (DeviceAction) -> Void
     let done: () -> Void
-    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var destination: DeviceAction?
+    @State private var textScale: CGFloat = 1
     @State private var confirm = false
 
     var body: some View {
@@ -27,31 +29,55 @@ struct ToolScreen: View {
                         if !tool.message.isEmpty { Text(verbatim: tool.message).font(.footnote) }
                     }.padding()
                 } else if tool.action == .terminal {
-                    TerminalScreen(tool: tool)
+                    TerminalScreen(tool: tool, textScale: textScale)
                 } else {
                     FileBrowser(tool: tool)
                 }
             }
             .navigationTitle(tool.action.title)
             .navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog("Switch tools and end this session?", isPresented: Binding(
+                get: { destination != nil }, set: { if !$0 { destination = nil } }
+            ), titleVisibility: .visible, presenting: destination) { action in
+                Button(action.title) { switchTool(action) }
+                Button("Cancel", role: .cancel) {}
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
                         if tool.transfer != nil { confirm = true }
                         else { done() }
                     } label: {
-                        if typeSize.isAccessibilitySize {
-                            Image(systemName: "xmark.circle")
-                                .accessibilityLabel(tool.ready ? Text("Disconnect") : Text("Close"))
-                        } else if tool.ready { Text("Disconnect") }
-                        else { Text("Close") }
+                        Image(systemName: "power").foregroundStyle(.red)
+                            .accessibilityLabel(tool.ready ? Text("Disconnect") : Text("Close"))
                     }
                     .confirmationDialog("Stop the transfer and disconnect?", isPresented: $confirm, titleVisibility: .visible) {
                         Button("Disconnect", role: .destructive, action: done)
                     }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Text(verbatim: tool.device).font(.footnote.monospacedDigit()).foregroundStyle(Color.peerMuted)
+                if tool.ready && !tool.ended {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Menu {
+                            Text(verbatim: tool.device)
+                            ForEach(DeviceAction.allCases.filter { $0 != tool.action }) { action in
+                                Button { destination = action } label: {
+                                    Label(action.title, systemImage: action.icon)
+                                }.disabled(tool.transfer != nil)
+                            }
+                        } label: {
+                            Image(systemName: "rectangle.on.rectangle")
+                        }.accessibilityLabel("Switch tools")
+                    }
+                    if tool.action == .terminal {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Button { textScale = max(0.8, textScale - 0.1) } label: {
+                                Image(systemName: "textformat.size.smaller")
+                            }.accessibilityLabel("Smaller text").disabled(textScale <= 0.8)
+                            Button { textScale = min(1.8, textScale + 0.1) } label: {
+                                Image(systemName: "textformat.size.larger")
+                            }.accessibilityLabel("Larger text").disabled(textScale >= 1.8)
+                        }
+                    }
                 }
             }
         }
@@ -77,6 +103,7 @@ private enum TransferChoice {
 
 private struct FileBrowser: View {
     @ObservedObject var tool: ToolSession
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var importing = false
     @State private var choice: TransferChoice?
     @State private var confirmCancel = false
@@ -96,9 +123,19 @@ private struct FileBrowser: View {
             } else if tool.folder == nil {
                 places
             } else {
-                listing
+                GeometryReader { proxy in
+                    HStack(spacing: 0) {
+                        if proxy.size.width >= 740 && !typeSize.isAccessibilitySize && !tool.places.isEmpty {
+                            places
+                                .frame(width: min(310, proxy.size.width * 0.32))
+                            Divider()
+                        }
+                        listing.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
             }
         }
+        .listStyle(.plain)
         .background(Color.peerBackground)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             switch result {
@@ -126,11 +163,15 @@ private struct FileBrowser: View {
 
     private var actions: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
+            HStack(spacing: 6) {
                 if tool.folder != nil {
                     Button(action: tool.back) {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }.accessibilityLabel("Back")
+                    if let path = tool.folder {
+                        Text(verbatim: path).lineLimit(1).truncationMode(.middle)
+                            .font(.footnote.monospaced()).foregroundStyle(Color.peerMuted).textSelection(.enabled)
+                    }
                 } else {
                     Text("Remote files").font(.headline)
                 }
@@ -144,13 +185,9 @@ private struct FileBrowser: View {
                     }.buttonStyle(PeerActionStyle())
                 }
             }
-            if let path = tool.folder {
-                Text(verbatim: path).lineLimit(2).truncationMode(.middle)
-                    .font(.footnote.monospaced()).foregroundStyle(Color.peerMuted).textSelection(.enabled)
-            }
         }
         .disabled(!tool.canBrowse)
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, 14).padding(.vertical, 4)
         .background(Color.peerSurface)
     }
 
@@ -159,7 +196,7 @@ private struct FileBrowser: View {
             ContentUnavailableView("No locations available", systemImage: "externaldrive.badge.questionmark")
         } else {
             List(tool.places) { place in
-                Button { tool.enter(place.path) } label: {
+                Button { tool.openPlace(place) } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "externaldrive").foregroundStyle(.tint)
                         VStack(alignment: .leading, spacing: 4) {
@@ -171,6 +208,7 @@ private struct FileBrowser: View {
                         Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
                     }.frame(minHeight: 50).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityIdentifier("files.place")
+                    .listRowBackground(tool.trail.first == place.path ? Color.peerSoft : Color.peerSurface)
             }.disabled(!tool.canBrowse)
         }
     }
@@ -275,11 +313,13 @@ private struct ExportFile: UIViewControllerRepresentable {
 
 private struct TerminalScreen: View {
     @ObservedObject var tool: ToolSession
+    let textScale: CGFloat
     @State private var draft = ""
     @State private var hidden = false
     @FocusState private var typing: Bool
     @Environment(\.verticalSizeClass) private var heightClass
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var baseSize: CGFloat = 14
+    private var size: CGFloat { baseSize * textScale }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -308,14 +348,15 @@ private struct TerminalScreen: View {
                 .accessibilityIdentifier("terminal.input")
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .font(.body.monospaced()).focused($typing).submitLabel(.send)
-                .frame(minHeight: 44)
+                .padding(.horizontal, 10).frame(minHeight: 44)
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
                 .onSubmit { submit() }
                 Button { submit() } label: {
                     Image(systemName: "arrow.turn.down.left").frame(width: 44, height: 44)
                         .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 12))
                 }.accessibilityLabel("Send").accessibilityIdentifier("terminal.send")
-            }.padding(.horizontal, 10).padding(.vertical, 8)
-        }.privacySensitive().onDisappear { draft = "" }
+            }.padding(.horizontal, 10).padding(.vertical, 4)
+        }.background(Color.peerSurface).privacySensitive().onDisappear { draft = "" }
     }
 
     private var display: some View {
@@ -331,7 +372,7 @@ private struct TerminalScreen: View {
                         .fixedSize().foregroundStyle(Color.terminalInk).textSelection(.enabled)
                     if let frame = tool.screen, frame.cursorVisible == true, let col = frame.cursorCol,
                        let row = frame.cursorRow, (0..<frame.cols).contains(col), (0..<frame.rows).contains(row) {
-                        Rectangle().fill(Color.peerBlue).frame(width: cell, height: 2)
+                        Rectangle().fill(Color.mint).frame(width: cell, height: 2)
                             .offset(x: cell * CGFloat(col), y: font.lineHeight * CGFloat(row + 1) - 2)
                             .allowsHitTesting(false)
                     }
@@ -339,7 +380,9 @@ private struct TerminalScreen: View {
                 .frame(minWidth: width, minHeight: height, alignment: .topLeading)
                 .padding(10)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color.terminalBackground)
+            .accessibilityIdentifier("terminal.viewport")
             .onChange(of: CGSize(width: width / cell, height: height / font.lineHeight),
                       initial: true) { _, cells in
                 tool.resize(columns: Int(cells.width), rows: Int(cells.height))
@@ -377,7 +420,8 @@ private struct TerminalScreen: View {
             Text(verbatim: label).font(.subheadline.monospaced().weight(.medium))
                 .frame(minWidth: 32, minHeight: 44)
                 .padding(.horizontal, 8)
-                .background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.peerMuted.opacity(0.24)))
         }.buttonStyle(.plain).accessibilityLabel(shortcutName(label))
     }
 

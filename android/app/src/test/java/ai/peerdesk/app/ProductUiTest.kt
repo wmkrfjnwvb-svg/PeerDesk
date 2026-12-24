@@ -225,4 +225,21 @@ class ProductUiTest {
         }
         app.saveUiShot("device-menu-tablet-zh")
     }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
+    fun homeLayoutPhonePortrait() = homeLayout("PhonePortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun homeLayoutPhoneLandscape() = homeLayout("PhoneLandscape")
+
+    @Test @Config(qualifiers = "zh-rCN-w820dp-h1180dp-port-hdpi")
+    fun homeLayoutPadPortrait() = homeLayout("PadPortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
+    fun homeLayoutPadLandscape() = homeLayout("PadLandscape")
+
+    private fun homeLayout(size: String) {
+        ready()
+        app.saveUiShot("home-$size")
+    }
 }

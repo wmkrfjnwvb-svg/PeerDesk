@@ -6,6 +6,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -22,6 +23,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -97,17 +105,19 @@ fun ConnectScreen(
     val context = LocalContext.current
     val passwordFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
-    Box(
+    BoxWithConstraints(
         modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
         contentAlignment = Alignment.TopCenter,
     ) {
+        val paired = host != null && maxWidth >= 718.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val low = paired && maxHeight < 460.dp && LocalDensity.current.fontScale <= 1.1f
         Column(
             Modifier
-                .widthIn(max = 640.dp)
+                .widthIn(max = if (paired) 1060.dp else 640.dp)
                 .fillMaxWidth()
                 .verticalScroll(scroll)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 16.dp, vertical = if (low) 2.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (low) 2.dp else 12.dp),
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -138,8 +148,15 @@ fun ConnectScreen(
                 )
             }
 
-            CredentialsCard(ui, vm, canConnect, passwordFocus, onAction)
-            host?.invoke()
+            if (paired) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                    Box(Modifier.weight(1.15f)) { CredentialsCard(ui, vm, canConnect, passwordFocus, onAction, low) }
+                    Box(Modifier.weight(1f)) { host.invoke() }
+                }
+            } else {
+                CredentialsCard(ui, vm, canConnect, passwordFocus, onAction)
+                host?.invoke()
+            }
             if (ui.recent.isNotEmpty()) {
                 val focus = LocalFocusManager.current
                 RecentDevicesView(ui.recent, { device ->
@@ -170,19 +187,38 @@ fun ConnectScreen(
 internal fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
 
 @Composable
-private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean, passwordFocus: FocusRequester, onAction: (DeviceAction) -> Unit) {
+private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean, passwordFocus: FocusRequester, onAction: (DeviceAction) -> Unit, low: Boolean = false) {
     val focusManager = LocalFocusManager.current
+    var action by rememberSaveable(ui.profile) { mutableStateOf(DeviceAction.Control) }
+    val canLaunch = canConnect || action != DeviceAction.Control && ui.code.length == 9
+    fun submit() { if (canLaunch) onAction(action) else focusManager.clearFocus() }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(vertical = if (low) 0.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (low) 3.dp else 10.dp),
         ) {
-            Text(stringResource(R.string.connect_title), Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            if (!low) Text(stringResource(R.string.connect_title), Modifier.semantics { heading() },
+                style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                for (target in listOf(DeviceAction.Control, DeviceAction.Files, DeviceAction.Terminal)) {
+                    val active = target == action
+                    val ink = feedbackColor(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                    val label = stringResource(target.title)
+                    Column(Modifier.selectable(active, role = Role.Tab) { action = target }) {
+                        Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(painterResource(target.icon), label, Modifier.size(18.dp), tint = ink)
+                            Text(label, Modifier.padding(start = 5.dp).clearAndSetSemantics {},
+                                color = ink, style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.size(36.dp, 2.dp).background(if (active) ink else androidx.compose.ui.graphics.Color.Transparent))
+                    }
+                }
+            }
             var editingCode by remember { mutableStateOf(false) }
             val incomplete = !editingCode && ui.code.length in 1..8
             val largeType = LocalDensity.current.fontScale > 1.3f
@@ -234,13 +270,26 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
                     imeAction = ImeAction.Done,
                 ),
                 keyboardActions = KeyboardActions(onDone = {
-                    if (canConnect) vm.connect() else focusManager.clearFocus()
+                    submit()
                 }),
                 supportingText = { Text(stringResource(R.string.connect_password_note), style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)) },
                 modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
             )
-            RememberChoice(ui, vm)
-            DeviceActions(onAction, canConnect = canConnect, canUseTools = ui.code.length == 9, primary = true)
+            @Composable fun launchButton(modifier: Modifier) {
+                androidx.compose.material3.Button(onClick = ::submit, enabled = canLaunch, shape = ControlShape,
+                    colors = actionColors(), modifier = modifier.heightIn(min = 50.dp)) {
+                    Text(stringResource(action.title), fontWeight = FontWeight.SemiBold)
+                }
+            }
+            if (low) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(Modifier.weight(1f)) { RememberChoice(ui, vm) }
+                    launchButton(Modifier.weight(1f))
+                }
+            } else {
+                RememberChoice(ui, vm)
+                launchButton(Modifier.fillMaxWidth())
+            }
         }
     }
 }

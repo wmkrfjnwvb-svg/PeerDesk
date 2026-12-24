@@ -339,6 +339,14 @@ fn launch_navigation(s: &'static Strings) {
         app,
         frame: eframe::Frame::_new_kittest(),
     };
+    for (name, intent) in [
+        (s.row_files, Intent::Files),
+        (s.row_terminal, Intent::Terminal),
+        (s.remote_control, Intent::Remote),
+    ] {
+        shell.choose(name);
+        assert_eq!(shell.app.connect_mode, intent);
+    }
     shell.choose(s.nav_transfers);
     shell.choose(s.connect);
     assert_eq!(shell.app.page, super::Page::Home);

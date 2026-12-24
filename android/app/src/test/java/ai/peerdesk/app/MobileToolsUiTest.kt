@@ -388,4 +388,46 @@ class MobileToolsUiTest {
         app.onNodeWithText("Tab").performClick()
         assertEquals("dir\t", peer.actions.last { it.first == "input" }.second)
     }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
+    fun toolFilesPhonePortrait() = toolFiles("PhonePortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun toolFilesPhoneLandscape() = toolFiles("PhoneLandscape")
+
+    @Test @Config(qualifiers = "zh-rCN-w820dp-h1180dp-port-hdpi")
+    fun toolFilesPadPortrait() = toolFiles("PadPortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
+    fun toolFilesPadLandscape() = toolFiles("PadLandscape")
+
+    private fun toolFiles(size: String) {
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        app.saveUiShot("files-$size")
+        button(R.string.mt_refresh).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-hdpi")
+    fun toolShellPhonePortrait() = toolShell("PhonePortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun toolShellPhoneLandscape() = toolShell("PhoneLandscape")
+
+    @Test @Config(qualifiers = "zh-rCN-w820dp-h1180dp-port-hdpi")
+    fun toolShellPadPortrait() = toolShell("PadPortrait")
+
+    @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
+    fun toolShellPadLandscape() = toolShell("PadLandscape")
+
+    private fun toolShell(size: String) {
+        peer.history = true
+        show(true, dark = false)
+        app.saveUiShot("terminal-$size")
+        button(R.string.mt_larger).assertIsDisplayed().performClick()
+        receive()
+        button(R.string.mt_smaller).assertIsDisplayed().performClick()
+        assertEquals(1, peer.sessions)
+    }
 }

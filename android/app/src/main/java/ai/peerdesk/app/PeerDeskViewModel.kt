@@ -36,6 +36,7 @@ data class UiState(
     val profile: String = profileKey(null),
     val appearance: Appearance = Appearance.System,
     val tool: ToolSession? = null,
+    val nextTool: DeviceAction? = null,
     val saveFailed: Boolean = false,
     /** 自己的服务器；空着用官方服务器（核心里的 OFFICIAL_SERVER）。 */
     val server: String = "",
@@ -285,7 +286,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.password)) return
         _ui.update {
             it.copy(
-                phase = Phase.Session, notice = null, route = Route.Unknown,
+                phase = Phase.Session, notice = null, route = Route.Unknown, toolbarVisible = true, nextTool = null,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
                 view = ViewState(),
             ).endInput()
@@ -402,6 +403,16 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun browse(factor: Float, cx: Float, cy: Float, dx: Float, dy: Float) {
         _ui.update { it.browse(factor, cx, cy, dx, dy) }
         pushView()
+    }
+
+    /** Confirmed by the user. Open an independently authorized tool only after the viewer has closed. */
+    @Synchronized
+    internal fun switchToTool(action: DeviceAction) {
+        val current = _ui.value
+        if (action == DeviceAction.Control || current.phase != Phase.Session || session == null ||
+            current.input == null || !canStartConnection(current.code, current.password) || stopRequestedAt != 0L) return
+        _ui.update { s -> if (s.input === current.input) s.copy(nextTool = action) else s }
+        disconnect()
     }
 
     /** 用户点 Disconnect。 */

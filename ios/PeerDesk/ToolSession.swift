@@ -348,6 +348,11 @@ final class ToolSession: ObservableObject {
         browse(trail + [path])
     }
 
+    func openPlace(_ place: RemotePlace) {
+        guard places.contains(where: { $0.path == place.path }), !place.path.isEmpty else { return }
+        browse([place.path])
+    }
+
     func back() {
         guard !trail.isEmpty else { return }
         browse(Array(trail.dropLast()))

@@ -19,7 +19,7 @@ struct PeerDeskApp: App {
                     RemoteScreen(session: session, video: video)
                         .id(ObjectIdentifier(video))
                 } else if let tool = session.tool {
-                    ToolScreen(tool: tool) { session.stop() }
+                    ToolScreen(tool: tool, switchTool: session.switchTool(to:)) { session.stop() }
                         .id(ObjectIdentifier(tool))
                 } else {
                     Home(session: session)
@@ -62,28 +62,12 @@ struct Brand: View {
     }
 }
 
-/// The same screen and phone motif appears on the connection form and during handshaking.
 struct DevicePair: View {
     var body: some View {
-        ZStack {
-            Circle().fill(.blue.opacity(0.09))
-            RoundedRectangle(cornerRadius: 3).fill(.blue.opacity(0.58))
-                .frame(width: 14, height: 14).offset(x: -12, y: 23)
-            Capsule().fill(.blue).frame(width: 38, height: 3).offset(x: -12, y: 30)
-            RoundedRectangle(cornerRadius: 7)
-                .fill(LinearGradient(colors: [Color(red: 0.60, green: 0.8, blue: 1), .blue, .indigo],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.85), lineWidth: 3))
-                .overlay(Image(systemName: "arrow.left.arrow.right").font(.headline).foregroundStyle(.white))
-                .frame(width: 88, height: 54).offset(x: -12, y: -6)
-            RoundedRectangle(cornerRadius: 7)
-                .fill(Color(red: 0.73, green: 0.84, blue: 1))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white, lineWidth: 3))
-                .overlay(Circle().stroke(.blue, lineWidth: 3).frame(width: 9, height: 9))
-                .frame(width: 34, height: 54).offset(x: 34, y: 12)
-        }
-        .frame(width: 114, height: 84)
-        .accessibilityHidden(true)
+        Image(systemName: "laptopcomputer.and.iphone")
+            .font(.system(size: 48, weight: .light))
+            .foregroundStyle(Color.peerAction)
+            .accessibilityHidden(true)
     }
 }
 
@@ -91,6 +75,8 @@ private struct ConnectScreen: View {
     @ObservedObject var session: Session
     @Environment(\.scenePhase) private var scene
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var widthClass
+    @Environment(\.verticalSizeClass) private var heightClass
     @State private var reveal = false
     @State private var serverOpen = false
     @State private var expanded = false
@@ -114,13 +100,21 @@ private struct ConnectScreen: View {
                     Label(session.notice, systemImage: "info.circle")
                         .font(.callout).foregroundStyle(Color.peerMuted)
                 }
-                credentials
-                if !session.history.devices.isEmpty { recent }
-                options
-                Text("Leaving PeerDesk ends the session.")
-                    .font(.footnote).foregroundStyle(Color.peerMuted)
+                let wide = (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize
+                let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 40)) :
+                    AnyLayout(VStackLayout(alignment: .leading, spacing: 24))
+                layout {
+                    credentials.frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 18) {
+                        if !session.history.devices.isEmpty { recent }
+                        options
+                        Text("Leaving PeerDesk ends the session.")
+                            .font(.footnote).foregroundStyle(Color.peerMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            .frame(maxWidth: 510)
+            .frame(maxWidth: (widthClass == .regular || heightClass == .compact) && !typeSize.isAccessibilitySize ? 1056 : 560)
             .padding(20)
             .frame(maxWidth: .infinity)
         }
@@ -140,14 +134,23 @@ private struct ConnectScreen: View {
         }
     }
 
+    private var modePicker: some View {
+        Picker("Connect", selection: Binding(get: { session.action }, set: session.selectTool)) {
+            ForEach([DeviceAction.desktop, .files, .terminal]) { action in
+                Text(action.title).tag(action)
+            }
+        }
+        .accessibilityIdentifier("home.mode")
+    }
+
     private var credentials: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Connect to a device").font(.title3.bold())
-                Spacer(minLength: 0)
-                if !typeSize.isAccessibilitySize {
-                    DevicePair().scaleEffect(0.72).frame(width: 82, height: 60)
-                }
+            Text("Connect to a device").font(.largeTitle.bold())
+                .fixedSize(horizontal: false, vertical: true)
+            if typeSize.isAccessibilitySize || (heightClass == .compact && widthClass == .compact) {
+                modePicker.pickerStyle(.menu)
+            } else {
+                modePicker.pickerStyle(.segmented)
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Device code").font(.subheadline.weight(.medium))
@@ -171,14 +174,18 @@ private struct ConnectScreen: View {
                 Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
                     .font(.footnote).foregroundStyle(Color.peerWarning)
             }
-            ConnectionActions(primary: session.action, home: true) { action in
+            Button {
                 reveal = false
                 field = nil
-                if action == session.action { session.start() }
-                else { session.choose(action, code: session.form.code) }
+                session.start()
+            } label: {
+                Label("Connect", systemImage: "arrow.right")
+                    .font(.headline).frame(maxWidth: .infinity)
             }
+            .buttonStyle(PeerActionStyle())
+            .accessibilityIdentifier("connect")
             .disabled(!session.form.ready)
-        }.card()
+        }
     }
 
     private var password: some View {
@@ -302,17 +309,16 @@ private struct ConnectScreen: View {
 
 extension View {
     func fieldStyle(_ focused: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         return self.padding(.horizontal, 12).frame(minHeight: 52)
             .background(Color.peerInset, in: shape)
-            .overlay(shape.strokeBorder(focused ? Color.peerBlue : Color.peerMuted.opacity(0.55),
+            .overlay(shape.strokeBorder(focused ? Color.peerBlue : Color.peerMuted.opacity(0.42),
                                         lineWidth: focused ? 2 : 1))
     }
 
     func card() -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        return self.padding(16).background(Color.peerSurface, in: shape)
-            .overlay(shape.strokeBorder(Color.peerMuted.opacity(0.22)))
+        self.padding(.vertical, 12)
+            .overlay(alignment: .top) { Divider() }
     }
 }
 

@@ -63,7 +63,7 @@ use crate::{EXIT_FAILED, EXIT_OK};
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 /// 固定窗口里给首页的设备码和操作留足宽度。
 const MAIN_MARGIN: i8 = 20;
-const NAV_WIDTH: f32 = 148.0;
+const INLINE_NAV_WIDTH: f32 = 920.0;
 const WINDOW_RADIUS: u8 = 12;
 
 /// 标题和安装包共用同一张位图。每个界面只解码一次。
@@ -90,7 +90,7 @@ fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
 
 const GROUP_ROW_HEIGHT: f32 = 40.0;
 const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
-const PAGE_MAX_WIDTH: f32 = 1060.0;
+const PAGE_MAX_WIDTH: f32 = 1152.0;
 /// 内容区至少这么宽，凭据和连接表单才并排。
 const HOME_CARDS_WIDE: f32 = 740.0;
 /// 最近连接搜索框在中英文下共用的最小和首选宽度。
@@ -280,6 +280,7 @@ struct App {
     removal: Option<removal::Prompt>,
     /// 下一帧把光标放进地址框、密码框。
     focus_addr: bool,
+    connect_mode: Intent,
     focus_password: bool,
     views: Vec<(Viewer, Option<Remember>)>,
     /// 文件管理窗口。
@@ -499,8 +500,9 @@ impl App {
         }
     }
 
-    /// 标题、更多和窗口按钮保持在同一行，左侧导航不占标题栏的宽度。
+    /// 宽窗将导航并入标题栏，窄窗另起一行，给系统按钮和拖动区留出空间。
     fn app_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let inline = ui.available_width() >= INLINE_NAV_WIDTH;
         let s = self.s;
         ui.horizontal(|ui| {
             ui.set_height(size::TITLE_BAR);
@@ -533,6 +535,10 @@ impl App {
             if brand.clicked() {
                 open_url(update::WEBSITE);
             }
+            if inline {
+                ui.add_space(space::S28);
+                self.app_navigation(ui, p);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(space::S8);
                 super::chrome::controls(ui, p, s);
@@ -553,6 +559,7 @@ impl App {
                         let label = format!("{}  {}", icon::PLUS, s.connect);
                         if primary_button(ui, p, &label, ControlSize::Small, true).clicked() {
                             self.page = Page::Home;
+                            self.connect_mode = Intent::Remote;
                             self.focus_addr = true;
                         }
                     }
@@ -567,40 +574,39 @@ impl App {
                 super::chrome::drag_space(ui);
             });
         });
+        if !inline {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(space::S12);
+                self.app_navigation(ui, p);
+            });
+        }
     }
 
     fn app_navigation(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        ui.vertical(|ui| {
-            ui.add_space(space::S16);
-            ui.spacing_mut().item_spacing.y = space::S4;
-            let active = self.files.active_transfers();
-            for (page, glyph, label) in [
-                (Page::Home, icon::HOUSE, s.nav_start),
-                (Page::Devices, icon::DESKTOP, s.nav_devices),
-                (Page::Transfers, icon::ARROWS_LEFT_RIGHT, s.nav_transfers),
-                (Page::Settings, icon::GEAR_SIX, s.nav_settings),
-            ] {
-                if page == Page::Settings {
-                    ui.add_space((ui.available_height() - space::S44 - space::S16).max(0.));
-                }
-                let selected =
-                    self.page == page || (self.page == Page::Permissions && page == Page::Settings);
-                let response = theme::settings_item(ui, p, glyph, label, selected);
-                if response.clicked() {
-                    self.page = page;
-                }
-                if page == Page::Transfers && active > 0 {
-                    ui.painter().circle_filled(
-                        response.rect.right_top() + egui::vec2(-space::S4, space::S6),
-                        space::S4,
-                        p.accent.solid,
-                    );
-                    let _ = response
-                        .on_hover_text(s.transfers_count.replace("{n}", &active.to_string()));
-                }
+        let active = self.files.active_transfers();
+        for (page, label) in [
+            (Page::Home, s.nav_start),
+            (Page::Devices, s.nav_devices),
+            (Page::Transfers, s.nav_transfers),
+            (Page::Settings, s.nav_settings),
+        ] {
+            let selected =
+                self.page == page || (self.page == Page::Permissions && page == Page::Settings);
+            let response = nav_item(ui, p, "", label, selected);
+            if response.clicked() {
+                self.page = page;
             }
-        });
+            if page == Page::Transfers && active > 0 {
+                ui.painter().circle_filled(
+                    response.rect.right_top() + egui::vec2(-space::S4, space::S6),
+                    space::S4,
+                    p.accent.solid,
+                );
+                let _ =
+                    response.on_hover_text(s.transfers_count.replace("{n}", &active.to_string()));
+            }
+        }
     }
 
     /// 右上角“更多”：检查更新和官网。
@@ -811,9 +817,14 @@ impl App {
     }
 
     /// 两列共用底板，由较高一列自然决定高度，不用记住上一帧的尺寸。
-    fn home_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    fn home_column(ui: &mut egui::Ui, host: bool, add: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::new()
-            .inner_margin(pad(space::S24, space::S20))
+            .inner_margin(egui::Margin {
+                left: if host { 24 } else { 0 },
+                right: if host { 24 } else { 28 },
+                top: 20,
+                bottom: 20,
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // 两列无缝衔接，列内图标与文字仍保留独立间距。
@@ -902,7 +913,7 @@ impl App {
         let code = service.unwrap_or(self.device_code);
         let waiting = service.is_some()
             || (self.phase.is_on() && self.server.server(s).is_ok() && !self.register_failed);
-        Self::home_column(ui, |ui| {
+        Self::home_column(ui, true, |ui| {
             ui.horizontal(|ui| {
                 ui.set_height(size::CONTROL_SMALL);
                 ui.label(text(icon::MONITOR, font::ICON_LARGE, Weight::Regular).color(p.link()));
@@ -952,14 +963,7 @@ impl App {
                 ui.set_min_height(size::CONTROL_LARGE);
                 match code {
                     Some(code) => {
-                        theme::local_code(
-                            ui,
-                            &Palette {
-                                ink: p.link(),
-                                ..*p
-                            },
-                            &format_code(code),
-                        );
+                        theme::local_code(ui, p, &format_code(code));
                         if theme::quiet_icon(ui, p, icon::COPY, s.copy_address).clicked() {
                             self.copy(ui, &code.to_string());
                         }
@@ -1115,25 +1119,56 @@ impl App {
         edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     }
 
-    /// 首页右栏“连接远程电脑”：设备码或地址、密码、远程控制 / 终端 / 文件三个按钮。
+    /// 连接目标、操作类型和密码。点击和回车使用同一个选中的操作。
     /// 终端、文件各走自己的连接（见 `launch.rs`），不要求先开远程画面。
     fn connect_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        let (mut remote, mut terminal, mut files) = (false, false, false);
+        let mut submit = false;
         // 表单里填的这台设备上哪些功能已经开着：按钮显示“已打开”，点它是切到那个窗口
         let form_title = super::launch::title_of_device(self.form.addr.trim(), &self.form.pin, s)
             .unwrap_or_default();
         let open = self.open_snapshot().of(&form_title);
-        Self::home_column(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(size::CONTROL_SMALL);
-                ui.label(text(icon::PLUG, font::ICON_LARGE, Weight::Regular).color(p.link()));
-                ui.label(text(s.home_connect_title, font::HEADING, Weight::Semibold));
+        Self::home_column(ui, false, |ui| {
+            ui.label(text(s.home_connect_title, font::SECRET, Weight::Semibold).color(p.ink));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S4;
+                let compact = ui.available_width() < 390.;
+                for (intent, glyph, label, tip) in [
+                    (
+                        Intent::Remote,
+                        icon::DESKTOP,
+                        s.remote_control,
+                        s.remote_control,
+                    ),
+                    (
+                        Intent::Files,
+                        icon::FOLDER,
+                        s.row_files,
+                        s.files_after_connect,
+                    ),
+                    (
+                        Intent::Terminal,
+                        icon::TERMINAL_WINDOW,
+                        s.row_terminal,
+                        s.terminal_after_connect,
+                    ),
+                ] {
+                    let response = nav_item(
+                        ui,
+                        p,
+                        if compact { "" } else { glyph },
+                        label,
+                        self.connect_mode == intent,
+                    );
+                    if response.on_hover_text(tip).clicked() {
+                        self.connect_mode = intent;
+                    }
+                }
             });
             ui.add_space(space::S4);
             self.address_entry(ui, p);
             ui.add_space(space::S4);
-            remote = self.password_entry(ui, p);
+            submit = self.password_entry(ui, p);
             ui.add_space(space::S2);
             // 即使上次解锁失败，也允许用户取消保存或在下次连接时重试。
             ui.horizontal(|ui| {
@@ -1147,81 +1182,54 @@ impl App {
                 .on_hover_text(s.remember_password_tip);
             });
             ui.add_space(space::S2);
-            // 远程控制是主按钮；终端、文件是图标按钮（和下面列表行里一样），悬停有说明。三个一行
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S8;
-                let label = format!("{}  {}", icon::DESKTOP, s.remote_control);
-                remote |= if open.remote {
-                    let tip = s.open_tip.replace("{name}", s.remote_control);
-                    open_button(ui, p, s.remote_control, ControlSize::Large)
-                        .on_hover_text(tip)
+            let (opened, label) = match self.connect_mode {
+                Intent::Remote => (open.remote, s.remote_control),
+                Intent::Files => (open.files, s.row_files),
+                Intent::Terminal => (open.terminal, s.row_terminal),
+            };
+            submit |= ui
+                .horizontal(|ui| {
+                    if opened {
+                        open_button(ui, p, label, ControlSize::Large)
+                            .on_hover_text(s.open_tip.replace("{name}", label))
+                            .clicked()
+                    } else {
+                        theme::primary_button_width(
+                            ui,
+                            p,
+                            &format!("{}  {}", s.connect, icon::ARROW_RIGHT),
+                            ControlSize::Large,
+                            true,
+                            ui.available_width(),
+                        )
                         .clicked()
-                } else {
-                    theme::primary_button_width(
-                        ui,
-                        p,
-                        &label,
-                        ControlSize::Large,
-                        true,
-                        ui.available_width() - 2. * (size::CONTROL_LARGE + space::S8),
-                    )
-                    .clicked()
-                };
-                terminal = if open.terminal {
-                    let tip = s.open_tip.replace("{name}", s.row_terminal);
-                    open_icon_button(ui, p, icon::TERMINAL_WINDOW, &tip, ControlSize::Large)
-                        .clicked()
-                } else {
-                    icon_button(
-                        ui,
-                        p,
-                        icon::TERMINAL_WINDOW,
-                        s.terminal_after_connect,
-                        ControlSize::Large,
-                    )
-                    .clicked()
-                };
-                files = if open.files {
-                    let tip = s.open_tip.replace("{name}", s.row_files);
-                    open_icon_button(ui, p, icon::FOLDER, &tip, ControlSize::Large).clicked()
-                } else {
-                    icon_button(
-                        ui,
-                        p,
-                        icon::FOLDER,
-                        s.files_after_connect,
-                        ControlSize::Large,
-                    )
-                    .clicked()
-                };
-            });
+                    }
+                })
+                .inner;
             self.connect_feedback(ui, p);
         });
         // 没填就点：错误显示在输入框标签处，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
-        if (remote || terminal || files) && self.form.addr.trim().is_empty() {
+        if !submit {
+            return;
+        }
+        if self.form.addr.trim().is_empty() {
             self.form_error = Some(s.err_need_target.to_owned());
             self.focus_addr = true;
             return;
         }
-        for (clicked, intent) in [(terminal, Intent::Terminal), (files, Intent::Files)] {
-            if clicked {
-                if self.focus_if_open(&form_title, intent) {
-                    return;
-                }
-                if !self.reuse_session(intent) {
-                    self.launch.set(&self.form.remembered(), intent);
-                    self.connect_from_form();
-                }
-                return;
-            }
+        let intent = self.connect_mode;
+        if self.focus_if_open(&form_title, intent) {
+            return;
         }
-        if remote {
-            if self.focus_if_open(&form_title, Intent::Remote) {
-                return;
-            }
+        if intent == Intent::Remote {
             self.launch.clear();
-            self.connect_from_form();
+        } else {
+            if self.reuse_session(intent) {
+                return;
+            }
+            self.launch.set(&self.form.remembered(), intent);
         }
+        self.connect_from_form();
     }
 
     fn history_search(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1325,7 +1333,7 @@ impl App {
                 if on_devices_page {
                     self.device_count(ui, p, &rows, total, server_only);
                 } else {
-                    ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
+                    ui.label(text(s.recent_title, font::HEADING, Weight::Semibold));
                     if total > 0 {
                         let _ = muted(ui, p, &history::count_text(total, shown, s));
                     }
@@ -1386,6 +1394,7 @@ impl App {
                             self.tab = Tab::Recent;
                         } else {
                             self.page = Page::Home;
+                            self.connect_mode = Intent::Remote;
                             self.focus_addr = true;
                         }
                     }
@@ -1517,8 +1526,6 @@ impl App {
     fn list_frame<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(size::LINE, p.line))
-            .corner_radius(radius::PANEL)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1715,6 +1722,7 @@ impl App {
             menu_open: None,
             removal: None,
             focus_addr,
+            connect_mode: Intent::Remote,
             focus_password: false,
             server: server.unwrap_or_default(),
             host_view_only,
@@ -2970,75 +2978,66 @@ impl App {
         let groups = self.book.group_list();
         let wide = ui.available_width() >= HISTORY_WIDE;
         let snapshot = self.open_snapshot();
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(egui::Stroke::new(size::LINE, p.line))
-            .corner_radius(radius::PANEL)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if rows.is_empty() {
-                    let glyph = match self.tab {
-                        Tab::Recent => icon::CLOCK_COUNTER_CLOCKWISE,
-                        Tab::Favorites => icon::STAR,
-                        Tab::Groups => icon::FOLDER,
-                        Tab::Network => icon::WIFI_HIGH,
-                    };
-                    empty_state(ui, p, glyph, self.tab.empty(s));
-                    return;
-                }
-                for row in &rows {
-                    match row {
-                        Row::Group {
-                            id,
-                            depth,
-                            name,
-                            count,
-                            collapsed,
-                        } => {
-                            self.group_row(
-                                ui,
-                                p,
-                                (*id, *depth, name, *count, *collapsed),
-                                &mut acts,
-                            );
-                        }
-                        Row::Ungrouped { count } => {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), GROUP_ROW_HEIGHT),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().text(
-                                rect.left_center() + egui::vec2(space::S16, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                format!(
-                                    "{}  {}",
-                                    s.ungrouped,
-                                    s.device_count.replace("{n}", &count.to_string())
-                                ),
-                                theme::font_id(font::SMALL, Weight::Medium),
-                                p.muted,
-                            );
-                            ui.painter().hline(
-                                rect.x_range(),
-                                rect.bottom(),
-                                egui::Stroke::new(size::LINE, p.line_soft),
-                            );
-                        }
-                        Row::Device { id, .. } => {
-                            if let Some(device) = self.book.device(*id).cloned() {
-                                let status = self.presence.status(&device);
-                                let row = history::row(&device, &status, unix_now(), s);
-                                let menu = Some((&device, groups.as_slice()));
-                                let open = snapshot.of(&self.device_title(&device));
-                                ui.push_id(*id, |ui| {
-                                    history_row(ui, p, s, &row, (wide, open), menu, &mut acts);
-                                });
-                            }
+        egui::Frame::new().fill(p.surface).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if rows.is_empty() {
+                let glyph = match self.tab {
+                    Tab::Recent => icon::CLOCK_COUNTER_CLOCKWISE,
+                    Tab::Favorites => icon::STAR,
+                    Tab::Groups => icon::FOLDER,
+                    Tab::Network => icon::WIFI_HIGH,
+                };
+                empty_state(ui, p, glyph, self.tab.empty(s));
+                return;
+            }
+            for row in &rows {
+                match row {
+                    Row::Group {
+                        id,
+                        depth,
+                        name,
+                        count,
+                        collapsed,
+                    } => {
+                        self.group_row(ui, p, (*id, *depth, name, *count, *collapsed), &mut acts);
+                    }
+                    Row::Ungrouped { count } => {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), GROUP_ROW_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            rect.left_center() + egui::vec2(space::S16, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!(
+                                "{}  {}",
+                                s.ungrouped,
+                                s.device_count.replace("{n}", &count.to_string())
+                            ),
+                            theme::font_id(font::SMALL, Weight::Medium),
+                            p.muted,
+                        );
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.bottom(),
+                            egui::Stroke::new(size::LINE, p.line_soft),
+                        );
+                    }
+                    Row::Device { id, .. } => {
+                        if let Some(device) = self.book.device(*id).cloned() {
+                            let status = self.presence.status(&device);
+                            let row = history::row(&device, &status, unix_now(), s);
+                            let menu = Some((&device, groups.as_slice()));
+                            let open = snapshot.of(&self.device_title(&device));
+                            ui.push_id(*id, |ui| {
+                                history_row(ui, p, s, &row, (wide, open), menu, &mut acts);
+                            });
                         }
                     }
                 }
-            });
+            }
+        });
         for act in acts {
             self.apply(ui, act);
         }
@@ -3053,12 +3052,12 @@ impl App {
         let tint = ui.painter().add(egui::Shape::Noop);
         let width = ui.available_width();
         if wide {
-            let left = (width * 0.49).round();
+            let left = (width * 0.55).round().min(width - 378.);
             let minimum = super::home::card_min_height(self.panel_height) + 2. * space::S20;
             let rect = ui
                 .horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
-                    for (w, host) in [(left, true), (width - left, false)] {
+                    for (w, host) in [(left, false), (width - left, true)] {
                         ui.allocate_ui_with_layout(
                             egui::vec2(w, 0.),
                             Layout::top_down(Align::LEFT),
@@ -3078,15 +3077,12 @@ impl App {
                 .rect;
             ui.painter().set(tint, home_art::workspace(rect, left, p));
         } else {
+            self.connect_card(ui, p);
+            ui.add_space(space::S12);
             egui::Frame::new()
                 .fill(home_art::host_fill(p))
                 .corner_radius(radius::PANEL)
                 .show(ui, |ui| self.this_pc_card(ui, p));
-            ui.add_space(space::S4);
-            egui::Frame::new()
-                .fill(p.surface)
-                .corner_radius(radius::PANEL)
-                .show(ui, |ui| self.connect_card(ui, p));
         }
         self.terminal_in_use(ui, p);
         ui.add_space(space::S8);
@@ -3124,11 +3120,32 @@ impl App {
         self.settings_group = group;
     }
 
-    /// 分组横排固定在内容顶部，每组分别记住滚动位置。
+    /// 宽窗口保留设置目录，窄窗口用顶部标签给表单留足宽度。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.vertical(|ui| {
+        if ui.available_width() >= 850. {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(184.);
+                    ui.add_space(space::S12);
+                    for group in SettingsGroup::ALL {
+                        if theme::settings_item(
+                            ui,
+                            p,
+                            group.glyph(),
+                            group.label(self.s),
+                            self.settings_group == group,
+                        )
+                        .clicked()
+                        {
+                            self.settings_group = group;
+                        }
+                    }
+                });
+                ui.add_space(space::S12);
+                ui.vertical(|ui| self.settings_body(ui, p));
+            });
+        } else {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S8;
                 for group in SettingsGroup::ALL {
                     if nav_item(
                         ui,
@@ -3144,17 +3161,21 @@ impl App {
                 }
             });
             ui.add_space(space::S12);
-            ui.spacing_mut().scroll = theme::menu_scroll();
-            egui::ScrollArea::vertical()
-                .id_salt(self.settings_group)
-                .auto_shrink([false, false])
-                .show(ui, |ui| match self.settings_group {
-                    SettingsGroup::General => self.settings_general(ui, p),
-                    SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
-                    SettingsGroup::Network => self.settings_network(ui, p),
-                    SettingsGroup::About => self.settings_about(ui, p),
-                });
-        });
+            self.settings_body(ui, p);
+        }
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.spacing_mut().scroll = theme::menu_scroll();
+        egui::ScrollArea::vertical()
+            .id_salt(self.settings_group)
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.settings_group {
+                SettingsGroup::General => self.settings_general(ui, p),
+                SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
+                SettingsGroup::Network => self.settings_network(ui, p),
+                SettingsGroup::About => self.settings_about(ui, p),
+            });
     }
 
     /// 设置·通用：开机自启、语言、外观、日志。
@@ -3934,24 +3955,30 @@ impl eframe::App for App {
                     .inner_margin(pad(space::S24, 0.0)),
             )
             .show(ctx, |ui| self.footer(ui, &p));
-        egui::SidePanel::left("app-navigation")
-            .resizable(false)
-            .show_separator_line(true)
-            .exact_width(NAV_WIDTH)
+        let body = ctx.available_rect();
+        // Keep the workspace centered even when the content width is capped.
+        let gutter = if matches!(self.page, Page::Home | Page::Devices) {
+            ((body.width() - PAGE_MAX_WIDTH) * 0.5)
+                .round()
+                .clamp(f32::from(MAIN_MARGIN), 127.) as i8
+        } else {
+            MAIN_MARGIN
+        };
+        egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(10, 0)),
+                    .fill(if self.page == Page::Home || self.page == Page::Devices {
+                        p.surface
+                    } else {
+                        p.bg
+                    })
+                    .inner_margin(egui::Margin {
+                        left: gutter,
+                        right: gutter,
+                        top: 16,
+                        bottom: 28,
+                    }),
             )
-            .show(ctx, |ui| self.app_navigation(ui, &p));
-        let body = ctx.available_rect();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
-                left: MAIN_MARGIN,
-                right: MAIN_MARGIN,
-                top: 16,
-                bottom: 28,
-            }))
             .show(ctx, |ui| {
                 self.panel_height = ui.available_height();
                 match self.page {
@@ -3987,7 +4014,7 @@ impl eframe::App for App {
         // 状态行：中央区域底部的留白里（没有状态时什么都不画）
         egui::Area::new(egui::Id::new("status-line"))
             .fixed_pos(egui::pos2(
-                body.left() + f32::from(MAIN_MARGIN),
+                body.left() + f32::from(gutter),
                 body.bottom() - 26.0,
             ))
             .order(egui::Order::Middle)

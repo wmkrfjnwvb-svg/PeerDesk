@@ -255,7 +255,7 @@ internal fun HostPanel(
     }
     Surface(
         modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
-        color = colors.surface,
+        color = colors.surfaceContainerLow,
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

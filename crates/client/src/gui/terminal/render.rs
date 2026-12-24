@@ -53,8 +53,8 @@ fn family(bold: bool) -> FontFamily {
     FontFamily::Name(if bold { FAMILY_BOLD } else { FAMILY }.into())
 }
 
-fn font(bold: bool) -> FontId {
-    FontId::new(FONT_SIZE, family(bold))
+fn font(bold: bool, points: f32) -> FontId {
+    FontId::new(points, family(bold))
 }
 
 fn floor_usize(v: f32) -> usize {
@@ -64,6 +64,7 @@ fn floor_usize(v: f32) -> usize {
 /// 格子的大小（逻辑点，已经对齐物理像素）和字的基线。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
+    points: f32,
     /// 格宽。
     pub cell_w: f32,
     /// 格高。
@@ -78,9 +79,13 @@ impl Metrics {
     /// 量字体。
     #[must_use]
     pub fn measure(ctx: &egui::Context) -> Self {
+        Self::at_size(ctx, FONT_SIZE)
+    }
+
+    fn at_size(ctx: &egui::Context, points: f32) -> Self {
         let ppp = ctx.pixels_per_point();
         ctx.fonts(|f| {
-            let id = font(false);
+            let id = font(false, points);
             let snap = |v: f32| (v * ppp).round().max(1.0) / ppp;
             let cell_w = snap(f.glyph_width(&id, 'M'));
             let cell_h = snap(f.row_height(&id));
@@ -91,6 +96,7 @@ impl Metrics {
                 .and_then(|r| r.glyphs.first())
                 .map_or(cell_h * 0.8, |g| g.pos.y);
             Self {
+                points,
                 cell_w,
                 cell_h,
                 baseline,
@@ -139,7 +145,7 @@ pub fn layout_row(spec: &RowSpec, m: &Metrics, fonts: &egui::text::Fonts) -> Row
         out.backgrounds.push(Shape::rect_filled(rect, 0.0, s.color));
     }
     for t in &spec.texts {
-        let id = font(t.style.bold);
+        let id = font(t.style.bold, m.points);
         let slot = t.width as f32 * cw;
         // 按字宽分组：同一组里的字一样宽，字距一样
         let mut col = t.col;
@@ -241,7 +247,7 @@ pub fn layout_row(spec: &RowSpec, m: &Metrics, fonts: &egui::text::Fonts) -> Row
             }
             LineKind::Strike => out
                 .lines
-                .push(bar((m.baseline - FONT_SIZE * 0.3).round_to(px))),
+                .push(bar((m.baseline - m.points * 0.3).round_to(px))),
             LineKind::Curly => {
                 // 一个格子一个波：振幅约两个线宽
                 let amp = thick * 1.5;
@@ -342,6 +348,8 @@ pub fn paste_from_menu(
 /// 行缓存和跨帧的小状态（滚轮的零头、焦点、闪烁）。每个标签一份。
 #[derive(Debug, Default)]
 pub struct RowCache {
+    /// Per-session font size. A change also invalidates glyph metrics and row caches.
+    pub points: Option<f32>,
     key: Option<CacheKey>,
     rows: Vec<Option<(u64, Arc<RowRender>)>>,
     atlas_fill: f32,
@@ -423,7 +431,10 @@ pub fn show(
     s: &crate::gui::i18n::Strings,
     opts: Options,
 ) -> Shown {
-    let m = Metrics::measure(ui.ctx());
+    let m = cache.points.map_or_else(
+        || Metrics::measure(ui.ctx()),
+        |pt| Metrics::at_size(ui.ctx(), pt),
+    );
     let inner = grid_rect(area);
     let size = super::view::grid_size(inner.width(), inner.height(), m.cell_w, m.cell_h);
     view.layout(size, m.cell_px(), opts.now);
@@ -891,7 +902,7 @@ fn paint_cursor(
                     pos2(rect.center().x, rect.top()),
                     Align2::CENTER_TOP,
                     cell.c,
-                    font(bold),
+                    font(bold, m.points),
                     scheme.cursor_text,
                 );
             }
@@ -908,7 +919,7 @@ fn paint_preedit(painter: &egui::Painter, view: &TermView, m: &Metrics, origin: 
         return;
     };
     let scheme = view.scheme();
-    let galley = painter.layout_no_wrap(preedit.clone(), font(false), scheme.fg);
+    let galley = painter.layout_no_wrap(preedit.clone(), font(false, m.points), scheme.fg);
     let rect = Rect::from_min_size(cursor.min, vec2(galley.size().x.max(m.cell_w), m.cell_h));
     painter.rect_filled(rect, 0.0, scheme.bg);
     painter.galley(cursor.min, galley, scheme.fg);

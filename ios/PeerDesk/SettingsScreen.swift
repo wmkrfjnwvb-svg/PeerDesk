@@ -42,7 +42,7 @@ struct SettingsScreen: View {
                     case .network: network
                     case .about: about
                     }
-                }.frame(maxWidth: 600).padding(18).frame(maxWidth: .infinity)
+                }.frame(maxWidth: 720).padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity)
             }.id(page).scrollDismissesKeyboard(.interactively)
         }
         .background(Color.peerBackground)
@@ -61,7 +61,7 @@ struct SettingsScreen: View {
                     GridRow { tab(.general); tab(.device) }
                     GridRow { tab(.network); tab(.about) }
                 }
-            }.padding(.horizontal, 12).padding(.vertical, 4)
+            }.frame(maxWidth: 760).padding(.horizontal, 12).padding(.vertical, 4)
             Divider()
         }.background(Color.peerSurface)
     }
@@ -76,7 +76,6 @@ struct SettingsScreen: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 6).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background(item == page ? Color.peerSoft : .clear, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(alignment: .bottom) {
                     if item == page { Capsule().fill(Color.peerAction).frame(width: 28, height: 3) }
                 }

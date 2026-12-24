@@ -79,8 +79,8 @@ final class Session: ObservableObject {
         if let code { form.code = code }
         notice = ""
         if previous != target {
+            // Changing credentials never changes the operation the user picked.
             pausedDraft = nil
-            action = .desktop
             restorePassword()
         }
     }
@@ -192,6 +192,22 @@ final class Session: ObservableObject {
         defaults.set(target.code, forKey: "code")
     }
 
+    func selectTool(_ next: DeviceAction) {
+        guard idle else { return }
+        action = next
+    }
+
+    // The mobile core owns one session at a time. Only reconnect after the
+    // user explicitly confirmed and never abandon an in-flight transfer.
+    func switchTool(to next: DeviceAction) {
+        guard !idle, next != action, tool?.transfer == nil else { return }
+        // Access can change while the confirmation dialog is visible.
+        guard tool != nil || controls.access == .control else { return }
+        stop()
+        selectTool(next)
+        if form.ready { start() }
+    }
+
     func start() {
         guard form.ready, idle else { return }
         #if DEBUG && targetEnvironment(simulator)
@@ -200,6 +216,11 @@ final class Session: ObservableObject {
             if action == .desktop {
                 name = RecentDevice(form: form, name: nil, os: nil).formattedCode
                 metrics = String(localized: "Connecting…")
+                if ProcessInfo.processInfo.environment["PEERDESK_PREVIEW_CONNECTED"] == "1" {
+                    controls.receive(.peer("Studio", "Windows"))
+                    controls.receive(.viewOnly(false))
+                    metrics = "Direct · 24 ms · 60 fps"
+                }
                 video = PDVideo()
             } else {
                 tool = ToolSession(offline: form, action: action) { [weak self] in

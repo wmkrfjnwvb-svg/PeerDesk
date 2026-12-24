@@ -29,6 +29,10 @@ internal fun UiState.editTarget(code: String = this.code, server: String = this.
 /** 画面视图销毁也会触发 Surface 回调，只有 Activity 真正退入后台才清理临时密码。 */
 internal fun UiState.returnToForm(notice: EndNotice?, background: Boolean): UiState = copy(
     phase = Phase.Connect,
+    nextTool = null,
+    tool = if (!background && notice == null && input != null && canStartConnection(code, password)) {
+        nextTool?.takeUnless { it == DeviceAction.Control }?.let(::ToolSession)
+    } else null,
     notice = notice,
     quality = null,
     password = if (background && !rememberPassword) "" else password,
