@@ -2,6 +2,7 @@
 
 mod backlog;
 mod change_wait;
+mod plan_log;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1029,6 +1030,7 @@ impl Accepted {
         let mut encoding = false;
         let mut pending_change = false;
         let mut change_wait = change_wait::ChangeWait::default();
+        let mut planning = plan_log::PlanLog::default();
         let mut retry_at = None;
         let mut blocked_change = false;
         let mut motion_change = false;
@@ -1085,10 +1087,7 @@ impl Accepted {
         let end = loop {
             // 反馈释放了在途窗口或者大帧末片离队。只为已被网络挡下的变化
             // 补一次唤醒，仍从采集器取最新内容，再按正常准入和帧率处理。
-            if blocked_change
-                && !media.in_flight_full(link.now())
-                && !media.pacer_busy(media.send_budget(&pacer), pacing)
-            {
+            if blocked_change && media.transport_ready(link.now(), &pacer, pacing) {
                 blocked_change = false;
                 frame_wake.notify_one();
             }
@@ -1380,6 +1379,9 @@ impl Accepted {
                     if let Some(line) = encode_window.take_line() {
                         crate::note!(info, target: "peerdesk::stats", "{line}");
                     }
+                    if let Some(line) = planning.take_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                    }
                     if let Some(line) = change_wait.take_line() {
                         crate::note!(info, target: "peerdesk::stats", "{line}");
                     }
@@ -1518,48 +1520,45 @@ impl Accepted {
                     if target_size.replace(target) != Some(target) {
                         source.inner.set_target_size(target);
                     }
-                    // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
-                    // （被在途上限、节奏器拦下时 request_frame 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
-                    let allocation = media.send_budget(&pacer);
-                    let pacer_busy = media.pacer_busy(allocation, pacing);
-                    if encoding {
-                        change_wait.gate(captured_at, change_wait::Gate::Encoder);
-                        continue;
-                    }
-                    let demand = media.frame_demand(pending_change);
-                    use peerdesk_core::media::admission::Decision;
+                    use peerdesk_core::media::{admission::Decision, planner::{Capture, Recheck}};
+                    let capture = if !pending_change {
+                        Capture::Idle
+                    } else if seq.is_some() && (stamper.pending_change() || motion_change) {
+                        Capture::Interactive
+                    } else {
+                        Capture::Changed
+                    };
                     let now = link.now();
-                    // 只在真实采集序号更新且已有新画面时补一次重查。网络窗口、
-                    // 编码器忙闲、解码积压和限帧仍由同一次准入判断控制。
-                    let interactive = pending_change && seq.is_some() && (stamper.pending_change() || motion_change);
-                    match media.request_frame(now, demand.wanted(), false, pacer_busy).decision() {
-                        Decision::Start => {}
-                        Decision::Network(block) => {
-                            change_wait.gate(now, block.into());
-                            blocked_change = interactive;
-                            stamper.gated();
-                            continue;
+                    let plan = media.plan_frame(now, &pacer, pacing, capture, encoding);
+                    planning.observe(&plan);
+                    let decision = plan.opportunity().decision();
+                    let recheck = plan.recheck();
+                    let Some(start) = plan.into_start() else {
+                        match decision {
+                            Decision::Encoding => change_wait.gate(captured_at, change_wait::Gate::Encoder),
+                            Decision::Network(block) => {
+                                change_wait.gate(now, block.into());
+                                blocked_change = recheck == Recheck::Transport;
+                                stamper.gated();
+                            }
+                            Decision::Cadence if pending_change => {
+                                let gate = if matches!(recheck, Recheck::Decoder(_)) {
+                                    change_wait::Gate::Decoder
+                                } else {
+                                    change_wait::Gate::Cadence
+                                };
+                                change_wait.gate(now, gate);
+                                if let Recheck::Decoder(at) | Recheck::Cadence(at) = recheck {
+                                    retry_at = Some(tokio::time::Instant::now()
+                                        + Duration::from_micros(at.since(link.now())));
+                                }
+                            }
+                            Decision::Unchanged | Decision::Cadence | Decision::Start => {}
                         }
-                        Decision::Cadence if pending_change => {
-                            // 限的是新画面入编。只重取最新内容，不积压截图，也不跳过已编码的参考链。
-                            let input = interactive
-                                .then(|| media.input_retry_at(now)).flatten();
-                            let decode = media.decode_retry_at(now);
-                            let gate = if decode.is_some() && decode >= input {
-                                change_wait::Gate::Decoder
-                            } else {
-                                change_wait::Gate::Cadence
-                            };
-                            change_wait.gate(now, gate);
-                            retry_at = decode.max(input).map(|at| {
-                                tokio::time::Instant::now() + Duration::from_micros(at.since(now))
-                            });
-                            continue;
-                        }
-                        Decision::Encoding | Decision::Unchanged | Decision::Cadence => continue,
-                    }
+                        continue;
+                    };
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
-                    let job = media.start_frame(allocation.at(link.now()), rtt);
+                    let job = media.start_frame(start, rtt);
                     frame_log.encoded(job.frame_id, captured);
                     let dispatched = link.now();
                     stamper.dispatched(dispatched, job.frame_id);
@@ -1582,6 +1581,9 @@ impl Accepted {
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
         buffer.flush(link.now(), true);
+        if let Some(line) = planning.take_line() {
+            crate::note!(info, target: "peerdesk::stats", "{line}");
+        }
         if let Some(line) = change_wait.take_line() {
             crate::note!(info, target: "peerdesk::stats", "{line}");
         }

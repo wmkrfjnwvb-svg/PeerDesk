@@ -746,18 +746,23 @@ impl<'a> Pair<'a> {
         } else {
             self.tx.expire_unacked(now);
         }
-        use peerdesk_core::media::admission::{Block, Decision};
-        let demand = self.tx.frame_demand(self.pending);
-        let allocation = self.tx.send_budget(&self.pacer);
-        let pacer_busy = self.tx.pacer_busy(allocation, self.pacing);
-        let slot = self
+        use peerdesk_core::media::{admission::Block, planner::Capture};
+        // 仿真只有源变化，没有真实输入序号。照常按采样时钟推进，不模拟额外唤醒。
+        let capture = if self.pending {
+            Capture::Changed
+        } else {
+            Capture::Idle
+        };
+        let plan = self
             .tx
-            .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
+            .plan_frame(now, &self.pacer, self.pacing, capture, self.encoding.busy());
+        let slot = plan.opportunity();
+        let demand = plan.demand();
         diag::event("admission", TraceKey::None, || {
             format!("changed={changed} demand={demand:?} slot={slot:?} queued_bytes={} flight_bytes={} fps={}",self.pacer.queued_bytes(),self.tx.in_flight(),self.tx.fps())
         });
         if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
-            log.opportunity(now, changed, demand, slot, self.pacer.queued_bytes());
+            log.opportunity(now, changed, &plan);
         }
         // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
         if self.trace_events && slot.wanted && slot.due {
@@ -768,7 +773,6 @@ impl<'a> Pair<'a> {
                 None => {}
             }
         }
-        let started = slot.decision() == Decision::Start;
         if let Some(video_frame) = video {
             self.opportunities.push(motion::Capture {
                 at_us: now.micros(),
@@ -781,8 +785,7 @@ impl<'a> Pair<'a> {
                 budget: None,
             });
         }
-        if started {
-            let start = allocation.at(now);
+        if let Some(start) = plan.into_start() {
             let budget = self.frame_path.as_ref().map(|_| {
                 let plan = self.tx.frame_budget_at(now);
                 frame_path::BudgetTrace {

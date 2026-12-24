@@ -107,10 +107,14 @@ impl SendBudget {
         true
     }
 
+    pub(super) fn occupancy_us(self, rate_bps: u64) -> u64 {
+        let media_us = self.reserved.media_bytes().saturating_mul(8_000_000) / rate_bps.max(1);
+        media_us.saturating_add(self.probe_us)
+    }
+
     #[must_use]
     pub fn busy(self, rate_bps: u64, interval_us: u64) -> bool {
-        let media_us = self.reserved.media_bytes().saturating_mul(8_000_000) / rate_bps.max(1);
-        media_us.saturating_add(self.probe_us) > interval_us
+        self.occupancy_us(rate_bps) > interval_us
     }
 }
 
@@ -119,12 +123,16 @@ impl super::MediaSender {
     /// 已有媒体或补片时保持采集时钟的排队上限。两种情况均保留完整预留。
     #[must_use]
     pub fn pacer_busy(&self, grant: SendBudget, pacing: bool) -> bool {
+        grant.busy(self.pacing_bps(pacing), self.queue_limit_us(grant))
+    }
+
+    pub(super) fn queue_limit_us(&self, grant: SendBudget) -> u64 {
         let fps = if grant.reserved.media_bytes() == 0 {
             self.fps()
         } else {
             self.cfg.fps
         };
-        grant.busy(self.pacing_bps(pacing), 1_000_000 / u64::from(fps.max(1)))
+        1_000_000 / u64::from(fps.max(1))
     }
 
     #[must_use]

@@ -1,6 +1,7 @@
 use peerdesk_core::cc::report::PacketKind;
 use peerdesk_core::media::admission::{Demand, Opportunity};
-use peerdesk_core::media::{Outgoing, FLAG_PARITY};
+use peerdesk_core::media::planner::{FramePlan, Resources};
+use peerdesk_core::media::{Outgoing, Traffic, FLAG_PARITY};
 use peerdesk_core::pacer::Credit;
 use peerdesk_core::Time;
 use std::io::{self, Write};
@@ -40,7 +41,8 @@ struct Attempt {
     source_changed: bool,
     demand: Demand,
     slot: Opportunity,
-    queued_bytes: usize,
+    traffic: Traffic,
+    resources: Resources,
 }
 
 impl Departures {
@@ -86,31 +88,28 @@ impl Departures {
         out.flush()
     }
 
-    pub(crate) fn opportunity(
-        &mut self,
-        at: Time,
-        source_changed: bool,
-        demand: Demand,
-        slot: Opportunity,
-        queued_bytes: usize,
-    ) {
+    pub(crate) fn opportunity(&mut self, at: Time, source_changed: bool, plan: &FramePlan) {
         self.attempts.push(Attempt {
             at,
             source_changed,
-            demand,
-            slot,
-            queued_bytes,
+            demand: plan.demand(),
+            slot: plan.opportunity(),
+            traffic: plan.queue(),
+            resources: plan.resources(),
         });
     }
 
     /// 每个采集时点都记录，包括未开始编码的机会。积压的变化与本次新变化分列。
     pub fn write_opportunities(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out, "at_us,source_changed,pending_change,encoder_request,loss_notice,view_change,restore_native,decision,encoding,due,pacer_busy,key_pending,recent_bytes,rate_window_bytes,frame_floor_bytes,queued_bytes,input_slot_busy,awaiting_input_receipt")?;
+        writeln!(out, "at_us,source_changed,pending_change,encoder_request,loss_notice,view_change,restore_native,decision,encoding,due,pacer_busy,key_pending,recent_bytes,rate_window_bytes,frame_floor_bytes,queued_bytes,input_slot_busy,awaiting_input_receipt,reference_reserve,follow_repair,service_bps,quote_bps,pacing_bps,rate_age_us,observed_queue_us,rtt_us,local_queue_us,local_limit_us,change_age_us,queued_original,queued_parity,queued_repair,queued_probe")?;
         for attempt in &self.attempts {
             let demand = attempt.demand;
             let slot = attempt.slot;
             let limit = slot.admission;
-            writeln!(
+            let r = attempt.resources;
+            let q = attempt.traffic;
+            let optional = |v: Option<u64>| v.map_or_else(|| "NA".to_owned(), |x| x.to_string());
+            write!(
                 out,
                 "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 attempt.at.micros(),
@@ -128,9 +127,28 @@ impl Departures {
                 limit.recent_bytes,
                 limit.rate_window_bytes,
                 limit.frame_floor_bytes,
-                attempt.queued_bytes,
+                q.media_bytes(),
                 limit.input_slot_busy,
                 limit.awaiting_input_receipt,
+            )?;
+            writeln!(
+                out,
+                ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                limit.reference_reserve,
+                limit.follow_repair,
+                r.service_bps,
+                r.quote_bps,
+                r.pacing_bps,
+                optional(r.rate_age_us),
+                optional(r.observed_queue_us.map(u64::from)),
+                r.rtt_us,
+                r.local_queue_us,
+                r.local_limit_us,
+                optional(r.change_age_us),
+                q.original,
+                q.parity,
+                q.repair,
+                q.probe
             )?;
         }
         out.flush()
@@ -217,21 +235,31 @@ mod tests {
         tx.set_view(Some((640, 360)));
         let now = Time(110);
         let demand = tx.frame_demand(true);
-        let slot = tx.request_frame(now, demand.wanted(), true, true);
+        let mut pacer = Pacer::new(now);
+        pacer.push_probe(ProbeCluster {
+            id: 1,
+            target_bps: 100_000,
+            packets: 10,
+        });
+        let plan = tx.plan_frame(
+            now,
+            &pacer,
+            true,
+            peerdesk_core::media::planner::Capture::Changed,
+            true,
+        );
         let mut log = Departures::default();
-        log.opportunity(now, false, demand, slot, 72);
+        log.opportunity(now, false, &plan);
         let mut raw = Vec::new();
         log.write_opportunities(&mut raw).unwrap();
         let csv = String::from_utf8(raw).unwrap();
         let data = csv.lines().nth(1).unwrap();
         assert!(data
             .starts_with("110,false,true,false,false,true,false,encoding,true,true,true,false,"));
-        assert!(csv
-            .lines()
-            .next()
-            .unwrap()
-            .ends_with(",queued_bytes,input_slot_busy,awaiting_input_receipt"));
-        assert!(data.ends_with(",72,false,false"));
+        let header = csv.lines().next().unwrap();
+        assert_eq!(header.split(',').count(), data.split(',').count());
+        assert!(header.contains(",queued_bytes,input_slot_busy,awaiting_input_receipt,"));
+        assert!(data.ends_with(&format!(",0,0,0,{}", plan.queue().probe)));
         assert_eq!(tx.frame_demand(true), demand);
     }
 

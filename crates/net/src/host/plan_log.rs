@@ -1,0 +1,133 @@
+//! 按会话每秒聚合一次。检查次数不是等待时长，实际等待由 change_wait 单独计时。
+//! 快照只记录同一次检查的量，避免把不同时刻的峰值拼在一起。
+use peerdesk_core::media::admission::{Block, Decision};
+use peerdesk_core::media::planner::FramePlan;
+use std::fmt::Write;
+
+#[derive(Default)]
+pub(super) struct PlanLog {
+    starts: u32,
+    busy: u32,
+    cadence: u32,
+    reference: u32,
+    flight: u32,
+    pacer: u32,
+    combined: u32,
+    flight_without_queue: u32,
+    worst: Option<Sample>,
+}
+
+struct Sample {
+    age_us: u64,
+    used: u64,
+    limit: u64,
+    queued_us: u64,
+    probe_bytes: u64,
+    repair_bytes: u64,
+    service_bps: u64,
+    quote_bps: u64,
+    pacing_bps: u64,
+    rate_age_us: Option<u64>,
+}
+
+impl PlanLog {
+    pub(super) fn observe(&mut self, plan: &FramePlan) {
+        if !plan.demand().changed {
+            return;
+        }
+        let slot = plan.opportunity();
+        let a = slot.admission;
+        let queue = plan.queue();
+        let r = plan.resources();
+        let counter = match slot.decision() {
+            Decision::Start => &mut self.starts,
+            Decision::Encoding => &mut self.busy,
+            Decision::Cadence => &mut self.cadence,
+            Decision::Network(Block::Reference) => &mut self.reference,
+            Decision::Network(Block::InFlight) => {
+                // 借用帧的回执等待不是字节超限。
+                if a.over_window() && queue.wire_bytes() == 0 {
+                    self.flight_without_queue += 1;
+                }
+                &mut self.flight
+            }
+            Decision::Network(Block::Pacer) => &mut self.pacer,
+            Decision::Unchanged => return,
+        };
+        *counter += 1;
+        let limits = [
+            slot.encoding,
+            !slot.due,
+            a.reference_blocked(),
+            a.over_window() || a.input_slot_busy || a.awaiting_input_receipt,
+            slot.pacer_busy,
+        ];
+        if limits.iter().filter(|&&b| b).count() > 1 {
+            self.combined += 1;
+        }
+        let age_us = r.change_age_us.unwrap_or_default();
+        if self.worst.as_ref().is_none_or(|s| age_us > s.age_us) {
+            self.worst = Some(Sample {
+                age_us,
+                used: a.recent_bytes.saturating_add(a.reference_reserve),
+                limit: a.rate_window_bytes.max(a.frame_floor_bytes),
+                queued_us: r.local_queue_us,
+                probe_bytes: queue.probe,
+                repair_bytes: queue.repair,
+                service_bps: r.service_bps,
+                quote_bps: r.quote_bps,
+                pacing_bps: r.pacing_bps,
+                rate_age_us: r.rate_age_us,
+            });
+        }
+    }
+
+    pub(super) fn take_line(&mut self) -> Option<String> {
+        let w = std::mem::take(self);
+        let s = w.worst?;
+        let mut line = format!(
+            "frame_plan v=1 start={} encoding={} cadence={} reference={} flight={} pacer={} concurrent_limits={} over_window_queue_empty={}",
+            w.starts, w.busy, w.cadence, w.reference, w.flight, w.pacer, w.combined, w.flight_without_queue
+        );
+        let _ = write!(line, " oldest_change_us={} used_bytes={} window_bytes={} queued_us={} probe_bytes={} repair_bytes={} service_bps={} quote_bps={} pacing_bps={} rate_age_us=",
+            s.age_us, s.used, s.limit, s.queued_us, s.probe_bytes, s.repair_bytes, s.service_bps, s.quote_bps, s.pacing_bps);
+        if let Some(age) = s.rate_age_us {
+            let _ = write!(line, "{age}");
+        } else {
+            line.push_str("NA");
+        }
+        Some(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlanLog;
+    use peerdesk_core::cc::probe::ProbeCluster;
+    use peerdesk_core::media::{planner::Capture, MediaSender, SenderConfig};
+    use peerdesk_core::pacer::Pacer;
+    use peerdesk_core::video::Codec;
+    use peerdesk_core::Time;
+
+    #[test]
+    fn sample_retains_joint_pressure_and_resets() {
+        let mut log = PlanLog::default();
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let mut pacer = Pacer::new(Time::ZERO);
+        log.observe(&tx.plan_frame(Time(1), &pacer, true, Capture::Idle, false));
+        assert!(log.take_line().is_none());
+        tx.screen_changed(Time(10));
+        log.observe(&tx.plan_frame(Time(20), &pacer, true, Capture::Changed, false));
+        pacer.push_probe(ProbeCluster {
+            id: 1,
+            target_bps: 100_000,
+            packets: 10,
+        });
+        log.observe(&tx.plan_frame(Time(90), &pacer, true, Capture::Changed, true));
+        let line = log.take_line().unwrap_or_default();
+        assert!(line.contains("start=1 encoding=1"));
+        assert!(line.contains("concurrent_limits=1 over_window_queue_empty=0 oldest_change_us=80"));
+        assert!(line.ends_with("rate_age_us=NA"));
+        assert!(log.take_line().is_none());
+    }
+}

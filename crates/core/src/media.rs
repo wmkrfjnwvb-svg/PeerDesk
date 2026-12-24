@@ -8,6 +8,7 @@
 //!   生成反馈。
 
 pub mod admission;
+pub mod planner;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
 use crate::video::RefineStatus;
@@ -1579,13 +1580,17 @@ impl MediaSender {
     /// 只读在途快照。下限取上个发布间隔的预算，不预支本次额度。
     #[must_use]
     pub fn admission(&self, now: Time) -> Admission {
+        self.admission_for(now, self.path_budget(self.clock))
+    }
+
+    fn admission_for(&self, now: Time, path: resources::Path) -> Admission {
         let recent = self
             .flight
             .recent_bytes(now, Admission::recent_us(self.rtt_us));
         let mut state = Admission::new(
             self.rtt_us,
-            self.rate_bps(),
-            self.frame_budget(),
+            path.target_bps,
+            path.inputs(self).share(self.frame_interval_us).bytes,
             recent.body,
             self.key_pending(),
         );
@@ -1614,13 +1619,19 @@ impl MediaSender {
         if !encoding {
             self.touch(now);
         }
-        let state = Opportunity {
-            wanted,
-            encoding,
-            pacer_busy,
-            due: self.due(now),
-            admission: self.admission(now),
-        };
+        self.record_opportunity(
+            now,
+            Opportunity {
+                wanted,
+                encoding,
+                pacer_busy,
+                due: self.due(now),
+                admission: self.admission(now),
+            },
+        )
+    }
+
+    fn record_opportunity(&mut self, now: Time, state: Opportunity) -> Opportunity {
         if let Decision::Network(block) = state.decision() {
             let cause = match block {
                 Block::Reference => NetCause::KeyPending,
@@ -2777,6 +2788,7 @@ impl MediaSender {
     }
 
     // 在途下限沿用上一帧已发布的间隔，不能预支下一帧的额度。
+    #[cfg(test)]
     fn frame_budget(&self) -> usize {
         self.budget_inputs(self.clock)
             .share(self.frame_interval_us)

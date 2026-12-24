@@ -39,7 +39,7 @@ impl log::Log for Lines {
     }
     fn log(&self, record: &log::Record<'_>) {
         let line = record.args().to_string();
-        if line.contains("操作") {
+        if line.contains("操作") || line.starts_with("frame_plan ") {
             self.0.lock().unwrap().push(line);
         }
     }
@@ -286,7 +286,14 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
     let render = u32::try_from(RENDER.as_millis()).unwrap();
     let keys = 6u16;
     let new = run(Caps::H264.with(Caps::INPUT_STAMP), keys).await;
-    for line in LINES.0.lock().unwrap().drain(..) {
+    let stats: Vec<_> = LINES.0.lock().unwrap().drain(..).collect();
+    assert!(stats.iter().any(|line| {
+        line.starts_with("frame_plan v=1 ")
+            && line.contains(" oldest_change_us=")
+            && line.contains(" window_bytes=")
+            && line.contains(" rate_age_us=")
+    }));
+    for line in stats {
         eprintln!("{line}");
     }
     eprintln!(

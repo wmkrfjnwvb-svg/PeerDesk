@@ -5,7 +5,10 @@ use crate::stage_feedback::receipt::DecodeWork;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Path {
+    /// 准入沿用估计器的目标。可持续服务和编码报价不能互作对方的上限。
+    pub target_bps: u64,
     pub rate_bps: u64,
+    pub quote_bps: u64,
     pub rtt_us: u64,
     pub deadline_us: u64,
     pub feedback: Option<Feedback>,
@@ -45,9 +48,9 @@ impl Path {
         }
     }
 
-    fn inputs(self, sender: &MediaSender) -> budget::Inputs {
+    pub(super) fn inputs(self, sender: &MediaSender) -> budget::Inputs {
         budget::Inputs {
-            link_bps: self.rate_bps,
+            link_bps: self.quote_bps,
             fps: u64::from(sender.fps()),
             profile: *sender.network.profile(),
             feedback: self.feedback,
@@ -69,11 +72,13 @@ impl MediaSender {
         } else {
             0
         };
+        let target_bps = self.network.encoding_bps_at(now);
+        let follow = self.follow_bps(now);
         Path {
-            rate_bps: self
-                .network
-                .encoding_bps_at(now)
-                .min(self.follow_bps(now).unwrap_or(u64::MAX)),
+            target_bps,
+            rate_bps: target_bps.min(follow.unwrap_or(u64::MAX)),
+            // 编码可使用跟发上沿的 1.7 倍，保留原本的细节预算，不给探测和补片加额度。
+            quote_bps: follow.map_or(target_bps, |rate| target_bps.min(rate * 17 / 10)),
             rtt_us: self.rtt_us,
             deadline_us: self.cfg.deadline_us,
             feedback,
@@ -91,12 +96,7 @@ impl MediaSender {
     }
 
     pub(super) fn budget_inputs(&self, now: Time) -> budget::Inputs {
-        let mut inputs = self.path_budget(now).inputs(self);
-        if let Some(rate) = self.follow_bps(now) {
-            // 在途按持续放行量留余量，编码仍允许靠近其上沿，减少细节损失。
-            inputs.link_bps = self.network.encoding_bps_at(now).min(rate * 17 / 10);
-        }
-        inputs
+        self.path_budget(now).inputs(self)
     }
 
     /// 只有本次会话最后提交的同一幅画面能报告解码压力。没有显示时钟时不能外推实显。
