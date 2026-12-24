@@ -1208,6 +1208,8 @@ trait Stage {
 
 /// 像素版：合成桌面出真像素，编解码器是真的，清晰度按亮度信噪比判。
 struct PixelStage {
+    #[cfg(feature = "h264-scroll-strip")]
+    display: probe_text::delta::Display,
     #[cfg(feature = "h264-probe-text")]
     patch: probe_text::Receiver,
     temporal: Option<peerdesk_core::temporal::Filter>,
@@ -1306,6 +1308,14 @@ impl Stage for PixelStage {
             self.patch.receive(body);
         }
 
+        #[cfg(feature = "h264-scroll-strip")]
+        if self.temporal.is_some() && header.flags & peerdesk_core::media::FLAG_PARITY == 0 {
+            self.patch.startup_packet(
+                now.micros(),
+                header.flags & peerdesk_core::pacer::FLAG_PADDING != 0,
+                body,
+            );
+        }
         let mut reconstructed = None;
         let frame = rx
             .on_datagram_observed(
@@ -1319,15 +1329,32 @@ impl Stage for PixelStage {
                         #[cfg(feature = "h264-probe-text")]
                         self.patch
                             .advance(id, (key, hint), (rgb.width(), rgb.height()));
-                        reconstructed = Some(filter.present(id, key, hint, rgb));
+                        #[cfg(feature = "h264-scroll-strip")]
+                        if self.display.active() {
+                            self.patch.stop();
+                            *filter = Default::default();
+                            reconstructed = Some(Arc::new(rgb.clone()));
+                            return;
+                        }
+                        let filtered = filter.present(id, key, hint, rgb);
+                        // A datagram can release several decoded frames before
+                        // presentation. Keep the newest reference for a strip
+                        // in this batch; presentation replaces it with the overlay.
+                        #[cfg(feature = "h264-scroll-strip")]
+                        self.display.update(&filtered);
+                        reconstructed = Some(filtered);
                     }
                 },
             )
             .ok()
             .flatten()?;
+        #[cfg(feature = "h264-scroll-strip")]
+        self.patch.before_present(now.micros(), frame.frame_id);
         let base = reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone()));
         #[cfg(feature = "h264-probe-text")]
         let base = self.patch.compose(frame.frame_id, base);
+        #[cfg(feature = "h264-scroll-strip")]
+        self.display.update(&base);
         self.shown = Some(base);
         Some(frame.frame_id)
     }
