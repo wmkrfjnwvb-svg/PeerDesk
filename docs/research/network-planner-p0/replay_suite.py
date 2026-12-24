@@ -68,12 +68,22 @@ def checked(folder, identity):
     return meta
 
 
+def use_temporal(src):
+    # session.rs rejects temporal RGB proof with an asynchronous decoder.
+    # Keep that world's original decoder and its measured wall-time floor.
+    for line in src.read_text().splitlines():
+        fields = line.partition('#')[0].split()
+        if fields and fields[0] == 'decode_time':
+            return fields[1:] == ['zero']
+    return True
+
+
 def replay(exe, binary_sha, policy, task, out, pause):
     group, key, src = task
     folder = out / group / key
     folder.mkdir(parents=True, exist_ok=True)
     mark = folder / 'manifest.json'
-    identity = dict(input=sha(src), binary=binary_sha, temporal=True, policy=policy)
+    identity = dict(input=sha(src), binary=binary_sha, temporal=use_temporal(src), policy=policy)
     if not mark.exists():
         while pause and pause.exists():
             time.sleep(1)
@@ -87,7 +97,8 @@ def replay(exe, binary_sha, policy, task, out, pause):
             stages = Path(tmp) / 'phases.csv'
             frames = Path(tmp) / 'frames.csv'
             with stages.open('w') as f, (folder / 'run.log').open('w') as err:
-                subprocess.run([exe, '--temporal', '--frames', frames, src],
+                command = [exe, '--temporal'] if identity['temporal'] else [exe]
+                subprocess.run([*command, '--frames', frames, src],
                                env=env, stdout=f, stderr=err, check=True)
             frames.replace(folder / 'frames.csv')
             stages.replace(folder / 'phases.csv')
@@ -103,7 +114,7 @@ def replay(exe, binary_sha, policy, task, out, pause):
 def assess(task, out, before, expected):
     group, key, src = task
     folder = out / group / key
-    identity = dict(input=sha(src), temporal=True)
+    identity = dict(input=sha(src), temporal=use_temporal(src))
     meta = checked(folder, identity)
     a = measure(folder)
     q = a[0]
@@ -118,7 +129,7 @@ def assess(task, out, before, expected):
     common = len(new)
     flags = []
     row = dict(group=group, case=key, input=identity['input'],
-               binary=meta['binary'], policy=meta['policy'], **q)
+               binary=meta['binary'], policy=meta['policy'], temporal=int(identity['temporal']), **q)
     if q['w18_pass'] == 0:
         flags.append('W18')
     if before:
@@ -192,12 +203,19 @@ def main():
     if args.binary:
         exe = args.binary.resolve()
         sha_cached = sha(exe)
-        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            pending = [pool.submit(replay, exe, sha_cached, args.policy, task, args.out, args.pause) for task in tasks]
+        # Finish jobs charged against wall time before spawning CPU-bound workers.
+        synchronous = []
+        for task in tasks:
+            if use_temporal(task[2]):
+                synchronous.append(task)
+            else:
+                replay(exe, sha_cached, args.policy, task, args.out, args.pause)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            pending = [pool.submit(replay, exe, sha_cached, args.policy, task, args.out, args.pause) for task in synchronous]
             for i, job in enumerate(concurrent.futures.as_completed(pending), 1):
                 group, key, _ = job.result()
-                if i % 25 == 0 or i == len(tasks):
-                    print(i, len(tasks), group, key, flush=True)
+                if i % 25 == 0 or i == len(synchronous):
+                    print(i + len(tasks) - len(synchronous), len(tasks), group, key, flush=True)
         if sha(exe) != sha_cached:
             raise ValueError('binary changed')
     kind = 'partial' if args.partial else ('selected' if args.groups else 'all')

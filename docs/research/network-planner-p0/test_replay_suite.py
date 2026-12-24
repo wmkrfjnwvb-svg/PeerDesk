@@ -63,6 +63,15 @@ class Restart(unittest.TestCase):
                 self.execute()
             run.assert_called_once()
 
+    def test_nonzero_decode_time_keeps_native_decoder(self):
+        self.source.write_text('decode_time zero')
+        self.assertTrue(suite.use_temporal(self.source))
+        self.source.write_text('# decode_time zero\ndecode_time fixed/50013\n')
+        with patch.object(subprocess, 'run', side_effect=self.simulate) as run:
+            self.execute()
+            self.assertNotIn('--temporal', run.call_args.args[0])
+        suite.checked(self.folder, {'temporal': False})
+
     def test_either_output_corrupted(self):
         with patch.object(subprocess, 'run', side_effect=self.simulate):
             self.execute()

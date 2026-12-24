@@ -2,6 +2,14 @@
 
 ## 当前分支交接 · 2026-12-24　统一网络调度 P0
 
+第 9 轮从 `perf/unified-network-planner@9579674` 接手。先看[完整输入清单与复现、回归定位](research/network-planner-p0/full.md)和[回环 219 ms 峰值复查](research/network-planner-p0/worker.md)。调度候选 `ecc4bd4` 仅在自有 H.264 仿真通过显式开关启用，产品和 WebRTC 默认路径未启用。RTT 约 40 ms 的双机目标仍是 P50 ≤ 65 ms、逐轮 P95 ≤ 75 ms，画质不降、卡顿不增。
+
+- 固定 98 场相对关闭策略冻结 48 → 3，动画 35 → 0，操作 10 → 0。剩余为 `cliff-scrolling-150` 和 `cliff-typing-153/155`。首片抢显会降阶段末画质，额外校验会推迟已有画面，均已撤回。对照见[变化](research/network-planner-p0/evidence/t9-focus.csv)和[采集](research/network-planner-p0/evidence/t9-focus-captures.csv)。19 幅短预览有真实刷新合并的风险。
+- A3 的 430 个世界均不变，4,035 次冻结仍在。额外复查的异步解码换窗有两对最长显示间隔增加，不能据此判全量稳定。全部桌面输入用 `replay_suite.py`，每个目录先核 manifest，汇总用 `suite_summary.py`。
+- 219.365 ms 样本的编码段估算有前提。新诊断在 `e7c5262`，空闲预备解码内存在 `1a06f21`，后者仍关闭。关闭追踪的四轮合并回环 P95 从 72.481 变为 77.576 ms，未通过。双缓冲和强制限核都未采用。没有新的 Mac → Windows 双机数据。不要拿仿真源变化等待代替双机输入到像素的时间。
+
+## 第 8 轮 · 回调峰值与编解码追踪
+
 第 8 轮从 `perf/unified-network-planner@ecc75d2` 接手。先读[回调峰值、编解码长尾与复查步骤](research/network-planner-p0/tail.md)和[每场结果](research/network-planner-p0/evidence/t8-runs.csv)。RTT 约 40 ms 的双机目标为 P50 ≤ 65 ms、P95 ≤ 90 ms，再冲 P95 ≤ 75 ms。真机基线仍为 84.875 / 123.889 ms。
 
 - 第 7 轮峰值差 12.083 ms 来自不同操作。取图点前差 8.313 ms，之后差 3.770 ms。与同轮同编号比，开启前台的 #42 在取图点之后多等 67.617 ms，与进程外 77.69 ms 采样空档大致重叠。原日志无法再细分。新日志发现编码完成后、QUIC 传输中和解码时均会出现长尾，单独开 `input-trace` 可按帧号和视频序号复查。

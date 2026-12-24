@@ -34,7 +34,7 @@ def summarize(baseline, trial, dest):
     for row in rows:
         key = row['group'], row['case']
         before = controls[key]
-        for name in ['world_hash', 'input', 'changes']:
+        for name in ['world_hash', 'input', 'changes', 'temporal']:
             if before[name] != row[name]:
                 raise ValueError(f'input mismatch for {key}')
         for name in ['frames', 'phases']:
@@ -45,6 +45,7 @@ def summarize(baseline, trial, dest):
         item = (before, row, old, new)
         groups[row['group']].append(item)
         groups['all-entries'].append(item)
+        groups['synchronous' if row['temporal'] == '1' else 'wall-decode'].append(item)
         if row['group'].startswith('p0-'):
             groups['p0'].append(item)
         if row['world_hash'] not in seen:
