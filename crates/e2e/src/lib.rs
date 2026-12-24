@@ -22,6 +22,8 @@ pub mod motion;
 pub mod nettype;
 pub mod pdsr_join;
 pub mod population;
+#[cfg(feature = "h264-probe-text")]
+mod probe_text;
 pub mod quality;
 pub mod report;
 pub mod rfc8867;
@@ -1206,6 +1208,8 @@ trait Stage {
 
 /// 像素版：合成桌面出真像素，编解码器是真的，清晰度按亮度信噪比判。
 struct PixelStage {
+    #[cfg(feature = "h264-probe-text")]
+    patch: probe_text::Receiver,
     temporal: Option<peerdesk_core::temporal::Filter>,
     desk: RealisticDesktop,
     /// 控制端现在显示的画面。
@@ -1297,6 +1301,11 @@ impl Stage for PixelStage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32> {
+        #[cfg(feature = "h264-probe-text")]
+        if self.temporal.is_some() && header.flags & peerdesk_core::pacer::FLAG_PADDING != 0 {
+            self.patch.receive(body);
+        }
+
         let mut reconstructed = None;
         let frame = rx
             .on_datagram_observed(
@@ -1307,13 +1316,19 @@ impl Stage for PixelStage {
                 body,
                 |id, key, hint, rgb| {
                     if let Some(filter) = &mut self.temporal {
+                        #[cfg(feature = "h264-probe-text")]
+                        self.patch
+                            .advance(id, (key, hint), (rgb.width(), rgb.height()));
                         reconstructed = Some(filter.present(id, key, hint, rgb));
                     }
                 },
             )
             .ok()
             .flatten()?;
-        self.shown = Some(reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone())));
+        let base = reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone()));
+        #[cfg(feature = "h264-probe-text")]
+        let base = self.patch.compose(frame.frame_id, base);
+        self.shown = Some(base);
         Some(frame.frame_id)
     }
 
