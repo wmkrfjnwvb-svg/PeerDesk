@@ -9,6 +9,10 @@ def read(path):
     events, frames, packets, reads, samples = {}, {}, {}, {}, []
     pauses, relay = [], []
     reports, results = [], []
+    # 单会话只有一个编码线程、一个解码线程。媒体库不知道视频帧号，
+    # 内层时间点只能归到该线程当前正在处理的唯一帧。
+    workers = {}
+    inner = {"convert": "encode", "h264": "decode", "nv12": "decode"}
     for line in path.read_text(encoding="utf-8").splitlines():
         key, _, data = line.partition("=")
         if line.startswith("test result:"):
@@ -38,6 +42,18 @@ def read(path):
                     raise ValueError(f"{path}: 操作 {ident} 多次取图")
                 reads[int(ident)] = at
             else:
+                if label in inner:
+                    if inner[label] not in workers:
+                        raise ValueError(f"{path}: 没有进行中的任务 {label}")
+                    ident = workers[inner[label]]
+                elif label in ("encode_start", "decode_start"):
+                    worker = label.split("_")[0]
+                    if worker in workers:
+                        raise ValueError(f"{path}: 同时有多个 {worker} 任务")
+                    workers[worker] = ident
+                elif label in ("encode_end", "decode_end"):
+                    if workers.pop(label.split("_")[0], None) != ident:
+                        raise ValueError(f"{path}: 任务帧号不符 {label} {ident}")
                 f = events.setdefault(int(ident), {})
                 if label in f:
                     raise ValueError(f"{path}: 帧 {ident} 重复阶段 {label}，请核对分片和重传")
@@ -82,16 +98,28 @@ def read(path):
                 stages[work + "_cpu"] = f[work + "_end_cpu"] - f[work + "_start_cpu"]
             else:
                 stages[work + "_cpu"] = None
+        parts = {}
+        if "convert" in f:
+            parts["convert"] = f["convert"] - f["encode_start"]
+            if not 0 <= parts["convert"] <= stages["encode"]:
+                raise ValueError(f"{path}: 转换计时超出编码范围")
+        if "h264" in f or "nv12" in f:
+            if not ("h264" in f and "nv12" in f
+                    and f["decode_start"] <= f["h264"] <= f["nv12"] <= f["decode_end"]):
+                raise ValueError(f"{path}: 软件解码阶段缺失或乱序")
+            parts["h264"] = f["h264"] - f["decode_start"]
+            parts["nv12"] = f["nv12"] - f["h264"]
+            parts["rest"] = f["decode_end"] - f["nv12"]
         yield dict(run=path.stem, op=op, frame=frame, seq=f["seq"], offset=at, up=up,
                    app=app, pickup=pickup, **stages, post=post, total=total,
-                   watch_gap=gap, steal_ticks=lost, relay_late=late, psnr=row[-1])
+                   watch_gap=gap, steal_ticks=lost, relay_late=late, psnr=row[-1], **parts)
 
 
 def summary(rows):
     for k in ("read", "plan", "encode_queue", "encode", "encode_cpu", "return_to_host",
               "packetize", "pace", "transport", "assemble", "decode_queue", "decode",
-              "decode_cpu", "handoff", "post", "total"):
-        xs = sorted(row[k] for row in rows if row[k] is not None)
+              "decode_cpu", "handoff", "post", "total", "convert", "h264", "nv12", "rest"):
+        xs = sorted(row[k] for row in rows if row.get(k) is not None)
         if xs:
             print(k, *[xs[ceil(len(xs)*q)-1] for q in (.5, .95, 1)])
 
@@ -106,6 +134,7 @@ if __name__ == "__main__":
     rows = [row for log in args.logs for row in read(log)]
     summary(rows)
     with args.out.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, rows[0], lineterminator="\n")
+        fields = dict.fromkeys(k for row in rows for k in row)
+        writer = csv.DictWriter(f, fields, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)

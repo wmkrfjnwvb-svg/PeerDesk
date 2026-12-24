@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [features]
 # 单会话回环诊断。按同一进程的单调时钟记录帧号、视频序号和执行阶段。
-input-trace = []
+input-trace = ["peerdesk-media?/input-trace"]
 # 会话调度试验。控制组合必须在会话开始时选定。
 h264-plan-clock = ["peerdesk-core/h264-plan-clock"]
 h264-plan-reserve = ["peerdesk-core/h264-plan-reserve"]

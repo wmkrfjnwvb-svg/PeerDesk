@@ -2097,6 +2097,8 @@ impl H264Encoder {
         let (w, h, hw) = match input {
             Input::Rgb(screen, shared) => {
                 let (w, h) = self.rgb_planes(screen, shared, size)?;
+                #[cfg(feature = "input-trace")]
+                log::info!(target: "peerdesk::input_trace", "convert,0,0");
                 self.convert_us = micros_since(converting);
                 let encoding = std::time::Instant::now();
                 let hw = self.encode_hardware(w, h, bps, changed);
@@ -3006,6 +3008,8 @@ impl VideoDecoder for H264Decoder {
             return Err(Error::Inconsistent("解出的画面比帧头说的小"));
         }
         // OpenH264 出的是 I420：亮度照拷、色度交错成 NV12，不转颜色（界面在显卡上转）
+        #[cfg(feature = "input-trace")]
+        log::info!(target: "peerdesk::input_trace", "h264,0,0");
         let (ys, us, vs) = yuv.strides();
         let nv12 = Nv12::from_i420(
             header.width,
@@ -3014,6 +3018,8 @@ impl VideoDecoder for H264Decoder {
             (yuv.u(), us),
             (yuv.v(), vs),
         )?;
+        #[cfg(feature = "input-trace")]
+        log::info!(target: "peerdesk::input_trace", "nv12,0,0");
         Ok(Some(Picture::Nv12(std::sync::Arc::new(nv12))))
     }
 

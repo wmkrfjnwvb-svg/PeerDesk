@@ -52,6 +52,8 @@ libc = "0.2"
 libc = "0.2"
 
 [features]
+# 仅供回环诊断。相邻的编解码起止标记提供帧号。
+input-trace = []
 # 单独对照 CPU 整帧转换，借用偶数尺寸的 RGB 像素。
 borrow-rgb = []
 # 从源码编译 OpenH264（开发、测试、CI）。发布版改为运行时加载 Cisco 官方的二进制（以后加 `libloading`）。
