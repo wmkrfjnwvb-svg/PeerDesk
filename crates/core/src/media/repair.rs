@@ -221,8 +221,9 @@ impl Round {
         id: Fragment,
         inventory: &Inventory<'a>,
         planned: &BTreeSet<Fragment>,
+        current: Result<&'a Kept, Reason>,
     ) -> (Decision, Option<&'a Outgoing>) {
-        let k = match inventory.current(id.0) {
+        let k = match current {
             Ok(k) => k,
             Err(reason) => return (self.decide(id, None, reason), None),
         };
@@ -260,13 +261,24 @@ impl Round {
             approved: self.now,
             ..Plan::default()
         };
+        // 整帧请求会展开为同一帧的连续缺片。计划期间缓存和在途快照只读，
+        // 相邻片可复用查询结果，重传资格和计费仍逐片检查。
+        let mut cached = None;
         for (index, &id) in requests.iter().enumerate() {
             if self.used_bytes >= self.allowance_bytes {
                 plan.capped = count(requests.len() - index);
                 observe(self.decide(id, None, Reason::Capped(plan.capped)));
                 break;
             }
-            let (decision, packet) = self.check(id, inventory, &plan.reserved);
+            let current = match cached {
+                Some((frame, found)) if frame == id.0 => found,
+                _ => {
+                    let found = inventory.current(id.0);
+                    cached = Some((id.0, found));
+                    found
+                }
+            };
+            let (decision, packet) = self.check(id, inventory, &plan.reserved, current);
             #[cfg(feature = "network-trace")]
             inventory.trace_evidence(decision);
             observe(decision);
@@ -526,13 +538,11 @@ impl HeadGap {
         if let Some(packet) = frame.packets.get(usize::from(id.1)) {
             // 按同一层的包体字节核算。Kept 只含原片，校验片不能扩大额外补发额度。
             if self.bounded {
-                let original = frame
-                    .packets
-                    .iter()
-                    .fold(0usize, |sum, p| sum.saturating_add(p.body.len()));
-                if !self.can_duplicate(packet.body.len(), original) {
-                    return false;
-                }
+                let mut original = 0usize;
+                return frame.packets.iter().any(|p| {
+                    original = original.saturating_add(p.body.len());
+                    self.can_duplicate(packet.body.len(), original)
+                });
             }
             return true;
         }

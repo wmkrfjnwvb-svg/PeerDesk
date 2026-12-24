@@ -202,8 +202,19 @@ fn accumulate_block(words: &mut [u64], data: &[&[u8]], m: usize, block: usize) {
         let first = (low + 8 - (m % 8)) % 8;
         for (i, bytes) in data.iter().enumerate().skip(first).step_by(8) {
             let row = packed_products(block ^ ((m + i) / 8));
-            for (word, &byte) in words.iter_mut().zip(*bytes) {
-                *word ^= row.get(usize::from(byte)).copied().unwrap_or(0);
+            // 和 mul_add 一样显式展开短循环，短片不读取末尾填充。
+            let product = |x: u8| row.get(usize::from(x)).copied().unwrap_or(0);
+            let len = words.len().min(bytes.len());
+            let (out, tail) = words.split_at_mut(len).0.as_chunks_mut::<4>();
+            let (data, rest) = bytes.split_at(len).0.as_chunks::<4>();
+            for ([a, b, c, d], &[x, y, z, w]) in out.iter_mut().zip(data) {
+                *a ^= product(x);
+                *b ^= product(y);
+                *c ^= product(z);
+                *d ^= product(w);
+            }
+            for (word, &byte) in tail.iter_mut().zip(rest) {
+                *word ^= product(byte);
             }
         }
     }
@@ -238,10 +249,13 @@ fn add_lanes<'a>(
 /// 没有数据分片，或 k + m 超过 256。
 pub fn encode(data: &[&[u8]], m: usize) -> Result<Vec<Vec<u8>>, Error> {
     let k = data.len();
-    if k == 0 || k + m > 256 {
+    if k == 0 || k.saturating_add(m) > 256 {
         return Err(Error::InvalidArgument(
             "RS：分片数不合法（要求 1 ≤ k，k + m ≤ 256）",
         ));
+    }
+    if m == 0 {
+        return Ok(Vec::new());
     }
     let len = data.iter().map(|d| d.len()).max().unwrap_or(0);
     // 只有一个校验片时首项系数为 inv(1)=1。复制首片后只计算其余项。
@@ -293,7 +307,7 @@ pub fn reconstruct(
         .filter_map(|(j, p)| p.map(|p| (j, p)))
         .take(missing.len())
         .collect();
-    if rows.len() < missing.len() || k + m > 256 {
+    if rows.len() < missing.len() || k.saturating_add(m) > 256 {
         return None;
     }
     let len = rows.iter().map(|(_, p)| p.len()).max().unwrap_or(0);
@@ -353,20 +367,19 @@ pub fn reconstruct(
                 }
             }
         }
-        let pivot_row = a.get(col).cloned().unwrap_or_default();
-        let pivot_rhs = s.get(col).cloned().unwrap_or_default();
-        for r in 0..n {
-            if r == col {
-                continue;
-            }
-            // 系数为 0 时乘出来全是 0，异或不变（mul_add 直接返回）
-            let factor = a.get(r).and_then(|row| row.get(col)).copied().unwrap_or(0);
-            for (row, rhs) in a.get_mut(r).into_iter().zip(s.get_mut(r)) {
-                for (v, p) in row.iter_mut().zip(&pivot_row) {
-                    *v ^= mul(factor, *p);
-                }
-                mul_add(rhs, &pivot_rhs, factor);
-            }
+        // 同时借用主元和主元两侧的行，避免逐列复制主元及整片载荷。
+        let (before, rest) = a.split_at_mut(col);
+        let (pivot_row, after) = rest.split_first_mut()?;
+        let (left, rest) = s.split_at_mut(col);
+        let (pivot_rhs, right) = rest.split_first_mut()?;
+        for (row, rhs) in before
+            .iter_mut()
+            .chain(after)
+            .zip(left.iter_mut().chain(right))
+        {
+            let factor = *row.get(col)?;
+            mul_add(row, pivot_row, factor);
+            mul_add(rhs, pivot_rhs, factor);
         }
     }
     Some(missing.into_iter().zip(s).collect())
