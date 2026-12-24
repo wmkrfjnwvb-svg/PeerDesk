@@ -294,6 +294,17 @@ pub fn reconstruct(
     parity: &[Option<&[u8]>],
     m: usize,
 ) -> Option<Vec<(usize, Vec<u8>)>> {
+    reconstruct_with_extra(data, parity, m, None)
+}
+
+// Extra evidence belongs to the preview only. Keep the original column
+// offset m; changing it would invalidate every existing parity equation.
+fn reconstruct_with_extra(
+    data: &[Option<&[u8]>],
+    parity: &[Option<&[u8]>],
+    m: usize,
+    extra: Option<(usize, &[u8])>,
+) -> Option<Vec<(usize, Vec<u8>)>> {
     let k = data.len();
     let missing: Vec<usize> = (0..k)
         .filter(|i| data.get(*i).is_some_and(Option::is_none))
@@ -305,6 +316,7 @@ pub fn reconstruct(
         .iter()
         .enumerate()
         .filter_map(|(j, p)| p.map(|p| (j, p)))
+        .chain(extra)
         .take(missing.len())
         .collect();
     if rows.len() < missing.len() || k.saturating_add(m) > 256 {
@@ -571,10 +583,30 @@ mod tests {
 }
 
 #[cfg(feature = "h264-recovery-preview")]
-pub(crate) fn first_repair_row(bytes: &[u8], width: usize, m: usize) -> Vec<u8> {
+pub(crate) fn preview_row<'a>(
+    shards: impl ExactSizeIterator<Item = &'a [u8]>,
+    width: usize,
+    m: usize,
+) -> Vec<u8> {
+    // X = [0, m), Y = [m, m+k). Index 255 is distinct from every
+    // original variable and row unless all field elements are in use.
+    let j = if m + shards.len() < 256 { 255 } else { 0 };
     let mut row = vec![0; width];
-    for (i, shard) in bytes.chunks(width).enumerate() {
-        mul_add(&mut row, shard, coef(0, i, m));
+    for (i, shard) in shards.enumerate() {
+        mul_add(&mut row, shard, coef(j, i, m));
     }
     row
+}
+
+#[cfg(feature = "h264-recovery-preview")]
+pub(crate) fn reconstruct_preview(
+    data: &[Option<&[u8]>],
+    parity: &[Option<&[u8]>],
+    extra: &[u8],
+) -> Option<Vec<(usize, Vec<u8>)>> {
+    let m = parity.len();
+    if data.len() + m >= 256 {
+        return None;
+    }
+    reconstruct_with_extra(data, parity, m, Some((255, extra)))
 }

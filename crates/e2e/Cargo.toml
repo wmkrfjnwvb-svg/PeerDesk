@@ -10,6 +10,7 @@ publish = false
 [features]
 h264-recovery-preview = ["peerdesk-core/h264-recovery-preview"]
 h264-idle-text = ["h264-probe-text"]
+h264-startup-text = ["h264-idle-text"]
 # Opt-in simulation of lossless text in already scheduled probe padding.
 h264-probe-text = ["peerdesk-core/h264-probe-text"]
 # 仅用于两端明确开启 --temporal 的 H.264 仿真。

@@ -804,7 +804,6 @@ impl Reassembler {
             || p.parts.len() > 128
             || !extra.parity
             || extra.header.frag_index != 0
-            || p.parity.first().is_some_and(Option::is_some)
             || p.have + p.parity.iter().flatten().count() + 1 != p.parts.len()
         {
             return None;
@@ -823,11 +822,72 @@ impl Reassembler {
         {
             return None;
         }
-        let mut trial = Self::new(self.deadline_us, 1);
-        trial.fec = self.fec;
-        trial.floor = self.floor;
-        trial.pending.insert(id, p.clone());
-        let first = trial.push(now, extra).ok()??;
+        let m = usize::from(extra.header.frag_count);
+        if p.parts.len() + m == 256 {
+            // A full field has no spare coordinate. Only use row zero when missing.
+            if p.parity.first().is_some_and(Option::is_some) {
+                return None;
+            }
+            let mut trial = Self::new(self.deadline_us, 1);
+            trial.fec = self.fec;
+            trial.floor = self.floor;
+            trial.pending.insert(id, p.clone());
+            return Some([trial.push(now, extra).ok()??, a.clone(), b.clone()]);
+        }
+        let mut r = Reader::new(&extra.data);
+        let k = usize::from(r.u16().ok()?);
+        let width = usize::from(r.u16().ok()?);
+        let tail = usize::from(r.u16().ok()?);
+        let row = r.rest();
+        if k != p.parts.len()
+            || !(1..=k).contains(&m)
+            || row.len() != width
+            || !(1..=width).contains(&tail)
+            || (!p.parity.is_empty() && p.parity.len() != m)
+        {
+            return None;
+        }
+        let mut parity = vec![None; m];
+        for (slot, source) in parity.iter_mut().zip(&p.parity) {
+            match source {
+                None => {}
+                Some(Parity::Rs {
+                    len,
+                    last_len,
+                    data,
+                }) if usize::from(*len) == width
+                    && usize::from(*last_len) == tail
+                    && data.len() == width =>
+                {
+                    *slot = Some(data.as_slice())
+                }
+                Some(_) => return None,
+            }
+        }
+        let mut parts: Vec<_> = p.parts.iter().map(Option::as_deref).collect();
+        let rebuilt = crate::rs::reconstruct_preview(&parts, &parity, row)?;
+        for (i, data) in &rebuilt {
+            let want = if *i + 1 == k { tail } else { width };
+            if data.len() != width || data.iter().skip(want).any(|b| *b != 0) {
+                return None;
+            }
+            *parts.get_mut(*i)? = Some(data.get(..want)?);
+        }
+        let mut bytes = Vec::with_capacity((k - 1) * width + tail);
+        for (i, slot) in parts.into_iter().enumerate() {
+            let part = slot?;
+            if part.len() != if i + 1 == k { tail } else { width } {
+                return None;
+            }
+            bytes.extend_from_slice(part);
+        }
+        let first = Frame {
+            frame_id: id,
+            ref_frame: prev,
+            data: bytes,
+            first_seen: p.first_seen,
+            completed: now,
+        };
         Some([first, a.clone(), b.clone()])
     }
 
