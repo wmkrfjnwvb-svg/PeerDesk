@@ -1,5 +1,8 @@
 //! 反馈对发送队列的影响。只有仲裁决定撤销和插入顺序，节奏器持有队列和令牌。
 
+#[cfg(feature = "h264-plan-repair")]
+mod reference;
+
 use super::{MediaSender, Outgoing, PacketKind};
 use crate::pacer::Pacer;
 use std::collections::BTreeSet;
@@ -149,6 +152,10 @@ impl MediaSender {
                 ));
             }
             pacer.limit_frame(limit);
+            #[cfg(feature = "h264-plan-repair")]
+            if self.plan_repair_enabled() {
+                self.protect_reference(now, pacer, frame);
+            }
         } else if let Some(id) = pacer.limited_frame() {
             if !self.reports
                 || !self

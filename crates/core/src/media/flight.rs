@@ -102,6 +102,15 @@ impl Flight {
         self.0.iter().map(|frame| &frame.pending)
     }
 
+    /// 实际发布过的校验片数。编码报价不保证与最终分片布局一致。
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) fn protection(&self, id: u32) -> usize {
+        self.0
+            .iter()
+            .find(|f| f.pending.id == id)
+            .map_or(0, |f| f.total.saturating_sub(f.data))
+    }
+
     pub(super) fn protected_progress(&self, id: u32) -> bool {
         self.0
             .iter()

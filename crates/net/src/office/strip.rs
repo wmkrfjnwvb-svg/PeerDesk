@@ -32,6 +32,17 @@ fn bounds(old: &Screen, new: &Screen, (x, y, w, h): Rect) -> Option<Rect> {
 }
 
 pub(super) fn encode(old: &Screen, new: &Screen) -> Option<Vec<u8>> {
+    encode_with_budget(old, new, None)
+}
+
+/// Encode additional exact source pixels only in the original strip budget.
+/// The sender's old screen can be sharper than the receiver's H.264 anchor.
+/// Pixel equality at the sender alone therefore cannot guarantee a clean gap.
+pub(super) fn encode_exposed(old: &Screen, new: &Screen, max_len: usize) -> Option<Vec<u8>> {
+    encode_with_budget(old, new, Some(max_len.min(usize::from(u16::MAX) - 1)))
+}
+
+fn encode_with_budget(old: &Screen, new: &Screen, budget: Option<usize>) -> Option<Vec<u8>> {
     let Visible { motion: m, exclude } = Visible::detect(old, new)?;
     if m.dx != 0 || m.dy == 0 {
         return None;
@@ -49,12 +60,61 @@ pub(super) fn encode(old: &Screen, new: &Screen) -> Option<Vec<u8>> {
     // Visible::detect verifies every overlapping pixel outside the exclusion.
     // Both remaining regions are initially left in place. Encode their
     // differences from the unshifted surface, including any new white gaps.
-    let mut fixes = [bounds(old, new, (m.x, y, m.width, d)), None];
-    if exclude.is_some() {
-        fixes[1] = bounds(old, new, (l, t, r - l, b - t))
+    let gap = (m.x, y, m.width, d);
+    let occlusion = exclude.map(|_| (l, t, r - l, b - t));
+    let tight = bounds(old, new, gap);
+    let hidden = occlusion.and_then(|rect| bounds(old, new, rect));
+    let mut strip = correction(new, tight)?;
+    let mut cover = correction(new, hidden)?;
+    if let Some(cap) = budget {
+        let space = cap.checked_sub(out.len() + 1)?;
+        // Preserve all mandatory differences. A larger rectangle is always a
+        // superset of the old correction, and fits together with the other one.
+        expand(
+            new,
+            gap,
+            tight,
+            space.saturating_sub(cover.len()),
+            &mut strip,
+        );
+        if let Some(rect) = occlusion {
+            expand(
+                new,
+                rect,
+                hidden,
+                space.saturating_sub(strip.len()),
+                &mut cover,
+            );
+        }
+        if strip.len() + cover.len() > space {
+            return None;
+        }
     }
-    out.push(u8::try_from(fixes.iter().flatten().count()).ok()?);
-    for rect in fixes.into_iter().flatten() {
+    out.push(u8::from(!strip.is_empty()) + u8::from(!cover.is_empty()));
+    out.extend(strip);
+    out.extend(cover);
+    Some(out)
+}
+
+fn expand(new: &Screen, full: Rect, tight: Option<Rect>, room: usize, packet: &mut Vec<u8>) {
+    if room < 14 || tight == Some(full) {
+        return;
+    }
+    // A full-width band may exceed the tile codec's area limit. Retain its
+    // changed columns and extend them vertically through the whitespace.
+    let columns = tight.map(|(x, _, w, _)| (x, full.1, w, full.3));
+    let alternate = columns.filter(|r| *r != full && Some(*r) != tight);
+    for rect in [Some(full), alternate].into_iter().flatten() {
+        if let Some(candidate) = correction(new, Some(rect)).filter(|bytes| bytes.len() <= room) {
+            *packet = candidate;
+            break;
+        }
+    }
+}
+
+fn correction(new: &Screen, area: Option<Rect>) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(rect) = area {
         let (x, y, w, h) = rect;
         if let Some(bytes) = tile::pack_strip(new.width(), new.height(), new.pixels(), rect) {
             // The strip already fixes the tile codec, reference and canvas.
@@ -198,6 +258,59 @@ mod tests {
                     assert!(bytes.len() + 7 + peerdesk_core::video::FRAME_HEADER_LEN <= 398);
                 }
                 assert_eq!(apply(&old, &bytes).unwrap().diff(desk.screen()), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unchanged_margin_in_the_new_gap_replaces_lossy_reference_pixels() {
+        let mut old = Screen::new(48, 20, 0xffffff);
+        for y in 0..16 {
+            old.fill(0, y, 48, 1, u32::from(y) * 0x010101);
+        }
+        old.fill(8, 16, 10, 4, 0);
+        let mut new = Screen::new(48, 20, 0xffffff);
+        for y in 0..16 {
+            new.row_mut(0, y, 48).copy_from_slice(old.row(0, y + 4, 48));
+        }
+        let mut lossy = old.clone();
+        lossy.fill(0, 16, 8, 4, 0xeeeeee);
+        let legacy = encode(&old, &new).unwrap();
+        let full = encode_exposed(&old, &new, legacy.len()).unwrap();
+        assert_eq!(full.len(), legacy.len());
+        assert!(encode_exposed(&old, &new, full.len() - 1).is_none());
+        let old_view = apply(&lossy, &legacy).unwrap();
+        let view = apply(&lossy, &full).unwrap();
+        for y in 16..20 {
+            assert_ne!(old_view.row(0, y, 48), new.row(0, y, 48));
+            assert_eq!(view.row(0, y, 48), new.row(0, y, 48));
+        }
+    }
+
+    #[test]
+    fn extra_corrections_do_not_displace_required_pixels_or_exceed_the_budget() {
+        let mut desk = crate::content::RealisticDesktop::new(1440, 900, 1).unwrap();
+        for step in [1, 3, 2] {
+            let old = desk.screen().clone();
+            for _ in 0..step {
+                desk.step(crate::content::Action::Scrolling).unwrap();
+            }
+            let new = desk.screen();
+            let legacy = encode(&old, new).unwrap();
+            let mut lossy = old.clone();
+            lossy.fill(0, 0, old.width(), old.height(), 0xdddddd);
+            let reference = apply(&lossy, &legacy).unwrap();
+            for cap in [legacy.len(), 2048] {
+                let payload = encode_exposed(&old, new, cap).unwrap();
+                assert!(payload.len() <= cap);
+                assert_eq!(apply(&old, &payload).unwrap().diff(new), 0);
+                let view = apply(&lossy, &payload).unwrap();
+                assert!(view
+                    .pixels()
+                    .iter()
+                    .zip(reference.pixels())
+                    .zip(new.pixels())
+                    .all(|((got, before), source)| got == before || got == source));
             }
         }
     }

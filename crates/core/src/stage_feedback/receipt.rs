@@ -62,6 +62,10 @@ pub(crate) struct DecodeWork {
 }
 
 impl DecodeWork {
+    pub(crate) fn completion_us(self) -> u64 {
+        self.queue_us.saturating_add(self.service_us)
+    }
+
     pub(crate) fn backlogged(self, interval_us: u64) -> bool {
         self.queue_us >= interval_us && self.service_us >= interval_us
     }

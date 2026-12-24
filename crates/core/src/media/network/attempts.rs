@@ -60,6 +60,9 @@ struct Slot {
     latest: Option<Attempt>,
     queued: Option<Time>,
     received_at: Option<Time>,
+    // 提前补尾不能令显式缺片请求推迟一整个往返。
+    #[cfg(feature = "h264-plan-repair")]
+    protection: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +159,29 @@ impl Attempts {
         Some(high.saturating_add(high - low))
     }
 
+    /// 原片连续签收到回报前沿，且本轮前沿确实向前移动。若前缀有洞、存在
+    /// 任一补发、尾部尚未交网或进度来自其他路径，不能将尾部缺片归为在途。
+    #[cfg(feature = "h264-plan-repair")]
+    pub fn advancing_suffix(&self, frame: u32, now: Time) -> Option<u16> {
+        let slots = self.frames.get(&frame)?;
+        let n = slots.iter().take_while(|s| s.received_at.is_some()).count();
+        let boundary = slots.get(n.checked_sub(1)?)?.latest?;
+        if boundary.report != Some((now, true)) || Some(boundary.seq) != self.high {
+            return None;
+        }
+        for (i, slot) in slots.iter().enumerate() {
+            let packet = slot.latest?;
+            if packet.kind != PacketKind::Media
+                || self.path_since.is_some_and(|at| packet.at <= at)
+                || slot.queued.is_some()
+                || (i >= n && (packet.report.is_some() || !newer(packet.seq, boundary.seq)))
+            {
+                return None;
+            }
+        }
+        u16::try_from(n).ok().filter(|_| n < slots.len())
+    }
+
     pub fn after_frontier(&self, seq: u32) -> bool {
         self.high.is_none_or(|old| newer(seq, old))
     }
@@ -189,7 +215,29 @@ impl Attempts {
 
     pub fn queue(&mut self, id: Fragment, at: Time) {
         if let Some(slot) = self.slot_mut(id) {
+            #[cfg(feature = "h264-plan-repair")]
+            if slot.queued.is_none() {
+                slot.protection = false;
+            }
             slot.queued.get_or_insert(at);
+        }
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
+    pub fn queue_protection(&mut self, id: Fragment, at: Time) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.queued = Some(at);
+            slot.protection = true;
+        }
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
+    pub fn protection_origin(&self, id: Fragment) -> Option<Time> {
+        let slot = self.slot(id)?;
+        if slot.protection && matches!(slot.retry(), Some(Retry::Sent(_))) {
+            slot.original
+        } else {
+            None
         }
     }
 
@@ -237,6 +285,10 @@ impl Attempts {
         let received = result.recv_time.is_some();
         if received {
             slot.received_at.get_or_insert(now);
+            #[cfg(feature = "h264-plan-repair")]
+            if slot.protection {
+                slot.queued = None;
+            }
             if cfg!(feature = "h264-retract-queued") {
                 slot.queued = None;
             }

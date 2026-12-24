@@ -1,0 +1,29 @@
+# mmsys24, synthetic base RTT and jitter, requested source FPS
+world 1
+name ms24-00069-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s
+width 1440
+height 900
+fps 30
+codec h264
+byte_model default
+encode_time qsv-windows/9413
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 3
+phase.0 action=idle frames=155
+phase.1 action=typing frames=6
+phase.2 action=idle frames=36
+links 4
+link.0 at=0 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2300000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.1 at=399996 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2083000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.2 at=5109088 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=200 rate_bps=2083000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.3 at=5209089 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2083000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

@@ -9,6 +9,8 @@
 
 pub mod admission;
 pub mod planner;
+#[cfg(feature = "h264-plan-reserve")]
+mod reserve;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
 use crate::video::RefineStatus;
@@ -327,6 +329,8 @@ enum FollowingCapture {
 /// 留着重传的一帧数据分片。
 #[derive(Debug, Clone)]
 struct Kept {
+    #[cfg(any(feature = "h264-plan-reserve", feature = "h264-plan-repair"))]
+    refinement: bool,
     frame: u32,
     limit: Option<crate::pacer::FrameLimit>,
     resume: service::Resume,
@@ -456,6 +460,7 @@ impl ProbeStats {
 /// 编码器先处理它们再编码（见 [`encode_job`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameJob {
+    pub tiles: planner::Tiles,
     /// 帧号。
     pub frame_id: u32,
     /// 字节预算。
@@ -630,6 +635,8 @@ const OVERFLOW_DOWN_US: u64 = 2_000_000;
 /// - 编码器放在别的线程（[`MediaSender::detached`]），每帧先 [`MediaSender::start_frame`] 得到任务，
 ///   编码器线程用 [`encode_job`] 执行，结果交回 [`MediaSender::finish_frame`]。编码期间会话循环照常处理输入。
 pub struct MediaSender {
+    plan_policy: planner::Policy,
+    timing: planner::Timing,
     cfg: SenderConfig,
     /// 编码器在这里时为 `Some`；放在别的线程时为 `None`，对它的通知攒在 `notes` 里随下一个任务带过去。
     encoder: Option<Box<dyn VideoEncoder>>,
@@ -728,6 +735,8 @@ impl MediaSender {
     #[must_use]
     pub fn detached(cfg: SenderConfig, codec: Codec) -> Self {
         Self {
+            plan_policy: planner::Policy::default(),
+            timing: planner::Timing::default(),
             network: Network::new(cfg.estimator.build_for_stream(
                 codec == Codec::H264,
                 cfg.profile,
@@ -1693,7 +1702,9 @@ impl MediaSender {
         self.cancel_refine();
         self.startup.changed(now);
         self.scale.on_change(now);
+        self.note_overlap(now);
         self.input_since.get_or_insert(now);
+        self.timing.last_change = Some(now);
         if let Some(latest) = self.recent.back_mut() {
             latest.following = match latest.following {
                 FollowingCapture::IdleRepair => FollowingCapture::NewInput,
@@ -2031,6 +2042,11 @@ impl MediaSender {
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
         FrameJob {
+            tiles: self.tiles(
+                now,
+                service.filter(|_| delayed_window.is_none() && !plan.rate_stale()),
+                plan.frame.bytes,
+            ),
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
             delayed_window,
@@ -2066,6 +2082,7 @@ impl MediaSender {
         self.startup.stop();
         self.network.path_changed(now);
         self.decode_cadence.reset_path(now);
+        self.timing = planner::Timing::default();
         for kept in &mut self.recent {
             kept.limit = None;
         }
@@ -2210,6 +2227,8 @@ impl MediaSender {
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
         self.startup.observe(encode_us);
+        self.timing
+            .observe(job.started, now, encoded.key, changed, encode_us);
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）
@@ -2428,6 +2447,8 @@ impl MediaSender {
         let deferred = std::mem::take(&mut self.deferred);
         let limit = self.frame_limit(now, frame_id, encoded.payload.len());
         self.recent.push_back(Kept {
+            #[cfg(any(feature = "h264-plan-reserve", feature = "h264-plan-repair"))]
+            refinement: background.is_some(),
             frame: frame_id,
             limit,
             resume: service::Resume::published(job, background.is_some(), deferred, reserved),

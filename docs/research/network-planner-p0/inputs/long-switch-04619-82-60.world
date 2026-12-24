@@ -1,0 +1,48 @@
+# mmsys24, synthetic base RTT and jitter, requested source FPS
+world 1
+name ms24-04619-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s
+width 1440
+height 900
+fps 30
+codec h264
+byte_model default
+encode_time qsv-windows/9413
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 3
+phase.0 action=idle frames=82
+phase.1 action=scrolling frames=60
+phase.2 action=idle frames=36
+links 23
+link.0 at=0 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2561000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.1 at=120000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2554008 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.2 at=180000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2311000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.3 at=1080000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2320733 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.4 at=1140000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2443000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.5 at=2100000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2461823 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.6 at=2160000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2466000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.7 at=3060000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2488509 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.8 at=3120000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2511000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.9 at=4020000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2426255 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.10 at=4080000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2319000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.11 at=4980000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2320580 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.12 at=5040000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2425000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.13 at=6000000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2614774 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.14 at=6060000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2672000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.15 at=6960000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2591161 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.16 at=7020000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2536000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.17 at=7920000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2490824 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.18 at=7980000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2454000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.19 at=8880000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2368787 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.20 at=8940000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2273000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.21 at=9840000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2431296 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.22 at=9900000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2644000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

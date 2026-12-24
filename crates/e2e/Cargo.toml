@@ -8,6 +8,10 @@ rust-version.workspace = true
 publish = false
 
 [features]
+# 会话调度试验。控制组合必须在会话开始时选定。
+h264-plan-clock = ["peerdesk-core/h264-plan-clock"]
+h264-plan-reserve = ["peerdesk-core/h264-plan-reserve"]
+h264-plan-repair = ["peerdesk-core/h264-plan-repair"]
 h264-recovery-preview = ["peerdesk-core/h264-recovery-preview"]
 h264-idle-text = ["h264-probe-text"]
 h264-startup-text = ["h264-idle-text"]

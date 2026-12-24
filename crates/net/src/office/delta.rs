@@ -1,5 +1,6 @@
-//! Experimental alternate representation inside the original datagram budget.
-//! A shadow encoder supplies lengths and timing, never receiver pixels.
+//! Experimental alternate representation. Unless the scheduler assigns an
+//! explicit static refinement budget, a shadow encoder supplies the lengths.
+//! Receiver pixels always come from the delivered payloads.
 use super::{background, strip, tile, Arc, Screen};
 use peerdesk_core::{
     video::{EncodedFrame, FrameHeader, VideoDecoder, FRAME_HEADER_LEN},
@@ -16,8 +17,28 @@ pub(crate) struct Sender {
     tiles: Option<Vec<tile::Packet>>,
     stable: u64,
     colors: Option<Vec<Vec<u8>>>,
+    detail_priority: bool,
+    exposed: bool,
+    refine_budget: usize,
 }
 impl Sender {
+    pub(crate) fn plan(&mut self, plan: peerdesk_core::media::planner::Tiles) {
+        self.set_detail_priority(plan.detail);
+        self.set_exposed(plan.exposed);
+        self.set_refine_budget(plan.refine_budget);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn set_detail_priority(&mut self, enabled: bool) {
+        self.detail_priority = enabled;
+    }
+    #[allow(dead_code)]
+    pub(crate) fn set_exposed(&mut self, enabled: bool) {
+        self.exposed = enabled;
+    }
+    #[allow(dead_code)]
+    pub(crate) fn set_refine_budget(&mut self, bytes: usize) {
+        self.refine_budget = bytes;
+    }
     #[allow(dead_code)] // Native encoder only.
     pub(crate) fn active(&self) -> bool {
         self.active
@@ -41,6 +62,12 @@ impl Sender {
         if !self.active && (same || quiet < 2_000_000 || now > 3_200_000) {
             return true;
         }
+        let original = f.payload.len();
+        let header = FRAME_HEADER_LEN + TAG.len() + 2;
+        let budgeted = self.active && same && self.refine_budget > 0 && original >= header;
+        if budgeted {
+            f.payload.resize(self.refine_budget.max(header), 0);
+        }
         let Some(payload) = f.payload.get_mut(FRAME_HEADER_LEN..) else {
             return false;
         };
@@ -56,8 +83,14 @@ impl Sender {
                 let mut t = tile::encode_priority(1, rgb.width(), rgb.height(), rgb.pixels())
                     .unwrap_or_default();
                 t.reverse();
+                if self.detail_priority {
+                    // Startup favours large areas. On a stable screen, try the
+                    // densest residuals first and break ties in startup order.
+                    t.sort_by_key(tile::Packet::detail_density);
+                }
                 t
             });
+            let capacity = body.len();
             let mut dst = &mut *body;
             dst.fill(0);
             while let Some(i) = tiles.iter().rposition(|p| p.bytes.len() + 2 <= dst.len()) {
@@ -75,18 +108,32 @@ impl Sender {
                 data.copy_from_slice(&packet.bytes);
                 dst = next;
             }
-            if tiles.is_empty() && dst.len() >= 26 {
+            let mut used = capacity - dst.len();
+            if (self.detail_priority || tiles.is_empty()) && dst.len() >= 26 {
                 let colors = self.colors.get_or_insert_with(|| background::encode(rgb));
-                while let Some((block, next)) = dst.split_first_chunk_mut::<26>() {
+                for block in dst.chunks_exact_mut(26) {
                     let Some(packet) = colors.pop() else { break };
                     let (len, content) = block.split_at_mut(2);
                     len.copy_from_slice(&24u16.to_le_bytes());
                     content.copy_from_slice(&packet);
-                    dst = next;
+                    used += 26;
                 }
             }
+            if budgeted {
+                // A patch list may end exactly at the last complete patch.
+                // Keep the shadow frame length for empty lists.
+                *tag = *TAG;
+                f.payload
+                    .resize(if used == 0 { original } else { header + used }, 0);
+                return true;
+            }
         } else {
-            let change = strip::encode(&old, rgb).map(|b| (1, b)).or_else(|| {
+            let motion = if self.exposed {
+                strip::encode_exposed(&old, rgb, body.len().saturating_sub(1))
+            } else {
+                strip::encode(&old, rgb)
+            };
+            let change = motion.map(|b| (1, b)).or_else(|| {
                 self.active
                     .then(|| super::edit::encode(&old, rgb))
                     .flatten()
@@ -238,5 +285,96 @@ impl VideoDecoder for Decoder {
         v.anchor = Some(Arc::new(out.clone()));
         self.output = Some(out);
         Ok(self.output.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+    use super::*;
+
+    const HEADER: usize = FRAME_HEADER_LEN + TAG.len() + 2;
+
+    fn shadow(len: usize) -> EncodedFrame {
+        EncodedFrame {
+            payload: vec![0xcc; len],
+            key: false,
+            qp: None,
+        }
+    }
+
+    fn active(screen: &Arc<Screen>) -> Sender {
+        Sender {
+            active: true,
+            last: Some(screen.clone()),
+            ..Sender::default()
+        }
+    }
+
+    #[test]
+    fn static_budget_keeps_whole_patches_and_empty_shadow_length() {
+        let screen = Arc::new(Screen::new(16, 8, 0x134758));
+        let mut tx = active(&screen);
+        tx.set_refine_budget(HEADER + 26 + 20);
+        for len in [HEADER + 8, HEADER + 96] {
+            let mut frame = shadow(len);
+            assert!(tx.adapt(&screen, &mut frame, 1));
+            assert_eq!(frame.payload.len(), HEADER + 26);
+            assert_eq!(
+                &frame.payload[..FRAME_HEADER_LEN],
+                &[0xcc; FRAME_HEADER_LEN]
+            );
+            assert_eq!(&frame.payload[FRAME_HEADER_LEN..HEADER], b"PDX1\0\0");
+            assert_eq!(&frame.payload[HEADER..HEADER + 2], &24u16.to_le_bytes());
+            let mut dst = vec![0; 16 * 8];
+            background::apply(&frame.payload[HEADER + 2..], 16, 8, &mut dst).unwrap();
+            assert_eq!(dst.iter().filter(|&&v| v != 0).count(), 64);
+        }
+        for len in [HEADER + 8, HEADER + 96] {
+            let mut empty = shadow(len);
+            assert!(tx.adapt(&screen, &mut empty, 2));
+            assert_eq!(empty.payload.len(), len);
+            assert!(empty.payload[HEADER..].iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn inactive_and_key_payloads_ignore_static_budget() {
+        let screen = Arc::new(Screen::new(8, 8, 0x134758));
+        let mut tx = Sender::default();
+        tx.set_refine_budget(HEADER + 80);
+        let mut f = shadow(HEADER + 32);
+        assert!(tx.adapt(&screen, &mut f, 0));
+        assert!(tx.adapt(&screen, &mut f, 1));
+        tx.active = true;
+        f.key = true;
+        assert!(tx.adapt(&screen, &mut f, 2));
+        assert_eq!(f.payload, vec![0xcc; HEADER + 32]);
+        assert!(!tx.active());
+    }
+
+    #[test]
+    fn detail_priority_fills_only_unused_space_while_text_waits() {
+        let mut screen = Screen::new(32, 40, 0x134758);
+        screen.fill(0, 0, 32, 32, 0xffffff);
+        screen.fill(8, 0, 8, 32, 0x333333);
+        let screen = Arc::new(screen);
+        for enabled in [false, true] {
+            let mut tx = active(&screen);
+            tx.set_detail_priority(enabled);
+            let mut f = shadow(HEADER + 26);
+            assert!(tx.adapt(&screen, &mut f, 1));
+            assert_eq!(f.payload.len(), HEADER + 26);
+            assert_eq!(tx.tiles.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                f.payload[HEADER + 2],
+                if enabled { background::TAG } else { 0 }
+            );
+            let mut larger = shadow(HEADER + 1300);
+            assert!(tx.adapt(&screen, &mut larger, 2));
+            assert_eq!(larger.payload.len(), HEADER + 1300);
+            assert_eq!(larger.payload[HEADER + 2], tile::TAG);
+            assert!(tx.tiles.as_ref().unwrap().is_empty());
+        }
     }
 }

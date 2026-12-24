@@ -71,6 +71,8 @@ pub(super) struct Inventory<'a> {
     pub kept: &'a VecDeque<Kept>,
     pub attempts: &'a Attempts,
     return_limit_us: u64,
+    #[cfg(feature = "h264-plan-repair")]
+    waiting_input: Option<Time>,
 }
 
 impl<'a> Inventory<'a> {
@@ -95,6 +97,29 @@ impl<'a> Inventory<'a> {
         );
     }
 
+    /// 有前台操作在等，且一整段静态补清的缺片正好位于连续确认的尾部。
+    /// 要求本次接收进度与本次到达报告相符，不能用上一轮的稳定估计推断。
+    #[cfg(feature = "h264-plan-repair")]
+    fn advancing_tail(&self, now: Time, k: &Kept, requests: &[Fragment]) -> bool {
+        if !k.refinement
+            || self.waiting_input.is_none_or(|at| at <= k.published)
+            || !self.flight.protected_progress(k.frame)
+        {
+            return false;
+        }
+        let Some(first) = self.attempts.advancing_suffix(k.frame, now) else {
+            return false;
+        };
+        self.flight
+            .frames()
+            .any(|p| p.id == k.frame && p.progress == Some((now, first)))
+            && requests.len() == k.packets.len().saturating_sub(usize::from(first))
+            && requests
+                .iter()
+                .zip(first..)
+                .all(|(&id, index)| id == (k.frame, index))
+    }
+
     fn current(&self, frame: u32) -> Result<&'a Kept, Reason> {
         let saved = self
             .kept
@@ -116,6 +141,8 @@ pub(super) struct Round {
     allowance_bytes: u64,
     used_bytes: u64,
     tail: Option<TailWait>,
+    #[cfg(feature = "h264-plan-repair")]
+    advancing_tail: bool,
 }
 
 /// 按交网包龄计时，同时给参考帧剩余的服务期限留下一个往返。
@@ -157,6 +184,8 @@ impl Round {
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
             tail: None,
+            #[cfg(feature = "h264-plan-repair")]
+            advancing_tail: false,
         }
     }
 
@@ -208,6 +237,18 @@ impl Round {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
             wait = wait.max(observed.min(inventory.return_limit_us));
         }
+        // 同一回报里前缀刚刚抵达，尾片仍在跨过路径。仅在超时前的这份
+        // 反馈让路，下一份如果进度停滞、出现内洞或真实丢失，直接沿用旧时限。
+        #[cfg(feature = "h264-plan-repair")]
+        if self.advancing_tail {
+            const REPORT_US: u64 = 20_000;
+            if let Some(age) = inventory.attempts.tail_wait(id) {
+                let deadline = inventory
+                    .return_limit_us
+                    .saturating_sub(at.since(k.published));
+                wait = wait.max(age.saturating_add(REPORT_US).min(deadline));
+            }
+        }
         if let Some(tail) = &self.tail {
             if inventory.attempts.beyond_report(id) && inventory.flight.protected_progress(id.0) {
                 wait = wait.max(tail.bound(at, k.published, self.wait_us));
@@ -243,6 +284,12 @@ impl Round {
         };
         let mut d = self.decide(id, sent, Reason::TooEarly);
         d.wait_us = self.retry_after(inventory, k, id, at);
+        // 预补副本本身也可能丢失。原片的常规补发时刻已到就允许本次明确请求，
+        // 后续请求再以真正的补发时间计算，不修改交网记录。
+        #[cfg(feature = "h264-plan-repair")]
+        if let Some(origin) = inventory.attempts.protection_origin(id) {
+            d.wait_us = d.wait_us.saturating_sub(at.since(origin));
+        }
         if self.now.since(at) < d.wait_us {
             return (d, None);
         }
@@ -263,6 +310,13 @@ impl Round {
         };
         // 整帧请求会展开为同一帧的连续缺片。计划期间缓存和在途快照只读，
         // 相邻片可复用查询结果，重传资格和计费仍逐片检查。
+        #[cfg(feature = "h264-plan-repair")]
+        if let Some(k) = requests
+            .first()
+            .and_then(|&(id, _)| inventory.current(id).ok())
+        {
+            self.advancing_tail = inventory.advancing_tail(self.now, k, requests);
+        }
         let mut cached = None;
         for (index, &id) in requests.iter().enumerate() {
             if self.used_bytes >= self.allowance_bytes {
@@ -380,6 +434,28 @@ impl super::MediaSender {
             attempts: &self.network.attempts,
             // 交网到处理回报包含往返路径，收端的组帧时限从到达后才开始。
             return_limit_us: self.cfg.deadline_us.saturating_add(self.rtt_us),
+            #[cfg(feature = "h264-plan-repair")]
+            waiting_input: if self.plan_tail_enabled()
+                && self.codec == super::Codec::H264
+                && self.reports
+                && self.fec == super::Fec::Rs
+                && self.rtt_us > self.cfg.deadline_us / 2
+                && self
+                    .last_observation()
+                    .is_some_and(|o| o.feedback.loss_permille == 0)
+            {
+                self.input_since.or_else(|| {
+                    self.recent
+                        .iter()
+                        .rev()
+                        .find(|k| {
+                            k.input != super::FrameInput::Other && self.flight.contains(k.frame)
+                        })
+                        .map(|k| k.published)
+                })
+            } else {
+                None
+            },
         }
     }
 

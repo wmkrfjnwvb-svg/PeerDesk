@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# 会话调度试验。控制组合必须在会话开始时选定。
+h264-plan-clock = []
+h264-plan-reserve = []
+h264-plan-repair = []
 # Explicitly enabled by the simulation only.
 h264-recovery-preview = []
 # Opt-in simulation of lossless text in already scheduled probe padding.

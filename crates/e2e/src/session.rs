@@ -27,6 +27,8 @@
 use std::collections::BTreeMap;
 
 use super::*;
+#[cfg(feature = "h264-plan-clock")]
+use peerdesk_core::media::planner::Recheck;
 use peerdesk_core::media::FeedbackEffect;
 use peerdesk_core::sim::Delivery;
 use peerdesk_core::trace::network::{self as diag, Key as TraceKey};
@@ -349,6 +351,9 @@ struct Pair<'a> {
     first_shown_psnr: Option<f64>,
     first: bool,
     pending: bool,
+    /// 仅重查已观察到的变化，不能推进下一次源采样。
+    #[cfg(feature = "h264-plan-clock")]
+    retry: Recheck,
     overall_freezes: u32,
     states: StateShare,
     counter: Counter,
@@ -511,6 +516,8 @@ impl<'a> Pair<'a> {
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
+        #[cfg(feature = "h264-plan-clock")]
+        planner_trials::configure(&mut tx)?;
         rx.set_probe_ids(s.probe_ids);
         let journal = record.then(|| Journal::new(s, tx.estimator()));
         let (host, viewer) = if spec.reverse { (1, 0) } else { (0, 1) };
@@ -569,6 +576,8 @@ impl<'a> Pair<'a> {
             first: true,
             // 画面变了但还没编（在途数据满了）。
             pending: false,
+            #[cfg(feature = "h264-plan-clock")]
+            retry: Recheck::Normal,
             overall_freezes: 0,
             states: StateShare::default(),
             counter: Counter::default(),
@@ -637,6 +646,11 @@ impl<'a> Pair<'a> {
                 self.tx.dispatch_bps(self.now, &self.pacer, self.pacing),
             ),
             self.encoding.ready(),
+            #[cfg(feature = "h264-plan-clock")]
+            match self.retry {
+                Recheck::Cadence(at) | Recheck::Decoder(at) => Some(at),
+                Recheck::Normal | Recheck::Transport => None,
+            },
             self.decoding
                 .as_ref()
                 .and_then(decode_clock::Decoder::ready),
@@ -736,6 +750,17 @@ impl<'a> Pair<'a> {
             self.patch.changed();
             self.tx.screen_changed(now);
         }
+        self.attempt_frame(net, changed, video)
+    }
+
+    /// 只有普通帧边界会渲染下一张图。这里始终读取当前桌面，重新报价并按实际开编时刻采集。
+    fn attempt_frame<N: Wire>(
+        &mut self,
+        net: &mut Shared<N>,
+        changed: bool,
+        video: Option<u32>,
+    ) -> Result<(), Error> {
+        let now = self.now;
         // 在途数据超过上限，或上一帧还没发完（发送队列最多放一帧）：这一帧不编，
         // 变化攒着，等发完、确认之后编最新的画面。
         // 和产品一样每一轮都检查迟迟没有结论的帧（整个关键帧都被瓶颈丢掉时，接收端不知道有这一帧，
@@ -747,7 +772,7 @@ impl<'a> Pair<'a> {
             self.tx.expire_unacked(now);
         }
         use peerdesk_core::media::{admission::Block, planner::Capture};
-        // 仿真只有源变化，没有真实输入序号。照常按采样时钟推进，不模拟额外唤醒。
+        // 仿真只有源变化，没有真实输入序号，不能假装是 Interactive。
         let capture = if self.pending {
             Capture::Changed
         } else {
@@ -756,6 +781,8 @@ impl<'a> Pair<'a> {
         let plan = self
             .tx
             .plan_frame(now, &self.pacer, self.pacing, capture, self.encoding.busy());
+        #[cfg(feature = "h264-plan-clock")]
+        self.arm_retry(plan.recheck());
         let slot = plan.opportunity();
         let demand = plan.demand();
         diag::event("admission", TraceKey::None, || {
@@ -821,6 +848,7 @@ impl<'a> Pair<'a> {
                     let mut status = refine;
                     if self.strip_enabled {
                         if let (CapturedInput::Pixels(rgb), Some(f)) = (&input, output.as_mut()) {
+                            self.delta.plan(job.tiles);
                             if !self.delta.adapt(rgb, f, job.started.micros()) {
                                 encoder.on_lost(job.frame_id);
                                 (output, status) = input.encode(encoder.as_mut(), &job, true)?;
@@ -915,6 +943,46 @@ impl<'a> Pair<'a> {
                 self.pacer.push(out);
             }
             self.send(net)?;
+        }
+        Ok(())
+    }
+
+    /// 当前采样区间结束即丢弃旧的重查计划。同一时刻由新的源边界优先，不发旧画面。
+    #[cfg(feature = "h264-plan-clock")]
+    fn arm_retry(&mut self, retry: Recheck) {
+        self.retry = Recheck::Normal;
+        let Clock::InFrame(end) = self.clock else {
+            return;
+        };
+        if self.pending
+            && self.tx.plan_clock_enabled()
+            && self.s.temporal
+            && self.s.codec == CodecKind::H264
+            && self.motion.is_none()
+            && matches!(self.encoding, Encoding::Delayed { .. })
+        {
+            self.retry = match retry {
+                Recheck::Cadence(at) | Recheck::Decoder(at) if at > self.now && at < end => retry,
+                Recheck::Transport => retry,
+                Recheck::Normal | Recheck::Cadence(_) | Recheck::Decoder(_) => Recheck::Normal,
+            };
+        }
+    }
+
+    /// 在同刻已到达的反馈和出队都处理完后复查。传输放行没有单独的轮询时钟。
+    #[cfg(feature = "h264-plan-clock")]
+    fn retry_pending<N: Wire>(&mut self, net: &mut Shared<N>) -> Result<(), Error> {
+        if !self.active() || !self.pending {
+            return Ok(());
+        }
+        let ready = match self.retry {
+            Recheck::Cadence(at) | Recheck::Decoder(at) => at <= self.now,
+            Recheck::Transport => self.tx.transport_ready(self.now, &self.pacer, self.pacing),
+            Recheck::Normal => false,
+        };
+        if ready {
+            self.retry = Recheck::Normal;
+            self.attempt_frame(net, false, None)?;
         }
         Ok(())
     }
@@ -1931,6 +1999,10 @@ fn drive<N: Wire>(
                 p.deliver(&mut net, d.to, size, &header, body)?;
             }
         }
+        #[cfg(feature = "h264-plan-clock")]
+        for p in &mut pairs {
+            p.retry_pending(&mut net)?;
+        }
     }
     Ok(pairs
         .into_iter()
@@ -2035,6 +2107,126 @@ mod tests {
             },
         )]);
         s
+    }
+
+    #[cfg(feature = "h264-plan-clock")]
+    fn clock_scenario() -> Scenario {
+        let mut s = completion_scenario(
+            "between-source-ticks",
+            vec![Phase {
+                action: Action::Idle,
+                frames: 3,
+            }],
+            10_000,
+        );
+        s.temporal = true;
+        s.start_probe = false;
+        s.trace = true;
+        s
+    }
+
+    #[cfg(feature = "h264-plan-clock")]
+    fn blocked_capture(s: &Scenario) -> (Pair<'_>, Shared<Net<Packet>>) {
+        use peerdesk_core::cc::probe::ProbeCluster;
+        use peerdesk_core::media::planner::Policy;
+
+        let mut p = Pair::new(
+            &Spec {
+                s,
+                motion: None,
+                start: Time(1_000_000),
+                reverse: false,
+                extra: 0,
+            },
+            0,
+            false,
+        )
+        .unwrap();
+        p.tx.set_planner_policy(Policy {
+            clock: true,
+            ..Policy::default()
+        });
+        p.pacer.push_probe(ProbeCluster {
+            id: 1,
+            packets: 20,
+            target_bps: 200_000,
+        });
+        let mut net = Shared::new(Net::new(s.seed), vec![0]);
+        let mut steps = Steps::new(vec![(0, Link::lan())]);
+        p.on_boundary(&mut net, &mut steps).unwrap();
+        assert!(p.pending && !p.encoding.busy());
+        assert_eq!(p.frames_left, 2);
+        assert_eq!(p.clock, Clock::InFrame(Time(33_333)));
+        (p, net)
+    }
+
+    #[cfg(feature = "h264-plan-clock")]
+    #[test]
+    fn scheduled_recheck_uses_current_source_and_charges_modeled_encoding() {
+        let s = clock_scenario();
+        let (mut p, mut net) = blocked_capture(&s);
+        p.pacer = peerdesk_core::pacer::Pacer::new(Time::ZERO);
+        p.next_feedback = Time(30_000);
+        p.next_tick = Time(30_000);
+        for at in [Time::ZERO, Time(33_333), Time(40_000)] {
+            p.arm_retry(Recheck::Cadence(at));
+            assert_eq!(p.retry, Recheck::Normal);
+        }
+        p.arm_retry(Recheck::Decoder(Time(12_000)));
+        assert_eq!(p.next_timer(), Some(Time(1_012_000)));
+        p.arrive_at(Time(1_011_999));
+        p.retry_pending(&mut net).unwrap();
+        assert!(p.pending && !p.encoding.busy());
+        p.arrive_at(Time(1_012_000));
+        p.retry_pending(&mut net).unwrap();
+        assert_eq!(p.retry, Recheck::Normal);
+        assert!(!p.pending && p.encoding.busy());
+        assert_eq!(p.frames_left, 2);
+        assert_eq!(p.clock, Clock::InFrame(Time(33_333)));
+        assert_eq!(p.waiting_since, Some(Time::ZERO));
+        assert_eq!(
+            p.encoding.ready(),
+            Some(p.now.plus(first_completion_us(&s)))
+        );
+        assert_eq!(p.tx.stats().frames, 0);
+        assert_eq!(net.stats().sent, 0);
+        let ready = p.encoding.ready().unwrap();
+        p.arrive_at(p.global(ready));
+        assert!(p.release_encoded().unwrap());
+        if let Encoding::Delayed { captures, .. } = &p.encoding {
+            assert_eq!(captures.get(&1), Some(&Time(12_000)));
+        }
+        let events = p.quality.take().unwrap().finish(p.now);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            quality::Event::Source {
+                source: 1,
+                at_us: 0
+            }
+        );
+    }
+
+    #[cfg(feature = "h264-plan-clock")]
+    #[test]
+    fn scheduled_recheck_revalidates_transport_and_respects_disabled_policy() {
+        let s = clock_scenario();
+        let (mut p, mut net) = blocked_capture(&s);
+        p.arm_retry(Recheck::Transport);
+        p.retry_pending(&mut net).unwrap();
+        assert!(p.pending && !p.encoding.busy());
+        assert_eq!(p.retry, Recheck::Transport);
+        p.arrive_at(Time(1_008_888));
+        p.pacer = peerdesk_core::pacer::Pacer::new(p.now);
+        p.retry_pending(&mut net).unwrap();
+        assert!(p.encoding.busy());
+        assert_eq!(p.retry, Recheck::Normal);
+        let (mut legacy, _) = blocked_capture(&s);
+        legacy.tx.set_planner_policy(Default::default());
+        for request in [Recheck::Transport, Recheck::Cadence(Time(12_000))] {
+            legacy.arm_retry(request);
+            assert_eq!(legacy.retry, Recheck::Normal);
+        }
     }
 
     fn first_completion_us(s: &Scenario) -> u64 {

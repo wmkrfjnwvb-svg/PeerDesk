@@ -115,6 +115,7 @@ impl Encode {
             return self.reset(true);
         }
         self.last = Some((id, generation));
+        self.delta.plan(job.tiles);
         if !self.delta.adapt(rgb, f, job.started.since(self.start)) {
             return self.reset(false);
         }

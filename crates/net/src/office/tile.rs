@@ -20,6 +20,15 @@ pub(super) struct Packet {
     pub(super) bytes: Vec<u8>,
 }
 
+#[cfg(feature = "h264-scroll-strip")]
+impl Packet {
+    /// Fixed-point model and correction bytes per pixel, excluding the header.
+    pub(super) fn detail_density(&self) -> usize {
+        let area = usize::from(self.w) * usize::from(self.h);
+        self.bytes.len().saturating_sub(HEADER) * 65536 / area.max(1)
+    }
+}
+
 type Rect = (u16, u16, u16, u16);
 pub(super) const TAG: u8 = 0x72;
 const HEADER: usize = 26;

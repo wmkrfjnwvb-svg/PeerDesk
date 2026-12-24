@@ -6,7 +6,182 @@ use super::admission::{Decision, Demand, Opportunity};
 use super::{FrameStart, MediaSender, SendBudget, Time};
 use crate::pacer::Pacer;
 
-/// 只在实际输入引起的连续采集上允许额外的提前唤醒。仿真沿用自己的采样时钟。
+/// 会话级策略。开关相互独立，旧版默认不启用新动作。
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    pub clock: bool,
+    pub reserve: Reserve,
+    pub repair: bool,
+    pub tail: bool,
+    pub tiles: Tiles,
+    pub paired_only: bool,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reserve {
+    #[default]
+    Off,
+    Confirmed,
+    Forecast,
+    Progress,
+}
+
+/// 仅适用于已协商的办公增量表示。费用以整个编码载荷计。
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tiles {
+    pub exposed: bool,
+    pub detail: bool,
+    pub refine_budget: usize,
+}
+
+/// 最近一次有效增量编码的占用。关键帧清除旧内容估计；静止补清不代表交互负载。
+#[derive(Debug, Default)]
+pub(super) struct Timing {
+    pub(super) coexisting: Option<Time>,
+    inter: Option<(Time, u64)>,
+    pub(super) last_change: Option<Time>,
+}
+
+impl Timing {
+    pub(super) fn observe(
+        &mut self,
+        start: Time,
+        now: Time,
+        key: bool,
+        changed: bool,
+        busy_us: u64,
+    ) {
+        if key {
+            self.inter = None;
+        } else if changed {
+            let cost = now.since(start).max(busy_us);
+            if cost > 0 {
+                self.inter = Some((now, cost));
+            }
+        }
+    }
+
+    fn estimate(&self, now: Time) -> Option<u64> {
+        self.inter
+            .filter(|(at, _)| now.since(*at) <= 500_000)
+            .map(|(_, cost)| cost)
+    }
+}
+
+/// 已知路径的时长估算。操作的两段路用一份 RTT 作代理；不重复叠加接收端报告排队。
+/// 并行的本地排空和等候开编取较晚者。不包括未知的应用响应、显示扫描或丢包恢复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadline {
+    pub rtt_us: u64,
+    pub encode_us: Option<u64>,
+    pub decode_us: Option<u64>,
+    pub queued_us: u64,
+    pub age_us: u64,
+}
+
+impl Deadline {
+    pub const TARGET_US: u64 = 75_000;
+
+    #[must_use]
+    pub fn estimate_us(self, wait_us: u64) -> u64 {
+        let service = wait_us.saturating_add(self.encode_us.unwrap_or_default());
+        self.age_us
+            .saturating_add(self.rtt_us)
+            .saturating_add(service.max(self.queued_us))
+            .saturating_add(self.decode_us.unwrap_or_default())
+    }
+}
+
+impl MediaSender {
+    /// 创建会话时设置。调度器只读本会话已经收到的信号。
+    pub fn set_planner_policy(&mut self, policy: Policy) {
+        self.plan_policy = policy;
+    }
+
+    #[must_use]
+    pub const fn plan_clock_enabled(&self) -> bool {
+        cfg!(feature = "h264-plan-clock") && self.plan_policy.clock
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) const fn plan_repair_enabled(&self) -> bool {
+        self.plan_policy.repair
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) fn plan_tail_enabled(&self) -> bool {
+        self.plan_policy.tail && (!self.plan_policy.paired_only || self.in_recovery(self.clock))
+    }
+
+    pub(super) fn in_recovery(&self, now: Time) -> bool {
+        self.timing
+            .coexisting
+            .is_some_and(|t| now.since(t) < 2_000_000)
+    }
+
+    pub(super) fn note_overlap(&mut self, now: Time) {
+        #[cfg(any(feature = "h264-plan-reserve", feature = "h264-plan-repair"))]
+        if (self.plan_policy.tail || self.plan_policy.reserve != Reserve::Off)
+            && self.input_since.is_none()
+            && self.rtt_us > self.cfg.deadline_us / 2
+            && self.recent.len() >= 2
+            && self
+                .recent
+                .iter()
+                .rev()
+                .take(2)
+                .all(|k| k.refinement && self.flight.contains(k.frame))
+            && self.admission(now).over_window()
+        {
+            self.timing.coexisting = Some(now);
+        }
+        #[cfg(not(any(feature = "h264-plan-reserve", feature = "h264-plan-repair")))]
+        let _ = now;
+    }
+
+    pub(super) fn tiles(
+        &self,
+        now: Time,
+        service: Option<super::ServiceBudget>,
+        quota: usize,
+    ) -> Tiles {
+        if !self.in_recovery(now) {
+            return Tiles::default();
+        }
+        let mut tiles = self.plan_policy.tiles;
+        let limit = tiles.refine_budget.min(quota);
+        tiles.refine_budget = service
+            .filter(|s| !s.has_input && !s.queue_full())
+            .filter(|s| s.can_repeat(u64::try_from(limit).unwrap_or(u64::MAX)))
+            .map_or(0, |_| limit);
+        tiles
+    }
+
+    #[cfg(feature = "h264-plan-reserve")]
+    pub(super) fn plan_forecast_enabled(&self) -> bool {
+        matches!(
+            self.plan_policy.reserve,
+            Reserve::Forecast | Reserve::Progress
+        )
+    }
+
+    fn planned_admission(
+        &self,
+        now: Time,
+        path: super::resources::Path,
+        _grant: SendBudget,
+        _changed: bool,
+    ) -> super::admission::Admission {
+        let admission = self.admission_for(now, path);
+        #[cfg(feature = "h264-plan-reserve")]
+        if _changed && self.plan_policy.reserve != Reserve::Off && admission.over_window() {
+            return self.foreground_admission(now, path, _grant, admission);
+        }
+        admission
+    }
+}
+
+/// 真实交互允许补唤醒。一般内容变化由会话策略决定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capture {
     Idle,
@@ -50,6 +225,7 @@ pub struct Resources {
     pub local_limit_us: u64,
     /// 从首次采集到尚未开编的新内容算起，包括动画，不等同于输入时间。
     pub change_age_us: Option<u64>,
+    pub deadline: Deadline,
 }
 
 /// 计划只在当前同步决策内消费。保留完整需求和同时成立的限制，避免用首个阻塞原因推断其他资源。
@@ -123,10 +299,32 @@ impl MediaSender {
                 due: self.due(now),
                 encoding,
                 pacer_busy: local_queue_us > local_limit_us,
-                admission: self.admission_for(now, path),
+                admission: self.planned_admission(now, path, grant, demand.changed),
             },
         );
-        let interactive = capture == Capture::Interactive;
+        let deadline = Deadline {
+            rtt_us: path.rtt_us,
+            encode_us: self.timing.estimate(now),
+            decode_us: self
+                .decoder_work(now)
+                .map(crate::stage_feedback::receipt::DecodeWork::completion_us),
+            queued_us: local_queue_us,
+            age_us: self.input_since.map_or(0, |t| now.since(t)),
+        };
+        let period = 1_000_000 / u64::from(self.cfg.fps.max(1));
+        let at_risk = deadline.estimate_us(period) > Deadline::TARGET_US;
+        // 连续动画应保留原采集相位。一次源变化等满一个采样周期仍未开编，
+        // 才能在两拍之间重查。真实交互继续沿用已有的输入唤醒。
+        let isolated = self.input_since.is_some()
+            && self.timing.last_change == self.input_since
+            && deadline.age_us >= period;
+        let interactive = capture == Capture::Interactive
+            || (capture == Capture::Changed
+                && self.plan_clock_enabled()
+                && self.codec == super::Codec::H264
+                && self.cfg.fps <= 60
+                && at_risk
+                && isolated);
         let recheck = match slot.decision() {
             Decision::Network(_) if interactive => Recheck::Transport,
             Decision::Cadence if demand.changed => {
@@ -150,6 +348,7 @@ impl MediaSender {
             recheck,
             grant,
             resources: Resources {
+                deadline,
                 service_bps: path.rate_bps,
                 quote_bps: path.quote_bps,
                 pacing_bps,
@@ -167,7 +366,11 @@ impl MediaSender {
     #[must_use]
     pub fn transport_ready(&self, now: Time, pacer: &Pacer, pacing: bool) -> bool {
         let path = self.path_budget(self.clock);
-        !self.admission_for(now, path).blocked() && !self.pacer_busy(path.grant(pacer), pacing)
+        let grant = path.grant(pacer);
+        !self
+            .planned_admission(now, path, grant, self.input_since.is_some())
+            .blocked()
+            && !self.pacer_busy(grant, pacing)
     }
 }
 
