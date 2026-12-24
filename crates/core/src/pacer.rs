@@ -335,6 +335,48 @@ impl Pacer {
         }
     }
 
+    // 调用方已验证只剩最后一个原片。不得越过其他帧、补发、探测或分段限速。
+    pub(crate) fn finish_tail(&mut self, now: Time, batch: &mut Dispatch) -> bool {
+        if self.limit.is_some()
+            || !self.probes.is_empty()
+            || now < self.no_burst_until
+            || self.tokens > 0
+            || batch.rate_bps == 0
+        {
+            return false;
+        }
+        let (Some(prev), Some(tail)) = (batch.packets.last(), self.queue.front()) else {
+            return false;
+        };
+        let Some((id, index)) = prev.fragment else {
+            return false;
+        };
+        if [prev, tail]
+            .iter()
+            .any(|p| p.kind != PacketKind::Media || p.flags & crate::media::FLAG_PARITY != 0)
+            || index.checked_add(1).map(|i| (id, i)) != tail.fragment
+            || tail.body.len() >= prev.body.len()
+        {
+            return false;
+        }
+        let debt = self
+            .tokens
+            .unsigned_abs()
+            .saturating_add(u64::try_from(tail.body.len()).unwrap_or(u64::MAX));
+        if debt > PACKET_BYTES
+            || debt.saturating_mul(8_000_000) > batch.rate_bps.saturating_mul(2_000)
+        {
+            return false;
+        }
+        let Some(packet) = self.queue.pop_front() else {
+            return false;
+        };
+        self.tokens = -i64::try_from(debt).unwrap_or(i64::MAX);
+        batch.credit.after = self.tokens;
+        batch.packets.push(packet);
+        true
+    }
+
     fn pop_media(&mut self, out: &mut Vec<Outgoing>) {
         while self.tokens > 0 {
             let Some(o) = self.queue.pop_front() else {
@@ -450,6 +492,64 @@ mod tests {
                 fragment: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn short_tail_advances_one_tick_and_preserves_debt() {
+        let mut p = Pacer::new(Time::ZERO);
+        p.tokens = 500;
+        let mut packets = pkt(3);
+        for (i, packet) in packets.iter_mut().enumerate() {
+            packet.flags = 0;
+            packet.fragment = Some((7, u16::try_from(i).unwrap()));
+        }
+        packets[1].body.truncate(400);
+        packets[2].flags = crate::media::FLAG_PARITY;
+        p.push(packets.clone());
+        let rate = 4_000_000;
+        let mut batch = p.dispatch(Time::ZERO, rate);
+        assert_eq!(batch.packets, packets[..1]);
+        let mut baseline = p.clone();
+        assert!(p.finish_tail(Time::ZERO, &mut batch));
+        assert_eq!(batch.credit.after, -900);
+        assert_eq!(batch.packets, packets[..2]);
+        assert!(!p.finish_tail(Time::ZERO, &mut batch));
+        assert_eq!(baseline.next_due(Time::ZERO, rate), Some(Time(1002)));
+        assert_eq!(baseline.pop_ready(Time(1002), rate), packets[1..2]);
+        assert_eq!(
+            p.next_due(Time::ZERO, rate),
+            baseline.next_due(Time(1002), rate)
+        );
+        assert_eq!(
+            p.pop_ready(Time(2000), rate),
+            baseline.pop_ready(Time(2000), rate)
+        );
+        assert_eq!(p.tokens, baseline.tokens);
+    }
+
+    #[test]
+    fn tail_cannot_cross_a_frame_or_spend_unbounded_credit() {
+        for (id, flags, rate, bytes, cooldown) in [
+            (8, 0, 8_000_000, 300, 0),
+            (7, crate::media::FLAG_PARITY, 8_000_000, 300, 0),
+            (7, 0, 2_000_000, 300, 0),
+            (7, 0, 8_000_000, 800, 0),
+            (7, 0, 8_000_000, 300, 1),
+        ] {
+            let mut p = Pacer::new(Time::ZERO);
+            p.tokens = 500;
+            let mut packets = pkt(2);
+            packets[0].fragment = Some((7, 0));
+            packets[1].fragment = Some((id, 1));
+            packets[1].flags = flags;
+            packets[1].body.truncate(bytes);
+            p.push(packets);
+            let mut batch = p.dispatch(Time::ZERO, rate);
+            p.no_burst_until = Time(cooldown);
+            assert!(!p.finish_tail(Time::ZERO, &mut batch));
+            assert_eq!(batch.credit.after, -500);
+            assert_eq!(p.queue.len(), 1);
+        }
     }
 
     fn repairs(n: usize) -> Vec<Outgoing> {

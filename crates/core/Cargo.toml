@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# 预测超时后提前派发同帧短尾。仅用于对照试验。
+h264-forecast-tail = []
 # Explicitly enabled by the simulation only.
 h264-recovery-preview = []
 # Opt-in simulation of lossless text in already scheduled probe padding.

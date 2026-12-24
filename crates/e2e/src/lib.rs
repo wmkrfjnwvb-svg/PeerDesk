@@ -717,6 +717,8 @@ pub struct Outcome {
     pub frames: u32,
     /// 发出的关键帧数。
     pub keyframes: u32,
+    /// 允许尝试短尾调度、实际提前派发的帧数。
+    pub forecast_tail_counts: (u64, u64),
     /// 判定丢失、让编码器恢复的次数。
     pub recoveries: u32,
     /// 接收端因为缺参考帧没解的帧数。
