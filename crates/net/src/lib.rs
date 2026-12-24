@@ -30,6 +30,10 @@ pub mod bench;
 pub mod browse;
 pub mod candidates;
 pub mod clipsync;
+#[cfg(all(test, feature = "soft"))]
+#[allow(dead_code)]
+#[path = "../../e2e/src/content.rs"]
+mod content;
 #[cfg(feature = "media")]
 pub mod controller;
 #[cfg(feature = "soft")]
@@ -42,6 +46,12 @@ pub mod fs_store;
 pub mod gateway;
 #[cfg(feature = "soft")]
 pub mod host;
+#[cfg(feature = "soft")]
+mod office;
+#[cfg(feature = "soft")]
+mod office_session;
+#[cfg(all(test, feature = "soft"))]
+use content::RealisticDesktop;
 #[cfg(feature = "media")]
 // 控制端只用到其中几个函数，其余是被控端的记录（要 `soft`）
 #[cfg_attr(not(feature = "soft"), allow(dead_code))]

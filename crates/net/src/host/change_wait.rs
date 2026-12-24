@@ -88,7 +88,9 @@ impl ChangeWait {
         if let Some(p) = &mut self.pending {
             let s = &mut p.sample;
             let age = now.since(s.first).max(s.total);
-            s.parts[p.gate as usize] += age - s.total;
+            if let Some(part) = s.parts.get_mut(p.gate as usize) {
+                *part += age - s.total;
+            }
             s.total = age;
             p.gate = gate;
         }

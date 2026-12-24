@@ -73,6 +73,7 @@ pub(super) fn apply(old: &Screen, data: &[u8]) -> Option<Screen> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     #[test]
     fn tiny_rgb_is_exact_and_checked() {

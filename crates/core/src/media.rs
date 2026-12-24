@@ -341,6 +341,8 @@ struct Kept {
 /// 发送端的计数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SenderStats {
+    /// Existing parity packets carrying negotiated v2 recovery symbols.
+    pub office_protection: u64,
     /// 发出的帧数。
     pub frames: u32,
     /// 其中的关键帧数。
@@ -2363,6 +2365,8 @@ impl MediaSender {
                         hint.is_some_and(Hint::same_as_previous),
                     ) {
                         flag |= preview::FLAG;
+                        self.stats.office_protection =
+                            self.stats.office_protection.saturating_add(1);
                     }
                 } else {
                     *assist = preview::Encoder::default();
@@ -2999,6 +3003,8 @@ impl MediaSender {
 /// 接收端的计数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReceiverStats {
+    /// Verified early jobs submitted to the ordered decode queue.
+    pub office_early: u64,
     /// 解出并显示的帧数。
     pub decoded: u32,
     /// 因为缺参考帧而没解的帧数（等关键帧期间）。
@@ -3345,6 +3351,17 @@ impl MediaReceiver {
         for (index, job) in jobs.iter().enumerate() {
             if index < available {
                 self.decoded = Some(job.frame_id);
+                // Early jobs reserve their place in decode order. Only the
+                // independently verified original may advance delivery.
+                #[cfg(feature = "h264-recovery-preview")]
+                if self
+                    .preview
+                    .as_mut()
+                    .is_some_and(|p| p.decoded(job.frame_id))
+                {
+                    self.stats.office_early = self.stats.office_early.saturating_add(1);
+                    continue;
+                }
                 self.log.delivered(job.frame_id);
             } else {
                 // 未入队的帧不能确认送达，也不能再作为下一帧的参考。

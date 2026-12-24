@@ -226,7 +226,7 @@ mod tests {
     fn bound_partial_groups_and_close_without_fabricating_samples() {
         let mut trains = Trains::default();
         for id in 1..=MAX_TRAINS + 1 {
-            trains.enqueue(cluster(id as u32));
+            trains.enqueue(cluster(u32::try_from(id).unwrap_or(u32::MAX)));
         }
         assert_eq!(trains.pending.len(), MAX_TRAINS);
         assert_eq!(trains.omitted, 1);

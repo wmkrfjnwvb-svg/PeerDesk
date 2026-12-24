@@ -98,6 +98,10 @@ impl Progress {
 }
 #[cfg(feature = "h264-scroll-strip")]
 impl Receiver {
+    #[allow(dead_code)] // Native decoder only.
+    pub(crate) fn mark_large(&mut self, id: u32) {
+        self.progress.large = Some(id);
+    }
     pub(crate) fn startup_packet(&mut self, now: u64, padding: bool, body: &[u8]) {
         if self.expired || self.sealed || self.progress.closed {
             return;

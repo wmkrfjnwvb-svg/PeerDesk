@@ -233,6 +233,9 @@ impl std::fmt::Debug for EstablishedHook {
 /// 统计日志的一个窗口：上一次写日志时的累计值，以及这一秒里的帧数和最长间隔。
 #[derive(Debug, Default)]
 struct StatsWindow {
+    office_early: u64,
+    response_gaps: u32,
+    overlays: u32,
     /// 这一秒最慢的一次解码（微秒）。
     decode_us: u64,
     /// 这一秒的操作到画面：新算法（帧上带输入序号）的各次和旧算法（操作后的下一幅画面）的各次。
@@ -265,6 +268,20 @@ struct StatsWindow {
 const REACTION_LIMIT_US: u64 = peerdesk_core::reaction::REACTION_LIMIT_US;
 
 /// 一组操作延迟的中位数和最大值（毫秒）。
+fn response_p95(v: &[u64]) -> String {
+    let mut sorted = v.to_vec();
+    sorted.sort_unstable();
+    sorted
+        .get(
+            sorted
+                .len()
+                .saturating_mul(95)
+                .div_ceil(100)
+                .saturating_sub(1),
+        )
+        .map_or_else(|| "NA".to_owned(), u64::to_string)
+}
+
 fn reaction_summary(v: &[u64]) -> (u64, u64) {
     let mut v = v.to_vec();
     v.sort_unstable();
@@ -325,6 +342,7 @@ pub struct ControllerReport {
 type Decoded = (
     u32,
     bool,
+    bool,
     Result<Option<Picture>, peerdesk_core::Error>,
     u64,
     peerdesk_core::time::Time,
@@ -377,6 +395,7 @@ fn spawn_decoder(
     backend: Arc<std::sync::Mutex<String>>,
     clock: Arc<Link>,
     mut probe: Option<StartupProbe>,
+    #[cfg(feature = "soft")] mut office: Option<crate::office_session::Receive>,
 ) -> (DecodeQueue, mpsc::UnboundedReceiver<Decoded>) {
     let (jobs, mut job_rx) = mpsc::channel::<DecodeTask>(DECODE_QUEUE_CAPACITY);
     let resume_at = Arc::new(AtomicU32::new(0));
@@ -397,7 +416,17 @@ fn spawn_decoder(
                 .unwrap_or(u64::MAX);
             let job = task.job;
             let started = std::time::Instant::now();
+            #[cfg(feature = "soft")]
+            if let Some(state) = office.as_mut() {
+                state.before_decode(&job);
+            }
             let result = worker.decode(&job);
+            #[cfg(feature = "soft")]
+            let result = if let Some(state) = office.as_mut() {
+                state.present(&job, result)
+            } else {
+                result
+            };
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let completed = clock.now();
             use peerdesk_core::stage_feedback::{DecodeResult, Identity, Record};
@@ -428,9 +457,14 @@ fn spawn_decoder(
             if probe.as_mut().is_some_and(|check| check(&job)) && matches!(result, Ok(Some(_))) {
                 probe = None;
             }
+            #[cfg(feature = "soft")]
+            let overlay = office.as_ref().is_some_and(|state| state.overlay);
+            #[cfg(not(feature = "soft"))]
+            let overlay = false;
             if done_tx
                 .send((
                     job.frame_id,
+                    overlay,
                     probe.is_none(),
                     result,
                     took,
@@ -516,6 +550,24 @@ pub async fn run(
     let mut frame_log = crate::framelog::FrameLog::from_env();
     let mut config = opts.session.clone();
     config.binding = link.channel_binding()?;
+    if std::env::var_os("PEERDESK_DISABLE_OFFICE").is_some() {
+        config.caps.0 &= !(Caps::OFFICE_RGB.0 | Caps::OFFICE_REPAIR.0);
+    }
+    #[cfg(not(feature = "soft"))]
+    {
+        config.caps.0 &= !Caps::OFFICE_RGB.0;
+    }
+    let mut prepared = None;
+    if config.caps.has(Caps::OFFICE_RGB) && config.caps.h264_proof().is_some() {
+        let decoder = match &opts.decoder {
+            Some(make) => (make.0)()?,
+            None => default_h264_decoder()?,
+        };
+        if !decoder.synchronous_pixels() {
+            config.caps.0 &= !Caps::OFFICE_RGB.0;
+        }
+        prepared = Some(decoder);
+    }
     let mut session = Session::controller(config, trace);
     let (mut ctrl_send, ctrl_recv, suite, caps) =
         handshake(&link, &mut session, &mut tracer).await?;
@@ -591,9 +643,10 @@ pub async fn run(
     let (mut bad_datagrams, mut input_sent) = (0u64, 0u64);
     // 两端都支持 H.264 就用它，否则用块编码。
     let decoder: Box<dyn VideoDecoder> = if caps.common(Caps::H264) == Caps::H264 {
-        match &opts.decoder {
-            Some(make) => (make.0)()?,
-            None => default_h264_decoder()?,
+        match (prepared, &opts.decoder) {
+            (Some(d), _) => d,
+            (_, Some(make)) => (make.0)()?,
+            _ => default_h264_decoder()?,
         }
     } else {
         Box::new(TileDecoder::new())
@@ -625,11 +678,18 @@ pub async fn run(
     } else {
         peerdesk_core::transport::Fec::Xor
     });
+    if caps.h264_proof().is_some() && caps.has(Caps::OFFICE_REPAIR.with(Caps::FEC_RS)) {
+        media.enable_recovery_preview();
+    }
+    #[cfg(feature = "soft")]
+    let (decoder, office, tiles) = crate::office_session::receiver(decoder, caps, link.now());
     let (mut decode_jobs, mut decoded_rx) = spawn_decoder(
         decoder,
         Arc::clone(&decoder_name),
         Arc::clone(&link),
         sink.startup_probe(),
+        #[cfg(feature = "soft")]
+        office,
     );
     let stage_on = caps.has(Caps::STAGE_TIMING);
     let mut stage_outbox = peerdesk_core::stage_feedback::Outbox::default();
@@ -657,6 +717,7 @@ pub async fn run(
     let mut tracker = ReactionTracker::new();
     let mut last_shown = link.now();
     let session_start = link.now();
+    let mut first_overlay = None;
     let mut first_frame: Option<u64> = None;
     let mut max_gap_us = 0u64;
     // 会话记录：握手完成、循环开始时打开（见 crate::view_record）。`failed` 是本端自己出的错，
@@ -684,7 +745,7 @@ pub async fn run(
             () = &mut time_limit, if !time_up => time_up = true,
             // 解码线程交回一帧：显示。
             done = decoded_rx.recv() => match done {
-                Some((frame_id, ready, Ok(Some(picture)), took, first_packet, stage, completed)) => {
+                Some((frame_id, overlay, ready, Ok(Some(picture)), took, first_packet, stage, completed)) => {
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -713,7 +774,14 @@ pub async fn run(
                     if !ready {
                         continue;
                     }
+                    if overlay {
+                        window.overlays+=1;
+                        first_overlay.get_or_insert(now.since(session_start));
+                    }
                     shown_size = picture.size();
+                    if first_frame.is_some() && waiting_input.is_some() && now.since(last_shown)>200_000 {
+                        window.response_gaps=window.response_gaps.saturating_add(1);
+                    }
                     window.frames = window.frames.saturating_add(1);
                     window.max_gap_us = window.max_gap_us.max(now.since(last_shown));
                     if first_frame.is_some() {
@@ -736,7 +804,7 @@ pub async fn run(
                     }
                     last_picture = Some(picture);
                 }
-                Some((frame_id, _, Ok(None), took, first_packet, stage, completed)) => {
+                Some((frame_id, _, _, Ok(None), took, first_packet, stage, completed)) => {
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -745,7 +813,7 @@ pub async fn run(
                         j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)), stage, completed);
                     }
                 }
-                Some((frame_id, _, Err(_), took, first_packet, stage, completed)) => {
+                Some((frame_id, _, _, Err(_), took, first_packet, stage, completed)) => {
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -846,6 +914,12 @@ pub async fn run(
                     }
                     Channel::Video => {
                         let now = link.now();
+                        #[cfg(feature="soft")]
+                        if let Some(tx)=&tiles {
+                            if header.flags & peerdesk_core::pacer::FLAG_PADDING!=0 && now.since(session_start)<=3_000_000{
+                                let _=tx.try_send((now,payload.to_vec()));
+                            }
+                        }
                         feedback_schedule.received();
                         let (result, elapsed_ns) = receive_work.measure_timed(|| media.on_datagram_deferred_bounded(
                             now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
@@ -936,8 +1010,9 @@ pub async fn run(
                 } else {
                     (window.reaction.next_frame(), "操作到画面（旧算法：操作后的下一幅画面，对方版本不带输入序号）")
                 };
+                let (middle,worst)=reaction_summary(reactions);
                 crate::note!(info, target: "peerdesk::stats",
-                    "接收 帧 {} 画面 {} kbps 最长间隔 {} ms 作废 {} 纠错恢复 {} 坏帧 {} RTT {} ms 输入未确认 {} {} {} 次 中位 {} ms 最大 {} ms",
+                    "接收 帧 {} 画面 {} kbps 最长间隔 {} ms 作废 {} 纠错恢复 {} 坏帧 {} RTT {} ms 输入未确认 {} {} {} 次 中位 {} ms 最大 {} ms office_rx rgb={} repair={} early_jobs={} stamped={} responses={} response_p95_us={} input_gap_gt200={} decode_overflows={} overlays={} first_overlay_us={}",
                     window.frames,
                     stats.video_bytes.saturating_sub(window.bytes) * 8 / 1000,
                     gap / 1000,
@@ -948,8 +1023,9 @@ pub async fn run(
                     sender.pending(),
                     reaction_label,
                     reactions.len(),
-                    reaction_summary(reactions).0,
-                    reaction_summary(reactions).1,
+                    middle,worst,caps.has(Caps::OFFICE_RGB),caps.has(Caps::OFFICE_REPAIR),stats.office_early.saturating_sub(window.office_early),
+                    stamped,reactions.len(),response_p95(reactions),window.response_gaps,window.decode_overflows,window.overlays,
+                    first_overlay.map_or_else(||"NA".to_owned(),|n|n.to_string()),
                 );
                 // 新算法的分段，和旧算法的数放在一起对照
                 if let Some(line) = window.reaction.line().filter(|_| stamped) {
@@ -1014,6 +1090,7 @@ pub async fn run(
                     j.second(now, quic, input_sent, reactions);
                 }
                 window = StatsWindow {
+                    office_early:stats.office_early,
                     bytes: stats.video_bytes,
                     expired: reassembly.expired,
                     recovered: reassembly.recovered,
@@ -1373,6 +1450,11 @@ mod tests {
 
     #[test]
     fn reaction_summary_is_median_and_max_in_ms() {
+        assert_eq!(super::response_p95(&[]), "NA");
+        assert_eq!(
+            super::response_p95(&(1..=20).rev().collect::<Vec<_>>()),
+            "19"
+        );
         assert_eq!(reaction_summary(&[]), (0, 0));
         assert_eq!(reaction_summary(&[90_000, 30_000, 250_000]), (90, 250));
         let hook = super::QualityHook(std::sync::Arc::new(|_| {}));

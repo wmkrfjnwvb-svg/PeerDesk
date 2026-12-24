@@ -1,5 +1,5 @@
-//! Replace only padding in pre-existing probes, preserve all transport timing and media references.
-//! This module is only compiled for the e2e experiment. The first twelve
+//! Shared office representation for negotiated sessions and pixel replay.
+//! The first twelve
 //! bytes of each probe belong to the estimator. No new packet, request,
 //! retransmission, or extra media sequence number is allowed.
 #[cfg(feature = "h264-scroll-strip")]
@@ -15,7 +15,8 @@ mod startup;
 #[cfg(feature = "h264-scroll-strip")]
 mod strip;
 mod tile;
-use super::{Arc, Screen};
+use peerdesk_core::screen::Screen;
+use std::sync::Arc;
 const TAG: &[u8; 4] = b"PTS1";
 // Supplemental text held until a real desktop change. This is distinct
 // from the initial tag even when probe groups arrive out of order.
@@ -207,6 +208,10 @@ pub(super) struct Receiver {
     expired: bool,
 }
 impl Receiver {
+    #[allow(dead_code)] // Native presentation can avoid a surface readback.
+    pub(super) fn has_overlay(&self) -> bool {
+        !self.expired && !self.rows.is_empty()
+    }
     pub(super) fn receive(&mut self, b: &[u8]) {
         #[cfg(feature = "h264-idle-text")]
         let deferred = b.get(MARK..BEGIN) == Some(HOLD);

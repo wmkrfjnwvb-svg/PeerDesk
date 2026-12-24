@@ -318,6 +318,7 @@ struct MobileEnv {
 fn caps() -> Caps {
     Caps::H264
         .with(Caps::H264_SAME_SOURCE)
+        .with(Caps::OFFICE_REPAIR)
         .with(Caps::FEC_RS)
         .with(Caps::HOST_STATS)
         .with(Caps::VIEW_SIZE)

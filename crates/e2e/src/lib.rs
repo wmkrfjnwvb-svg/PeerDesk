@@ -23,6 +23,7 @@ pub mod nettype;
 pub mod pdsr_join;
 pub mod population;
 #[cfg(feature = "h264-probe-text")]
+#[path = "../../net/src/office/mod.rs"]
 mod probe_text;
 pub mod quality;
 pub mod report;

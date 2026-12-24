@@ -360,6 +360,8 @@ impl HostOptions {
         self.session.caps = self.session.caps.common(
             Caps::H264
                 .with(Caps::H264_SAME_SOURCE)
+                .with(Caps::OFFICE_REPAIR)
+                .with(Caps::OFFICE_RGB)
                 .with(Caps::FEC_RS)
                 .with(Caps::VIEW_SIZE)
                 .with(Caps::TRANSPORT_CC)
@@ -371,6 +373,13 @@ impl HostOptions {
 
 #[derive(Default)]
 struct SendWork {
+    resyncs: u32,
+    strips: u32,
+    edits: u32,
+    drags: u32,
+    refinements: u32,
+    probes: u32,
+    office: crate::office_session::Probes,
     feedback: crate::diag::WorkTime,
     tick: crate::diag::WorkTime,
     packetize: crate::diag::WorkTime,
@@ -397,7 +406,13 @@ fn send_paced(
         return Ok(());
     }
     work.submit.measure(|| {
-        for o in batch.packets {
+        for mut o in batch.packets {
+            if o.flags & peerdesk_core::pacer::FLAG_PADDING != 0 {
+                work.office.fill(&mut o.body, now.micros());
+                if matches!(o.body.get(12..16), Some(b"PTS1" | b"PTX2" | b"PTI1")) {
+                    work.probes += 1;
+                }
+            }
             if !source.current() {
                 return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
             }
@@ -460,6 +475,7 @@ type EncodeJob = (FrameJob, Frame, bool, Time, u64);
 
 /// 证明和编码结果始终随原任务一起交回，不能拿已经更新的采集画面补算。
 struct EncodeDone {
+    office_resync: bool,
     job: FrameJob,
     result:
         Result<(Option<EncodedFrame>, peerdesk_core::video::RefineStatus), peerdesk_core::Error>,
@@ -559,10 +575,22 @@ impl RgbProof {
 
 /// 启动编码线程。编码要好几毫秒到几十毫秒，放在会话循环里会让输入和反馈排队等它。
 /// 任务通道关闭（会话结束）时线程退出。
+#[cfg(test)]
 fn spawn_encoder(
+    encoder: Box<dyn VideoEncoder>,
+    backend: Arc<Mutex<String>>,
+    format: Option<ProofFormat>,
+) -> (
+    std::sync::mpsc::Sender<EncodeJob>,
+    mpsc::UnboundedReceiver<EncodeDone>,
+) {
+    spawn_office_encoder(encoder, backend, format, None)
+}
+fn spawn_office_encoder(
     mut encoder: Box<dyn VideoEncoder>,
     backend: Arc<Mutex<String>>,
     format: Option<ProofFormat>,
+    mut office: Option<crate::office_session::Encode>,
 ) -> (
     std::sync::mpsc::Sender<EncodeJob>,
     mpsc::UnboundedReceiver<EncodeDone>,
@@ -572,17 +600,55 @@ fn spawn_encoder(
     std::thread::spawn(move || {
         let mut proof = None;
         let mut last_generation = None;
+        let mut resync = false;
+        // Explicit software testing also covers GPU capture hosts. Never
+        // force a readback on the default hardware path.
+        let readback = office.is_some() && std::env::var("PEERDESK_HW").is_ok_and(|s| s == "0");
         while let Ok((job, frame, changed, captured_at, generation)) = job_rx.recv() {
             if last_generation.replace(generation) != Some(generation) {
                 proof = format.map(RgbProof::new);
             }
             let started = std::time::Instant::now();
-            let result = encode_job(encoder.as_mut(), &job, &frame, changed);
+            let frame = if readback && matches!(frame, Frame::Gpu(_)) {
+                frame.to_screen().map(Frame::rgb).unwrap_or(frame)
+            } else {
+                frame
+            };
+            if resync {
+                encoder.on_lost(job.frame_id);
+            }
+            let mut result = encode_job(encoder.as_mut(), &job, &frame, changed || resync);
             let timing = encoder.timing();
-            let hint = proof.as_mut().and_then(|history| {
+            let mut hint = proof.as_mut().and_then(|history| {
                 let (encoded, _) = result.as_ref().ok()?;
                 history.hint(&job, &frame, &timing, encoded.as_ref())
             });
+            let mut office_resync = false;
+            if let (Some(state), Ok((Some(output), _))) = (&mut office, &mut result) {
+                if !state.apply(&job, &frame, output, hint.is_some(), generation) {
+                    encoder.on_lost(job.frame_id);
+                    result = encode_job(encoder.as_mut(), &job, &frame, true);
+                    resync = true;
+                    proof = format.map(RgbProof::new);
+                    hint = None;
+                    office_resync = true;
+                }
+            }
+            // A delayed encoder can produce nothing (or an older delta) on
+            // the first retry. Do not publish that reference or end the session.
+            if resync {
+                if let Ok((output, refine)) = &mut result {
+                    if output.as_ref().is_some_and(|f| f.key) {
+                        resync = false;
+                    } else {
+                        *output = None;
+                        *refine = peerdesk_core::video::RefineStatus::Deferred;
+                        proof = format.map(RgbProof::new);
+                        hint = None;
+                    }
+                }
+            }
+            let timing = encoder.timing();
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             // 编码器可能中途从硬件换成软件：每帧记下现在用的是哪个
             let name = encoder.backend();
@@ -594,6 +660,7 @@ fn spawn_encoder(
             let convert = encoder.convert_micros();
             if done_tx
                 .send(EncodeDone {
+                    office_resync,
                     job,
                     result,
                     took,
@@ -690,6 +757,9 @@ where
         EstimatorKind::parse(&name).map_err(NetError::Connect)?;
     }
     config.binding = link.channel_binding()?;
+    if std::env::var_os("PEERDESK_DISABLE_OFFICE").is_some() {
+        config.caps.0 &= !(Caps::OFFICE_RGB.0 | Caps::OFFICE_REPAIR.0);
+    }
     // 远程电源只在有执行器时才声明（没有执行器却声明了，控制端会显示一个永远被拒绝的按钮）
     config.caps = if opts.power.is_some() {
         config.caps.with(Caps::POWER)
@@ -902,7 +972,9 @@ impl Accepted {
         };
         let codec = encoder.codec();
         let backend = Arc::new(Mutex::new(String::new()));
-        let (jobs, encoded_rx) = spawn_encoder(encoder, Arc::clone(&backend), caps.h264_proof());
+        let (office, probes) = crate::office_session::sender(caps, link.now());
+        let (jobs, encoded_rx) =
+            spawn_office_encoder(encoder, Arc::clone(&backend), caps.h264_proof(), office);
         // 详情面板：对方支持时每秒发一次本机状态；本机到路由器的往返在后台测
         let send_stats = caps.has(Caps::HOST_STATS);
         let router_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
@@ -944,6 +1016,9 @@ impl Accepted {
             Fec::Xor
         };
         media.set_fec(fec);
+        if caps.h264_proof().is_some() && caps.has(Caps::OFFICE_REPAIR.with(Caps::FEC_RS)) {
+            media.enable_recovery_preview();
+        }
         let mut encoded_rx = encoded_rx;
         // 判断画面变没变：来源会报告变化计数时用它；否则和上一幅比较。
         let mut last_seq: Option<u64> = None;
@@ -978,7 +1053,10 @@ impl Accepted {
         let mut last_stats = media.stats();
         let mut last_encode_us = 0u64;
         let mut encode_window = crate::diag::EncodeWindow::default();
-        let mut send_work = SendWork::default();
+        let mut send_work = SendWork {
+            office: probes,
+            ..Default::default()
+        };
         let mut buffer = backlog::Backlog::default();
         let mut last_budget = 0usize;
         let mut picture_scale = None;
@@ -1186,10 +1264,24 @@ impl Accepted {
                         failed = true;
                         break "编码线程结束".to_owned();
                     };
+                    send_work.resyncs+=u32::from(done.office_resync);
                     last_encode_us = done.took;
                     window = (window.0.saturating_add(done.took), window.1.saturating_add(done.convert), window.2 + 1);
                     let encoded_bytes = encoded_info(&done.result).map(|info| info.0);
                     encode_window.add(done.took, &done.timing, encoded_bytes);
+                    if let Ok((Some(encoded),_))=&done.result {
+                        if let Ok((_,data))=FrameHeader::parse(&encoded.payload){
+                            if let Some(body)=data.strip_prefix(crate::office::delta::TAG) {
+                                match body {
+                                    [0,0,..]=>send_work.refinements+=1,
+                                    [_,_,1,..]=>send_work.strips+=1,
+                                    [_,_,2,..]=>send_work.edits+=1,
+                                    [_,_,3,..]=>send_work.drags+=1,
+                                    _=>{}
+                                }
+                            }
+                        }
+                    }
                     last_budget = done.job.budget;
                     let frame_id = done.job.frame_id;
                     let scale = done.job.scale_permille;
@@ -1249,10 +1341,13 @@ impl Accepted {
                 }
                 _ = stats_tick.tick() => {
                     buffer.flush(link.now(), false);
-                    let work = std::mem::take(&mut send_work);
+                    let mut work = std::mem::take(&mut send_work);
+                    send_work.office=std::mem::take(&mut work.office);
                     crate::note!(info, target: "peerdesk::stats",
-                        "发送同步耗时 次数/均值ns/最大ns feedback={} cc_tick={} finish_frame={} dispatch={} submit_batch={}",
-                        work.feedback, work.tick, work.packetize, work.dispatch, work.submit);
+                        "发送同步耗时 次数/均值ns/最大ns feedback={} cc_tick={} finish_frame={} dispatch={} submit_batch={} office_tx rgb={} repair={} probes={} strips={} edits={} drags={} refine_frames={} protection={} resyncs={}",
+                        work.feedback, work.tick, work.packetize, work.dispatch, work.submit,
+                        caps.has(Caps::OFFICE_RGB),caps.has(Caps::OFFICE_REPAIR),work.probes,work.strips,work.edits,work.drags,work.refinements,
+                        media.stats().office_protection.saturating_sub(last_stats.office_protection),work.resyncs);
                     let now = media.stats();
                     // 这一秒的平均编码耗时；这一秒没编码（画面静止）时沿用上一帧的
                     let (encode_us, convert_us) = match window {
@@ -1395,6 +1490,7 @@ impl Accepted {
                             changed
                         }
                     };
+                    if changed && media.stats().frames>0 {send_work.office.cancel();}
                     change_wait.pickup(captured_at, generation, changed);
                     pending_change |= changed;
                     if changed {

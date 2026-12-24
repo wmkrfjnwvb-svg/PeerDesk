@@ -6,7 +6,7 @@ use peerdesk_core::{
     Error,
 };
 use std::sync::Mutex;
-const TAG: &[u8; 4] = b"PDX1";
+pub(crate) const TAG: &[u8; 4] = b"PDX1";
 const BAD: Error = Error::Inconsistent("invalid strip frame");
 
 #[derive(Default)]
@@ -18,6 +18,10 @@ pub(crate) struct Sender {
     colors: Option<Vec<Vec<u8>>>,
 }
 impl Sender {
+    #[allow(dead_code)] // Native encoder only.
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
     pub(crate) fn adapt(&mut self, rgb: &Arc<Screen>, f: &mut EncodedFrame, now: u64) -> bool {
         let Some(old) = self.last.replace(rgb.clone()) else {
             return true;
@@ -152,8 +156,32 @@ struct Decoder {
     output: Option<Screen>,
 }
 impl VideoDecoder for Decoder {
+    fn backend(&self) -> String {
+        self.inner.backend()
+    }
     fn synchronous_pixels(&self) -> bool {
-        self.inner.synchronous_pixels()
+        !self.view.active() && self.inner.synchronous_pixels()
+    }
+    fn decode_picture(
+        &mut self,
+        h: &FrameHeader,
+        data: &[u8],
+    ) -> Result<Option<peerdesk_core::frame::Picture>, Error> {
+        if !h.key && data.starts_with(TAG) {
+            return self
+                .decode(h, data)
+                .map(|s| s.map(|s| peerdesk_core::frame::Picture::Rgb(Arc::new(s.clone()))));
+        }
+        {
+            let mut v = self.view.0.lock().map_err(|_| BAD)?;
+            if v.active && !h.key {
+                return Err(BAD);
+            }
+            v.active = false;
+            v.anchor = None;
+            self.output = None;
+        }
+        self.inner.decode_picture(h, data)
     }
     fn screen(&self) -> Option<&Screen> {
         self.output.as_ref().or_else(|| self.inner.screen())

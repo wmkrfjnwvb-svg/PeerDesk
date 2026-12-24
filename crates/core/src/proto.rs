@@ -271,6 +271,11 @@ impl Caps {
     /// 4:4:4 色度。
     pub const YUV444: Caps = Caps(1 << 3);
 
+    /// PDX1 条带与启动文字，仅同步像素接收端可声明。
+    pub const OFFICE_RGB: Caps = Caps(1 << 4);
+    /// 第二版跨帧保护，只有双方明确支持时使用。
+    pub const OFFICE_REPAIR: Caps = Caps(1 << 5);
+
     /// 软件 H.264 的同源证据帧头，含位移与静止横带。仅按握手交集启用。
     pub const H264_SAME_SOURCE: Caps = Caps(1 << 6);
 
@@ -377,6 +382,8 @@ impl Caps {
     pub const ALL: Caps = Caps(
         Self::H264.0
             | Self::H264_SAME_SOURCE.0
+            | Self::OFFICE_RGB.0
+            | Self::OFFICE_REPAIR.0
             | Self::CLIPBOARD.0
             | Self::AUDIO.0
             | Self::CLIPBOARD_FILES.0
@@ -929,6 +936,8 @@ mod tests {
         let all = [
             ("H264", Caps::H264),
             ("H264_SAME_SOURCE", Caps::H264_SAME_SOURCE),
+            ("OFFICE_RGB", Caps::OFFICE_RGB),
+            ("OFFICE_REPAIR", Caps::OFFICE_REPAIR),
             ("H265", Caps::H265),
             ("AV1", Caps::AV1),
             ("YUV444", Caps::YUV444),

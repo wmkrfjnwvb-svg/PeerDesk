@@ -1,4 +1,4 @@
-//! Experimental cross-frame repair for the synchronous H.264 simulator.
+//! Negotiated cross-frame repair for H.264.
 //! The encoder only changes two existing 1+1 RS protection packets. Each
 //! contains its usual duplicate XOR half of an independent RS row for
 //! a static reference. A full field keeps the original row-zero fallback.
@@ -17,15 +17,15 @@ const MAX_DATA: u8 = 128;
 const INVALID: Error = Error::Inconsistent("跨帧恢复数据不一致");
 
 impl MediaSender {
-    /// Only the paired simulator opts into this wire experiment.
+    /// Requires explicit peer support for the v2 repair format.
     pub fn enable_recovery_preview(&mut self) {
         self.preview = Some(Encoder::default());
     }
 }
 impl MediaReceiver {
-    /// Requires synchronous decoding and a sender using the same format.
+    /// Requires matching wire format and ordered decode submission.
     pub fn enable_recovery_preview(&mut self) {
-        if self.decoder.is_some() && self.reassembler.accepts_preview() {
+        if self.reassembler.accepts_preview() {
             self.preview = Some(Decoder::default());
         }
     }
@@ -414,9 +414,16 @@ mod tests {
         let mut data = Vec::new();
         let mut wire = Vec::new();
         for (id, n) in [(2u32, 2 * WIDTH + 67), (3, HALF + 22), (4, WIDTH - 1)] {
-            let bytes = (0..n)
+            let mut bytes = (0..n)
                 .map(|x| x.to_le_bytes()[0].wrapping_add(id.to_le_bytes()[0]))
                 .collect::<Vec<_>>();
+            let header = crate::video::FrameHeader {
+                codec: crate::video::Codec::H264,
+                key: false,
+                width: 160,
+                height: 90,
+            };
+            bytes[..crate::video::FRAME_HEADER_LEN].copy_from_slice(&header.frame(&[]));
             let parts = fragment(id, id - 1, &bytes, WIDTH).unwrap();
             let mut par = rs_parity_for(&parts, 150);
             let original = par.clone();
@@ -519,6 +526,41 @@ mod tests {
             .unwrap();
         assert_eq!(out.len(), 1);
         assert!(assist.unavailable(out[0].frame_id));
+    }
+
+    #[test]
+    fn deferred_preview_only_confirms_on_matching_original() {
+        let (_, parts) = packets();
+        let mut media = MediaReceiver::detached(Time::ZERO, 200_000);
+        media.set_keyframe_grace(true);
+        media.set_fec(Fec::Rs);
+        media.enable_recovery_preview();
+        let key = fragment(1, 1, b"test", WIDTH).unwrap().remove(0);
+        media.reassembler.push(Time::ZERO, key).unwrap().unwrap();
+        media.decoded = Some(1);
+        media.log.delivered(1);
+        let mut submitted = Vec::new();
+        for (seq, i) in (1..).zip([0, 1, 4, 5, 6, 7, 2]) {
+            let (pkt, mixed) = &parts[i];
+            let mut w = crate::wire::Writer::new();
+            pkt.header.encode(&mut w);
+            w.bytes(&pkt.data);
+            let flags = if *mixed {
+                FLAG | super::super::FLAG_PARITY
+            } else {
+                0
+            };
+            let jobs = media
+                .on_datagram_deferred(Time(10), Time(1), seq, flags, &w.into_vec())
+                .unwrap();
+            submitted.extend(jobs.iter().map(|j| j.frame_id));
+            if i == 7 {
+                assert_eq!(submitted, [2, 3, 4]);
+                assert_eq!(media.log.snapshot().0, 1);
+            }
+        }
+        assert_eq!(submitted, [2, 3, 4]);
+        assert_eq!(media.log.snapshot().0, 4);
     }
 
     #[test]
