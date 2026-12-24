@@ -8,16 +8,20 @@ use peerdesk_core::{
 };
 use std::sync::Mutex;
 pub(crate) const TAG: &[u8; 4] = b"PDX1";
+// 可选的临时底帧号只占用原有填充，不改变普通帧或纠错包的尺寸。
+const PREVIEW_BASE: &[u8; 4] = b"PDP1";
 const BAD: Error = Error::Inconsistent("invalid strip frame");
 
 #[derive(Default)]
 pub(crate) struct Sender {
     last: Option<Arc<Screen>>,
     active: bool,
+    pub(crate) bridge: Option<u32>,
     tiles: Option<Vec<tile::Packet>>,
     stable: u64,
     colors: Option<Vec<Vec<u8>>>,
     predict: bool,
+    tapered: bool,
     detail_priority: bool,
     exposed: bool,
     refine_budget: usize,
@@ -26,6 +30,7 @@ impl Sender {
     pub(crate) fn plan(&mut self, plan: peerdesk_core::media::planner::Tiles) {
         self.set_detail_priority(plan.detail);
         self.predict = plan.predict;
+        self.tapered = plan.tapered;
         self.set_exposed(plan.exposed);
         self.set_refine_budget(plan.refine_budget);
     }
@@ -53,6 +58,8 @@ impl Sender {
         strip::encode_preview(self.last.as_deref()?, new, room)
     }
     pub(crate) fn adapt(&mut self, rgb: &Arc<Screen>, f: &mut EncodedFrame, now: u64) -> bool {
+        // 此次机会只能供本次任务使用。关键帧、回退与没有余量时也要清除。
+        let bridge = self.bridge.take();
         let Some(old) = self.last.replace(rgb.clone()) else {
             return true;
         };
@@ -68,14 +75,25 @@ impl Sender {
         if !same {
             self.stable = now;
         }
-        if !self.active && (same || quiet < 2_000_000 || now > 3_200_000) {
+        if !self.active && (same || quiet < 2_000_000 || (now > 3_200_000 && bridge.is_none())) {
             return true;
         }
         let original = f.payload.len();
         let header = FRAME_HEADER_LEN + TAG.len() + 2;
         let budgeted = self.active && same && self.refine_budget > 0 && original >= header;
         if budgeted {
-            let cap = if self.predict && self.tiles.as_ref().is_some_and(Vec::is_empty) {
+            let background_only = self.tiles.as_ref().is_some_and(Vec::is_empty);
+            let cap = if self.tapered {
+                // 变化刚停，前半秒给文字三分之一包，背景四分之一包。随后再用足补清额度。
+                let limit = if quiet >= 500_000 {
+                    self.refine_budget
+                } else if background_only {
+                    header + 288
+                } else {
+                    384
+                };
+                self.refine_budget.min(limit)
+            } else if self.predict && background_only {
                 // Leave room for a single background block after text drains.
                 self.refine_budget.min(header + 26)
             } else {
@@ -185,6 +203,13 @@ impl Sender {
                 compact = Some(header + usize::from(n));
             } else {
                 tail.fill(0);
+                if let Some(bridge) = bridge.filter(|_| kind == 1) {
+                    if let Some((head, _)) = tail.split_first_chunk_mut::<8>() {
+                        let (marker, id) = head.split_at_mut(4);
+                        marker.copy_from_slice(PREVIEW_BASE);
+                        id.copy_from_slice(&bridge.to_le_bytes());
+                    }
+                }
             }
             self.tiles = None;
             self.colors = None;
@@ -196,6 +221,46 @@ impl Sender {
         self.active = true;
         true
     }
+}
+#[cfg(feature = "h264-plan-repair")]
+/// 只投影一个经过接收端检查的完整原片。普通解码器继续等正式参考。
+/// 后续只接受紧邻的滚动增量，任一缺口都会停止推演。
+pub(crate) fn bridge(
+    packet: &[u8],
+    presented: u32,
+    preview: Option<u32>,
+    old: &Screen,
+) -> Option<(u32, Screen)> {
+    let mut r = peerdesk_core::wire::Reader::new(packet);
+    let h = peerdesk_core::proto::VideoHeader::decode(&mut r).ok()?;
+    if h.frag_count != 1 || h.frag_index != 0 {
+        return None;
+    }
+    if h.ref_frame.checked_add(1) != Some(h.frame_id) {
+        return None;
+    }
+    let (frame, data) = FrameHeader::parse(r.rest()).ok()?;
+    if frame.key
+        || frame.codec != peerdesk_core::video::Codec::H264
+        || (frame.width, frame.height) != (old.width(), old.height())
+    {
+        return None;
+    }
+    let data = data.strip_prefix(TAG)?;
+    let (size, rest) = data.split_first_chunk::<2>()?;
+    let (motion, tail) = rest.split_at_checked(usize::from(u16::from_le_bytes(*size)))?;
+    let patch = motion.strip_prefix(&[1])?;
+    if let Some(previous) = preview {
+        if previous.checked_add(1)? != h.frame_id {
+            return None;
+        }
+    } else {
+        let (id, _) = tail.strip_prefix(PREVIEW_BASE)?.split_first_chunk::<4>()?;
+        if u32::from_le_bytes(*id) != presented || presented.checked_add(2)? != h.frame_id {
+            return None;
+        }
+    }
+    Some((h.frame_id, strip::apply(old, patch)?))
 }
 #[cfg(feature = "h264-plan-repair")]
 pub(crate) fn draw_scroll(base: u32, old: &Screen, body: &[u8]) -> Option<Screen> {
@@ -364,6 +429,62 @@ mod tests {
             active: true,
             last: Some(screen.clone()),
             ..Sender::default()
+        }
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
+    #[test]
+    fn preview_needs_a_complete_strip_and_the_right_displayed_base() {
+        use peerdesk_core::{proto::VideoHeader, video::Codec, wire::Writer};
+        let mut old = Screen::new(48, 20, 0xffffff);
+        for y in 0..16 {
+            old.fill(0, y, 48, 1, u32::from(y) * 0x010101);
+        }
+        old.fill(8, 16, 10, 4, 0);
+        let mut new = Screen::new(48, 20, 0xffffff);
+        for y in 0..16 {
+            new.row_mut(0, y, 48).copy_from_slice(old.row(0, y + 4, 48));
+        }
+        let mut tx = Sender {
+            last: Some(Arc::new(old.clone())),
+            bridge: Some(9),
+            ..Default::default()
+        };
+        let mut frame = shadow(512);
+        let header = FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 48,
+            height: 20,
+        };
+        frame.payload = header.frame(&vec![0; 512 - FRAME_HEADER_LEN]);
+        assert!(tx.adapt(&Arc::new(new.clone()), &mut frame, 5_000_000));
+        assert_eq!(frame.payload.len(), 512);
+        let make = |count, reference| {
+            let mut w = Writer::new();
+            VideoHeader {
+                frame_id: 11,
+                frag_index: 0,
+                frag_count: count,
+                ref_frame: reference,
+            }
+            .encode(&mut w);
+            w.bytes(&frame.payload);
+            w.into_vec()
+        };
+        let packet = make(1, 10);
+        let (id, out) = bridge(&packet, 9, None, &old).unwrap();
+        assert_eq!(id, 11);
+        assert_eq!(out.diff(&new), 0);
+        assert!(bridge(&packet, 8, None, &old).is_none());
+        assert!(bridge(&packet, 9, Some(11), &old).is_none());
+        assert!(bridge(&packet, 8, Some(10), &old).is_some());
+        assert!(bridge(&packet, 8, Some(9), &old).is_none());
+        assert!(bridge(&make(2, 10), 9, None, &old).is_none());
+        assert!(bridge(&make(1, 8), 9, None, &old).is_none());
+        let at = packet.windows(4).position(|w| w == PREVIEW_BASE).unwrap();
+        for n in 0..at + 8 {
+            assert!(bridge(&packet[..n], 9, None, &old).is_none());
         }
     }
 

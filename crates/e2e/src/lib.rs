@@ -1229,6 +1229,8 @@ struct PixelStage {
     scroll_source: Option<Arc<Screen>>,
     #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
     presented: Option<u32>,
+    #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+    preview_frame: Option<u32>,
     /// 普通帧按帧号递增，预览不改变参考链和清理位置。
     sources: std::collections::VecDeque<(u32, Arc<Screen>)>,
 }
@@ -1385,8 +1387,23 @@ impl Stage for PixelStage {
                     }
                 },
             )
-            .ok()
-            .flatten()?;
+            .ok()?;
+        #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+        if frame.is_none()
+            && self.display.scroll_enabled()
+            && header.flags & peerdesk_core::media::FLAG_PARITY == 0
+        {
+            let (id, view) = probe_text::delta::bridge(
+                body,
+                self.presented?,
+                self.preview_frame,
+                self.shown.as_deref()?,
+            )?;
+            self.shown = Some(Arc::new(view));
+            self.preview_frame = Some(id);
+            return Some(id);
+        }
+        let frame = frame?;
         #[cfg(feature = "h264-scroll-strip")]
         self.patch.before_present(now.micros(), frame.frame_id);
         let base = reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone()));
@@ -1396,6 +1413,10 @@ impl Stage for PixelStage {
         self.display.update(&base);
         #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
         {
+            if self.preview_frame.is_some_and(|id| frame.frame_id <= id) {
+                return None;
+            }
+            self.preview_frame = None;
             self.presented = Some(frame.frame_id);
         }
         self.shown = Some(base);

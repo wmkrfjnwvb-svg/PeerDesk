@@ -462,6 +462,8 @@ impl<'a> Pair<'a> {
                     scroll_source: None,
                     #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
                     presented: None,
+                    #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+                    preview_frame: None,
                     sources: std::collections::VecDeque::new(),
                 }),
                 Some(decoder),
@@ -530,6 +532,11 @@ impl<'a> Pair<'a> {
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
+        #[cfg(all(feature = "h264-plan-clock", feature = "h264-scroll-strip"))]
+        let policy = peerdesk_core::media::planner::Policy {
+            scroll: policy.scroll && strip_enabled,
+            ..policy
+        };
         #[cfg(feature = "h264-plan-clock")]
         tx.set_planner_policy(policy);
         rx.set_probe_ids(s.probe_ids);
@@ -835,9 +842,11 @@ impl<'a> Pair<'a> {
                 peerdesk_core::media::admission::Decision::Cadence
                     | peerdesk_core::media::admission::Decision::Network(Block::InFlight)
             )
-            && self.tx.wants_scroll(now)
         {
-            self.prepare_scroll(now)?;
+            self.tx.note_scroll_wait(now);
+            if self.tx.wants_scroll(now) {
+                self.prepare_scroll(now)?;
+            }
         }
         if let Some(start) = plan.into_start() {
             let budget = self.frame_path.as_ref().map(|_| {
@@ -876,6 +885,10 @@ impl<'a> Pair<'a> {
                     if self.strip_enabled {
                         if let (CapturedInput::Pixels(rgb), Some(f)) = (&input, output.as_mut()) {
                             self.delta.plan(job.tiles);
+                            #[cfg(feature = "h264-plan-repair")]
+                            {
+                                self.delta.bridge = self.tx.take_bridge(job.started, job.frame_id);
+                            }
                             if !self.delta.adapt(rgb, f, job.started.micros()) {
                                 encoder.on_lost(job.frame_id);
                                 (output, status) = input.encode(encoder.as_mut(), &job, true)?;
@@ -1089,6 +1102,7 @@ impl<'a> Pair<'a> {
             pending.refine,
             hint,
         )?;
+
         self.counter.after(self.tx.rate_bps(), self.tx.fps());
         if let Some(j) = self.journal.as_mut() {
             j.completed(

@@ -2037,23 +2037,42 @@ impl MediaSender {
         // 开编时冻结输入归属。编码期间的下一次采集不能改变该任务。
         let service = self.service_budget(start, &plan, fec);
         #[cfg(feature = "h264-plan-repair")]
-        if !matches!(self.timing.scroll, planner::Scroll::Sent(_)) {
+        if !matches!(self.timing.scroll, planner::Scroll::Recovering { .. }) {
             // 正常开编已取走前台请求，晚到的反馈不能再为旧请求发预览。
-            self.timing.scroll = planner::Scroll::Idle;
+            // 已经验证能表示滚动且预留了这幅底帧时，普通滚动帧也沿用受限补清。
+            self.timing.scroll = if self.plan_policy.next_refinement
+                && self.input_since.is_some()
+                && self.reserved_for_current(now)
+                && matches!(
+                    self.timing.scroll,
+                    planner::Scroll::Watching | planner::Scroll::Prepared { .. }
+                ) {
+                planner::Scroll::Recovering {
+                    at: now,
+                    early: false,
+                }
+            } else {
+                planner::Scroll::Idle
+            };
         }
         let delayed_window = self
             .input_since
             .take()
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
+        let tiles = self.tiles(
+            now,
+            service.filter(|_| delayed_window.is_none() && !plan.rate_stale()),
+            plan.frame.bytes,
+        );
         FrameJob {
-            tiles: self.tiles(
-                now,
-                service.filter(|_| delayed_window.is_none() && !plan.rate_stale()),
-                plan.frame.bytes,
-            ),
+            tiles,
             frame_id: self.last_frame.wrapping_add(1).max(1),
-            budget: plan.frame.bytes,
+            budget: if tiles.tapered && tiles.refine_budget > 0 {
+                tiles.refine_budget
+            } else {
+                plan.frame.bytes
+            },
             delayed_window,
             service: service.filter(|_| delayed_window.is_none()),
             protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
@@ -2451,6 +2470,11 @@ impl MediaSender {
         let reserved = actual.wire_bytes().saturating_add(cost.reference);
         let deferred = std::mem::take(&mut self.deferred);
         let limit = self.frame_limit(now, frame_id, encoded.payload.len());
+        #[cfg(feature = "h264-plan-repair")]
+        self.timing.record_refinement(
+            frame_id,
+            background.map(|_| now.since(job.started).max(encode_us)),
+        );
         self.recent.push_back(Kept {
             #[cfg(any(feature = "h264-plan-reserve", feature = "h264-plan-repair"))]
             refinement: background.is_some(),
@@ -2724,7 +2748,12 @@ impl MediaSender {
         let plan = round.plan(&requests.missing, &inventory, observe);
         #[cfg(feature = "h264-plan-repair")]
         if plan.includes_scroll() {
-            self.timing.scroll = planner::Scroll::Sent(now);
+            self.timing.scroll = planner::Scroll::Recovering {
+                at: now,
+                early: self.reserved_for_current(now),
+            };
+        } else if let Some(base) = plan.yielded_to {
+            self.timing.yielded_to = Some((base, now));
         }
         self.stats.nack_requests = self
             .stats

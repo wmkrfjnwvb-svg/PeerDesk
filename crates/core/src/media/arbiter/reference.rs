@@ -26,6 +26,9 @@ impl MediaSender {
         let parent = recent.next()?;
         if current.frame != frame
             || parent.frame.checked_add(1) != Some(frame)
+            // 只有静止补清后首幅的短尾片才能提前保护，不能在持续运动中重复预支。
+            || (self.plan_policy.small_tail
+                && self.timing.last_refinement.and_then(|id|id.checked_add(1)) != Some(parent.frame))
             || current.input != FrameInput::Changed
             || parent.input != FrameInput::Changed
             // 小增量帧依赖大参考。持续滚动中增长的同类帧不能反复预支带宽。
@@ -62,6 +65,7 @@ impl MediaSender {
         if grant.reserved.repair != 0
             || grant.reserved.probe != 0
             || cost > grant.reserved.parity
+            || (self.plan_policy.small_tail && cost > u64::try_from(self.cfg.max_payload).ok()? / 4)
             || total > grant.repair_limit
             || !at_risk(path, age, cost, total)
         {
@@ -196,6 +200,35 @@ mod tests {
         let normal = request(&mut tx, 200_001);
         tx.on_packet_sent(Time(200_001), 91, normal.first().unwrap());
         assert!(request(&mut tx, 300_000).is_empty());
+    }
+
+    #[test]
+    fn short_tail_protection_requires_a_recent_refinement() {
+        let (mut tx, mut pacer) = pair(10_549, 1_273);
+        tx.plan_policy.small_tail = true;
+        tx.protect_reference(Time(100_000), &mut pacer, 2);
+        assert_eq!(pacer.reserved().repair, 0);
+        tx.timing.last_refinement = Some(0);
+        tx.protect_reference(Time(100_000), &mut pacer, 2);
+        assert!(pacer.reserved().repair > 0);
+        let (mut tx, mut pacer) = pair(10_950, 1_273);
+        tx.plan_policy.small_tail = true;
+        tx.timing.last_refinement = Some(0);
+        tx.protect_reference(Time(100_000), &mut pacer, 2);
+        assert_eq!(pacer.reserved().repair, 0);
+    }
+
+    #[test]
+    fn yield_cannot_cross_references_or_paths() {
+        let (mut tx, _) = pair(10_549, 1_273);
+        let now = Time(105_000);
+        tx.timing.yielded_to = Some((1, now));
+        assert!(!tx.reserved_for_current(now));
+        tx.timing.yielded_to = Some((2, now));
+        assert!(tx.reserved_for_current(now));
+        assert!(!tx.reserved_for_current(now.plus(tx.rtt_us + 1)));
+        tx.delivery_path_changed(now.plus(100));
+        assert!(!tx.reserved_for_current(now.plus(100)));
     }
 
     #[test]

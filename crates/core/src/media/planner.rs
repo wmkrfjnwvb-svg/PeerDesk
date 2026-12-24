@@ -16,9 +16,17 @@ const RECOVERY_US: u64 = 2_000_000;
 pub struct Policy {
     /// 实验性单包滚动预览，要求双方协商相同的表示。
     pub scroll: bool,
+    /// 协商滚动表示后，允许在单片增量里指明补清前的等价源。
+    pub bridge: bool,
+    /// 推进中的受保护尾片可让位于正在发送的静态补清。
+    pub anticipate: bool,
+    /// 已交完的静态帧仅因冗余超过半个窗口，且传输时间已挤占操作时限时，预留下一拍。
+    pub next_refinement: bool,
     pub clock: bool,
     pub reserve: Reserve,
     pub repair: bool,
+    /// 在下一幅发送时保护静止后首个前台帧，小尾片最多占四分之一包。
+    pub small_tail: bool,
     pub tail: bool,
     pub tiles: Tiles,
     pub paired_only: bool,
@@ -37,6 +45,8 @@ pub enum Reserve {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tiles {
     pub predict: bool,
+    /// 提前让位的预览先按低占用补清，稳定后再用满本帧服务额度。
+    pub tapered: bool,
     pub exposed: bool,
     pub detail: bool,
     pub refine_budget: usize,
@@ -47,6 +57,14 @@ pub struct Tiles {
 pub(super) struct Timing {
     #[cfg(feature = "h264-plan-repair")]
     pub(super) scroll: Scroll,
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) last_refinement: Option<u32>,
+    #[cfg(feature = "h264-plan-repair")]
+    refinement_us: [u64; 2],
+    #[cfg(feature = "h264-plan-repair")]
+    bridge: Option<(Time, u32)>,
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) yielded_to: Option<(u32, Time)>,
     pub(super) coexisting: Option<Time>,
     inter: Option<(Time, u64)>,
     interaction: Option<Time>,
@@ -54,6 +72,25 @@ pub(super) struct Timing {
 }
 
 impl Timing {
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) fn record_refinement(&mut self, frame: u32, elapsed: Option<u64>) {
+        if let Some(us) = elapsed {
+            self.last_refinement = Some(frame);
+            let [_, last] = self.refinement_us;
+            self.refinement_us = [last, us];
+        } else {
+            // 仍保留最后的补清帧号，后续两个增量有可能形成需要保护的参考链。
+            self.refinement_us = [0; 2];
+        }
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) fn can_overlap_refinement(&self, report_us: u64) -> bool {
+        self.refinement_us
+            .iter()
+            .all(|&us| (1..=report_us).contains(&us))
+    }
+
     pub(super) fn observe(
         &mut self,
         start: Time,
@@ -123,6 +160,13 @@ impl MediaSender {
     }
 
     #[cfg(feature = "h264-plan-repair")]
+    pub(super) fn reserved_for_current(&self, now: Time) -> bool {
+        self.timing
+            .yielded_to
+            .is_some_and(|(id, at)| id == self.last_frame && now.since(at) <= self.rtt_us)
+    }
+
+    #[cfg(feature = "h264-plan-repair")]
     pub(super) fn plan_tail_enabled(&self) -> bool {
         (self.plan_policy.tail && (!self.plan_policy.paired_only || self.in_recovery(self.clock)))
             || match self.timing.scroll {
@@ -133,7 +177,9 @@ impl MediaSender {
                         && self.notes.0.is_empty()
                         && self.refresh == super::Refresh::default()
                 }),
-                Scroll::Sent(at) => self.clock.since(at) < RECOVERY_US,
+                Scroll::Recovering { at, early } => {
+                    self.clock.since(at) < RECOVERY_US && (!early || self.input_since.is_some())
+                }
             }
     }
 
@@ -176,7 +222,11 @@ impl MediaSender {
         }
         let mut tiles = self.plan_policy.tiles;
         #[cfg(feature = "h264-plan-repair")]
-        if matches!(self.timing.scroll, Scroll::Sent(at) if now.since(at)<RECOVERY_US) {
+        if let Scroll::Recovering { at, early } = self.timing.scroll {
+            if now.since(at) >= RECOVERY_US {
+                return Tiles::default();
+            }
+            tiles.tapered = early;
             // 预览后的补清也要服从本次静态服务报价。最多给半个数据包。
             tiles.predict = true;
             tiles.detail = true;
@@ -217,7 +267,6 @@ impl MediaSender {
 /// 仅用于双方选择滚动试验的会话。独立于视频帧号和参考链。
 #[cfg(feature = "h264-plan-repair")]
 pub const SCROLL_FLAG: u8 = 0x20;
-
 #[cfg(feature = "h264-plan-repair")]
 #[derive(Debug, Default)]
 pub(super) enum Scroll {
@@ -229,7 +278,10 @@ pub(super) enum Scroll {
         ready: Time,
         body: Vec<u8>,
     },
-    Sent(Time),
+    Recovering {
+        at: Time,
+        early: bool,
+    },
 }
 
 #[cfg(feature = "h264-plan-repair")]
@@ -252,7 +304,7 @@ impl MediaSender {
                             .last_complete(self.last_frame)
                             .is_some()
                 }
-                Scroll::Prepared { .. } | Scroll::Sent(_) => false,
+                Scroll::Prepared { .. } | Scroll::Recovering { .. } => false,
             })
             && self.codec == super::Codec::H264
             && self.reports
@@ -269,6 +321,51 @@ impl MediaSender {
                 .frames()
                 .next()
                 .is_some_and(|f| self.network.attempts.retries(f.id).next().is_none())
+    }
+
+    /// 新输入被正常采集间隔或在途窗口阻挡，且静态补清仍在发送。
+    /// 只记住尚未交完的补清帧号，普通编码负责验证实际位移。
+    pub fn note_scroll_wait(&mut self, now: Time) {
+        if self.plan_policy.bridge
+            && self.plan_policy.scroll
+            && self.input_since == Some(now)
+            && matches!(self.timing.scroll, Scroll::Idle)
+            && self.rtt_us > self.cfg.deadline_us / 2
+            && self.codec == super::Codec::H264
+            && self.reports
+            && self.fec == super::Fec::Rs
+            && self.last_frame > 1
+            && !self.key_pending()
+            && self.notes.0.is_empty()
+            && self.refresh == super::Refresh::default()
+            && self.flight.frames().count() == 1
+            && self.recent.back().is_some_and(|f| {
+                f.refinement
+                    && self.flight.contains(f.frame)
+                    && now.since(f.published) < self.rtt_us
+                    && self.network.attempts.last_complete(f.frame).is_none()
+                    && self.network.attempts.retries(f.frame).next().is_none()
+            })
+            && self
+                .last_observation()
+                .is_some_and(|o| o.feedback.loss_permille == 0)
+        {
+            self.timing.bridge = Some((now, self.last_frame));
+        }
+    }
+
+    /// 只有紧接该补清的第一帧能用前一画面作临时底图。取走即失效。
+    #[must_use]
+    pub fn take_bridge(&mut self, now: Time, frame: u32) -> Option<u32> {
+        let (made, id) = self.timing.bridge.take()?;
+        if id.checked_add(1)? != frame
+            || now.since(made) > Deadline::TARGET_US
+            || !self.flight.contains(id)
+            || self.key_pending()
+        {
+            return None;
+        }
+        id.checked_sub(1)
     }
 
     /// 返回是否需要为预览保留本次采集的量尺记录。
@@ -534,6 +631,25 @@ mod tests {
     use crate::cc::probe::ProbeCluster;
     use crate::media::{admission::Block, SenderConfig};
     use crate::video::Codec;
+
+    #[cfg(feature = "h264-plan-repair")]
+    #[test]
+    fn preemption_requires_two_consecutive_measured_refinements() {
+        let mut timing = Timing::default();
+        timing.record_refinement(1, Some(12_000));
+        assert!(!timing.can_overlap_refinement(20_000));
+        timing.record_refinement(2, Some(20_000));
+        assert!(timing.can_overlap_refinement(20_000));
+        timing.record_refinement(3, Some(20_001));
+        assert!(!timing.can_overlap_refinement(20_000));
+        timing.record_refinement(4, Some(1_000));
+        assert!(!timing.can_overlap_refinement(20_000));
+        timing.record_refinement(5, Some(0));
+        assert!(!timing.can_overlap_refinement(20_000));
+        timing.record_refinement(6, None);
+        assert_eq!(timing.last_refinement, Some(5));
+        assert!(!timing.can_overlap_refinement(20_000));
+    }
 
     fn sender() -> MediaSender {
         MediaSender::detached(SenderConfig::default(), Codec::H264)

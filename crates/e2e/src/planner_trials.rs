@@ -10,11 +10,22 @@ pub(super) fn policy() -> Result<Policy, crate::Error> {
         match part {
             #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
             "scroll" => policy.scroll = true,
+            #[cfg(feature = "h264-plan-repair")]
+            "anticipate" => policy.anticipate = true,
+            #[cfg(feature = "h264-plan-repair")]
+            "next" => policy.next_refinement = true,
+            #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
+            "bridge" => policy.bridge = true,
             "clock" => policy.clock = true,
             "progress" => policy.reserve = Reserve::Progress,
             "reserve" => policy.reserve = Reserve::Confirmed,
             "forecast" => policy.reserve = Reserve::Forecast,
             "tail" => policy.tail = true,
+            #[cfg(feature = "h264-plan-repair")]
+            "small-tail" => {
+                policy.repair = true;
+                policy.small_tail = true;
+            }
             "repair" => policy.repair = true,
             "paired" => policy.paired_only = true,
             "detail" => policy.tiles.detail = true,

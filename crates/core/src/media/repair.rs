@@ -7,6 +7,8 @@ use super::{Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME
 use crate::trace::network::{self as diag, Key as TraceKey};
 use std::collections::{BTreeSet, VecDeque};
 
+#[cfg(feature = "h264-plan-repair")]
+const REPORT_US: u64 = 20_000;
 const RESEND_WINDOW_US: u64 = 40_000;
 type Fragment = (u32, u16);
 
@@ -74,6 +76,8 @@ pub(super) struct Inventory<'a> {
     #[cfg(feature = "h264-plan-repair")]
     waiting_input: Option<Time>,
     #[cfg(feature = "h264-plan-repair")]
+    protect_before: Option<u32>,
+    #[cfg(feature = "h264-plan-repair")]
     scroll: Option<(u32, &'a [u8])>,
 }
 
@@ -99,12 +103,15 @@ impl<'a> Inventory<'a> {
         );
     }
 
-    /// 有前台操作在等，且一整段静态补清的缺片正好位于连续确认的尾部。
+    /// 已有前台操作或下一帧面临在途压力，并且静态补清的缺片正好位于连续确认的尾部。
     /// 要求本次接收进度与本次到达报告相符，不能用上一轮的稳定估计推断。
     #[cfg(feature = "h264-plan-repair")]
     fn advancing_tail(&self, now: Time, k: &Kept, requests: &[Fragment]) -> bool {
         if !k.refinement
-            || self.waiting_input.is_none_or(|at| at <= k.published)
+            || (self.waiting_input.is_none_or(|at| at <= k.published)
+                && self
+                    .protect_before
+                    .is_none_or(|last| k.frame.checked_add(1) != Some(last)))
             || !self.flight.protected_progress(k.frame)
         {
             return false;
@@ -243,7 +250,6 @@ impl Round {
         // 反馈让路，下一份如果进度停滞、出现内洞或真实丢失，直接沿用旧时限。
         #[cfg(feature = "h264-plan-repair")]
         if self.advancing_tail {
-            const REPORT_US: u64 = 20_000;
             if let Some(age) = inventory.attempts.tail_wait(id) {
                 let deadline = inventory
                     .return_limit_us
@@ -338,6 +344,12 @@ impl Round {
                         plan.packets.push(packet);
                     }
                 }
+                if inventory.protect_before.is_some()
+                    && self.used_bytes < self.allowance_bytes
+                    && self.check(id, inventory, &plan.reserved, Ok(k)).1.is_some()
+                {
+                    plan.yielded_to = inventory.protect_before;
+                }
                 self.advancing_tail = true;
             }
         }
@@ -381,6 +393,8 @@ impl Round {
 /// 消费一次计划，登记排队及旧口径计数。实际发送时刻只能由 on_packet_sent 记录。
 #[derive(Default)]
 pub(super) struct Plan {
+    #[cfg(feature = "h264-plan-repair")]
+    pub(super) yielded_to: Option<u32>,
     approved: Time,
     packets: Vec<Outgoing>,
     reserved: BTreeSet<Fragment>,
@@ -457,6 +471,72 @@ impl QuietWindow {
 }
 
 impl super::MediaSender {
+    #[cfg(feature = "h264-plan-repair")]
+    fn prefer_refinement(&self) -> Option<u32> {
+        if !(self.plan_policy.anticipate || self.plan_policy.next_refinement)
+            || !self.plan_policy.scroll
+            || !self.refine
+            // 只有连续两次都能在一个反馈周期内完成补清，才可能与下一批尾片争用带宽。
+            // 慢编码和缺失计时一律照常补发。只读已完成任务的真实占用。
+            || !self.timing.can_overlap_refinement(REPORT_US)
+            || self.input_since.is_some()
+            || self.codec != super::Codec::H264
+            || !self.reports
+            || self.fec != super::Fec::Rs
+            || self.rtt_us <= self.cfg.deadline_us / 2
+            || self.key_pending()
+            || self.refresh != super::Refresh::default()
+            || !self.notes.0.is_empty()
+            || self.last_observation()?.feedback.loss_permille != 0
+        {
+            return None;
+        }
+        let last = self.recent.back()?;
+        if !last.refinement || !self.flight.contains(last.frame) {
+            return None;
+        }
+        let gate = self.admission(self.clock);
+        let previous = self.recent.iter().rev().nth(1)?;
+        if !previous.refinement {
+            return None;
+        }
+        // 已有两幅：即使扣除保护，两幅原始载荷仍超窗，且更大的后一幅还在发送。
+        if self.plan_policy.anticipate
+            && gate.over_window()
+            && last.bytes > previous.bytes
+            && previous.bytes.saturating_add(last.bytes) > gate.rate_window_bytes
+            && self
+                .network
+                .attempts
+                .retries(previous.frame)
+                .next()
+                .is_none()
+            && self.network.attempts.last_complete(last.frame).is_none()
+        {
+            return Some(last.frame);
+        }
+        // 仅剩一幅：原片本身未过半窗，冗余使之过半。按真实交网时刻检查再等
+        // 一个采集周期是否已达操作目标。不推断之后一定有输入或一定丢包。
+        if self.plan_policy.next_refinement
+            && last.bytes > previous.bytes
+            && self.flight.frames().count() == 1
+            && self.clock.since(last.published) > self.rtt_us
+            && self.network.attempts.retries(last.frame).next().is_none()
+            && self
+                .network
+                .attempts
+                .last_complete(last.frame)?
+                .since(last.published)
+                .saturating_add(1_000_000 / u64::from(self.cfg.fps.max(1)))
+                >= super::planner::Deadline::TARGET_US
+            && last.bytes <= gate.rate_window_bytes / 2
+            && gate.recent_bytes > gate.rate_window_bytes / 2
+        {
+            return last.frame.checked_add(1);
+        }
+        None
+    }
+
     pub(super) fn repair_inventory(&self) -> Inventory<'_> {
         Inventory {
             flight: &self.flight,
@@ -466,6 +546,8 @@ impl super::MediaSender {
             return_limit_us: self.cfg.deadline_us.saturating_add(self.rtt_us),
             #[cfg(feature = "h264-plan-repair")]
             scroll: self.ready_scroll(),
+            #[cfg(feature = "h264-plan-repair")]
+            protect_before: self.prefer_refinement(),
             #[cfg(feature = "h264-plan-repair")]
             waiting_input: if self.plan_tail_enabled()
                 && self.codec == super::Codec::H264
