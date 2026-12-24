@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# Explicitly enabled by the simulation only.
+h264-recovery-preview = []
+# Opt-in simulation of lossless text in already scheduled probe padding.
+h264-probe-text = []
 network-trace = []
 h264-burst-guard = []
 h264-batch-confidence = []

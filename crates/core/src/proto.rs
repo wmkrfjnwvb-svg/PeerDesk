@@ -192,7 +192,7 @@ pub fn encode_datagram(header: &Header, payload: &[u8]) -> Result<Vec<u8>, Error
             max: MAX_DATAGRAM,
         });
     }
-    let mut w = Writer::new();
+    let mut w = Writer::with_capacity(len);
     header.encode(&mut w);
     w.bytes(payload);
     Ok(w.into_vec())
@@ -270,6 +270,11 @@ impl Caps {
     pub const AV1: Caps = Caps(1 << 2);
     /// 4:4:4 色度。
     pub const YUV444: Caps = Caps(1 << 3);
+
+    /// PDX1 条带与启动文字，仅同步像素接收端可声明。
+    pub const OFFICE_RGB: Caps = Caps(1 << 4);
+    /// 第二版跨帧保护，只有双方明确支持时使用。
+    pub const OFFICE_REPAIR: Caps = Caps(1 << 5);
 
     /// 软件 H.264 的同源证据帧头，含位移与静止横带。仅按握手交集启用。
     pub const H264_SAME_SOURCE: Caps = Caps(1 << 6);
@@ -377,6 +382,8 @@ impl Caps {
     pub const ALL: Caps = Caps(
         Self::H264.0
             | Self::H264_SAME_SOURCE.0
+            | Self::OFFICE_RGB.0
+            | Self::OFFICE_REPAIR.0
             | Self::CLIPBOARD.0
             | Self::AUDIO.0
             | Self::CLIPBOARD_FILES.0
@@ -929,6 +936,8 @@ mod tests {
         let all = [
             ("H264", Caps::H264),
             ("H264_SAME_SOURCE", Caps::H264_SAME_SOURCE),
+            ("OFFICE_RGB", Caps::OFFICE_RGB),
+            ("OFFICE_REPAIR", Caps::OFFICE_REPAIR),
             ("H265", Caps::H265),
             ("AV1", Caps::AV1),
             ("YUV444", Caps::YUV444),
@@ -1237,6 +1246,32 @@ mod tests {
         let (decoded, payload) = decode_datagram(&bytes).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(payload, b"abc");
+    }
+
+    #[test]
+    fn datagram_keeps_the_same_wire_bytes_up_to_the_size_limit() {
+        let header = Header {
+            channel: Channel::Video,
+            flags: 1,
+            conn_id: 23,
+            seq: 42,
+            send_time: Time(654_321),
+        };
+        let max = MAX_DATAGRAM - HEADER_LEN;
+        let data = [0x5a; MAX_DATAGRAM];
+        for n in [0, 1, VIDEO_HEADER_LEN, max - 1, max] {
+            let mut expected = Writer::new();
+            header.encode(&mut expected);
+            expected.bytes(&data[..n]);
+            assert_eq!(
+                encode_datagram(&header, &data[..n]).unwrap(),
+                expected.into_vec()
+            );
+        }
+        assert!(matches!(
+            encode_datagram(&header, &data[..=max]),
+            Err(Error::PayloadTooLarge { .. })
+        ));
     }
 
     #[test]

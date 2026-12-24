@@ -22,6 +22,9 @@ pub mod motion;
 pub mod nettype;
 pub mod pdsr_join;
 pub mod population;
+#[cfg(feature = "h264-probe-text")]
+#[path = "../../net/src/office/mod.rs"]
+mod probe_text;
 pub mod quality;
 pub mod report;
 pub mod rfc8867;
@@ -1206,6 +1209,10 @@ trait Stage {
 
 /// 像素版：合成桌面出真像素，编解码器是真的，清晰度按亮度信噪比判。
 struct PixelStage {
+    #[cfg(feature = "h264-scroll-strip")]
+    display: probe_text::delta::Display,
+    #[cfg(feature = "h264-probe-text")]
+    patch: probe_text::Receiver,
     temporal: Option<peerdesk_core::temporal::Filter>,
     desk: RealisticDesktop,
     /// 控制端现在显示的画面。
@@ -1297,6 +1304,19 @@ impl Stage for PixelStage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32> {
+        #[cfg(feature = "h264-probe-text")]
+        if self.temporal.is_some() && header.flags & peerdesk_core::pacer::FLAG_PADDING != 0 {
+            self.patch.receive(body);
+        }
+
+        #[cfg(feature = "h264-scroll-strip")]
+        if self.temporal.is_some() && header.flags & peerdesk_core::media::FLAG_PARITY == 0 {
+            self.patch.startup_packet(
+                now.micros(),
+                header.flags & peerdesk_core::pacer::FLAG_PADDING != 0,
+                body,
+            );
+        }
         let mut reconstructed = None;
         let frame = rx
             .on_datagram_observed(
@@ -1307,13 +1327,36 @@ impl Stage for PixelStage {
                 body,
                 |id, key, hint, rgb| {
                     if let Some(filter) = &mut self.temporal {
-                        reconstructed = Some(filter.present(id, key, hint, rgb));
+                        #[cfg(feature = "h264-probe-text")]
+                        self.patch
+                            .advance(id, (key, hint), (rgb.width(), rgb.height()));
+                        #[cfg(feature = "h264-scroll-strip")]
+                        if self.display.active() {
+                            self.patch.stop();
+                            *filter = Default::default();
+                            reconstructed = Some(Arc::new(rgb.clone()));
+                            return;
+                        }
+                        let filtered = filter.present(id, key, hint, rgb);
+                        // A datagram can release several decoded frames before
+                        // presentation. Keep the newest reference for a strip
+                        // in this batch; presentation replaces it with the overlay.
+                        #[cfg(feature = "h264-scroll-strip")]
+                        self.display.update(&filtered);
+                        reconstructed = Some(filtered);
                     }
                 },
             )
             .ok()
             .flatten()?;
-        self.shown = Some(reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone())));
+        #[cfg(feature = "h264-scroll-strip")]
+        self.patch.before_present(now.micros(), frame.frame_id);
+        let base = reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone()));
+        #[cfg(feature = "h264-probe-text")]
+        let base = self.patch.compose(frame.frame_id, base);
+        #[cfg(feature = "h264-scroll-strip")]
+        self.display.update(&base);
+        self.shown = Some(base);
         Some(frame.frame_id)
     }
 

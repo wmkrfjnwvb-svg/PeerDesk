@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""显示算法对照。逐次呈现只允许 PSNR 改变，另验原阶段指标及回落门槛。"""
+"""逐帧核对。默认要求相同呈现时间线，传输试验可按采集配对。另验原阶段指标及回落门槛。"""
 
 import argparse
 import csv
@@ -69,12 +69,71 @@ def compare(before, after):
     return int(worse > 0)
 
 
+def captures(path):
+    """按实际占用显示时间的采集帧配对。到达恰好同刻时只保留最后一帧。"""
+    timeline = []
+    visible = {}
+    pending = None
+    for row, db in events(path):
+        at = int(row["at_us"])
+        if pending is not None:
+            key, when, previous_db = pending
+            if when < at:
+                if key in visible:
+                    raise ValueError(f"{path} 同一采集多次呈现，无法唯一配对 {key}")
+                visible[key] = when, previous_db
+            pending = None
+        if db is None:
+            timeline.append(row)
+        else:
+            # 提前呈现可能跨过一次源变化。匹配采集时的源，不用呈现时的源。
+            key = (*[row[k] for k in FIELDS[:4]], int(row["captured_source"]),
+                   int(row["captured_us"]))
+            if key[-2] <= 0:
+                raise ValueError(f"{path} 缺少有效采集源")
+            pending = key, at, db
+    return timeline, visible
+
+
+def compare_captures(before, after):
+    old_input, old = captures(before)
+    new_input, new = captures(after)
+    if old_input != new_input:
+        raise ValueError("世界、会话或源变化时间线不匹配")
+    common = old.keys() & new.keys()
+    if not common:
+        raise ValueError("没有可唯一配对的呈现帧")
+    lost = old.keys() - new.keys()
+    added = new.keys() - old.keys()
+    earlier = later = lower = higher = 0
+    for key, (at, db) in old.items():
+        world, seed, session, screen, source, captured = key
+        label = f"{world} seed={seed} session={session} screen={screen} source={source} captured_us={captured}"
+        if key in lost:
+            print(f"{label} 遗漏")
+            continue
+        when, quality = new[key]
+        earlier += when < at
+        later += when > at
+        lower += quality < db
+        higher += quality > db
+        if quality < db or when > at:
+            print(f"{label} 延迟变化 {when - at} µs，亮度 PSNR {db} → {quality} dB")
+    print(f"同采集 {len(common)}，画质提升 {higher}，下降 {lower}，"
+          f"提前 {earlier}，变晚 {later}，新增 {len(added)}，遗漏 {len(lost)}")
+    return int(bool(lost or later or lower))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
+    parser.add_argument("--by-capture", action="store_true",
+                        help="用于传输试验。按同一采集时刻与源配对，变晚、降质、遗漏均失败。另验阶段指标和回糊。")
     args = parser.parse_args()
     try:
+        if args.by_capture:
+            return compare_captures(args.before, args.after)
         return compare(args.before, args.after)
     except (OSError, EOFError, csv.Error, InvalidOperation, ValueError) as err:
         print(err, file=sys.stderr)

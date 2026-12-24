@@ -295,6 +295,9 @@ pub async fn watch_router(cell: std::sync::Arc<std::sync::atomic::AtomicU32>) {
         let ms = best.map_or(u32::MAX, |d| {
             u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
         });
+        // 仅记录新一轮本机结果。保留亚毫秒精度，不写网关地址，未回应不能按零算。
+        let sample = best.map_or_else(|| "NA".to_owned(), |rtt| rtt.as_micros().to_string());
+        crate::note!(info, target: "peerdesk::stats", "本机到路由器 router_min_rtt_us={}", sample);
         cell.store(ms, std::sync::atomic::Ordering::Relaxed);
         tokio::time::sleep(Duration::from_secs(10)).await;
     }

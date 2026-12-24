@@ -30,6 +30,19 @@ struct Shared {
     recent: Arc<Mutex<Vec<(Fingerprint, Instant)>>>,
 }
 
+/// Linux 的 SO_RCVBUF 还要容纳每个 UDP 包的内核开销。读任务短暂停顿时，
+/// 默认缓冲可能连一幅大帧都放不下。仅在建媒体端点时做一次尽力申请，
+/// 不改变系统上限，不等待攒包，已有较大缓冲的打洞端口也沿用原设置。
+#[cfg(all(feature = "media", target_os = "linux"))]
+fn reserve_media_burst(socket: &std::net::UdpSocket) {
+    const REQUEST: usize = 512 * 1024;
+    let socket = socket2::SockRef::from(socket);
+    if socket.recv_buffer_size().is_ok_and(|bytes| bytes < REQUEST) {
+        // 内核可能按 rmem_max 截断或拒绝。缓冲大小不作为连接前提。
+        let _ = socket.set_recv_buffer_size(REQUEST);
+    }
+}
+
 fn endpoint_on(
     socket: std::net::UdpSocket,
     server: &quinn::ServerConfig,
@@ -38,6 +51,8 @@ fn endpoint_on(
 ) -> std::io::Result<quinn::Endpoint> {
     let runtime =
         quinn::default_runtime().ok_or_else(|| std::io::Error::other("没有可用的异步运行时"))?;
+    #[cfg(all(feature = "media", target_os = "linux"))]
+    reserve_media_burst(&socket);
     let wrapped = runtime.wrap_udp_socket(socket)?;
     let side = Arc::new(SideChannel::new(wrapped, Arc::clone(&shared.listeners)));
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -467,6 +482,9 @@ impl LinkTap {
 #[derive(Debug)]
 pub struct Link {
     conn: quinn::Connection,
+    /// 在这条连接第一次提交应用数据报之前，记录空队列的可用空间。
+    #[cfg(feature = "soft")]
+    empty_datagram_space: usize,
     peer: Fingerprint,
     /// 每个通道各自的序号：接收端按通道统计丢包，不同通道的包不能共用一个序号。
     seq: [AtomicU32; 7],
@@ -522,6 +540,8 @@ impl Link {
             .and_then(|certs| certs.first().map(|c| fingerprint_of(c.as_ref())))
             .ok_or(NetError::Protocol("对端没有出示证书"))?;
         Ok(Self {
+            #[cfg(feature = "soft")]
+            empty_datagram_space: conn.datagram_send_buffer_space(),
             conn,
             peer,
             seq: Default::default(),
@@ -607,6 +627,15 @@ impl Link {
             cwnd: s.path.cwnd,
             mtu: s.path.current_mtu,
         }
+    }
+
+    /// QUIC 数据报待组包空间的占用，含队列中各报的元数据和其他通道。
+    /// quinn 还为下一报的元数据预留空间，空队列校准避免多算这一份。
+    /// 队列满时读数可能饱和。已经组包、进入 UDP 或离开本机的部分无法由此判定。
+    #[cfg(feature = "soft")]
+    pub(crate) fn datagram_queue_bytes(&self) -> usize {
+        self.empty_datagram_space
+            .saturating_sub(self.conn.datagram_send_buffer_space())
     }
 
     /// 当前估计的往返延迟。
@@ -784,6 +813,42 @@ impl Link {
             E::ApplicationClosed(_) | E::LocallyClosed | E::VersionMismatch | E::CidsExhausted => {
                 None
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "media", target_os = "linux"))]
+mod receive_buffer_tests {
+    use super::reserve_media_burst;
+    use socket2::SockRef;
+    use std::net::UdpSocket;
+
+    #[test]
+    fn a_small_socket_can_absorb_as_much_as_the_local_limit_allows() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let current = SockRef::from(&socket);
+        let probe = SockRef::from(&probe);
+        // 对照同一系统上的独立端口，不假设 CI 的 rmem_max。
+        if current.set_recv_buffer_size(32 * 1024).is_ok()
+            && probe.set_recv_buffer_size(512 * 1024).is_ok()
+        {
+            reserve_media_burst(&socket);
+            assert_eq!(
+                current.recv_buffer_size().unwrap(),
+                probe.recv_buffer_size().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn leave_an_existing_large_receive_buffer_untouched() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let current = SockRef::from(&socket);
+        if current.set_recv_buffer_size(1024 * 1024).is_ok() {
+            let before = current.recv_buffer_size().unwrap();
+            reserve_media_burst(&socket);
+            assert_eq!(current.recv_buffer_size().unwrap(), before);
         }
     }
 }

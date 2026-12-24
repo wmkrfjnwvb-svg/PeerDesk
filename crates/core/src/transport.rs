@@ -79,6 +79,9 @@ fn len16(data: &[u8]) -> u16 {
 /// 校验分片数 = 数据分片数 × 比例，向上取整，至多等于数据分片数。比例为 0 时不生成。
 #[must_use]
 pub fn parity_for(packets: &[VideoPacket], permille: u16) -> Vec<VideoPacket> {
+    if permille == 0 {
+        return Vec::new();
+    }
     let data: Vec<&VideoPacket> = packets.iter().filter(|p| !p.parity).collect();
     let Some(first) = data.first() else {
         return Vec::new();
@@ -99,7 +102,7 @@ pub fn parity_for(packets: &[VideoPacket], permille: u16) -> Vec<VideoPacket> {
                 xor_into(&mut xor, &member.data);
                 len_xor ^= len16(&member.data);
             }
-            let mut w = Writer::new();
+            let mut w = Writer::with_capacity(4 + xor.len());
             w.u16(k16).u16(len_xor).bytes(&xor);
             VideoPacket {
                 header: VideoHeader {
@@ -127,12 +130,18 @@ pub(crate) fn rs_count(k: usize, permille: u16) -> usize {
 /// 至多等于数据分片数且 k + m ≤ 256。数据区开头：数据分片总数(2) + 分片长度(2) + 最后一片长度(2)。
 #[must_use]
 pub fn rs_parity_for(packets: &[VideoPacket], permille: u16) -> Vec<VideoPacket> {
+    if permille == 0 {
+        return Vec::new();
+    }
     let data: Vec<&VideoPacket> = packets.iter().filter(|p| !p.parity).collect();
     let Some(first) = data.first() else {
         return Vec::new();
     };
     let k = data.len();
     let m = rs_count(k, permille);
+    if m == 0 {
+        return Vec::new();
+    }
     let refs: Vec<&[u8]> = data.iter().map(|p| p.data.as_slice()).collect();
     let (Ok(k16), Ok(m16), Ok(parity)) = (
         u16::try_from(k),
@@ -147,7 +156,7 @@ pub fn rs_parity_for(packets: &[VideoPacket], permille: u16) -> Vec<VideoPacket>
         .into_iter()
         .zip(0u16..)
         .map(|(bytes, j)| {
-            let mut w = Writer::new();
+            let mut w = Writer::with_capacity(RS_PARITY_PREFIX + bytes.len());
             w.u16(k16).u16(len).u16(last_len).bytes(&bytes);
             VideoPacket {
                 header: VideoHeader {
@@ -242,6 +251,19 @@ struct Partial {
 }
 
 impl Partial {
+    /// 直接交出单片缓冲。多片按真实长度一次分配，尾片和空片都可能较短。
+    fn join(parts: Vec<Option<Vec<u8>>>) -> Vec<u8> {
+        if parts.len() == 1 {
+            return parts.into_iter().next().flatten().unwrap_or_default();
+        }
+        let len = parts.iter().flatten().map(Vec::len).sum();
+        let mut data = Vec::with_capacity(len);
+        for part in parts.into_iter().flatten() {
+            data.extend_from_slice(&part);
+        }
+        data
+    }
+
     /// 用已有的校验分片尽量恢复缺失的数据分片，返回恢复的个数。
     fn recover(&mut self) -> u64 {
         if self
@@ -259,6 +281,21 @@ impl Partial {
     fn recover_rs(&mut self) -> u64 {
         let m = self.parity.len();
         let k = self.parts.len();
+        // 每个缺失的原片都需要一行独立的 RS 校验。行数不足时不构造恢复矩阵。
+        let missing = k.saturating_sub(self.have);
+        if missing > m
+            || (missing > 1
+                && self
+                    .parity
+                    .iter()
+                    .flatten()
+                    .filter(|p| matches!(p, Parity::Rs { .. }))
+                    .take(missing)
+                    .count()
+                    < missing)
+        {
+            return 0;
+        }
         let mut shape = None;
         let parity: Vec<Option<&[u8]>> = self
             .parity
@@ -278,17 +315,33 @@ impl Partial {
         let Some((len, last_len)) = shape else {
             return 0;
         };
-        let data: Vec<Option<&[u8]>> = self.parts.iter().map(Option::as_deref).collect();
+        // 原片也可能在校验行之后到达。发生冲突时保留原片，等正常补发。
+        let data: Option<Vec<_>> = self
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let expected = usize::from(if i + 1 == k { last_len } else { len });
+                let bytes = part.as_deref();
+                bytes.is_none_or(|v| v.len() == expected).then_some(bytes)
+            })
+            .collect();
+        let Some(data) = data else {
+            return 0;
+        };
         let Some(rebuilt) = crate::rs::reconstruct(&data, &parity, m) else {
             return 0;
         };
+        // 校验行恢复的短尾在真实长度后必须全零。整批通过才写回，避免留下半帧。
+        if rebuilt.iter().any(|(i, bytes)| {
+            bytes.len() != usize::from(len)
+                || (*i + 1 == k && bytes.iter().skip(usize::from(last_len)).any(|&x| x != 0))
+        }) {
+            return 0;
+        }
         let mut recovered = 0u64;
         for (index, mut bytes) in rebuilt {
             let want = usize::from(if index + 1 == k { last_len } else { len });
-            // 长度对不上说明校验分片与数据不匹配（损坏或伪造）：放弃这一片
-            if want > bytes.len() {
-                continue;
-            }
             bytes.truncate(want);
             if let Some(slot) = self.parts.get_mut(index) {
                 *slot = Some(bytes);
@@ -306,31 +359,34 @@ impl Partial {
             let Some(Parity::Xor { len_xor, xor }) = parity else {
                 continue;
             };
-            let mut missing = None;
-            let mut missing_count = 0usize;
+            // 仅组内恰好缺一片时才需要分配恢复缓冲并读完整组的字节。
+            let mut holes = self
+                .parts
+                .iter()
+                .enumerate()
+                .skip(group)
+                .step_by(groups)
+                .filter(|(_, part)| part.is_none())
+                .map(|(i, _)| i);
+            let Some(index) = holes.next() else {
+                continue;
+            };
+            if holes.next().is_some() {
+                continue;
+            }
             let mut xor = xor.clone();
             let mut len = *len_xor;
-            for (index, part) in self.parts.iter().enumerate().skip(group).step_by(groups) {
-                match part {
-                    Some(data) => {
-                        xor_into(&mut xor, data);
-                        len ^= len16(data);
-                    }
-                    None => {
-                        missing = Some(index);
-                        missing_count = missing_count.saturating_add(1);
-                    }
-                }
+            for data in self.parts.iter().skip(group).step_by(groups).flatten() {
+                xor_into(&mut xor, data);
+                len ^= len16(data);
             }
-            if let (Some(index), 1) = (missing, missing_count) {
-                // 长度对不上说明校验分片与数据不匹配（损坏或伪造）：放弃恢复。
-                if usize::from(len) <= xor.len() {
-                    xor.truncate(usize::from(len));
-                    if let Some(slot) = self.parts.get_mut(index) {
-                        *slot = Some(xor);
-                        self.have = self.have.saturating_add(1);
-                        recovered = recovered.saturating_add(1);
-                    }
+            // 长度对不上说明校验分片与数据不匹配（损坏或伪造）：放弃恢复。
+            if usize::from(len) <= xor.len() {
+                xor.truncate(usize::from(len));
+                if let Some(slot) = self.parts.get_mut(index) {
+                    *slot = Some(xor);
+                    self.have = self.have.saturating_add(1);
+                    recovered = recovered.saturating_add(1);
                 }
             }
         }
@@ -517,7 +573,13 @@ impl Reassembler {
                     if count == 0 || total > 256 || last_len > len {
                         return Err(Error::Inconsistent("RS 校验分片的参数不合法"));
                     }
-                    let data = r.rest().to_vec();
+                    // 被截断的校验行不能参与消元。先检查再入队，避免占用行号、
+                    // 刷新重组进度或挤掉仍可恢复的帧。
+                    let body = r.rest();
+                    if body.len() != usize::from(len) {
+                        return Ok(None);
+                    }
+                    let data = body.to_vec();
                     (
                         count,
                         Some(Parity::Rs {
@@ -615,6 +677,29 @@ impl Reassembler {
             if partial.parity.len() != groups {
                 return Err(Error::Inconsistent("同一帧的校验分组数不一致"));
             }
+            if let Parity::Rs { len, last_len, .. } = &parity {
+                // 每条校验行都描述同一组原片。不能用后到的声明覆盖已知长度。
+                if let Some(Parity::Rs {
+                    len: first,
+                    last_len: tail,
+                    ..
+                }) = partial.parity.iter().flatten().next()
+                {
+                    if (first, tail) != (len, last_len) {
+                        return Ok(None);
+                    }
+                } else if partial.parts.iter().enumerate().any(|(i, part)| {
+                    let expected = if i + 1 == partial.parts.len() {
+                        *last_len
+                    } else {
+                        *len
+                    };
+                    part.as_ref()
+                        .is_some_and(|bytes| bytes.len() != usize::from(expected))
+                }) {
+                    return Ok(None);
+                }
+            }
             let slot = partial
                 .parity
                 .get_mut(usize::from(header.frag_index))
@@ -666,7 +751,7 @@ impl Reassembler {
         let frame = Frame {
             frame_id: header.frame_id,
             ref_frame: done.ref_frame,
-            data: done.parts.into_iter().flatten().flatten().collect(),
+            data: Partial::join(done.parts),
             first_seen: done.first_seen,
             completed: now,
         };
@@ -699,6 +784,111 @@ impl Reassembler {
         }
         self.drop_orphans();
         Ok(Some(frame))
+    }
+
+    #[cfg(feature = "h264-recovery-preview")]
+    pub(crate) fn accepts_preview(&self) -> bool {
+        self.fec == Fec::Rs && self.keyframe_grace
+    }
+
+    // Work on one partial frame only, after checking that the extra row
+    // can close the gap. The real reassembler remains the source of feedback.
+    #[cfg(feature = "h264-recovery-preview")]
+    pub(crate) fn try_preview(&self, now: Time, extra: VideoPacket) -> Option<[Frame; 3]> {
+        let id = extra.header.frame_id;
+        let prev = id.checked_sub(1)?;
+        let p = self.pending.get(&id)?;
+        if !self.accepts_preview()
+            || self.floor != Some(prev)
+            || p.ref_frame != prev
+            || p.parts.len() > 128
+            || !extra.parity
+            || extra.header.frag_index != 0
+            || p.have + p.parity.iter().flatten().count() + 1 != p.parts.len()
+        {
+            return None;
+        }
+        let a = self.held.get(&id.checked_add(1)?)?;
+        let b = self.held.get(&id.checked_add(2)?)?;
+        // Do not preview an outdated operation when a newer frame is
+        // already waiting for the very same dependency.
+        if self.held.keys().next_back().copied() != Some(b.frame_id) {
+            return None;
+        }
+        if a.ref_frame != id
+            || b.ref_frame != a.frame_id
+            || a.data.len() > crate::proto::MAX_DATAGRAM
+            || b.data.len() > crate::proto::MAX_DATAGRAM
+        {
+            return None;
+        }
+        let m = usize::from(extra.header.frag_count);
+        if p.parts.len() + m == 256 {
+            // A full field has no spare coordinate. Only use row zero when missing.
+            if p.parity.first().is_some_and(Option::is_some) {
+                return None;
+            }
+            let mut trial = Self::new(self.deadline_us, 1);
+            trial.fec = self.fec;
+            trial.floor = self.floor;
+            trial.pending.insert(id, p.clone());
+            return Some([trial.push(now, extra).ok()??, a.clone(), b.clone()]);
+        }
+        let mut r = Reader::new(&extra.data);
+        let k = usize::from(r.u16().ok()?);
+        let width = usize::from(r.u16().ok()?);
+        let tail = usize::from(r.u16().ok()?);
+        let row = r.rest();
+        if k != p.parts.len()
+            || !(1..=k).contains(&m)
+            || row.len() != width
+            || !(1..=width).contains(&tail)
+            || (!p.parity.is_empty() && p.parity.len() != m)
+        {
+            return None;
+        }
+        let mut parity = vec![None; m];
+        for (slot, source) in parity.iter_mut().zip(&p.parity) {
+            match source {
+                None => {}
+                Some(Parity::Rs {
+                    len,
+                    last_len,
+                    data,
+                }) if usize::from(*len) == width
+                    && usize::from(*last_len) == tail
+                    && data.len() == width =>
+                {
+                    *slot = Some(data.as_slice())
+                }
+                Some(_) => return None,
+            }
+        }
+        let mut parts: Vec<_> = p.parts.iter().map(Option::as_deref).collect();
+        let rebuilt = crate::rs::reconstruct_preview(&parts, &parity, row)?;
+        for (i, data) in &rebuilt {
+            let want = if *i + 1 == k { tail } else { width };
+            if data.len() != width || data.iter().skip(want).any(|b| *b != 0) {
+                return None;
+            }
+            *parts.get_mut(*i)? = Some(data.get(..want)?);
+        }
+        let mut bytes = Vec::with_capacity((k - 1) * width + tail);
+        for (i, slot) in parts.into_iter().enumerate() {
+            let part = slot?;
+            if part.len() != if i + 1 == k { tail } else { width } {
+                return None;
+            }
+            bytes.extend_from_slice(part);
+        }
+        let first = Frame {
+            frame_id: id,
+            ref_frame: prev,
+            data: bytes,
+            first_seen: p.first_seen,
+            completed: now,
+        };
+        Some([first, a.clone(), b.clone()])
     }
 
     /// 上一次 [`Self::push`] 交出一帧时，跟着它一起能交出的帧（按顺序），每次取一个。
@@ -841,6 +1031,142 @@ mod tests {
         ));
         // 恰好 65535 片是允许的上限
         assert_eq!(fragment(1, 0, &vec![0u8; 65_535], 1).unwrap().len(), 65_535);
+    }
+
+    #[test]
+    fn single_packet_retains_its_payload_and_empty_frames_still_complete() {
+        for len in [0, 17, 100] {
+            let mut r = Reassembler::new(50_000, 4);
+            let packet = packets(1, len, 100).pop().unwrap();
+            let original = packet.data.as_ptr();
+            let frame = r.push(Time(5), packet).unwrap().unwrap();
+            assert_eq!(frame.data.len(), len);
+            assert_eq!(frame.data.as_ptr(), original);
+        }
+    }
+
+    #[test]
+    fn truncated_rs_row_can_be_replaced_without_corrupting_a_keyframe() {
+        let parts = packets(1, 250, 100);
+        let rows = rs_parity_for(&parts, 500);
+        let expected: Vec<_> = parts.iter().flat_map(|p| p.data.clone()).collect();
+        for extra in [false, true] {
+            let mut r = Reassembler::new(50_000, 4);
+            r.set_fec(Fec::Rs);
+            let mut bad = rows[0].clone();
+            if extra {
+                bad.data.push(1);
+            } else {
+                bad.data.pop();
+            }
+            assert!(r.push(Time(1), bad).unwrap().is_none());
+            assert!(r.progress(1).is_empty());
+            assert!(r.push(Time(2), parts[2].clone()).unwrap().is_none());
+            assert!(r.push(Time(3), rows[1].clone()).unwrap().is_none());
+            assert_eq!(r.stats().recovered, 0);
+            let frame = r.push(Time(4), rows[0].clone()).unwrap().unwrap();
+            assert_eq!(frame.data, expected);
+            assert_eq!(frame.first_seen, Time(2));
+            assert_eq!(r.stats().recovered, 2);
+        }
+    }
+
+    #[test]
+    fn conflicting_rs_tail_lengths_do_not_truncate_a_keyframe() {
+        let parts = packets(1, 250, 100);
+        let rows = rs_parity_for(&parts, 500);
+        let expected: Vec<_> = parts.iter().flat_map(|p| p.data.clone()).collect();
+        let mut r = Reassembler::new(50_000, 4);
+        r.set_fec(Fec::Rs);
+        let mut bad = rows[1].clone();
+        bad.data[4..6].copy_from_slice(&49u16.to_be_bytes());
+        assert!(r.push(Time(1), parts[0].clone()).unwrap().is_none());
+        assert!(r.push(Time(2), rows[0].clone()).unwrap().is_none());
+        assert!(r.push(Time(3), bad).unwrap().is_none());
+        assert_eq!(r.stats().recovered, 0);
+        let frame = r.push(Time(4), rows[1].clone()).unwrap().unwrap();
+        assert_eq!(frame.data, expected);
+    }
+
+    #[test]
+    fn rs_length_conflict_preserves_originals_in_either_order() {
+        let parts = packets(1, 250, 100);
+        let rows = rs_parity_for(&parts, 500);
+        let expected: Vec<_> = parts.iter().flat_map(|p| p.data.clone()).collect();
+        for first in [false, true] {
+            let mut r = Reassembler::new(50_000, 4);
+            r.set_fec(Fec::Rs);
+            let mut bad = rows[1].clone();
+            bad.data[4..6].copy_from_slice(&49u16.to_be_bytes());
+            let mut packets = [parts[2].clone(), bad];
+            if first {
+                packets.reverse();
+            }
+            for p in packets {
+                assert!(r.push(Time(1), p).unwrap().is_none());
+            }
+            assert!(r.push(Time(2), parts[0].clone()).unwrap().is_none());
+            let frame = r.push(Time(3), parts[1].clone()).unwrap().unwrap();
+            assert_eq!(frame.data, expected);
+            assert_eq!(r.stats().recovered, 0);
+        }
+    }
+
+    #[test]
+    fn rs_invalid_padding_cannot_commit_partial_recovery() {
+        let parts = packets(1, 250, 100);
+        let mut rows = rs_parity_for(&parts, 500);
+        rows[0].data[RS_PARITY_PREFIX + 99] ^= 1;
+        let mut r = Reassembler::new(50_000, 4);
+        r.set_fec(Fec::Rs);
+        assert!(r.push(Time(1), parts[0].clone()).unwrap().is_none());
+        for p in rows {
+            assert!(r.push(Time(2), p).unwrap().is_none());
+        }
+        assert_eq!(r.stats().recovered, 0);
+        assert_eq!(r.missing(Time(3), 0, 3), vec![(1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn sparse_rs_parity_waits_for_enough_rows_and_preserves_a_short_tail() {
+        let mut r = Reassembler::new(50_000, 4);
+        r.set_fec(Fec::Rs);
+        let data = packets(1, 501, 100);
+        let parity = rs_parity_for(&data, 500);
+        for packet in [
+            &parity[2], &data[4], &data[0], &data[1], &data[3], &parity[2],
+        ] {
+            assert!(r.push(Time(1), packet.clone()).unwrap().is_none());
+        }
+        assert_eq!(r.stats().recovered, 0);
+        assert_eq!(r.stats().duplicates, 1);
+        assert_eq!(r.missing(Time(2), 0, 8), vec![(1, 2), (1, 5)]);
+        let frame = r.push(Time(3), parity[0].clone()).unwrap().unwrap();
+        assert_eq!(r.stats().recovered, 2);
+        assert_eq!(
+            frame.data,
+            data.into_iter().flat_map(|p| p.data).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn xor_recovers_only_the_group_that_reached_one_hole() {
+        let mut r = Reassembler::new(50_000, 4);
+        let data = packets(1, 511, 100);
+        let parity = parity_for(&data, 300);
+        for packet in [&parity[1], &parity[0], &data[5], &data[4]] {
+            assert!(r.push(Time(1), packet.clone()).unwrap().is_none());
+        }
+        assert_eq!(r.stats().recovered, 0);
+        assert!(r.push(Time(2), data[0].clone()).unwrap().is_none());
+        assert_eq!(r.stats().recovered, 1);
+        assert_eq!(r.missing(Time(3), 0, 8), vec![(1, 1), (1, 3)]);
+        let frame = r.push(Time(4), data[1].clone()).unwrap().unwrap();
+        assert_eq!(r.stats().recovered, 2);
+        assert_eq!(
+            frame.data,
+            data.into_iter().flat_map(|p| p.data).collect::<Vec<_>>()
+        );
     }
 
     #[test]

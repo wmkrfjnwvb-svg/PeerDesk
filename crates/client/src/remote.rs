@@ -72,6 +72,8 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::CLIPBOARD_FILES)
             .with(Caps::CLIPBOARD_PULL)
             .with(Caps::H264_SAME_SOURCE)
+            .with(Caps::OFFICE_REPAIR)
+            .with(Caps::OFFICE_RGB)
             .with(Caps::FEC_RS)
             .with(Caps::HOST_STATS)
             .with(Caps::STAGE_TIMING)

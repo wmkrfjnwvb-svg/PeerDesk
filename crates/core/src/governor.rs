@@ -6,7 +6,7 @@
 //! - **CPU 跟不上**（[`crate::cpu`]）：5 秒平均的编码占用连续两次 ≥ 85% 降一档，< 42% 且等够了升一档。
 //!   不按单帧判断：一个关键帧、一次新开编码器慢一点，不该让帧率掉档。
 //! - **内容装不进预算**：编出来的帧连续 3 帧超过预算 2 倍降一档（反应要快：带宽突发），
-//!   连续 1.5 秒都装得下升一档。帧率到底了还一直装不进，由发送端降分辨率（最后手段）。
+//!   通常连续 1.5 秒都装得下升一档。短促连降后可凭下一档的余量提前恢复一档。帧率到底了还一直装不进，由发送端降分辨率（最后手段）。
 //!
 //! 不做 IO，时间由调用方传入。
 
@@ -19,6 +19,10 @@ const DOWN_AFTER: u32 = 3;
 /// 连续装得下多久（微秒）才升一档。按时间而不是帧数：远程桌面多数时候画面不动、每秒只有几帧，
 /// 按帧数（原来 45 帧）要十几秒才升一档，降到 5 帧后几分钟都升不回来。
 const UP_AFTER_US: u64 = 1_500_000;
+/// 同一阵突发内的两次降档。只允许提前恢复一次，不能借连续升档抵消降档。
+const BURST_US: u64 = 500_000;
+/// 600 ms 可覆盖 20 fps 下约 12 帧，最长允许三拍的间隔。
+const OBSERVE_US: u64 = 600_000;
 /// 编出来的帧超过预算这么多倍算装不进。
 const OVER_BUDGET_TIMES: usize = 2;
 
@@ -35,6 +39,25 @@ pub struct FpsLimits {
     pub fit_fps: u32,
 }
 
+/// 大帧突发导致连降两档后，按下一档的编码速率观察余量。
+/// 状态只保存当前窗口。不把无更新时的长间隔折算成额外预算。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Recovery {
+    down: Option<Time>,
+    burst: bool,
+    advanced: bool,
+    window: Option<Headroom>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Headroom {
+    start: Time,
+    last: Time,
+    frames: u32,
+    load: u64,
+    light: u32,
+}
+
 /// 帧率调节器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
@@ -47,6 +70,7 @@ pub struct FpsGovernor {
     cpu_fps: u32,
     cpu: CpuOveruse,
     strained: u32,
+    recovery: Recovery,
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
     last_frame: Option<Time>,
@@ -76,6 +100,7 @@ impl FpsGovernor {
             cpu_fps: max_fps,
             cpu: CpuOveruse::new(),
             strained: 0,
+            recovery: Recovery::default(),
             calm_since: None,
             last_frame: None,
             frame_start: None,
@@ -149,6 +174,7 @@ impl FpsGovernor {
         let from = self.fps();
         match self.cpu.check(now) {
             Some(Verdict::Overuse(usage)) => {
+                self.recovery = Recovery::default();
                 self.cpu_fps = self.step_from(from, false);
                 if self.fps() != from {
                     self.change = Some(format!(
@@ -195,6 +221,17 @@ impl FpsGovernor {
             if self.strained >= DOWN_AFTER {
                 self.strained = 0;
                 self.fit_fps = self.step_from(from, false);
+                if self.fps() < from {
+                    self.recovery = Recovery {
+                        down: Some(now),
+                        burst: self
+                            .recovery
+                            .down
+                            .is_some_and(|last| now.since(last) <= BURST_US),
+                        advanced: false,
+                        window: None,
+                    };
+                }
                 if self.fps() != from {
                     self.change = Some(format!(
                         "帧率 {from} → {}：内容装不进预算（这帧 {size} 字节，预算 {budget}）",
@@ -212,15 +249,100 @@ impl FpsGovernor {
         let since = *self.calm_since.get_or_insert(now);
         if now.since(since) >= UP_AFTER_US && self.fit_fps < self.max_fps {
             self.calm_since = Some(now);
+            // 提前升档只改变第一档的生效时间，下一次正常升档要先抵扣这一档。
+            if std::mem::take(&mut self.recovery).advanced {
+                return;
+            }
             self.fit_fps = self.step_from(self.fit_fps, true);
             if self.fps() != from {
                 self.change = Some(format!(
-                    "帧率 {from} → {}：装得下预算 {} 秒了",
+                    "帧率 {from} → {}：装得下预算 {} 毫秒了",
                     self.fps(),
-                    UP_AFTER_US / 1_000_000
+                    UP_AFTER_US / 1_000
                 ));
             }
         }
+    }
+
+    /// 只恢复被同一阵突发挤掉的一档。由发送端排除重传、积压和缺报。
+    pub(crate) fn recover_burst(&mut self, now: Time, size: usize, bps: u64, eligible: bool) {
+        if !self.recovery.burst {
+            return;
+        }
+        // 两次正常恢复的时间已过，之后的轻载不能归因于这次突发。
+        if self
+            .recovery
+            .down
+            .is_none_or(|t| now.since(t) > 2 * UP_AFTER_US)
+        {
+            self.recovery = Recovery::default();
+            return;
+        }
+        let fps = self.fit_fps;
+        let next = self.step_from(fps, true);
+        if !eligible
+            || bps == 0
+            || fps < 20
+            || next > self.cpu_fps.min(60)
+            || next <= fps
+            || self.strained != 0
+            || self.recovery.down == Some(now)
+        {
+            self.recovery.window = None;
+            return;
+        }
+        let interval = 1_000_000 / u64::from(fps);
+        if self
+            .recovery
+            .window
+            .is_some_and(|w| now.since(w.last) > interval * 3)
+        {
+            self.recovery.window = None;
+        }
+        let sample = self.recovery.window.get_or_insert(Headroom {
+            start: now,
+            last: now,
+            frames: 0,
+            load: 0,
+            light: 0,
+        });
+        // 以每秒净编码预算评估下一档，不能借低帧率攒下的大帧预算。
+        let usage = u64::try_from(size)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(8000 * u64::from(next))
+            .div_ceil(bps);
+        sample.last = now;
+        sample.frames = sample.frames.saturating_add(1);
+        sample.load = sample.load.saturating_add(usage);
+        sample.light = if usage <= 1000 {
+            sample.light.saturating_add(1)
+        } else {
+            0
+        };
+        if now.since(sample.start) < OBSERVE_US {
+            return;
+        }
+        let safe = sample.light >= DOWN_AFTER
+            && sample.frames >= fps.div_ceil(2)
+            && sample.load <= 800 * u64::from(sample.frames);
+        self.recovery.window = None;
+        if safe {
+            self.recovery = Recovery {
+                advanced: true,
+                ..Recovery::default()
+            };
+            // 保留原始平稳起点，提前恢复不应拖慢下一次常规恢复。
+            self.fit_fps = next;
+            self.change = Some(format!(
+                "帧率 {fps} → {next}：突发后连续 {} 毫秒有下一档的编码余量",
+                OBSERVE_US / 1000
+            ));
+        }
+    }
+
+    /// 满档和单次降档无需查询网络状态。
+    pub(crate) const fn can_recover_burst(&self) -> bool {
+        self.recovery.burst
     }
 
     /// 帧率是不是因为内容装不进预算降了档（CPU 跟不上降的不算：那不是网络的原因）。
@@ -554,5 +676,108 @@ mod tests {
             zero.on_frame(Time::ZERO, 0, false, 99, 0, None);
         }
         assert_eq!(zero.fps(), 30);
+    }
+
+    fn after_burst(spacing: u64) -> FpsGovernor {
+        let mut gov = FpsGovernor::new(60);
+        for t in [
+            0,
+            20_000,
+            40_000,
+            spacing,
+            spacing + 40_000,
+            spacing + 80_000,
+        ] {
+            gov.on_frame(Time(t), 8000, true, 300_000, 90_000, None);
+        }
+        assert_eq!(gov.fps(), 20);
+        gov
+    }
+
+    #[test]
+    fn short_burst_only_advances_one_step_with_real_headroom() {
+        let mut gov = after_burst(80_000);
+        // 20 fps 下有余量，恢复至 30 fps 仍可保留超过两成预算。
+        for i in 0..=12 {
+            let t = Time(210_000 + i * 50_000);
+            gov.on_frame(t, 8000, true, 40_000, 90_000, None);
+            gov.recover_burst(t, 40_000, 16_000_000, true);
+            assert_eq!(gov.fps(), if i == 12 { 30 } else { 20 });
+        }
+        // 满 1.5 秒的普通上调已提前使用，不能再升一次。
+        for (t, expected) in [(1_710_000, 30), (3_209_999, 30), (3_210_000, 60)] {
+            assert_eq!(
+                gov.on_frame(Time(t), 8000, true, 10_000, 55_000, None),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn measured_burst_needs_continuous_delivery_and_reacts_to_renewed_pressure() {
+        let mut gov = after_burst(80_000);
+        // W18 连降后的一小段变化帧。第一帧到最后一帧跨度 600209 µs。
+        // 单帧偶尔偏大，但下一档平均仍有余量。反馈条件由调用方判断。
+        for (dt, bytes, bps) in [
+            (0, 26031, 9565600),
+            (46133, 34646, 14735840),
+            (105492, 34950, 12344480),
+            (150138, 88583, 16058880),
+            (200867, 64371, 15689120),
+            (253985, 50824, 12149280),
+            (304474, 53942, 14526400),
+            (353586, 21859, 17645280),
+            (401103, 56580, 15816640),
+            (501321, 60445, 14791360),
+            (551185, 26572, 14791360),
+            (600209, 38228, 16332160),
+        ] {
+            let now = Time(2_200_000 + dt);
+            gov.on_frame(now, 9000, true, bytes, 100_000, None);
+            gov.recover_burst(now, bytes, bps, true);
+            assert_eq!(gov.fps(), if dt == 600209 { 30 } else { 20 });
+        }
+        for i in 1..=3 {
+            let t = Time(2_800_209 + i * 35_000);
+            gov.on_frame(t, 8000, true, 150_000, 65_000, None);
+            gov.recover_burst(t, 150_000, 16_000_000, false);
+        }
+        assert_eq!(gov.fps(), 20);
+        assert!(!gov.can_recover_burst());
+    }
+
+    #[test]
+    fn stale_burst_and_fresh_cpu_pressure_do_not_grant_headroom() {
+        let mut g = after_burst(80_000);
+        assert!(g.can_recover_burst());
+        g.recover_burst(Time(4_000_000), 1, 10_000_000, true);
+        assert!(!g.can_recover_burst());
+        let mut g = after_burst(80_000);
+        g.cpu_fps = 20;
+        for i in 0..=12 {
+            let time = Time(210_000 + i * 50_000);
+            g.on_frame(time, 8000, true, 10_000, 90_000, None);
+            g.recover_burst(time, 10_000, 16_000_000, true);
+        }
+        assert_eq!(g.limits().fit_fps, 20);
+    }
+
+    #[test]
+    fn no_early_raise_on_pressure_sparse_delivery_or_separate_drops() {
+        for (spacing, gap, size, rate, blocked) in [
+            (800_000, 50_000, 20_000, 16_000_000, false),
+            (80_000, 50_000, 60_000, 16_000_000, false),
+            (80_000, 50_000, 20_000, 0, false),
+            (80_000, 50_000, 20_000, 16_000_000, true),
+            (80_000, 200_000, 20_000, 16_000_000, false),
+        ] {
+            let mut gov = after_burst(spacing);
+            for i in 0..=600_000 / gap {
+                let t = Time(spacing + 130_000 + i * gap);
+                gov.on_frame(t, 8000, true, size, 90_000, None);
+                gov.recover_burst(t, size, rate, !blocked || i != 9);
+            }
+            assert_eq!(gov.fps(), 20);
+        }
     }
 }

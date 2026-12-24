@@ -172,6 +172,8 @@ pub struct ArrivalRecorder {
     next_base: Option<u32>,
     /// 尚未报告的包：(原始序号，到达时刻)。
     pending: Vec<(u32, Time)>,
+    // 每个序号取低位标记。只有未置位才能跳过查重，冲突时仍查完整序号。
+    seen: [u64; MAX_REPORT_PACKETS.div_ceil(64)],
 }
 
 impl ArrivalRecorder {
@@ -181,6 +183,7 @@ impl ArrivalRecorder {
         Self {
             next_base: None,
             pending: Vec::new(),
+            seen: [0; MAX_REPORT_PACKETS.div_ceil(64)],
         }
     }
 
@@ -193,7 +196,14 @@ impl ArrivalRecorder {
                 return;
             }
         }
-        if self.pending.iter().all(|(s, _)| *s != seq) {
+        let bit = 1_u64 << (seq & 63);
+        let index = usize::try_from(seq >> 6).unwrap_or(0) % self.seen.len();
+        let fresh = self.seen.get_mut(index).is_some_and(|word| {
+            let fresh = *word & bit == 0;
+            *word |= bit;
+            fresh
+        });
+        if fresh || self.pending.iter().all(|(s, _)| *s != seq) {
             self.pending.push((seq, now));
         }
     }
@@ -225,15 +235,23 @@ impl ArrivalRecorder {
             .saturating_add(1)
             .min(MAX_REPORT_PACKETS);
         let mut arrivals = vec![None; count];
-        let mut rest = Vec::new();
-        for (seq, at) in self.pending.drain(..) {
+        // 复用每轮到达记录的缓冲区，只保留超出这份报告的序号。
+        self.pending.retain(|&(seq, at)| {
             let offset = usize::try_from(seq.wrapping_sub(base)).unwrap_or(usize::MAX);
-            match arrivals.get_mut(offset) {
-                Some(slot) => *slot = Some(at),
-                None => rest.push((seq, at)),
+            if let Some(slot) = arrivals.get_mut(offset) {
+                *slot = Some(at);
+                false
+            } else {
+                true
+            }
+        });
+        if self.pending.is_empty() {
+            // 分批结算时留住全部标记，宁可多查一次，也不能漏查下轮的重复包。
+            self.seen.fill(0);
+            if self.pending.capacity() > MAX_REPORT_PACKETS {
+                self.pending = Vec::new();
             }
         }
-        self.pending = rest;
         self.next_base = Some(base.wrapping_add(u32::try_from(count).unwrap_or(u32::MAX)));
         Some(ArrivalReport {
             base_seq: base,
@@ -302,25 +320,59 @@ impl SendHistory {
         report: &ArrivalReport,
         mut record: impl FnMut(Option<(u32, u16)>, &PacketResult),
     ) -> Vec<PacketResult> {
-        let mut out = Vec::with_capacity(report.arrivals.len());
-        for (i, recv_time) in report.arrivals.iter().enumerate() {
-            let seq = report
-                .base_seq
-                .wrapping_add(u32::try_from(i).unwrap_or(u32::MAX));
-            if let Some(pos) = self.packets.iter().position(|(p, _)| p.seq == seq) {
-                if let Some((sent, fragment)) = self.packets.remove(pos) {
-                    if let (None, Some(frame)) = (recv_time, sent.frame) {
-                        self.latest_original_gap =
-                            self.latest_original_gap.max(Some((sent.send_time, frame)));
-                    }
-                    let result = PacketResult {
-                        sent,
-                        recv_time: *recv_time,
-                    };
-                    record(fragment, &result);
-                    out.push(result);
-                }
+        let len = report.arrivals.len();
+        let mut out = Vec::with_capacity(len);
+        let mut push = |(sent, fragment): (SentPacket, _), recv_time| {
+            if let (None, Some(frame)) = (recv_time, sent.frame) {
+                self.latest_original_gap =
+                    self.latest_original_gap.max(Some((sent.send_time, frame)));
             }
+            let result = PacketResult { sent, recv_time };
+            record(fragment, &result);
+            out.push(result);
+        };
+        // 回报丢失后，较早的包会留在队首。至少四个包才检查连续区间，
+        // 避免每个包反复查找和搬移同一段旧记录。
+        let mut base = report.base_seq;
+        if (4..=MAX_REPORT_PACKETS).contains(&len)
+            && self.packets.front().is_some_and(|(p, _)| p.seq != base)
+        {
+            // 用相对序号找报告内的首个匹配项，跨 u32 回绕也保留先后关系。
+            let count = u32::try_from(len).unwrap_or(u32::MAX);
+            let Some(start) = self
+                .packets
+                .iter()
+                .position(|(p, _)| p.seq.wrapping_sub(base) < count)
+            else {
+                return out;
+            };
+            if len <= self.packets.len() - start
+                && self
+                    .packets
+                    .range(start..start + len)
+                    .zip(0u32..)
+                    .all(|((p, _), i)| p.seq == base.wrapping_add(i))
+            {
+                for (entry, &at) in self.packets.drain(start..start + len).zip(&report.arrivals) {
+                    push(entry, at);
+                }
+                return out;
+            }
+        }
+        // 顺序报告直接从队首取。重叠、跳号或部分过期时，按原顺序逐包查找。
+        for &at in &report.arrivals {
+            let entry = if self.packets.front().is_some_and(|(p, _)| p.seq == base) {
+                self.packets.pop_front()
+            } else {
+                self.packets
+                    .iter()
+                    .position(|(p, _)| p.seq == base)
+                    .and_then(|pos| self.packets.remove(pos))
+            };
+            if let Some(entry) = entry {
+                push(entry, at);
+            }
+            base = base.wrapping_add(1);
         }
         out
     }
@@ -343,6 +395,91 @@ mod tests {
             size: 1200,
             kind: PacketKind::Media,
             frame: None,
+        }
+    }
+
+    #[test]
+    fn a_later_report_can_drain_across_wrap_before_the_older_report_arrives() {
+        let mut h = SendHistory::new();
+        let first = u32::MAX - 4;
+        for n in 0..11u32 {
+            let mut packet = sent(first.wrapping_add(n), u64::from(n));
+            packet.frame = Some(n + 1);
+            h.on_sent_for(packet, Some((n + 1, 0)));
+        }
+        let middle = ArrivalReport {
+            base_seq: u32::MAX - 2,
+            arrivals: vec![
+                Some(Time(10)),
+                None,
+                Some(Time(11)),
+                None,
+                Some(Time(12)),
+                Some(Time(13)),
+            ],
+        };
+        let mut seen = Vec::new();
+        let rows = h.resolve_with(&middle, |id, r| seen.push((id, r.sent.seq, r.recv_time)));
+        assert_eq!(rows.len(), 6);
+        for (n, (fragment, seq, at)) in (2..8u32).zip(seen) {
+            assert_eq!(fragment, Some((n + 1, 0)));
+            assert_eq!(seq, first.wrapping_add(n));
+            assert_eq!(at, middle.arrivals[(n - 2) as usize]);
+        }
+        assert_eq!(h.latest_original_gap(), Some((Time(5), 6)));
+        assert!(h.resolve(&middle).is_empty());
+        assert_eq!(h.in_flight(), 5 * 1200);
+        let rest = h.resolve(&ArrivalReport {
+            base_seq: first,
+            arrivals: vec![Some(Time(14)); 11],
+        });
+        assert_eq!(
+            rest.iter()
+                .map(|v| v.sent.frame.unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2, 9, 10, 11]
+        );
+        assert_eq!(h.in_flight(), 0);
+    }
+
+    #[test]
+    fn batched_resolution_matches_individual_reports_with_holes_and_overlaps() {
+        let mut batched = SendHistory::new();
+        let mut state = 1234567u32;
+        let mut draw = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 12
+        };
+        let mut seq = u32::MAX - 92;
+        for round in 0..160u64 {
+            for i in 0..(draw() % 15 + 1) {
+                seq = seq.wrapping_add(if draw() % 7 == 0 { 2 } else { 1 });
+                let t = round * 100_000 + u64::from(i);
+                let frame = u32::try_from(round + 1).unwrap();
+                let mut packet = sent(seq, t);
+                packet.frame = Some(frame);
+                batched.on_sent_for(packet, Some((frame, u16::try_from(i).unwrap())));
+            }
+            let report = ArrivalReport {
+                base_seq: seq.wrapping_sub(draw() % 48),
+                arrivals: (0..draw() % 35)
+                    .map(|_| (draw() % 4 != 0).then_some(Time(u64::from(draw()))))
+                    .collect(),
+            };
+            let mut reference = batched.clone();
+            let mut expected = Vec::new();
+            for (&at, offset) in report.arrivals.iter().zip(0u32..) {
+                expected.extend(reference.resolve(&ArrivalReport {
+                    base_seq: report.base_seq.wrapping_add(offset),
+                    arrivals: vec![at],
+                }));
+            }
+            assert_eq!(batched.resolve(&report), expected);
+            assert_eq!(batched.packets, reference.packets);
+            assert_eq!(
+                batched.latest_original_gap(),
+                reference.latest_original_gap()
+            );
         }
     }
 
@@ -557,6 +694,34 @@ mod tests {
     #[test]
     fn bootstrap_half_minus_one_span_keeps_low_base_when_low_sequence_arrives_first() {
         assert_bootstrap_near_half_range(0, (1u32 << 31) - 1);
+    }
+
+    #[test]
+    fn recorder_keeps_first_arrival_across_collisions_wrap_and_report_boundaries() {
+        let mut rec = ArrivalRecorder::new();
+        let base = u32::MAX - 20;
+        let next = base.wrapping_add(u32::try_from(MAX_REPORT_PACKETS).unwrap());
+        rec.on_packet(Time(1), next);
+        rec.on_packet(Time(2), base);
+        rec.on_packet(Time(3), next);
+        rec.on_packet(Time(4), base);
+        let first = rec.report().unwrap();
+        assert_eq!(first.base_seq, base);
+        assert_eq!(first.arrivals.len(), MAX_REPORT_PACKETS);
+        assert_eq!(first.arrivals.first(), Some(&Some(Time(2))));
+        assert_eq!(first.arrivals.iter().flatten().count(), 1);
+        assert!(rec.has_pending());
+        rec.on_packet(Time(5), next);
+        rec.on_packet(Time(6), base);
+        rec.on_packet(Time(7), next + 1);
+        let second = rec.report().unwrap();
+        assert_eq!(second.base_seq, next);
+        assert_eq!(second.arrivals, [Some(Time(1)), Some(Time(7))]);
+        assert!(!rec.has_pending());
+        assert_eq!(rec.report(), None);
+        rec.on_packet(Time(8), next + 2);
+        rec.on_packet(Time(9), next + 2);
+        assert_eq!(rec.report().unwrap().arrivals, [Some(Time(8))]);
     }
 
     #[test]

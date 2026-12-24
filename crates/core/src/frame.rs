@@ -258,12 +258,25 @@ impl Nv12 {
         let (w, h) = (usize::from(width), usize::from(height));
         let mut data = Vec::with_capacity(w * h * 3 / 2);
         copy_rows(&mut data, y.0, y.1, w, h, 16);
-        for row in 0..h / 2 {
-            let us = u.0.get(row * u.1..).unwrap_or_default();
-            let vs = v.0.get(row * v.1..).unwrap_or_default();
-            for col in 0..w / 2 {
-                data.push(us.get(col).copied().unwrap_or(128));
-                data.push(vs.get(col).copied().unwrap_or(128));
+        // 色度按行一次写完。正常平面只检查行宽，短行单独补中性色。
+        let luma = data.len();
+        data.resize(luma + w * (h / 2), 128);
+        let (_, chroma) = data.split_at_mut(luma);
+        for (row, dst) in chroma.chunks_exact_mut(w.max(1)).enumerate() {
+            let us = u.0.get(row.saturating_mul(u.1)..).unwrap_or_default();
+            let vs = v.0.get(row.saturating_mul(v.1)..).unwrap_or_default();
+            let pairs = dst.as_chunks_mut::<2>().0;
+            let common = pairs.len().min(us.len()).min(vs.len());
+            let (full, tail) = pairs.split_at_mut(common);
+            for ((&cb, &cr), pair) in us.iter().zip(vs).zip(full) {
+                *pair = [cb, cr];
+            }
+            for (i, pair) in tail.iter_mut().enumerate() {
+                let col = common + i;
+                *pair = [
+                    us.get(col).copied().unwrap_or(128),
+                    vs.get(col).copied().unwrap_or(128),
+                ];
             }
         }
         Self::new(width, height, data)
@@ -277,6 +290,12 @@ fn copy_nv12(data: &mut Vec<u8>, (w, h): (usize, usize), y: (&[u8], usize), uv: 
 
 /// 从每行 `pitch` 字节的平面里拷 `rows` 行、每行 `width` 字节到 `out` 后面；不够的补 `fill`。
 fn copy_rows(out: &mut Vec<u8>, plane: &[u8], pitch: usize, width: usize, rows: usize, fill: u8) {
+    if pitch == width {
+        if let Some(packed) = plane.get(..width * rows) {
+            out.extend_from_slice(packed);
+            return;
+        }
+    }
     for row in 0..rows {
         let line = plane
             .get(row.saturating_mul(pitch)..)
@@ -524,6 +543,34 @@ mod tests {
         let n = Nv12::from_i420(4, 2, (&[7; 8], 4), (&[], 2), (&[], 2)).unwrap();
         assert_eq!(&n.data()[8..], &[128, 128, 128, 128]);
         assert!(Nv12::from_i420(1, 1, (&[], 0), (&[], 0), (&[], 0)).is_err());
+    }
+
+    #[test]
+    fn i420_preserves_partial_rows_and_independent_chroma_strides() {
+        let n = Nv12::from_i420(
+            7,
+            5,
+            (&[44; 24], 6),
+            (&[1, 2, 3, 99, 4], 4),
+            (&[5, 6, 7, 8, 9, 10], 3),
+        )
+        .unwrap();
+        assert_eq!(n.planes().0, &[44; 24]);
+        assert_eq!(n.planes().1, &[1, 5, 2, 6, 3, 7, 4, 8, 128, 9, 128, 10]);
+        let n = Nv12::from_i420(
+            4,
+            6,
+            (&[], 4),
+            (&[1, 2], usize::MAX / 2 + 1),
+            (&[3, 4, 5, 6, 7], 2),
+        )
+        .unwrap();
+        assert_eq!(
+            n.planes().1,
+            &[1, 3, 2, 4, 128, 5, 128, 6, 128, 7, 128, 128]
+        );
+        let n = Nv12::from_i420(4, 4, (&[11; 16], 4), (&[2, 4], 0), (&[7], 0)).unwrap();
+        assert_eq!(n.planes().1, &[2, 7, 4, 128, 2, 7, 4, 128]);
     }
 
     #[test]

@@ -25,6 +25,8 @@ mod feedback_in;
 mod flight;
 mod network;
 mod overlap;
+#[cfg(feature = "h264-recovery-preview")]
+mod preview;
 mod protection;
 mod reference;
 pub mod repair;
@@ -339,6 +341,8 @@ struct Kept {
 /// 发送端的计数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SenderStats {
+    /// Existing parity packets carrying negotiated v2 recovery symbols.
+    pub office_protection: u64,
     /// 发出的帧数。
     pub frames: u32,
     /// 其中的关键帧数。
@@ -647,6 +651,8 @@ pub struct MediaSender {
     submitted: Traffic,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
+    #[cfg(feature = "h264-recovery-preview")]
+    preview: Option<preview::Encoder>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
     decode_cadence: decode_cadence::DecodeCadence,
     rtt_us: u64,
@@ -742,6 +748,8 @@ impl MediaSender {
             stats: SenderStats::default(),
             submitted: Traffic::default(),
             recent: VecDeque::new(),
+            #[cfg(feature = "h264-recovery-preview")]
+            preview: None,
             stage_identities: None,
             decode_cadence: decode_cadence::DecodeCadence::default(),
             rtt_us: 0,
@@ -1194,8 +1202,13 @@ impl MediaSender {
         for (id, bps) in effects.probes {
             if self.codec == Codec::H264 && self.reports && id & IDLE_PROBE_ID_BASE != 0 {
                 self.record_idle_sample(id, bps);
-            } else if id & START_PROBE_ID_BASE != 0 {
-                self.start_probe_result(now, bps);
+            } else if id & START_PROBE_ID_BASE != 0
+                && self
+                    .start_probe
+                    .is_some_and(|p| p.id == id && p.started.is_some())
+            {
+                // 逐包估计器对每组只结算一次。已知组号的低值无需再等一轮 RTT。
+                self.record_start_probe(now, bps, true);
             }
         }
     }
@@ -1226,6 +1239,10 @@ impl MediaSender {
 
     /// 起步探测有了一个结果（接收端测得的包串速率）。
     fn start_probe_result(&mut self, now: Time, result_bps: u64) {
+        self.record_start_probe(now, result_bps, false);
+    }
+
+    fn record_start_probe(&mut self, now: Time, result_bps: u64, same_group: bool) {
         let Some(p) = self.start_probe.as_mut() else {
             return;
         };
@@ -1235,7 +1252,7 @@ impl MediaSender {
         p.round_bps = p.round_bps.max(result_bps);
         // 反馈不带组号：上一组收尾的结果可能在这一组之后才到。比上一组的目标高的一定是这一组的，马上判；
         // 否则先记着，等这一组的结果有时间回来（见 `start_probe_settled`）再用这一轮收到的最高值判
-        if result_bps <= p.prev_target_bps && !self.start_probe_settled(now) {
+        if !same_group && result_bps <= p.prev_target_bps && !self.start_probe_settled(now) {
             self.event(format!(
                 "起步探测：收到 {} kbps，可能是上一组的，等这一组的结果",
                 result_bps / 1000
@@ -2142,6 +2159,19 @@ impl MediaSender {
         refine: impl Into<RefineStatus>,
         hint: Option<Hint>,
     ) -> Result<Vec<Outgoing>, Error> {
+        self.finish_capture(now, job, encoded, refine, hint, false)
+    }
+
+    /// 编码线程附上本任务实际看到的变化。静止补清和旧调用不能用作升帧依据。
+    pub fn finish_capture(
+        &mut self,
+        now: Time,
+        job: &FrameJob,
+        encoded: Option<EncodedFrame>,
+        refine: impl Into<RefineStatus>,
+        hint: Option<Hint>,
+        changed: bool,
+    ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
         let status = refine.into();
         self.refine = matches!(status, RefineStatus::Pending | RefineStatus::Deferred);
@@ -2191,6 +2221,33 @@ impl MediaSender {
             job.budget,
             encoded.qp,
         );
+        if self.governor.can_recover_burst() {
+            // 只在实际变化的硬编帧、近期反馈、低排队和足够交网余量下提前回来。
+            // 任一缺测、换源关键帧、补清或重传压力都要重新积累证据。
+            let safe = self.encode_hw
+                && self.codec == Codec::H264
+                && self.reports
+                && changed
+                && !encoded.key
+                && !job.rate_stale
+                && !job.retry_refine
+                && job.lost.is_empty()
+                && job.budget != 0
+                && encoded.payload.len() <= job.budget.saturating_mul(2)
+                && job.burst_limit.is_none()
+                && job.scale_permille == crate::scale::FULL_PERMILLE
+                && (1..=16_666).contains(&encode_us)
+                && self.network.observation_age(now) <= 40_000
+                && self.last_observation().is_some_and(|o| {
+                    (1..=100_000).contains(&o.rtt_us)
+                        && o.feedback.loss_permille == 0
+                        && o.feedback.queue_delay_us <= 16_666
+                        && o.in_flight.saturating_mul(8_000_000)
+                            <= self.rate_bps().saturating_mul(o.rtt_us + 20_000)
+                });
+            self.governor
+                .recover_burst(now, encoded.payload.len(), job.rate_bps, safe);
+        }
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
@@ -2296,7 +2353,29 @@ impl MediaSender {
             Fec::Xor => parity_for(&packets, ratio),
             Fec::Rs => rs_parity_for(&packets, ratio),
         };
-        packets.extend(parity);
+        #[cfg(feature = "h264-recovery-preview")]
+        let (parity, repair_flag) = {
+            let mut parity = parity;
+            let mut flag = FLAG_PARITY;
+            if let Some(assist) = self.preview.as_mut() {
+                if self.fec == Fec::Rs && self.codec == Codec::H264 && hint.is_some() {
+                    if assist.protect(
+                        &packets,
+                        &mut parity,
+                        hint.is_some_and(Hint::same_as_previous),
+                    ) {
+                        flag |= preview::FLAG;
+                        self.stats.office_protection =
+                            self.stats.office_protection.saturating_add(1);
+                    }
+                } else {
+                    *assist = preview::Encoder::default();
+                }
+            }
+            (parity, flag)
+        };
+        #[cfg(not(feature = "h264-recovery-preview"))]
+        let repair_flag = FLAG_PARITY;
         let request = if dependent && self.reports {
             reports::REQUEST_CONFIRMATION
         } else {
@@ -2304,12 +2383,13 @@ impl MediaSender {
         };
         let out: Vec<Outgoing> = packets
             .into_iter()
+            .chain(parity)
             .map(|p| {
-                let mut body = Writer::new();
+                let mut body = Writer::with_capacity(crate::proto::VIDEO_HEADER_LEN + p.data.len());
                 p.header.encode(&mut body);
                 body.bytes(&p.data);
                 Outgoing {
-                    flags: request | if p.parity { FLAG_PARITY } else { 0 },
+                    flags: request | if p.parity { repair_flag } else { 0 },
                     body: body.into_vec(),
                     kind: PacketKind::Media,
                     fragment: Some((p.header.frame_id, p.header.frag_index)),
@@ -2923,6 +3003,8 @@ impl MediaSender {
 /// 接收端的计数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReceiverStats {
+    /// Verified early jobs submitted to the ordered decode queue.
+    pub office_early: u64,
     /// 解出并显示的帧数。
     pub decoded: u32,
     /// 因为缺参考帧而没解的帧数（等关键帧期间）。
@@ -3034,6 +3116,8 @@ impl DecodeWorker {
 /// 交出解码任务，由 [`DecodeWorker`] 在解码线程上执行。
 pub struct MediaReceiver {
     rgb_hints: Option<crate::temporal::ProofFormat>,
+    #[cfg(feature = "h264-recovery-preview")]
+    preview: Option<preview::Decoder>,
     confirmation_requested: Option<u32>,
     rgb_reference: Option<(u32, (u16, u16))>,
     decoder: Option<Box<dyn VideoDecoder>>,
@@ -3077,6 +3161,8 @@ impl MediaReceiver {
         Self {
             decoder: None,
             rgb_hints: None,
+            #[cfg(feature = "h264-recovery-preview")]
+            preview: None,
             confirmation_requested: None,
             rgb_reference: None,
             reassembler: Reassembler::new(deadline_us, 16),
@@ -3176,13 +3262,31 @@ impl MediaReceiver {
             if failed {
                 // 前一帧解失败了，接在它后面的帧也解不了
                 self.stats.skipped = self.stats.skipped.saturating_add(1);
+                #[cfg(feature = "h264-recovery-preview")]
+                if !self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|a| a.waiting(job.frame_id))
+                {
+                    self.log.advance(job.frame_id);
+                }
+                #[cfg(not(feature = "h264-recovery-preview"))]
                 self.log.advance(job.frame_id);
                 continue;
             }
             match decoder.decode(&job.header, &job.data) {
                 Ok(picture) => {
                     self.decoded = Some(job.frame_id);
-                    self.log.delivered(job.frame_id);
+                    #[cfg(feature = "h264-recovery-preview")]
+                    let early = self
+                        .preview
+                        .as_mut()
+                        .is_some_and(|v| v.decoded(job.frame_id));
+                    #[cfg(not(feature = "h264-recovery-preview"))]
+                    let early = false;
+                    if !early {
+                        self.log.delivered(job.frame_id);
+                    }
                     if let Some(screen) = picture {
                         decoded(job.frame_id, job.header.key, job.hint, screen);
                         self.stats.decoded = self.stats.decoded.saturating_add(1);
@@ -3192,6 +3296,15 @@ impl MediaReceiver {
                 Err(_) => {
                     self.decoded = None;
                     self.stats.bad = self.stats.bad.saturating_add(1);
+                    #[cfg(feature = "h264-recovery-preview")]
+                    if !self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|a| a.waiting(job.frame_id))
+                    {
+                        self.log.advance(job.frame_id);
+                    }
+                    #[cfg(not(feature = "h264-recovery-preview"))]
                     self.log.advance(job.frame_id);
                     failed = true;
                     shown = None;
@@ -3238,6 +3351,17 @@ impl MediaReceiver {
         for (index, job) in jobs.iter().enumerate() {
             if index < available {
                 self.decoded = Some(job.frame_id);
+                // Early jobs reserve their place in decode order. Only the
+                // independently verified original may advance delivery.
+                #[cfg(feature = "h264-recovery-preview")]
+                if self
+                    .preview
+                    .as_mut()
+                    .is_some_and(|p| p.decoded(job.frame_id))
+                {
+                    self.stats.office_early = self.stats.office_early.saturating_add(1);
+                    continue;
+                }
                 self.log.delivered(job.frame_id);
             } else {
                 // 未入队的帧不能确认送达，也不能再作为下一帧的参考。
@@ -3258,6 +3382,19 @@ impl MediaReceiver {
     pub const fn decode_failed(&mut self) {
         self.decoded = None;
         self.stats.bad = self.stats.bad.saturating_add(1);
+    }
+
+    fn ordinary_frames(
+        &mut self,
+        now: Time,
+        packet: VideoPacket,
+    ) -> Result<Vec<crate::transport::Frame>, Error> {
+        let Some(first) = self.reassembler.push(now, packet)? else {
+            return Ok(Vec::new());
+        };
+        Ok(std::iter::once(first)
+            .chain(std::iter::from_fn(|| self.reassembler.take_ready()))
+            .collect())
     }
 
     /// 重组分片；收齐帧并且接得上时返回解码任务（按顺序）。
@@ -3299,21 +3436,46 @@ impl MediaReceiver {
             && self.reports
             && flags & reports::REQUEST_CONFIRMATION != 0)
             .then_some(packet.header.frame_id);
-        let Some(first) = self.reassembler.push(now, packet)? else {
-            return Ok(Vec::new());
+        #[cfg(feature = "h264-recovery-preview")]
+        if flags & preview::FLAG != 0 && self.preview.is_none() {
+            return Err(Error::Inconsistent("未启用跨帧恢复"));
+        }
+        #[cfg(feature = "h264-recovery-preview")]
+        let frames = if let Some(assist) = self.preview.as_mut() {
+            assist.receive(
+                now,
+                &mut self.reassembler,
+                packet,
+                flags & preview::FLAG != 0,
+                &mut self.log,
+                self.decoded,
+            )?
+        } else {
+            self.ordinary_frames(now, packet)?
         };
-        // 一帧收齐时，等它的帧（参考它、先收齐了）按顺序跟着交出
-        let frames =
-            std::iter::once(first).chain(std::iter::from_fn(|| self.reassembler.take_ready()));
-        let frames: Vec<crate::transport::Frame> = frames.collect();
+        #[cfg(not(feature = "h264-recovery-preview"))]
+        let frames = self.ordinary_frames(now, packet)?;
         let mut jobs = Vec::with_capacity(frames.len());
         // 前一个交给解码器的帧（解码在后面做；按顺序判断接不接得上）
+        #[cfg(feature = "h264-recovery-preview")]
+        self.forget_expired_preview();
         let mut last = self.decoded;
         for frame in frames {
             if let Some(job) = self.accept(frame, last) {
                 last = Some(job.frame_id);
                 // 只认提出请求的该帧。一个包放行的其他参考不能继承这个请求。
-                if requested == last && job.header.codec == Codec::H264 && !job.header.key {
+                #[cfg(feature = "h264-recovery-preview")]
+                let eligible = !self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|a| a.waiting(job.frame_id));
+                #[cfg(not(feature = "h264-recovery-preview"))]
+                let eligible = true;
+                if eligible
+                    && requested == last
+                    && job.header.codec == Codec::H264
+                    && !job.header.key
+                {
                     self.confirmation_requested = last;
                 }
                 jobs.push(job);
@@ -3338,6 +3500,15 @@ impl MediaReceiver {
             .stats
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
+        #[cfg(feature = "h264-recovery-preview")]
+        if self
+            .preview
+            .as_mut()
+            .is_some_and(|p| p.unavailable(frame.frame_id))
+        {
+            self.skip_missing_reference(frame.frame_id);
+            return None;
+        }
         let hint = if let Some(format) = self.rgb_hints {
             let adjacent = frame.ref_frame.checked_add(1) == Some(frame.frame_id);
             // 缺参考时没有尺寸可以还原。先按相邻增量依赖判跳过，
@@ -3358,6 +3529,15 @@ impl MediaReceiver {
         };
         let Ok((fh, data)) = FrameHeader::parse(&frame.data) else {
             self.stats.bad = self.stats.bad.saturating_add(1);
+            #[cfg(feature = "h264-recovery-preview")]
+            if !self
+                .preview
+                .as_ref()
+                .is_some_and(|a| a.waiting(frame.frame_id))
+            {
+                self.log.advance(frame.frame_id);
+            }
+            #[cfg(not(feature = "h264-recovery-preview"))]
             self.log.advance(frame.frame_id);
             return None;
         };
@@ -3388,12 +3568,29 @@ impl MediaReceiver {
     fn skip_missing_reference(&mut self, id: u32) {
         self.decoded = None;
         self.stats.skipped = self.stats.skipped.saturating_add(1);
+        #[cfg(feature = "h264-recovery-preview")]
+        if !self.preview.as_ref().is_some_and(|a| a.waiting(id)) {
+            self.log.advance(id);
+        }
+        #[cfg(not(feature = "h264-recovery-preview"))]
         self.log.advance(id);
+    }
+
+    #[cfg(feature = "h264-recovery-preview")]
+    fn forget_expired_preview(&mut self) {
+        if let (Some(decoder), Some(floor)) = (&mut self.preview, self.reassembler.floor()) {
+            if decoder.abandoned(floor) {
+                self.decoded = None;
+                self.rgb_reference = None;
+            }
+        }
     }
 
     /// 让超时的帧作废。返回反馈里的 `floor`（据此判断有没有新情况要报告）和作废的帧号。
     pub fn settle(&mut self, now: Time) -> (u32, Vec<u32>) {
         let expired = self.reassembler.expire(now);
+        #[cfg(feature = "h264-recovery-preview")]
+        self.forget_expired_preview();
         if let Some(floor) = self.reassembler.floor() {
             self.log.advance(floor);
         }
@@ -3898,6 +4095,32 @@ mod tests {
         done.start_probe_result(Time(10_000), 9_000_000);
         assert!(!done.start_probing());
         assert!(done.take_events().is_empty());
+    }
+
+    #[test]
+    fn matching_probe_id_closes_a_slow_round_without_reusing_an_older_result() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.set_reports(true);
+        tx.set_start_probe(true);
+        tx.probe_on_candidate(Time(1), tx.rate_bps() * 3);
+        let first = tx.take_probes().pop().unwrap();
+        let report = |id, bps| Effects {
+            notes: Vec::new(),
+            probes: vec![(id, bps)],
+        };
+        tx.apply_network(Time(50_000), report(first.id, first.target_bps));
+        let second = tx.take_probes().pop().unwrap();
+        let slow = first.target_bps / 2;
+        tx.apply_network(Time(60_000), report(first.id, second.target_bps));
+        assert_eq!(tx.start_probe.unwrap().round_bps, 0);
+        assert!(tx.take_probes().is_empty());
+        tx.start_probe_result(Time(70_000), slow);
+        assert!(tx.start_probing(), "无组号仍需等迟报");
+        let rate = tx.rate_bps();
+        tx.apply_network(Time(80_000), report(second.id, slow));
+        assert!(!tx.start_probing());
+        assert!(tx.take_probes().is_empty());
+        assert_eq!(tx.rate_bps(), rate, "估计器已结算，不能再抬码率");
     }
 
     /// 还没有往返时间时（会话刚开始，`rtt_us` 为 0）按 100 ms 估：这一组的结果回来的等待时间照样有明确的界。

@@ -1,5 +1,8 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod backlog;
+mod change_wait;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -357,6 +360,8 @@ impl HostOptions {
         self.session.caps = self.session.caps.common(
             Caps::H264
                 .with(Caps::H264_SAME_SOURCE)
+                .with(Caps::OFFICE_REPAIR)
+                .with(Caps::OFFICE_RGB)
                 .with(Caps::FEC_RS)
                 .with(Caps::VIEW_SIZE)
                 .with(Caps::TRANSPORT_CC)
@@ -364,6 +369,22 @@ impl HostOptions {
                 .with(Caps::PROBE_ID),
         );
     }
+}
+
+#[derive(Default)]
+struct SendWork {
+    resyncs: u32,
+    strips: u32,
+    edits: u32,
+    drags: u32,
+    refinements: u32,
+    probes: u32,
+    office: crate::office_session::Probes,
+    feedback: crate::diag::WorkTime,
+    tick: crate::diag::WorkTime,
+    packetize: crate::diag::WorkTime,
+    dispatch: crate::diag::WorkTime,
+    submit: crate::diag::WorkTime,
 }
 
 /// 把发送队列里现在可以发的视频分片（和探测包）发出去。节奏器是唯一出口：发送速率由网络控制器给
@@ -374,21 +395,45 @@ fn send_paced(
     pacer: &mut peerdesk_core::pacer::Pacer,
     pacing: bool,
     media: &mut MediaSender,
+    work: &mut SendWork,
+    buffer: &mut backlog::Backlog,
 ) -> Result<(), NetError> {
     let now = link.now();
-    let batch = media.dispatch_ready(now, pacer, pacing);
-    for o in batch.packets {
-        if !source.current() {
-            return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
-        }
-        let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
-        media.on_packet_dispatched(link.now(), seq, &o, Some(batch.rate_bps));
+    let batch = work
+        .dispatch
+        .measure(|| media.dispatch_ready(now, pacer, pacing));
+    if batch.packets.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    work.submit.measure(|| {
+        for mut o in batch.packets {
+            if o.flags & peerdesk_core::pacer::FLAG_PADDING != 0 {
+                work.office.fill(&mut o.body, now.micros());
+                if matches!(o.body.get(12..16), Some(b"PTS1" | b"PTX2" | b"PTI1")) {
+                    work.probes += 1;
+                }
+            }
+            if !source.current() {
+                return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
+            }
+            let last = buffer.before(&o, || (link.now(), link.datagram_queue_bytes()));
+            let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
+            let submitted = link.now();
+            buffer.trains.submitted(&o, submitted, batch.credit);
+            buffer.gaps.submitted(&o, submitted, now);
+            if last {
+                buffer.after(submitted, link.datagram_queue_bytes());
+            }
+            media.on_packet_dispatched(submitted, seq, &o, Some(batch.rate_bps));
+        }
+        buffer.gaps.batch_end(pacer.next_due(now, batch.rate_bps));
+        Ok(())
+    })
 }
 
 /// 网络控制器的定时任务间隔（WebRTC GoogCC 的 `kUpdateIntervalMs`）。
 const CC_TICK: Duration = Duration::from_millis(25);
+const PACE_TICK_US: u64 = 2_000;
 
 /// 被控端会话的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,6 +475,7 @@ type EncodeJob = (FrameJob, Frame, bool, Time, u64);
 
 /// 证明和编码结果始终随原任务一起交回，不能拿已经更新的采集画面补算。
 struct EncodeDone {
+    office_resync: bool,
     job: FrameJob,
     result:
         Result<(Option<EncodedFrame>, peerdesk_core::video::RefineStatus), peerdesk_core::Error>,
@@ -467,7 +513,7 @@ impl EncodeDone {
             );
         }
         let (encoded, refine) = self.result?;
-        media.finish_with_hint(now, &self.job, encoded, refine, self.hint)
+        media.finish_capture(now, &self.job, encoded, refine, self.hint, self.changed)
     }
 }
 
@@ -529,10 +575,22 @@ impl RgbProof {
 
 /// 启动编码线程。编码要好几毫秒到几十毫秒，放在会话循环里会让输入和反馈排队等它。
 /// 任务通道关闭（会话结束）时线程退出。
+#[cfg(test)]
 fn spawn_encoder(
+    encoder: Box<dyn VideoEncoder>,
+    backend: Arc<Mutex<String>>,
+    format: Option<ProofFormat>,
+) -> (
+    std::sync::mpsc::Sender<EncodeJob>,
+    mpsc::UnboundedReceiver<EncodeDone>,
+) {
+    spawn_office_encoder(encoder, backend, format, None)
+}
+fn spawn_office_encoder(
     mut encoder: Box<dyn VideoEncoder>,
     backend: Arc<Mutex<String>>,
     format: Option<ProofFormat>,
+    mut office: Option<crate::office_session::Encode>,
 ) -> (
     std::sync::mpsc::Sender<EncodeJob>,
     mpsc::UnboundedReceiver<EncodeDone>,
@@ -542,17 +600,55 @@ fn spawn_encoder(
     std::thread::spawn(move || {
         let mut proof = None;
         let mut last_generation = None;
+        let mut resync = false;
+        // Explicit software testing also covers GPU capture hosts. Never
+        // force a readback on the default hardware path.
+        let readback = office.is_some() && std::env::var("PEERDESK_HW").is_ok_and(|s| s == "0");
         while let Ok((job, frame, changed, captured_at, generation)) = job_rx.recv() {
             if last_generation.replace(generation) != Some(generation) {
                 proof = format.map(RgbProof::new);
             }
             let started = std::time::Instant::now();
-            let result = encode_job(encoder.as_mut(), &job, &frame, changed);
+            let frame = if readback && matches!(frame, Frame::Gpu(_)) {
+                frame.to_screen().map(Frame::rgb).unwrap_or(frame)
+            } else {
+                frame
+            };
+            if resync {
+                encoder.on_lost(job.frame_id);
+            }
+            let mut result = encode_job(encoder.as_mut(), &job, &frame, changed || resync);
             let timing = encoder.timing();
-            let hint = proof.as_mut().and_then(|history| {
+            let mut hint = proof.as_mut().and_then(|history| {
                 let (encoded, _) = result.as_ref().ok()?;
                 history.hint(&job, &frame, &timing, encoded.as_ref())
             });
+            let mut office_resync = false;
+            if let (Some(state), Ok((Some(output), _))) = (&mut office, &mut result) {
+                if !state.apply(&job, &frame, output, hint.is_some(), generation) {
+                    encoder.on_lost(job.frame_id);
+                    result = encode_job(encoder.as_mut(), &job, &frame, true);
+                    resync = true;
+                    proof = format.map(RgbProof::new);
+                    hint = None;
+                    office_resync = true;
+                }
+            }
+            // A delayed encoder can produce nothing (or an older delta) on
+            // the first retry. Do not publish that reference or end the session.
+            if resync {
+                if let Ok((output, refine)) = &mut result {
+                    if output.as_ref().is_some_and(|f| f.key) {
+                        resync = false;
+                    } else {
+                        *output = None;
+                        *refine = peerdesk_core::video::RefineStatus::Deferred;
+                        proof = format.map(RgbProof::new);
+                        hint = None;
+                    }
+                }
+            }
+            let timing = encoder.timing();
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             // 编码器可能中途从硬件换成软件：每帧记下现在用的是哪个
             let name = encoder.backend();
@@ -564,6 +660,7 @@ fn spawn_encoder(
             let convert = encoder.convert_micros();
             if done_tx
                 .send(EncodeDone {
+                    office_resync,
                     job,
                     result,
                     took,
@@ -660,6 +757,9 @@ where
         EstimatorKind::parse(&name).map_err(NetError::Connect)?;
     }
     config.binding = link.channel_binding()?;
+    if std::env::var_os("PEERDESK_DISABLE_OFFICE").is_some() {
+        config.caps.0 &= !(Caps::OFFICE_RGB.0 | Caps::OFFICE_REPAIR.0);
+    }
     // 远程电源只在有执行器时才声明（没有执行器却声明了，控制端会显示一个永远被拒绝的按钮）
     config.caps = if opts.power.is_some() {
         config.caps.with(Caps::POWER)
@@ -872,7 +972,9 @@ impl Accepted {
         };
         let codec = encoder.codec();
         let backend = Arc::new(Mutex::new(String::new()));
-        let (jobs, encoded_rx) = spawn_encoder(encoder, Arc::clone(&backend), caps.h264_proof());
+        let (office, probes) = crate::office_session::sender(caps, link.now());
+        let (jobs, encoded_rx) =
+            spawn_office_encoder(encoder, Arc::clone(&backend), caps.h264_proof(), office);
         // 详情面板：对方支持时每秒发一次本机状态；本机到路由器的往返在后台测
         let send_stats = caps.has(Caps::HOST_STATS);
         let router_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
@@ -908,11 +1010,15 @@ impl Accepted {
         // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
         media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
         // 双方都支持 RS 纠错时用它（老版本只认异或）
-        media.set_fec(if caps.has(Caps::FEC_RS) {
+        let fec = if caps.has(Caps::FEC_RS) {
             Fec::Rs
         } else {
             Fec::Xor
-        });
+        };
+        media.set_fec(fec);
+        if caps.h264_proof().is_some() && caps.has(Caps::OFFICE_REPAIR.with(Caps::FEC_RS)) {
+            media.enable_recovery_preview();
+        }
         let mut encoded_rx = encoded_rx;
         // 判断画面变没变：来源会报告变化计数时用它；否则和上一幅比较。
         let mut last_seq: Option<u64> = None;
@@ -922,6 +1028,7 @@ impl Accepted {
         // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
         let mut encoding = false;
         let mut pending_change = false;
+        let mut change_wait = change_wait::ChangeWait::default();
         let mut retry_at = None;
         let mut blocked_change = false;
         let mut motion_change = false;
@@ -938,7 +1045,7 @@ impl Accepted {
         // 发送节奏（实验，默认关闭：关闭时队列每次一下发空，和原来一样）。见 peerdesk_core::pacer。
         let pacing = opts.pacing;
         let mut pacer = peerdesk_core::pacer::Pacer::new(link.now());
-        let mut pace_tick = tokio::time::interval(Duration::from_millis(2));
+        let mut pace_tick = tokio::time::interval(Duration::from_micros(PACE_TICK_US));
         let mut cc_tick = tokio::time::interval(CC_TICK);
         cc_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         pace_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -946,6 +1053,11 @@ impl Accepted {
         let mut last_stats = media.stats();
         let mut last_encode_us = 0u64;
         let mut encode_window = crate::diag::EncodeWindow::default();
+        let mut send_work = SendWork {
+            office: probes,
+            ..Default::default()
+        };
+        let mut buffer = backlog::Backlog::default();
         let mut last_budget = 0usize;
         let mut picture_scale = None;
         let mut last_quic = link.quic_stats();
@@ -994,9 +1106,13 @@ impl Accepted {
                                     if !events.is_empty() {
                                         media.end_startup_refinement();
                                     }
+                                    let inject_start = link.now();
                                     let mut motion = false;
                                     for event in &events {
                                         motion |= input.inject(event, link.now());
+                                    }
+                                    if !events.is_empty() {
+                                        buffer.gaps.input(link.now().since(inject_start));
                                     }
                                     let discrete = events.iter().any(peerdesk_core::reaction::counts);
                                     if discrete {
@@ -1017,7 +1133,7 @@ impl Accepted {
                         },
                         // 控制通道的数据报是观看端的反馈：哪些帧到了、链路有没有积压。
                         Channel::Control => {
-                            match media.on_control_feedback(link.now(), header.flags, &payload, &mut peer_stage) {
+                            match send_work.feedback.measure(|| media.on_control_feedback(link.now(), header.flags, &payload, &mut peer_stage)) {
                                 Ok(result) => {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
                                         bad_datagrams = bad_datagrams.saturating_add(1);
@@ -1032,7 +1148,7 @@ impl Accepted {
                                     }
                                     result.effect.apply(&mut media, &mut pacer);
                                     if network {
-                                        if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) {
+                                        if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) {
                                             break e.to_string();
                                         }
                                     }
@@ -1148,15 +1264,31 @@ impl Accepted {
                         failed = true;
                         break "编码线程结束".to_owned();
                     };
+                    send_work.resyncs+=u32::from(done.office_resync);
                     last_encode_us = done.took;
                     window = (window.0.saturating_add(done.took), window.1.saturating_add(done.convert), window.2 + 1);
-                    encode_window.add(done.took, &done.timing, encoded_info(&done.result).map(|info| info.0));
+                    let encoded_bytes = encoded_info(&done.result).map(|info| info.0);
+                    encode_window.add(done.took, &done.timing, encoded_bytes);
+                    if let Ok((Some(encoded),_))=&done.result {
+                        if let Ok((_,data))=FrameHeader::parse(&encoded.payload){
+                            if let Some(body)=data.strip_prefix(crate::office::delta::TAG) {
+                                match body {
+                                    [0,0,..]=>send_work.refinements+=1,
+                                    [_,_,1,..]=>send_work.strips+=1,
+                                    [_,_,2,..]=>send_work.edits+=1,
+                                    [_,_,3,..]=>send_work.drags+=1,
+                                    _=>{}
+                                }
+                            }
+                        }
+                    }
                     last_budget = done.job.budget;
                     let frame_id = done.job.frame_id;
                     let scale = done.job.scale_permille;
                     let view = done.job.view;
                     media.set_max_payload(link.max_payload());
-                    let out = match done.finish(&mut media, link.now(), journal.as_ref()) {
+                    let (finished, finish_ns) = send_work.packetize.measure_timed(|| done.finish(&mut media, link.now(), journal.as_ref()));
+                    let out = match finished {
                         Ok(out) => out,
                         Err(e) => {
                             failed = true;
@@ -1180,8 +1312,12 @@ impl Accepted {
                         let actual = peerdesk_core::scale::encode_size(screen_size, scale, view);
                         picture_scale = Some(visible_scale(visible, actual));
                     }
+                    if let Some(bytes) = encoded_bytes.filter(|&n| n >= backlog::LARGE) {
+                        buffer.queued(bytes, link.now(), &out, finish_ns, fec);
+                    }
+                    buffer.trains.ready(frame_id, || link.now());
                     pacer.push(out);
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
                 _ = cc_tick.tick() => {
@@ -1190,19 +1326,28 @@ impl Accepted {
                         break crate::node::FEEDBACK_LOST.to_owned();
                     }
                     // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
-                    media.on_tick(link.now());
+                    send_work.tick.measure(|| media.on_tick(link.now()));
                     if let Some(j) = &journal {
                         j.measures(&mut media);
                     }
                     for cluster in media.take_probes_for(&pacer) {
+                        buffer.trains.enqueue(cluster);
                         pacer.push_probe(cluster);
                     }
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                 }
                 _ = pace_tick.tick(), if !pacer.is_empty() => {
-                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                 }
                 _ = stats_tick.tick() => {
+                    buffer.flush(link.now(), false);
+                    let mut work = std::mem::take(&mut send_work);
+                    send_work.office=std::mem::take(&mut work.office);
+                    crate::note!(info, target: "peerdesk::stats",
+                        "发送同步耗时 次数/均值ns/最大ns feedback={} cc_tick={} finish_frame={} dispatch={} submit_batch={} office_tx rgb={} repair={} probes={} strips={} edits={} drags={} refine_frames={} protection={} resyncs={}",
+                        work.feedback, work.tick, work.packetize, work.dispatch, work.submit,
+                        caps.has(Caps::OFFICE_RGB),caps.has(Caps::OFFICE_REPAIR),work.probes,work.strips,work.edits,work.drags,work.refinements,
+                        media.stats().office_protection.saturating_sub(last_stats.office_protection),work.resyncs);
                     let now = media.stats();
                     // 这一秒的平均编码耗时；这一秒没编码（画面静止）时沿用上一帧的
                     let (encode_us, convert_us) = match window {
@@ -1233,6 +1378,9 @@ impl Accepted {
                         crate::note!(info, target: "peerdesk::stats", "{line}");
                     }
                     if let Some(line) = encode_window.take_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                    }
+                    if let Some(line) = change_wait.take_line() {
                         crate::note!(info, target: "peerdesk::stats", "{line}");
                     }
                     if let Some(line) = stamper.take_line() {
@@ -1304,10 +1452,12 @@ impl Accepted {
                 () = tick_or_wake(&mut ticker, &frame_wake, retry_at) => {
                     retry_at = None;
                     blocked_change = false;
+                    let pickup_start = link.now();
                     let (frame, seq) = match source.frame() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
                     };
+                    buffer.gaps.pickup(link.now().since(pickup_start));
                     let Some(frame) = frame else {
                         // 来源自然结束时发完最后一帧。等待编码期间撤权则连尾帧也不能发。
                         let last = if encoding { encoded_rx.recv().await } else { None };
@@ -1340,6 +1490,8 @@ impl Accepted {
                             changed
                         }
                     };
+                    if changed && media.stats().frames>0 {send_work.office.cancel();}
+                    change_wait.pickup(captured_at, generation, changed);
                     pending_change |= changed;
                     if changed {
                         motion_change |= input.take_motion(captured_at);
@@ -1371,6 +1523,7 @@ impl Accepted {
                     let allocation = media.send_budget(&pacer);
                     let pacer_busy = media.pacer_busy(allocation, pacing);
                     if encoding {
+                        change_wait.gate(captured_at, change_wait::Gate::Encoder);
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
@@ -1381,7 +1534,8 @@ impl Accepted {
                     let interactive = pending_change && seq.is_some() && (stamper.pending_change() || motion_change);
                     match media.request_frame(now, demand.wanted(), false, pacer_busy).decision() {
                         Decision::Start => {}
-                        Decision::Network(_) => {
+                        Decision::Network(block) => {
+                            change_wait.gate(now, block.into());
                             blocked_change = interactive;
                             stamper.gated();
                             continue;
@@ -1390,7 +1544,14 @@ impl Accepted {
                             // 限的是新画面入编。只重取最新内容，不积压截图，也不跳过已编码的参考链。
                             let input = interactive
                                 .then(|| media.input_retry_at(now)).flatten();
-                            retry_at = media.decode_retry_at(now).max(input).map(|at| {
+                            let decode = media.decode_retry_at(now);
+                            let gate = if decode.is_some() && decode >= input {
+                                change_wait::Gate::Decoder
+                            } else {
+                                change_wait::Gate::Cadence
+                            };
+                            change_wait.gate(now, gate);
+                            retry_at = decode.max(input).map(|at| {
                                 tokio::time::Instant::now() + Duration::from_micros(at.since(now))
                             });
                             continue;
@@ -1400,7 +1561,9 @@ impl Accepted {
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
                     let job = media.start_frame(allocation.at(link.now()), rtt);
                     frame_log.encoded(job.frame_id, captured);
-                    stamper.dispatched(link.now(), job.frame_id);
+                    let dispatched = link.now();
+                    stamper.dispatched(dispatched, job.frame_id);
+                    change_wait.dispatched(dispatched, job.frame_id);
                     motion_change = false;
                     encoding_changed = std::mem::take(&mut pending_change);
                     if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
@@ -1418,6 +1581,10 @@ impl Accepted {
         drop(last_screen);
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
+        buffer.flush(link.now(), true);
+        if let Some(line) = change_wait.take_line() {
+            crate::note!(info, target: "peerdesk::stats", "{line}");
+        }
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
         let end = if link.peer_quit() {
             crate::node::END_PEER_QUIT.to_owned()
