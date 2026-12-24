@@ -217,11 +217,17 @@ pub fn hardware_report(width: u32, height: u32, frames: &[Vec<u8>]) -> Vec<Strin
     }
 }
 
-fn even_pixels(screen: &Screen) -> (usize, usize, Vec<u32>) {
+// 整帧转换只读 RGB。偶数尺寸可免去整屏复制。回环长尾仍需验证，暂时单独开启。
+fn even_pixels(screen: &Screen) -> (usize, usize, std::borrow::Cow<'_, [u32]>) {
     let (w, h) = (usize::from(screen.width()), usize::from(screen.height()));
     let (ew, eh) = (w + w % 2, h + h % 2);
     if (ew, eh) == (w, h) {
-        return (w, h, screen.pixels().to_vec());
+        let pixels = if cfg!(feature = "borrow-rgb") {
+            std::borrow::Cow::Borrowed(screen.pixels())
+        } else {
+            std::borrow::Cow::Owned(screen.pixels().to_vec())
+        };
+        return (w, h, pixels);
     }
     let src = screen.pixels();
     let mut out = Vec::with_capacity(ew * eh);
@@ -233,7 +239,7 @@ fn even_pixels(screen: &Screen) -> (usize, usize, Vec<u32>) {
             out.push(row.last().copied().unwrap_or(0));
         }
     }
-    (ew, eh, out)
+    (ew, eh, std::borrow::Cow::Owned(out))
 }
 
 pub mod gl;
@@ -3023,6 +3029,75 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+
+    #[test]
+    fn even_rgb_respects_copy_mode_and_odd_edges_are_replicated() {
+        for width in [2u16, 3, 16, 17] {
+            for height in [2u16, 3, 4, 5] {
+                let source =
+                    Screen::from_pixels(width, height, (0..u32::from(width * height)).collect())
+                        .unwrap();
+                let (w, h, pixels) = even_pixels(&source);
+                let (sw, sh) = (usize::from(width), usize::from(height));
+                assert_eq!((w, h), (sw.next_multiple_of(2), sh.next_multiple_of(2)));
+                assert_eq!(pixels.len(), w * h);
+                if (w, h) == (sw, sh) {
+                    assert_eq!(
+                        std::ptr::eq(&*pixels, source.pixels()),
+                        cfg!(feature = "borrow-rgb")
+                    );
+                }
+                for (i, p) in pixels.iter().enumerate() {
+                    let index = (i / w).min(sh - 1) * sw + (i % w).min(sw - 1);
+                    assert_eq!(*p, source.pixels()[index]);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "borrow-rgb")]
+    #[test]
+    #[ignore = "全帧转换计时，单独运行。先校验所有平面，再看耗时"]
+    #[allow(clippy::print_stderr)]
+    fn compare_rgb_copy_and_borrow() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut samples = [Vec::new(), Vec::new()];
+        let mut planes = [
+            (Vec::new(), Vec::new(), Vec::new()),
+            (Vec::new(), Vec::new(), Vec::new()),
+        ];
+        for i in 0..256u16 {
+            let mut source = Screen::new(640, 360, 0xf7f7f7);
+            source.fill(i, 17, 300, 127, 0x435971);
+            for n in 0..2 {
+                // 同一幅图交替先后，包含分配、转换和释放。首轮为两套平面分配空间。
+                let k = (n + usize::from(i)) % 2;
+                let (y, u, v) = &mut planes[k];
+                let start = Instant::now();
+                {
+                    let pixels = if k == 0 {
+                        std::borrow::Cow::Owned(black_box(source.pixels()).to_vec())
+                    } else {
+                        even_pixels(black_box(&source)).2
+                    };
+                    color::rgb_to_i420(black_box(&pixels), 640, y, u, v);
+                }
+                if i >= 16 {
+                    samples[k].push(start.elapsed().as_nanos());
+                }
+            }
+            assert_eq!(planes[0], planes[1]);
+        }
+        for (name, times) in ["copy", "borrow"].iter().zip(&mut samples) {
+            times.sort_unstable();
+            eprintln!(
+                "{name} ns p50={} p95={} max={}",
+                times[119], times[227], times[239]
+            );
+        }
+    }
 
     pub(super) fn busy_service() -> peerdesk_core::media::ServiceBudget {
         use peerdesk_core::media::{MediaSender, SenderConfig};
