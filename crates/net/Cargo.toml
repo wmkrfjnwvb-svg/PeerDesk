@@ -59,6 +59,8 @@ trash = { version = "5", optional = true }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# 回环诊断独立记录当前编解码线程的缺页和上下文切换。
+nix = { version = "0.28", features = ["resource", "sched"] }
 # Linux CI 验证 Android 文件锁，回环测量另取编解码线程的 CPU 时间。
 rustix = { version = "1", features = ["fs", "time"] }
 

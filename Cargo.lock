@@ -3520,6 +3520,7 @@ dependencies = [
  "if-addrs",
  "igd-next",
  "log",
+ "nix 0.28.0",
  "peerdesk-core",
  "peerdesk-media",
  "peerdesk-term",

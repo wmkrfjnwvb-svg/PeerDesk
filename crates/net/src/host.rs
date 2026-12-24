@@ -678,7 +678,16 @@ fn spawn_office_encoder(
                     *b = name;
                 }
             }
-            input_step!("encode_end", job.frame_id);
+            #[cfg(feature = "input-trace")]
+            {
+                // 只比较回环的压缩输出，不记录像素或原始视频。
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hash = DefaultHasher::new();
+                if let Ok((Some(output), _)) = &result {
+                    output.payload.hash(&mut hash);
+                }
+                input_step!("encode_end", job.frame_id, hash.finish());
+            }
             let convert = encoder.convert_micros();
             if done_tx
                 .send(EncodeDone {

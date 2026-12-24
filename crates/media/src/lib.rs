@@ -2397,6 +2397,8 @@ impl H264Encoder {
             qp = q;
             self.key_reason = "整屏变化编出来远超大帧时限，按实际大小重编成关键帧";
         }
+        #[cfg(feature = "input-trace")]
+        log::info!(target: "peerdesk::input_trace", "soft_us,0,{computed}");
         self.timing.encode_us = if primed {
             computed
         } else {

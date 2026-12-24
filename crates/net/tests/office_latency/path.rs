@@ -156,7 +156,41 @@ mod timeline {
         };
         #[cfg(not(target_os = "linux"))]
         let cpu = "";
-        POINTS.lock().unwrap().push((at, format!("{text},{cpu}")));
+        let point = format!("{text},{cpu}");
+        #[cfg(target_os = "linux")]
+        let mut point = point;
+        // 只对编解码线程做同线程差分，异步会话可能在两次轮询之间换线程。
+        // 采样之后再取得缓冲锁，不把日志写入时间误当成一次上下文切换。
+        #[cfg(target_os = "linux")]
+        if let Some((stage, _)) = text.split_once(',') {
+            use nix::sys::resource::{getrusage, UsageWho};
+            use std::fmt::Write;
+            if matches!(
+                stage,
+                "encode_start"
+                    | "convert"
+                    | "encode_end"
+                    | "decode_start"
+                    | "h264"
+                    | "nv12"
+                    | "decode_end"
+            ) {
+                if let (Ok(usage), Ok(core)) = (
+                    getrusage(UsageWho::RUSAGE_THREAD),
+                    nix::sched::sched_getcpu(),
+                ) {
+                    let _ = write!(
+                        point,
+                        ",{core},{},{},{},{}",
+                        usage.minor_page_faults(),
+                        usage.major_page_faults(),
+                        usage.voluntary_context_switches(),
+                        usage.involuntary_context_switches()
+                    );
+                }
+            }
+        }
+        POINTS.lock().unwrap().push((at, point));
     }
 
     // 虚拟机拿不到物理 CPU 的累计时钟滴答。仅作同窗证据，不能折算为单个线程的暂停时间。

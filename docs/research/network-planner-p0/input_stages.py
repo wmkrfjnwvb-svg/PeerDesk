@@ -12,7 +12,7 @@ def read(path):
     # 单会话只有一个编码线程、一个解码线程。媒体库不知道视频帧号，
     # 内层时间点只能归到该线程当前正在处理的唯一帧。
     workers = {}
-    inner = {"convert": "encode", "h264": "decode", "nv12": "decode"}
+    inner = {"soft_us": "encode", "convert": "encode", "h264": "decode", "nv12": "decode"}
     for line in path.read_text(encoding="utf-8").splitlines():
         key, _, data = line.partition("=")
         if line.startswith("test result:"):
@@ -27,7 +27,7 @@ def read(path):
         elif key == "sample":
             samples.append(data.split(","))
         elif key == "point":
-            ts, label, ident, value, cpu = data.split(",")
+            ts, label, ident, value, cpu, *usage = data.split(",")
             at, v = int(ts), int(value)
             if label == "watch":
                 pauses.append((at - v, at, int(ident) if ident else None))
@@ -58,6 +58,14 @@ def read(path):
                 if label in f:
                     raise ValueError(f"{path}: 帧 {ident} 重复阶段 {label}，请核对分片和重传")
                 f[label] = at
+                if usage:
+                    if len(usage) != 5:
+                        raise ValueError(f"{path}: 线程采样不完整")
+                    f[label + "_usage"] = tuple(map(int, usage))
+                if label == "soft_us":
+                    f["compute"] = v
+                if label == "encode_end" and v:
+                    f["payload_hash"] = f"{v:016x}"
                 if label == "submit":
                     f["seq"] = v
                 if cpu:
@@ -110,6 +118,22 @@ def read(path):
             parts["h264"] = f["h264"] - f["decode_start"]
             parts["nv12"] = f["nv12"] - f["h264"]
             parts["rest"] = f["decode_end"] - f["nv12"]
+        if "compute" in f:
+            parts["soft"] = f["compute"]
+        if "payload_hash" in f:
+            parts["payload_hash"] = f["payload_hash"]
+        for name, begin, end in (("encode", "encode_start", "encode_end"),
+                                 ("decode", "decode_start", "decode_end"),
+                                 ("h264", "decode_start", "h264"),
+                                 ("nv12", "h264", "nv12")):
+            before, after = f.get(begin + "_usage"), f.get(end + "_usage")
+            if before and after:
+                parts[name + "_cpu_in"] = before[0]
+                parts[name + "_cpu_out"] = after[0]
+                for field, a, b in zip(("minor", "major", "voluntary", "forced"), before[1:], after[1:]):
+                    if b < a:
+                        raise ValueError(f"{path}: 线程计数回退 {name} {field}")
+                    parts[name + "_" + field] = b - a
         yield dict(run=path.stem, op=op, frame=frame, seq=f["seq"], offset=at, up=up,
                    app=app, pickup=pickup, **stages, post=post, total=total,
                    watch_gap=gap, steal_ticks=lost, relay_late=late, psnr=row[-1], **parts)
@@ -118,7 +142,8 @@ def read(path):
 def summary(rows):
     for k in ("read", "plan", "encode_queue", "encode", "encode_cpu", "return_to_host",
               "packetize", "pace", "transport", "assemble", "decode_queue", "decode",
-              "decode_cpu", "handoff", "post", "total", "convert", "h264", "nv12", "rest"):
+              "decode_cpu", "handoff", "post", "total", "convert", "soft", "h264", "nv12", "rest",
+              "encode_minor", "decode_minor", "nv12_minor"):
         xs = sorted(row[k] for row in rows if row.get(k) is not None)
         if xs:
             print(k, *[xs[ceil(len(xs)*q)-1] for q in (.5, .95, 1)])
