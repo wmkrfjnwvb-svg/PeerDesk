@@ -113,3 +113,19 @@ W18 的逐帧输出保持不变。共 2,434 次变化全部交付，P95 / P99 �
 暂停其他计算后以 A/B、B/A 交替做[四对独立复查](evidence/t9-slow.csv)，主表采用第一对，后面三对均保留。各次首图均在 256.907 ms 显示，换窗等待 525.159 ms，冻结 1 次。第 1、3 对逐字一致。第 2、4 对仅第二幅各提前 35.832 和 43.441 ms，第三幅仍于 1,180.401 ms 显示。因此两对的最长显示间隔分别从 468.953、476.562 上升到 490.373 ms。没有画面变晚、丢失或降质，但这两对未通过最长间隔检查。该场未通过稳定性验收。
 
 首个差异应从 `decode_clock.rs` 的 `wall_us` 和 `charged_us` 查起。后续用独立机器双侧记录每一帧的入队、开解、解码线程 CPU、墙钟时间和送显时间，保留实测下界。不要通过强行固定解码时间或延后第二幅来缩短显示间隔。
+
+## 代码验证与默认测试
+
+- 开调度特性的 core 库 904 项通过，e2e 库 152 项通过、3 项忽略。格式检查和带特性的仿真示例 Clippy 成功，net 有 19 条原有未使用警告。运行器的 5 个恢复和时钟测试通过。网络审核、逐帧配对、桌面比较、画质脚本分别通过 5、5、26、15 项。画质脚本的历史输入从前述 Git 存档复建。
+- 默认 `cargo test --locked -p peerdesk-e2e --no-fail-fast` 初次通过 160 项、失败 5 项、忽略 12 项。`temporal_motion` 的失败由稀疏检出未包含 `789fd8dc365c15de.world` 引起，从当前提交恢复该文件并与历史副本逐字核对后，原程序重跑通过。因此合计 161 项通过、4 项失败、12 项忽略。
+- 将接手前的 `9579674` 从 Git 导出到独立源码和构建目录，使用相同工具链、test 配置和输入复测其余失败项。4 项失败完全复现，[15 条仿真指纹](evidence/t9-integration.csv)全部匹配。未修改门槛或回写基准。
+- 本轮 test 构建使用优化级别 2，保留调试断言。补跑后有 205 条结果。仓库的 [release 指纹脚本](../../../scripts/e2e-fingerprints.sh)使用不同的输入集合和参数，例如 bandwidth-steps 是 1280×720，test 是 480×272。微软轨迹每条种子数为 12 与 3。没有通过 221 条 release 指纹验收。
+
+| 未通过的默认测试 | 接手前与当前结果 |
+|---|---|
+| `periodic_probes_climb_during_a_minute_of_light_activity` | 起步后 12,964 kbps，探测 0 轮 |
+| `microsoft_traces_do_not_regress` | ms-02560 最慢首帧 38.11 ms，门槛 35.00 ms |
+| `zero_time_wan_clears_within_500ms_after_first_picture` | 94.244 ms 出首图，模糊期 1,043.929 ms |
+| `slow_software_wan_clears_within_500ms_after_first_picture` | 206.894 ms 出首图，模糊期 2,360.184 ms |
+
+同一工作区原始材料在 `/workspace/p3`，包括 `archive`、`final31`、`slow`、`golden31.log`、`golden31-temporal.log`、`basetest8-build.log` 和 `ref8-*`。最初共用 target 的一次对照由 Cargo 直接复用了当前程序，已排除。独立目录名为 `old8` 和 `old8-target`。以上四项只能确认在接手时已经存在，仍需分别定位首个失败版本。
