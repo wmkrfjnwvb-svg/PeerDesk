@@ -25,6 +25,8 @@ mod feedback_in;
 mod flight;
 mod network;
 mod overlap;
+#[cfg(feature = "h264-recovery-preview")]
+mod preview;
 mod protection;
 mod reference;
 pub mod repair;
@@ -647,6 +649,8 @@ pub struct MediaSender {
     submitted: Traffic,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
+    #[cfg(feature = "h264-recovery-preview")]
+    preview: Option<preview::Encoder>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
     decode_cadence: decode_cadence::DecodeCadence,
     rtt_us: u64,
@@ -742,6 +746,8 @@ impl MediaSender {
             stats: SenderStats::default(),
             submitted: Traffic::default(),
             recent: VecDeque::new(),
+            #[cfg(feature = "h264-recovery-preview")]
+            preview: None,
             stage_identities: None,
             decode_cadence: decode_cadence::DecodeCadence::default(),
             rtt_us: 0,
@@ -2345,6 +2351,27 @@ impl MediaSender {
             Fec::Xor => parity_for(&packets, ratio),
             Fec::Rs => rs_parity_for(&packets, ratio),
         };
+        #[cfg(feature = "h264-recovery-preview")]
+        let (parity, repair_flag) = {
+            let mut parity = parity;
+            let mut flag = FLAG_PARITY;
+            if let Some(assist) = self.preview.as_mut() {
+                if self.fec == Fec::Rs && self.codec == Codec::H264 && hint.is_some() {
+                    if assist.protect(
+                        &packets,
+                        &mut parity,
+                        hint.is_some_and(Hint::same_as_previous),
+                    ) {
+                        flag |= preview::FLAG;
+                    }
+                } else {
+                    *assist = preview::Encoder::default();
+                }
+            }
+            (parity, flag)
+        };
+        #[cfg(not(feature = "h264-recovery-preview"))]
+        let repair_flag = FLAG_PARITY;
         let request = if dependent && self.reports {
             reports::REQUEST_CONFIRMATION
         } else {
@@ -2358,7 +2385,7 @@ impl MediaSender {
                 p.header.encode(&mut body);
                 body.bytes(&p.data);
                 Outgoing {
-                    flags: request | if p.parity { FLAG_PARITY } else { 0 },
+                    flags: request | if p.parity { repair_flag } else { 0 },
                     body: body.into_vec(),
                     kind: PacketKind::Media,
                     fragment: Some((p.header.frame_id, p.header.frag_index)),
@@ -3083,6 +3110,8 @@ impl DecodeWorker {
 /// 交出解码任务，由 [`DecodeWorker`] 在解码线程上执行。
 pub struct MediaReceiver {
     rgb_hints: Option<crate::temporal::ProofFormat>,
+    #[cfg(feature = "h264-recovery-preview")]
+    preview: Option<preview::Decoder>,
     confirmation_requested: Option<u32>,
     rgb_reference: Option<(u32, (u16, u16))>,
     decoder: Option<Box<dyn VideoDecoder>>,
@@ -3126,6 +3155,8 @@ impl MediaReceiver {
         Self {
             decoder: None,
             rgb_hints: None,
+            #[cfg(feature = "h264-recovery-preview")]
+            preview: None,
             confirmation_requested: None,
             rgb_reference: None,
             reassembler: Reassembler::new(deadline_us, 16),
@@ -3225,13 +3256,31 @@ impl MediaReceiver {
             if failed {
                 // 前一帧解失败了，接在它后面的帧也解不了
                 self.stats.skipped = self.stats.skipped.saturating_add(1);
+                #[cfg(feature = "h264-recovery-preview")]
+                if !self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|a| a.waiting(job.frame_id))
+                {
+                    self.log.advance(job.frame_id);
+                }
+                #[cfg(not(feature = "h264-recovery-preview"))]
                 self.log.advance(job.frame_id);
                 continue;
             }
             match decoder.decode(&job.header, &job.data) {
                 Ok(picture) => {
                     self.decoded = Some(job.frame_id);
-                    self.log.delivered(job.frame_id);
+                    #[cfg(feature = "h264-recovery-preview")]
+                    let early = self
+                        .preview
+                        .as_mut()
+                        .is_some_and(|v| v.decoded(job.frame_id));
+                    #[cfg(not(feature = "h264-recovery-preview"))]
+                    let early = false;
+                    if !early {
+                        self.log.delivered(job.frame_id);
+                    }
                     if let Some(screen) = picture {
                         decoded(job.frame_id, job.header.key, job.hint, screen);
                         self.stats.decoded = self.stats.decoded.saturating_add(1);
@@ -3241,6 +3290,15 @@ impl MediaReceiver {
                 Err(_) => {
                     self.decoded = None;
                     self.stats.bad = self.stats.bad.saturating_add(1);
+                    #[cfg(feature = "h264-recovery-preview")]
+                    if !self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|a| a.waiting(job.frame_id))
+                    {
+                        self.log.advance(job.frame_id);
+                    }
+                    #[cfg(not(feature = "h264-recovery-preview"))]
                     self.log.advance(job.frame_id);
                     failed = true;
                     shown = None;
@@ -3309,6 +3367,19 @@ impl MediaReceiver {
         self.stats.bad = self.stats.bad.saturating_add(1);
     }
 
+    fn ordinary_frames(
+        &mut self,
+        now: Time,
+        packet: VideoPacket,
+    ) -> Result<Vec<crate::transport::Frame>, Error> {
+        let Some(first) = self.reassembler.push(now, packet)? else {
+            return Ok(Vec::new());
+        };
+        Ok(std::iter::once(first)
+            .chain(std::iter::from_fn(|| self.reassembler.take_ready()))
+            .collect())
+    }
+
     /// 重组分片；收齐帧并且接得上时返回解码任务（按顺序）。
     fn assemble(
         &mut self,
@@ -3348,21 +3419,46 @@ impl MediaReceiver {
             && self.reports
             && flags & reports::REQUEST_CONFIRMATION != 0)
             .then_some(packet.header.frame_id);
-        let Some(first) = self.reassembler.push(now, packet)? else {
-            return Ok(Vec::new());
+        #[cfg(feature = "h264-recovery-preview")]
+        if flags & preview::FLAG != 0 && self.preview.is_none() {
+            return Err(Error::Inconsistent("未启用跨帧恢复"));
+        }
+        #[cfg(feature = "h264-recovery-preview")]
+        let frames = if let Some(assist) = self.preview.as_mut() {
+            assist.receive(
+                now,
+                &mut self.reassembler,
+                packet,
+                flags & preview::FLAG != 0,
+                &mut self.log,
+                self.decoded,
+            )?
+        } else {
+            self.ordinary_frames(now, packet)?
         };
-        // 一帧收齐时，等它的帧（参考它、先收齐了）按顺序跟着交出
-        let frames =
-            std::iter::once(first).chain(std::iter::from_fn(|| self.reassembler.take_ready()));
-        let frames: Vec<crate::transport::Frame> = frames.collect();
+        #[cfg(not(feature = "h264-recovery-preview"))]
+        let frames = self.ordinary_frames(now, packet)?;
         let mut jobs = Vec::with_capacity(frames.len());
         // 前一个交给解码器的帧（解码在后面做；按顺序判断接不接得上）
+        #[cfg(feature = "h264-recovery-preview")]
+        self.forget_expired_preview();
         let mut last = self.decoded;
         for frame in frames {
             if let Some(job) = self.accept(frame, last) {
                 last = Some(job.frame_id);
                 // 只认提出请求的该帧。一个包放行的其他参考不能继承这个请求。
-                if requested == last && job.header.codec == Codec::H264 && !job.header.key {
+                #[cfg(feature = "h264-recovery-preview")]
+                let eligible = !self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|a| a.waiting(job.frame_id));
+                #[cfg(not(feature = "h264-recovery-preview"))]
+                let eligible = true;
+                if eligible
+                    && requested == last
+                    && job.header.codec == Codec::H264
+                    && !job.header.key
+                {
                     self.confirmation_requested = last;
                 }
                 jobs.push(job);
@@ -3387,6 +3483,15 @@ impl MediaReceiver {
             .stats
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
+        #[cfg(feature = "h264-recovery-preview")]
+        if self
+            .preview
+            .as_mut()
+            .is_some_and(|p| p.unavailable(frame.frame_id))
+        {
+            self.skip_missing_reference(frame.frame_id);
+            return None;
+        }
         let hint = if let Some(format) = self.rgb_hints {
             let adjacent = frame.ref_frame.checked_add(1) == Some(frame.frame_id);
             // 缺参考时没有尺寸可以还原。先按相邻增量依赖判跳过，
@@ -3407,6 +3512,15 @@ impl MediaReceiver {
         };
         let Ok((fh, data)) = FrameHeader::parse(&frame.data) else {
             self.stats.bad = self.stats.bad.saturating_add(1);
+            #[cfg(feature = "h264-recovery-preview")]
+            if !self
+                .preview
+                .as_ref()
+                .is_some_and(|a| a.waiting(frame.frame_id))
+            {
+                self.log.advance(frame.frame_id);
+            }
+            #[cfg(not(feature = "h264-recovery-preview"))]
             self.log.advance(frame.frame_id);
             return None;
         };
@@ -3437,12 +3551,29 @@ impl MediaReceiver {
     fn skip_missing_reference(&mut self, id: u32) {
         self.decoded = None;
         self.stats.skipped = self.stats.skipped.saturating_add(1);
+        #[cfg(feature = "h264-recovery-preview")]
+        if !self.preview.as_ref().is_some_and(|a| a.waiting(id)) {
+            self.log.advance(id);
+        }
+        #[cfg(not(feature = "h264-recovery-preview"))]
         self.log.advance(id);
+    }
+
+    #[cfg(feature = "h264-recovery-preview")]
+    fn forget_expired_preview(&mut self) {
+        if let (Some(decoder), Some(floor)) = (&mut self.preview, self.reassembler.floor()) {
+            if decoder.abandoned(floor) {
+                self.decoded = None;
+                self.rgb_reference = None;
+            }
+        }
     }
 
     /// 让超时的帧作废。返回反馈里的 `floor`（据此判断有没有新情况要报告）和作废的帧号。
     pub fn settle(&mut self, now: Time) -> (u32, Vec<u32>) {
         let expired = self.reassembler.expire(now);
+        #[cfg(feature = "h264-recovery-preview")]
+        self.forget_expired_preview();
         if let Some(floor) = self.reassembler.floor() {
             self.log.advance(floor);
         }

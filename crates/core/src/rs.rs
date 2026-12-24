@@ -569,3 +569,12 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "h264-recovery-preview")]
+pub(crate) fn first_repair_row(bytes: &[u8], width: usize, m: usize) -> Vec<u8> {
+    let mut row = vec![0; width];
+    for (i, shard) in bytes.chunks(width).enumerate() {
+        mul_add(&mut row, shard, coef(0, i, m));
+    }
+    row
+}

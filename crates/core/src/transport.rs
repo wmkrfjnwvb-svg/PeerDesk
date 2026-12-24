@@ -786,6 +786,51 @@ impl Reassembler {
         Ok(Some(frame))
     }
 
+    #[cfg(feature = "h264-recovery-preview")]
+    pub(crate) fn accepts_preview(&self) -> bool {
+        self.fec == Fec::Rs && self.keyframe_grace
+    }
+
+    // Work on one partial frame only, after checking that the extra row
+    // can close the gap. The real reassembler remains the source of feedback.
+    #[cfg(feature = "h264-recovery-preview")]
+    pub(crate) fn try_preview(&self, now: Time, extra: VideoPacket) -> Option<[Frame; 3]> {
+        let id = extra.header.frame_id;
+        let prev = id.checked_sub(1)?;
+        let p = self.pending.get(&id)?;
+        if !self.accepts_preview()
+            || self.floor != Some(prev)
+            || p.ref_frame != prev
+            || p.parts.len() > 128
+            || !extra.parity
+            || extra.header.frag_index != 0
+            || p.parity.first().is_some_and(Option::is_some)
+            || p.have + p.parity.iter().flatten().count() + 1 != p.parts.len()
+        {
+            return None;
+        }
+        let a = self.held.get(&id.checked_add(1)?)?;
+        let b = self.held.get(&id.checked_add(2)?)?;
+        // Do not preview an outdated operation when a newer frame is
+        // already waiting for the very same dependency.
+        if self.held.keys().next_back().copied() != Some(b.frame_id) {
+            return None;
+        }
+        if a.ref_frame != id
+            || b.ref_frame != a.frame_id
+            || a.data.len() > crate::proto::MAX_DATAGRAM
+            || b.data.len() > crate::proto::MAX_DATAGRAM
+        {
+            return None;
+        }
+        let mut trial = Self::new(self.deadline_us, 1);
+        trial.fec = self.fec;
+        trial.floor = self.floor;
+        trial.pending.insert(id, p.clone());
+        let first = trial.push(now, extra).ok()??;
+        Some([first, a.clone(), b.clone()])
+    }
+
     /// 上一次 [`Self::push`] 交出一帧时，跟着它一起能交出的帧（按顺序），每次取一个。
     pub fn take_ready(&mut self) -> Option<Frame> {
         self.ready.pop_front()

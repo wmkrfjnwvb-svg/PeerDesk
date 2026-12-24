@@ -480,6 +480,12 @@ impl<'a> Pair<'a> {
         rx.set_keyframe_grace(s.codec.is_h264());
         rx.set_fec(s.fec);
         tx.set_fec(s.fec);
+        #[cfg(feature = "h264-recovery-preview")]
+        if s.temporal && s.fec == peerdesk_core::transport::Fec::Rs {
+            tx.enable_recovery_preview();
+            rx.enable_recovery_preview();
+        }
+
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
         if s.trace && s.codec == CodecKind::H264 {

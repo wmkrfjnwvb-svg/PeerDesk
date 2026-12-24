@@ -9,12 +9,22 @@ const MARK: usize = 12;
 const BEGIN: usize = MARK + 4;
 const LIMIT: usize = 256;
 
+#[cfg(feature = "h264-idle-text")]
+#[derive(Clone, Copy)]
+enum IdleBurst {
+    Waiting,
+    Active { group: u32, next: u32, count: u32 },
+    Closed,
+}
+
 pub(super) struct Sender {
     enabled: bool,
     started: bool,
     ready: u64,
     blocks: Vec<tile::Packet>,
     remaining: u64,
+    #[cfg(feature = "h264-idle-text")]
+    idle: IdleBurst,
 }
 impl Sender {
     pub(super) fn new(temporal: bool) -> Self {
@@ -23,9 +33,56 @@ impl Sender {
             started: false,
             ready: u64::MAX,
             blocks: Vec::new(),
-            // At most one minimum pacing burst for this session.
+            // One minimum pacing burst, optionally followed by one idle burst.
             remaining: peerdesk_core::pacer::MIN_BURST_PACKETS,
+            #[cfg(feature = "h264-idle-text")]
+            idle: IdleBurst::Waiting,
         }
+    }
+    // Pacer::pop_probes stamps three little-endian words. Follow the group
+    // even on occupied packets so unused slots cannot spill into another one.
+    #[cfg(feature = "h264-idle-text")]
+    fn observe_probe(&mut self, header: &[u8; MARK]) {
+        let [id, index, total] = header.as_chunks::<4>().0 else {
+            return;
+        };
+        let group = u32::from_le_bytes(*id);
+        let index = u32::from_le_bytes(*index);
+        let count = u32::from_le_bytes(*total);
+        match self.idle {
+            IdleBurst::Waiting => {
+                if group & 0x8000_0000 == 0 {
+                    return;
+                }
+                if self.remaining != 0 {
+                    // This idle group already contributes to the initial burst.
+                    self.idle = IdleBurst::Closed;
+                    return;
+                }
+                if index != 0 || count == 0 {
+                    return;
+                }
+                self.remaining = peerdesk_core::pacer::MIN_BURST_PACKETS;
+            }
+            IdleBurst::Active {
+                group: prior,
+                next,
+                count: size,
+            } => {
+                if group != prior || index != next || count != size || index >= count {
+                    self.idle = IdleBurst::Closed;
+                    self.remaining = 0;
+                    self.blocks.clear();
+                    return;
+                }
+            }
+            IdleBurst::Closed => return,
+        }
+        self.idle = IdleBurst::Active {
+            group,
+            next: index + 1,
+            count,
+        };
     }
     pub(super) fn changed(&mut self) {
         if self.started {
@@ -53,13 +110,15 @@ impl Sender {
         self.ready = now.saturating_add(66_667);
     }
     pub(super) fn fill(&mut self, body: &mut [u8], now: u64) {
-        if !self.enabled || self.remaining == 0 || now < self.ready {
+        if !self.enabled || self.blocks.is_empty() || now < self.ready {
             return;
         }
-        let Some(padding) = body.get_mut(MARK..) else {
+        let Some((_header, padding)) = body.split_first_chunk_mut::<MARK>() else {
             return;
         };
-        if padding.iter().any(|&x| x != 0) {
+        #[cfg(feature = "h264-idle-text")]
+        self.observe_probe(_header);
+        if self.remaining == 0 || padding.iter().any(|&x| x != 0) {
             return;
         }
         let Some((tag, mut room)) = padding.split_first_chunk_mut::<4>() else {
@@ -91,6 +150,10 @@ impl Sender {
             *tag = *TAG;
             self.remaining -= 1;
             if self.remaining == 0 {
+                #[cfg(feature = "h264-idle-text")]
+                if matches!(self.idle, IdleBurst::Waiting) {
+                    return;
+                }
                 self.blocks.clear();
             }
         }
@@ -147,7 +210,7 @@ impl Receiver {
             self.received += 1;
             let (x, y, width, h) = r;
             if self.rows.len() + usize::from(h) > 16384 {
-                self.expired = true;
+                self.stop();
                 return;
             }
             for row in y..y + h {
@@ -334,6 +397,78 @@ mod tests {
         let mut b = vec![0; 1180];
         b[..MARK].fill(0xa5);
         b
+    }
+
+    fn probe(s: &mut Sender, group: u32, index: u32, occupied: bool) -> Vec<u8> {
+        let mut b = blank();
+        for (word, value) in b[..MARK].chunks_exact_mut(4).zip([group, index, 8]) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        b[MARK] = u8::from(occupied);
+        let old = b.clone();
+        s.fill(&mut b, 2_500_000);
+        assert_eq!(&b[..MARK], &old[..MARK]);
+        if occupied || b[MARK..BEGIN] != *TAG {
+            assert_eq!(b, old);
+        }
+        b
+    }
+
+    fn initial(group: u32) -> Sender {
+        let mut s = start();
+        for i in 0..4 {
+            assert_eq!(&probe(&mut s, group, i, false)[MARK..BEGIN], TAG);
+        }
+        s
+    }
+
+    #[test]
+    fn only_one_later_idle_group_can_extend_the_initial_burst() {
+        let mut s = initial(0x4000_0001);
+        let sent = |b: Vec<u8>| b[MARK..BEGIN] == *TAG;
+        assert!(!sent(probe(&mut s, 0x2000_0002, 0, false)));
+        assert!(!sent(probe(&mut s, 0x8000_0002, 1, false)));
+        for i in 0..8 {
+            assert_eq!(
+                sent(probe(&mut s, 0x8000_0003, i, false)),
+                cfg!(feature = "h264-idle-text") && i < 4
+            );
+        }
+        assert!(s.blocks.is_empty());
+        assert!(!sent(probe(&mut s, 0x8000_0004, 0, false)));
+        let mut s = initial(0x8000_0001);
+        assert!(s.blocks.is_empty());
+        assert!(!sent(probe(&mut s, 0x8000_0002, 0, false)));
+    }
+
+    #[cfg(feature = "h264-idle-text")]
+    #[test]
+    fn occupied_idle_padding_and_interrupted_groups_are_not_reused() {
+        for next in [0x8000_0001, 0x8000_0002, 0x4000_0002] {
+            let mut s = initial(0x4000_0001);
+            let _ = probe(&mut s, 0x8000_0001, 0, true);
+            assert_eq!(&probe(&mut s, 0x8000_0001, 1, false)[MARK..BEGIN], TAG);
+            assert_eq!(probe(&mut s, next, 0, false)[MARK], 0);
+            assert!(s.blocks.is_empty());
+        }
+    }
+
+    #[cfg(feature = "h264-idle-text")]
+    #[test]
+    fn pending_idle_text_is_cancelled_and_cannot_revive_an_expired_overlay() {
+        let mut s = initial(0x4000_0001);
+        let mut rx = Receiver::default();
+        let one = probe(&mut s, 0x8000_0001, 0, false);
+        rx.receive(&one);
+        assert!(!rx.rows.is_empty());
+        rx.rows.resize(16384, rx.rows[0]);
+        rx.receive(&one);
+        assert!(rx.expired && rx.rows.is_empty() && rx.image.is_empty());
+        rx.receive(&probe(&mut s, 0x8000_0001, 1, false));
+        assert!(rx.image.is_empty());
+        s.changed();
+        assert!(s.blocks.is_empty());
+        assert_eq!(probe(&mut s, 0x8000_0001, 2, false)[MARK], 0);
     }
 
     #[test]
