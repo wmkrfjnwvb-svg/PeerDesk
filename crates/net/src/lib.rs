@@ -7,6 +7,19 @@
 //!
 //! 这一层只做 IO 和计时，协议决策都在 `peerdesk-core` 里。
 
+// 时间戳由回环测试的日志接收端同步取下，不在媒体线程写文件。
+// 默认构建不求值参数，不增加包头、跨端同步或逐帧日志。
+#[cfg(feature = "media")]
+macro_rules! input_step {
+    ($name:literal, $frame:expr) => {
+        input_step!($name, $frame, 0)
+    };
+    ($name:literal, $frame:expr, $seq:expr) => {
+        #[cfg(feature = "input-trace")]
+        log::info!(target: "peerdesk::input_trace", "{},{},{}", $name, $frame, $seq);
+    };
+}
+
 /// 写一行日志。和 `log::info!` 等不同，内容总是先格式化好：日志器没打开时也一样，
 /// 这样测试覆盖到的就是真实会写出的那行。日志都是低频的（连接事件、每秒统计），格式化的开销可以忽略。
 ///

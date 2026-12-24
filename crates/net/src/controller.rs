@@ -371,6 +371,7 @@ impl DecodeQueue {
         for job in jobs {
             let resume = self.recovering && job.header.codec == Codec::H264 && job.header.key;
             let frame = job.frame_id;
+            input_step!("assembled", frame);
             self.jobs
                 .try_send(DecodeTask {
                     job,
@@ -411,6 +412,7 @@ fn spawn_decoder(
             if task.job.frame_id < resume_at.load(Ordering::Relaxed) {
                 continue;
             }
+            input_step!("decode_start", task.job.frame_id);
             let dequeued = std::time::Instant::now();
             let queued = u64::try_from(dequeued.duration_since(task.enqueued).as_micros())
                 .unwrap_or(u64::MAX);
@@ -429,6 +431,7 @@ fn spawn_decoder(
             };
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let completed = clock.now();
+            input_step!("decode_end", job.frame_id);
             use peerdesk_core::stage_feedback::{DecodeResult, Identity, Record};
             let outcome = match &result {
                 Ok(Some(_)) => DecodeResult::Picture,
@@ -765,6 +768,7 @@ pub async fn run(
                     }
                     tracer.record(link.now(), trace, Stage::FrameDelivered, u64::from(frame_id));
                     let presenting = std::time::Instant::now();
+                    input_step!("handoff", frame_id);
                     sink.deliver(frame_id, ready, &picture);
                     let present_us = u64::try_from(presenting.elapsed().as_micros()).unwrap_or(u64::MAX);
                     // 旧版 PDSR 的 Shown 记录解码交回（含预览），保持历史对照口径。
@@ -913,6 +917,7 @@ pub async fn run(
                         }
                     }
                     Channel::Video => {
+                        input_step!("receive", 0, header.seq);
                         let now = link.now();
                         #[cfg(feature="soft")]
                         if let Some(tx)=&tiles {

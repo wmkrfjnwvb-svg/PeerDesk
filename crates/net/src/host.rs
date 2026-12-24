@@ -435,6 +435,10 @@ fn send_paced(
             let last = buffer.before(&o, || (link.now(), link.datagram_queue_bytes()));
             let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
             let submitted = link.now();
+            #[cfg(feature = "input-trace")]
+            if let Some((id, _)) = o.fragment {
+                input_step!("submit", id, seq);
+            }
             buffer.trains.submitted(&o, submitted, batch.credit);
             buffer.gaps.submitted(&o, submitted, now);
             if last {
@@ -624,6 +628,7 @@ fn spawn_office_encoder(
             if last_generation.replace(generation) != Some(generation) {
                 proof = format.map(RgbProof::new);
             }
+            input_step!("encode_start", job.frame_id);
             let started = std::time::Instant::now();
             let frame = if readback && matches!(frame, Frame::Gpu(_)) {
                 frame.to_screen().map(Frame::rgb).unwrap_or(frame)
@@ -673,6 +678,7 @@ fn spawn_office_encoder(
                     *b = name;
                 }
             }
+            input_step!("encode_end", job.frame_id);
             let convert = encoder.convert_micros();
             if done_tx
                 .send(EncodeDone {
@@ -1293,6 +1299,7 @@ impl Accepted {
                         failed = true;
                         break "编码线程结束".to_owned();
                     };
+                    input_step!("encoded_rx", done.job.frame_id);
                     send_work.resyncs+=u32::from(done.office_resync);
                     last_encode_us = done.took;
                     window = (window.0.saturating_add(done.took), window.1.saturating_add(done.convert), window.2 + 1);
@@ -1324,6 +1331,7 @@ impl Accepted {
                             break e.to_string();
                         }
                     };
+                    input_step!("packed", frame_id);
                     if frame_log.enabled() {
                         let bytes = out.iter().map(|o| o.body.len()).sum::<usize>();
                         frame_log.compressed(frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
@@ -1605,6 +1613,7 @@ impl Accepted {
                     change_wait.dispatched(dispatched, job.frame_id);
                     motion_change = false;
                     encoding_changed = std::mem::take(&mut pending_change);
+                    input_step!("dispatched", job.frame_id);
                     if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();

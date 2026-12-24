@@ -66,6 +66,10 @@ impl ScreenSource for Capture {
         };
         if self.sampled != Some(value) {
             self.frame = Frame::rgb(screen(value, detail));
+            #[cfg(feature = "input-trace")]
+            if detail {
+                path::record(Instant::now(), format!("read,{value},0"));
+            }
             self.sampled = Some(value);
         }
         Some(self.frame.clone())
@@ -98,6 +102,10 @@ struct Output(Arc<Mutex<Vec<(u8, Instant)>>>, Option<Arc<Mutex<Desk>>>);
 
 impl ScreenSink for Output {
     fn present(&mut self, picture: &Picture) {
+        self.deliver(0, true, picture);
+    }
+
+    fn deliver(&mut self, frame_id: u32, _ready: bool, picture: &Picture) {
         let at = Instant::now();
         // 原生表面在一次测试取样中最多读回一次。
         let readback = if let Picture::Gpu(image) = picture {
@@ -130,7 +138,7 @@ impl ScreenSink for Output {
                     .unwrap()
                     .trace
                     .shown
-                    .push((value, at, picture.clone()));
+                    .push((value, at, picture.clone(), frame_id));
             }
         }
     }
@@ -151,6 +159,11 @@ impl log::Log for Stats {
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        #[cfg(feature = "input-trace")]
+        if record.target() == "peerdesk::input_trace" {
+            path::record(Instant::now(), record.args().to_string());
+            return;
+        }
         if self.enabled(record.metadata()) {
             let text = record.args().to_string();
             if text.contains("input_polls=") {
@@ -196,6 +209,8 @@ async fn run_office(animation: Option<u32>, notify: Option<bool>) {
     let ctrl = Node::bind(any, &ctrl_id, &policy).unwrap();
     let pin = host_id.fingerprint();
     let addr = host.local_addr().unwrap();
+    #[cfg(feature = "input-trace")]
+    let guard = notify.map(|_| path::Watch::start());
     let target = if notify.is_some() {
         let _ = log::set_logger(&Stats);
         log::set_max_level(log::LevelFilter::Info);
@@ -301,6 +316,10 @@ async fn run_office(animation: Option<u32>, notify: Option<bool>) {
             report.bad_frames,
             report.video_bytes
         );
+        #[cfg(feature = "input-trace")]
+        if let Some(watch) = guard {
+            watch.finish(sent[0]);
+        }
         desk.lock().unwrap().trace.report(&sent);
         assert_eq!(report.bad_frames, 0);
         assert_eq!(report.frames_expired, 0);

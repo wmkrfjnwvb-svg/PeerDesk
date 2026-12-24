@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# 单会话回环诊断。按同一进程的单调时钟记录帧号、视频序号和执行阶段。
+input-trace = []
 # 会话调度试验。控制组合必须在会话开始时选定。
 h264-plan-clock = ["peerdesk-core/h264-plan-clock"]
 h264-plan-reserve = ["peerdesk-core/h264-plan-reserve"]
@@ -57,8 +59,8 @@ trash = { version = "5", optional = true }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# 在 Linux CI 上也验证 Android 的文件锁。
-rustix = { version = "1", features = ["fs"] }
+# Linux CI 验证 Android 文件锁，回环测量另取编解码线程的 CPU 时间。
+rustix = { version = "1", features = ["fs", "time"] }
 
 [dev-dependencies]
 # 测试里暂停时钟（tokio::test(start_paused)），睡眠立即推进，计时类测试不受机器快慢影响

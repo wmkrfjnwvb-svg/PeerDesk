@@ -36,6 +36,13 @@ pub async fn relay(host: SocketAddr, viewer: SocketAddr) -> SocketAddr {
                 tokio::time::sleep_until(due).await;
             }
             sender.send_to(&data, to).await.unwrap();
+            #[cfg(feature = "input-trace")]
+            if to == viewer {
+                let elapsed = due.elapsed().as_micros();
+                if elapsed >= 2_000 {
+                    record(Instant::now(), format!("relay,0,{elapsed}"));
+                }
+            }
         }
     });
     addr
@@ -46,7 +53,7 @@ pub struct Trace {
     injected: Vec<(u8, Instant)>,
     ready: Vec<(u8, Instant)>,
     pub picked: Vec<(u8, Instant)>,
-    pub shown: Vec<(u8, Instant, Picture)>,
+    pub shown: Vec<(u8, Instant, Picture, u32)>,
 }
 
 pub fn draw(desk: Arc<Mutex<super::Desk>>, id: u8, notify: bool) {
@@ -103,11 +110,13 @@ impl Trace {
         for (n, &at) in sent.iter().enumerate() {
             let id = u8::try_from(n + 1).unwrap();
             let time = |v: &[(u8, Instant)]| v.iter().find(|p| p.0 == id).map(|p| p.1);
-            let Some((_, shown, picture)) = self.shown.iter().find(|p| p.0 == id) else {
+            let Some((_, shown, picture, _frame_id)) = self.shown.iter().find(|p| p.0 == id) else {
                 eprintln!("missing={id}");
                 missing += 1;
                 continue;
             };
+            #[cfg(feature = "input-trace")]
+            eprintln!("mapping={id},{_frame_id}");
             let injected = time(&self.injected).unwrap();
             let ready = time(&self.ready).unwrap();
             let picked = time(&self.picked).unwrap();
@@ -124,5 +133,88 @@ impl Trace {
             );
         }
         assert_eq!(missing, 0);
+    }
+}
+
+// 仅在单个回环测试中启用。画面、QUIC 处理和独立线程共用 Instant，结束后才写日志。
+#[cfg(feature = "input-trace")]
+pub use timeline::{record, Watch};
+
+#[cfg(feature = "input-trace")]
+mod timeline {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static POINTS: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
+
+    pub fn record(at: Instant, text: String) {
+        #[cfg(target_os = "linux")]
+        let cpu = {
+            use rustix::time::{clock_gettime, ClockId};
+            let ts = clock_gettime(ClockId::ThreadCPUTime);
+            (ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000).to_string()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let cpu = "";
+        POINTS.lock().unwrap().push((at, format!("{text},{cpu}")));
+    }
+
+    // 虚拟机拿不到物理 CPU 的累计时钟滴答。仅作同窗证据，不能折算为单个线程的暂停时间。
+    fn steal(file: &mut Option<std::fs::File>) -> Option<u64> {
+        use std::io::{Read, Seek};
+        let file = file.as_mut()?;
+        let mut buf = [0; 256];
+        file.rewind().ok()?;
+        let n = file.read(&mut buf).ok()?;
+        std::str::from_utf8(&buf[..n])
+            .ok()?
+            .lines()
+            .next()?
+            .split_whitespace()
+            .nth(8)?
+            .parse()
+            .ok()
+    }
+
+    pub struct Watch(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>);
+
+    impl Watch {
+        pub fn start() -> Self {
+            POINTS.lock().unwrap().clear();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let mut file = std::fs::File::open("/proc/stat").ok();
+                let mut prev = steal(&mut file);
+                let mut last = Instant::now();
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_millis(2))
+                {
+                    let ticks = steal(&mut file);
+                    let now = Instant::now();
+                    let gap = now.duration_since(last).as_micros();
+                    if gap >= 5_000 {
+                        let lost = ticks
+                            .zip(prev)
+                            .map_or_else(String::new, |(t, p)| t.saturating_sub(p).to_string());
+                        record(now, format!("watch,{lost},{gap}"));
+                    }
+                    prev = ticks;
+                    last = now;
+                }
+            });
+            Self(tx, handle)
+        }
+
+        pub fn finish(self, first: Instant) {
+            drop(self.0);
+            self.1.join().unwrap();
+            let mut points = std::mem::take(&mut *POINTS.lock().unwrap());
+            points.sort_by_key(|p| p.0);
+            for (at, point) in points {
+                if at >= first {
+                    eprintln!("point={},{point}", at.duration_since(first).as_micros());
+                }
+            }
+        }
     }
 }
