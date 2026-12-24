@@ -12,6 +12,8 @@
 //!   （[`Frame::Gpu`]），CPU 不碰像素；内容比较不了，系统交来新画面就算变了（它只在画面变了时交）。
 
 mod response;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod sck;
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -72,9 +74,9 @@ pub(crate) struct Presentation {
     acquired: Instant,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl Presentation {
-    /// QPC 只计算时长，不把其绝对值当作 Instant。两次单调钟读数夹住取 QPC 的时刻。
+    /// QPC 或 Mach 只计算时长，不把其绝对值当作 Instant。两次单调钟读数夹住采样的时刻。
     /// 调度抢占使区间过宽时不记录。用较早端估计，避免将输入前的旧桌面算作响应。
     pub(crate) fn sample(acquired: Instant, sampled: Instant, age: Duration) -> Option<Self> {
         if sampled.checked_duration_since(acquired)? > Duration::from_micros(100) {

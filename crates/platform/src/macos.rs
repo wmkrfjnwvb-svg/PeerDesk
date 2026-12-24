@@ -61,7 +61,7 @@ use peerdesk_core::screen::Screen;
 use peerdesk_net::host::InputSink;
 
 use crate::callback_inbox::Inbox;
-use crate::capture::{Grabber, Pacing, SysCounts, Wake};
+use crate::capture::{sck, Grabber, Pacing, Presentation, SysCounts, Wake};
 use crate::keymap::{mac_event_flags, mac_key_flags, to_mac};
 use crate::pointer::{round_to_i32, to_points, ClickTracker, WheelAccumulator};
 use crate::{sort_displays, CaptureOptions, DisplayInfo, PermissionStatus};
@@ -332,7 +332,7 @@ fn error_code(e: &NSError) -> String {
 }
 
 /// 已经 retain 过的样本，交给采集线程（CMSampleBuffer 的引用计数是线程安全的）。
-struct Sample(CFRetained<CMSampleBuffer>, Instant);
+struct Sample(CFRetained<CMSampleBuffer>, Instant, Option<Presentation>);
 
 // SAFETY: CMSampleBuffer 是不可变的 CoreFoundation 对象，引用计数线程安全；系统交出来之后不再修改它。
 unsafe impl Send for Sample {}
@@ -442,7 +442,7 @@ fn wait_completion(
 }
 
 /// 画面样本的状态：只有 `Complete` 的样本带着新画面，`Idle` 表示画面没有变化。
-fn frame_status(sample: &CMSampleBuffer) -> Option<isize> {
+fn frame_info(sample: &CMSampleBuffer) -> Option<Retained<NSDictionary<NSString, NSNumber>>> {
     // SAFETY: 读取样本的附加信息，不创建新的。
     let array = unsafe { sample.sample_attachments_array(false) }?;
     // SAFETY: CFArray 与 NSArray、CFDictionary 与 NSDictionary 是“免费桥接”的同一种对象，
@@ -452,10 +452,34 @@ fn frame_status(sample: &CMSampleBuffer) -> Option<isize> {
     if array.count() == 0 {
         return None;
     }
-    let info = array.objectAtIndex(0);
+    Some(array.objectAtIndex(0))
+}
+
+fn complete(info: &NSDictionary<NSString, NSNumber>) -> bool {
     // SAFETY: 系统定义的常量字符串。
     let key: &NSString = unsafe { objc2_screen_capture_kit::SCStreamFrameInfoStatus };
-    info.objectForKey(key).map(|n| n.integerValue())
+    info.objectForKey(key)
+        .is_some_and(|n| n.integerValue() == SCFrameStatus::Complete.0)
+}
+
+// SCStreamFrameInfoDisplayTime 是 WindowServer 显示该帧的 Mach 绝对时钟值。
+// 仅诊断。获取失败或采样时被抢占时，照常交付画面。
+#[allow(deprecated)]
+fn presentation(info: &NSDictionary<NSString, NSNumber>) -> Option<Presentation> {
+    static TIMEBASE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    let (numer, denom) = (*TIMEBASE.get_or_init(|| {
+        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+        // SAFETY: tb 是可写的本地结构体。
+        (unsafe { libc::mach_timebase_info(&mut tb) } == 0).then_some((tb.numer, tb.denom))
+    }))?;
+    // SAFETY: ScreenCaptureKit 的常量键，值为 NSNumber。
+    let key = unsafe { objc2_screen_capture_kit::SCStreamFrameInfoDisplayTime };
+    let ticks = info.objectForKey(key)?.unsignedLongLongValue();
+    let acquired = Instant::now();
+    // SAFETY: 只读当前机器的单调时钟，无参数。
+    let now = unsafe { libc::mach_absolute_time() };
+    let sampled = Instant::now();
+    Presentation::sample(acquired, sampled, sck::age(ticks, now, numer, denom)?)
 }
 
 struct SckGrabber {
@@ -465,16 +489,17 @@ struct SckGrabber {
     _queue: DispatchRetained<DispatchQueue>,
     inbox: Arc<Inbox<Sample>>,
     pending: Option<Sample>,
+    presentation: Option<Presentation>,
     counts: SysCounts,
     /// 显示器的像素尺寸。
     native: (u16, u16),
     /// 现在让系统输出的尺寸。
     size: (u16, u16),
-    fps: i32,
+    interval: (i64, i32),
 }
 
 /// 采集配置：按 `size`（偶数）输出 420v，BT.601 矩阵、sRGB 色彩空间，不画光标。
-fn stream_config(size: (u16, u16), fps: i32) -> Retained<SCStreamConfiguration> {
+fn stream_config(size: (u16, u16), interval: (i64, i32)) -> Retained<SCStreamConfiguration> {
     // SAFETY: 新建并填写一个采集配置，所有参数都在系统允许的范围内；键是系统常量。
     unsafe {
         let c = SCStreamConfiguration::new();
@@ -488,7 +513,7 @@ fn stream_config(size: (u16, u16), fps: i32) -> Retained<SCStreamConfiguration> 
         c.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_601_4);
         c.setColorSpaceName(kCGColorSpaceSRGB);
         c.setShowsCursor(false);
-        c.setMinimumFrameInterval(CMTime::new(1, fps));
+        c.setMinimumFrameInterval(CMTime::new(interval.0, interval.1));
         c.setQueueDepth(QUEUE_DEPTH);
         c
     }
@@ -506,19 +531,30 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     let target = shareable_display(d.id)?;
     let fps = i32::try_from(opts.max_fps.max(1)).unwrap_or(60);
     let native = native_even(&d);
-    let config = stream_config(native, fps);
+    let mode = CGDisplayCopyDisplayMode(d.id);
+    let hz = CGDisplayMode::refresh_rate(mode.as_deref());
+    let legacy = std::env::var_os("PEERDESK_SCK_EXACT_INTERVAL").is_some();
+    let interval = sck::interval(fps, hz, legacy);
+    log::info!(
+        "sck_refresh_hz={hz:.3} sck_fps={fps} sck_interval={}/{}",
+        interval.0,
+        interval.1
+    );
+    let config = stream_config(native, interval);
     let inbox = Arc::new(Inbox::new());
     let (rx, stop) = (Arc::clone(&inbox), Arc::clone(&inbox));
     let output = StreamOutput::new(Handlers {
         on_sample: Box::new(move |sample, kind| {
-            if kind != SCStreamOutputType::Screen
-                || frame_status(sample) != Some(SCFrameStatus::Complete.0)
-            {
+            if kind != SCStreamOutputType::Screen {
                 return;
             }
+            let Some(info) = frame_info(sample).filter(|info| complete(info)) else {
+                return;
+            };
+            let timing = presentation(&info);
             // SAFETY: `sample` 在回调期间有效，retain 一份留到采集线程处理完。
             let retained = unsafe { CFRetained::retain(NonNull::from(sample)) };
-            rx.post(Sample(retained, Instant::now()));
+            rx.post(Sample(retained, Instant::now(), timing));
         }),
         on_stop: Box::new(move |why| stop.stop(why)),
     });
@@ -555,10 +591,11 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         _queue: queue,
         inbox,
         pending: None,
+        presentation: None,
         counts: SysCounts::default(),
         native,
         size: native,
-        fps,
+        interval,
     }))
 }
 
@@ -572,6 +609,10 @@ impl Drop for SckGrabber {
 }
 
 impl Grabber for SckGrabber {
+    fn take_presentation(&mut self) -> Option<Presentation> {
+        self.presentation.take()
+    }
+
     fn take_counts(&mut self) -> Option<SysCounts> {
         let counts = std::mem::take(&mut self.counts);
         (counts != SysCounts::default()).then_some(counts)
@@ -602,6 +643,7 @@ impl Grabber for SckGrabber {
             .pending
             .take()
             .ok_or_else(|| E::Os("没有可读的画面".into()))?;
+        self.presentation = sample.2;
         self.counts.callback(sample.1.elapsed());
         // SAFETY: `sample` 是有效的画面样本。
         let image =
@@ -631,7 +673,7 @@ impl Grabber for SckGrabber {
         if size == self.size {
             return Ok(());
         }
-        let config = stream_config(size, self.fps);
+        let config = stream_config(size, self.interval);
         let stream = &self.stream;
         // SAFETY: 完成回调是有效的 block，配置在调用期间有效。
         wait_completion(|done| unsafe {

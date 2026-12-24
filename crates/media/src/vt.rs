@@ -2,7 +2,7 @@
 //!
 //! - 编码：`VTCompressionSession`，要求硬件编码器（没有就失败，交回 OpenH264）；Baseline、实时、
 //!   不重排帧、按预算调平均码率；需要时强制关键帧。输出是 AVCC，转成 Annex B，关键帧前补 SPS、PPS
-//!   （接收端是 OpenH264 时也解得了）。每帧编完立即 `CompleteFrames`，输出回调在返回前执行，按帧同步。
+//!   （接收端是 OpenH264 时也解得了）。编码结果由回调异步交付，正常路径不强制逐帧排空。
 //! - 解码：`VTDecompressionSession`，同步解码。默认取原样的 NV12（IOSurface 缓冲），
 //!   桌面 GL 可直接取样 IOSurface。设 PEERDESK_VT_IOSURFACE=0 可回退到拷两个平面后上传。
 //!   `PEERDESK_VT_NV12_POOL=1` 试验复用已释放的内存画面，尚待实机对照读锁、拷贝与缺页。
@@ -23,6 +23,7 @@ use peerdesk_core::frame::Nv12;
 use crate::annexb;
 use crate::nv12_pool::Nv12Pool;
 use std::sync::atomic::AtomicBool;
+mod avcc;
 pub(crate) mod surface;
 use surface::Surface;
 
@@ -336,8 +337,59 @@ type Encoded = Result<(Vec<u8>, bool), String>;
 #[derive(Default)]
 struct EncodeSlot {
     /// 按输出顺序排队（编码器可能攒几帧才一起交出）。
-    result: Mutex<std::collections::VecDeque<Encoded>>,
+    result: Mutex<EncodeQueue>,
     ready: std::sync::Condvar,
+}
+
+/// 与结果共用一把锁。回调不格式化日志，计时不参与出队决策。
+#[derive(Default)]
+struct EncodeQueue {
+    frames: std::collections::VecDeque<(Encoded, std::time::Instant)>,
+    package: Span,
+    queued: Span,
+    polled: u64,
+}
+
+impl EncodeQueue {
+    fn pop(&mut self) -> Option<Encoded> {
+        let (frame, at) = self.frames.pop_front()?;
+        self.queued.add(micros(at.elapsed()));
+        Some(frame)
+    }
+}
+
+#[derive(Default)]
+struct EncodeStats {
+    submit: Span,
+    wait: Span,
+    empty: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl EncodeStats {
+    fn collected(
+        &mut self,
+        queue: &mut EncodeQueue,
+        elapsed: std::time::Duration,
+        empty: bool,
+    ) -> Option<(Self, Span, Span, u64)> {
+        self.wait.add(micros(elapsed));
+        self.empty += u64::from(empty);
+        if self
+            .since
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            < STATS_EVERY
+        {
+            return None;
+        }
+        Some((
+            std::mem::take(self),
+            std::mem::take(&mut queue.package),
+            std::mem::take(&mut queue.queued),
+            std::mem::take(&mut queue.polled),
+        ))
+    }
 }
 
 /// 帧间隔的下限（微秒，1/120 秒）：间隔再短也按这么长分码率（Chrome 远程桌面 `kMinFrameDuration`）。
@@ -350,6 +402,7 @@ const MAX_FRAME_US: i64 = 1_000_000 / 15;
 pub struct VtEncoder {
     session: CFTypeRef,
     slot: Box<EncodeSlot>,
+    stats: EncodeStats,
     width: u32,
     height: u32,
     fps: i32,
@@ -559,6 +612,7 @@ unsafe extern "C" fn on_encoded(
 ) {
     // SAFETY: refcon 是编码器里 Box<EncodeSlot> 的地址，编码器活着时一直有效。
     let slot = unsafe { &*refcon.cast::<EncodeSlot>() };
+    let started = std::time::Instant::now();
     let result = if status != 0 {
         Err(format!("编码失败（OSStatus {status}）"))
     } else if sample.is_null() {
@@ -569,7 +623,8 @@ unsafe extern "C" fn on_encoded(
         unsafe { read_sample(sample) }
     };
     if let Ok(mut s) = slot.result.lock() {
-        s.push_back(result);
+        s.package.add(micros(started.elapsed()));
+        s.frames.push_back((result, std::time::Instant::now()));
     }
     slot.ready.notify_all();
 }
@@ -583,11 +638,6 @@ unsafe fn read_sample(sample: CFTypeRef) -> Result<(Vec<u8>, bool), String> {
             return Err("编码输出没有数据".into());
         }
         let len = CMBlockBufferGetDataLength(block);
-        let mut avcc = vec![0u8; len];
-        check(
-            CMBlockBufferCopyDataBytes(block, 0, len, avcc.as_mut_ptr().cast()),
-            "读取编码输出",
-        )?;
         // 附件里没有 NotSync 就是关键帧
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, 0);
         let key = attachments.is_null()
@@ -596,7 +646,7 @@ unsafe fn read_sample(sample: CFTypeRef) -> Result<(Vec<u8>, bool), String> {
                 CFArrayGetValueAtIndex(attachments, 0),
                 kCMSampleAttachmentKey_NotSync,
             ) == 0;
-        let mut params: Vec<Vec<u8>> = Vec::new();
+        let mut data = Vec::with_capacity(len.saturating_add(if key { 64 } else { 0 }));
         if key {
             let desc = CMSampleBufferGetFormatDescription(sample);
             for index in 0..2 {
@@ -606,14 +656,20 @@ unsafe fn read_sample(sample: CFTypeRef) -> Result<(Vec<u8>, bool), String> {
                     desc, index, &mut ptr, &mut size, &mut count, &mut nal,
                 );
                 if status == 0 && !ptr.is_null() {
-                    params.push(std::slice::from_raw_parts(ptr, size).to_vec());
+                    data.extend_from_slice(&[0, 0, 0, 1]);
+                    data.extend_from_slice(std::slice::from_raw_parts(ptr, size));
                 }
             }
         }
-        let refs: Vec<&[u8]> = params.iter().map(Vec::as_slice).collect();
-        let data = annexb::from_avcc(&avcc, &refs).ok_or_else(|| "编码输出格式不对".to_owned())?;
-        // 是不是关键帧以码流为准（有 IDR 片），附件只用来决定要不要带上 SPS/PPS
-        let idr = annexb::has_idr(&data);
+        let start = data.len();
+        data.resize(start.checked_add(len).ok_or("编码输出过大")?, 0);
+        let payload = data.get_mut(start..).ok_or("编码输出过大")?;
+        check(
+            CMBlockBufferCopyDataBytes(block, 0, len, payload.as_mut_ptr().cast()),
+            "读取编码输出",
+        )?;
+        // 附件只决定是否带上参数集，关键帧仍由 NAL 类型决定。
+        let idr = avcc::rewrite(payload).ok_or("编码输出格式不对")?;
         Ok((data, idr))
     }
 }
@@ -687,6 +743,7 @@ impl VtEncoder {
         let mut enc = Self {
             session,
             slot,
+            stats: EncodeStats::default(),
             width,
             height,
             fps: i32::try_from(fps.max(1)).unwrap_or(30),
@@ -991,6 +1048,7 @@ impl VtEncoder {
             let pts = CMTimeMake(self.pts_us, 1_000_000);
             let duration = CMTimeMake(step_us, 1_000_000);
             let mut info = 0u32;
+            let submit = std::time::Instant::now();
             check(
                 VTCompressionSessionEncodeFrame(
                     self.session,
@@ -1003,6 +1061,7 @@ impl VtEncoder {
                 ),
                 "编码",
             )?;
+            self.stats.submit.add(micros(submit.elapsed()));
         }
         Ok(())
     }
@@ -1012,7 +1071,7 @@ impl VtEncoder {
         self.slot
             .result
             .lock()
-            .map(|mut q| q.drain(..).collect())
+            .map(|mut q| q.frames.drain(..).map(|(frame, _)| frame).collect())
             .unwrap_or_default()
     }
 
@@ -1038,7 +1097,11 @@ impl VtEncoder {
             .result
             .lock()
             .ok()
-            .and_then(|mut q| q.pop_front())
+            .and_then(|mut q| {
+                let frame = q.pop()?;
+                q.polled += 1;
+                Some(frame)
+            })
             .transpose()
     }
 
@@ -1074,13 +1137,30 @@ impl VtEncoder {
             // 只给 hw-check 对照旧做法用
             self.complete()?;
         }
+        let start = std::time::Instant::now();
+        let mut report = None;
         let got = self.slot.result.lock().ok().and_then(|guard| {
-            self.slot
+            let (mut q, _) = self
+                .slot
                 .ready
-                .wait_timeout_while(guard, OUTPUT_WAIT, |q| q.is_empty())
-                .ok()
-                .and_then(|(mut q, _)| q.pop_front())
+                .wait_timeout_while(guard, OUTPUT_WAIT, |q| q.frames.is_empty())
+                .ok()?;
+            let output = q.pop();
+            report = self
+                .stats
+                .collected(&mut q, start.elapsed(), output.is_none());
+            output
         });
+        // 回调可能在 EncodeFrame 返回前就已执行，耗时不能与等待直接相加。
+        if let Some((stats, package, queued, polled)) = report {
+            log::info!(
+                "VideoToolbox 编码分段（次数/平均/最长 us）vt_submit={}/{}/{} vt_wait={}/{}/{} vt_package={}/{}/{} vt_queue={}/{}/{} vt_empty={} vt_poll={}",
+                stats.submit.n, stats.submit.avg(), stats.submit.max,
+                stats.wait.n, stats.wait.avg(), stats.wait.max,
+                package.n, package.avg(), package.max,
+                queued.n, queued.avg(), queued.max, stats.empty, polled,
+            );
+        }
         // `None`：还没编好；`Some(空)`：编码器丢了这一帧
         got.transpose()
     }

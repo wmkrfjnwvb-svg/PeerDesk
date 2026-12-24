@@ -241,6 +241,9 @@ pub mod gl;
 mod mf;
 #[cfg(target_os = "macos")]
 mod vt;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "vt/avcc.rs"]
+mod vt_avcc;
 
 #[cfg(target_os = "macos")]
 impl HardwareEncoder for vt::VtEncoder {

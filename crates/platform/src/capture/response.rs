@@ -23,7 +23,7 @@ pub(super) struct Response {
     // on_interaction 只有共享引用。这把锁不跨采集线程，不与画面槽位争用。
     input: Mutex<Option<Instant>>,
     window: Window<4>,
-    dxgi: Window<5>,
+    system: Window<5>,
 }
 
 #[derive(Debug)]
@@ -91,7 +91,7 @@ impl Response {
         if let Some(p) = read.presentation.filter(|p| p.acquired <= read.ready) {
             let composed = us(p.composed);
             let acquired = us(p.acquired);
-            self.dxgi.add(
+            self.system.add(
                 [
                     composed,
                     acquired - composed,
@@ -116,11 +116,20 @@ impl Response {
             w.n
         );
         // 仅统计拿到可靠系统时间戳的样本。次数字段单列，不从两组总量做差。
-        let dxgi = std::mem::take(&mut self.dxgi);
-        if dxgi.n != 0 {
-            let [a, b, c, d, e] = dxgi.sums;
-            let [f, g, h, i, j] = dxgi.slowest;
-            let _ = write!(line, "；DXGI响应分段 次数/等合成/合成到获取/暂存/处理发布/会话取走 合计us={}/{a}/{b}/{c}/{d}/{e} 最慢同次us={f}/{g}/{h}/{i}/{j}", dxgi.n);
+        let stages = std::mem::take(&mut self.system);
+        if stages.n != 0 {
+            let [a, b, c, d, e] = stages.sums;
+            let [f, g, h, i, j] = stages.slowest;
+            let labels = if cfg!(target_os = "macos") {
+                "SCK响应分段 次数/等合成/合成到回调/回调到就绪/处理发布/会话取走"
+            } else {
+                "DXGI响应分段 次数/等合成/合成到获取/暂存/处理发布/会话取走"
+            };
+            let _ = write!(
+                line,
+                "；{labels} 合计us={}/{a}/{b}/{c}/{d}/{e} 最慢同次us={f}/{g}/{h}/{i}/{j}",
+                stages.n
+            );
         }
         line
     }
