@@ -2,6 +2,56 @@
 
 ## 当前分支交接 · 2026-12-25　统一网络调度 P0
 
+### 下一位 Codex 从这里接手 · 2026-12-25 23:22 北京时间
+
+分支 `perf/unified-network-planner`，最近代码提交 `608476e`。用户要求本次先提交交接，由后续 Codex 接着优化。只推本分支和记录，不打包，不改 `1baa257`、`v1-codex`、`440522b`。先查现有日志和进程，避免重复启动。当前没有完整验收通过的版本。
+
+- **硬目标**。RTT 35–45 ms 时逐轮操作到可读首图 P95 ≤60 ms。每条已显示链路亮度 PSNR P10 ≥43 dB，不能用降质、少交付或增加卡顿换延迟。逐场保留原有更严格门槛。先定位第一处分歧，单场改善且不退步再扩大，最终修正版全链路重跑。桌面源变 P95、采集 P95、真实操作 P95 分开报。
+- **基线**。T20 配对基线和原始数据在 `docs/research/network-planner-p0/evidence/t20-paired.csv.gz`、`/workspace/p8/full`。T22 已拒绝。T25 是 `0ce5579` 的续轮探测修正，A3 为 4,033 次冻结，194 条已显示链路的 P10 仍低于 43 dB，W18 为 43.093155 dB。先前 B 组 216 次真实计时合并 P95 62.513 ms。高传播链路仍保留全量记录。
+- **已推代码**。[上行排队与恢复证据](research/network-planner-p0/operation-uplink.md)。空反馈把约 600 ms 积压显示成零。延后重复补发导致 DSL 第 178 帧晚 265.774 ms，冻结 28 → 29，已撤销。T26 试验开关 `PEERDESK_BURST_TAIL=1`，默认关。仿真追加 `burst-tail`。拥挤 Wi-Fi 第 502 帧提前 10.383 ms，冻结 10 → 9，19 条相似链路不变，未证实 A3 汇总下降。核心测试 917 通过、1 忽略，严格 Clippy 通过。
+- **远端核对**。[608476e 的 CI](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/51802838692) 三平台 live 通过。Windows `peer_stage_actual_h264_idle_completion` 11/11 交付、0 过期，前帧显示 416243 µs，末帧发送 420156 µs，末帧真实解码排队未满足 ≥1 ms 断言。不要给产品加等待或降低测试门槛。Linux 行覆盖率 97.87% 低于 99%。继续查 Mac 与 e2e 日志。
+
+#### 续跑顺序
+
+23:22 北京时间快照，T25 桌面进度 1,401 / 5,527，RFC 5.5、5.7、5.6 正文一致，5.4 运行中。T26 A3 已落盘 417 / 430 个 manifest。T30 编译为会话 45049，预定单场结果见 `$X/d30`。请优先核对实际完成进度。
+
+在原 Cloud 工作区 `/workspace/PeerDesk` 执行。以下会话号仅供当前实例，换机器需按仓库脚本重建仿真输入、编译及回放。外部工作目录 `/workspace/p9` 不在 Git 内。
+
+```bash
+git status -sb
+git log -2 --oneline
+source ../p5/env
+export X=/workspace/p9 D=/workspace/p8 E=/workspace/p5 r=docs/research/network-planner-p0
+tail -n 3 "$X"/{full,rfc,tail2-short,tail2-all}.log
+find "$X/tail2/population" -name manifest.json | wc -l
+ps -eo pid,stat,etimes,comm | grep -E 'sim$|tail2|guard-rfc|rustc'
+```
+
+1. T25 桌面全量会话 29904，`$X/full.log` 及 `$X/full`，对照 `$D/full`。旧二进制与本次重编 SHA-256 相同，见 `$X/binary.log`。异步换窗 `user/cd192d2ff9fc7564` 第 2 帧 736.652 → 774.508 ms，保留真实墙钟回退。结束后先读 `all-paired.csv`，再运行 `bash "$X/recheck"`、`bash "$X/report"` 复算。脚本按有回退时退出码 2 写成，若实际为 0 要复核后调整脚本，不能删结果。
+2. T25 多流会话 35417，`$X/rfc.log` 和 `$X/parts`。网络类型已比对。9 组 16 个场景全部结束后逐个核对 diff，再运行 `python3 -B "$X/export_rfc.py"`，若有差异单独分析。
+3. T26 的 A3 会话 99208，`$X/tail2-all.log` 只在全部完毕后输出。以 `$X/tail2/pairs-430.csv` 核对 430 条，基线 `$D/guard-ocean/population` 名字虽有 ocean，实际为完整 A3。若任务中断可用 `bash "$X/expand" tail2` 校验 manifest 后续跑。只有无回退且有改善，才在无其他编译和计时测量时执行 `bash "$X/t26/start"`，先隔离异步用例，再复用本次同一二进制已完成的 430 份结果跑余下链路。另跑 `bash "$X/t26/build-rfc"`。这两项全量尚未启动。T26 的归档脚本在 `$X/t26`，对 T20 和 T25 分别核对。不要拿 T25 的全量替代 T26。
+4. 在交接节点记录并推送当前分支，勿覆盖其他版本。以上构建使用 `$features`，桌面策略为 `scroll,anticipate,next,small-tail,bridge,spacing,defer-probe`，T26 另加 `burst-tail`。优先读 `replay_suite.py`、`gate60.py` 和前述记录。
+
+#### 未验收的采集与线程试验
+
+[试验快照与逐输入 CSV](research/network-planner-p0/evidence/t30-handoff/)保存相对 `608476e` 的四份**累计**补丁，任选一份，不要叠加。已核对每份可独立应用。原始日志在 `$X/{diag,paired,d28,d29,d30}`，二进制在 `$E/t*-trace`。Linux 软件回环为真实计时的合成操作，双方明确协商 B，双向各至少 20 ms，每场 72 次，通过真实解码像素确认，未验证真实 Win 控 Mac。下列单场都不能作稳定达标结论。
+
+- T27 尝试在平台读图前收回独占的 RGB 旧画面，另用 `PEERDESK_TEST_RECYCLE=1` 让合成源复用，原测试默认仍分配。26 项采集测试、像素一致性与严格检查通过。首对 diag 的 a1 在 51、52 两笔发出只隔 21 µs，重绘和显示乱序，间隔 320.226 ms，保留失败。另一次 paired 的读图大批缺页 6 → 0，操作 P95 却 60.789 → 65.601 ms。拒绝直接推广。
+- T28 只改写有差异的底色块、复用已完全释放的无损解码画布。d28 同一程序对照合成源复用开关。读图 P95 5.857 → 2.689 ms，操作 P95 62.603 → 61.863 ms。新增一次 209.246 ms 画面间隔。第 13 笔对应帧 17，操作 90.692 ms，读图 0.101、解码排队 45.109、实际解码 0.038 ms。仍拒绝。
+- T29 `PEERDESK_INLINE_TILE=1` 仅限已有匹配底图、无积压的独立小幅无损图。d29 两边均复用。解码排队 P95 1.182 → 0.038 ms，但编码排队 0.333 → 2.200 ms，操作 P95 61.719 → 61.869 ms，超过 60 ms 的有 7 → 11 笔。最大间隔 184.817 → 186.394 ms。不能扩大。
+- T30 在 T29 上另试 `PEERDESK_INLINE_RGB=1`，仅在软件工作线程已成功交付同代号无损帧后尝试。重点复核编码授权生命周期、纹理回退、视频重新同步、解码在途顺序与非试验路径的开销。未完成完整测试、严格检查或合入。先用下述命令查看最新试验。仅在没有该工作树修改时应用补丁。
+
+```bash
+gzip -dc "$r/evidence/t30-handoff/t30.patch.gz" | git apply --check
+gzip -dc "$r/evidence/t30-handoff/t30.patch.gz" | git apply
+bash "$E/build" t30-next --features input-trace -j 2
+python3 -B "$X/alone.py" bash "$X/pixel30" next30 t30-next a1 c1
+```
+
+`alone.py` 仅暂停本轮仿真并在 finally 恢复，测量前不要并发编译。诊断脚本按程序名称中的 trace 决定是否导出 CSV，若用上述新名称需手动执行 `python3 -B "$r/input_stages.py" "$X/next30/pixels.csv" "$X"/next30/[ac]1.log`。原始 A/B 仍需不带追踪按 B A A B B A 逐轮验收，可参考 `/workspace/p8/legs`，不能调低画质、改输入时钟或扣掉线程等待。
+
+### 前次交接与历史基线
+
 [T25 修正版与 T26 上行诊断](research/network-planner-p0/operation-uplink.md)。以 `0ce5579` 为修正版重新跑全量。识别空反馈伪低排队，直接延后重传使 DSL 冻结 28 → 29，已拒绝。默认关闭的 `burst-tail` 单场冻结 10 → 9，19 条同类无变化。原图和发量不变。仅局部通过，A3 全部和 T25 全量待复核。RTT 35–45 ms 的逐轮输入 P95 ≤60 ms、P10 ≥43 dB 及无新增卡顿均须独立检查。
 
 [T22 全量完成及修正版复查](research/network-planner-p0/operation-probes.md#t22-全量验收未通过)。`acc989d` 跑完 5,527 条并独立复算，5,522 条相同、3 条改善、2 条回退。9 组多流正文相同。拒绝 T22。修正代码 `0ce5579` 重跑 A3 全集和 W18 通过无退步检查，W18 亮度 P10 43.093155 dB，冻结 0，未重跑修正版其余全量。Mac 末帧排队单测、Linux 覆盖率与 e2e 未过。默认保持关闭。RTT 约 42 ms 的无跟踪软件回环合并 P95 62.513 ms，未实现逐轮 60 ms。4,488 条仅传播往返已超 60 ms。下一步核对修正版完整仿真与异步换窗，结合新接收分段核对真实 Windows 控制 Mac。
