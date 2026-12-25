@@ -2,6 +2,8 @@
 
 ## 当前分支交接 · 2026-12-25　统一网络调度 P0
 
+[新一轮直连 RTT 与画面停顿](research/network-planner-p0/windows-mac-rtt.md)仅 Windows 为全量包 440522b，Mac 仍为 1baa257。换包前低流量 RTT 已在 75–99 ms。最后直连探测 76.6 ms，高流量时 Windows 采样最高 219.186 ms，130–133 帧未交付。未验证同版本回归，先分开复查低流量往返和大帧重传。
+
 [Windows 控制 Intel Mac 的实测](research/network-planner-p0/windows-mac.md)来自另一个分支 `perf/interactive-049576cd@1baa257`。四轮 569 次操作，RTT 35–45 ms 组开关关闭 P95 215.672 ms，开启 314.209 ms。第二轮开启时 D3D11 三张快照占满后永久回退，另有 39 帧连续未显示。直显临时占满的[独立补丁](research/network-planner-p0/evidence/1baa257-windows-direct.patch)已过交叉编译和 Linux 单测，未做实机验收。569 次均核对逐操作戳。开启时约 40 ms 组有 206/219 次首包到达前已超过 75 ms。继续查输入到发现变化、低帧率硬编就绪到取出、大帧和参考恢复。未更改该分支，未提交用户原始日志。
 
 第 10 轮从 `cfa3db6` 继续，先看[跨洋基线与逐事件证据](research/network-planner-p0/ocean.md)。A3 基线 4,035 次冻结，跨洋占 2,474 次。第 9 轮作对照，跨洋 23 场局部 270 → 268，A3 全组 4,035 → 4,033，未发现配对退步。[全平台测试包](mobile-tools.md)基于 `440522b`，两项被控端试验默认关闭。[全量复核](research/network-planner-p0/ocean.md#桌面全部链路复核完成未通过全量验收)完成 5,527 条，冻结 4,419 → 4,417，P0 动画仍为 0。16 个多流场景和网络抽样报告持平。异步解码换窗第 2 帧晚 43.423 ms，已保留首样，未通过全量验收。约 40 ms 实时回环也未稳定达标。
