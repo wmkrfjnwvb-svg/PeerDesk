@@ -126,6 +126,25 @@ fn config(id: &Identity, policy: &Policy, caps: Caps) -> SessionConfig {
         binding: vec![],
     }
 }
+// 只处理会话结束后已有的追踪，不在采集、投递、解码线程上增加日志。
+// 每端的时间以本端为准。frame_sent 的 detail 是发送计数，不能跨端当作帧号。
+fn frame_times(trace: &str, stage: &str) -> String {
+    trace
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let us = fields.next()?.strip_suffix("us")?;
+            let _trace = fields.next()?;
+            if fields.next()? != stage {
+                return None;
+            }
+            let id = fields.next()?.strip_prefix("detail=")?;
+            Some(format!("{id}/{us}"))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
     with_proof_support(mode, stage_enabled, true, true).await
 }
@@ -252,6 +271,16 @@ async fn with_proof_support(
         "前置：必须真的解码原生H264"
     );
     assert!(hr.frames_sent > 0);
+    #[allow(clippy::print_stderr)]
+    if mode == 0 || overload {
+        eprintln!(
+            "mode={mode} stage={stage_enabled} sent={} delivered={} expired={} repairs={} bytes={} calls={} pictures={}\nsent_us={}\ndelivered_us={}\nexpired_us={}",
+            hr.frames_sent, cr.frames_delivered, cr.frames_expired, hr.frames_repaired, hr.video_bytes,
+            calls.load(Ordering::SeqCst), pictures.load(Ordering::SeqCst),
+            frame_times(&hr.trace, "frame_sent"), frame_times(&cr.trace, "frame_delivered"),
+            frame_times(&cr.trace, "frame_expired"),
+        );
+    }
     if mode == 0 {
         assert!(shows.load(Ordering::SeqCst) > 0 && cr.screen.is_some());
         let last_at = (*last.lock().map_err(|_| "测试观测锁损坏")?).ok_or("没有原生解码完成")?;
@@ -260,7 +289,7 @@ async fn with_proof_support(
             .unwrap_or_default();
         assert!(
             idle >= Duration::from_millis(200),
-            "前置：实际原生工作之后必须有无新帧的静止区间"
+            "前置：实际原生工作之后必须有无新帧的静止区间，末次解码后空闲 {idle:?}"
         );
     }
     if overload {
@@ -272,9 +301,22 @@ async fn with_proof_support(
                 .find(|p| p.extension().is_some_and(|e| e == "pdsr"))
             {
                 let log = peerdesk_core::record::Recording::parse(&std::fs::read(&p)?)?;
-                for (_, frame) in log.view_frames() {
+                // 按录制顺序留存首个分歧，排序后的 P95 不能还原积压的开始。
+                let mut stages = Vec::new();
+                for (at, frame) in log.view_frames() {
                     assert!(frame.assembly_us.is_some() && frame.handoff_us.is_some());
-                    timing.push(frame.decode_queue_us.ok_or("缺解码排队时长")?);
+                    let queue = frame.decode_queue_us.ok_or("缺解码排队时长")?;
+                    timing.push(queue);
+                    stages.push(format!(
+                        "{}/{at}/{queue}/{}/{}",
+                        frame.frame_id,
+                        frame.decode_us,
+                        frame.handoff_us.ok_or("缺解码交接时长")?
+                    ));
+                }
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!("frame_at_queue_decode_handoff_us={}", stages.join(","));
                 }
                 std::fs::remove_file(p)?;
                 break;

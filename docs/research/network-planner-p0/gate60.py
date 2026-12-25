@@ -27,6 +27,18 @@ def load(path):
         raise ValueError("全量条目或世界数不符")
     if any(len({row[k] for row in rows}) != 1 for k in ["binary", "policy"]):
         raise ValueError("混入不同程序或策略")
+    for key, row in index.items():
+        measures = ("capture_p95_us", "shown_p10_db", "shown_p50_db")
+        if any(bool(row[k]) != bool(int(row["visible"])) for k in measures):
+            raise ValueError(f"{key} 可见帧与指标不符")
+        if any(row[k] and not math.isfinite(float(row[k])) for k in measures):
+            raise ValueError(f"{key} 无效指标")
+        delivered = int(row["delivered"])
+        if (int(row["changes"]) != delivered + int(row["pending"])
+                or bool(delivered) != bool(row["p95_us"])):
+            raise ValueError(f"{key} 变化数与计时不符")
+        if key == ("p0-W18", "W18") and row["w18_pass"] not in ("0", "1"):
+            raise ValueError("缺少 W18 验收结果")
     return index
 
 
@@ -40,6 +52,10 @@ def check(old, new):
                      ("before_phases", "phases_sha")]:
             if row[a] != ref[b]:
                 raise ValueError(f"{key} 的 {a} 与基线不配对")
+        same = ref["frames_sha"] == row["frames_sha"] and ref["phases_sha"] == row["phases_sha"]
+        if row["same_output"] != str(int(same)):
+            raise ValueError(f"{key} 输出一致性与摘要不符")
+
         def lower(k):
             return bool(ref[k]) and (not row[k] or float(row[k]) < float(ref[k]))
 
@@ -52,6 +68,7 @@ def check(old, new):
         # 首幅静态等待仅反映启动。没有后续变化时，不把空值记成 0 ms。
         yield dict(group=key[0], n=1, same=int(row["same_output"]), no_picture=int(db is None),
                    p10_lt43=int(db is not None and db < 43), quality_down=int(quality_down),
+                   capture_measured=int(bool(row["capture_p95_us"])),
                    capture_gt60=int(bool(row["capture_p95_us"]) and int(row["capture_p95_us"]) > 60000),
                    changes_measured=int(bool(row["p95_us"])),
                    changes_missing=int(not row["p95_us"]),

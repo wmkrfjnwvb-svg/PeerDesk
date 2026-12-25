@@ -27,3 +27,23 @@
 `scripts/latency_ab.py` 仅对完整会话导出 60 ms 内比例、超线笔数、P95 判定以及与其他输入共用显示帧的笔数。旧版无 le60 汇总时仍核验既有字段。新汇总与明细冲突则标 partial。共帧输入只能用作定位，需按实际画面判断。input_stages.py 对原日志导出与此前一致。分析脚本 3 项、研究目录 8 项测试、Rust 格式和带 input-trace 的 office_latency 严格 Clippy 通过。
 
 全量使用 [上一轮桌面索引](evidence/t10-paired.csv.gz)和单列的[布里斯班派生记录](evidence/t10-by-sa/paired.csv)。gate60.py 检查 5,527 条目、5,517 个独立世界的输入、二进制和帧与阶段摘要。静态无后续变化、源存在变化但没有响应、无画面分别统计。全量期间首个差异已在[异步换窗](operation-workers.md#异步换窗)单场复核。下一步保留该失败，用一套固定程序跑完并比对全部结果和九组多流报告。
+
+## 把传播下限和实测分开
+
+[基线核对](evidence/t20-propagation-before.csv)用 [propagation.py](propagation.py) 将 5,527 个条目的世界文件逐个和索引 SHA-256 配对。只统计传播下限。布局 1 采用双向对称链路的所有时间片中最小固定值，包含断网片。布局 2 只在双向各五段齐全、传播固定、无路由切换或参数更新时按方向求和。其余 70 个条目不推断。代码对应 [Net::set_link](../../../crates/core/src/sim.rs)、[路径噪声](../../../crates/core/src/path/dir.rs)。校验各条的采集和源变 P95 均不小于该方向的下限，未从任何实测值中减去传播。
+
+- 4,488 条仅传播往返已超过 60 ms，其中 4,291 条主机到控制端单向已超过 60 ms。需要输入到达对端才能生成的画面没有办法在这个目标内返回。其余条目不据此推断合格。
+- 26 条的最低传播往返在 35–45 ms 之间，其中 13 条有源变到显示 P95，6 条超过 60 ms。动态链路的最低传播时间不能等同于测得的 RTT。即使源变计时很短，也不能视为完成真实操作验收。
+- A3 的 37 个世界主机到控制端单向传播已超过 200 ms。它们合计记录 2,204 次冻结。传播本身就长，不能用这组事件的总数证明调度失误，也没有剔除这些事件。需分开检查超出传播之外的等待、交付和画质。
+
+用法为 `python3 -B propagation.py /workspace/p3/survey /workspace/p3/history /workspace/p3/population evidence/t10-paired.csv.gz`。新增不对称双向、时变链接、缺段、阈值测试。研究目录 10 项通过。
+
+## 多流复验和远端检查
+
+[原多流基线](evidence/t10-rfc-trial.md.gz)与[本轮多流输出](evidence/t20-rfc.md.gz)逐组核验。沿用[第 10 轮命令](ocean.md#多流与网络抽样)，相同种子 1、640×360、原时长，逐组运行 `rfc8867 --seeds 1 --jobs 1 --only 组名 --out 文件`。仅跳过标题里记录本机耗时的首行，[9 组共 16 项](evidence/t20-rfc.csv)正文逐字相同。两轮二进制分别生成的[网络类型抽样](evidence/t10-nettype.md)按原文件对比相同。当前程序 SHA-256 分别为 `68e7a396f87a024399344dd728c85cbf1cde781ab435ae6705ee74a2ae94e1ab` 和 `d3970b2d019b7d7fd8627c68e63f236451f9e6aed82182da57d2e53a0c59a124`。这些结果只验证报告一致性。
+
+[31fde3c CI](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/51763047894) Windows 与三个系统的 platform live 通过。Linux 行覆盖率 97.87%（119,081 行中 2,531 行未覆盖）低于原 99%。e2e 仍有 ms-02560 冻结和最长等待均值失败、慢软件和零耗时 WAN 模糊期 2360.184 和 1043.929 ms，均远超 500 ms。
+
+[Mac peer_stage](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/51763047894/job/160022890028) 4 过 5 败。三场静止余量低于原 200 ms，另两场打开接收反馈时 21 ms / 40 ms 解码压力只交付 29/84、28/70 帧，排队 P95 530.634 / 1309.268 ms。此前也见同类错误。仅凭尾数不能判断是停手后仍开编、首次排队过晚、丢帧还是清空不足。
+
+新增仅在 peer_stage 会话结束后解析已有追踪和录制的逐帧表。发送计数与收端帧号分别保留，时间按各自时钟，不能直接相减。没有调整压力、会话、调度或门槛。格式、严格 Clippy 和 Linux 的 9 项 peer_stage 通过，见 /workspace/p8/peer-verify.log。开启反馈的 21 / 40 ms 两场分别交付 102/102、48/48 帧，排队 P95 14.918、143.139 ms。下一步复核原生 Mac 失败场的首处分歧，等待全部桌面结果后验证原始和归档索引。

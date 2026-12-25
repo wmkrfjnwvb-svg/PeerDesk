@@ -13,7 +13,7 @@ class Gate(unittest.TestCase):
 
     def sample(self, **changes):
         row = dict(self.ref, before_binary="old", before_frames="f", before_phases="p",
-                   binary="new", same_output="0", issues="", capture_lower="0",
+                   binary="new", frames_sha="new_frames", same_output="0", issues="", capture_lower="0",
                    capture_p95_us="60000", p95_us="60000", changes="11", pending="0", w18_pass="")
         row.update(changes)
         result, = gate60.check({self.key: self.ref}, {self.key: row})
@@ -34,6 +34,8 @@ class Gate(unittest.TestCase):
         self.assertEqual((idle["changes_measured"], idle["no_change_response"]), (0, 0))
         with self.assertRaises(ValueError):
             self.sample(before_frames="wrong")
+        with self.assertRaises(ValueError):
+            self.sample(same_output="1")
         with self.assertRaises(ValueError):
             self.sample(shown_p10_db="NaN")
 
