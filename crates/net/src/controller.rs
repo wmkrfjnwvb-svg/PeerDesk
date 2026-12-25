@@ -243,6 +243,7 @@ struct StatsWindow {
     decode_us: u64,
     /// 这一秒的操作到画面：新算法（帧上带输入序号）的各次和旧算法（操作后的下一幅画面）的各次。
     reaction: ReactionWindow,
+    receive: receive::Details,
     frames: u32,
     max_gap_us: u64,
     bytes: u64,
@@ -267,7 +268,22 @@ struct StatsWindow {
     stale: u64,
 }
 
+mod receive;
 mod trial;
+
+impl StatsWindow {
+    fn add_response(
+        &mut self,
+        history: Option<&receive::History>,
+        r: peerdesk_core::reaction::Reaction,
+    ) {
+        if let Some(history) = history {
+            self.receive
+                .add(history, self.reaction.totals().len(), r.seq, r.frame_id);
+        }
+        self.reaction.add(r);
+    }
+}
 
 /// 按键或点击之后这么久还没有新画面，就不算这一次（多半是操作没有改变画面）。
 const REACTION_LIMIT_US: u64 = peerdesk_core::reaction::REACTION_LIMIT_US;
@@ -769,6 +785,7 @@ pub async fn run(
     let mut first_overlay = None;
     let mut first_frame: Option<u64> = None;
     let mut counters = trial::Session::new(trial, stamped, &link);
+    let mut receive = (stamped && counters.summary.is_some()).then(receive::History::default);
     let tracker = &mut counters.tracker;
     let window = &mut counters.window;
     // 会话记录：握手完成、循环开始时打开（见 crate::view_record）。`failed` 是本端自己出的错，
@@ -851,8 +868,11 @@ pub async fn run(
                     frame_log.shown(frame_id, crate::framelog::unix_us());
                     window.present.add(present_us);
                     let shown = Shown { frame_id, first_packet, decoded: now, shown: link.now() };
+                    if let Some(history) = &mut receive {
+                        history.shown(frame_id, stage, now.since(completed));
+                    }
                     for r in tracker.shown(shown) {
-                        window.reaction.add(r);
+                        window.add_response(receive.as_ref(), r);
                     }
                     last_picture = Some(picture);
                 }
@@ -1006,7 +1026,7 @@ pub async fn run(
                         match FrameStamp::decode(&payload) {
                             Ok(stamp) => {
                                 for r in tracker.stamp(stamp) {
-                                    window.reaction.add(r);
+                                    window.add_response(receive.as_ref(), r);
                                 }
                             }
                             Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
@@ -1088,7 +1108,7 @@ pub async fn run(
                 );
                 // 新算法的分段，和旧算法的数放在一起对照
                 if let Some(line) = window.reaction.line().filter(|_| stamped) {
-                    crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
+                    crate::note!(info, target: "peerdesk::stats", "{line}{}{ab_label}", window.receive.line());
                 }
                 // 接收端各步骤（见 crate::diag）：收齐一帧用了多久、请求了多少重传、解码和显示各花多少
                 let assembled = stats.assembled.saturating_sub(window.assembled);

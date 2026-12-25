@@ -1,0 +1,11 @@
+trace_id,step,at_us,phase,function,frame_id,media_seq,detail
+6574b15e0ac064f6,65085,31299687,enter,pacer.submit,411,1041,kind=Media fragment=Some(0) flags=0 dispatch_bps=4625365
+6574b15e0ac064f6,65086,31299687,decision,link.forward,411,1041,wire_bytes=189 kind=Media fragment=Some(0) lost_delta=0 queue_drop_delta=0
+6574b15e0ac064f6,65087,31299687,decision,framecc.first_release,411,1041,dispatch_bps=Some(4625365) trial_limit_Bps=542608 pace_permille=1419 estimate_bps=3059104
+6574b15e0ac064f6,67062,31915256,enter,receiver.media_receive,NA,1041,sent_us=31299687 bytes=189 flags=0
+6574b15e0ac064f6,67064,31915256,decision,display,411,1041,captured_us=31299687 latency_us=615569 trigger_frame=Some(411)
+ca2343e8790f2a1a,42840,19066476,enter,pacer.submit,264,944,kind=Media fragment=Some(0) flags=0 dispatch_bps=25931286
+ca2343e8790f2a1a,42841,19066476,decision,link.forward,264,944,wire_bytes=481 kind=Media fragment=Some(0) lost_delta=0 queue_drop_delta=0
+ca2343e8790f2a1a,42842,19066476,decision,framecc.first_release,264,944,dispatch_bps=Some(25931286) trial_limit_Bps=3241410 pace_permille=1640 estimate_bps=15811760
+ca2343e8790f2a1a,53894,29375018,enter,receiver.media_receive,NA,944,sent_us=19066476 bytes=481 flags=0
+ca2343e8790f2a1a,53896,29375018,decision,display,264,944,captured_us=19066476 latency_us=10308542 trigger_frame=Some(264)

@@ -37,7 +37,7 @@ impl Drop for Session<'_> {
             .add_unanswered(self.tracker.expire(self.link.now()));
         ab.add(&self.window);
         if let Some(line) = self.window.reaction.line().filter(|_| self.stamped) {
-            crate::note!(info, target: "peerdesk::stats", "{line}{}", ab.label);
+            crate::note!(info, target: "peerdesk::stats", "{line}{}{}", self.window.receive.line(), ab.label);
         }
         crate::note!(info, target: "peerdesk::stats", "{} pending_at_close={}", ab.line(self.stamped, self.max_gap_us), self.tracker.waiting());
     }
