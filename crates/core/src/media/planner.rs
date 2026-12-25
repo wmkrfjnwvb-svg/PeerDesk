@@ -142,7 +142,9 @@ pub struct Deadline {
 }
 
 impl Deadline {
-    pub const TARGET_US: u64 = 75_000;
+    pub const TARGET_US: u64 = 60_000;
+    /// 已有动画、重传和参考恢复的有效窗口独立于交互时限。
+    pub(super) const RECOVERY_WINDOW_US: u64 = 75_000;
 
     /// 同一个决策点，改从被控端注入算起。RTT 仍只计一次，已发生的
     /// 调度等待包含在操作年龄内。
@@ -248,7 +250,7 @@ impl MediaSender {
             || match self.timing.scroll {
                 Scroll::Idle => false,
                 Scroll::Watching | Scroll::Prepared { .. } => self.input_since.is_some_and(|t| {
-                    self.clock.since(t) <= Deadline::TARGET_US
+                    self.clock.since(t) <= Deadline::RECOVERY_WINDOW_US
                         && !self.key_pending()
                         && self.notes.0.is_empty()
                         && self.refresh == super::Refresh::default()
@@ -372,7 +374,7 @@ impl MediaSender {
                 Scroll::Idle => now == t,
                 Scroll::Watching => {
                     now > t
-                        && now.since(t) <= Deadline::TARGET_US
+                        && now.since(t) <= Deadline::RECOVERY_WINDOW_US
                         && self.admission(now).over_window()
                         && self
                             .network
@@ -435,7 +437,7 @@ impl MediaSender {
     pub fn take_bridge(&mut self, now: Time, frame: u32) -> Option<u32> {
         let (made, id) = self.timing.bridge.take()?;
         if id.checked_add(1)? != frame
-            || now.since(made) > Deadline::TARGET_US
+            || now.since(made) > Deadline::RECOVERY_WINDOW_US
             || !self.flight.contains(id)
             || self.key_pending()
         {
@@ -467,7 +469,7 @@ impl MediaSender {
         let since = self.input_since?;
         (self.last_frame == *base
             && self.clock >= *ready
-            && self.clock.since(since) <= Deadline::TARGET_US
+            && self.clock.since(since) <= Deadline::RECOVERY_WINDOW_US
             && !self.key_pending()
             && self.notes.0.is_empty()
             && self.refresh == super::Refresh::default())
@@ -698,7 +700,10 @@ impl MediaSender {
         }
         let slot = self.record_opportunity(now, slot);
         let period = 1_000_000 / u64::from(self.cfg.fps.max(1));
-        let at_risk = operation.unwrap_or(deadline).at_risk(period);
+        let at_risk = operation.map_or_else(
+            || deadline.estimate_us(period) > Deadline::RECOVERY_WINDOW_US,
+            |op| op.at_risk(period),
+        );
         // 连续动画应保留原采集相位。一次源变化等满一个采样周期仍未开编，
         // 才能在两拍之间重查。真实交互继续沿用已有的输入唤醒。
         let isolated = self.input_since.is_some()
@@ -831,11 +836,11 @@ mod tests {
     #[test]
     fn operation_budget_charges_actual_work_once_and_keeps_decoder_reservation() {
         let plan = Deadline {
-            age_us: 12_000,
+            age_us: 2_000,
             rtt_us: 40_000,
-            encode_us: Some(5_000),
-            decode_us: Some(9_000),
-            queued_us: 12_000,
+            encode_us: Some(3_000),
+            decode_us: Some(6_000),
+            queued_us: 6_000,
         };
         // 排空队列与本地编码重叠，等待超过 9 ms 才会失约。
         assert!(!plan.at_risk(9_000));
@@ -845,12 +850,12 @@ mod tests {
             inputs: 1,
             busy: crate::reaction::Busy::Idle,
             gated: false,
-            inject_to_change_us: 10_000,
-            wait_us: 2_000,
-            encode_us: 8_000,
+            inject_to_change_us: 2_000,
+            wait_us: 1_000,
+            encode_us: 5_000,
         };
         let after = plan.queued(&stamp, 6_000);
-        assert_eq!(after.estimate_us(0), 75_000);
+        assert_eq!(after.estimate_us(0), 60_000);
         assert_eq!(after.encode_us, Some(0));
         assert!(!after.at_risk(0));
         assert!(plan.queued(&stamp, 6_001).at_risk(0));

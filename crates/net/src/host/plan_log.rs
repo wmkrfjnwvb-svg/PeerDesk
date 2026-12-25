@@ -21,9 +21,11 @@ pub(super) struct PlanLog {
     blocked: Option<Blocked>,
     outputs: u32,
     output_over: u32,
+    output_late: u32,
     max_output_us: u64,
     operations: u32,
     over: u32,
+    late: u32,
     missed: u32,
     unknown_encode: u32,
     unknown_decode: u32,
@@ -63,7 +65,8 @@ impl PlanLog {
         let estimate = d.operation_estimate_us(age_us);
         let late = estimate > Deadline::TARGET_US;
         self.operations += 1;
-        self.over += u32::from(late);
+        self.late += u32::from(late);
+        self.over += u32::from(estimate > 75_000);
         self.missed += u32::from(late && d.estimate_us(0) <= Deadline::TARGET_US);
         self.unknown_encode += u32::from(d.encode_us.is_none());
         self.unknown_decode += u32::from(d.decode_us.is_none());
@@ -94,7 +97,8 @@ impl PlanLog {
 
     pub(super) fn output(&mut self, d: Deadline) {
         self.outputs += 1;
-        self.output_over += u32::from(d.at_risk(0));
+        self.output_over += u32::from(d.estimate_us(0) > 75_000);
+        self.output_late += u32::from(d.at_risk(0));
         self.max_output_us = self.max_output_us.max(d.estimate_us(0));
     }
 
@@ -162,8 +166,8 @@ impl PlanLog {
         };
         let outputs = || {
             format!(
-                "op_outputs={} op_output_over75={} op_output_max_est_us={}",
-                w.outputs, w.output_over, w.max_output_us
+                "op_outputs={} op_output_over75={} op_output_max_est_us={} op_output_over60={}",
+                w.outputs, w.output_over, w.max_output_us, w.output_late
             )
         };
         let Some(s) = w.worst else {
@@ -192,8 +196,8 @@ impl PlanLog {
                 f.id,f.body_bytes,b.now.since(f.published),f.progress.map_or(0,|(_,n)|n),age(f.progress.map(|(at,_)|at)),age(f.requested),b.rtt_us,b.used,b.window);
         }
         if w.operations != 0 {
-            let _ = write!(line, " op_starts={} op_over75={} op_change_missed={} op_unknown_encode={} op_unknown_decode={} op_max_est_us={}",
-                w.operations, w.over, w.missed, w.unknown_encode, w.unknown_decode, w.max_estimate_us);
+            let _ = write!(line, " op_starts={} op_over75={} op_change_missed={} op_unknown_encode={} op_unknown_decode={} op_max_est_us={} op_over60={}",
+                w.operations, w.over, w.missed, w.unknown_encode, w.unknown_decode, w.max_estimate_us, w.late);
         }
         if w.outputs != 0 {
             let _ = write!(line, " {}", outputs());
@@ -235,7 +239,7 @@ mod tests {
         };
         log.operation(d, 30_000);
         log.operation(d, 40_000);
-        assert!(log.take_line().unwrap_or_default().contains("op_starts=2 op_over75=1 op_change_missed=1 op_unknown_encode=0 op_unknown_decode=2 op_max_est_us=85000"));
+        assert!(log.take_line().unwrap_or_default().contains("op_starts=2 op_over75=1 op_change_missed=2 op_unknown_encode=0 op_unknown_decode=2 op_max_est_us=85000 op_over60=2"));
         assert!(log.take_line().is_none());
     }
 

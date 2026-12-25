@@ -269,6 +269,8 @@ impl Caps {
     /// AV1。
     pub const AV1: Caps = Caps(1 << 2);
     /// 4:4:4 色度。
+    /// 低延迟 B 组双方显式选择，并与 H264、INPUT_STAMP 一并协商时允许 P4R1 无损整幅。
+    /// 预留能力，不加入 ALL。
     pub const YUV444: Caps = Caps(1 << 3);
 
     /// PDX1 条带与启动文字，仅同步像素接收端可声明。

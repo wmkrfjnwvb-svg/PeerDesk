@@ -485,7 +485,7 @@ fn spawn_decoder(
             {
                 break;
             }
-            if prepare
+            if (prepare || (job.header.codec == Codec::Tile && job.data.starts_with(b"P4R1")))
                 && matches!(outcome, DecodeResult::Picture)
                 && job_rx.is_empty()
                 && !job_rx.is_closed()
@@ -571,7 +571,12 @@ pub async fn run(
     }
     #[cfg(not(feature = "soft"))]
     {
-        config.caps.0 &= !Caps::OFFICE_RGB.0;
+        config.caps.0 &= !(Caps::OFFICE_RGB.0 | Caps::YUV444.0);
+    }
+    #[cfg(feature = "soft")]
+    {
+        config.caps =
+            crate::flat::advertise(config.caps, config.caps.hello_latency_trial() == Some(true));
     }
     let mut prepared = None;
     if config.caps.has(Caps::OFFICE_RGB) && config.caps.h264_proof().is_some() {
@@ -714,6 +719,12 @@ pub async fn run(
     }
     #[cfg(feature = "soft")]
     let (decoder, office, tiles) = crate::office_session::receiver(decoder, caps, link.now());
+    #[cfg(feature = "soft")]
+    let decoder = if crate::flat::enabled(caps) {
+        crate::flat::Decoder::wrap(decoder)
+    } else {
+        decoder
+    };
     let (mut decode_jobs, mut decoded_rx) = spawn_decoder(
         decoder,
         Arc::clone(&decoder_name),

@@ -661,6 +661,8 @@ pub struct MediaSender {
     flight: flight::Flight,
     last_frame: u32,
     reference: reference::Reference,
+    // 同一会话内独立块画面不建立 H.264 参考。切回视频时必须重新起链。
+    independent_tile: bool,
     stats: SenderStats,
     submitted: Traffic,
     forecast: forecast::Forecast,
@@ -762,6 +764,7 @@ impl MediaSender {
             flight: flight::Flight::default(),
             last_frame: 0,
             reference: reference::Reference::default(),
+            independent_tile: false,
             stats: SenderStats::default(),
             submitted: Traffic::default(),
             forecast: forecast::Forecast::default(),
@@ -1619,7 +1622,8 @@ impl MediaSender {
             path.target_bps,
             path.inputs(self).share(self.frame_interval_us).bytes,
             recent.body,
-            self.key_pending(),
+            // 仍按真实在途字节和发送队列限流。只移除没有依赖的参考等待。
+            self.key_pending() && !self.independent_tile,
         );
         state.reference_reserve = recent.reference;
         state.follow_repair = state.key_pending && self.can_follow_repair(now);
@@ -2269,6 +2273,9 @@ impl MediaSender {
             }
             return Ok(Vec::new());
         };
+        if self.independent_tile && !encoded.key {
+            return Err(Error::Inconsistent("delta after independent image"));
+        }
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
         self.startup.observe(encode_us);
         self.timing
@@ -2543,6 +2550,10 @@ impl MediaSender {
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
         });
         self.last_frame = frame_id;
+        self.independent_tile = self.codec == Codec::H264
+            && encoded.key
+            && FrameHeader::parse(&encoded.payload)
+                .is_ok_and(|(h, _)| h.key && h.codec == Codec::Tile);
         if encoded.key {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
@@ -4410,6 +4421,41 @@ mod tests {
         tx.set_view(Some((0, 0)));
         assert!(tx.wants_frame(), "原始大小：不限");
         assert_eq!(tx.start_frame(Time(1), 10_000).view, None);
+    }
+
+    #[test]
+    fn independent_images_charge_flight_and_restart_the_video_chain() {
+        let coded = |codec, key| EncodedFrame {
+            payload: FrameHeader {
+                codec,
+                key,
+                width: 640,
+                height: 360,
+            }
+            .frame(b"P4R1xxx"),
+            key,
+            qp: None,
+        };
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let job = tx.start_frame(Time(0), 40_000);
+        let packets = tx
+            .finish_frame(Time(1), &job, Some(coded(Codec::Tile, true)), true)
+            .unwrap();
+        for (i, packet) in packets.iter().enumerate() {
+            tx.on_packet_sent(Time(2), u32::try_from(i + 1).unwrap(), packet);
+        }
+        assert!(tx.key_pending());
+        let admission = tx.admission(Time(3));
+        assert!(!admission.key_pending);
+        assert!(admission.recent_bytes > 0);
+        let next = tx.start_frame(Time(4), 40_000);
+        assert!(tx
+            .finish_frame(Time(5), &next, Some(coded(Codec::H264, false)), true)
+            .is_err());
+        let restart = tx.start_frame(Time(6), 40_000);
+        tx.finish_frame(Time(7), &restart, Some(coded(Codec::H264, true)), true)
+            .unwrap();
+        assert!(tx.admission(Time(8)).key_pending);
     }
 
     #[test]

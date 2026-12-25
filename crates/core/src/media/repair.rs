@@ -528,7 +528,7 @@ impl super::MediaSender {
                 .last_complete(last.frame)?
                 .since(last.published)
                 .saturating_add(1_000_000 / u64::from(self.cfg.fps.max(1)))
-                >= super::planner::Deadline::TARGET_US
+                >= super::planner::Deadline::RECOVERY_WINDOW_US
             && last.bytes <= gate.rate_window_bytes / 2
             && gate.recent_bytes > gate.rate_window_bytes / 2
         {

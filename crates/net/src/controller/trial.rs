@@ -48,6 +48,7 @@ pub(super) struct Summary {
     buckets: Vec<u64>,
     responses: u64,
     within: u64,
+    within_target: u64,
     slow: u64,
     unanswered: u64,
     gaps: u64,
@@ -65,6 +66,7 @@ impl Summary {
             buckets: vec![0; LAST + 1],
             responses: 0,
             within: 0,
+            within_target: 0,
             slow: 0,
             unanswered: 0,
             gaps: 0,
@@ -74,6 +76,7 @@ impl Summary {
 
     fn record(&mut self, us: u64) {
         self.responses += 1;
+        self.within_target += u64::from(us <= peerdesk_core::media::planner::Deadline::TARGET_US);
         self.within += u64::from(us <= 75_000);
         self.slow += u64::from(us > 200_000);
         let ms = usize::try_from(us.div_ceil(1000)).unwrap_or(LAST).min(LAST);
@@ -107,8 +110,8 @@ impl Summary {
     }
 
     pub(super) fn line(&self, stamped: bool, max_gap: u64) -> String {
-        format!("latency_ab_summary v=1{} stamped={stamped} responses={} p50_ceil_ms={} p95_ceil_ms={} le75={} gt200={} unanswered={} input_gap_gt200={} decode_overflows={} max_display_gap_us={max_gap}",
-            self.label,self.responses,self.quantile(50),self.quantile(95),self.within,self.slow,self.unanswered,self.gaps,self.overflows)
+        format!("latency_ab_summary v=1{} stamped={stamped} responses={} p50_ceil_ms={} p95_ceil_ms={} le75={} gt200={} unanswered={} input_gap_gt200={} decode_overflows={} max_display_gap_us={max_gap} le60={}",
+            self.label,self.responses,self.quantile(50),self.quantile(95),self.within,self.slow,self.unanswered,self.gaps,self.overflows,self.within_target)
     }
 }
 
@@ -131,7 +134,10 @@ mod tests {
         };
         w.reaction.add_unanswered(1);
         s.add(&w);
-        assert!(s.line(true,400).contains("responses=5 p50_ceil_ms=76 p95_ceil_ms=201 le75=2 gt200=1 unanswered=1 input_gap_gt200=2 decode_overflows=1 max_display_gap_us=400"));
+        assert!(s.line(true,400).contains("responses=5 p50_ceil_ms=76 p95_ceil_ms=201 le75=2 gt200=1 unanswered=1 input_gap_gt200=2 decode_overflows=1 max_display_gap_us=400 le60=1"));
+        s.record(60_000);
+        s.record(60_001);
+        assert!(s.line(true, 400).contains("le60=2"));
         assert!(Summary::new(43, false, true)
             .line(true, 0)
             .contains("ab_group=A host_ack=1"));

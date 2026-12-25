@@ -2,7 +2,7 @@
 import argparse
 import csv
 import hashlib
-from math import ceil
+from math import ceil, isfinite
 import os
 from pathlib import Path
 import re
@@ -66,18 +66,23 @@ def summarize(out, case, repeat):
             shown = [int(s[1]) + int(s[6]) for s in samples]
             gaps = [b - a for a, b in zip(shown, shown[1:])]
             over = sum(g > 200_000 for g in gaps)
+            psnr = [float(s[7]) for s in samples]
+            if not all(map(isfinite, psnr)):
+                raise ValueError(f"无效画质 {mode}-{case}{n}")
             p50, p95 = rank(times, .5), rank(times, .95)
             rtt, delivered, expired, bad, _ = map(int, report.groups())
             print(case, mode, n, "rtt_us", rtt, "p50_us", p50, "p95_us", p95,
-                  "max_gap_us", max(gaps), "gaps_gt200", over)
+                  "max_gap_us", max(gaps), "gaps_gt200", over, "gt60", sum(t > 60_000 for t in times))
             if not 35_000 <= rtt <= 45_000 or expired or bad or min(gaps) < 0:
                 misses.append((n, mode, "link_or_delivery"))
             if mode == "off":
                 controls[n] = delivered, max(gaps), over
             else:
                 frames, longest, count = controls[n]
-                if p50 > 65_000 or p95 > 75_000:
+                if p95 > 60_000:
                     misses.append((n, mode, "latency"))
+                if rank(psnr, .1) < 43:
+                    misses.append((n, mode, "quality_p10"))
                 # 相邻操作的首图间隔含输入间隔。只标记要复查的轮次，不能当作动画冻结次数。
                 if delivered < frames or max(gaps) > longest or over > count:
                     misses.append((n, mode, "delivery_or_gap"))
@@ -111,7 +116,7 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--binary", type=Path, help="省略时只读已有日志")
     parser.add_argument("--repeat", type=int, default=2)
-    parser.add_argument("--gate", action="store_true", help="任一轮超标或两组交付、画质需复查时返回 2")
+    parser.add_argument("--gate", action="store_true", help="开启组任一轮 P95 超 60 ms 或两组交付、画质需复查时返回 2")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("repeat 必须大于零")

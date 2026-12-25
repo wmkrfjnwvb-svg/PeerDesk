@@ -1009,6 +1009,23 @@ pub fn hardware_libs() -> Result<(), String> {
 /// 打开硬件编码器的函数：（宽, 高, 帧率, 码率）。
 pub type HardwareOpener = fn(u32, u32, u32, u64) -> Result<Box<dyn HardwareEncoder>, String>;
 
+/// Mac 前台试验在首次提交前请求不积压帧。系统不支持时沿用已有会话设置，
+/// 不能逐帧调用 CompleteFrames，否则可能使参考序列反复重置。
+#[cfg(target_os = "macos")]
+pub fn open_foreground_vt(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bps: u64,
+) -> Result<Box<dyn HardwareEncoder>, String> {
+    if hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
+        return Err("已用 PEERDESK_HW=0 关掉".into());
+    }
+    Ok(Box::new(vt::VtEncoder::open_foreground(
+        width, height, fps, bps,
+    )?))
+}
+
 /// 本系统的硬件编码器。`PEERDESK_HW=0` 关掉（对照测试用）。
 ///
 /// # Errors

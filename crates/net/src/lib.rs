@@ -54,6 +54,8 @@ pub mod demo;
 pub mod diag;
 pub mod error;
 pub mod files;
+#[cfg(feature = "soft")]
+mod flat;
 pub mod framelog;
 pub mod fs_store;
 pub mod gateway;

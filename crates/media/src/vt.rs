@@ -692,6 +692,24 @@ impl VtEncoder {
         })
     }
 
+    pub(super) fn open_foreground(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bps: u64,
+    ) -> Result<Self, String> {
+        // 只在已协商的前台会话尝试。MaxFrameDelayCount 约束保留帧数，
+        // 不是限时返回。设置失败会写入 vt_max_delay_status，仍按原顺序收结果。
+        let options = VtOptions {
+            max_frame_delay: Some(0),
+            ..VtOptions::DEFAULT
+        };
+        Self::open_with(width, height, fps, bps, options).or_else(|why| {
+            log::info!("视频编码：前台零积压请求失败（{why}），使用默认 VideoToolbox 配置");
+            Self::open(width, height, fps, bps)
+        })
+    }
+
     /// 按指定的设置打开（`peerdesk hw-check` 用它对比几种设置）。
     pub fn open_with(
         width: u32,

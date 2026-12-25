@@ -657,25 +657,29 @@ impl ReactionWindow {
         } else {
             String::new()
         };
-        // 以控制端单调时钟结算同一 75 ms 目标。每次只记第一次超时的位置，
+        // 以控制端单调时钟结算 60 ms 目标，同时保留历史 75 ms 统计。每次只记第一次超时的位置，
         // 不把主机戳与已经包含它的首包前时长重复相加。
-        let target = crate::media::planner::Deadline::TARGET_US;
-        let (mut pre, mut decode, mut present) = (0usize, 0usize, 0usize);
-        for r in self.reactions.iter().filter(|r| r.total_us > target) {
-            if r.to_first_packet_us > target {
-                pre += 1;
-            } else if r.to_first_packet_us.saturating_add(r.to_decoded_us) > target {
-                decode += 1;
-            } else {
-                present += 1;
+        let late = |target: u64| {
+            let (mut pre, mut decode, mut present) = (0usize, 0usize, 0usize);
+            for r in self.reactions.iter().filter(|r| r.total_us > target) {
+                if r.to_first_packet_us > target {
+                    pre += 1;
+                } else if r.to_first_packet_us.saturating_add(r.to_decoded_us) > target {
+                    decode += 1;
+                } else {
+                    present += 1;
+                }
             }
-        }
+            (pre, decode, present)
+        };
+        let (pre, decode, present) = late(75_000);
+        let (pre60, decode60, present60) = late(crate::media::planner::Deadline::TARGET_US);
         let busy = |b: Busy| self.reactions.iter().filter(|r| r.host.busy == b).count();
         Some(format!(
             "操作响应 {} 次（发出操作到显示第一幅带上它的画面）：中位 {} ms，最大 {} ms；各段中位：\
              发出→收到首包 {} ms（其中被控端 注入→画面变了 {} ms、等编码器 {} ms、编码 {} ms），\
              收到→解码完 {} ms，解码完→交给界面 {} ms；被控端画面变了的时候编码器正忙 {} 次\
-             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次 response_frame_us={samples} omitted={omitted}{slowest}{details} response_ids={ids} op_late_pre_decode_present={pre}/{decode}/{present}",
+             （其中在编画面没变的帧 {} 次）；旧算法（操作后的下一幅画面）{} 次 中位 {} ms；没等到画面 {} 次 response_frame_us={samples} omitted={omitted}{slowest}{details} response_ids={ids} op_late_pre_decode_present={pre}/{decode}/{present} op_late60_pre_decode_present={pre60}/{decode60}/{present60}",
             self.reactions.len(),
             ms(median(&self.totals)),
             ms(self.totals.iter().copied().max().unwrap_or(0)),
@@ -1143,7 +1147,7 @@ mod tests {
         assert!(limits
             .line()
             .unwrap()
-            .contains("op_late_pre_decode_present=1/1/1"));
+            .contains("op_late_pre_decode_present=1/1/1 op_late60_pre_decode_present=4/0/0"));
         for _ in 0..22 {
             w.add(reaction(50_000, Busy::Idle));
         }

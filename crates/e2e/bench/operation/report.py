@@ -21,7 +21,7 @@ def quantile(values, p):
     return sorted(values)[ceil(len(values) * p / 100) - 1] if values else ""
 
 
-def first_over_budget(ops, stages):
+def first_over_budget(ops, stages, target):
     """Charge each elapsed interval once. An operation crosses the target at most once."""
     counts = dict.fromkeys((*stages, "within"), 0)
     for row in ops:
@@ -31,7 +31,7 @@ def first_over_budget(ops, stages):
             if us < 0:
                 raise ValueError(f"negative {stage} for {row['session']} {row['frame']}")
             elapsed += us
-            if elapsed > 75_000:
+            if elapsed > target:
                 counts[stage] += 1
                 break
         else:
@@ -78,28 +78,34 @@ def summarize(session, subset, ops):
         v = [x[k] for x in ops]
         out[k+"_50"] = quantile(v, 50)
         out[k+"_95"] = quantile(v, 95)
+        out[k+"_gt60"] = sum(n > 60_000 for n in v)
         out[k+"_gt75"] = sum(n > 75000 for n in v)
     # One clock at the controller. Never add host stamps to this complete timeline.
-    actual = first_over_budget(ops, {
+    receiver = {
         "pre": lambda x: x["pre"],
         "assembly": lambda x: x["assembly"],
         "queue": lambda x: x["queue"],
         "decode": lambda x: x["decode"],
         "handoff_present": lambda x: x["post"] - x["assembly"] - x["queue"] - x["decode"],
-    })
-    if actual["within"] != out["within75"]:
-        raise ValueError(f"{session} inconsistent receiver budget")
+    }
     # Separate retrospective estimate per output, using only the oldest input of a batch.
     # The window RTT proxies both directions. It is not the measured time to first packet.
-    estimate = first_over_budget(primary, {
+    host = {
         "rtt": lambda x: x["rtt"],
         "change": lambda x: x["change"],
         "dispatch": lambda x: x["dispatch"],
         "encode": lambda x: x["stamp_encode"],
         "post": lambda x: x["post"],
-    })
-    for prefix, counts in (("actual", actual), ("estimate", estimate)):
-        out.update({f"{prefix}_{key}": count for key, count in counts.items()})
+    }
+    # Leave the archived 75 ms field names intact. The current gate always uses 60 ms.
+    for target, suffix in ((75_000, ""), (60_000, "60")):
+        actual = first_over_budget(ops, receiver, target)
+        estimate = first_over_budget(primary, host, target)
+        if actual["within"] != sum(x["total"] <= target for x in ops):
+            raise ValueError(f"{session} inconsistent receiver budget")
+        for prefix, counts in (("actual", actual), ("estimate", estimate)):
+            out.update({f"{prefix}{suffix}_{key}": count for key, count in counts.items()})
+    out["gate60"] = "pass" if ops and out["total_95"] <= 60_000 else "fail"
     # Same-frame pairs, never a sum of independent percentiles. Suppress everything
     # outside the named intervals to see which stages alone exhaust the target.
     for label, fields in (
@@ -110,6 +116,7 @@ def summarize(session, subset, ops):
         costs = [sum(x[k] for k in fields) for x in primary]
         out[label+"_50"] = quantile(costs, 50)
         out[label+"_95"] = quantile(costs, 95)
+        out[label+"_gt60"] = sum(us > 60_000 for us in costs)
         out[label+"_gt75"] = sum(us > 75_000 for us in costs)
     if out["rtt_change_gt75"] != out["risk_before_dispatch"]:
         raise ValueError(f"{session} inconsistent capture budget")
