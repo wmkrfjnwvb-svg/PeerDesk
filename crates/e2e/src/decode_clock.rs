@@ -21,7 +21,14 @@ impl VideoDecoder for L1Rgb {
     fn backend(&self) -> String {
         self.0.backend()
     }
-    // 默认的 decode_picture 使用原 RGB 解码路径，并负责持有像素副本。
+    // 保留 RGB 输出，即使产品路径支持 NV12。共享所有权不改变参考帧。
+    fn decode_shared_rgb(
+        &mut self,
+        header: &FrameHeader,
+        data: &[u8],
+    ) -> Result<Option<std::sync::Arc<Screen>>, Error> {
+        self.0.decode_shared_rgb(header, data)
+    }
 }
 
 struct Waiting {

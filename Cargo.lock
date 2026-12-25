@@ -3486,6 +3486,7 @@ dependencies = [
 name = "peerdesk-media"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cros-codecs",
  "glow",
  "libc",

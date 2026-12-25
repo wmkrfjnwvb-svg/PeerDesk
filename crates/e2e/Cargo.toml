@@ -8,6 +8,8 @@ rust-version.workspace = true
 publish = false
 
 [features]
+# 异步 RGB 解码和提交只交接只读引用。
+direct-rgb = ["peerdesk-media/direct-rgb"]
 # 会话调度试验。控制组合必须在会话开始时选定。
 h264-plan-clock = ["peerdesk-core/h264-plan-clock"]
 h264-plan-reserve = ["peerdesk-core/h264-plan-reserve"]

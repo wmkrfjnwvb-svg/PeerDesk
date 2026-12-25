@@ -45,6 +45,32 @@ impl Screen {
         })
     }
 
+    /// 接管内存中字节顺序为 RGBA 的像素，只保留 RGB。与 `from_pixels` 一样，
+    /// 每个像素的最高字节固定为零。交换通道和去除 alpha 只遍历一次。
+    pub fn from_rgba_words(
+        width: u16,
+        height: u16,
+        mut pixels: Vec<u32>,
+    ) -> Result<Self, crate::Error> {
+        if pixels.len() != usize::from(width) * usize::from(height) {
+            return Err(crate::Error::Inconsistent("像素数与画面尺寸不符"));
+        }
+        for word in &mut pixels {
+            *word = u32::from_be(*word) >> 8;
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// 独占的画面可将像素存储交还给解码器复用。
+    #[must_use]
+    pub fn into_pixels(self) -> Vec<u32> {
+        self.pixels
+    }
+
     /// 宽度（像素）。
     #[must_use]
     pub const fn width(&self) -> u16 {
@@ -439,6 +465,20 @@ mod tests {
         assert!(line.pixels().windows(2).all(|w| w[0] <= w[1]), "单调过渡");
         assert!(halves.upscale(0, 1).is_err());
         assert!(Screen::new(0, 0, 0).upscale(2, 2).is_err());
+    }
+
+    #[test]
+    fn rgba_bytes_become_rgb_words_in_place() -> Result<(), crate::Error> {
+        assert!(Screen::from_rgba_words(1, 1, vec![]).is_err());
+        let words = vec![
+            u32::from_ne_bytes([17, 34, 51, 0]),
+            u32::from_ne_bytes([0, 128, 255, 255]),
+        ];
+        let ptr = words.as_ptr();
+        let rgb = Screen::from_rgba_words(2, 1, words)?.into_pixels();
+        assert_eq!(ptr, rgb.as_ptr());
+        assert_eq!(rgb, [0x0011_2233, 0x0000_80ff]);
+        Ok(())
     }
 
     #[test]

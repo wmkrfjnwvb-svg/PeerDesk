@@ -2942,7 +2942,13 @@ pub struct H264Decoder {
     spare: Vec<u8>,
     decoder: Decoder,
     rgb: Vec<u8>,
+    #[cfg(not(feature = "direct-rgb"))]
     screen: Option<Screen>,
+    #[cfg(feature = "direct-rgb")]
+    screen: Option<std::sync::Arc<Screen>>,
+    // 前一幅可能仍在显示。只保留一个可回收槽，禁止修改未交回的像素。
+    #[cfg(feature = "direct-rgb")]
+    previous: Option<std::sync::Arc<Screen>>,
 }
 
 #[cfg(feature = "soft")]
@@ -2962,6 +2968,8 @@ impl H264Decoder {
             decoder: Decoder::new().map_err(codec_error("创建 H.264 解码器失败"))?,
             rgb: Vec::new(),
             screen: None,
+            #[cfg(feature = "direct-rgb")]
+            previous: None,
         })
     }
 }
@@ -2994,6 +3002,37 @@ impl VideoDecoder for H264Decoder {
         if dw < w || dh < h {
             return Err(Error::Inconsistent("解出的画面比帧头说的小"));
         }
+        #[cfg(feature = "direct-rgb")]
+        if (dw, dh) == (w, h) {
+            // 同步调用通常已放下当前帧。异步显示仍持有时，尝试回收再前一帧。
+            let mut words = self
+                .screen
+                .take()
+                .and_then(|current| match std::sync::Arc::try_unwrap(current) {
+                    Ok(screen) => {
+                        self.previous = None;
+                        Some(screen)
+                    }
+                    Err(held) => self
+                        .previous
+                        .replace(held)
+                        .and_then(std::sync::Arc::into_inner),
+                })
+                .filter(|screen| screen.pixels().len() == w * h)
+                .map_or_else(|| vec![0u32; w * h], Screen::into_pixels);
+            // 只在整幅重写时复用，裁边仍通过带行距的原始路径。
+            yuv.write_rgba8(bytemuck::cast_slice_mut(&mut words));
+            self.screen = Some(std::sync::Arc::new(Screen::from_rgba_words(
+                header.width,
+                header.height,
+                words,
+            )?));
+            return Ok(self.screen.as_deref());
+        }
+        #[cfg(feature = "direct-rgb")]
+        {
+            self.previous = None;
+        }
         self.rgb.resize(dw * dh * 3, 0);
         yuv.write_rgb8(&mut self.rgb);
         let mut pixels = Vec::with_capacity(w * h);
@@ -3004,12 +3043,30 @@ impl VideoDecoder for H264Decoder {
                 .unwrap_or_default();
             color::pack_rgb(row, &mut pixels);
         }
-        self.screen = Some(Screen::from_pixels(header.width, header.height, pixels)?);
-        Ok(self.screen.as_ref())
+        let screen = Screen::from_pixels(header.width, header.height, pixels)?;
+        #[cfg(feature = "direct-rgb")]
+        let screen = std::sync::Arc::new(screen);
+        self.screen = Some(screen);
+        Ok(self.screen())
     }
 
     fn screen(&self) -> Option<&Screen> {
+        #[cfg(feature = "direct-rgb")]
+        return self.screen.as_deref();
+        #[cfg(not(feature = "direct-rgb"))]
         self.screen.as_ref()
+    }
+
+    #[cfg(feature = "direct-rgb")]
+    fn decode_shared_rgb(
+        &mut self,
+        header: &FrameHeader,
+        data: &[u8],
+    ) -> Result<Option<std::sync::Arc<Screen>>, Error> {
+        if self.decode(header, data)?.is_none() {
+            return Ok(None);
+        }
+        Ok(self.screen.clone())
     }
 
     fn decode_picture(
@@ -3100,6 +3157,76 @@ mod tests {
         for (expected, got) in held {
             assert_eq!(expected, got);
         }
+    }
+
+    #[cfg(feature = "direct-rgb")]
+    #[test]
+    fn shared_rgb_matches_rgb8_including_crop_and_retained_frames() {
+        let mut decoder = H264Decoder::new().unwrap();
+        let mut reference = Decoder::new().unwrap();
+        let mut held = Vec::new();
+        for (w, h, crop) in [
+            (320, 192, false),
+            (328, 192, false),
+            (642, 358, false),
+            (640, 360, true),
+        ] {
+            let mut encoder = H264Encoder::new(30).with_hardware(fake_none);
+            let mut scene = picture(w, h);
+            for id in 1..=3 {
+                scene.fill(20, 30, 60, 60, id * 0x0020_5010);
+                let frame = encoder.encode(id, &scene, true, 50_000).unwrap().unwrap();
+                let (mut header, data) = FrameHeader::parse(&frame.payload).unwrap();
+                if crop {
+                    header.width -= 1;
+                    header.height -= 1;
+                }
+                let yuv = reference.decode(data).unwrap().unwrap();
+                let (dw, dh) = yuv.dimensions();
+                let mut bytes = vec![0; dw * dh * 3];
+                yuv.write_rgb8(&mut bytes);
+                let mut pixels = Vec::new();
+                for line in bytes.chunks_exact(dw * 3).take(usize::from(header.height)) {
+                    color::pack_rgb(&line[..usize::from(header.width) * 3], &mut pixels);
+                }
+                let actual = decoder.decode_shared_rgb(&header, data).unwrap().unwrap();
+                assert!(std::ptr::eq(decoder.screen().unwrap(), actual.as_ref()));
+                assert_eq!(
+                    (actual.width(), actual.height()),
+                    (header.width, header.height)
+                );
+                held.push((pixels, actual));
+            }
+        }
+        for (expected, got) in held {
+            assert_eq!(expected, got.pixels());
+        }
+    }
+
+    #[cfg(feature = "direct-rgb")]
+    #[test]
+    fn recycles_only_rgb_buffers_no_longer_on_display() {
+        let mut decoder = H264Decoder::new().unwrap();
+        let mut encoder = H264Encoder::new(30).with_hardware(fake_none);
+        let mut scene = picture(320, 240);
+        let mut next = |id| {
+            scene.fill(8, 8, 36, 36, id * 0x0010_1010);
+            let f = encoder.encode(id, &scene, true, 50_000).unwrap().unwrap();
+            let (header, data) = FrameHeader::parse(&f.payload).unwrap();
+            decoder.decode_shared_rgb(&header, data).unwrap().unwrap()
+        };
+        let first = next(1);
+        let buffer = first.pixels().as_ptr();
+        let second = next(2);
+        let saved = second.as_ref().clone();
+        assert_ne!(buffer, second.pixels().as_ptr());
+        drop(first);
+        let third = next(3);
+        assert_eq!(buffer, third.pixels().as_ptr());
+        assert_eq!(saved, *second);
+        drop(third);
+        assert_eq!(buffer, next(4).pixels().as_ptr());
+        assert_eq!(saved, *second);
     }
 
     #[test]

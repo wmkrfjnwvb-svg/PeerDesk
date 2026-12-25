@@ -1255,7 +1255,11 @@ impl Stage for PixelStage {
     }
 
     fn present_decoded(&mut self, _frame_id: u32, picture: Picture) -> Result<(), Error> {
-        self.shown = Some(Arc::new(picture.to_screen()?));
+        self.shown = Some(match picture {
+            #[cfg(feature = "direct-rgb")]
+            Picture::Rgb(image) => image,
+            other => Arc::new(other.to_screen()?),
+        });
         Ok(())
     }
 

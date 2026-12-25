@@ -357,9 +357,18 @@ pub trait VideoDecoder: Send {
         header: &FrameHeader,
         data: &[u8],
     ) -> Result<Option<Picture>, Error> {
+        Ok(self.decode_shared_rgb(header, data)?.map(Picture::Rgb))
+    }
+
+    /// 需要 RGB 所有权的接收端可共享解码器最近一帧。默认保留按值复制的语义。
+    fn decode_shared_rgb(
+        &mut self,
+        header: &FrameHeader,
+        data: &[u8],
+    ) -> Result<Option<std::sync::Arc<Screen>>, Error> {
         Ok(self
             .decode(header, data)?
-            .map(|s| Picture::Rgb(std::sync::Arc::new(s.clone()))))
+            .map(|s| std::sync::Arc::new(s.clone())))
     }
 
     /// 现在用的解码器（“详情”面板、日志用）。
