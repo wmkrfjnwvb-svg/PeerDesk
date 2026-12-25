@@ -29,9 +29,20 @@ def metrics(root, row, verified=None):
     return waits
 
 
+def baseline_index(baseline):
+    # A previous comparison is also a complete run. Its unprefixed columns
+    # identify that run, while its before_* columns belong to an older one.
+    source = baseline / 'all-scores.csv'
+    rows = read(source if source.exists() else baseline / 'all-paired.csv')
+    controls = {(v['group'], v['case']): v for v in rows}
+    if len(rows) != len(controls):
+        raise ValueError('duplicate baseline entries')
+    return controls
+
+
 def summarize(baseline, trial, dest):
     rows = read(trial / 'all-paired.csv')
-    controls = {(v['group'], v['case']): v for v in read(baseline / 'all-scores.csv')}
+    controls = baseline_index(baseline)
     if not rows or len(rows) != len(controls) or len(rows) != len({(r['group'], r['case']) for r in rows}):
         raise ValueError('unpaired or duplicate entries')
     groups = defaultdict(list)
@@ -42,6 +53,8 @@ def summarize(baseline, trial, dest):
         for name in ['world_hash', 'input', 'changes', 'temporal']:
             if before[name] != row[name]:
                 raise ValueError(f'input mismatch for {key}')
+        if before['binary'] != row['before_binary']:
+            raise ValueError(f'control binary changed for {key}')
         for name in ['frames', 'phases']:
             if before[name + '_sha'] != row['before_' + name]:
                 raise ValueError(f'control changed for {key}')

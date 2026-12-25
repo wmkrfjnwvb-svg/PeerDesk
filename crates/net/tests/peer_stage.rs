@@ -78,6 +78,7 @@ struct ActualDecoder {
     calls: Arc<AtomicUsize>,
     pictures: Arc<AtomicUsize>,
     trace: Arc<Mutex<DecodeTrace>>,
+    timer: Option<tokio::runtime::Handle>,
     mode: usize,
 }
 impl VideoDecoder for ActualDecoder {
@@ -98,8 +99,24 @@ impl VideoDecoder for ActualDecoder {
     ) -> Result<Option<Picture>, peerdesk_core::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let start = Instant::now();
-        std::thread::sleep(Duration::from_millis(if self.mode == 4 { 21 } else { 40 }));
+        let pressure = Duration::from_millis(if self.mode == 4 { 21 } else { 40 });
+        if let Some(timer) = &self.timer {
+            // Mac CI 的专用线程直接 sleep(40 ms) 可达 190 ms。仅交给会话的
+            // 定时器唤醒。工作线程仍被独占，下一帧不能在此期间解码。
+            let deadline = start + pressure;
+            let (send, wake) = tokio::sync::oneshot::channel();
+            timer.spawn(async move {
+                tokio::time::sleep_until(deadline.into()).await;
+                let _ = send.send(());
+            });
+            // 会话退出可能先关闭定时器。仍须占满原来的服务时长。
+            let _ = wake.blocking_recv();
+        }
+        if let Some(left) = pressure.checked_sub(start.elapsed()) {
+            std::thread::sleep(left);
+        }
         let awake = Instant::now();
+        assert!(awake.duration_since(start) >= pressure);
         let decoded = self.inner.decode_picture(h, d);
         let done = Instant::now();
         {
@@ -222,6 +239,7 @@ async fn measured_session(
     let c1 = Arc::clone(&calls);
     let p1 = Arc::clone(&pictures);
     let trace = Arc::clone(&diagnostics);
+    let timer = (cfg!(target_os = "macos") || trial).then(tokio::runtime::Handle::current);
     let overload = matches!(mode, 3 | 4);
     let visit_id = peerdesk_net::recorder::new_visit_id()?;
     let path = std::env::temp_dir().join(format!("peer-stage-{:x}", u128::from_le_bytes(visit_id)));
@@ -298,6 +316,7 @@ async fn measured_session(
                 calls: Arc::clone(&c1),
                 pictures: Arc::clone(&p1),
                 trace: Arc::clone(&trace),
+                timer: timer.clone(),
                 mode,
             }))
         }))),

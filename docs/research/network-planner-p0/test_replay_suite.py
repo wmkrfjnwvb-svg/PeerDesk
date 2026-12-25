@@ -6,9 +6,22 @@ from pathlib import Path
 from unittest.mock import patch
 
 import replay_suite as suite
+from suite_summary import baseline_index
 
 
 class Restart(unittest.TestCase):
+    def test_previous_comparison_is_usable_without_flattening_its_history(self):
+        paired = self.root / 'all-paired.csv'
+        columns = 'group,case,binary,before_binary\n'
+        row = 'g,k,control,older\n'
+        paired.write_text(columns + row)
+        self.assertEqual(baseline_index(self.root)['g', 'k']['binary'], 'control')
+        paired.write_text(columns + row * 2)
+        with self.assertRaises(ValueError):
+            baseline_index(self.root)
+        (self.root / 'all-scores.csv').write_text(columns + 'g,k,original,\n')
+        self.assertEqual(baseline_index(self.root)['g', 'k']['binary'], 'original')
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
