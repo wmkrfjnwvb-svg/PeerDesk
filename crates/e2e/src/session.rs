@@ -1050,6 +1050,7 @@ impl<'a> Pair<'a> {
         )?;
         if tagged.packets > 0 {
             self.flow.sent(self.now, tagged.packets, wire);
+            self.tx.resume_probe_after_send(&mut self.pacer);
         }
         if let Some(acc) = self.acc.as_mut() {
             acc.bytes = acc.bytes.saturating_add(wire);

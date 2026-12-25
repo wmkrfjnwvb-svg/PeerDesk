@@ -449,6 +449,7 @@ fn send_paced(
             }
             media.on_packet_dispatched(submitted, seq, &o, Some(batch.rate_bps));
         }
+        media.resume_probe_after_send(pacer);
         buffer.gaps.batch_end(pacer.next_due(now, batch.rate_bps));
         Ok(())
     })
@@ -1172,12 +1173,15 @@ impl Accepted {
         );
         crate::note!(info, "内容策略：{}", opts.policy.name);
         media.set_reports(true);
-        if std::env::var_os("PEERDESK_PARITY_SPACING").is_some_and(|v| v == "1") {
+        let spacing = std::env::var_os("PEERDESK_PARITY_SPACING").is_some_and(|v| v == "1");
+        let defer_probe = std::env::var_os("PEERDESK_DEFER_PROBE").is_some_and(|v| v == "1");
+        if spacing || defer_probe {
             media.set_planner_policy(peerdesk_core::media::planner::Policy {
-                spacing: true,
+                spacing,
+                defer_probe,
                 ..Default::default()
             });
-            crate::note!(info, "已开启稀疏画面校验包间隔试验");
+            crate::note!(info, "调度试验 spacing={spacing} defer_probe={defer_probe}");
         }
         let stage_on = caps.has(Caps::STAGE_TIMING);
         if stage_on {

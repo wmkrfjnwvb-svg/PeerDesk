@@ -24,6 +24,8 @@ pub struct Policy {
     pub next_refinement: bool,
     /// 低频小帧发生排队突增时，错开已经预算的单包校验。
     pub spacing: bool,
+    /// 远距离链路允许已等过操作时限的变化先于下一组起步探测。
+    pub defer_probe: bool,
     pub clock: bool,
     pub reserve: Reserve,
     pub repair: bool,
@@ -69,6 +71,7 @@ pub(super) struct Timing {
     pub(super) yielded_to: Option<(u32, Time)>,
     pub(super) coexisting: Option<Time>,
     spacing: bool,
+    pub(super) deferred_probe: Option<u32>,
     inter: Option<(Time, u64)>,
     interaction: Option<Interaction>,
     last_content: bool,
@@ -223,6 +226,10 @@ impl MediaSender {
     pub fn set_planner_policy(&mut self, policy: Policy) {
         if self.plan_policy != policy {
             self.timing = Timing::default();
+        }
+        if policy.defer_probe && self.codec == super::Codec::H264 {
+            // 与是否输出跟踪无关。只读已经确认的原片，不改变带宽估计。
+            self.network.observe_delivery();
         }
         self.plan_policy = policy;
     }

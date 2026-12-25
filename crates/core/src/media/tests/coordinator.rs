@@ -513,3 +513,105 @@ fn a_late_publication_renews_only_the_expired_protection_quote() {
         }
     }
 }
+
+fn probe_after_reference(step: u64, enabled: bool) -> (MediaSender, Pacer, Time) {
+    let mut tx = MediaSender::detached(
+        SenderConfig {
+            start_bps: 1_500_000,
+            deadline_us: 400_000,
+            ..SenderConfig::default()
+        },
+        Codec::H264,
+    );
+    tx.set_reports(true);
+    tx.set_planner_policy(planner::Policy {
+        defer_probe: enabled,
+        ..Default::default()
+    });
+    let job = tx.start_frame(Time(1), 400_000);
+    let packets = tx
+        .finish_frame(
+            Time(1),
+            &job,
+            Some(ownership_key_payload(6800, (640, 360))),
+            false,
+        )
+        .unwrap();
+    let mut arrivals = Vec::new();
+    for (seq, packet) in (1..).zip(&packets) {
+        tx.on_packet_sent(Time(5_000 * u64::from(seq)), seq, packet);
+        arrivals.push(Some(Time(200_000 + step * u64::from(seq))));
+    }
+    tx.screen_changed(Time(320_000));
+    let at = Time(450_000);
+    tx.on_feedback_datagram(
+        at,
+        &encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 1,
+                arrivals,
+            }),
+        ),
+    )
+    .unwrap();
+    assert!(!tx.key_pending());
+    tx.set_start_probe(true);
+    tx.probe_on_candidate(at, tx.rate_bps() * 3);
+    assert!(tx.pending_probe.is_some());
+    (tx, Pacer::new(at), at)
+}
+
+#[test]
+fn a_delayed_probe_rechecks_only_after_the_input_and_only_once() {
+    let (mut tx, mut pacer, _) = probe_after_reference(5_000, true);
+    let cluster = tx.pending_probe.unwrap();
+    assert!(tx.take_probes_for(&pacer).is_empty());
+    assert_eq!(tx.timing.deferred_probe, Some(cluster.id));
+    tx.resume_probe_after_send(&mut pacer);
+    assert!(pacer.is_empty());
+    tx.input_since = None;
+    tx.resume_probe_after_send(&mut pacer);
+    let grant = pacer.reserved();
+    let mut expected = Traffic::default();
+    expected.reserve_probes(cluster.packets);
+    assert_eq!(grant, expected);
+    tx.resume_probe_after_send(&mut pacer);
+    assert_eq!(pacer.reserved(), grant);
+    assert!(tx.pending_probe.is_none());
+}
+
+#[test]
+fn compressed_arrivals_disabled_policy_and_short_rtt_keep_the_original_order() {
+    for (step, enabled, rtt) in [
+        (1_000, true, 400_000),
+        (5_000, false, 400_000),
+        (5_000, true, 40_000),
+        (12_000, true, 400_000),
+    ] {
+        let (mut tx, pacer, _) = probe_after_reference(step, enabled);
+        tx.rtt_us = rtt;
+        assert_eq!(tx.take_probes_for(&pacer).len(), 1);
+        assert_eq!(tx.timing.deferred_probe, None);
+    }
+}
+
+#[test]
+fn deferred_probe_cannot_outlive_the_next_control_tick_or_a_cancelled_train() {
+    let (mut tx, pacer, now) = probe_after_reference(5_000, true);
+    assert!(tx.take_probes_for(&pacer).is_empty());
+    tx.on_tick(now.plus(START_PROBE_TICK_US));
+    assert_eq!(tx.take_probes_for(&pacer).len(), 1);
+    let (mut tx, mut pacer, _) = probe_after_reference(5_000, true);
+    assert!(tx.take_probes_for(&pacer).is_empty());
+    tx.input_since = None;
+    tx.set_start_probe(false);
+    tx.resume_probe_after_send(&mut pacer);
+    assert!(pacer.is_empty());
+    assert_eq!(tx.timing.deferred_probe, None);
+}

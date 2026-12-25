@@ -167,11 +167,66 @@ impl super::MediaSender {
         queued.wire_bytes().saturating_add(train.wire_bytes()) <= available
     }
 
+    // 空闲唤醒或批量收包会把一串原片压在很短的接收窗口中。这时把
+    // 画面放到探测前面，反而可能让画面承担唤醒等待。证据必须来自刚刚
+    // 发送的关键帧，且没有纠错替代、重传、缺报和显著压缩。
+    fn yield_start_probe(&self, id: u32) -> bool {
+        if !self.plan_policy.defer_probe
+            || self.codec != super::Codec::H264
+            || self.rtt_us < 200_000
+            || self.key_pending()
+            || self.last_frame != self.reference.anchor()
+            || !self
+                .input_since
+                .is_some_and(|at| self.clock.since(at) > super::planner::Deadline::TARGET_US)
+            || !self.start_probe.is_some_and(|p| {
+                p.id == id && self.clock.since(p.sent_at) < super::START_PROBE_TICK_US
+            })
+        {
+            return false;
+        }
+        let period = 1_000_000 / u64::from(self.cfg.fps.max(1));
+        let Some(span) = self.original_delivery(self.clock, period) else {
+            return false;
+        };
+        let sent = &self.network.attempts;
+        span.frames == 1
+            && matches!(span.state, crate::cc::delivery::State::Measured { .. })
+            && span.receive_us.saturating_mul(2) >= span.send_us
+            && span.receive_us <= span.send_us.saturating_mul(2)
+            && self
+                .recent
+                .back()
+                .is_some_and(|k| k.frame == self.last_frame && k.packets.len() == span.packets)
+            && sent.originals_delivered(self.last_frame)
+            && sent
+                .last_complete(self.last_frame)
+                .is_some_and(|t| span.age_us == Some(self.clock.since(t)))
+    }
+
+    /// 只在实际交网后调用。允许刚才让位的整组探测立即重查预算，
+    /// 避免拖到下一次控制器轮询，挡住第二幅输入。仍由节奏器发出。
+    pub fn resume_probe_after_send(&mut self, pacer: &mut crate::pacer::Pacer) {
+        let Some(id) = self.timing.deferred_probe else {
+            return;
+        };
+        if self.pending_probe.is_none_or(|p| p.id != id) {
+            self.timing.deferred_probe = None;
+            return;
+        }
+        if self.input_since.is_none() && pacer.is_empty() {
+            for probe in self.take_probes_for(pacer) {
+                pacer.push_probe(probe);
+            }
+        }
+    }
+
     /// 探测组按整体预留。若与已承诺的流量冲突，保留到下次检查，但不能晚于原有结论。
     pub fn take_probes_for(
         &mut self,
         pacer: &crate::pacer::Pacer,
     ) -> Vec<crate::cc::probe::ProbeCluster> {
+        self.timing.deferred_probe = None;
         let Some(cluster) = self.pending_probe else {
             return Vec::new();
         };
@@ -188,6 +243,10 @@ impl super::MediaSender {
         cost.reserve_probes(cluster.packets);
         let budget = self.send_budget(pacer);
         if budget.fits(cost.probe) || self.shares_key_deadline(cluster.id, cost, budget.reserved) {
+            if self.yield_start_probe(cluster.id) {
+                self.timing.deferred_probe = Some(cluster.id);
+                return Vec::new();
+            }
             self.take_probes()
         } else {
             Vec::new()
