@@ -8,6 +8,7 @@ from pathlib import Path
 def read(path):
     events, frames, packets, reads, samples = {}, {}, {}, {}, []
     pauses, relay = [], []
+    acquisition = {}
     reports, results = [], []
     # 单会话只有一个编码线程、一个解码线程。媒体库不知道视频帧号，
     # 内层时间点只能归到该线程当前正在处理的唯一帧。
@@ -37,10 +38,18 @@ def read(path):
                 if v in packets:
                     raise ValueError(f"{path}: 重复接收视频序号 {v}")
                 packets[v] = at
-            elif label == "read":
-                if int(ident) in reads:
-                    raise ValueError(f"{path}: 操作 {ident} 多次取图")
-                reads[int(ident)] = at
+            elif label in ("read_start", "read"):
+                op = int(ident)
+                points = acquisition.setdefault(op, {})
+                if label in points or len(usage) not in (0, 5):
+                    raise ValueError(f"{path}: 操作 {ident} 取图点重复或计数不完整")
+                points[label] = at
+                if cpu:
+                    points[label + "_cpu"] = int(cpu)
+                if usage:
+                    points[label + "_usage"] = tuple(map(int, usage))
+                if label == "read":
+                    reads[op] = at
             else:
                 if label in inner:
                     if inner[label] not in workers:
@@ -122,11 +131,19 @@ def read(path):
             parts["soft"] = f["compute"]
         if "payload_hash" in f:
             parts["payload_hash"] = f["payload_hash"]
-        for name, begin, end in (("encode", "encode_start", "encode_end"),
+        samples_for_read = acquisition[op]
+        if "read_start" in samples_for_read:
+            if not start - 2 <= samples_for_read["read_start"] <= reads[op]:
+                raise ValueError(f"{path}: 同步取图时间顺序错误 {op}")
+            if "read_start_cpu" in samples_for_read and "read_cpu" in samples_for_read:
+                parts["read_cpu"] = samples_for_read["read_cpu"] - samples_for_read["read_start_cpu"]
+        for name, begin, end in (("read", "read_start", "read"),
+                                 ("encode", "encode_start", "encode_end"),
                                  ("decode", "decode_start", "decode_end"),
                                  ("h264", "decode_start", "h264"),
                                  ("nv12", "h264", "nv12")):
-            before, after = f.get(begin + "_usage"), f.get(end + "_usage")
+            task = samples_for_read if name == "read" else f
+            before, after = task.get(begin + "_usage"), task.get(end + "_usage")
             if before and after:
                 parts[name + "_cpu_in"] = before[0]
                 parts[name + "_cpu_out"] = after[0]
@@ -140,7 +157,7 @@ def read(path):
 
 
 def summary(rows):
-    for k in ("read", "plan", "encode_queue", "encode", "encode_cpu", "return_to_host",
+    for k in ("read", "read_cpu", "read_minor", "plan", "encode_queue", "encode", "encode_cpu", "return_to_host",
               "packetize", "pace", "transport", "assemble", "decode_queue", "decode",
               "decode_cpu", "handoff", "post", "total", "convert", "soft", "h264", "nv12", "rest",
               "encode_minor", "decode_minor", "nv12_minor"):

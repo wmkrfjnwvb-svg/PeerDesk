@@ -207,7 +207,7 @@ mod timeline {
         let point = format!("{text},{cpu}");
         #[cfg(target_os = "linux")]
         let mut point = point;
-        // 只对编解码线程做同线程差分，异步会话可能在两次轮询之间换线程。
+        // 仅在同步取图和编解码任务内做差分，不能跨 await 比较线程。
         // 采样之后再取得缓冲锁，不把日志写入时间误当成一次上下文切换。
         #[cfg(target_os = "linux")]
         if let Some((stage, _)) = text.split_once(',') {
@@ -215,7 +215,9 @@ mod timeline {
             use std::fmt::Write;
             if matches!(
                 stage,
-                "encode_start"
+                "read_start"
+                    | "read"
+                    | "encode_start"
                     | "convert"
                     | "encode_end"
                     | "decode_start"

@@ -3,6 +3,7 @@
 """
 import argparse
 import csv
+import gzip
 import math
 import sys
 from collections import defaultdict
@@ -10,8 +11,17 @@ from pathlib import Path
 
 
 def load(path):
-    with path.open(newline="") as stream:
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", newline="") as stream:
         rows = list(csv.DictReader(stream))
+    if path.name.endswith("-paired.csv.gz"):
+        # 布里斯班的派生测量按其许可单列。缺少单列文件必须失败。
+        subdir = path.name.removesuffix("-paired.csv.gz") + "-by-sa"
+        with (path.parent / subdir / "paired.csv").open(newline="") as stream:
+            extra = list(csv.DictReader(stream))
+        if [(r["group"], r["case"]) for r in extra] != [("by-sa", "b464639f2003a6ee")]:
+            raise ValueError("布里斯班条目不匹配")
+        rows.extend(extra)
     index = {(r["group"], r["case"]): r for r in rows}
     if len(rows) != 5527 or len(index) != len(rows) or len({r["world_hash"] for r in rows}) != 5517:
         raise ValueError("全量条目或世界数不符")
@@ -44,6 +54,8 @@ def check(old, new):
                    p10_lt43=int(db is not None and db < 43), quality_down=int(quality_down),
                    capture_gt60=int(bool(row["capture_p95_us"]) and int(row["capture_p95_us"]) > 60000),
                    changes_measured=int(bool(row["p95_us"])),
+                   changes_missing=int(not row["p95_us"]),
+                   no_change_response=int(int(row["changes"]) > 0 and not row["p95_us"]),
                    changes_gt60=int(bool(row["p95_us"]) and int(row["p95_us"]) > 60000),
                    pending=int(row["pending"]), freezes=frozen,
                    more_freezes=int(frozen > int(ref["freezes"])), longer_gap=int(longer),
@@ -68,7 +80,7 @@ def main():
         writer.writerow(dict(group=group, **groups[group]))
     return 2 if any(total[k] for k in (
         "no_picture", "p10_lt43", "quality_down", "capture_gt60", "changes_gt60",
-        "pending", "more_freezes", "longer_gap", "regressions", "failed_w18")) else 0
+        "no_change_response", "pending", "more_freezes", "longer_gap", "regressions", "failed_w18")) else 0
 
 
 if __name__ == "__main__":

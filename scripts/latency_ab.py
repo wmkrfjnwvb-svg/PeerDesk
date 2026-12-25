@@ -2,6 +2,8 @@
 
 Emit a CSV row per transport connection. Use matching hardware, route, application
 and workload for comparisons. Do not average individual session percentiles.
+p95_le60 counts stamped responses only. Inspect unanswered, pending_at_close and
+shared_frame_inputs before comparing them to pixel-verified input latency.
 """
 import csv
 import gzip
@@ -10,7 +12,7 @@ from pathlib import Path
 import re
 import sys
 import tarfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 
 LIMIT = 64 << 20
@@ -25,7 +27,8 @@ FIELDS = (
     "decode_overflows max_display_gap_us pending_at_close"
 ).split()
 HEADER = ["session", "group", "host_ack", "host_log", "d3d11_seen", "coverage",
-          "stamped", *FIELDS, "detail_n", "omitted", "p50_ms", "p95_ms", "le75_pct"]
+          "stamped", *FIELDS, "detail_n", "omitted", "p50_ms", "p95_ms", "le75_pct",
+          "le60", "le60_pct", "gt60", "p95_le60", "shared_frame_inputs"]
 
 
 def lines(stream, name):
@@ -68,7 +71,7 @@ def audit(paths):
             if "latency_ab_summary v=1 " in line:
                 record = dict(re.findall(r"\b([a-z0-9_]+)=(NA|true|false|\d+)\b", line))
                 if all(i in record for i in ["stamped", *FIELDS[:-1]]):
-                    totals[key].add(tuple(record.get(i, "") for i in ["stamped", *FIELDS]))
+                    totals[key].add(tuple(record.get(i, "") for i in ["stamped", *FIELDS, "le60"]))
             elif "response_frame_us=" in line:
                 # Consecutive exports may include the same 35 seconds. The timestamp
                 # and entire line identify a window. Never deduplicate inside a window.
@@ -81,31 +84,38 @@ def audit(paths):
         if key[0] == "00000000" or len(end) > 1:
             yield [*output, "ambiguous_id", *([""] * (len(HEADER) - 6))]
             continue
-        stamped, *stats = next(iter(end), ["unknown"] + [""] * len(FIELDS))
+        stamped, *stats, reported60 = next(iter(end), ["unknown"] + [""] * (len(FIELDS) + 1))
+        frames = Counter()
         samples = []
         omitted = 0
         for line in details[key]:
             data = line.split("response_frame_us=", 1)[1].split(" ", 1)[0]
-            samples.extend(int(v) for v in re.findall(r"(?:^|,)\d{1,10}/(\d{1,10})(?=,|$)", data))
+            for frame, us in re.findall(r"(?:^|,)(\d{1,10})/(\d{1,10})(?=,|$)", data):
+                frames[int(frame)] += 1
+                samples.append(int(us))
             missing = re.search(r"\bomitted=(\d{1,10})\b", line)
             if missing:
                 omitted += int(missing[1])
         samples.sort()
         n = len(samples)
         within = sum(us <= 75_000 for us in samples)
+        within60 = sum(us <= 60_000 for us in samples)
         slow = sum(us > 200_000 for us in samples)
         if stamped == "false":
             coverage = "unstamped"
         elif not end:
             coverage = "no_summary"
-        elif omitted or (stats[0], stats[3], stats[4]) != (str(n), str(within), str(slow)):
+        elif (omitted or (stats[0], stats[3], stats[4]) != (str(n), str(within), str(slow))
+              or reported60 not in ("", str(within60))):
             coverage = "partial"
         else:
             coverage = "complete"
-        metrics = ["", "", ""]
+        metrics = [""] * 8
         if coverage == "complete" and n:
             metrics = [samples[math.ceil(n*p/100)-1] / 1000 for p in (50, 95)]
-            metrics.append(round(100 * within / n, 2))
+            metrics.extend([round(100 * within / n, 2), within60, round(100 * within60 / n, 2),
+                            n - within60, int(within60 >= math.ceil(n * 95 / 100)),
+                            sum(count for count in frames.values() if count > 1)])
         yield [*output, coverage, stamped, *stats, n, omitted, *metrics]
 
 

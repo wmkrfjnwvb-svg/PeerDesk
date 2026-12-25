@@ -66,6 +66,10 @@ impl ScreenSource for Capture {
             (value, desk.notify.is_some())
         };
         if self.sampled != Some(value) {
+            #[cfg(feature = "input-trace")]
+            if detail && value != 0 {
+                path::record(Instant::now(), format!("read_start,{value},0"));
+            }
             self.frame = Frame::rgb(screen(value, detail));
             #[cfg(feature = "input-trace")]
             if detail {

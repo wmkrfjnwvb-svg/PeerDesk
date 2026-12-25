@@ -40,6 +40,26 @@ class LatencyExport(unittest.TestCase):
         self.assertEqual((b["le75_pct"], b["p95_ms"], b["pending_at_close"]), (66.67, 210.001, "1"))
         self.assertEqual((c["host_ack"], c["coverage"], c["p50_ms"]), ("0", "partial", ""))
 
+    def test_exact_60_boundary_repeated_frames_and_summary_check(self):
+        tag = "ab_id=bcdef123 ab_group=B host_ack=1"
+        # 第 19 次恰好 60 ms。第 20 次超出 1 µs，和第 19 次共用一帧。
+        samples = ",".join([f"{i}/60000" for i in range(1, 20)] + ["19/60001"])
+        line = f"response_frame_us={samples} omitted=0 {tag}\n"
+        summary = (f"latency_ab_summary v=1 {tag} stamped=true responses=20 "
+                   "p50_ceil_ms=60 p95_ceil_ms=60 le75=20 gt200=0 unanswered=0 "
+                   "input_gap_gt200=0 decode_overflows=0 max_display_gap_us=20")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "input.log"
+            for suffix in ("", " le60=19 pending_at_close=0", " le60=20"):
+                log.write_text(line + summary + suffix, encoding="utf8")
+                row, = audit([log])
+                r = dict(zip(HEADER, row, strict=True))
+                if suffix == " le60=20":
+                    self.assertEqual((r["coverage"], r["p95_le60"]), ("partial", ""))
+                else:
+                    self.assertEqual((r["le60"], r["gt60"], r["le60_pct"]), (19, 1, 95.0))
+                    self.assertEqual((r["p95_le60"], r["shared_frame_inputs"]), (1, 2))
+
     def test_no_summary_or_missing_id_never_infers_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "partial.log"
