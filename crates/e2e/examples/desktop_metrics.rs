@@ -1,4 +1,4 @@
-//! desktop_metrics [--temporal] [--frames 新明细.csv] <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
+//! desktop_metrics [--temporal] [--frames 新明细.csv] [--decode-log 解码.csv] <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -97,6 +97,26 @@ fn write_events(writer: &mut impl Write, world: &World, events: &[Event]) -> io:
     Ok(())
 }
 
+/// 异步解码的实际入队、开工和计费来自同一次回放。输出在整场结束后写入。
+fn write_decode(writer: &mut impl Write, world: &World, outcome: &Outcome) -> io::Result<()> {
+    for r in &outcome.decode.records {
+        writeln!(
+            writer,
+            "{},{},{},{},{},{},{},{},{}",
+            world.hash,
+            r.frame_id,
+            r.enqueued.micros(),
+            r.started.micros(),
+            r.ready.micros(),
+            r.wall_us,
+            r.charged_us,
+            r.completed,
+            r.shown
+        )?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths = std::env::args_os().skip(1).peekable();
     let temporal = paths.peek().is_some_and(|name| name == "--temporal");
@@ -112,9 +132,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let mut decode = if paths.peek().is_some_and(|name| name == "--decode-log") {
+        paths.next();
+        let file = std::fs::File::create_new(paths.next().ok_or("缺少解码日志路径")?)?;
+        let mut writer = io::BufWriter::new(file);
+        writeln!(writer, "world_hash,frame_id,enqueued_us,started_us,ready_us,wall_us,charged_us,completed,shown")?;
+        Some(writer)
+    } else {
+        None
+    };
     if paths.len() == 0 {
         return Err(
-            "用法：desktop_metrics [--temporal] [--frames 新明细.csv] <文件.world>...".into(),
+            "用法：desktop_metrics [--temporal] [--frames 新明细.csv] [--decode-log 解码.csv] <文件.world>...".into(),
         );
     }
     let mut output = io::stdout().lock();
@@ -137,11 +166,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 outcome.quality.as_deref().ok_or("缺逐帧观测")?,
             )?;
         }
+        if let Some(writer) = &mut decode {
+            write_decode(writer, &world, &outcome)?;
+        }
         for row in rows(&world, &outcome) {
             writeln!(output, "{row}")?;
         }
     }
     if let Some(mut writer) = frames {
+        writer.flush()?;
+    }
+    if let Some(mut writer) = decode {
         writer.flush()?;
     }
     output.flush()?;
@@ -174,6 +209,31 @@ mod tests {
             hash: "abc".into(),
             scenario,
         }
+    }
+
+    #[test]
+    fn decode_log_preserves_unfinished_work_and_real_charge(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use peerdesk_core::Time;
+        use peerdesk_e2e::decode_time::DecodeRecord;
+        let world = fixture();
+        let mut outcome = world.run()?;
+        let mut bytes = Vec::new();
+        write_decode(&mut bytes, &world, &outcome)?;
+        assert!(bytes.is_empty());
+        outcome.decode.records.push(DecodeRecord {
+            frame_id: 3,
+            enqueued: Time(1),
+            started: Time(6),
+            ready: Time(106),
+            wall_us: 70,
+            charged_us: 100,
+            completed: false,
+            shown: false,
+        });
+        write_decode(&mut bytes, &world, &outcome)?;
+        assert_eq!(bytes, b"abc,3,1,6,106,70,100,false,false\n");
+        Ok(())
     }
 
     // 仅用于场景名不含逗号的测试。
