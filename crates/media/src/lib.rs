@@ -3283,7 +3283,8 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn prepared_software_output_matches_regular_decode_and_preserves_held_pictures() {
+    fn prepared_software_output_matches_regular_decode_and_preserves_held_pictures(
+    ) -> Result<(), &'static str> {
         let mut regular = H264Decoder::new().unwrap();
         let mut ready = AutoH264Decoder::with_hardware(None).unwrap();
         ready.prepare_output();
@@ -3298,12 +3299,12 @@ mod tests {
             let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
             let Picture::Nv12(expected) = regular.decode_picture(&header, data).unwrap().unwrap()
             else {
-                unreachable!()
+                return Err("常规软件解码没有输出 NV12");
             };
             let old = ready.soft.spare.as_ptr();
             let available = ready.soft.spare.capacity();
             let Picture::Nv12(got) = ready.decode_picture(&header, data).unwrap().unwrap() else {
-                unreachable!()
+                return Err("预分配缓冲的软件解码没有输出 NV12");
             };
             assert!(ready.soft.spare.is_empty());
             assert_eq!(expected, got);
@@ -3323,6 +3324,7 @@ mod tests {
         for (expected, got) in held {
             assert_eq!(expected, got);
         }
+        Ok(())
     }
 
     #[cfg(feature = "direct-rgb")]

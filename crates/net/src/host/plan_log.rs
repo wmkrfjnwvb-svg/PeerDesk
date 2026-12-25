@@ -1,7 +1,7 @@
 //! 按会话每秒聚合一次。检查次数不是等待时长，实际等待由 change_wait 单独计时。
 //! 快照只记录同一次检查的量，避免把不同时刻的峰值拼在一起。
 use peerdesk_core::media::admission::{Block, Decision};
-use peerdesk_core::media::planner::{FramePlan, Recheck};
+use peerdesk_core::media::planner::{Deadline, FramePlan, Recheck};
 use std::fmt::Write;
 
 #[derive(Default)]
@@ -18,6 +18,12 @@ pub(super) struct PlanLog {
     combined: u32,
     flight_without_queue: u32,
     worst: Option<Sample>,
+    operations: u32,
+    over: u32,
+    missed: u32,
+    unknown_encode: u32,
+    unknown_decode: u32,
+    max_estimate_us: u64,
 }
 
 struct Sample {
@@ -37,6 +43,18 @@ impl PlanLog {
     pub(super) fn polled(&mut self, changed: bool) {
         self.polls += 1;
         self.hits += u32::from(changed);
+    }
+
+    // 一次实际派发只计一次。不能把编码忙时重复的检查当成多笔操作。
+    pub(super) fn operation(&mut self, d: Deadline, age_us: u64) {
+        let estimate = d.operation_estimate_us(age_us);
+        let late = estimate > Deadline::TARGET_US;
+        self.operations += 1;
+        self.over += u32::from(late);
+        self.missed += u32::from(late && d.estimate_us(0) <= Deadline::TARGET_US);
+        self.unknown_encode += u32::from(d.encode_us.is_none());
+        self.unknown_decode += u32::from(d.decode_us.is_none());
+        self.max_estimate_us = self.max_estimate_us.max(estimate);
     }
 
     pub(super) fn observe(&mut self, plan: &FramePlan) {
@@ -115,6 +133,10 @@ impl PlanLog {
         } else {
             line.push_str("NA");
         }
+        if w.operations != 0 {
+            let _ = write!(line, " op_starts={} op_over75={} op_change_missed={} op_unknown_encode={} op_unknown_decode={} op_max_est_us={}",
+                w.operations, w.over, w.missed, w.unknown_encode, w.unknown_decode, w.max_estimate_us);
+        }
         if w.polls != 0 || w.held != 0 {
             let _ = write!(line, " {}", checks());
         }
@@ -130,6 +152,31 @@ mod tests {
     use peerdesk_core::pacer::Pacer;
     use peerdesk_core::video::Codec;
     use peerdesk_core::Time;
+
+    #[test]
+    fn operation_replaces_change_age_and_keeps_unknown_costs_visible() {
+        let mut log = PlanLog::default();
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.screen_changed(Time(1));
+        log.observe(&tx.plan_frame(
+            Time(2),
+            &Pacer::new(Time::ZERO),
+            true,
+            Capture::Interactive,
+            false,
+        ));
+        let d = super::Deadline {
+            age_us: 5_000,
+            rtt_us: 40_000,
+            queued_us: 2_000,
+            encode_us: Some(5_000),
+            decode_us: None,
+        };
+        log.operation(d, 30_000);
+        log.operation(d, 40_000);
+        assert!(log.take_line().unwrap_or_default().contains("op_starts=2 op_over75=1 op_change_missed=1 op_unknown_encode=0 op_unknown_decode=2 op_max_est_us=85000"));
+        assert!(log.take_line().is_none());
+    }
 
     #[test]
     fn sample_retains_joint_pressure_and_resets() {

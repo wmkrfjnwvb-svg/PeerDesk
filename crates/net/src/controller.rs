@@ -1015,14 +1015,16 @@ pub async fn run(
                         event,
                         InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. }
                     );
+                    // 两种算法从同一次入队前采样开始，排队耗时也属于操作。
+                    // 取两次时钟会令同一帧的旧读数反而更大，尤其在毫秒边界。
+                    let at = peerdesk_core::reaction::counts(&event).then(|| link.now());
                     if press && waiting_input.is_none() {
-                        waiting_input = Some(link.now());
+                        waiting_input = at;
                     }
                     // 新算法：每次按键、点击、打的字都记序号，等第一幅带上它的画面
-                    let counted = peerdesk_core::reaction::counts(&event);
                     sender.push(event);
-                    if stamped && counted {
-                        tracker.sent(link.now(), sender.next_seq().wrapping_sub(1));
+                    if let Some(at) = at.filter(|_| stamped) {
+                        tracker.sent(at, sender.next_seq().wrapping_sub(1));
                     }
                     input_sent = input_sent.saturating_add(1);
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());

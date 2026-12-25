@@ -807,6 +807,12 @@ impl MediaSender {
         }
     }
 
+    /// 仅供仿真续接上一帧之前的帧率历史。不会伪造网络确认、队列或媒体参考。
+    #[cfg(feature = "network-trace")]
+    pub fn restore_replay_governor(&mut self, governor: FpsGovernor) {
+        self.governor = governor;
+    }
+
     /// 编码格式。
     #[must_use]
     pub const fn codec(&self) -> Codec {

@@ -1678,6 +1678,11 @@ impl Accepted {
                     let now = link.now();
                     let plan = media.plan_frame(now, &pacer, pacing, capture, encoding);
                     planning.observe(&plan);
+                    if plan.opportunity().decision() == Decision::Start {
+                        if let Some(age) = stamper.pending_age_us(now) {
+                            planning.operation(plan.resources().deadline, age);
+                        }
+                    }
                     let decision = plan.opportunity().decision();
                     let recheck = plan.recheck();
                     let Some(start) = plan.into_start() else {

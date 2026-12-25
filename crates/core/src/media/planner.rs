@@ -134,6 +134,13 @@ pub struct Deadline {
 impl Deadline {
     pub const TARGET_US: u64 = 75_000;
 
+    /// 同一个决策点，改从被控端注入算起。RTT 仍只计一次，已发生的
+    /// 调度等待包含在操作年龄内。仅用于实机对照与回放，不改变准入。
+    #[must_use]
+    pub fn operation_estimate_us(self, age_us: u64) -> u64 {
+        Self { age_us, ..self }.estimate_us(0)
+    }
+
     #[must_use]
     pub fn estimate_us(self, wait_us: u64) -> u64 {
         let service = wait_us.saturating_add(self.encode_us.unwrap_or_default());

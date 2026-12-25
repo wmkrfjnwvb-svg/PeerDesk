@@ -20,6 +20,7 @@ pub mod gate_stats;
 pub mod homes;
 pub mod motion;
 pub mod nettype;
+pub mod operation;
 pub mod pdsr_join;
 #[cfg(feature = "h264-plan-clock")]
 mod planner_trials;

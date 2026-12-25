@@ -274,6 +274,15 @@ impl HostStamper {
         self.pending.is_some()
     }
 
+    /// 从最早仍待派发的有效操作算起。变化后排队已包含在内，不能再加一遍。
+    #[must_use]
+    pub fn pending_age_us(&self, now: Time) -> Option<u64> {
+        self.pending.map(|p| {
+            p.inject_to_change_us
+                .saturating_add(now.since(p.changed_at))
+        })
+    }
+
     /// 这一轮想编但被网络挡住了（在途上限、发送节奏）。没有等着的带输入的变化时什么也不做。
     pub const fn gated(&mut self) {
         if let Some(p) = self.pending.as_mut() {
@@ -834,6 +843,19 @@ mod tests {
         h.dispatched(t(3511), 2);
         let stamp = h.encoded(t(3520), 2).unwrap();
         assert_eq!((stamp.inputs, stamp.inject_to_change_us), (2, 10_000));
+    }
+
+    #[test]
+    fn operation_age_follows_the_stamp_until_dispatch() {
+        let mut h = HostStamper::new();
+        h.injected(t(1), 1);
+        assert_eq!(h.pending_age_us(t(2)), None);
+        h.changed(t(41), Busy::Idle);
+        h.injected(t(43), 2);
+        h.changed(t(44), Busy::Idle);
+        assert_eq!(h.pending_age_us(t(51)), Some(50_000));
+        h.dispatched(t(52), 1);
+        assert_eq!(h.pending_age_us(t(53)), None);
     }
 
     #[test]
