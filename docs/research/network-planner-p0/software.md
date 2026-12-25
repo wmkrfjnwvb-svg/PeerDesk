@@ -58,4 +58,4 @@ Linux 真实 QUIC 回环。使用[同一组 72 次操作](worker.md)，前台路
 
 hold4 的转换 P50 从 203 降到 142 µs，P95 从 1.704 降到 1.388 ms。候选逐轮操作 P95 69.925、69.576、64.901、64.647 ms，但第 2 轮对照 P95 只有 64.020 ms。两侧的线程等待也不同，不能把总延迟差解释为转换节省。所有轮次 76 帧交付，14,501 字节，零过期、坏帧，逐操作亮度 PSNR 相等。
 
-holdlive 第 50 次操作首先超过 75 ms，取图后 25.782 → 87.693 ms，合计 54.106 → 117.441 ms。不同预备策略另作单场，combo1 第 2 次即出现候选超标。两组均未扩大，未达成验收。启用两项 RGB 功能的媒体单测 365 项、加追踪的媒体 clippy 严格检查通过。[逐轮](evidence/t10-retain.csv) · [逐操作](evidence/t10-retain-ops.csv) · 原始日志在 `/workspace/p4/{hold1,hold4,holdlive,combo1}`。实机为硬件编解码，另见 [Windows 控制 Mac](windows-mac.md)。
+holdlive 第 50 次操作首先超过 75 ms，取图后 25.782 → 87.693 ms，合计 54.106 → 117.441 ms。不同预备策略另作单场，combo1 第 1 次双方均超标，第 2 次对照 64.189 ms、候选 78.092 ms。两组均未扩大，未达成验收。启用两项 RGB 功能的媒体单测 365 项、加追踪的媒体 clippy 严格检查通过。[逐轮](evidence/t10-retain.csv) · [逐操作](evidence/t10-retain-ops.csv) · 原始日志在 `/workspace/p4/{hold1,hold4,holdlive,combo1}`。实机为硬件编解码，另见 [Windows 控制 Mac](windows-mac.md)。

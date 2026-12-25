@@ -1,0 +1,183 @@
+diff --git a/crates/media/src/d3d11dec.rs b/crates/media/src/d3d11dec.rs
+index e179a71..708e3a5 100644
+--- a/crates/media/src/d3d11dec.rs
++++ b/crates/media/src/d3d11dec.rs
+@@ -763,8 +763,11 @@ impl D3d11Decoder {
+                 {
+                     return Ok(Output::Gpu(image));
+                 }
+-                // 驱动不支持或三张快照仍被占用，后续在解码线程读回，绝不等待界面。
+-                this.snapshots = None;
++                // 三张快照仍被界面占用时，本帧直接读回，下一帧重新检查。
++                // 只在永久回退后释放整个池，不等待界面，不复用未归还的纹理。
++                if pool.disabled() {
++                    this.snapshots = None;
++                }
+             }
+             this.read_surface(frame, shown)
+                 .map(|p| Output::Nv12(p.into()))
+diff --git a/crates/media/src/d3d11dec/display.rs b/crates/media/src/d3d11dec/display.rs
+index 22c889d..a306faf 100644
+--- a/crates/media/src/d3d11dec/display.rs
++++ b/crates/media/src/d3d11dec/display.rs
+@@ -28,6 +28,8 @@ const MAX_SNAPSHOTS: usize = 3;
+ pub(crate) struct Pool {
+     status: DirectStatus,
+     slots: Vec<Arc<Snapshot>>,
++    busy_frames: u64,
++    resumed: bool,
+ }
+
+ #[derive(Debug)]
+@@ -46,9 +48,15 @@ impl Pool {
+         Self {
+             status,
+             slots: Vec::new(),
++            busy_frames: 0,
++            resumed: false,
+         }
+     }
+
++    pub(super) fn disabled(&self) -> bool {
++        self.status.state() == DirectState::Fallback
++    }
++
+     pub(crate) fn snapshot(
+         &mut self,
+         texture: &ID3D11Texture2D,
+@@ -69,8 +77,23 @@ impl Pool {
+             self.status.fallback("帧头与解码输出尺寸不符");
+             return None;
+         }
+-        match self.copy(texture, slice, size, started) {
+-            Ok(image) => Some(image),
++        let Some(slot) = self.status.snapshot_slot(&self.slots, MAX_SNAPSHOTS) else {
++            if !self.disabled() {
++                self.busy_frames = self.busy_frames.saturating_add(1);
++                if self.busy_frames == 1 {
++                    log::info!("D3D11 三张快照仍在使用，本帧读回，保留直显池");
++                }
++            }
++            return None;
++        };
++        match self.copy(texture, slice, size, started, slot) {
++            Ok(image) => {
++                if self.busy_frames > 0 && !self.resumed {
++                    self.resumed = true;
++                    log::info!("D3D11 已重新提交快照，此前临时读回 {} 帧", self.busy_frames);
++                }
++                Some(image)
++            }
+             Err(why) => {
+                 self.status.fallback(&why);
+                 None
+@@ -84,6 +107,7 @@ impl Pool {
+         slice: u32,
+         size: (u16, u16),
+         started: Instant,
++        slot: usize,
+     ) -> Result<Arc<Snapshot>, String> {
+         let mut desc = D3D11_TEXTURE2D_DESC::default();
+         // SAFETY: 输出参数指向栈变量。source 在拷贝命令提交前仍由解码器持有。
+@@ -101,17 +125,13 @@ impl Pool {
+         let device = unsafe { source.GetDevice() }.map_err(|e| e.to_string())?;
+         let context = unsafe { device.GetImmediateContext() }.map_err(|e| e.to_string())?;
+         let coded = (desc.Width, desc.Height);
+-        let slot = self.slots.iter().position(|s| Arc::strong_count(s) == 1);
+-        let image = if let Some(i) = slot {
+-            let entry = self.slots.get_mut(i).ok_or("无法复用快照")?;
++        let image = if slot < self.slots.len() {
++            let entry = self.slots.get_mut(slot).ok_or("无法复用快照")?;
+             if entry.device != device || entry.coded != coded {
+                 *entry = Arc::new(Snapshot::new(device, desc, started, self.status.clone())?);
+             }
+             entry
+         } else {
+-            if self.slots.len() >= MAX_SNAPSHOTS {
+-                return Err("三张快照仍在使用，不再排队".into());
+-            }
+             let image = Snapshot::new(device, desc, started, self.status.clone())?;
+             self.slots.push(Arc::new(image));
+             self.slots.last_mut().ok_or("无法取得快照")?
+@@ -304,10 +324,26 @@ mod tests {
+         assert_eq!(original.read_nv12().unwrap(), reference);
+         assert_ne!(replacement.read_nv12().unwrap(), reference);
+         drop(replacement);
+-        let _b = capture(&mut pool).unwrap();
++        let b = capture(&mut pool).unwrap();
+         let _c = capture(&mut pool).unwrap();
+         assert_eq!(pool.slots.len(), MAX_SNAPSHOTS);
++        status.activate();
+         assert!(capture(&mut pool).is_none());
++        assert!(!pool.disabled());
++        assert_eq!(pool.busy_frames, 1);
++        assert!(!pool.resumed);
++        assert!(!original.disabled());
++        assert_eq!(status.state(), DirectState::Active);
++        drop(b);
++        let recovered = capture(&mut pool).unwrap();
++        assert!(pool.resumed);
++        assert_eq!(pool.slots.len(), MAX_SNAPSHOTS);
++        assert_ne!(recovered.read_nv12().unwrap(), reference);
++        assert_eq!(original.read_nv12().unwrap(), reference);
++        assert!(pool
++            .snapshot(&texture, 1, (32, 16), (33, 10), Instant::now())
++            .is_none());
++        assert!(pool.disabled());
+         assert!(original.disabled());
+         assert_eq!(status.state(), DirectState::Fallback);
+         drop(pool);
+diff --git a/crates/media/src/direct_status.rs b/crates/media/src/direct_status.rs
+index 3a49d57..c2a7fdd 100644
+--- a/crates/media/src/direct_status.rs
++++ b/crates/media/src/direct_status.rs
+@@ -86,6 +86,19 @@ impl DirectStatus {
+         }
+     }
+
++    /// 返回可独占使用的槽位。等于当前长度时可以新增一张。
++    /// 快照未归还只影响这一帧，真实设备或导入错误仍会永久关闭直显。
++    #[cfg(any(all(windows, feature = "soft"), test))]
++    pub(crate) fn snapshot_slot<T>(&self, slots: &[Arc<T>], limit: usize) -> Option<usize> {
++        if !matches!(self.state(), DirectState::Trying | DirectState::Active) {
++            return None;
++        }
++        slots
++            .iter()
++            .position(|s| Arc::strong_count(s) == 1 && Arc::weak_count(s) == 0)
++            .or_else(|| (slots.len() < limit).then_some(slots.len()))
++    }
++
+     #[cfg(any(all(windows, feature = "soft"), test))]
+     pub(crate) fn activate(&self) {
+         // 旧快照可能在解码器回退后才完成导入，绝不能再次标记成已启用。
+@@ -114,6 +127,29 @@ impl DirectStatus {
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn snapshot_pressure_never_disables_direct_or_overwrites_the_renderer() {
++        let status = DirectStatus::for_platform(true);
++        status.configure(Some(true), || false);
++        let slots = [Arc::new(0), Arc::new(1), Arc::new(2)];
++        let renderer = slots.clone();
++        assert_eq!(status.snapshot_slot(&slots[..2], 3), Some(2));
++        assert_eq!(status.snapshot_slot(&slots, 3), None);
++        assert_eq!(status.state(), DirectState::Trying);
++        status.activate();
++        for _ in 0..10 {
++            assert_eq!(status.snapshot_slot(&slots, 3), None);
++        }
++        assert_eq!(status.state(), DirectState::Active);
++        assert_eq!(status.reason(), None);
++        let [_first, released, _last] = renderer;
++        drop(released);
++        assert_eq!(status.snapshot_slot(&slots, 3), Some(1));
++        status.fallback("设备丢失");
++        assert_eq!(status.snapshot_slot(&slots, 3), None);
++        assert_eq!(status.reason(), Some("设备丢失"));
++    }
++
+     #[test]
+     fn explicit_options_override_defaults_without_crossing_sessions() {
+         let direct = DirectStatus::for_platform(true);
