@@ -2,7 +2,7 @@
 
 ## 当前分支交接 · 2026-12-24　统一网络调度 P0
 
-第 10 轮从 `cfa3db6` 继续，先看[跨洋基线与逐事件证据](research/network-planner-p0/ocean.md)。A3 基线 4,035 次冻结，跨洋占 2,474 次。第 9 轮作对照，跨洋 23 场局部 270 → 268。先打[全平台测试包](mobile-tools.md)，两项被控端试验默认关闭，尚未完成全量验收。
+第 10 轮从 `cfa3db6` 继续，先看[跨洋基线与逐事件证据](research/network-planner-p0/ocean.md)。A3 基线 4,035 次冻结，跨洋占 2,474 次。第 9 轮作对照，跨洋 23 场局部 270 → 268，A3 全组 4,035 → 4,033，未发现配对退步。[全平台测试包](mobile-tools.md)基于 `440522b`，两项被控端试验默认关闭。异步解码换窗和约 40 ms 实时回环均未通过稳定验收。
 
 第 9 轮从 `perf/unified-network-planner@9579674` 接手。先看[完整输入清单与复现、回归定位](research/network-planner-p0/full.md)和[回环 219 ms 峰值复查](research/network-planner-p0/worker.md)。调度候选 `ecc4bd4` 仅在自有 H.264 仿真通过显式开关启用，产品和 WebRTC 默认路径未启用。RTT 约 40 ms 的双机目标仍是 P50 ≤ 65 ms、逐轮 P95 ≤ 75 ms，画质不降、卡顿不增。
 
