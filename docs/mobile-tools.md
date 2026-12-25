@@ -1,6 +1,25 @@
 # PeerDesk 跨平台测试包
 
-本轮基于剪贴板重构分支 `03dba16c`。包含桌面、移动端、管理台和 Linux 密码回退。自适应算法仍在独立分支。请将两端升级为同一版，沿用旧协议的客户端无法同步新版剪贴板。
+本轮来自 `perf/unified-network-planner` 分支。请让两端使用同一测试包。旧协议的客户端无法同步新版剪贴板。构建仅供测试，未通过双机延迟和全部链路验收。
+
+## 桌面延迟测试
+
+先正常启动两端记录基线。再完全退出被控端桌面应用，包括托盘，保留相同分辨率、帧率、编码方式和链路。每轮只开一个开关，重新连接。命令在被控端执行。关闭应用后用常规方式重新启动即可恢复默认值。单独运行的系统服务不会继承当前终端的开关。
+
+| 场景 | 被控端开关 | 观察项 |
+| --- | --- | --- |
+| RTT 约 40 ms | `PEERDESK_FOREGROUND=1` | 输入触发采集和静态补清让位。记录每轮操作到画面更新的 P50、P95 和峰值 |
+| 高 RTT 的稀疏输入 | `PEERDESK_PARITY_SPACING=1` | 自有 H.264 链路有单包 RS 校验且观测到延迟尖峰时，可将本来的校验错开 8 ms。原包若丢失，恢复可能晚到。观察打字、静止后更新、滚动与视频的冻结、最长间隔和清晰度 |
+
+Windows 便携包解压后，在含 `peerdesk.exe` 的目录使用 PowerShell。下面的命令开启前台试验，仅影响这一份程序。
+
+```powershell
+$env:PEERDESK_FOREGROUND = '1'
+Start-Process -FilePath .\peerdesk.exe
+Remove-Item Env:PEERDESK_FOREGROUND
+```
+
+macOS 被控端可用 `PEERDESK_FOREGROUND=1 /Applications/PeerDesk.app/Contents/MacOS/peerdesk`。Linux 被控端可用 `PEERDESK_FOREGROUND=1 peerdesk`。测试跨洋时将命令中的变量名全部换成 `PEERDESK_PARITY_SPACING`。会话日志出现“已开启稀疏画面校验包间隔试验”表示配置已加载，实际触发仍取决于链路。两个开关默认都关闭。仿真专用的策略组合没有在桌面端自动开启。
 
 ## 选择安装包
 

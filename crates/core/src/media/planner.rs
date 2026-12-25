@@ -22,6 +22,8 @@ pub struct Policy {
     pub anticipate: bool,
     /// 已交完的静态帧仅因冗余超过半个窗口，且传输时间已挤占操作时限时，预留下一拍。
     pub next_refinement: bool,
+    /// 低频小帧发生排队突增时，错开已经预算的单包校验。
+    pub spacing: bool,
     pub clock: bool,
     pub reserve: Reserve,
     pub repair: bool,
@@ -66,6 +68,7 @@ pub(super) struct Timing {
     #[cfg(feature = "h264-plan-repair")]
     pub(super) yielded_to: Option<(u32, Time)>,
     pub(super) coexisting: Option<Time>,
+    spacing: bool,
     inter: Option<(Time, u64)>,
     interaction: Option<Time>,
     pub(super) last_change: Option<Time>,
@@ -141,6 +144,41 @@ impl Deadline {
 }
 
 impl MediaSender {
+    /// 入队刚完成的画面。只有原片和等长冗余能在一个包的预算内时才考虑错开。
+    /// 单向传播用 RTT 的一半估算，剩余时间不足一个帧周期时，短暂的排队也会超时。
+    pub fn enqueue_frame(&mut self, now: Time, pacer: &mut Pacer, out: Vec<super::Outgoing>) {
+        if self.plan_policy.spacing && !out.is_empty() {
+            const GAP_US: u64 = INPUT_WINDOW_US / 2;
+            let slack = 200_000u64.saturating_sub(self.rtt_us / 2);
+            let period = 1_000_000 / u64::from(self.fps().max(1));
+            // 约 10 Hz 的稀疏更新可能反复触发省电唤醒。看到一整拍延迟后，
+            // 仅在同一串小帧内维持间隔，一旦断流或开始连续运动即复位。
+            let sparse = self
+                .recent
+                .iter()
+                .nth_back(1)
+                .is_some_and(|p| (80_000..=125_000).contains(&now.since(p.published)));
+            let pair = matches!(out.as_slice(), [data, check] if data.flags == 0 && check.flags == super::FLAG_PARITY
+                && data.body.len() + check.body.len() <= crate::proto::MAX_DATAGRAM);
+            self.timing.spacing = sparse
+                && pair
+                && (GAP_US..=period).contains(&slack)
+                && self.codec == super::Codec::H264
+                && self.fec == super::Fec::Rs
+                && self.reports
+                && pacer.is_empty()
+                && !self.key_pending()
+                && (self.timing.spacing
+                    || self
+                        .last_observation()
+                        .is_some_and(|o| u64::from(o.feedback.queue_delay_us) >= period));
+            if self.timing.spacing {
+                pacer.space_pair(self.last_frame, now.plus(GAP_US));
+            }
+        }
+        pacer.push(out);
+    }
+
     /// 创建会话时设置。调度器只读本会话已经收到的信号。
     pub fn set_planner_policy(&mut self, policy: Policy) {
         if self.plan_policy != policy {

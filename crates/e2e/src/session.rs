@@ -980,7 +980,7 @@ impl<'a> Pair<'a> {
                         }
                     }
                 }
-                self.pacer.push(out);
+                self.tx.enqueue_frame(self.now, &mut self.pacer, out);
             }
             self.send(net)?;
         }
@@ -1136,7 +1136,7 @@ impl<'a> Pair<'a> {
                 }
             }
         }
-        self.pacer.push(out);
+        self.tx.enqueue_frame(self.now, &mut self.pacer, out);
         Ok(true)
     }
 

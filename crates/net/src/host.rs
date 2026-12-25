@@ -1035,6 +1035,13 @@ impl Accepted {
         );
         crate::note!(info, "内容策略：{}", opts.policy.name);
         media.set_reports(true);
+        if std::env::var_os("PEERDESK_PARITY_SPACING").is_some_and(|v| v == "1") {
+            media.set_planner_policy(peerdesk_core::media::planner::Policy {
+                spacing: true,
+                ..Default::default()
+            });
+            crate::note!(info, "已开启稀疏画面校验包间隔试验");
+        }
         let stage_on = caps.has(Caps::STAGE_TIMING);
         if stage_on {
             media.enable_stage_timing();
@@ -1362,7 +1369,7 @@ impl Accepted {
                         buffer.queued(bytes, link.now(), &out, finish_ns, fec);
                     }
                     buffer.trains.ready(frame_id, || link.now());
-                    pacer.push(out);
+                    media.enqueue_frame(link.now(), &mut pacer, out);
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }

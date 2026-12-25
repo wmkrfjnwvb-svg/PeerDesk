@@ -121,6 +121,8 @@ pub struct Pacer {
     tokens: i64,
     last: Time,
     no_burst_until: Time,
+    /// 仅队尾一个冗余包适用。新媒体或补片到达时不阻塞它们。
+    spaced: Option<(u32, Time)>,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
     probes: VecDeque<(ProbeCluster, u32, Option<Time>)>,
 }
@@ -135,6 +137,7 @@ impl Pacer {
             tokens: i64::MAX,
             last: now,
             no_burst_until: Time::ZERO,
+            spaced: None,
             probes: VecDeque::new(),
         }
     }
@@ -186,6 +189,19 @@ impl Pacer {
     /// 一帧的分片排到队尾。
     pub fn push(&mut self, out: Vec<Outgoing>) {
         self.queue.extend(out);
+    }
+
+    pub(crate) fn space_pair(&mut self, id: u32, until: Time) {
+        self.spaced = Some((id, until));
+    }
+
+    fn parity_due(&self) -> Option<Time> {
+        let (id, time) = self.spaced?;
+        let packet = self.queue.front()?;
+        (self.queue.len() == 1
+            && packet.flags & crate::media::FLAG_PARITY != 0
+            && packet.fragment == Some((id, 0)))
+        .then_some(time)
     }
 
     /// 重传的分片插到队首（按原顺序）。
@@ -336,7 +352,7 @@ impl Pacer {
     }
 
     fn pop_media(&mut self, out: &mut Vec<Outgoing>) {
-        while self.tokens > 0 {
+        while self.tokens > 0 && self.parity_due().is_none_or(|due| due <= self.last) {
             let Some(o) = self.queue.pop_front() else {
                 break;
             };
@@ -360,14 +376,15 @@ impl Pacer {
         if self.queue.is_empty() {
             return None;
         }
+        let due = self.parity_due().unwrap_or(Time::ZERO);
         if self.tokens > 0 {
-            return Some(now);
+            return Some(now.max(due));
         }
         let deficit =
             u64::try_from(self.tokens.saturating_neg().saturating_add(1)).unwrap_or(u64::MAX);
         let bps = self.limited_rate(rate_bps).max(1);
         let wait = deficit.saturating_mul(8_000_000).div_ceil(bps);
-        Some(self.last.plus(wait.max(1)))
+        Some(self.last.plus(wait.max(1)).max(due))
     }
 }
 
@@ -494,6 +511,54 @@ mod tests {
         p.push_front(repairs(9));
         assert_eq!(rate(&p), 4_000_000);
         assert_eq!(p.dispatch_bps(4_000_000, 2_000_000), 4_000_000);
+    }
+
+    fn spaced_pair() -> Pacer {
+        let mut p = Pacer::new(Time::ZERO);
+        let mut pair = pkt(2);
+        for packet in &mut pair {
+            packet.fragment = Some((7, 0));
+        }
+        pair[1].flags = crate::media::FLAG_PARITY;
+        p.space_pair(7, Time(8_000));
+        p.push(pair);
+        p
+    }
+
+    #[test]
+    fn only_redundancy_waits_and_uses_normal_credit() {
+        let mut p = spaced_pair();
+        let rate = 8_000_000;
+        let batch = p.pop_ready(Time::ZERO, rate);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].flags, 0);
+        assert_eq!(p.next_due(Time::ZERO, rate), Some(Time(8_000)));
+        assert!(p.pop_ready(Time(7_999), rate).is_empty());
+        let sent = p.dispatch(Time(8_000), rate);
+        assert_eq!(sent.packets.len(), 1);
+        assert_eq!(sent.credit.ready - sent.credit.after, 1_000);
+        assert!(p.is_empty());
+        let mut p = spaced_pair();
+        p.tokens = 1;
+        assert_eq!(p.pop_ready(Time::ZERO, 400_000).len(), 1);
+        assert_eq!(p.next_due(Time::ZERO, 400_000), Some(Time(20_000)));
+    }
+
+    #[test]
+    fn parity_spacing_never_blocks_new_work_or_resurrects_cancelled_packets() {
+        let rate = 8_000_000;
+        let mut p = spaced_pair();
+        p.pop_ready(Time::ZERO, rate);
+        p.push_front(repairs(1));
+        assert_eq!(p.next_due(Time(1), rate), Some(Time(1)));
+        assert_eq!(p.pop_ready(Time(1), rate), repairs(1));
+        p.push(pkt(1));
+        assert_eq!(p.pop_ready(Time(2), rate).len(), 2);
+        let mut p = spaced_pair();
+        p.pop_ready(Time::ZERO, rate);
+        p.retain(|_| false);
+        assert_eq!(p.next_due(Time(8_000), rate), None);
+        assert!(p.pop_ready(Time(8_000), rate).is_empty());
     }
 
     #[test]
