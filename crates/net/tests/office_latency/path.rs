@@ -106,7 +106,12 @@ fn quality(picture: &Picture, id: u8) -> f64 {
 
 impl Trace {
     pub fn report(&self, sent: &[Instant]) {
+        // 定时器追赶可能把相隔 43 ms 的操作挤到一起，短延迟的后一次重绘
+        // 反而先完成。全量打印首图测量，再标记不可逐帧对照的样本。
         let mut missing = 0;
+        let mut previous = None;
+        let mut reordered = 0;
+        let mut peak_gap_us = 0;
         for (n, &at) in sent.iter().enumerate() {
             let id = u8::try_from(n + 1).unwrap();
             let time = |v: &[(u8, Instant)]| v.iter().find(|p| p.0 == id).map(|p| p.1);
@@ -121,6 +126,19 @@ impl Trace {
             let ready = time(&self.ready).unwrap();
             let picked = time(&self.picked).unwrap();
             assert!(at <= injected && injected <= ready && ready <= picked && picked <= *shown);
+            if let Some((last_ready, last_shown)) = previous {
+                if ready < last_ready || *shown < last_shown {
+                    eprintln!(
+                        "order_change={id} draw={} shown={}",
+                        ready < last_ready,
+                        *shown < last_shown
+                    );
+                    reordered += 1;
+                }
+                peak_gap_us =
+                    peak_gap_us.max(shown.saturating_duration_since(last_shown).as_micros());
+            }
+            previous = Some((ready, *shown));
             eprintln!(
                 "sample={id},{},{},{},{},{},{},{:.6}",
                 at.duration_since(sent[0]).as_micros(),
@@ -132,7 +150,9 @@ impl Trace {
                 quality(picture, id)
             );
         }
+        eprintln!("fixture_reordered={reordered} max_first_response_gap_us={peak_gap_us}");
         assert_eq!(missing, 0);
+        assert_eq!(reordered, 0, "重绘或首图交付乱序，保留日志并检查首个差异");
     }
 }
 

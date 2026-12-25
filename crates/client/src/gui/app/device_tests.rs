@@ -79,6 +79,48 @@ fn run(online: bool, open: OpenState, frames: Vec<Vec<Event>>) -> (bool, Vec<Act
 }
 
 #[test]
+fn latency_switch_and_device_label_share_the_selection_in_both_languages() {
+    for s in [&ZH, &crate::gui::i18n::EN] {
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        let mut selected = false;
+        let mut frame = |compact: bool, events| {
+            let width = if compact { 190. } else { 338. };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(width, 36.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let layout = if compact {
+                            Layout::right_to_left(Align::Center)
+                        } else {
+                            Layout::left_to_right(Align::Center)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            latency_choice(ui, &Palette::LIGHT, s, &mut selected, !compact);
+                            assert!(ui.min_rect().width() <= width + 1.);
+                            assert!(ui.min_rect().height() <= 36.);
+                        });
+                    });
+            });
+            selected
+        };
+        assert!(!frame(false, vec![]));
+        assert!(frame(false, click(pos2(18., 18.), PointerButton::Primary)));
+        assert!(frame(true, vec![]));
+        assert!(!frame(true, click(pos2(128., 18.), PointerButton::Primary)));
+        assert!(!frame(false, vec![]));
+    }
+}
+
+#[test]
 fn right_click_on_the_device_opens_the_menu_without_connecting() {
     let pos = pos2(94., 18.);
     for button in [PointerButton::Primary, PointerButton::Secondary] {

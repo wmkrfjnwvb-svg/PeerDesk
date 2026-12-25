@@ -29,7 +29,7 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentifier};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
@@ -61,7 +61,7 @@ use peerdesk_core::screen::Screen;
 use peerdesk_net::host::InputSink;
 
 use crate::callback_inbox::Inbox;
-use crate::capture::{Grabber, Pacing, SysCounts, Wake};
+use crate::capture::{sck, Grabber, Pacing, Presentation, SysCounts, Wake};
 use crate::keymap::{mac_event_flags, mac_key_flags, to_mac};
 use crate::pointer::{round_to_i32, to_points, ClickTracker, WheelAccumulator};
 use crate::{sort_displays, CaptureOptions, DisplayInfo, PermissionStatus};
@@ -332,7 +332,7 @@ fn error_code(e: &NSError) -> String {
 }
 
 /// 已经 retain 过的样本，交给采集线程（CMSampleBuffer 的引用计数是线程安全的）。
-struct Sample(CFRetained<CMSampleBuffer>, Instant);
+struct Sample(CFRetained<CMSampleBuffer>, Instant, Option<Presentation>);
 
 // SAFETY: CMSampleBuffer 是不可变的 CoreFoundation 对象，引用计数线程安全；系统交出来之后不再修改它。
 unsafe impl Send for Sample {}
@@ -442,7 +442,7 @@ fn wait_completion(
 }
 
 /// 画面样本的状态：只有 `Complete` 的样本带着新画面，`Idle` 表示画面没有变化。
-fn frame_status(sample: &CMSampleBuffer) -> Option<isize> {
+fn frame_info(sample: &CMSampleBuffer) -> Option<Retained<NSDictionary<NSString, NSNumber>>> {
     // SAFETY: 读取样本的附加信息，不创建新的。
     let array = unsafe { sample.sample_attachments_array(false) }?;
     // SAFETY: CFArray 与 NSArray、CFDictionary 与 NSDictionary 是“免费桥接”的同一种对象，
@@ -452,10 +452,33 @@ fn frame_status(sample: &CMSampleBuffer) -> Option<isize> {
     if array.count() == 0 {
         return None;
     }
-    let info = array.objectAtIndex(0);
+    Some(array.objectAtIndex(0))
+}
+
+fn status(info: &NSDictionary<NSString, NSNumber>) -> Option<isize> {
     // SAFETY: 系统定义的常量字符串。
     let key: &NSString = unsafe { objc2_screen_capture_kit::SCStreamFrameInfoStatus };
     info.objectForKey(key).map(|n| n.integerValue())
+}
+
+// SCStreamFrameInfoDisplayTime 是 WindowServer 显示该帧的 Mach 绝对时钟值。
+// 仅诊断。获取失败或采样时被抢占时，照常交付画面。
+#[allow(deprecated)]
+fn presentation(info: &NSDictionary<NSString, NSNumber>) -> Option<Presentation> {
+    static TIMEBASE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    let (numer, denom) = (*TIMEBASE.get_or_init(|| {
+        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+        // SAFETY: tb 是可写的本地结构体。
+        (unsafe { libc::mach_timebase_info(&mut tb) } == 0).then_some((tb.numer, tb.denom))
+    }))?;
+    // SAFETY: ScreenCaptureKit 的常量键，值为 NSNumber。
+    let key = unsafe { objc2_screen_capture_kit::SCStreamFrameInfoDisplayTime };
+    let ticks = info.objectForKey(key)?.unsignedLongLongValue();
+    let acquired = Instant::now();
+    // SAFETY: 只读当前机器的单调时钟，无参数。
+    let now = unsafe { libc::mach_absolute_time() };
+    let sampled = Instant::now();
+    Presentation::sample(acquired, sampled, sck::age(ticks, now, numer, denom)?)
 }
 
 struct SckGrabber {
@@ -465,16 +488,17 @@ struct SckGrabber {
     _queue: DispatchRetained<DispatchQueue>,
     inbox: Arc<Inbox<Sample>>,
     pending: Option<Sample>,
+    presentation: Option<Presentation>,
     counts: SysCounts,
     /// 显示器的像素尺寸。
     native: (u16, u16),
     /// 现在让系统输出的尺寸。
     size: (u16, u16),
-    fps: i32,
+    interval: (i64, i32),
 }
 
 /// 采集配置：按 `size`（偶数）输出 420v，BT.601 矩阵、sRGB 色彩空间，不画光标。
-fn stream_config(size: (u16, u16), fps: i32) -> Retained<SCStreamConfiguration> {
+fn stream_config(size: (u16, u16), interval: (i64, i32)) -> Retained<SCStreamConfiguration> {
     // SAFETY: 新建并填写一个采集配置，所有参数都在系统允许的范围内；键是系统常量。
     unsafe {
         let c = SCStreamConfiguration::new();
@@ -488,7 +512,7 @@ fn stream_config(size: (u16, u16), fps: i32) -> Retained<SCStreamConfiguration> 
         c.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_601_4);
         c.setColorSpaceName(kCGColorSpaceSRGB);
         c.setShowsCursor(false);
-        c.setMinimumFrameInterval(CMTime::new(1, fps));
+        c.setMinimumFrameInterval(CMTime::new(interval.0, interval.1));
         c.setQueueDepth(QUEUE_DEPTH);
         c
     }
@@ -500,29 +524,85 @@ fn native_even(d: &Display) -> (u16, u16) {
     (one(d.info.width).max(2), one(d.info.height).max(2))
 }
 
-pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
+/// 只在 peerdesk-capture 专用线程上调用。该线程等待回调、检查并发布显存句柄，
+/// 不读像素或编码。UserInitiated 低于 UI 的 UserInteractive，不设置实时优先级。
+fn capture_worker_qos() -> &'static str {
+    use libc::qos_class_t::{
+        QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
+    };
+
+    let mut current = QOS_CLASS_UNSPECIFIED;
+    let mut relative = 0;
+    // SAFETY: 查询当前存活线程，两个本地输出变量在调用期间可写。
+    let rc = unsafe {
+        libc::pthread_get_qos_class_np(libc::pthread_self(), &mut current, &mut relative)
+    };
+    if rc != 0 {
+        return "query_failed";
+    }
+    if matches!(
+        current,
+        QOS_CLASS_USER_INTERACTIVE | QOS_CLASS_USER_INITIATED
+    ) {
+        return "inherited";
+    }
+    // SAFETY: 只影响当前专用线程，参数是系统支持的 QoS 和相对优先级。
+    if unsafe { libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) } == 0 {
+        "user_initiated"
+    } else {
+        "unchanged"
+    }
+}
+
+pub(crate) fn open_grabber(
+    opts: &CaptureOptions,
+    settings: sck::Settings,
+    activity: Arc<crate::capture::Activity>,
+) -> Result<Box<dyn Grabber>, PlatformError> {
     require_screen_permission()?;
     let d = display(opts.display)?;
     let target = shareable_display(d.id)?;
     let fps = i32::try_from(opts.max_fps.max(1)).unwrap_or(60);
     let native = native_even(&d);
-    let config = stream_config(native, fps);
+    let mode = CGDisplayCopyDisplayMode(d.id);
+    let hz = CGDisplayMode::refresh_rate(mode.as_deref());
+    let baseline = !settings.low_latency;
+    let interval = settings.interval(fps, hz);
+    let config = stream_config(native, interval);
     let inbox = Arc::new(Inbox::new());
     let (rx, stop) = (Arc::clone(&inbox), Arc::clone(&inbox));
     let output = StreamOutput::new(Handlers {
         on_sample: Box::new(move |sample, kind| {
-            if kind != SCStreamOutputType::Screen
-                || frame_status(sample) != Some(SCFrameStatus::Complete.0)
-            {
+            if kind != SCStreamOutputType::Screen {
                 return;
             }
+            let at = Instant::now();
+            let Some(info) = frame_info(sample) else {
+                activity.incomplete(false);
+                return;
+            };
+            let kind = status(&info);
+            if kind != Some(SCFrameStatus::Complete.0) {
+                activity.incomplete(kind == Some(SCFrameStatus::Idle.0));
+                return;
+            }
+            // 系统时间缺失时仍有入口时间，不将其冒充合成时刻。
+            let timing = Some(presentation(&info).unwrap_or_else(|| Presentation::callback(at)));
             // SAFETY: `sample` 在回调期间有效，retain 一份留到采集线程处理完。
             let retained = unsafe { CFRetained::retain(NonNull::from(sample)) };
-            rx.post(Sample(retained, Instant::now()));
+            rx.post(Sample(retained, Instant::now(), timing));
         }),
         on_stop: Box::new(move |why| stop.stop(why)),
     });
-    let queue = DispatchQueue::new("com.peerdesk.capture", None);
+    // 保留独立串行队列和单槽交接，避免并发回调乱序。音频和控制线程不变。
+    let queue = if baseline {
+        DispatchQueue::new("com.peerdesk.capture", None)
+    } else {
+        let target = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::UserInitiated,
+        ));
+        DispatchQueue::new_with_target("com.peerdesk.capture", None, Some(&target))
+    };
     // SAFETY: 用整个显示器（不排除任何窗口）、上面的配置和回调对象创建采集流。
     let stream = unsafe {
         let filter = SCContentFilter::initWithDisplay_excludingWindows(
@@ -549,16 +629,33 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     // SAFETY: 完成回调是有效的 block。
     wait_completion(|done| unsafe { stream.startCaptureWithCompletionHandler(Some(done)) })
         .map_err(|e| E::Os(format!("无法开始 ScreenCaptureKit 采集：{e}")))?;
+    let worker = if baseline {
+        "default"
+    } else {
+        capture_worker_qos()
+    };
+    let callback = if baseline {
+        "default"
+    } else {
+        "user_initiated"
+    };
+    log::info!(
+        "sck_refresh_hz={hz:.3} sck_fps={fps} sck_interval={}/{} sck_baseline={baseline} sck_worker_qos={worker} sck_callback_qos={callback} sck_low_latency={}",
+        interval.0,
+        interval.1,
+        settings.low_latency
+    );
     Ok(Box::new(SckGrabber {
         stream,
         _output: output,
         _queue: queue,
         inbox,
         pending: None,
+        presentation: None,
         counts: SysCounts::default(),
         native,
         size: native,
-        fps,
+        interval,
     }))
 }
 
@@ -572,6 +669,10 @@ impl Drop for SckGrabber {
 }
 
 impl Grabber for SckGrabber {
+    fn take_presentation(&mut self) -> Option<Presentation> {
+        self.presentation.take()
+    }
+
     fn take_counts(&mut self) -> Option<SysCounts> {
         let counts = std::mem::take(&mut self.counts);
         (counts != SysCounts::default()).then_some(counts)
@@ -602,6 +703,7 @@ impl Grabber for SckGrabber {
             .pending
             .take()
             .ok_or_else(|| E::Os("没有可读的画面".into()))?;
+        self.presentation = sample.2;
         self.counts.callback(sample.1.elapsed());
         // SAFETY: `sample` 是有效的画面样本。
         let image =
@@ -631,7 +733,7 @@ impl Grabber for SckGrabber {
         if size == self.size {
             return Ok(());
         }
-        let config = stream_config(size, self.fps);
+        let config = stream_config(size, self.interval);
         let stream = &self.stream;
         // SAFETY: 完成回调是有效的 block，配置在调用期间有效。
         wait_completion(|done| unsafe {
@@ -719,6 +821,16 @@ struct Source(CFRetained<CGEventSource>);
 // SAFETY: 事件源只被持有它的注入器使用，注入器同一时间只在一个线程上（`&mut self`）。
 unsafe impl Send for Source {}
 
+impl Source {
+    fn new() -> Option<Self> {
+        let s = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)?;
+        // 默认注入之后会屏蔽本地键鼠 0.25 秒；远程控制时本地用户也可能在操作，不屏蔽
+        CGEventSource::set_local_events_suppression_interval(Some(&s), 0.0);
+        CGEventSource::set_pixels_per_line(Some(&s), PIXELS_PER_LINE);
+        Some(Self(s))
+    }
+}
+
 struct MacInput {
     source: Option<Source>,
     index: usize,
@@ -734,12 +846,25 @@ struct MacInput {
 }
 
 pub(crate) fn open_input(index: usize) -> Result<Box<dyn InputSink>, PlatformError> {
+    open_input_with_latency(index, sck::Settings::from_env().low_latency)
+}
+
+pub(crate) fn open_input_with_latency(
+    index: usize,
+    low_latency: bool,
+) -> Result<Box<dyn InputSink>, PlatformError> {
     let display = display(index)?;
     if !input_allowed() {
         return Err(E::Permission(INPUT_PERMISSION_HINT.into()));
     }
+    // 在会话准备阶段初始化，避免首条输入占用网络收包循环。失败仍在注入时重试。
+    let source = if low_latency { Source::new() } else { None };
+    log::info!(
+        "mac_input_low_latency={low_latency} mac_input_prepared={}",
+        source.is_some()
+    );
     Ok(Box::new(MacInput {
-        source: None,
+        source,
         index,
         display,
         refreshed: Instant::now(),
@@ -767,11 +892,7 @@ fn cg_button(button: u8) -> CGMouseButton {
 impl MacInput {
     fn source(&mut self) -> Option<CFRetained<CGEventSource>> {
         if self.source.is_none() {
-            let s = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)?;
-            // 默认注入之后会屏蔽本地键鼠 0.25 秒；远程控制时本地用户也可能在操作，不屏蔽
-            CGEventSource::set_local_events_suppression_interval(Some(&s), 0.0);
-            CGEventSource::set_pixels_per_line(Some(&s), PIXELS_PER_LINE);
-            self.source = Some(Source(s));
+            self.source = Source::new();
         }
         self.source.as_ref().map(|s| s.0.clone())
     }

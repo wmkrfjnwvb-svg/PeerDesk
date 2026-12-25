@@ -23,6 +23,10 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D10",
   "Win32_Graphics_Direct3D11",
+  # 将独立的解码快照拆成亮度/色度纹理，通过 WGL_NV_DX_interop2 交给显示器。
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_OpenGL",
   "Win32_Graphics_Dxgi",
   # 采集交来的 NV12 纹理在显卡上拷给编码器（纹理描述里的格式）
   "Win32_Graphics_Dxgi_Common",

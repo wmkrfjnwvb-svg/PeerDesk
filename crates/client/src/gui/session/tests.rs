@@ -818,6 +818,49 @@ fn browse_works(v: &ViewHandle) {
     assert!(matches!(reply, peerdesk_core::browse::Reply::Places(_)));
 }
 
+#[test]
+fn latency_trial_negotiates_both_groups_over_quic_and_keeps_legacy_sessions() {
+    for (i, choice) in [Some(false), Some(true), None].into_iter().enumerate() {
+        let host_dir = temp_dir(&format!("trial-host-{i}"));
+        let ctrl_dir = temp_dir(&format!("trial-controller-{i}"));
+        let (h, port, mut host_seen) = host(&host_dir, "pw", None);
+        let (repaint, _) = counter();
+        let mode = choice.map_or_else(ViewMode::default, ViewMode::with_low_latency);
+        let picture = start_view_in_mode(
+            Purpose::PICTURE,
+            local(port, None),
+            "pw",
+            ctrl_dir.clone(),
+            RelayPolicy::Auto,
+            repaint,
+            mode,
+        );
+        let mut events = Log::new();
+        wait_for(
+            || picture.poll(),
+            &mut events,
+            |e| matches!(e, ViewEvent::Peer(..)),
+        );
+        next_frame(&picture, &h, &mut events, "latency trial");
+        assert_eq!(
+            picture
+                .trial_status()
+                .map(|(enabled, ack, _)| (enabled, ack)),
+            choice.map(|enabled| (enabled, true))
+        );
+        drop(picture);
+        wait_for(
+            || h.poll(),
+            &mut host_seen,
+            |e| matches!(e, HostEvent::SessionEnded(_)),
+        );
+        drop(h);
+        for dir in [host_dir, ctrl_dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// 终端、文件各走各的连接：同一个控制端开着远程画面时再连一条文件的，被控端两条同时服务
 /// （以前第二条会被当成“换了通道”，把画面那条断掉）；关掉文件那条，画面照常，不算会话结束。
 #[test]

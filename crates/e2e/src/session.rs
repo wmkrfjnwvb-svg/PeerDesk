@@ -1841,6 +1841,7 @@ impl<'a> Pair<'a> {
             phases: results,
             frames: tx_stats.frames,
             keyframes: tx_stats.keyframes,
+            forecast_tail_counts: (tx_stats.forecast_eligible, tx_stats.forecast_tails),
             recoveries: tx_stats.lost,
             skipped: rx_stats.skipped,
             bad: rx_stats.bad,

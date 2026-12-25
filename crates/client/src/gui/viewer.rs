@@ -274,12 +274,19 @@ impl DisplayLog {
             return None;
         }
         let (upload, submitted, over_16) = yuv.take_upload();
+        let surface = if cfg!(windows) {
+            "D3D11 直显"
+        } else if cfg!(target_os = "macos") {
+            "IOSurface"
+        } else {
+            "原生表面"
+        };
         let line = (self.frames > 0).then(|| {
             format!(
                 "界面显示（近 {:.1} s）：换上 {} 帧（{:.1} 帧/秒），相邻间隔 {} ms；CPU 路径（RGB）{} 帧：\
                  整幅复制并转成界面图片 {} ms、交给 egui {} ms（RGBA 上传在绘制时，未计入）；\
                  显卡路径（NV12）导入或上传 {} 次 {} ms；\
-                 IOSurface 解码开始至首次提交绘制 {} 帧，平均/最长 {} ms，超过 16 ms 共 {over_16} 帧",
+                 {surface} 解码开始至首次提交绘制 {} 帧，平均/最长 {} ms，超过 16 ms 共 {over_16} 帧",
                 wall.as_secs_f64(),
                 self.frames,
                 self.frames as f64 / wall.as_secs_f64(),
@@ -822,24 +829,30 @@ impl Viewer {
             let (w, h) = picture.size();
             self.size = [w, h];
             // NV12 交给显卡转颜色；显卡用不了（OpenGL 太老）时才在 CPU 上转（日志写明原因）
-            let cpu = match picture {
+            let image = match picture {
                 Picture::Nv12(_) | Picture::Gpu(_) if self.yuv.failed().is_none() => {
                     self.yuv.set(picture);
                     self.showing_yuv = true;
                     None
                 }
-                Picture::Gpu(ref image) => {
-                    peerdesk_media::gl::Nv12Renderer::disable_direct(image.as_ref());
-                    picture.to_screen().ok()
-                }
-                Picture::Nv12(_)
-                | Picture::Rgb(_)
+                // 条带解码的画面与参考帧共享，只借像素生成纹理，避免复制整屏。
+                Picture::Rgb(screen) => Some(super::session::to_color_image(&screen)),
+                Picture::Gpu(_)
+                | Picture::Nv12(_)
                 | Picture::Described(_)
-                | Picture::Presented { .. } => picture.to_screen().ok(),
+                | Picture::Presented { .. } => {
+                    if let Picture::Gpu(image) = &picture {
+                        peerdesk_media::gl::Nv12Renderer::disable_direct(image.as_ref());
+                    }
+                    picture
+                        .to_screen()
+                        .ok()
+                        .as_ref()
+                        .map(super::session::to_color_image)
+                }
             };
-            if let Some(screen) = cpu {
+            if let Some(image) = image {
                 self.showing_yuv = false;
-                let image = super::session::to_color_image(&screen);
                 let converted = Instant::now();
                 match &mut self.texture {
                     Some(texture) => texture.set(image, TextureOptions::LINEAR),
@@ -1968,7 +1981,31 @@ impl Viewer {
                 detail => format!("{route} · {detail}"),
             };
             let fps = u32::try_from(self.fps.fps(now)).unwrap_or(u32::MAX);
-            let rows = detail_rows(self.quality.as_ref(), &self.net, fps, s);
+            let mut rows = detail_rows(self.quality.as_ref(), &self.net, fps, s);
+            if let (Some(rows), Some((enabled, ack, state))) =
+                (&mut rows, self.handle.trial_status())
+            {
+                use peerdesk_media::DirectState;
+                let value = if enabled {
+                    let display = match state {
+                        DirectState::Trying => Some(s.trial_trying),
+                        DirectState::Active => Some(s.trial_active),
+                        DirectState::Fallback => Some(s.trial_fallback),
+                        DirectState::Off | DirectState::Unsupported => None,
+                    };
+                    let host = if ack {
+                        s.trial_host
+                    } else {
+                        s.trial_unconfirmed
+                    };
+                    display.map_or_else(|| format!("B · {host}"), |d| format!("B · {host} · {d}"))
+                } else if ack {
+                    s.trial_off.to_owned()
+                } else {
+                    format!("{} · {}", s.trial_off, s.trial_unconfirmed)
+                };
+                rows.local.push((s.low_latency_test, value));
+            }
             self.overlay = details::show(ctx, self.id, s, &p, &path, rows.as_ref());
         }
         if let Some(window) = &mut self.paste_window {

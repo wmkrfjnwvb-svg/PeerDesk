@@ -36,7 +36,7 @@ impl DecodeCadence {
         queue: u64,
         service: u64,
         nominal: u64,
-    ) {
+    ) -> bool {
         let elapsed = now.since(submitted);
         if submitted < self.path_start
             || elapsed > 650_000
@@ -44,7 +44,7 @@ impl DecodeCadence {
             || !(1..=150_000).contains(&service)
             || queue.saturating_add(service).saturating_add(age) > elapsed
         {
-            return;
+            return false;
         }
         if self.last.is_none_or(|at| now.since(at) > FRESH_US) {
             self.pressure = 0;
@@ -63,7 +63,7 @@ impl DecodeCadence {
         let draining = queue + 2_000 < self.prev_queue;
         self.prev_queue = queue;
         if self.interval_us == 0 && (self.pressure < 2 || draining) {
-            return;
+            return true;
         }
         // 积压时留出消化旧画面的时间；清空后平滑回到可持续帧率。
         let target = self.mean_us + (queue / 4).min(12_000);
@@ -76,6 +76,7 @@ impl DecodeCadence {
         if self.interval_us <= nominal + 500 && self.pressure < 2 {
             self.interval_us = 0;
         }
+        true
     }
 
     pub(super) fn interval(&self, now: Time) -> Option<u64> {

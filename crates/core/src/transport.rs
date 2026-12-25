@@ -277,25 +277,19 @@ impl Partial {
         self.recover_xor()
     }
 
+    // RS 一次还原所有缺片。arrived 只在接纳新原片或校验行后递增，
+    // 因此凑够 k 片前不必逐行计数。分组 XOR 可以提前恢复部分原片，不能套用。
+    fn enough_for_rs(&self) -> bool {
+        usize::try_from(self.arrived).unwrap_or(usize::MAX) >= self.parts.len()
+    }
+
     /// RS：缺的分片数不超过收到的校验分片数时一次全部还原。
     fn recover_rs(&mut self) -> u64 {
-        let m = self.parity.len();
-        let k = self.parts.len();
-        // 每个缺失的原片都需要一行独立的 RS 校验。行数不足时不构造恢复矩阵。
-        let missing = k.saturating_sub(self.have);
-        if missing > m
-            || (missing > 1
-                && self
-                    .parity
-                    .iter()
-                    .flatten()
-                    .filter(|p| matches!(p, Parity::Rs { .. }))
-                    .take(missing)
-                    .count()
-                    < missing)
-        {
+        if !self.enough_for_rs() {
             return 0;
         }
+        let m = self.parity.len();
+        let k = self.parts.len();
         let mut shape = None;
         let parity: Vec<Option<&[u8]>> = self
             .parity
@@ -1554,6 +1548,114 @@ mod tests {
         r.push(Time(0), parity[0].clone()).unwrap();
         r.push(Time(0), parity[0].clone()).unwrap();
         assert_eq!(r.stats().duplicates, 1);
+    }
+
+    #[test]
+    fn rs_counts_only_distinct_accepted_shards_until_the_last_one() {
+        // 首片、尾片和满域边界。先倒序接收校验，再倒序接收原片，短尾片始终由 RS 恢复。
+        for (k, m) in [(1usize, 1usize), (2, 1), (25, 4), (200, 30), (255, 1)] {
+            let data = packets(7, k * 16 - 7, 16);
+            let ratio = u16::try_from(m * 1000 / k).unwrap();
+            let parity = rs_parity_for(&data, ratio);
+            assert_eq!(parity.len(), m);
+            let mut r = Reassembler::new(1_000_000, 4);
+            r.set_fec(Fec::Rs);
+            let mut short = parity[0].clone();
+            short.data.pop();
+            assert!(r.push(Time(0), short).unwrap().is_none());
+            assert!(r.progress(1).is_empty());
+            let mut wire = parity.iter().rev().chain(data[..k - m].iter().rev());
+            for n in 1..k {
+                let part = wire.next().unwrap();
+                for _ in 0..2 {
+                    assert!(r.push(Time(1), part.clone()).unwrap().is_none());
+                    assert_eq!(r.progress(1), [(7, PROGRESS | u16::try_from(n).unwrap())]);
+                    assert_eq!(r.stats().recovered, 0);
+                }
+            }
+            let frame = r
+                .push(Time(2), wire.next().unwrap().clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                frame.data,
+                data.iter()
+                    .flat_map(|p| &p.data)
+                    .copied()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(r.stats().duplicates, u64::try_from(k - 1).unwrap());
+            assert_eq!(r.stats().recovered, u64::try_from(m).unwrap());
+        }
+    }
+
+    // cargo test --release -p peerdesk-core bench_rs_incomplete_gate -- --ignored --nocapture
+    // 只计从首个校验行到第 k-1 个不同分片的判断成本，不含接包、解码或实际恢复。
+    #[test]
+    #[ignore = "release 微基准，手动运行"]
+    #[allow(clippy::print_stdout)]
+    fn bench_rs_incomplete_gate() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn old(p: &Partial) -> bool {
+            let missing = p.parts.len().saturating_sub(p.have);
+            missing <= p.parity.len()
+                && (missing <= 1
+                    || p.parity
+                        .iter()
+                        .flatten()
+                        .filter(|row| matches!(row, Parity::Rs { .. }))
+                        .take(missing)
+                        .count()
+                        >= missing)
+        }
+
+        const REPEATS: u128 = 500;
+        fn measure(states: &[Partial], check: impl Fn(&Partial) -> bool) -> u128 {
+            let start = Instant::now();
+            for _ in 0..REPEATS {
+                for state in states {
+                    black_box(check(black_box(state)));
+                }
+            }
+            start.elapsed().as_nanos() / REPEATS
+        }
+
+        for (k, ratio) in [(25, 150), (200, 150), (128, 1000)] {
+            let data = packets(7, k * 16 - 7, 16);
+            let parity = rs_parity_for(&data, ratio);
+            let m = parity.len();
+            let mut r = Reassembler::new(1_000_000, 4);
+            r.set_fec(Fec::Rs);
+            let mut states = Vec::new();
+            for p in data.iter().take(k - m).chain(parity.iter().rev().skip(1)) {
+                assert!(r.push(Time(1), p.clone()).unwrap().is_none());
+                if p.parity {
+                    let state = &r.pending[&7];
+                    assert!(!old(state) && !state.enough_for_rs());
+                    states.push(state.clone());
+                }
+            }
+            assert_eq!(states.len(), m - 1);
+            let mut before = [0; 11];
+            let mut after = [0; 11];
+            for i in 0..before.len() {
+                if i % 2 == 0 {
+                    before[i] = measure(&states, old);
+                    after[i] = measure(&states, Partial::enough_for_rs);
+                } else {
+                    after[i] = measure(&states, Partial::enough_for_rs);
+                    before[i] = measure(&states, old);
+                }
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            println!(
+                "k={k} m={m} gate_ns_per_frame median old={} new={}",
+                before[5], after[5]
+            );
+        }
     }
 
     #[test]

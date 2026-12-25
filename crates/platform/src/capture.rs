@@ -11,7 +11,12 @@
 //! * 能在显卡上缩放、转颜色的系统（macOS 的 ScreenCaptureKit）按会话要的编码尺寸直接交 NV12 显卡画面
 //!   （[`Frame::Gpu`]），CPU 不碰像素；内容比较不了，系统交来新画面就算变了（它只在画面变了时交）。
 
+mod operation;
 mod response;
+#[cfg(target_os = "macos")]
+pub(crate) use operation::Activity;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod sck;
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -112,6 +117,37 @@ pub(crate) fn ask_until<T>(
     }
 }
 
+/// 仅用于诊断，随同一画面一起替换，不进入网络协议。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Presentation {
+    composed: Option<Instant>,
+    acquired: Instant,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl Presentation {
+    /// SCK 未提供可用的系统显示时间时，只保留回调到达时刻。
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn callback(acquired: Instant) -> Self {
+        Self {
+            composed: None,
+            acquired,
+        }
+    }
+
+    /// QPC 或 Mach 只计算时长，不把其绝对值当作 Instant。两次单调钟读数夹住采样的时刻。
+    /// 调度抢占使区间过宽时不记录。用较早端估计，避免将输入前的旧桌面算作响应。
+    pub(crate) fn sample(acquired: Instant, sampled: Instant, age: Duration) -> Option<Self> {
+        if sampled.checked_duration_since(acquired)? > Duration::from_micros(100) {
+            return None;
+        }
+        Some(Self {
+            composed: Some(acquired.checked_sub(age)?),
+            acquired,
+        })
+    }
+}
+
 /// 各系统的画面读取器。只在采集线程上创建和使用，不需要 `Send`。
 pub(crate) trait Grabber {
     /// 等待画面变化，最多 `timeout`。返回 `true` 表示画面（可能）变了，接着会调用 [`Grabber::grab`]。
@@ -139,6 +175,11 @@ pub(crate) trait Grabber {
 
     /// 取走上次以来系统那一层的计数（见 [`SysCounts`]）；系统不告诉我们这些时为 `None`。
     fn take_counts(&mut self) -> Option<SysCounts> {
+        None
+    }
+
+    /// 取走同一次成功读取的系统合成时间。无系统时戳、静态重采均不报告。
+    fn take_presentation(&mut self) -> Option<Presentation> {
         None
     }
 
@@ -406,6 +447,7 @@ impl Shared {
         frame: Frame,
         waiting: Instant,
         ready: Instant,
+        presentation: Option<Presentation>,
         resumed: bool,
     ) -> Option<Screen> {
         let took = ready.elapsed();
@@ -434,6 +476,7 @@ impl Shared {
                 waiting,
                 ready,
                 published: Instant::now(),
+                presentation,
             });
             st.seq = st.seq.saturating_add(1);
             st.stats.frames = st.seq;
@@ -548,7 +591,7 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         match result {
             Ok(Some((frame, started))) => {
                 next = started + g.pacing().read_gap(interval);
-                spare = shared.publish(frame, now, started, failures != 0);
+                spare = shared.publish(frame, now, started, g.take_presentation(), failures != 0);
                 failures = 0;
             }
             Ok(None) => {}
@@ -578,6 +621,7 @@ pub struct ScreenCapture {
     /// 上次写诊断日志时的统计（算这一秒的增量）。
     reported: CaptureStats,
     response: response::Response,
+    operations: operation::Operations,
     /// 整个会话期间系统定时器精度 1 ms（见 [`crate::timer`]）：跟着这个对象，不跟着里面会重开的读取器。
     /// 放在最后：采集线程停了才放开。
     _timer: FineTimer,
@@ -586,13 +630,42 @@ pub struct ScreenCapture {
 impl ScreenCapture {
     /// 开始采集，等到第一帧画面到手才返回（最多 [`FIRST_FRAME_TIMEOUT`]）。
     pub fn open(opts: CaptureOptions) -> Result<Self, PlatformError> {
+        Self::open_session(opts, None)
+    }
+
+    pub(crate) fn open_session(
+        opts: CaptureOptions,
+        low_latency: Option<bool>,
+    ) -> Result<Self, PlatformError> {
         opts.validate()?;
-        Self::start_with_timer(
+        #[cfg(target_os = "macos")]
+        let activity = Arc::new(Activity::default());
+        #[cfg(target_os = "macos")]
+        let opener: Opener = {
+            let activity = Arc::clone(&activity);
+            // 只在建立会话时选一次。采集线程重试、切换尺寸时不重新读取其他连接的选项。
+            let settings = low_latency.map_or_else(sck::Settings::from_env, sck::Settings::session);
+            Box::new(move || crate::sys::open_grabber(&opts, settings, Arc::clone(&activity)))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let opener: Opener = {
+            let _ = low_latency;
+            Box::new(move || crate::sys::open_grabber(&opts))
+        };
+        let capture = Self::start_with_timer(
             opts.max_fps,
-            Box::new(move || crate::sys::open_grabber(&opts)),
+            opener,
             FIRST_FRAME_TIMEOUT,
             FineTimer::hold(),
-        )
+            low_latency.unwrap_or_else(peerdesk_net::host::foreground_enabled),
+        )?;
+        #[cfg(target_os = "macos")]
+        let capture = {
+            let mut capture = capture;
+            capture.operations.activity = Some(activity);
+            capture
+        };
+        Ok(capture)
     }
 
     /// 不调定时器精度的 [`Self::start_with_timer`]（测试用假读取器，不碰系统设置）。
@@ -602,7 +675,7 @@ impl ScreenCapture {
         opener: Opener,
         first_frame: Duration,
     ) -> Result<Self, PlatformError> {
-        Self::start_with_timer(max_fps, opener, first_frame, FineTimer::none())
+        Self::start_with_timer(max_fps, opener, first_frame, FineTimer::none(), false)
     }
 
     /// `timer` 从这里起一直持有到这个对象被丢弃；第一帧没拿到（返回错误）时马上放开。
@@ -611,11 +684,14 @@ impl ScreenCapture {
         opener: Opener,
         first_frame: Duration,
         timer: FineTimer,
+        foreground: bool,
     ) -> Result<Self, PlatformError> {
         let interval = Duration::from_secs(1) / max_fps.max(1);
+        #[cfg(not(windows))]
+        let _ = foreground;
         let shared = Arc::new(Shared {
             #[cfg(windows)]
-            queries: peerdesk_net::host::foreground_enabled().then(Arc::default),
+            queries: foreground.then(Arc::default),
             ..Shared::default()
         });
         let worker = Arc::clone(&shared);
@@ -631,6 +707,7 @@ impl ScreenCapture {
             thread: Some(thread),
             reported: CaptureStats::default(),
             response: response::Response::default(),
+            operations: operation::Operations::default(),
             _timer: timer,
         };
         let failed = {
@@ -669,11 +746,10 @@ impl ScreenCapture {
         if let Some(latest) = fresh {
             let old = self.current.replace(latest);
             if let Some(read) = st.read {
-                self.response.pickup(
-                    read,
-                    Instant::now(),
-                    st.generation != self.current_generation,
-                );
+                let at = Instant::now();
+                let reopened = st.generation != self.current_generation;
+                self.response.pickup(read, at, reopened);
+                self.operations.pickup(read, at, reopened);
             }
             self.current_seq = st.seq;
             self.current_generation = st.generation;
@@ -696,6 +772,10 @@ impl ScreenCapture {
 }
 
 impl ScreenSource for ScreenCapture {
+    fn on_operation(&mut self, seq: u32) {
+        self.operations.input(seq, Instant::now());
+    }
+
     fn on_interaction(&self) {
         let now = Instant::now();
         self.response.input(now);
@@ -780,6 +860,7 @@ impl ScreenSource for ScreenCapture {
             sys.map_or_else(String::new, |c| c.describe()),
         );
         line.push_str(&self.response.take_line());
+        self.operations.append(&mut line, Instant::now());
         self.reported = now;
         Some(line)
     }
@@ -962,6 +1043,7 @@ mod tests {
         let s = script(&[Step::Color(1)]);
         let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
         cap.on_interaction();
+        cap.on_operation(17);
         push(&s, &[Step::Color(1)]);
         drain(&s);
         assert_eq!(color(&mut cap), 1);
@@ -969,7 +1051,9 @@ mod tests {
         push(&s, &[Step::Color(2), Step::Color(3)]);
         drain(&s);
         assert_eq!(color(&mut cap), 3);
-        assert!(cap.stats_line().unwrap().contains("合计us=1/"));
+        let stats = cap.stats_line().unwrap();
+        assert!(stats.contains("合计us=1/"));
+        assert!(stats.contains("capture_input_us=17/"));
         assert!(!cap.stats_line().unwrap().contains("输入后采集"));
     }
 
@@ -1130,6 +1214,7 @@ mod tests {
             opener(&s),
             Duration::from_secs(5),
             FineTimer::with(begin, end),
+            false,
         )
         .unwrap();
         assert_eq!(held(), (1, 0));
@@ -1153,6 +1238,7 @@ mod tests {
             failing,
             Duration::from_secs(5),
             FineTimer::with(begin, end),
+            false,
         );
         assert!(err.is_err());
         assert_eq!(held(), (2, 2));

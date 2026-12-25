@@ -43,7 +43,9 @@ use super::form::Target;
 use super::host_slots::{Arrive, Gone, Slot, Slots};
 use super::relay::{AskSlot, Asked};
 use super::settings::RelayPolicy;
-use crate::local::{check_local_in, host_input, local_screen_in, Tap};
+#[cfg(test)]
+use crate::local::host_input;
+use crate::local::{check_local_in, session_devices, Tap};
 use crate::remote::{
     join_cluster, registration_error_is_transient, runtime, session, stay_registered_with,
 };
@@ -443,6 +445,10 @@ impl ScreenSource for Watched {
         self.inner.stats_line()
     }
 
+    fn on_operation(&mut self, seq: u32) {
+        self.inner.on_operation(seq);
+    }
+
     fn on_interaction(&self) {
         self.inner.on_interaction();
     }
@@ -825,7 +831,7 @@ enum Served {
 
 /// 服务一条连接：握手，再按它这次要什么服务。
 async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) -> Served {
-    let open = |purpose: Purpose| async move {
+    let open = |purpose: Purpose, trial: Option<bool>| async move {
         // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
         for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {
             let _ = tokio::time::timeout(RELEASE_WAIT, done.wait_for(|d| *d)).await;
@@ -833,11 +839,15 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
         if !purpose.picture() {
             return Ok(None);
         }
-        let screen = local_screen_in(&ctx.data_dir)?;
-        let input = host_input(Arc::clone(&ctx.shared.tap), ctx.shared.view_only)?;
-        Ok(Some((screen, input)))
+        session_devices(
+            &ctx.data_dir,
+            Arc::clone(&ctx.shared.tap),
+            ctx.shared.view_only,
+            trial,
+        )
+        .map(Some)
     };
-    let admitted = match host::admit(link, opts, open).await {
+    let admitted = match host::admit_with_latency(link, opts, open).await {
         Ok(admitted) => admitted,
         Err(e) => return Served::Done(Err(e)),
     };
@@ -1048,6 +1058,10 @@ struct GuiSink {
 type FilesLink = Arc<Mutex<Option<Arc<peerdesk_net::Link>>>>;
 
 impl ScreenSink for GuiSink {
+    fn latency_trial(&mut self, id: u32, host_accepted: bool) {
+        self.mode.established(id, host_accepted);
+    }
+
     fn host_view_only(&mut self, restricted: bool) {
         self.slot
             .host_view_only
@@ -1317,6 +1331,10 @@ impl ViewHandle {
         self.host_view_only() || self.mode.view_only()
     }
 
+    pub(super) fn trial_status(&self) -> Option<(bool, bool, peerdesk_media::DirectState)> {
+        self.mode.trial_status()
+    }
+
     pub(super) fn host_view_only(&self) -> bool {
         self.slot.host_view_only.load(Ordering::Acquire)
     }
@@ -1557,8 +1575,14 @@ struct GuiEnv {
 
 impl ViewEnv for GuiEnv {
     fn decoder(&self) -> Option<controller::DecoderFactory> {
-        Some(controller::DecoderFactory(Arc::new(|| {
-            Ok(Box::new(peerdesk_media::AutoH264Decoder::for_display()?))
+        let mode = self.sink.mode.clone();
+        Some(controller::DecoderFactory(Arc::new(move || {
+            Ok(Box::new(
+                peerdesk_media::AutoH264Decoder::for_display_with_direct(
+                    mode.trial(),
+                    mode.new_direct_status(),
+                )?,
+            ))
         })))
     }
 
@@ -1577,6 +1601,9 @@ impl ViewEnv for GuiEnv {
                 rtts.relay_us
             );
         }
+        if let viewer::ViewEvent::Quality(q) = &event {
+            self.sink.mode.report_direct(&q.decoder);
+        }
         crate::sessionlog::quality::observe_view(&self.lag, &self.data_dir, &event);
         self.ev.send(ViewEvent::from(event));
     }
@@ -1586,7 +1613,11 @@ impl ViewEnv for GuiEnv {
     }
 
     fn session(&self, identity: &Identity, policy: &Policy, auth: Auth) -> SessionConfig {
-        session(identity, policy, auth)
+        let mut config = session(identity, policy, auth);
+        if let Some(enabled) = self.sink.mode.trial().filter(|_| self.purpose.picture()) {
+            config.caps = config.caps.with_latency_trial(enabled);
+        }
+        config
     }
 
     fn clipboard(&self) -> Option<ClipboardHandle> {

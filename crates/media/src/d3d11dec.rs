@@ -72,6 +72,9 @@ use crate::dxva_h264::{
 use crate::h264_dec::{BackendError, H264Backend, H264Decoder};
 use crate::HwError;
 
+#[cfg(feature = "soft")]
+pub(crate) mod display;
+
 /// `DecoderBeginFrame` 一直说“忙”时最多等多久（Chromium 无限让出时间片，我们要有时限，到了就报错、回退）。
 const BEGIN_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 /// 调用方同时拿着的帧数（读回后马上还）。
@@ -653,6 +656,8 @@ impl H264Backend for D3d11Backend {
 pub struct D3d11Decoder {
     inner: H264Decoder<D3d11Backend>,
     staging: StagingReader,
+    #[cfg(feature = "soft")]
+    snapshots: Option<display::Pool>,
     next_timestamp: u64,
     /// 连续没解成的帧数（到 [`crate::dec_surface::HARDWARE_FAULT_LIMIT`] 算硬件故障）。
     faults: FaultCounter,
@@ -685,15 +690,33 @@ impl D3d11Decoder {
                 on("PEERDESK_D3D11_PAD128"),
             )?),
             staging: StagingReader::new(ReadbackMode::Staging),
+            #[cfg(feature = "soft")]
+            snapshots: None,
             next_timestamp: 0,
             faults: FaultCounter::default(),
             read_time: Duration::ZERO,
         })
     }
 
+    #[cfg(feature = "soft")]
+    pub(crate) fn with_direct(mut self, status: crate::DirectStatus) -> Self {
+        if matches!(
+            status.state(),
+            crate::DirectState::Trying | crate::DirectState::Active
+        ) {
+            crate::gl::dx::prepare();
+            self.snapshots = Some(display::Pool::new(status));
+        }
+        self
+    }
+
     /// 名称（日志、详情面板用）。
     #[must_use]
     pub fn name(&self) -> &'static str {
+        #[cfg(feature = "soft")]
+        if self.snapshots.is_some() {
+            return "D3D11 硬件解码（尝试显卡直显，支持读回）";
+        }
         "D3D11 硬件解码（自己的状态机，暂存纹理读回）"
     }
 
@@ -706,6 +729,56 @@ impl D3d11Decoder {
     /// # Errors
     /// 见上。
     pub fn decode_classified(&mut self, data: &[u8]) -> Result<Option<Nv12>, HwError> {
+        self.decode_with(data, Self::read_surface)
+    }
+
+    fn read_surface(&mut self, frame: &Surface, shown: (usize, usize)) -> Result<Nv12, HwError> {
+        let started = Instant::now();
+        let pixels = self
+            .staging
+            .read(&frame.texture, frame.subresource, shown)
+            .map_err(|why| HwError::Hardware(format!("读回解出的画面失败：{why}")))?;
+        self.read_time += started.elapsed();
+        Ok(pixels)
+    }
+
+    #[cfg(feature = "soft")]
+    pub(crate) fn display_picture(
+        &mut self,
+        data: &[u8],
+        size: (u16, u16),
+    ) -> Result<Option<peerdesk_core::frame::Picture>, HwError> {
+        use peerdesk_core::frame::Picture as Output;
+        let started = Instant::now();
+        self.decode_with(data, |this, frame, shown| {
+            if let Some(pool) = &mut this.snapshots {
+                if !crate::gl::dx::prepared() {
+                    // 延用原读回路径，不能等编译或丢掉首图，下帧再试。
+                    return this
+                        .read_surface(frame, shown)
+                        .map(|p| Output::Nv12(p.into()));
+                }
+                if let Some(image) =
+                    pool.snapshot(&frame.texture, frame.subresource, shown, size, started)
+                {
+                    return Ok(Output::Gpu(image));
+                }
+                // 三张快照仍被界面占用时，本帧直接读回，下一帧重新检查。
+                // 只在永久回退后释放整个池，不等待界面，不复用未归还的纹理。
+                if pool.disabled() {
+                    this.snapshots = None;
+                }
+            }
+            this.read_surface(frame, shown)
+                .map(|p| Output::Nv12(p.into()))
+        })
+    }
+
+    fn decode_with<T>(
+        &mut self,
+        data: &[u8],
+        mut output: impl FnMut(&mut Self, &Surface, (usize, usize)) -> Result<T, HwError>,
+    ) -> Result<Option<T>, HwError> {
         let timestamp = self.next_timestamp;
         self.next_timestamp += 1;
         let mut rest = data;
@@ -714,18 +787,12 @@ impl D3d11Decoder {
         for attempt in 0..2 {
             let outcome = self.inner.decode(timestamp, rest);
             for decoded in outcome.frames {
-                let started = Instant::now();
                 let shown = (
                     usize::try_from(decoded.display.0).unwrap_or(0),
                     usize::try_from(decoded.display.1).unwrap_or(0),
                 );
-                let nv12 = self
-                    .staging
-                    .read(&decoded.frame.texture, decoded.frame.subresource, shown)
-                    .map_err(|why| HwError::Hardware(format!("读回解出的画面失败：{why}")))?;
-                self.read_time += started.elapsed();
+                latest = Some(output(self, &decoded.frame, shown)?);
                 self.faults.frame_ok();
-                latest = Some(nv12);
             }
             let Some(error) = outcome.error else {
                 return Ok(latest);

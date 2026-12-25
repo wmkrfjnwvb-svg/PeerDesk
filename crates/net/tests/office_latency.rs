@@ -51,6 +51,7 @@ impl InputSink for Keys {
 struct Capture {
     desk: Arc<Mutex<Desk>>,
     sampled: Option<u8>,
+    operations: Arc<Mutex<Vec<u32>>>,
     frame: Frame,
 }
 
@@ -73,6 +74,10 @@ impl ScreenSource for Capture {
             self.sampled = Some(value);
         }
         Some(self.frame.clone())
+    }
+
+    fn on_operation(&mut self, seq: u32) {
+        self.operations.lock().unwrap().push(seq);
     }
 
     fn change_seq(&self) -> Option<u64> {
@@ -200,7 +205,24 @@ async fn pull_rtt40() {
     run_office(None, Some(false)).await;
 }
 
+// 在同一条回调链路验证显式协商，避免环境变量开启造成 A/B 两边都使用前台调度。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "双向各延迟 20 ms，新连接明确关闭低延迟测试"]
+async fn callback_a_rtt40() {
+    run_session(None, Some(true), Some(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "双向各延迟 20 ms，新连接明确开启低延迟测试"]
+async fn callback_b_rtt40() {
+    run_session(None, Some(true), Some(true)).await;
+}
+
 async fn run_office(animation: Option<u32>, notify: Option<bool>) {
+    run_session(animation, notify, None).await;
+}
+
+async fn run_session(animation: Option<u32>, notify: Option<bool>, trial: Option<bool>) {
     let policy = Policy::recommended();
     let any = ([127, 0, 0, 1], 0).into();
     let host_id = Identity::generate().unwrap();
@@ -231,22 +253,37 @@ async fn run_office(animation: Option<u32>, notify: Option<bool>) {
         notify,
         ..Desk::default()
     }));
+    let operations = Arc::new(Mutex::new(Vec::with_capacity(72)));
     let capture = Capture {
+        operations: Arc::clone(&operations),
         desk: desk.clone(),
         sampled: None,
         frame: Frame::rgb(Screen::new(640, 360, 0xffffff)),
     };
     let root = std::env::temp_dir().join(format!("peerdesk-office-{}", std::process::id()));
-    let server = tokio::spawn(host::serve(
-        h.unwrap().unwrap(),
-        HostOptions::new(
-            session(&host_id),
-            animation.unwrap_or(if notify.is_some() { 60 } else { 30 }),
-            root,
-        ),
-        Box::new(capture),
-        Box::new(Keys(desk.clone())),
-    ));
+    let link = h.unwrap().unwrap();
+    let opts = HostOptions::new(
+        session(&host_id),
+        animation.unwrap_or(if notify.is_some() { 60 } else { 30 }),
+        root,
+    );
+    let sink = Box::new(Keys(desk.clone()));
+    let mut client = session(&ctrl_id);
+    let server = if let Some(enabled) = trial {
+        client.caps = client.caps.with_latency_trial(enabled);
+        tokio::spawn(async move {
+            let host::Admission::Accepted(accepted, agreed) =
+                host::admit_with_latency(link, opts, |_, agreed| std::future::ready(Ok(agreed)))
+                    .await?
+            else {
+                panic!("trial refused");
+            };
+            assert_eq!(agreed, Some(enabled));
+            accepted.serve_picture(Box::new(capture), sink).await
+        })
+    } else {
+        tokio::spawn(host::serve(link, opts, Box::new(capture), sink))
+    };
     let output = Output(Default::default(), notify.map(|_| desk.clone()));
     let (tx, rx) = mpsc::channel(16);
     let viewer = tokio::spawn(controller::run(
@@ -254,7 +291,7 @@ async fn run_office(animation: Option<u32>, notify: Option<bool>) {
         ControllerOptions {
             decoder: None,
             record: None,
-            session: session(&ctrl_id),
+            session: client,
             deadline_us: 200_000,
             duration: Some(Duration::from_secs(if animation.is_some() {
                 7
@@ -321,6 +358,11 @@ async fn run_office(animation: Option<u32>, notify: Option<bool>) {
             watch.finish(sent[0]);
         }
         desk.lock().unwrap().trace.report(&sent);
+        if trial.is_some() {
+            let ids = operations.lock().unwrap();
+            assert_eq!(ids.len(), sent.len());
+            assert!(ids.windows(2).all(|w| w[0].wrapping_add(1) == w[1]));
+        }
         assert_eq!(report.bad_frames, 0);
         assert_eq!(report.frames_expired, 0);
         return;

@@ -13,6 +13,8 @@ input-trace = ["peerdesk-media?/input-trace"]
 h264-plan-clock = ["peerdesk-core/h264-plan-clock"]
 h264-plan-reserve = ["peerdesk-core/h264-plan-reserve"]
 h264-plan-repair = ["peerdesk-core/h264-plan-repair"]
+# 预测超时后提前派发同帧短尾。仅用于对照试验。
+h264-forecast-tail = ["peerdesk-core/h264-forecast-tail"]
 # 画面编解码（会话的被控端和控制端）。服务端只做信令和中继，不需要它，也就不用编译 C++ 的 openh264，
 # 可以静态链接 musl 发布。
 default = ["media", "soft", "portmap", "terminal", "trash"]

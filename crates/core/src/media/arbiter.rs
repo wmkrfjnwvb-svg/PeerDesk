@@ -171,6 +171,30 @@ impl MediaSender {
         if expired || resume {
             pacer.backlog_expired(now, bps);
         }
-        pacer.dispatch(now, bps)
+        let mut batch = pacer.dispatch(now, bps);
+        if cfg!(feature = "h264-forecast-tail")
+            && self.reports
+            && !expired
+            && !resume
+            && self.decode_retry_at(now).is_none()
+        {
+            if let Some((id, index)) = batch.packets.last().and_then(|p| p.fragment) {
+                if self
+                    .recent
+                    .iter()
+                    .rev()
+                    .find(|k| k.frame == id)
+                    .is_some_and(|k| {
+                        k.expedite_tail
+                            && now.since(k.published) < self.cfg.deadline_us
+                            && usize::from(index) + 2 == k.packets.len()
+                    })
+                    && pacer.finish_tail(now, &mut batch)
+                {
+                    self.stats.forecast_tails = self.stats.forecast_tails.saturating_add(1);
+                }
+            }
+        }
+        batch
     }
 }

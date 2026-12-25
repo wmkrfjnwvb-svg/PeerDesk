@@ -71,6 +71,7 @@ pub(super) struct Timing {
     spacing: bool,
     inter: Option<(Time, u64)>,
     interaction: Option<Time>,
+    output_pending: bool,
     pub(super) last_change: Option<Time>,
 }
 
@@ -546,6 +547,12 @@ impl MediaSender {
         (step <= 4).then(|| at.plus(step * INPUT_CHECK_US))
     }
 
+    /// 硬编会在画面静止时借补清任务取回已提交的内容。等回调时不能把
+    /// 这个任务当成可推迟的补清，仍须满足帧率、参考链和在途限制。
+    pub fn set_output_pending(&mut self, pending: bool) {
+        self.timing.output_pending = pending;
+    }
+
     /// 用同一次路径快照决定开编、等待和重查。调用前完成本轮反馈与超时结算。
     pub fn plan_frame(
         &mut self,
@@ -579,6 +586,7 @@ impl MediaSender {
                 self.timing.interaction = None;
             } else if slot.decision() == Decision::Start
                 && demand.encoder
+                && !self.timing.output_pending
                 && !demand.loss_notice
                 && demand.refresh == super::Refresh::default()
                 && !slot.admission.key_pending
@@ -748,6 +756,26 @@ mod tests {
             let plan = tx.plan_frame(Time(41_000), &pacer, true, Capture::Idle, false);
             assert!(plan.into_start().is_some(), "{i}");
         }
+    }
+
+    #[test]
+    fn input_hold_allows_a_late_hardware_output_then_resumes_for_static_refinement() {
+        let pacer = Pacer::new(Time::ZERO);
+        let mut tx = sender();
+        tx.refine = true;
+        tx.sent_start = Some(Time::ZERO);
+        tx.note_interaction(Time(40_000));
+        let mut can_start = |at, pending, busy| {
+            tx.set_output_pending(pending);
+            tx.plan_frame(Time(at), &pacer, true, Capture::Idle, busy)
+                .into_start()
+                .is_some()
+        };
+        assert!(!can_start(41_000, false, false));
+        assert!(!can_start(42_000, true, true));
+        assert!(can_start(43_000, true, false));
+        assert!(!can_start(44_000, false, false));
+        assert!(can_start(56_000, false, false));
     }
 
     #[test]

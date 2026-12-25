@@ -14,6 +14,8 @@ direct-rgb = ["peerdesk-media/direct-rgb"]
 h264-plan-clock = ["peerdesk-core/h264-plan-clock"]
 h264-plan-reserve = ["peerdesk-core/h264-plan-reserve"]
 h264-plan-repair = ["peerdesk-core/h264-plan-repair"]
+# 预测超时后提前派发同帧短尾。仅用于对照试验。
+h264-forecast-tail = ["peerdesk-core/h264-forecast-tail"]
 h264-recovery-preview = ["peerdesk-core/h264-recovery-preview"]
 h264-idle-text = ["h264-probe-text"]
 h264-startup-text = ["h264-idle-text"]

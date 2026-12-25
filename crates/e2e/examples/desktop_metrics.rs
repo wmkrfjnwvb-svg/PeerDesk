@@ -159,6 +159,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         world.scenario.temporal = temporal;
         world.scenario.trace = frames.is_some();
         let outcome = world.run()?;
+        if frames.is_some() {
+            let (eligible, dispatched) = outcome.forecast_tail_counts;
+            writeln!(
+                io::stderr(),
+                "forecast_eligible={eligible} forecast_tails={dispatched}"
+            )?;
+        }
         if let Some(writer) = &mut frames {
             write_events(
                 writer,

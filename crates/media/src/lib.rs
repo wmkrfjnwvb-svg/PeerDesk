@@ -30,6 +30,8 @@ mod d3d11dec;
 #[cfg(windows)]
 mod d3d_readback;
 pub mod dec_surface;
+mod direct_status;
+pub use direct_status::{DirectState, DirectStatus};
 #[cfg(any(windows, target_os = "linux"))]
 pub mod dxva_h264;
 pub mod fake;
@@ -247,9 +249,27 @@ pub mod gl;
 mod mf;
 #[cfg(target_os = "macos")]
 mod vt;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "vt/avcc.rs"]
+mod vt_avcc;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "vt/completion.rs"]
+mod vt_completion;
+
+mod output_wait;
+pub use output_wait::CapturePressure;
 
 #[cfg(target_os = "macos")]
 impl HardwareEncoder for vt::VtEncoder {
+    fn enable_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
+        self.set_output_wake(Some(wake));
+        true
+    }
+
+    fn submission_ids(&self) -> (Option<u64>, Option<u64>) {
+        (Some(self.submission_id()), self.output_id())
+    }
+
     fn name(&self) -> &str {
         "VideoToolbox"
     }
@@ -425,6 +445,14 @@ impl HardwareDecoder for d3d11dec::D3d11Decoder {
     fn decode_nv12_classified(&mut self, data: &[u8]) -> Result<Option<Nv12>, HwError> {
         d3d11dec::D3d11Decoder::decode_classified(self, data)
     }
+    #[cfg(feature = "soft")]
+    fn decode_display(
+        &mut self,
+        data: &[u8],
+        size: (u16, u16),
+    ) -> Result<Option<Picture>, HwError> {
+        self.display_picture(data, size)
+    }
     fn gives_nv12(&self) -> bool {
         true
     }
@@ -437,14 +465,43 @@ impl HardwareDecoder for d3d11dec::D3d11Decoder {
 /// D3D11 解码器打不开（原因里写明）。
 #[cfg(windows)]
 pub fn open_d3d11_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String> {
+    let status = DirectStatus::default();
+    status.request(None);
+    d3d11_chain(status)
+}
+
+#[cfg(windows)]
+fn d3d11_chain(status: DirectStatus) -> Result<Box<dyn HardwareDecoder>, String> {
     let first = d3d11dec::D3d11Decoder::open()?;
+    #[cfg(feature = "soft")]
+    let first = first.with_direct(status.clone());
     Ok(Box::new(hw_chain::HardwareChain::new(
         Box::new(first),
-        Box::new(|| mf::MfDecoder::open().map(|m| -> Box<dyn HardwareDecoder> { Box::new(m) })),
+        Box::new(move || {
+            status.fallback("D3D11 硬件解码故障，切换备用解码器");
+            mf::MfDecoder::open().map(|m| -> Box<dyn HardwareDecoder> { Box::new(m) })
+        }),
     )))
 }
 
-/// 本系统的硬件解码器（目前只有 macOS）。`PEERDESK_HW=0` 关掉。
+#[cfg(windows)]
+fn windows_decoder(status: DirectStatus) -> Result<Box<dyn HardwareDecoder>, String> {
+    // D3D11 → Media Foundation → OpenH264（最后一级由 AutoH264Decoder 接手）。
+    if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref()) {
+        match d3d11_chain(status.clone()) {
+            Ok(d) => return Ok(d),
+            Err(why) => {
+                status.fallback(&why);
+                log::warn!("D3D11 硬件解码打不开，改用系统解码器（Media Foundation）：{why}");
+            }
+        }
+    } else {
+        status.fallback("已用 PEERDESK_D3D11_DECODE=0 关掉 D3D11 硬解");
+    }
+    Ok(Box::new(mf::MfDecoder::open()?))
+}
+
+/// 本系统的硬件解码器。`PEERDESK_HW=0` 关掉。
 ///
 /// # Errors
 /// 被关掉，或者这个系统还没接硬件解码。
@@ -458,18 +515,9 @@ pub fn open_system_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String
     }
     #[cfg(windows)]
     {
-        // 我们自己的 D3D11 解码器，默认打开（`PEERDESK_D3D11_DECODE=0` 关掉），预览版让 NVIDIA、AMD 机器实测。
-        // 降级链：D3D11 → 系统解码器（Media Foundation）→ OpenH264（由 `AutoH264Decoder` 接），每一级失败都写原因。
-        if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref())
-        {
-            match open_d3d11_hardware_decoder() {
-                Ok(d) => return Ok(d),
-                Err(why) => {
-                    log::warn!("D3D11 硬件解码打不开，改用系统解码器（Media Foundation）：{why}");
-                }
-            }
-        }
-        Ok(Box::new(mf::MfDecoder::open()?))
+        let status = DirectStatus::default();
+        status.request(None);
+        windows_decoder(status)
     }
     #[cfg(target_os = "linux")]
     {
@@ -514,11 +562,36 @@ impl AutoH264Decoder {
     /// # Errors
     /// 软件解码器创建失败。
     pub fn for_display() -> Result<Self, Error> {
-        #[cfg(target_os = "macos")]
-        if !hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
-            return Self::with_hardware(Some(Box::new(vt::VtDecoder::for_display())));
+        Self::for_display_with_direct(None, DirectStatus::default())
+    }
+
+    /// 为本次连接选择 Windows 直显。None 沿用环境默认值，显式开关仅覆盖本次会话。
+    /// 硬解关闭和驱动降级优先于直显请求。其他平台保持原来的显示路径。
+    ///
+    /// # Errors
+    /// 软件解码器创建失败。
+    pub fn for_display_with_direct(
+        direct: Option<bool>,
+        status: DirectStatus,
+    ) -> Result<Self, Error> {
+        #[cfg(windows)]
+        {
+            status.request(direct);
+            if hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
+                status.fallback("已用 PEERDESK_HW=0 关掉硬件解码");
+                return Self::with_hardware(None);
+            }
+            Self::with_hardware(windows_decoder(status).ok())
         }
-        Self::new()
+        #[cfg(not(windows))]
+        {
+            let _ = (direct, status);
+            #[cfg(target_os = "macos")]
+            if !hardware_disabled(std::env::var_os("PEERDESK_HW").as_deref()) {
+                return Self::with_hardware(Some(Box::new(vt::VtDecoder::for_display())));
+            }
+            Self::new()
+        }
     }
 
     /// 指定硬件解码器（测试用假的）。
@@ -703,6 +776,15 @@ fn texture_input(encoder_luid: Option<u64>, off: Option<&str>, handle: &GpuHandl
 
 /// 硬件编码器（系统胶水实现，例如 Windows 的 Media Foundation）。输入 NV12，输出 H.264 Annex B。
 pub trait HardwareEncoder: Send + std::fmt::Debug {
+    /// 支持时切到非阻塞提交。结果就绪时唤醒编码线程，取帧仍按提交顺序。
+    fn enable_wake(&mut self, _wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
+        false
+    }
+    /// 支持回调关联的硬件返回最近提交及实际取出的编号。
+    fn submission_ids(&self) -> (Option<u64>, Option<u64>) {
+        (None, None)
+    }
+
     /// 名称（日志用），例如“NVIDIA H.264 Encoder MFT”。
     fn name(&self) -> &str;
     /// 用自己码控的编码器：每帧 QP 上限（`None` 不限，见 [`qp::QpControl::set_cap`]）。不支持的编码器忽略。
@@ -1256,6 +1338,8 @@ pub struct H264Encoder {
     /// 上一次交给硬件编码器的码率。
     hw_last_bps: u64,
     hw_open: HardwareOpener,
+    pressure: Option<CapturePressure>,
+    wake_enabled: bool,
     /// 硬件编码器的输入（NV12），每帧复用。
     nv12: Vec<u8>,
     /// 上一次编出来的尺寸（不管用的哪个编码器）。
@@ -1374,6 +1458,26 @@ impl std::fmt::Debug for H264Encoder {
 }
 
 impl H264Encoder {
+    /// 仅供实时会话的独立编码线程启用。离线仿真、硬件自检沿用原路径。
+    pub fn live_capture_pressure(
+        &mut self,
+        trial: Option<bool>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Option<CapturePressure> {
+        if cfg!(target_os = "macos")
+            && trial
+                .unwrap_or_else(|| std::env::var("PEERDESK_VT_CALLBACK").is_ok_and(|s| s == "1"))
+        {
+            Some(
+                self.pressure
+                    .get_or_insert_with(|| CapturePressure::new(wake))
+                    .clone(),
+            )
+        } else {
+            None
+        }
+    }
+
     #[cfg(feature = "soft")]
     /// 创建。`fps` 是发送端的帧率，用来把每帧预算换算成码率。
     #[must_use]
@@ -1408,6 +1512,8 @@ impl H264Encoder {
             hw_floor: 0,
             hw_last_bps: 0,
             hw_open: open_system_hardware,
+            pressure: None,
+            wake_enabled: false,
             nv12: Vec::new(),
             encoded_size: None,
             convert_us: 0,
@@ -1512,6 +1618,9 @@ impl H264Encoder {
 
     /// 硬件出错：改用软件编码（从关键帧开始）；过一阵再试硬件，试够了次数就一直用软件。
     fn hardware_failed(&mut self, why: &str) {
+        self.timing.submitted = None;
+        self.timing.completed = None;
+        self.timing.awaiting_output = false;
         self.hw_failures = self.hw_failures.saturating_add(1);
         if self.hw_failures <= HW_RETRY_MAX {
             self.hw_retry_at = std::time::Instant::now().checked_add(self.hw_retry_after);
@@ -1656,7 +1765,16 @@ impl H264Encoder {
             // 学到的下限是这个尺寸的，换了尺寸重新学
             self.hw_floor = 0;
             match (self.hw_open)(size.0, size.1, self.fps, bps) {
-                Ok(e) => {
+                Ok(mut e) => {
+                    self.wake_enabled = self
+                        .pressure
+                        .as_ref()
+                        .is_some_and(|p| e.enable_wake(p.notifier()));
+                    if self.wake_enabled {
+                        log::info!(
+                            "视频编码：vt_callback=1，已有新画面时沿用 20 ms，空闲上限 33333 us"
+                        );
+                    }
                     log::info!("视频编码：硬件 {}（{}×{}）", e.name(), size.0, size.1);
                     for line in e.describe() {
                         log::info!("视频编码：{line}");
@@ -1705,8 +1823,34 @@ impl H264Encoder {
         plan: Option<(qp::Kind, u8)>,
         got: Result<Option<(Vec<u8>, bool)>, String>,
     ) -> Hw {
+        let got = if self.wake_enabled {
+            got.and_then(|immediate| {
+                let Some((hw, pressure)) = self.hw.as_mut().zip(self.pressure.as_ref()) else {
+                    return Err("硬编通知状态不完整".into());
+                };
+                let backlog = !self.hw_sent.is_empty();
+                let output = if immediate.is_none() && !hw.last_rejected() {
+                    let start = std::time::Instant::now();
+                    let result = pressure.wait(backlog, || hw.poll())?;
+                    self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(start));
+                    result
+                } else {
+                    immediate
+                };
+                let (submitted, completed) = hw.submission_ids();
+                if !backlog && output.is_some() && (submitted.is_none() || submitted != completed) {
+                    return Err("硬编输出与提交号不符".into());
+                }
+                Ok(output)
+            })
+        } else {
+            got
+        };
         match got {
             Ok(got) => {
+                if let Some(e) = self.hw.as_ref() {
+                    (self.timing.submitted, self.timing.completed) = e.submission_ids();
+                }
                 if self.hw.as_ref().is_some_and(|e| e.last_rejected()) {
                     // 编码器没收这一帧：不会有它的输出；关键帧要求留到下一帧
                     self.force_key = force_key;
@@ -1716,6 +1860,8 @@ impl H264Encoder {
                     // 要求已经交给编码器了：不再对后面的帧重复要求
                     self.force_key = false;
                 }
+                self.timing.awaiting_output =
+                    self.wake_enabled && self.hw_sent.len() > usize::from(got.is_some());
                 match got {
                     Some((data, key)) => self.hardware_output(data, key, reopen),
                     None => Hw::Pending,
@@ -2480,6 +2626,9 @@ impl H264Encoder {
         if matches!(got, Ok(None)) && idle {
             got = enc.drain().and_then(|()| enc.poll());
         }
+        self.timing.completed = enc.submission_ids().1;
+        self.timing.awaiting_output =
+            self.wake_enabled && self.hw_sent.len() > usize::from(matches!(got, Ok(Some(_))));
         match got {
             Ok(Some((data, key))) => self.hardware_output(data, key, false),
             Ok(None) => Hw::Pending,
@@ -3845,6 +3994,98 @@ mod tests {
             poll_error: false,
             drop_keys: 0,
         }))
+    }
+
+    struct CallbackHw {
+        base: Box<dyn HardwareEncoder>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        id: u64,
+        result: Option<(Vec<u8>, bool)>,
+        mismatch: bool,
+    }
+
+    impl std::fmt::Debug for CallbackHw {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("CallbackHw").field(&self.id).finish()
+        }
+    }
+
+    impl HardwareEncoder for CallbackHw {
+        fn name(&self) -> &str {
+            "回调测试"
+        }
+        fn size(&self) -> (u32, u32) {
+            self.base.size()
+        }
+        fn enable_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+            self.wake = Some(wake);
+            true
+        }
+        fn encode(
+            &mut self,
+            nv12: &[u8],
+            bps: u64,
+            key: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            self.id += 1;
+            self.result = self.base.encode(nv12, bps, key)?;
+            self.wake.as_ref().ok_or("未安装回调")?();
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+            Ok(self.result.take())
+        }
+        fn submission_ids(&self) -> (Option<u64>, Option<u64>) {
+            (Some(self.id), Some(self.id + u64::from(self.mismatch)))
+        }
+    }
+
+    #[test]
+    fn callback_preserves_bitstream_and_mismatched_id_recovers_with_software_key() {
+        let mut control = H264Encoder::new(30).with_hardware(fake_ok);
+        let mut candidate = H264Encoder::new(30).with_hardware(|w, h, f, b| {
+            Ok(Box::new(CallbackHw {
+                base: fake_ok(w, h, f, b)?,
+                wake: None,
+                id: 0,
+                result: None,
+                mismatch: false,
+            }))
+        });
+        candidate.pressure = Some(CapturePressure::default());
+        let mut decoder = H264Decoder::new().unwrap();
+        for id in 1..=8 {
+            let screen = picture(320, 180);
+            let previous = control.encode(id, &screen, true, 100_000).unwrap().unwrap();
+            let frame = candidate
+                .encode(id, &screen, true, 100_000)
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.payload, previous.payload);
+            let t = candidate.timing();
+            assert!(t.hardware && !t.awaiting_output);
+            assert_eq!(
+                (t.submitted, t.completed),
+                (Some(u64::from(id)), Some(u64::from(id)))
+            );
+            assert!(decode(&mut decoder, &frame).is_some());
+        }
+        let mut broken = H264Encoder::new(30).with_hardware(|w, h, f, b| {
+            Ok(Box::new(CallbackHw {
+                base: fake_ok(w, h, f, b)?,
+                wake: None,
+                id: 0,
+                result: None,
+                mismatch: true,
+            }))
+        });
+        broken.pressure = Some(CapturePressure::default());
+        let recovered = broken
+            .encode(1, &picture(320, 180), true, 100_000)
+            .unwrap()
+            .unwrap();
+        assert!(recovered.key && !broken.timing().hardware);
+        assert!(decode(&mut decoder, &recovered).is_some());
     }
 
     fn fake_always_key(
@@ -5948,6 +6189,47 @@ mod tests {
         assert!(open_system_hardware(64, 64, 30, 1_000_000).is_err());
         assert!(hardware_disabled(Some(std::ffi::OsStr::new("0"))));
         assert!(!hardware_disabled(Some(std::ffi::OsStr::new("1"))) && !hardware_disabled(None));
+    }
+
+    /// 原生回调按提交号取回。高码率单独隔离回调交付，避免把码控丢帧算成队列丢失。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_videotoolbox_callback_pairs_each_submission() -> Result<(), String> {
+        let rate = 8_000_000;
+        let mut encoder = match vt::VtEncoder::open(640, 360, 30, rate) {
+            Ok(encoder) => encoder,
+            Err(why) => {
+                eprintln!("此机无法打开 VT，未测硬编码回调：{why}");
+                return Ok(());
+            }
+        };
+        let gate = CapturePressure::default();
+        encoder.set_output_wake(Some(gate.notifier()));
+        let mut submitted = Vec::new();
+        let mut completed = Vec::new();
+        let mut usable = 0;
+        let (_, _, mut pixels) = screen_to_nv12(&picture(640, 360));
+        for i in 0..12 {
+            pixels[10 * 640 + i] ^= 0x5a;
+            let output = encoder.encode(&pixels, rate, i == 0)?;
+            submitted.push(encoder.submission_id());
+            let output = match output {
+                Some(bytes) => Some(bytes),
+                None => gate.wait(false, || encoder.poll())?,
+            };
+            if let Some((bytes, _)) = output {
+                completed.push(encoder.output_id().ok_or("回调缺少提交号")?);
+                usable += usize::from(!bytes.is_empty());
+            }
+        }
+        encoder.complete()?;
+        while let Some((bytes, _)) = encoder.poll()? {
+            completed.push(encoder.output_id().ok_or("排空时缺少提交号")?);
+            usable += usize::from(!bytes.is_empty());
+        }
+        assert_eq!(submitted, completed);
+        assert!(usable > 0);
+        Ok(())
     }
 
     /// macOS 实机：VideoToolbox 设成出 NV12（IOSurface）时，经 `AutoH264Decoder` 直接交 NV12 给界面，

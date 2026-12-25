@@ -1,15 +1,76 @@
 //! 一扇观看窗口一个开关。同一窗口的重连复用它，其他窗口不受影响。
 //! 唯一写者是界面线程，后台只看代号：偶数可控制，奇数仅观看。
 
+use peerdesk_media::{DirectState, DirectStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ViewMode(Arc<AtomicU64>);
+pub(crate) struct ViewMode {
+    epoch: Arc<AtomicU64>,
+    trial: Option<bool>,
+    report: Arc<Mutex<TrialReport>>,
+}
+
+#[derive(Debug, Default)]
+struct TrialReport {
+    direct: DirectStatus,
+    established: Option<(u32, bool)>,
+    logged: Option<DirectState>,
+}
 
 impl ViewMode {
+    pub(crate) fn with_low_latency(enabled: bool) -> Self {
+        Self {
+            trial: Some(enabled),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn trial(&self) -> Option<bool> {
+        self.trial
+    }
+
+    pub(crate) fn new_direct_status(&self) -> DirectStatus {
+        let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        report.direct = DirectStatus::default();
+        report.logged = None;
+        report.direct.clone()
+    }
+
+    pub(crate) fn established(&self, id: u32, accepted: bool) {
+        let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        report.established = Some((id, accepted));
+        report.logged = None;
+    }
+
+    pub(crate) fn trial_status(&self) -> Option<(bool, bool, DirectState)> {
+        let enabled = self.trial?;
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, accepted) = report.established?;
+        Some((enabled, accepted, report.direct.state()))
+    }
+
+    /// 统计周期检查，不在绘制或解码回调里写日志。
+    pub(crate) fn report_direct(&self, decoder: &str) {
+        let Some(enabled) = self.trial else { return };
+        let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((id, accepted)) = report.established else {
+            return;
+        };
+        let state = report.direct.state();
+        if report.logged == Some(state) {
+            return;
+        }
+        report.logged = Some(state);
+        let direct = report.direct.clone();
+        drop(report);
+        log::info!("latency_ab v=1 role=display id={id:08x} group={} host_ack={} d3d11={state:?} decoder={decoder:?} reason={:?}",
+            if enabled {"B"}else{"A"},u8::from(accepted),direct.reason().unwrap_or("-"));
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn view_only(&self) -> bool {
@@ -20,7 +81,7 @@ impl ViewMode {
         if !self.view_only() {
             release();
         }
-        self.0.fetch_add(1, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     // 输入只从界面线程发。给 ReleaseAll 留一个位置，即使鼠标移动塞满了队列。
@@ -62,6 +123,23 @@ impl ClipboardClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_choice_is_per_window_and_survives_only_its_own_reconnects() {
+        let on = ViewMode::with_low_latency(true);
+        let off = ViewMode::with_low_latency(false);
+        assert_eq!(ViewMode::default().trial(), None);
+        let reconnect = on.clone();
+        on.established(1, true);
+        assert_eq!(reconnect.trial(), Some(true));
+        assert!(off.trial_status().is_none());
+        off.established(2, false);
+        assert_eq!(off.trial(), Some(false));
+        assert!(!off.trial_status().unwrap().1);
+        assert!(on.trial_status().unwrap().1);
+        on.toggle(|| {});
+        assert_eq!(reconnect.trial(), Some(true));
+    }
 
     #[test]
     fn view_only_releases_first_and_reserves_the_last_input_slot() {

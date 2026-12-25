@@ -289,6 +289,8 @@ struct App {
     /// 下一帧把光标放进地址框、密码框。
     focus_addr: bool,
     connect_mode: Intent,
+    /// 首页、设备列表和连接弹窗共享。仅新建远程桌面时采样，不持久化。
+    low_latency_test: bool,
     focus_password: bool,
     password_prompt: bool,
     views: Vec<(Viewer, Option<Remember>)>,
@@ -1231,6 +1233,11 @@ impl App {
             if let Some(error) = self.form_error.as_ref() {
                 ui.colored_label(p.problem.text, error);
             }
+            // 即便当前选中了文件或终端，下面的最近连接仍可直接启动远程桌面。
+            ui.add_space(space::S4);
+            ui.horizontal(|ui| {
+                latency_choice(ui, p, s, &mut self.low_latency_test, true);
+            });
             self.connect_feedback(ui, p);
         });
         // 没填就点：错误显示在输入框标签处，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
@@ -1307,6 +1314,11 @@ impl App {
                     true,
                 )
                 .on_hover_text(s.remember_password_tip);
+                if self.connect_mode == Intent::Remote {
+                    ui.horizontal(|ui| {
+                        latency_choice(ui, p, s, &mut self.low_latency_test, true);
+                    });
+                }
                 ui.add_space(8.);
                 let clicked = ui
                     .with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1702,6 +1714,8 @@ impl App {
                         self.connect_mode = Intent::Remote;
                         self.focus_addr = true;
                     }
+                    ui.add_space(space::S8);
+                    latency_choice(ui, p, self.s, &mut self.low_latency_test, false);
                 });
             });
             ui.add_space(space::S12);
@@ -1860,6 +1874,7 @@ impl App {
             removal: None,
             focus_addr,
             connect_mode: Intent::Remote,
+            low_latency_test: false,
             focus_password: false,
             password_prompt: false,
             server: server.unwrap_or_default(),
@@ -2063,7 +2078,11 @@ impl App {
             let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let relay = self.relay_policy;
-            let mode = super::session::ViewMode::default();
+            // 当前会话和重连固定使用同一选择。已有窗口、终端和文件连接不受影响。
+            let mode = match intent {
+                Intent::Remote => super::session::ViewMode::with_low_latency(self.low_latency_test),
+                Intent::Terminal | Intent::Files => super::session::ViewMode::default(),
+            };
             Box::new(move || {
                 start_view_in_mode(
                     purpose,
@@ -4414,6 +4433,32 @@ fn side_button(
                 .frame_when_inactive(false),
         )
     }
+}
+
+/// 表单和口令弹窗展示说明，设备页的连接工具栏只放名称和开关。
+fn latency_choice(ui: &mut egui::Ui, p: &Palette, s: &Strings, enabled: &mut bool, hint: bool) {
+    let switch = toggle(ui, p, enabled, s.low_latency_test, true);
+    let label = ui
+        .add(
+            egui::Label::new(text(s.low_latency_test, font::BODY, Weight::Medium).color(p.ink))
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if label.clicked() {
+        *enabled = !*enabled;
+    }
+    let mut row = switch.union(label);
+    if hint {
+        row = row.union(
+            ui.add(
+                egui::Label::new(
+                    text(s.low_latency_scope, font::SMALL, Weight::Regular).color(p.muted),
+                )
+                .truncate(),
+            ),
+        );
+    }
+    row.on_hover_text(s.low_latency_tip);
 }
 
 /// 窄的设备行上只有图标的“文件”“终端”按钮，开着时是“已打开”样子。

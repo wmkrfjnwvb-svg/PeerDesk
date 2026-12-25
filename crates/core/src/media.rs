@@ -16,6 +16,7 @@ use crate::trace::network::{self as diag, Key as TraceKey};
 use crate::video::RefineStatus;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
+mod forecast;
 pub use arbiter::FeedbackEffect;
 mod allocation;
 mod resources;
@@ -331,6 +332,7 @@ enum FollowingCapture {
 struct Kept {
     #[cfg(any(feature = "h264-plan-reserve", feature = "h264-plan-repair"))]
     refinement: bool,
+    expedite_tail: bool,
     frame: u32,
     limit: Option<crate::pacer::FrameLimit>,
     resume: service::Resume,
@@ -348,6 +350,10 @@ struct Kept {
 pub struct SenderStats {
     /// Existing parity packets carrying negotiated v2 recovery symbols.
     pub office_protection: u64,
+    /// 预测超时且在单包欠账范围内提前派发的原片数。
+    pub forecast_tails: u64,
+    /// 达到预测延迟阈值、允许尝试短尾调度的帧。
+    pub forecast_eligible: u64,
     /// 发出的帧数。
     pub frames: u32,
     /// 其中的关键帧数。
@@ -657,6 +663,7 @@ pub struct MediaSender {
     reference: reference::Reference,
     stats: SenderStats,
     submitted: Traffic,
+    forecast: forecast::Forecast,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
     #[cfg(feature = "h264-recovery-preview")]
@@ -757,6 +764,7 @@ impl MediaSender {
             reference: reference::Reference::default(),
             stats: SenderStats::default(),
             submitted: Traffic::default(),
+            forecast: forecast::Forecast::default(),
             recent: VecDeque::new(),
             #[cfg(feature = "h264-recovery-preview")]
             preview: None,
@@ -807,11 +815,15 @@ impl MediaSender {
 
     /// 打开到达报告（握手时双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。码率控制靠它：不打开时
     /// frame-v1 收不到任何测量，码率停在起步值。
-    pub const fn set_reports(&mut self, on: bool) {
+    pub fn set_reports(&mut self, on: bool) {
         self.reports = on;
         if !on {
             self.network.clear_limits();
             self.decode_cadence.clear();
+            self.forecast = forecast::Forecast::default();
+            for frame in &mut self.recent {
+                frame.expedite_tail = false;
+            }
         }
     }
 
@@ -2107,7 +2119,9 @@ impl MediaSender {
         self.network.path_changed(now);
         self.decode_cadence.reset_path(now);
         self.timing = planner::Timing::default();
+        self.forecast = forecast::Forecast::default();
         for kept in &mut self.recent {
+            kept.expedite_tail = false;
             kept.limit = None;
         }
     }
@@ -2475,7 +2489,31 @@ impl MediaSender {
             frame_id,
             background.map(|_| now.since(job.started).max(encode_us)),
         );
+        // 只预测已完成编码的真实开销。输入及分片顺序、参考链和纠错比例均已确定。
+        let risk = cfg!(feature = "h264-forecast-tail")
+            && self.reports
+            && self.codec == Codec::H264
+            && self.forecast.publish(
+                frame_id,
+                now,
+                actual.wire_bytes(),
+                job.link_bps,
+                now.since(job.started),
+                self.rtt_us,
+            );
+        let expedite_tail = risk
+            && !encoded.key
+            && !job.rate_stale
+            && hint.map_or(changed, |h| !h.same_as_previous())
+            && !job.retry_refine
+            && job.burst_limit.is_none()
+            && job.lost.is_empty()
+            && limit.is_none();
+        if expedite_tail {
+            self.stats.forecast_eligible = self.stats.forecast_eligible.saturating_add(1);
+        }
         self.recent.push_back(Kept {
+            expedite_tail,
             #[cfg(any(feature = "h264-plan-reserve", feature = "h264-plan-repair"))]
             refinement: background.is_some(),
             frame: frame_id,
@@ -2582,14 +2620,17 @@ impl MediaSender {
         };
         let before = self.decode_cadence.interval(now);
         let nominal = 1_000_000 / u64::from(self.governor.fps().max(1));
-        self.decode_cadence.observe(
+        if self.decode_cadence.observe(
             now,
             submitted,
             u64::from(age),
             u64::from(q),
             u64::from(s),
             nominal,
-        );
+        ) && cfg!(feature = "h264-forecast-tail")
+        {
+            self.forecast.decode(now, q, s);
+        }
         if let (None, Some(interval)) = (before, self.decode_cadence.interval(now)) {
             self.event(format!(
                 "解码排队限帧 frame={} queue_us={q} decode_us={s} interval_us={interval}",
@@ -3038,6 +3079,9 @@ impl MediaSender {
         let intent = self.reference.assess(event);
         self.network.end_recovery(event.id);
         if event.result == Outcome::Delivered && self.reports {
+            if cfg!(feature = "h264-forecast-tail") {
+                self.forecast.delivered(event.id, now);
+            }
             if let Some(limit) = self
                 .recent
                 .iter()

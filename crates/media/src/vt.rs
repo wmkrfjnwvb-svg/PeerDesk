@@ -2,7 +2,7 @@
 //!
 //! - 编码：`VTCompressionSession`，要求硬件编码器（没有就失败，交回 OpenH264）；Baseline、实时、
 //!   不重排帧、按预算调平均码率；需要时强制关键帧。输出是 AVCC，转成 Annex B，关键帧前补 SPS、PPS
-//!   （接收端是 OpenH264 时也解得了）。每帧编完立即 `CompleteFrames`，输出回调在返回前执行，按帧同步。
+//!   （接收端是 OpenH264 时也解得了）。编码结果由回调异步交付，正常路径不强制逐帧排空。
 //! - 解码：`VTDecompressionSession`，同步解码。默认取原样的 NV12（IOSurface 缓冲），
 //!   桌面 GL 可直接取样 IOSurface。设 PEERDESK_VT_IOSURFACE=0 可回退到拷两个平面后上传。
 //!   `PEERDESK_VT_NV12_POOL=1` 试验复用已释放的内存画面，尚待实机对照读锁、拷贝与缺页。
@@ -23,6 +23,8 @@ use peerdesk_core::frame::Nv12;
 use crate::annexb;
 use crate::nv12_pool::Nv12Pool;
 use std::sync::atomic::AtomicBool;
+mod avcc;
+mod completion;
 pub(crate) mod surface;
 use surface::Surface;
 
@@ -328,16 +330,67 @@ fn check(status: OSStatus, what: &str) -> Result<(), String> {
 
 // ───────────────────────────── 编码 ─────────────────────────────
 
-/// 编码回调放结果的地方（编码器自己持有，地址固定）。
 /// 一帧的编码结果：Annex B 码流和是否关键帧。
 type Encoded = Result<(Vec<u8>, bool), String>;
 
-/// 编码输出回调把结果放进这里，编码线程等它（不调用 CompleteFrames，见 [`VtEncoder::encode`]）。
+/// 编码器自己持有，地址固定，跨 FFI 传的是槽的指针和不解引用的提交号。
+type EncodeSlot = completion::Completions<Encoded>;
+/// VTEncodeInfoFlags.kVTEncodeInfo_FrameDropped，可能在提交时同步报告。
+const FRAME_DROPPED: u32 = 1 << 1;
+
+/// 编码线程取走结果时再统计，回调不打日志。
 #[derive(Default)]
-struct EncodeSlot {
-    /// 按输出顺序排队（编码器可能攒几帧才一起交出）。
-    result: Mutex<std::collections::VecDeque<Encoded>>,
-    ready: std::sync::Condvar,
+struct EncodeStats {
+    submit: Span,
+    wait: Span,
+    empty: u64,
+    callback: Span,
+    package: Span,
+    queued: Span,
+    polled: u64,
+    dropped: u64,
+    over_wait: u64,
+    last_id: u64,
+    last_pts_us: i64,
+    since: Option<std::time::Instant>,
+}
+
+impl EncodeStats {
+    fn collected(&mut self, frame: &completion::Output<Encoded>) {
+        self.last_id = frame.id;
+        self.last_pts_us = frame.pts_us;
+        if matches!(&frame.result, Ok((bytes, _)) if bytes.is_empty()) {
+            // 同步丢帧可能只有系统回执，不把它算作真实输出回调，避免拉低分段均值。
+            self.dropped += 1;
+            return;
+        }
+        self.callback.add(micros(frame.callback));
+        self.package.add(micros(frame.package));
+        self.queued.add(micros(frame.queued));
+        self.over_wait += u64::from(frame.callback > OUTPUT_WAIT);
+    }
+
+    fn report(&mut self) {
+        if self
+            .since
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            < STATS_EVERY
+        {
+            return;
+        }
+        // 分段是提交→回调→封装→取走。提交调用本身和等待与这几段重叠，不能再相加。
+        log::info!(
+            "VideoToolbox 编码分段（次数/平均/最长 us）vt_submit={}/{}/{} vt_wait={}/{}/{} vt_package={}/{}/{} vt_queue={}/{}/{} vt_empty={} vt_poll={} vt_submit_to_callback={}/{}/{} vt_callback_over_20ms={} vt_dropped={} vt_output_id={} vt_pts_us={}",
+            self.submit.n, self.submit.avg(), self.submit.max,
+            self.wait.n, self.wait.avg(), self.wait.max,
+            self.package.n, self.package.avg(), self.package.max,
+            self.queued.n, self.queued.avg(), self.queued.max, self.empty, self.polled,
+            self.callback.n, self.callback.avg(), self.callback.max, self.over_wait, self.dropped,
+            self.last_id, self.last_pts_us,
+        );
+        *self = Self::default();
+    }
 }
 
 /// 帧间隔的下限（微秒，1/120 秒）：间隔再短也按这么长分码率（Chrome 远程桌面 `kMinFrameDuration`）。
@@ -350,6 +403,9 @@ const MAX_FRAME_US: i64 = 1_000_000 / 15;
 pub struct VtEncoder {
     session: CFTypeRef,
     slot: Box<EncodeSlot>,
+    stats: EncodeStats,
+    submission_id: u64,
+    output_id: Option<u64>,
     width: u32,
     height: u32,
     fps: i32,
@@ -545,33 +601,30 @@ pub fn probe(
     lines
 }
 
-/// 交帧之后最多等多久看有没有编好的帧（异步：等不到也不强制，下一次再取）。
-/// 低延迟模式下编码器编完就回调（实测 10 ms），等一小会儿能少一帧延迟。
+/// 未注册回调通知时，提交调用返回后最多等这么久（等不到也不强制，下一次再取）。
 const OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// 编码输出回调：取出码流（AVCC → Annex B），判断是否关键帧，放进 `refcon` 指向的槽。
 unsafe extern "C" fn on_encoded(
     refcon: *mut c_void,
-    _frame: *mut c_void,
+    frame: *mut c_void,
     status: OSStatus,
-    _flags: u32,
+    flags: u32,
     sample: CFTypeRef,
 ) {
     // SAFETY: refcon 是编码器里 Box<EncodeSlot> 的地址，编码器活着时一直有效。
     let slot = unsafe { &*refcon.cast::<EncodeSlot>() };
+    let started = std::time::Instant::now();
     let result = if status != 0 {
         Err(format!("编码失败（OSStatus {status}）"))
-    } else if sample.is_null() {
+    } else if flags & FRAME_DROPPED != 0 || sample.is_null() {
         // 码率控制丢了这一帧：没有画面
         Ok((Vec::new(), false))
     } else {
         // SAFETY: sample 在回调期间有效；只读取其中的数据。
         unsafe { read_sample(sample) }
     };
-    if let Ok(mut s) = slot.result.lock() {
-        s.push_back(result);
-    }
-    slot.ready.notify_all();
+    slot.finish(frame.addr() as u64, started, result);
 }
 
 /// 从编码输出里读出 Annex B 码流和关键帧标志。
@@ -583,11 +636,6 @@ unsafe fn read_sample(sample: CFTypeRef) -> Result<(Vec<u8>, bool), String> {
             return Err("编码输出没有数据".into());
         }
         let len = CMBlockBufferGetDataLength(block);
-        let mut avcc = vec![0u8; len];
-        check(
-            CMBlockBufferCopyDataBytes(block, 0, len, avcc.as_mut_ptr().cast()),
-            "读取编码输出",
-        )?;
         // 附件里没有 NotSync 就是关键帧
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, 0);
         let key = attachments.is_null()
@@ -596,7 +644,7 @@ unsafe fn read_sample(sample: CFTypeRef) -> Result<(Vec<u8>, bool), String> {
                 CFArrayGetValueAtIndex(attachments, 0),
                 kCMSampleAttachmentKey_NotSync,
             ) == 0;
-        let mut params: Vec<Vec<u8>> = Vec::new();
+        let mut data = Vec::with_capacity(len.saturating_add(if key { 64 } else { 0 }));
         if key {
             let desc = CMSampleBufferGetFormatDescription(sample);
             for index in 0..2 {
@@ -606,14 +654,20 @@ unsafe fn read_sample(sample: CFTypeRef) -> Result<(Vec<u8>, bool), String> {
                     desc, index, &mut ptr, &mut size, &mut count, &mut nal,
                 );
                 if status == 0 && !ptr.is_null() {
-                    params.push(std::slice::from_raw_parts(ptr, size).to_vec());
+                    data.extend_from_slice(&[0, 0, 0, 1]);
+                    data.extend_from_slice(std::slice::from_raw_parts(ptr, size));
                 }
             }
         }
-        let refs: Vec<&[u8]> = params.iter().map(Vec::as_slice).collect();
-        let data = annexb::from_avcc(&avcc, &refs).ok_or_else(|| "编码输出格式不对".to_owned())?;
-        // 是不是关键帧以码流为准（有 IDR 片），附件只用来决定要不要带上 SPS/PPS
-        let idr = annexb::has_idr(&data);
+        let start = data.len();
+        data.resize(start.checked_add(len).ok_or("编码输出过大")?, 0);
+        let payload = data.get_mut(start..).ok_or("编码输出过大")?;
+        check(
+            CMBlockBufferCopyDataBytes(block, 0, len, payload.as_mut_ptr().cast()),
+            "读取编码输出",
+        )?;
+        // 附件只决定是否带上参数集，关键帧仍由 NAL 类型决定。
+        let idr = avcc::rewrite(payload).ok_or("编码输出格式不对")?;
         Ok((data, idr))
     }
 }
@@ -687,6 +741,9 @@ impl VtEncoder {
         let mut enc = Self {
             session,
             slot,
+            stats: EncodeStats::default(),
+            submission_id: 0,
+            output_id: None,
             width,
             height,
             fps: i32::try_from(fps.max(1)).unwrap_or(30),
@@ -699,7 +756,7 @@ impl VtEncoder {
         };
         // SAFETY: 会话有效；键和值都是系统常量或刚创建的数字。
         unsafe {
-            let _ =
+            let realtime =
                 VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
             if opts.baseline {
                 check(
@@ -712,21 +769,25 @@ impl VtEncoder {
                 )?;
             }
             // 不重排帧（不要 B 帧）：低延迟
-            let _ = VTSessionSetProperty(
+            let no_reorder = VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 kCFBooleanFalse,
             );
+            // 有序提交队列依赖无 B 帧。若非 Baseline 又不接受此设置，不能安全地按显示顺序发送。
+            if !opts.baseline {
+                check(no_reorder, "禁用编码帧重排")?;
+            }
             // 最多攒几帧才交出：0 = 每收一帧就交出一帧（Intel Mac 默认要攒，等不到就只能强制完成，
             // 强制完成又让下一帧变成关键帧，hw-check 实测每帧 310 ms、全是关键帧）
-            if let Some(frames) = opts.max_frame_delay {
+            let delay_status = opts.max_frame_delay.map(|frames| {
                 let delay = number_i32(frames);
-                let _ = VTSessionSetProperty(
+                VTSessionSetProperty(
                     session,
                     kVTCompressionPropertyKey_MaxFrameDelayCount,
                     delay.0,
-                );
-            }
+                )
+            });
             if let Some(frames) = opts.max_key_interval {
                 let interval = number_i32(frames);
                 let _ = VTSessionSetProperty(
@@ -759,9 +820,13 @@ impl VtEncoder {
                 kCVImageBufferYCbCrMatrix_ITU_R_601_4,
             );
             let rate = number_i32(enc.fps);
-            let _ =
+            let fps_status =
                 VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, rate.0);
-            let _ = VTCompressionSessionPrepareToEncodeFrames(session);
+            let prepare = VTCompressionSessionPrepareToEncodeFrames(session);
+            log::info!(
+                "VideoToolbox 编码会话 {}×{} vt_low_latency_requested={} vt_baseline={} vt_realtime_status={realtime} vt_no_reorder_status={no_reorder} vt_max_delay={:?} vt_max_delay_status={delay_status:?} vt_fps_status={fps_status} vt_prepare_status={prepare}",
+                width, height, opts.low_latency, opts.baseline, opts.max_frame_delay,
+            );
         }
         enc.set_bitrate(bps);
         Ok(enc)
@@ -944,6 +1009,7 @@ impl VtEncoder {
 
     /// 交一帧 NV12 给编码器，不等结果（结果由输出回调放进队列）。
     pub fn submit(&mut self, nv12: &[u8], bps: u64, force_key: bool) -> Result<(), String> {
+        self.output_id = None;
         let pixels = self.buffer()?;
         Self::fill(pixels.0, self.width, self.height, nv12)?;
         self.submit_image(pixels.0, bps, force_key)
@@ -952,6 +1018,7 @@ impl VtEncoder {
     /// 交一个现成的图像缓冲（`CVPixelBufferRef`，例如 ScreenCaptureKit 交来的显存画面）给编码器，不拷贝。
     /// 苹果文档：编码器自己 retain 缓冲区，用完才放；调用方返回后可以放掉自己的引用。
     fn submit_image(&mut self, image: CFTypeRef, bps: u64, force_key: bool) -> Result<(), String> {
+        self.output_id = None;
         if image.is_null() {
             return Err("图像缓冲是空的".into());
         }
@@ -986,34 +1053,62 @@ impl VtEncoder {
                 kCFBooleanTrue
             })
         });
-        // SAFETY: 会话、图像缓冲有效；属性字典在调用期间有效。
+        // 必须先登记再进入系统。回调可以同步发生，也可能在后一次提交后才发生。
+        let id = self.slot.register(self.pts_us)?;
+        let Ok(token) = usize::try_from(id) else {
+            self.slot.cancel(id);
+            return Err("硬编提交号超出可表示范围".into());
+        };
+        // SAFETY: 会话、图像缓冲有效；属性字典在调用期间有效。sourceFrameRefcon 由系统原样
+        // 传回，从不解引用。即使系统同步丢帧或直接报错也没有需回收的指针。
         unsafe {
             let pts = CMTimeMake(self.pts_us, 1_000_000);
             let duration = CMTimeMake(step_us, 1_000_000);
             let mut info = 0u32;
-            check(
-                VTCompressionSessionEncodeFrame(
-                    self.session,
-                    image,
-                    pts,
-                    duration,
-                    props.as_ref().map_or(std::ptr::null(), |p| p.0),
-                    std::ptr::null_mut(),
-                    &mut info,
-                ),
-                "编码",
-            )?;
+            let submit = std::time::Instant::now();
+            let status = VTCompressionSessionEncodeFrame(
+                self.session,
+                image,
+                pts,
+                duration,
+                props.as_ref().map_or(std::ptr::null(), |p| p.0),
+                std::ptr::without_provenance_mut(token),
+                &mut info,
+            );
+            if let Err(error) = check(status, "编码") {
+                self.slot.cancel(id);
+                return Err(error);
+            }
+            self.submission_id = id;
+            self.stats.submit.add(micros(submit.elapsed()));
+            if info & FRAME_DROPPED != 0 {
+                // 同步丢帧的回执本身足以结算；同一提交的重复回调会被忽略。
+                self.slot
+                    .finish(id, std::time::Instant::now(), Ok((Vec::new(), false)));
+            }
         }
         Ok(())
     }
 
+    pub(super) fn set_output_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.slot.set_wake(wake);
+    }
+
+    pub(super) fn submission_id(&self) -> u64 {
+        self.submission_id
+    }
+
+    pub(super) fn output_id(&self) -> Option<u64> {
+        self.output_id
+    }
+
     /// 取走已经交出的结果（不等）。
     pub fn take_ready(&self) -> Vec<Encoded> {
-        self.slot
-            .result
-            .lock()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default()
+        let mut ready = Vec::new();
+        while let Ok(Some(frame)) = self.slot.take(std::time::Duration::ZERO) {
+            ready.push(frame.result);
+        }
+        ready
     }
 
     /// 让编码器交出所有攒着的帧（放进队列，由 [`Self::poll`] 取）。画面停下后用：
@@ -1034,12 +1129,7 @@ impl VtEncoder {
 
     /// 取走一个编好的帧（不等）。
     pub fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        self.slot
-            .result
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
-            .transpose()
+        self.take(std::time::Duration::ZERO)
     }
 
     /// 编一帧 NV12：交给编码器，取回一个编好的帧（Annex B 和是否关键帧）。**异步**：编码器
@@ -1068,26 +1158,40 @@ impl VtEncoder {
         self.collect()
     }
 
-    /// 交完一帧之后取回一个编好的帧（等一小会儿）。
+    /// 有通知时只尝试一次。无通知时仍然允许等 20 ms，便于原路径对照。
     fn collect(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
         if self.opts.complete_each_frame {
             // 只给 hw-check 对照旧做法用
             self.complete()?;
         }
-        let got = self.slot.result.lock().ok().and_then(|guard| {
-            self.slot
-                .ready
-                .wait_timeout_while(guard, OUTPUT_WAIT, |q| q.is_empty())
-                .ok()
-                .and_then(|(mut q, _)| q.pop_front())
-        });
-        // `None`：还没编好；`Some(空)`：编码器丢了这一帧
-        got.transpose()
+        self.take(OUTPUT_WAIT)
+    }
+
+    fn take(&mut self, wait: std::time::Duration) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.output_id = None;
+        let start = std::time::Instant::now();
+        let got = self.slot.take(wait)?;
+        if !wait.is_zero() {
+            self.stats.wait.add(micros(start.elapsed()));
+            self.stats.empty += u64::from(got.is_none());
+        } else if got.is_some() {
+            self.stats.polled += 1;
+        }
+        if let Some(frame) = &got {
+            self.stats.collected(frame);
+            self.output_id = Some(frame.id);
+        }
+        if !wait.is_zero() || got.is_some() {
+            self.stats.report();
+        }
+        // None 是还没编好；Some(空) 是编码器丢帧，也要结算对应的提交号。
+        got.map(|frame| frame.result).transpose()
     }
 }
 
 impl Drop for VtEncoder {
     fn drop(&mut self) {
+        self.slot.set_wake(None);
         // SAFETY: 会话和像素缓冲由本结构持有，只在这里释放一次。
         unsafe {
             VTCompressionSessionInvalidate(self.session);

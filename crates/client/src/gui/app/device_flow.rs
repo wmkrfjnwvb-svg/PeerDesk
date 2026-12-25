@@ -339,6 +339,9 @@ fn launch_navigation(s: &'static Strings) {
         app,
         frame: eframe::Frame::_new_kittest(),
     };
+    assert!(!shell.app.low_latency_test);
+    shell.choose(s.low_latency_test);
+    assert!(shell.app.low_latency_test);
     for (name, intent) in [
         (s.row_files, Intent::Files),
         (s.row_terminal, Intent::Terminal),
@@ -379,6 +382,9 @@ fn launch_navigation(s: &'static Strings) {
     shell.choose(s.nav_transfers);
     shell.choose(s.xfer_pick);
     assert_eq!(shell.app.page, super::Page::Devices);
+    assert!(shell.app.low_latency_test);
+    shell.choose(s.low_latency_test);
+    assert!(!shell.app.low_latency_test);
     let labels = shell.labels();
     for code in ["987 654 321", "987 654 322"] {
         assert!(

@@ -306,28 +306,13 @@ pub fn nv12_from_mapped(
             shown.0, shown.1
         ));
     }
-    let (w, h) = (usize::from(w16), usize::from(h16));
-    if w == 0 || h == 0 {
+    if w16 == 0 || h16 == 0 {
         return Err(format!("画面 {}×{} 取偶数后是空的", shown.0, shown.1));
     }
-    let mut data = vec![0u8; w * h * 3 / 2];
-    let (dst_y, dst_uv) = data.split_at_mut(w * h);
-    let (src_y, src_uv) = mapped.split_at(luma);
-    // 每行只拷画面宽度那么多（行距里多出来的对齐部分不要）；色度行是交错的 UV，字节数和亮度行一样
-    for (dst, src) in dst_y.chunks_exact_mut(w).zip(src_y.chunks(pitch)) {
-        copy_row(dst, src);
-    }
-    for (dst, src) in dst_uv.chunks_exact_mut(w).zip(src_uv.chunks(pitch)) {
-        copy_row(dst, src);
-    }
-    Nv12::new(w16, h16, data).map_err(|e| format!("画面尺寸不对：{e}"))
-}
-
-/// 拷一行：`src` 至少有 `dst` 那么长（上面已核对过行距和尺寸），不够的话保持 `dst` 为 0，不越界。
-fn copy_row(dst: &mut [u8], src: &[u8]) {
-    if let Some(from) = src.get(..dst.len()) {
-        dst.copy_from_slice(from);
-    }
+    // 已核对两个平面的完整性。直接填充未初始化容量，行距等于宽度时每个平面只拷一次。
+    // 即使裁掉底部，UV 也从完整纹理的亮度平面之后开始。
+    let (y, uv) = mapped.split_at(luma);
+    Nv12::from_planes(w16, h16, y, pitch, uv, pitch).map_err(|e| format!("画面尺寸不对：{e}"))
 }
 
 #[cfg(test)]
@@ -429,18 +414,28 @@ mod tests {
         assert_eq!((odd.width(), odd.height()), (4, 2));
     }
 
-    /// 和 `Nv12::from_planes`（旧写法）逐字节相同（行距不是 16 的倍数，宽度也不整齐）。
     #[test]
-    fn mapped_copy_matches_from_planes() {
-        let (pitch, coded_h) = (200usize, 36usize);
-        let mapped: Vec<u8> = (0..pitch * coded_h * 3 / 2)
-            .map(|i| u8::try_from((i * 7 + i / 13) % 251).unwrap())
-            .collect();
-        let plain = nv12_from_mapped(&mapped, pitch, coded_h, (178, 34)).unwrap();
-        // 和 Nv12::from_planes（旧写法）也一样
-        let (y, uv) = mapped.split_at(pitch * coded_h);
-        let old = Nv12::from_planes(178, 34, y, pitch, uv, pitch).unwrap();
-        assert_eq!(plain, old);
+    fn mapped_copy_uses_coded_chroma_offset_for_tight_and_padded_rows() {
+        for (pitch, coded_h, width, height) in [
+            (178usize, 34usize, 178usize, 34usize),
+            (178, 36, 178, 34),
+            (199, 36, 179, 35),
+            (200, 36, 178, 34),
+        ] {
+            let mapped: Vec<u8> = (0..pitch * coded_h * 3 / 2)
+                .map(|i| u8::try_from((i * 7 + i / 13) % 251).unwrap())
+                .collect();
+            let frame = nv12_from_mapped(&mapped, pitch, coded_h, (width, height)).unwrap();
+            // 按像素坐标独立计算，不能复制行尾填充或裁掉的亮度行。
+            let w = width & !1;
+            let h = height & !1;
+            let expected: Vec<_> = (0..h)
+                .chain(coded_h..coded_h + h / 2)
+                .flat_map(|row| (0..w).map(move |col| row * pitch + col))
+                .filter_map(|i| mapped.get(i).copied())
+                .collect();
+            assert_eq!(frame.data(), expected);
+        }
     }
 
     #[test]
