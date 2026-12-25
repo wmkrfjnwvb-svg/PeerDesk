@@ -4,6 +4,8 @@
 
 第 10 轮从 `cfa3db6` 继续，先看[跨洋基线与逐事件证据](research/network-planner-p0/ocean.md)。A3 基线 4,035 次冻结，跨洋占 2,474 次。第 9 轮作对照，跨洋 23 场局部 270 → 268，A3 全组 4,035 → 4,033，未发现配对退步。[全平台测试包](mobile-tools.md)基于 `440522b`，两项被控端试验默认关闭。异步解码换窗和约 40 ms 实时回环均未通过稳定验收。
 
+[软件解码与线程等待](research/network-planner-p0/software.md)记录了独立复播。direct-rgb 默认关闭，204 帧的解码 P95 从 19.187 降至 12.737 ms，仍有 3 对最大显示间隔变长。仅限制媒体线程 CPU 的方案已撤回。继续查 NV12 和跨洋超时。
+
 第 9 轮从 `perf/unified-network-planner@9579674` 接手。先看[完整输入清单与复现、回归定位](research/network-planner-p0/full.md)和[回环 219 ms 峰值复查](research/network-planner-p0/worker.md)。调度候选 `ecc4bd4` 仅在自有 H.264 仿真通过显式开关启用，产品和 WebRTC 默认路径未启用。RTT 约 40 ms 的双机目标仍是 P50 ≤ 65 ms、逐轮 P95 ≤ 75 ms，画质不降、卡顿不增。
 
 - [全量核验](research/network-planner-p0/evidence/t9-suite.csv)含 5,527 条、去重 5,517 个世界，冻结 4,464 → 4,419，主表 0 场退步。59 条输出改变。16 个 RFC 及附加多流用例使用同一个种子，指标不变。默认集成有 4 项未通过，均在接手版本复现，15 条指纹一致。未跑通 release 221 条指纹验收。
