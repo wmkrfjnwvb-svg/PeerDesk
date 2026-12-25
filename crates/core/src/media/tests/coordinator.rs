@@ -563,8 +563,16 @@ fn probe_after_reference(step: u64, enabled: bool) -> (MediaSender, Pacer, Time)
     assert!(!tx.key_pending());
     tx.set_start_probe(true);
     tx.probe_on_candidate(at, tx.rate_bps() * 3);
-    assert!(tx.pending_probe.is_some());
-    (tx, Pacer::new(at), at)
+    // 即使满足所有到达条件，首轮探测也必须保持原顺序。
+    let pacer = Pacer::new(at);
+    let first = tx.pending_probe.unwrap();
+    let issued = tx.take_probes_for(&pacer);
+    assert_eq!(issued.len(), 1);
+    assert_eq!(issued.first().unwrap().id, first.id);
+    assert_eq!(tx.timing.deferred_probe, None);
+    tx.record_start_probe(at, first.target_bps, true);
+    assert_ne!(tx.pending_probe.unwrap().id, first.id);
+    (tx, pacer, at)
 }
 
 #[test]

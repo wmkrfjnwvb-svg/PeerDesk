@@ -180,7 +180,11 @@ impl super::MediaSender {
                 .input_since
                 .is_some_and(|at| self.clock.since(at) > super::planner::Deadline::TARGET_US)
             || !self.start_probe.is_some_and(|p| {
-                p.id == id && self.clock.since(p.sent_at) < super::START_PROBE_TICK_US
+                // 第一组还没有探测结果。关键帧超时后首次收到完整回执也
+                // 不能代替带宽验证。只有前一组达标后才可能生成下一组。
+                p.prev_target_bps != 0
+                    && p.id == id
+                    && self.clock.since(p.sent_at) < super::START_PROBE_TICK_US
             })
         {
             return false;
