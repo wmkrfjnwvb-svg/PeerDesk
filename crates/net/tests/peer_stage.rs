@@ -66,11 +66,18 @@ impl ScreenSink for Sink {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
+#[derive(Default)]
+struct DecodeTrace {
+    last: Option<Instant>,
+    // 同一线程的实测时长。注入的 sleep 也可能很晚才返回。
+    times: Vec<(u128, u128)>,
+}
+
 struct ActualDecoder {
     inner: peerdesk_media::H264Decoder,
     calls: Arc<AtomicUsize>,
     pictures: Arc<AtomicUsize>,
-    last: Arc<Mutex<Option<Instant>>>,
+    trace: Arc<Mutex<DecodeTrace>>,
     mode: usize,
 }
 impl VideoDecoder for ActualDecoder {
@@ -90,16 +97,25 @@ impl VideoDecoder for ActualDecoder {
         d: &[u8],
     ) -> Result<Option<Picture>, peerdesk_core::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
         std::thread::sleep(Duration::from_millis(if self.mode == 4 { 21 } else { 40 }));
-        let picture = self.inner.decode_picture(h, d)?;
-        if picture.is_some() {
-            self.pictures.fetch_add(1, Ordering::SeqCst);
-            let mut last = self
-                .last
+        let awake = Instant::now();
+        let decoded = self.inner.decode_picture(h, d);
+        let done = Instant::now();
+        {
+            let mut trace = self
+                .trace
                 .lock()
                 .map_err(|_| peerdesk_core::Error::Inconsistent("测试解码观测锁损坏"))?;
-            *last = Some(Instant::now());
+            trace
+                .times
+                .push(((awake - start).as_micros(), (done - awake).as_micros()));
+            if matches!(&decoded, Ok(Some(_))) {
+                self.pictures.fetch_add(1, Ordering::SeqCst);
+                trace.last = Some(done);
+            }
         }
+        let picture = decoded?;
         // 真码流成功解码后显式注入 NoPicture/Failed；不是声称 OpenH264 自然产生了它们。
         match self.mode {
             1 => Ok(None),
@@ -155,6 +171,16 @@ async fn with_proof_support(
     host_new: bool,
     viewer_new: bool,
 ) -> TestResult {
+    measured_session(mode, stage_enabled, host_new, viewer_new, false).await
+}
+
+async fn measured_session(
+    mode: usize,
+    stage_enabled: bool,
+    host_new: bool,
+    viewer_new: bool,
+    trial: bool,
+) -> TestResult {
     // 各场都实际占用编解码器，过载场还主动阻塞解码线程。隔离墙钟测量，
     // 保持场内的采集、网络、编解码并行，计时从取得测试资源后开始。
     static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -174,6 +200,11 @@ async fn with_proof_support(
     } else {
         base
     };
+    let caps = if trial {
+        caps.with(Caps::INPUT_STAMP)
+    } else {
+        caps
+    };
     let advertised = |supported| {
         if supported {
             caps.with(Caps::H264_SAME_SOURCE)
@@ -184,10 +215,13 @@ async fn with_proof_support(
     let calls = Arc::new(AtomicUsize::new(0));
     let pictures = Arc::new(AtomicUsize::new(0));
     let shows = Arc::new(AtomicUsize::new(0));
-    let last = Arc::new(Mutex::new(None));
+    let diagnostics = Arc::new(Mutex::new(DecodeTrace {
+        last: None,
+        times: Vec::with_capacity(256),
+    }));
     let c1 = Arc::clone(&calls);
     let p1 = Arc::clone(&pictures);
-    let l1 = Arc::clone(&last);
+    let trace = Arc::clone(&diagnostics);
     let overload = matches!(mode, 3 | 4);
     let visit_id = peerdesk_net::recorder::new_visit_id()?;
     let path = std::env::temp_dir().join(format!("peer-stage-{:x}", u128::from_le_bytes(visit_id)));
@@ -198,24 +232,36 @@ async fn with_proof_support(
     );
     options.start_bps = 20_000_000;
     options.max_bps = 20_000_000;
-    let ht = tokio::spawn(host::serve(
-        hl,
-        options,
-        Box::new(Source {
-            ticks: 0,
-            began: None,
-            burst: match mode {
-                0 => 12,
-                // 40 ms 解码每秒可处理约 25 帧，队列还能容纳 16 帧。
-                // 调度较慢时一秒只发出约 40 帧，旧端也可能全部接收。
-                // 两端对照都滚动两秒，保留原会话时限和停手追帧要求。
-                3 => 120,
-                4 => 150,
-                _ => 0,
-            },
-        }),
-        Box::new(Input),
-    ));
+    let source = Box::new(Source {
+        ticks: 0,
+        began: None,
+        burst: match mode {
+            0 => 12,
+            // 40 ms 解码每秒可处理约 25 帧，队列还能容纳 16 帧。
+            // 调度较慢时一秒只发出约 40 帧，旧端也可能全部接收。
+            // 两端对照都滚动两秒，保留原会话时限和停手追帧要求。
+            3 => 120,
+            4 => 150,
+            _ => 0,
+        },
+    });
+    let mut client = config(&cid, &policy, advertised(viewer_new));
+    let ht = if trial {
+        client.caps = client.caps.with_latency_trial(true);
+        tokio::spawn(async move {
+            match host::admit_with_latency(hl, options, |_, agreed| std::future::ready(Ok(agreed)))
+                .await?
+            {
+                host::Admission::Accepted(accepted, agreed) => {
+                    assert_eq!(agreed, Some(true));
+                    accepted.serve_picture(source, Box::new(Input)).await
+                }
+                host::Admission::Refused(reason) => Err(peerdesk_net::NetError::Closed(reason)),
+            }
+        })
+    } else {
+        tokio::spawn(host::serve(hl, options, source, Box::new(Input)))
+    };
     let (_input_tx, input_rx) = tokio::sync::mpsc::channel(8);
     let duration = Duration::from_millis(if mode == 4 {
         4400
@@ -225,7 +271,7 @@ async fn with_proof_support(
         1800
     });
     let options = ControllerOptions {
-        session: config(&cid, &policy, advertised(viewer_new)),
+        session: client,
         deadline_us: 250_000,
         duration: Some(duration),
         clipboard: None,
@@ -251,7 +297,7 @@ async fn with_proof_support(
                 inner: peerdesk_media::H264Decoder::new()?,
                 calls: Arc::clone(&c1),
                 pictures: Arc::clone(&p1),
-                last: Arc::clone(&l1),
+                trace: Arc::clone(&trace),
                 mode,
             }))
         }))),
@@ -273,6 +319,13 @@ async fn with_proof_support(
     assert!(hr.frames_sent > 0);
     #[allow(clippy::print_stderr)]
     if mode == 0 || overload {
+        let trace = diagnostics.lock().map_err(|_| "测试观测锁损坏")?;
+        let splits = trace
+            .times
+            .iter()
+            .map(|(pause, decode)| format!("{pause}/{decode}"))
+            .collect::<Vec<_>>();
+        eprintln!("trial={trial} sleep_decode_us={}", splits.join(","));
         eprintln!(
             "mode={mode} stage={stage_enabled} sent={} delivered={} expired={} repairs={} bytes={} calls={} pictures={}\nsent_us={}\ndelivered_us={}\nexpired_us={}",
             hr.frames_sent, cr.frames_delivered, cr.frames_expired, hr.frames_repaired, hr.video_bytes,
@@ -283,7 +336,11 @@ async fn with_proof_support(
     }
     if mode == 0 {
         assert!(shows.load(Ordering::SeqCst) > 0 && cr.screen.is_some());
-        let last_at = (*last.lock().map_err(|_| "测试观测锁损坏")?).ok_or("没有原生解码完成")?;
+        let last_at = diagnostics
+            .lock()
+            .map_err(|_| "测试观测锁损坏")?
+            .last
+            .ok_or("没有原生解码完成")?;
         let idle = earliest_end
             .checked_duration_since(last_at)
             .unwrap_or_default();
@@ -442,6 +499,12 @@ async fn with_proof_support(
 async fn slow_decoder_catches_up_after_scrolling_stops() -> TestResult {
     actual_session(3, false).await?;
     actual_session(3, true).await
+}
+
+// 单独验收双方同意低延迟时的专用编解码线程。沿用原 40 ms 压力、时限与交付要求。
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_decoder_preserves_reference_chain() -> TestResult {
+    measured_session(3, true, true, true, true).await
 }
 
 // 接近 60 fps 发送、约 21 ms 解码的办公会话。单独运行避免和过载实验互相干扰。

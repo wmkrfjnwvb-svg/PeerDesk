@@ -47,3 +47,11 @@
 [Mac peer_stage](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/51763047894/job/160022890028) 4 过 5 败。三场静止余量低于原 200 ms，另两场打开接收反馈时 21 ms / 40 ms 解码压力只交付 29/84、28/70 帧，排队 P95 530.634 / 1309.268 ms。此前也见同类错误。仅凭尾数不能判断是停手后仍开编、首次排队过晚、丢帧还是清空不足。
 
 新增仅在 peer_stage 会话结束后解析已有追踪和录制的逐帧表。发送计数与收端帧号分别保留，时间按各自时钟，不能直接相减。没有调整压力、会话、调度或门槛。格式、严格 Clippy 和 Linux 的 9 项 peer_stage 通过，见 /workspace/p8/peer-verify.log。开启反馈的 21 / 40 ms 两场分别交付 102/102、48/48 帧，排队 P95 14.918、143.139 ms。下一步复核原生 Mac 失败场的首处分歧，等待全部桌面结果后验证原始和归档索引。
+
+## Mac 压力场首帧与后续积压
+
+[025ea7c 的 Mac 测试](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/51767002604/job/160035239001)的[逐帧记录](evidence/t21-mac-queue.csv)按录制顺序保留。40 ms 压力、反馈开启时，第 1 幅只排队 21 µs，服务已耗 166.400 ms。接着三幅排队 97.873、196.937、372.509 ms，第 4 幅后下一个交付是 #22。共 18/78 幅。21 ms 压力下第 3 幅服务 170.630 ms，下一幅排队 156.111 ms，仅交付 30/70。静止开启反馈时第 17 次发送计数在 782.542 ms，末次解码后仅余 28.813 ms。时钟按各端记录，发送计数不作收端帧号。
+
+[同轮 Windows](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/51767002604/job/160035238874)静止场 9/9 交付但末次排队不足测试要求的 1 ms，终端中断另有超时。硬件质量诊断在 Windows 纹理分支构建 Out 时漏填了 timing 和 call_wall_us，本次与普通入口一致，绕 encode_frame 取墙钟和编码器报告。Windows GNU 目标 `cargo check --locked -p peerdesk-e2e --test hw_quality --target x86_64-pc-windows-gnu` 通过，保留已有 clipsync 警告。未测真实显卡。Linux 覆盖率和 e2e 仍失败。
+
+新增仅在测试中把服务拆为显式休眠实耗与 H264 解码调用，两段均按同线程墙钟。独立增加双方显式协商 B 的 40 ms 压力场，沿用原时限、队列门槛与全交付要求。未调低任何原场压力。Linux `peer_stage` 10 项、严格 Clippy 和格式通过，日志 /workspace/p8/split-peer-verify.log。协商 B 在 40 ms 压力下 50/50，排队 P95 173.992 ms，原开启反馈场 49/49，167.720 ms。只测保留参考链，不能用它们验收 60 ms 操作。下一步核对 Mac 实际线程等待和解码拆分，复核桌面全量索引。
