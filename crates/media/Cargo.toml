@@ -57,6 +57,8 @@ libc = "0.2"
 input-trace = []
 # 单独对照 CPU 整帧转换，借用偶数尺寸的 RGB 像素。
 borrow-rgb = []
+# 验证编码线程跨采集复用上一幅共享 RGB 的转换平面。
+retain-rgb = []
 # 软件解码的独立 RGB 输出，可在异步消费时共享只读画面。
 direct-rgb = ["dep:bytemuck"]
 # 从源码编译 OpenH264（开发、测试、CI）。发布版改为运行时加载 Cisco 官方的二进制（以后加 `libloading`）。

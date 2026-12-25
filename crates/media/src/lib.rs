@@ -1238,6 +1238,9 @@ pub struct H264Encoder {
     planes: (Vec<u8>, Vec<u8>, Vec<u8>),
     /// 对应 planes 的原尺寸 CPU 画面。弱引用不妨碍采集线程收回旧缓冲。
     plane_source: std::sync::Weak<Screen>,
+    /// 限制只暂存一幅原尺寸画面，避免采集源在两次编码之间释放唯一强引用。
+    #[cfg(feature = "retain-rgb")]
+    plane_owner: Option<std::sync::Arc<Screen>>,
     /// 硬件编码器（打开了就优先用）。
     hw: Option<Box<dyn HardwareEncoder>>,
     /// 硬件编码现在不用（没有、打不开或失败过）；到了 `hw_retry_at` 会再试。
@@ -1395,6 +1398,8 @@ impl H264Encoder {
             changed_at: None,
             planes: (Vec::new(), Vec::new(), Vec::new()),
             plane_source: std::sync::Weak::new(),
+            #[cfg(feature = "retain-rgb")]
+            plane_owner: None,
             hw: None,
             hw_off: false,
             hw_failures: 0,
@@ -1972,6 +1977,8 @@ impl H264Encoder {
         // 只缓存确有所有权标识的、无需补边或缩放的画面。静止细化时 Arc
         // 通常完全相同。变化帧只在上一幅像素仍在时增量转换，其他情况全转。
         let previous = std::mem::take(&mut self.plane_source);
+        #[cfg(feature = "retain-rgb")]
+        let _keep = self.plane_owner.take();
         if let Some(current) = shared.filter(|s| {
             size == (s.width(), s.height())
                 && size.0 >= 2
@@ -1980,6 +1987,10 @@ impl H264Encoder {
                 && size.1.is_multiple_of(2)
         }) {
             self.plane_source = std::sync::Arc::downgrade(current);
+            #[cfg(feature = "retain-rgb")]
+            if current.pixels().len() <= 1920 * 1080 {
+                self.plane_owner = Some(std::sync::Arc::clone(current));
+            }
             if let Some(old) = previous
                 .upgrade()
                 .filter(|s| (s.width(), s.height()) == size)
@@ -2040,6 +2051,10 @@ impl H264Encoder {
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
         self.last_budget = budget;
+        #[cfg(feature = "retain-rgb")]
+        if !matches!(input, Input::Rgb(_, Some(_))) {
+            self.plane_owner = None;
+        }
         let size = match input {
             // CPU 画面：按发送端定的比例和控制端窗口算编码尺寸（见 peerdesk_core::scale::encode_size）
             Input::Rgb(screen, _) => encode_size(
@@ -2102,9 +2117,11 @@ impl H264Encoder {
         let converting = std::time::Instant::now();
         let (w, h, hw) = match input {
             Input::Rgb(screen, shared) => {
+                #[cfg(feature = "input-trace")]
+                let source_alive = self.plane_source.strong_count() > 0;
                 let (w, h) = self.rgb_planes(screen, shared, size)?;
                 #[cfg(feature = "input-trace")]
-                log::info!(target: "peerdesk::input_trace", "convert,0,0");
+                log::info!(target: "peerdesk::input_trace", "convert,0,{}", u8::from(source_alive));
                 self.convert_us = micros_since(converting);
                 let encoding = std::time::Instant::now();
                 let hw = self.encode_hardware(w, h, bps, changed);
@@ -5096,6 +5113,30 @@ mod tests {
         push(gpu.encode_frame(2, &g, true, 20_000).unwrap());
         push(gpu.encode_frame(3, &g, false, 20_000).unwrap());
         out
+    }
+
+    #[cfg(feature = "retain-rgb")]
+    #[test]
+    fn previous_shared_source_is_retained_for_one_conversion_only() {
+        let mut enc = H264Encoder::new(30);
+        let src = Arc::new(picture(320, 192));
+        let first = Arc::downgrade(&src);
+        enc.rgb_planes(&src, Some(&src), (320, 192)).unwrap();
+        drop(src);
+        assert_eq!(first.strong_count(), 1);
+        let mut current = picture(320, 192);
+        current.fill(5, 7, 19, 23, 0xaa_77_04);
+        let next = Arc::new(current);
+        enc.rgb_planes(&next, Some(&next), (320, 192)).unwrap();
+        assert!(first.upgrade().is_none());
+        let (_, _, y, u, v) = screen_to_i420(&next);
+        assert_eq!(enc.planes, (y, u, v));
+        assert_eq!(Arc::strong_count(&next), 2);
+        enc.rgb_planes(&next, Some(&next), (160, 96)).unwrap();
+        assert_eq!(Arc::strong_count(&next), 1);
+        let large = Arc::new(Screen::new(1920, 1082, 0));
+        enc.rgb_planes(&large, Some(&large), (1920, 1082)).unwrap();
+        assert_eq!(Arc::strong_count(&large), 1);
     }
 
     #[test]
