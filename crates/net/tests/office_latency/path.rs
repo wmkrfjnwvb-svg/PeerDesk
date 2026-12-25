@@ -9,7 +9,7 @@ use peerdesk_core::screen::Screen;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-pub async fn relay(host: SocketAddr, viewer: SocketAddr) -> SocketAddr {
+pub async fn relay(host: SocketAddr, viewer: SocketAddr, dedicated_timer: bool) -> SocketAddr {
     let socket = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
     let addr = socket.local_addr().unwrap();
     let sender = socket.clone();
@@ -30,6 +30,24 @@ pub async fn relay(host: SocketAddr, viewer: SocketAddr) -> SocketAddr {
             }
         }
     });
+    if dedicated_timer {
+        // 额外对照运行。模拟器的时钟独立于端点，两种模式都从完整收到 UDP 包
+        // 算起每向至少 20 ms，不改 QUIC、应用重绘、输入发送和画面计时。
+        // 仍然共用一条 FIFO，不并发发包、不忙等，晚醒按实际墙钟计。
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            while let Some((due, data, to)) = rx.blocking_recv() {
+                let target = due.into_std();
+                while let Some(wait) = target.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                if runtime.block_on(sender.send_to(&data, to)).is_err() {
+                    break;
+                }
+            }
+        });
+        return addr;
+    }
     tokio::spawn(async move {
         while let Some((due, data, to)) = rx.recv().await {
             if due > tokio::time::Instant::now() {

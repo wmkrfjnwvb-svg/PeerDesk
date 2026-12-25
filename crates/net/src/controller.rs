@@ -401,6 +401,7 @@ fn spawn_decoder(
     backend: Arc<std::sync::Mutex<String>>,
     clock: Arc<Link>,
     mut probe: Option<StartupProbe>,
+    foreground: bool,
     #[cfg(feature = "soft")] mut office: Option<crate::office_session::Receive>,
 ) -> (DecodeQueue, mpsc::UnboundedReceiver<Decoded>) {
     let (jobs, mut job_rx) = mpsc::channel::<DecodeTask>(DECODE_QUEUE_CAPACITY);
@@ -412,6 +413,13 @@ fn spawn_decoder(
     };
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
+        if foreground {
+            crate::note!(
+                info,
+                "codec_worker role=decoder qos={}",
+                peerdesk_media::foreground_worker()
+            );
+        }
         let mut worker = DecodeWorker::new(decoder);
         let prepare = std::env::var_os("PEERDESK_PREPARE_NV12").is_some_and(|v| v == "1");
         while let Some(task) = job_rx.blocking_recv() {
@@ -730,6 +738,7 @@ pub async fn run(
         Arc::clone(&decoder_name),
         Arc::clone(&link),
         sink.startup_probe(),
+        opts.session.caps.hello_latency_trial() == Some(true) && caps.has(Caps::LATENCY_TRIAL),
         #[cfg(feature = "soft")]
         office,
     );

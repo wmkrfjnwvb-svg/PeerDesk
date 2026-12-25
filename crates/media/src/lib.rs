@@ -14,6 +14,8 @@ use openh264::decoder::Decoder;
 #[cfg(feature = "soft")]
 use openh264::formats::YUVSource;
 
+mod worker;
+pub use worker::foreground_worker;
 mod encode_log;
 pub use encode_log::with_h264_encode_log;
 

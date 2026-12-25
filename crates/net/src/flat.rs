@@ -5,6 +5,7 @@ use peerdesk_core::{
     media::FrameJob,
     proto::Caps,
     screen::Screen,
+    time::Time,
     video::{Codec, EncodedFrame, FrameHeader, VideoDecoder, FRAME_HEADER_LEN},
     Error,
 };
@@ -27,6 +28,14 @@ pub(crate) fn advertise(caps: Caps, trial: bool) -> Caps {
     } else {
         base
     }
+}
+
+pub(crate) fn continuation(previous: Option<(u64, Time)>, generation: u64, captured: Time) -> bool {
+    previous.is_some_and(|(prior, since)| {
+        generation == prior
+            && captured >= since
+            && captured.since(since) <= peerdesk_core::media::planner::Deadline::TARGET_US
+    })
 }
 
 pub(crate) fn enabled(caps: Caps) -> bool {
@@ -214,10 +223,17 @@ impl VideoDecoder for Decoder {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
-    use peerdesk_core::{
-        media::{MediaSender, SenderConfig},
-        time::Time,
-    };
+    use peerdesk_core::media::{MediaSender, SenderConfig};
+
+    #[test]
+    fn a_second_paint_cannot_extend_the_operation() {
+        let active = Some((7, Time(1000)));
+        assert!(continuation(active, 7, Time(61_000)));
+        assert!(!continuation(active, 7, Time(61_001)));
+        assert!(!continuation(active, 8, Time(4_000)));
+        assert!(!continuation(active, 7, Time(999)));
+        assert!(!continuation(None, 7, Time(1_000)));
+    }
 
     #[test]
     fn explicit_and_symmetric_only() {

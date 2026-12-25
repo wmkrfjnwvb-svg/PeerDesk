@@ -14,9 +14,10 @@ def run(binary, out, case, repeat):
     out.mkdir(parents=True, exist_ok=False)
     (out / "binary.sha256").write_text(hashlib.sha256(binary.read_bytes()).hexdigest() + "\n")
     for n in range(1, repeat + 1):
-        negotiated = case == "negotiated"
+        negotiated = case in ("negotiated", "timer")
         for mode in (["off", "on"] if bool(n % 2) != negotiated else ["on", "off"]):
-            which = ("callback_b" if mode == "on" else "callback_a") if negotiated else case
+            base = "timer" if case == "timer" else "callback"
+            which = f"{base}_{'b' if mode == 'on' else 'a'}" if negotiated else case
             # 显式协商必须优先于相反的进程默认设置。
             foreground = (mode == "on") != negotiated
             path = out / f"{mode}-{case}{n}.log"
@@ -57,7 +58,7 @@ def summarize(out, case, repeat):
             samples = [s[7:].split(",") for s in log.splitlines() if s.startswith("sample=")]
             if not report or "test result: ok" not in log or [int(r[0]) for r in samples] != list(range(1, 73)):
                 raise ValueError(f"不完整 {mode}-{case}{n}")
-            if case == "negotiated":
+            if case in ("negotiated", "timer"):
                 expected = "B" if mode == "on" else "A"
                 groups = re.findall(r"ab_group=(\w+) host_ack=(\d+)", log)
                 if set(groups) != {(expected, "1")}:
@@ -112,7 +113,7 @@ def summarize(out, case, repeat):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["pull", "callback", "negotiated"])
+    parser.add_argument("case", choices=["pull", "callback", "negotiated", "timer"])
     parser.add_argument("out", type=Path)
     parser.add_argument("--binary", type=Path, help="省略时只读已有日志")
     parser.add_argument("--repeat", type=int, default=2)

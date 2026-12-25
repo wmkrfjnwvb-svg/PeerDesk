@@ -524,36 +524,6 @@ fn native_even(d: &Display) -> (u16, u16) {
     (one(d.info.width).max(2), one(d.info.height).max(2))
 }
 
-/// 只在 peerdesk-capture 专用线程上调用。该线程等待回调、检查并发布显存句柄，
-/// 不读像素或编码。UserInitiated 低于 UI 的 UserInteractive，不设置实时优先级。
-fn capture_worker_qos() -> &'static str {
-    use libc::qos_class_t::{
-        QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
-    };
-
-    let mut current = QOS_CLASS_UNSPECIFIED;
-    let mut relative = 0;
-    // SAFETY: 查询当前存活线程，两个本地输出变量在调用期间可写。
-    let rc = unsafe {
-        libc::pthread_get_qos_class_np(libc::pthread_self(), &mut current, &mut relative)
-    };
-    if rc != 0 {
-        return "query_failed";
-    }
-    if matches!(
-        current,
-        QOS_CLASS_USER_INTERACTIVE | QOS_CLASS_USER_INITIATED
-    ) {
-        return "inherited";
-    }
-    // SAFETY: 只影响当前专用线程，参数是系统支持的 QoS 和相对优先级。
-    if unsafe { libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) } == 0 {
-        "user_initiated"
-    } else {
-        "unchanged"
-    }
-}
-
 pub(crate) fn open_grabber(
     opts: &CaptureOptions,
     settings: sck::Settings,
@@ -632,7 +602,7 @@ pub(crate) fn open_grabber(
     let worker = if baseline {
         "default"
     } else {
-        capture_worker_qos()
+        peerdesk_media::foreground_worker()
     };
     let callback = if baseline {
         "default"

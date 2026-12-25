@@ -493,8 +493,8 @@ pub struct HostReport {
     pub trace: String,
 }
 
-/// 一帧任务、画面、是否变化、采集时间、画面所属采集代号、是否可试单包无损。
-type EncodeJob = (FrameJob, Frame, bool, Time, u64, bool);
+/// 一帧任务、画面、是否变化、采集时间、画面所属采集代号、协商单包无损时的操作起点。
+type EncodeJob = (FrameJob, Frame, bool, Time, u64, Option<Time>);
 
 /// 证明和编码结果始终随原任务一起交回，不能拿已经更新的采集画面补算。
 struct EncodeDone {
@@ -607,13 +607,14 @@ fn spawn_encoder(
     std::sync::mpsc::Sender<EncodeJob>,
     mpsc::UnboundedReceiver<EncodeDone>,
 ) {
-    spawn_office_encoder(encoder, backend, format, None)
+    spawn_office_encoder(encoder, backend, format, None, false)
 }
 fn spawn_office_encoder(
     mut encoder: Box<dyn VideoEncoder>,
     backend: Arc<Mutex<String>>,
     format: Option<ProofFormat>,
     mut office: Option<crate::office_session::Encode>,
+    foreground: bool,
 ) -> (
     std::sync::mpsc::Sender<EncodeJob>,
     mpsc::UnboundedReceiver<EncodeDone>,
@@ -621,14 +622,21 @@ fn spawn_office_encoder(
     let (jobs, job_rx) = std::sync::mpsc::channel::<EncodeJob>();
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
+        if foreground {
+            crate::note!(
+                info,
+                "codec_worker role=encoder qos={}",
+                peerdesk_media::foreground_worker()
+            );
+        }
         let mut proof = None;
         let mut last_generation = None;
         let mut resync = false;
-        let mut compact_active = false;
+        let mut compact_active = None;
         // Explicit software testing also covers GPU capture hosts. Never
         // force a readback on the default hardware path.
         let readback = office.is_some() && std::env::var("PEERDESK_HW").is_ok_and(|s| s == "0");
-        while let Ok((job, frame, changed, captured_at, generation, compact)) = job_rx.recv() {
+        while let Ok((job, frame, changed, captured_at, generation, operation)) = job_rx.recv() {
             if last_generation.replace(generation) != Some(generation) {
                 proof = format.map(RgbProof::new);
             }
@@ -642,11 +650,17 @@ fn spawn_office_encoder(
             // 已经提交的硬编和必要恢复优先。无损整帧自引用，不能让下一幅
             // H.264 增量跨过整帧继续引用旧解码器。
             let last = encoder.timing();
-            if compact && changed && !resync && !last.hardware && !last.awaiting_output {
+            // 数次按键可能共用首个输入戳，实际重绘却分两次。只允许同一代号在原
+            // 操作剩余时间内沿用表示，既不续期，也不再发输入戳或放宽网络准入。
+            let eligible = operation.is_some()
+                || crate::flat::continuation(compact_active, generation, captured_at);
+            if eligible && changed && !resync && !last.hardware && !last.awaiting_output {
                 if let Some(image) = crate::flat::encode(&job, &frame) {
                     let (width, height) = frame.size();
                     proof = format.map(RgbProof::new);
-                    compact_active = true;
+                    if let Some(since) = operation {
+                        compact_active = Some((generation, since));
+                    }
                     let timing = EncodeTiming {
                         width,
                         height,
@@ -686,7 +700,7 @@ fn spawn_office_encoder(
                     continue;
                 }
             }
-            if std::mem::take(&mut compact_active) {
+            if compact_active.take().is_some() {
                 resync = true;
             }
             if resync {
@@ -1129,8 +1143,13 @@ impl Accepted {
         });
         let backend = Arc::new(Mutex::new(String::new()));
         let (office, probes) = crate::office_session::sender(caps, link.now());
-        let (jobs, encoded_rx) =
-            spawn_office_encoder(encoder, Arc::clone(&backend), caps.h264_proof(), office);
+        let (jobs, encoded_rx) = spawn_office_encoder(
+            encoder,
+            Arc::clone(&backend),
+            caps.h264_proof(),
+            office,
+            trial == Some(true),
+        );
         // 详情面板：对方支持时每秒发一次本机状态；本机到路由器的往返在后台测
         let send_stats = caps.has(Caps::HOST_STATS);
         let router_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
@@ -1793,7 +1812,8 @@ impl Accepted {
                     if let Some(p) = &pressure {
                         p.set_newer(false);
                     }
-                    if jobs.send((job, frame, encoding_changed, captured_at, generation, compact && age.is_some())).is_err() {
+                    let operation = age.filter(|_| compact).map(|us| Time(now.micros().saturating_sub(us)));
+                    if jobs.send((job, frame, encoding_changed, captured_at, generation, operation)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();
                     }
@@ -2360,6 +2380,71 @@ mod tests {
     }
 
     #[test]
+    fn independent_rgb_survives_loss_and_restarts_software_video() {
+        use peerdesk_core::screen::Screen;
+
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let (jobs, mut done) = spawn_encoder(
+            software_encoder(),
+            Arc::new(Mutex::new(String::new())),
+            Some(ProofFormat::StationaryBand),
+        );
+        let mut decoder =
+            crate::flat::Decoder::wrap(Box::new(peerdesk_media::H264Decoder::new().unwrap()));
+        // 第一帧强制走视频。丢弃第一幅独立图，第二幅必须能单独解码。
+        // 第四帧纹理装不下一个包，两个解码器都要能从这一帧开始。
+        for id in 1..=4u32 {
+            let mut rgb = Screen::new(320, 192, 0x123456);
+            rgb.fill(8, 10, 120, 13, id * 0x234521);
+            if id == 4 {
+                for (i, p) in rgb.row_mut(0, 0, 320).iter_mut().enumerate() {
+                    *p = u32::try_from(i).unwrap();
+                }
+            }
+            let at = Time::from_millis(u64::from(id) * 50);
+            let mut job = tx.start_frame(at, 40_000);
+            job.frame_id = id;
+            job.scale_permille = peerdesk_core::scale::FULL_PERMILLE;
+            job.budget = 20_000;
+            if id == 3 {
+                job.lost.push(id - 1);
+            }
+            jobs.send((
+                job,
+                Frame::rgb(rgb.clone()),
+                true,
+                at,
+                0,
+                (id != 3).then_some(at),
+            ))
+            .unwrap();
+            let output = done.blocking_recv().unwrap();
+            let encoded = output.result.unwrap().0.unwrap();
+            let (h, body) = FrameHeader::parse(&encoded.payload).unwrap();
+            assert!(h.key && encoded.key);
+            if matches!(id, 2 | 3) {
+                assert_eq!(h.codec, Codec::Tile);
+                assert!(output.hint.is_none());
+                if id == 2 {
+                    continue;
+                }
+            } else {
+                assert_eq!(h.codec, Codec::H264);
+            }
+            let picture = decoder.decode(&h, body).unwrap().unwrap();
+            assert_eq!((picture.width(), picture.height()), (320, 192));
+            if id == 3 {
+                assert_eq!(picture, &rgb);
+            }
+            if id == 4 {
+                use peerdesk_core::video::VideoDecoder;
+                let mut fresh = peerdesk_media::H264Decoder::new().unwrap();
+                assert_eq!(fresh.decode(&h, body).unwrap(), Some(picture));
+            }
+        }
+    }
+
+    #[test]
     fn h264_worker_proves_only_negotiated_software_rgb() {
         use peerdesk_core::screen::Screen;
 
@@ -2372,7 +2457,7 @@ mod tests {
             );
             let frame = Frame::rgb(Screen::new(320, 192, 0x123456));
             let job = tx.start_frame(Time::ZERO, 1000);
-            jobs.send((job, frame, true, Time::ZERO, 0, false)).unwrap();
+            jobs.send((job, frame, true, Time::ZERO, 0, None)).unwrap();
             drop(jobs);
             let output = done.blocking_recv().unwrap();
             let packets = output.finish(&mut tx, Time::ZERO, None).unwrap();
@@ -2417,7 +2502,7 @@ mod tests {
                 true,
                 Time::ZERO,
                 generation,
-                false,
+                None,
             ))
             .unwrap();
             let output = done.blocking_recv().unwrap();

@@ -212,20 +212,37 @@ async fn pull_rtt40() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "双向各延迟 20 ms，新连接明确关闭低延迟测试"]
 async fn callback_a_rtt40() {
-    run_session(None, Some(true), Some(false)).await;
+    run_session(None, Some(true), Some(false), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "双向各延迟 20 ms，新连接明确开启低延迟测试"]
 async fn callback_b_rtt40() {
-    run_session(None, Some(true), Some(true)).await;
+    run_session(None, Some(true), Some(true), false).await;
 }
 
 async fn run_office(animation: Option<u32>, notify: Option<bool>) {
-    run_session(animation, notify, None).await;
+    run_session(animation, notify, None, false).await;
 }
 
-async fn run_session(animation: Option<u32>, notify: Option<bool>, trial: Option<bool>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "独立延时线程，每向至少 20 ms，明确关闭低延迟测试"]
+async fn timer_a_rtt40() {
+    run_session(None, Some(true), Some(false), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "独立延时线程，每向至少 20 ms，明确开启低延迟测试"]
+async fn timer_b_rtt40() {
+    run_session(None, Some(true), Some(true), true).await;
+}
+
+async fn run_session(
+    animation: Option<u32>,
+    notify: Option<bool>,
+    trial: Option<bool>,
+    dedicated_timer: bool,
+) {
     let policy = Policy::recommended();
     let any = ([127, 0, 0, 1], 0).into();
     let host_id = Identity::generate().unwrap();
@@ -239,7 +256,7 @@ async fn run_session(animation: Option<u32>, notify: Option<bool>, trial: Option
     let target = if notify.is_some() {
         let _ = log::set_logger(&Stats);
         log::set_max_level(log::LevelFilter::Info);
-        path::relay(addr, ctrl.local_addr().unwrap()).await
+        path::relay(addr, ctrl.local_addr().unwrap(), dedicated_timer).await
     } else {
         addr
     };
