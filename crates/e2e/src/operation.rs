@@ -1,11 +1,11 @@
-//! 单次操作的配对实验。重放上一帧的占用，固定初始码率、回执与图像到达时间，
+//! 单次操作的配对实验。重放前序帧的占用，固定初始码率、回执与图像到达时间，
 //! 只替换开编入口。没有更早的参考历史和逐包丢失记录，不能据此预测整场交付。
 
 use peerdesk_core::adaptive::Feedback;
 use peerdesk_core::governor::FpsGovernor;
 use peerdesk_core::media::admission::Decision;
 use peerdesk_core::media::planner::{Capture, Recheck};
-use peerdesk_core::media::{MediaSender, SenderConfig};
+use peerdesk_core::media::{encode_feedback_v2, MediaSender, SenderConfig};
 use peerdesk_core::pacer::Pacer;
 use peerdesk_core::video::{Codec, EncodedFrame};
 use peerdesk_core::{Error, Time};
@@ -14,6 +14,7 @@ use peerdesk_core::{Error, Time};
 #[derive(Debug, Clone, Copy)]
 pub struct Previous {
     pub change_at_us: u64,
+    pub injection_to_change_us: u64,
     pub cost_us: u64,
     pub bytes: usize,
     pub key: bool,
@@ -27,6 +28,8 @@ pub struct Check {
     pub decision: Decision,
     pub retry: Option<Time>,
     pub queued: usize,
+    pub recent_bytes: u64,
+    pub window_bytes: u64,
     pub grant: Option<usize>,
 }
 
@@ -36,9 +39,36 @@ pub struct Run {
     pub wait_us: Option<u64>,
 }
 
+/// 已发布的非关键帧。只复原在途占用，不用历史帧重新决定是否准入。
+#[derive(Debug, Clone, Copy)]
+pub struct Publication {
+    pub start: Time,
+    pub end: Time,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Report {
+    pub at: Time,
+    pub feedback: Feedback,
+    pub before_bytes: u64,
+    pub rate_bps: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Flight {
+    pub older: Vec<Publication>,
+    pub capacity_bps: u64,
+    pub rtt_us: u64,
+    pub reports: Vec<Report>,
+    /// 旧版只保存聚合反馈，单独控制是否推断一次收片进度。
+    pub infer_progress: bool,
+}
+
 /// 前一帧开编前的帧率历史。上一帧仍须在虚拟时间到达完成时才计费。
 #[derive(Debug, Clone)]
 pub struct History {
+    pub flight: Option<Flight>,
     pub before: FpsGovernor,
     pub start: Time,
     pub budget: usize,
@@ -66,20 +96,56 @@ impl Previous {
 
     fn run(self, unified: bool, history: Option<&History>) -> Result<Run, Error> {
         const TICK: u64 = 1_000_000 / 60;
+        let flight = history.and_then(|h| h.flight.as_ref());
         let cfg = SenderConfig {
             fps: 60,
-            start_bps: self.link_bps,
+            // FrameV1 的起点是容量。非多帧样本只有目标码率，反推等效容量，
+            // 不能把已经打过折的目标再打一次折。
+            start_bps: flight.map_or_else(
+                || {
+                    self.link_bps
+                        .saturating_mul(1000)
+                        .div_ceil(peerdesk_core::framecc::UTIL_PERMILLE)
+                },
+                |f| f.capacity_bps,
+            ),
+            // 多帧样本实测 165+25、202+31 片，符合 15% RS 保护。
+            profile: if flight.is_some() {
+                peerdesk_core::adaptive::Profile::WIRELESS
+            } else {
+                peerdesk_core::adaptive::Profile::STABLE
+            },
             ..SenderConfig::default()
         };
         let mut tx = MediaSender::detached(cfg, Codec::H264);
         tx.set_reports(true);
         tx.set_fec(peerdesk_core::transport::Fec::Rs);
         let origin = history.map_or(Time::ZERO, |h| h.start);
+        let mut seq = 0;
+        let rtt = flight.map_or(self.rtt_us, |f| f.rtt_us);
+        let mut events = flight.into_iter().flat_map(|f| &f.reports).peekable();
+        let mut progress = flight.is_some_and(|f| f.infer_progress);
+        if let Some(f) = flight {
+            tx.set_probe_ids(true);
+            // 较早帧交网完成后才开始本次准入实验。不拟合这些帧内部的分片节拍。
+            for frame in &f.older {
+                let task = tx.start_frame(frame.start, rtt);
+                let image = EncodedFrame {
+                    payload: vec![0; frame.bytes],
+                    key: false,
+                    qp: None,
+                };
+                for packet in tx.finish_frame(frame.end, &task, Some(image), false)? {
+                    tx.on_packet_sent(frame.end, seq, &packet);
+                    seq += 1;
+                }
+            }
+        }
         if let Some(h) = history {
             tx.restore_replay_governor(h.before.clone());
         }
         let mut pacer = Pacer::new(origin);
-        let mut job = tx.start_frame(origin, self.rtt_us);
+        let mut job = tx.start_frame(origin, rtt);
         if let Some(h) = history {
             job.budget = h.budget;
         }
@@ -95,17 +161,23 @@ impl Previous {
         let mut changed = false;
         let mut next_send = None;
         let mut ack = None;
-        let mut seq = 0;
         let mut blocked = false;
         let mut run = Run {
             checks: Vec::new(),
             wait_us: None,
         };
         // 同一时刻先结算旧帧。载荷取自已发生的工作，准入看不到新画面的大小或耗时。
-        while let Some(now) = [done, next_send, ack, release, Some(next_check)]
-            .into_iter()
-            .flatten()
-            .min()
+        while let Some(now) = [
+            done,
+            next_send,
+            ack,
+            release,
+            events.peek().map(|e| e.at),
+            Some(next_check),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
         {
             if now.since(change) > 2_000_000 {
                 break;
@@ -140,6 +212,28 @@ impl Previous {
                     let recorded = history.and_then(|h| h.receipt_us);
                     ack =
                         Some(recorded.map_or(now.plus(self.rtt_us), |us| origin.plus(us).max(now)));
+                }
+            }
+            if let Some(report) = events.next_if(|e| e.at == now) {
+                if tx.in_flight() != report.before_bytes || tx.rate_bps() != report.rate_bps {
+                    return Err(Error::Inconsistent("flight history differs from recording"));
+                }
+                // floor 已在上次报告中推进到倒数第二帧，且本次仍在收包。
+                // 在这段已知持续组装的区间只推断至少一片。不能把每份反馈都当续期。
+                let marker = [(job.frame_id, peerdesk_core::transport::PROGRESS | 1)];
+                let parts = if progress
+                    && tx.pending_frames().count() == 1
+                    && report.feedback.floor + 1 == job.frame_id
+                    && report.feedback.recv_bytes_per_s > 0
+                {
+                    progress = false;
+                    &marker[..]
+                } else {
+                    &[]
+                };
+                let buf = encode_feedback_v2(&report.feedback, parts, None);
+                if !tx.on_feedback_datagram(now, &buf)?.is_empty() {
+                    return Err(Error::Inconsistent("unexpected repair in flight history"));
                 }
             }
             if ack == Some(now) {
@@ -178,7 +272,17 @@ impl Previous {
             tx.expire_unacked(now);
             let busy = done.is_some() || release.is_some();
             let (decision, retry, start) = if unified {
-                let plan = tx.plan_frame(now, &pacer, true, Capture::Interactive, busy);
+                let plan = tx.plan_frame(
+                    now,
+                    &pacer,
+                    true,
+                    Capture::Operation {
+                        age_us: self
+                            .injection_to_change_us
+                            .saturating_add(now.since(change)),
+                    },
+                    busy,
+                );
                 let retry = match plan.recheck() {
                     Recheck::Cadence(t) | Recheck::Decoder(t) => Some(t),
                     Recheck::Transport | Recheck::Normal => None,
@@ -203,12 +307,15 @@ impl Previous {
                     (decision == Decision::Start).then(|| grant.at(now)),
                 )
             };
-            let grant = start.map(|s| tx.start_frame(s, self.rtt_us).budget);
+            let admission = tx.admission(now);
+            let grant = start.map(|s| tx.start_frame(s, rtt).budget);
             run.checks.push(Check {
                 at_us: now.micros(),
                 decision,
                 retry,
                 queued: pacer.queued_bytes(),
+                recent_bytes: admission.recent_bytes,
+                window_bytes: admission.rate_window_bytes.max(admission.frame_floor_bytes),
                 grant,
             });
             if grant.is_some() {
@@ -231,6 +338,7 @@ mod tests {
     fn waits_for_encoder_and_never_uses_future_payload_to_grant() -> Result<(), Error> {
         let history = Previous {
             change_at_us: 10_000,
+            injection_to_change_us: 7_000,
             cost_us: 20_000,
             bytes: 12_000,
             key: false,

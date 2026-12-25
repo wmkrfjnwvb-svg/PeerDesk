@@ -18,12 +18,25 @@ pub(super) struct PlanLog {
     combined: u32,
     flight_without_queue: u32,
     worst: Option<Sample>,
+    blocked: Option<Blocked>,
+    outputs: u32,
+    output_over: u32,
+    max_output_us: u64,
     operations: u32,
     over: u32,
     missed: u32,
     unknown_encode: u32,
     unknown_decode: u32,
     max_estimate_us: u64,
+}
+
+// 首次在途超窗的最大未结算帧。保留进度和补片请求各自的时间，不推断谁构成因果。
+struct Blocked {
+    now: peerdesk_core::Time,
+    frame: peerdesk_core::media::Pending,
+    rtt_us: u64,
+    used: u64,
+    window: u64,
 }
 
 struct Sample {
@@ -55,6 +68,34 @@ impl PlanLog {
         self.unknown_encode += u32::from(d.encode_us.is_none());
         self.unknown_decode += u32::from(d.decode_us.is_none());
         self.max_estimate_us = self.max_estimate_us.max(estimate);
+    }
+
+    pub(super) fn blocked<'a>(
+        &mut self,
+        now: peerdesk_core::Time,
+        plan: &FramePlan,
+        pending: impl Iterator<Item = &'a peerdesk_core::media::Pending>,
+    ) {
+        let a = plan.opportunity().admission;
+        if self.blocked.is_none() && a.over_window() {
+            let rtt_us = plan.resources().rtt_us;
+            self.blocked = pending
+                .filter(|f| f.charged_at(now, rtt_us))
+                .max_by_key(|f| f.body_bytes)
+                .map(|frame| Blocked {
+                    now,
+                    frame: *frame,
+                    rtt_us,
+                    used: a.recent_bytes.saturating_add(a.reference_reserve),
+                    window: a.rate_window_bytes.max(a.frame_floor_bytes),
+                });
+        }
+    }
+
+    pub(super) fn output(&mut self, d: Deadline) {
+        self.outputs += 1;
+        self.output_over += u32::from(d.at_risk(0));
+        self.max_output_us = self.max_output_us.max(d.estimate_us(0));
     }
 
     pub(super) fn observe(&mut self, plan: &FramePlan) {
@@ -119,7 +160,16 @@ impl PlanLog {
                 w.polls, w.hits, w.held
             )
         };
+        let outputs = || {
+            format!(
+                "op_outputs={} op_output_over75={} op_output_max_est_us={}",
+                w.outputs, w.output_over, w.max_output_us
+            )
+        };
         let Some(s) = w.worst else {
+            if w.outputs != 0 {
+                return Some(format!("foreground v=1 {} {}", checks(), outputs()));
+            }
             return (w.polls != 0 || w.held != 0).then(|| format!("foreground v=1 {}", checks()));
         };
         let mut line = format!(
@@ -133,9 +183,20 @@ impl PlanLog {
         } else {
             line.push_str("NA");
         }
+        if let Some(b) = w.blocked {
+            let f = b.frame;
+            let age = |t: Option<peerdesk_core::Time>| {
+                t.map_or_else(|| "NA".to_owned(), |at| b.now.since(at).to_string())
+            };
+            let _=write!(line, " op_flight_frame={} body_bytes={} published_age_us={} progress_parts={} progress_age_us={} request_age_us={} gate_rtt_us={} gate_used_bytes={} gate_window_bytes={}",
+                f.id,f.body_bytes,b.now.since(f.published),f.progress.map_or(0,|(_,n)|n),age(f.progress.map(|(at,_)|at)),age(f.requested),b.rtt_us,b.used,b.window);
+        }
         if w.operations != 0 {
             let _ = write!(line, " op_starts={} op_over75={} op_change_missed={} op_unknown_encode={} op_unknown_decode={} op_max_est_us={}",
                 w.operations, w.over, w.missed, w.unknown_encode, w.unknown_decode, w.max_estimate_us);
+        }
+        if w.outputs != 0 {
+            let _ = write!(line, " {}", outputs());
         }
         if w.polls != 0 || w.held != 0 {
             let _ = write!(line, " {}", checks());
@@ -176,6 +237,65 @@ mod tests {
         log.operation(d, 40_000);
         assert!(log.take_line().unwrap_or_default().contains("op_starts=2 op_over75=1 op_change_missed=1 op_unknown_encode=0 op_unknown_decode=2 op_max_est_us=85000"));
         assert!(log.take_line().is_none());
+    }
+
+    #[test]
+    fn first_gate_preserves_actual_activity_even_after_the_window_rolls(
+    ) -> Result<(), peerdesk_core::Error> {
+        use peerdesk_core::adaptive::Feedback;
+        use peerdesk_core::media::{encode_feedback_v2, Pending};
+        use peerdesk_core::transport::PROGRESS;
+        let mut log = PlanLog::default();
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_reports(true);
+        tx.set_probe_ids(true);
+        let task = tx.start_frame(Time(0), 40_000);
+        let image = peerdesk_core::video::EncodedFrame {
+            payload: vec![0; 50_000],
+            key: false,
+            qp: None,
+        };
+        let _packets = tx.finish_frame(Time(100), &task, Some(image), false)?;
+        let feedback = Feedback {
+            floor: 0,
+            delivered: 0,
+            queue_delay_us: 0,
+            loss_permille: 0,
+            recv_bytes_per_s: 123_000,
+        };
+        let buf = encode_feedback_v2(&feedback, &[(task.frame_id, PROGRESS | 2)], None);
+        let _repairs = tx.on_feedback_datagram(Time(125_000), &buf)?;
+        let now = Time(151_000);
+        tx.screen_changed(now);
+        let plan = tx.plan_frame(
+            now,
+            &Pacer::new(now),
+            true,
+            Capture::Operation { age_us: 50_000 },
+            false,
+        );
+        log.observe(&plan);
+        let expired = Pending {
+            id: 999,
+            published: Time(11_000),
+            body_bytes: 1_000_000,
+            requested: None,
+            progress: None,
+        };
+        assert!(!expired.charged_at(now, 40_000));
+        log.blocked(
+            now,
+            &plan,
+            tx.pending_frames().chain(std::iter::once(&expired)),
+        );
+        log.blocked(Time(155_000), &plan, tx.pending_frames());
+        let line = log.take_line().unwrap_or_default();
+        assert!(line.contains("op_flight_frame=1 "), "{line}");
+        assert!(line.contains("published_age_us=150900 progress_parts=2 progress_age_us=26000 request_age_us=NA gate_rtt_us=40000"),"{line}");
+        log.output(plan.resources().deadline);
+        assert!(log.take_line().unwrap_or_default().contains("op_outputs=1"));
+        assert!(log.take_line().is_none());
+        Ok(())
     }
 
     #[test]

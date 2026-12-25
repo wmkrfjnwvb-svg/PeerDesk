@@ -171,7 +171,10 @@ impl log::Log for Stats {
         }
         if self.enabled(record.metadata()) {
             let text = record.args().to_string();
-            if text.contains("input_polls=") {
+            if text.contains("input_polls=")
+                || text.contains("op_outputs=")
+                || text.contains("op_late_pre_decode_present=")
+            {
                 eprintln!("{text}");
             } else if text.starts_with("画面变化待编 ") || text.starts_with("发送 帧 ") {
                 eprintln!("stats_us={} {text}", peerdesk_net::framelog::unix_us());
@@ -244,7 +247,15 @@ async fn run_session(animation: Option<u32>, notify: Option<bool>, trial: Option
     let session = |id: &Identity| SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: Caps::H264.with(Caps::TRANSPORT_CC).with(Caps::INPUT_STAMP),
+        caps: {
+            let caps = Caps::H264.with(Caps::TRANSPORT_CC).with(Caps::INPUT_STAMP);
+            // 协商组同时回报实际解码队列与服务时间，旧连接仍覆盖缺报路径。
+            if trial.is_some() {
+                caps.with(Caps::STAGE_TIMING)
+            } else {
+                caps
+            }
+        },
         policy: policy.clone(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),

@@ -70,9 +70,18 @@ pub(super) struct Timing {
     pub(super) coexisting: Option<Time>,
     spacing: bool,
     inter: Option<(Time, u64)>,
-    interaction: Option<Time>,
+    interaction: Option<Interaction>,
+    last_content: bool,
     output_pending: bool,
     pub(super) last_change: Option<Time>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Interaction {
+    at: Time,
+    discrete: bool,
+    /// 一次让位的绝对截止点。重查和连击都不能延后它。
+    resume: Option<Time>,
 }
 
 impl Timing {
@@ -103,6 +112,7 @@ impl Timing {
         changed: bool,
         busy_us: u64,
     ) {
+        self.last_content = changed && !key;
         if key {
             self.inter = None;
         } else if changed {
@@ -135,10 +145,30 @@ impl Deadline {
     pub const TARGET_US: u64 = 75_000;
 
     /// 同一个决策点，改从被控端注入算起。RTT 仍只计一次，已发生的
-    /// 调度等待包含在操作年龄内。仅用于实机对照与回放，不改变准入。
+    /// 调度等待包含在操作年龄内。
     #[must_use]
     pub fn operation_estimate_us(self, age_us: u64) -> u64 {
         Self { age_us, ..self }.estimate_us(0)
+    }
+
+    /// 加入这次等待后会超过共同目标。未知成本保留 None，只能据此判定已知风险。
+    #[must_use]
+    pub fn at_risk(self, wait_us: u64) -> bool {
+        self.estimate_us(wait_us) > Self::TARGET_US
+    }
+
+    /// 实际输出已进入发送队列。重新测量整个本地队列，不能再叠加开编时的
+    /// 旧队列和预估编码成本。已有消费只取同一份操作戳。
+    #[must_use]
+    pub fn queued(self, stamp: &crate::reaction::FrameStamp, queue_us: u64) -> Self {
+        Self {
+            age_us: u64::from(stamp.inject_to_change_us)
+                + u64::from(stamp.wait_us)
+                + u64::from(stamp.encode_us),
+            queued_us: queue_us,
+            encode_us: Some(0),
+            ..self
+        }
     }
 
     #[must_use]
@@ -451,6 +481,10 @@ pub enum Capture {
     Idle,
     Changed,
     Interactive,
+    /// 最早一笔覆盖的离散操作，从注入到本次检查。只取本机时间差。
+    Operation {
+        age_us: u64,
+    },
 }
 
 /// 重查仍要重新采集、重新准入；不代表已经获得发送或编码额度。
@@ -490,6 +524,8 @@ pub struct Resources {
     /// 从首次采集到尚未开编的新内容算起，包括动画，不等同于输入时间。
     pub change_age_us: Option<u64>,
     pub deadline: Deadline,
+    /// 与 deadline 读同一快照，仅替换起点。
+    pub operation: Option<Deadline>,
 }
 
 /// 计划只在当前同步决策内消费。保留完整需求和同时成立的限制，避免用首个阻塞原因推断其他资源。
@@ -542,16 +578,30 @@ impl MediaSender {
     /// 既不生成画面需求，也不借在途额度。没有观察到变化时，重复输入不能延长窗口。
     pub fn note_interaction(&mut self, now: Time) {
         if self.codec == super::Codec::H264 && self.cfg.fps <= 60 && self.input_since.is_none() {
-            self.timing.interaction.get_or_insert(now);
+            self.timing.interaction.get_or_insert(Interaction {
+                at: now,
+                discrete: false,
+                resume: None,
+            });
         }
     }
 
-    /// 没有通知的序号来源，在输入后至多复查四次。只读最新槽位，错过的点不补跑。
+    /// 只有按键、文本和点击有独立操作时限，移动仍用原有的短窗口。
+    pub fn note_operation(&mut self, now: Time) {
+        self.note_interaction(now);
+        if let Some(event) = &mut self.timing.interaction {
+            event.discrete = true;
+        }
+    }
+
+    /// 没有通知的序号来源，在原有 16 ms 内最多复查四次。让出静态编码
+    /// 槽位不会延长轮询，也不追赶错过的点。已有回调的来源不设置这个定时器。
     #[must_use]
     pub fn input_poll_at(&self, now: Time) -> Option<Time> {
-        let at = self.timing.interaction?;
-        let step = now.since(at) / INPUT_CHECK_US + 1;
-        (step <= 4).then(|| at.plus(step * INPUT_CHECK_US))
+        let input = self.timing.interaction?;
+        let offset =
+            (now.since(input.at).min(INPUT_WINDOW_US) / INPUT_CHECK_US + 1) * INPUT_CHECK_US;
+        (offset <= INPUT_WINDOW_US).then(|| input.at.plus(offset))
     }
 
     /// 硬编会在画面静止时借补清任务取回已提交的内容。等回调时不能把
@@ -585,11 +635,40 @@ impl MediaSender {
             pacer_busy: local_queue_us > local_limit_us,
             admission: self.planned_admission(now, path, grant, demand.changed),
         };
+        let deadline = Deadline {
+            encode_us: self.timing.estimate(now),
+            queued_us: local_queue_us,
+            age_us: self.input_since.map_or(0, |t| now.since(t)),
+            ..self.output_deadline(now)
+        };
+        let operation = match capture {
+            Capture::Operation { age_us } => Some(Deadline { age_us, ..deadline }),
+            Capture::Idle => self
+                .timing
+                .interaction
+                .filter(|i| i.discrete && !demand.changed)
+                .map(|i| Deadline {
+                    age_us: now.since(i.at),
+                    ..deadline
+                }),
+            Capture::Interactive | Capture::Changed => None,
+        };
         // 只推迟本来可以开编的静态补清。首屏、丢失通知、参考恢复、升档和尺寸请求照旧处理。
         let mut resume = None;
-        if let Some(start) = self.timing.interaction {
-            let until = start.plus(INPUT_WINDOW_US);
-            if demand.changed || now >= until {
+        if let Some(input) = self.timing.interaction {
+            // 降帧后下一次补清可能占用 33–200 ms。只有内容帧之后第一次
+            // 真正可开编的静态任务可以让一拍，已提交的硬编取回始终先行。
+            let period = 1_000_000 / u64::from(self.fps().max(1));
+            let protect = self.fps() <= 30
+                && self.fps() < self.cfg.fps
+                && self.timing.last_content
+                && operation.is_some_and(|d| d.at_risk(period));
+            let horizon = input.at.plus(if protect {
+                INPUT_WINDOW_US * 2
+            } else {
+                INPUT_WINDOW_US
+            });
+            if demand.changed || now >= input.resume.unwrap_or(horizon) {
                 self.timing.interaction = None;
             } else if slot.decision() == Decision::Start
                 && demand.encoder
@@ -602,28 +681,30 @@ impl MediaSender {
                 && self.sent_start.is_some()
                 && self.encoder.is_none()
             {
+                let until = input.resume.unwrap_or_else(|| {
+                    if protect {
+                        now.plus(INPUT_WINDOW_US)
+                    } else {
+                        input.at.plus(INPUT_WINDOW_US)
+                    }
+                });
+                self.timing.interaction = Some(Interaction {
+                    resume: Some(until),
+                    ..input
+                });
                 slot.due = false;
                 resume = Some(until);
             }
         }
         let slot = self.record_opportunity(now, slot);
-        let deadline = Deadline {
-            rtt_us: path.rtt_us,
-            encode_us: self.timing.estimate(now),
-            decode_us: self
-                .decoder_work(now)
-                .map(crate::stage_feedback::receipt::DecodeWork::completion_us),
-            queued_us: local_queue_us,
-            age_us: self.input_since.map_or(0, |t| now.since(t)),
-        };
         let period = 1_000_000 / u64::from(self.cfg.fps.max(1));
-        let at_risk = deadline.estimate_us(period) > Deadline::TARGET_US;
+        let at_risk = operation.unwrap_or(deadline).at_risk(period);
         // 连续动画应保留原采集相位。一次源变化等满一个采样周期仍未开编，
         // 才能在两拍之间重查。真实交互继续沿用已有的输入唤醒。
         let isolated = self.input_since.is_some()
             && self.timing.last_change == self.input_since
             && deadline.age_us >= period;
-        let interactive = capture == Capture::Interactive
+        let interactive = matches!(capture, Capture::Interactive | Capture::Operation { .. })
             || (capture == Capture::Changed
                 && self.plan_clock_enabled()
                 && self.codec == super::Codec::H264
@@ -653,6 +734,7 @@ impl MediaSender {
             grant,
             resources: Resources {
                 deadline,
+                operation,
                 service_bps: path.rate_bps,
                 quote_bps: path.quote_bps,
                 pacing_bps,
@@ -663,6 +745,20 @@ impl MediaSender {
                 local_limit_us,
                 change_age_us: self.input_since.map(|t| now.since(t)),
             },
+        }
+    }
+
+    /// 在发布替换上一帧身份之前取最近一次同帧的解码回报。
+    #[must_use]
+    pub fn output_deadline(&self, now: Time) -> Deadline {
+        Deadline {
+            rtt_us: self.rtt_us,
+            encode_us: None,
+            decode_us: self
+                .decoder_work(now)
+                .map(crate::stage_feedback::receipt::DecodeWork::completion_us),
+            age_us: 0,
+            queued_us: 0,
         }
     }
 
@@ -730,6 +826,63 @@ mod tests {
         let resume = tx.plan_frame(Time(56_000), &pacer, true, Capture::Idle, false);
         assert_eq!(resume.recheck(), Recheck::Normal);
         assert!(resume.into_start().is_some());
+    }
+
+    #[test]
+    fn operation_budget_charges_actual_work_once_and_keeps_decoder_reservation() {
+        let plan = Deadline {
+            age_us: 12_000,
+            rtt_us: 40_000,
+            encode_us: Some(5_000),
+            decode_us: Some(9_000),
+            queued_us: 12_000,
+        };
+        // 排空队列与本地编码重叠，等待超过 9 ms 才会失约。
+        assert!(!plan.at_risk(9_000));
+        assert!(plan.at_risk(9_001));
+        let stamp = crate::reaction::FrameStamp {
+            frame_id: 1,
+            inputs: 1,
+            busy: crate::reaction::Busy::Idle,
+            gated: false,
+            inject_to_change_us: 10_000,
+            wait_us: 2_000,
+            encode_us: 8_000,
+        };
+        let after = plan.queued(&stamp, 6_000);
+        assert_eq!(after.estimate_us(0), 75_000);
+        assert_eq!(after.encode_us, Some(0));
+        assert!(!after.at_risk(0));
+        assert!(plan.queued(&stamp, 6_001).at_risk(0));
+        assert!(after.at_risk(u64::MAX));
+    }
+
+    #[test]
+    fn repeated_operations_cannot_rearm_the_poll_or_postpone_the_same_slot() {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                fps: 60,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        let pacer = Pacer::new(Time::ZERO);
+        let input = Time(100_000);
+        tx.note_operation(input);
+        assert_eq!(tx.input_poll_at(input), Some(input.plus(4_000)));
+        assert_eq!(
+            tx.input_poll_at(input.plus(11_999)),
+            Some(input.plus(12_000))
+        );
+        tx.note_operation(input.plus(13_000));
+        assert!(tx.input_poll_at(input.plus(16_000)).is_none());
+        assert!(tx.input_poll_at(Time(u64::MAX)).is_none());
+        tx.refine = true;
+        tx.sent_start = Some(Time::ZERO);
+        assert!(tx
+            .plan_frame(input.plus(16_000), &pacer, true, Capture::Idle, false)
+            .into_start()
+            .is_some());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! 同一交付保留每笔输入。按帧做准入实验的结果只输出在最早的一笔输入上。
 use peerdesk_core::media::planner::Deadline;
 use peerdesk_core::{governor::FpsGovernor, Time};
-use peerdesk_e2e::operation::{History, Previous};
+use peerdesk_e2e::operation::{Flight, History, Previous, Publication, Report};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -35,6 +35,7 @@ fn response(line: &str) -> Result<Response<'_>> {
     } else {
         Some(Previous {
             change_at_us: age.parse()?,
+            injection_to_change_us: change.parse()?,
             cost_us: cost.parse()?,
             bytes: bytes.parse()?,
             key: match key {
@@ -71,6 +72,7 @@ type Key = (&'static str, u32);
 
 fn histories(filter: Option<&str>) -> Result<BTreeMap<Key, History>> {
     let mut result = BTreeMap::new();
+    let mut publications = BTreeMap::new();
     let mut sessions = BTreeMap::new();
     let mut steps = Vec::new();
     // 文本日志只统计已写出的整秒。PDSR 末尾可能还有未到下一次统计的出帧。
@@ -126,9 +128,18 @@ fn histories(filter: Option<&str>) -> Result<BTreeMap<Key, History>> {
             steps.push(format!("{name},{from},{fps_after},{info}"));
         }
         drop(g.take_change());
+        publications.insert(
+            (name, id),
+            Publication {
+                start,
+                end,
+                bytes: size,
+            },
+        );
         result.insert(
             (name, id),
             History {
+                flight: None,
                 before,
                 start,
                 budget,
@@ -192,6 +203,75 @@ fn histories(filter: Option<&str>) -> Result<BTreeMap<Key, History>> {
             "receipt" if start == finish && h.receipt_us.is_none() => h.receipt_us = Some(start),
             _ => return Err("invalid operation event".into()),
         }
+    }
+    for line in include_str!("../bench/operation/flight.csv")
+        .lines()
+        .skip(1)
+    {
+        let fields = line.split(',').collect::<Vec<_>>();
+        let &[name, frame, first, capacity, at, rtt, queue, loss, bytes, rate, floor, received] =
+            fields.as_slice()
+        else {
+            return Err("bad flight event".into());
+        };
+        if filter.is_some_and(|s| s != name) {
+            continue;
+        }
+        let last = frame.parse::<u32>()?.checked_sub(1).ok_or("zero flight")?;
+        let first = first.parse::<u32>()?;
+        let base = first.checked_sub(1).ok_or("invalid base")?;
+        let h = result
+            .get_mut(&(name, last))
+            .ok_or("missing flight frame")?;
+        let rtt_us = rtt.parse()?;
+        let capacity_bps = capacity.parse()?;
+        if h.flight.is_none() {
+            let older = (first..last)
+                .map(|id| {
+                    publications
+                        .get(&(name, id))
+                        .copied()
+                        .ok_or("missing publication")
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            h.flight = Some(Flight {
+                older,
+                capacity_bps,
+                rtt_us,
+                reports: Vec::new(),
+                infer_progress: true,
+            });
+        }
+        let f = h.flight.as_mut().ok_or("missing flight")?;
+        let at = Time(at.parse()?);
+        let floor = floor.parse::<u32>()?;
+        if !(base..last).contains(&floor)
+            || first.checked_add(u32::try_from(f.older.len())?) != Some(last)
+            || f.capacity_bps != capacity_bps
+            || f.rtt_us != rtt_us
+            || rtt_us == 0
+            || at
+                < publications
+                    .get(&(name, last))
+                    .ok_or("missing last frame")?
+                    .end
+            || f.reports.last().is_some_and(|r| r.at >= at)
+            || at >= h.start.plus(h.receipt_us.ok_or("missing receipt")?)
+        {
+            return Err("inconsistent flight trace".into());
+        }
+        f.reports.push(Report {
+            at,
+            before_bytes: bytes.parse()?,
+            rate_bps: rate.parse()?,
+            feedback: peerdesk_core::adaptive::Feedback {
+                floor: floor - base,
+                delivered: u32::MAX,
+                queue_delay_us: queue.parse()?,
+                loss_permille: loss.parse()?,
+                recv_bytes_per_s: received.parse()?,
+            },
+        });
     }
     Ok(result)
 }
@@ -352,6 +432,134 @@ mod tests {
             }
         }
         assert_eq!(counts, (730, 626, 233));
+        Ok(())
+    }
+
+    #[test]
+    fn flight_window_needs_sender_rtt_and_evidence_of_progress() -> Result<()> {
+        let row = DATA
+            .lines()
+            .find(|s| s.starts_with("B2,102,2051,"))
+            .ok_or("missing operation")?;
+        let r = response(row)?;
+        let prev = r.history.ok_or("missing previous frame")?;
+        let mut h = histories(Some("B2"))?
+            .remove(&("B2", 2050))
+            .ok_or("missing history")?;
+        let (old, new) = prev.compare(Some(&h))?;
+        assert_eq!(old, new);
+        let initial = new.checks.first().ok_or("missing decision")?;
+        assert_eq!(
+            initial.decision,
+            peerdesk_core::media::admission::Decision::Network(
+                peerdesk_core::media::admission::Block::InFlight
+            )
+        );
+        assert_eq!(
+            (initial.queued, initial.recent_bytes, initial.window_bytes),
+            (0, 273342, 268626)
+        );
+        assert_eq!(new.wait_us, Some(63804));
+        assert_eq!(r.dispatch, 64098);
+        let receipt = h.receipt_us.ok_or("missing receipt")?;
+        for delta in [-10_000i64, 10_000] {
+            h.receipt_us = Some(receipt.saturating_add_signed(delta));
+            assert_eq!(
+                prev.compare(Some(&h))?.1.wait_us,
+                Some(63_804u64.saturating_add_signed(delta))
+            );
+        }
+        h.receipt_us = Some(receipt);
+        h.flight.as_mut().ok_or("missing flight")?.infer_progress = false;
+        assert_eq!(prev.compare(Some(&h))?.1.wait_us, Some(0));
+        let f = h.flight.as_mut().ok_or("missing flight")?;
+        f.infer_progress = true;
+        f.rtt_us = r.rtt;
+        assert_eq!(prev.compare(Some(&h))?.1.wait_us, Some(0));
+        h.flight
+            .as_mut()
+            .ok_or("missing flight")?
+            .reports
+            .first_mut()
+            .ok_or("no report")?
+            .before_bytes += 1;
+        assert!(prev.compare(Some(&h)).is_err());
+        Ok(())
+    }
+
+    // N1 #133 发布内容后，#134 静态工作刚好挡在 #135 操作前。
+    // 从已知可开编的槽位单独测竞争，不把未记录的 VT 提交身份当作已知量。
+    #[test]
+    fn n1_competing_slot_only_yields_if_the_encoder_has_no_output_due() -> Result<()> {
+        use peerdesk_core::media::planner::{Capture, Recheck};
+        use peerdesk_core::media::{MediaSender, SenderConfig};
+        use peerdesk_core::pacer::Pacer;
+        use peerdesk_core::video::{Codec, EncodedFrame};
+        let rows = histories(Some("N1"))?;
+        let prior = rows.get(&("N1", 133)).ok_or("missing content")?;
+        let idle = rows.get(&("N1", 134)).ok_or("missing static")?.start;
+        let op = response(
+            DATA.lines()
+                .find(|l| l.starts_with("N1,9,135,"))
+                .ok_or("missing op")?,
+        )?;
+        let change = idle.plus(op.history.ok_or("missing context")?.change_at_us);
+        let injected = Time(change.micros() - op.change);
+        assert_eq!((idle.since(injected), change.since(idle)), (30_049, 14_228));
+        for (budget, pending) in [(false, false), (true, false), (true, true)] {
+            let mut tx = MediaSender::detached(
+                SenderConfig {
+                    fps: 60,
+                    // #133 当时的编码目标是 18,589,550 bps，估计器以容量初始化。
+                    start_bps: 26_556_500,
+                    ..SenderConfig::default()
+                },
+                Codec::H264,
+            );
+            tx.restore_replay_governor(prior.before.clone());
+            let pacer = Pacer::new(prior.start);
+            // #133 和反馈所记的本机 RTT。较早的网络占用在这个独立实验中保持为空。
+            let mut job = tx.start_frame(prior.start, 127_822);
+            job.budget = prior.budget;
+            tx.set_encode_time(prior.encode_us, true);
+            let image = EncodedFrame {
+                payload: vec![0; 18985],
+                key: false,
+                qp: None,
+            };
+            let _ =
+                tx.finish_capture(prior.start.plus(976), &job, Some(image), true, None, true)?;
+            assert_eq!(tx.fps(), 15);
+            if budget {
+                tx.note_operation(injected);
+            } else {
+                tx.note_interaction(injected);
+            }
+            tx.set_output_pending(pending);
+            let slot = tx.plan_frame(idle, &pacer, true, Capture::Idle, false);
+            assert!(!slot.opportunity().admission.blocked(), "{slot:?}");
+            if !budget || pending {
+                assert!(slot.into_start().is_some());
+                continue;
+            }
+            assert_eq!(slot.recheck(), Recheck::Cadence(idle.plus(16_000)));
+            assert!(slot.into_start().is_none());
+            tx.screen_changed(change);
+            let plan = tx.plan_frame(
+                change,
+                &pacer,
+                true,
+                Capture::Operation { age_us: op.change },
+                false,
+            );
+            let d = plan.resources().operation.ok_or("no operation clock")?;
+            assert_eq!(
+                (d.age_us, d.encode_us, d.rtt_us),
+                (44_277, Some(976), 127_822)
+            );
+            assert!(d.at_risk(0));
+            assert!(plan.into_start().is_some());
+        }
         Ok(())
     }
 

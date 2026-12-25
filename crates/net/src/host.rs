@@ -1220,9 +1220,10 @@ impl Accepted {
                                         buffer.gaps.input(link.now().since(inject_start));
                                     }
                                     let discrete = events.iter().any(peerdesk_core::reaction::counts);
-                                    if discrete {
+                                    let injected = discrete.then(|| link.now());
+                                    if let Some(at) = injected {
                                         let next = receiver.next_expected();
-                                        stamper.injected(link.now(), next);
+                                        stamper.injected(at, next);
                                         if trial.is_some() {
                                             // 从尾部还原线上编号。丢包补出的 ReleaseAll 只可能在开头。
                                             for (event, remaining) in events.iter().zip((1..=events.len()).rev()) {
@@ -1236,7 +1237,11 @@ impl Accepted {
                                         source.inner.on_interaction();
                                         if foreground && last_seq.is_some() && !pending_change {
                                             let now = link.now();
-                                            media.note_interaction(now);
+                                            if let Some(at) = injected {
+                                                media.note_operation(at);
+                                            } else {
+                                                media.note_interaction(now);
+                                            }
                                             if poll_at.is_none() && !notified.load(Ordering::Relaxed) {
                                                 poll_at = media.input_poll_at(now).map(|at| deadline(now, at));
                                             }
@@ -1416,6 +1421,7 @@ impl Accepted {
                     let scale = done.job.scale_permille;
                     let view = done.job.view;
                     media.set_max_payload(link.max_payload());
+                    let output_path = media.output_deadline(link.now());
                     let (finished, finish_ns) = send_work.packetize.measure_timed(|| done.finish(&mut media, link.now(), journal.as_ref()));
                     let out = match finished {
                         Ok(out) => out,
@@ -1430,7 +1436,8 @@ impl Accepted {
                         frame_log.compressed(frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
                     }
                     // 这一帧第一次带上新输入（或者是它后面重复的几帧）：戳先于画面的分片发出
-                    if let Some(stamp) = stamper.encoded_output(link.now(), frame_id, &timing, !out.is_empty()).filter(|_| send_stamps) {
+                    let stamp = stamper.encoded_output(link.now(), frame_id, &timing, !out.is_empty());
+                    if let Some(stamp) = stamp.filter(|_| send_stamps) {
                         let _ = link.send(Channel::Control, &stamp.encode());
                     }
                     if out.is_empty() {
@@ -1447,6 +1454,11 @@ impl Accepted {
                     }
                     buffer.trains.ready(frame_id, || link.now());
                     media.enqueue_frame(link.now(), &mut pacer, out);
+                    // 戳会跨帧重发，只给真实出帧记一次账。
+                    if let Some(first) = stamp.filter(|s| s.frame_id == frame_id) {
+                        let queue_us = media.send_budget(&pacer).occupancy_us(media.pacing_bps(pacing));
+                        planning.output(output_path.queued(&first, queue_us));
+                    }
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
@@ -1663,10 +1675,12 @@ impl Accepted {
                         source.inner.set_target_size(target);
                     }
                     use peerdesk_core::media::{admission::Decision, planner::{Capture, Recheck}};
+                    let now = link.now();
+                    let age = stamper.pending_age_us(now);
                     let capture = if !pending_change {
                         Capture::Idle
-                    } else if seq.is_some() && (stamper.pending_change() || motion_change) {
-                        Capture::Interactive
+                    } else if seq.is_some() && (age.is_some() || motion_change) {
+                        age.map_or(Capture::Interactive, |age_us| Capture::Operation {age_us})
                     } else {
                         Capture::Changed
                     };
@@ -1675,15 +1689,17 @@ impl Accepted {
                             p.set_newer(true);
                         }
                     }
-                    let now = link.now();
                     let plan = media.plan_frame(now, &pacer, pacing, capture, encoding);
                     planning.observe(&plan);
                     if plan.opportunity().decision() == Decision::Start {
-                        if let Some(age) = stamper.pending_age_us(now) {
+                        if let Some(age) = age {
                             planning.operation(plan.resources().deadline, age);
                         }
                     }
                     let decision = plan.opportunity().decision();
+                    if age.is_some() && matches!(decision, Decision::Network(_)) {
+                        planning.blocked(now, &plan, media.pending_frames());
+                    }
                     let recheck = plan.recheck();
                     let Some(start) = plan.into_start() else {
                         match decision {

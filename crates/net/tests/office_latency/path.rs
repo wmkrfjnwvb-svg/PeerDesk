@@ -117,6 +117,16 @@ impl Trace {
             let time = |v: &[(u8, Instant)]| v.iter().find(|p| p.0 == id).map(|p| p.1);
             let Some((_, shown, picture, _frame_id)) = self.shown.iter().find(|p| p.0 == id) else {
                 eprintln!("missing={id}");
+                // 未显示的操作也要保留前序时间。用同一起点，便于判断相邻输入
+                // 是否追赶、应用是否倒序重绘，以及最新槽位是否被覆盖。
+                let offset = |t: Instant| t.duration_since(sent[0]).as_micros();
+                eprintln!(
+                    "missing_path={id} sent_us={} injected_us={:?} ready_us={:?} picked_us={:?}",
+                    offset(at),
+                    time(&self.injected).map(offset),
+                    time(&self.ready).map(offset),
+                    time(&self.picked).map(offset),
+                );
                 missing += 1;
                 continue;
             };

@@ -182,9 +182,19 @@ impl Flight {
 }
 
 impl Pending {
+    /// 用与准入一致的活动时限解释计费。反馈报告里的累计字节数不能替代它。
+    #[must_use]
+    pub fn charged_at(&self, now: Time, rtt_us: u64) -> bool {
+        self.recent(now, super::admission::Admission::recent_us(rtt_us))
+    }
+
+    fn recent(&self, now: Time, interval_us: u64) -> bool {
+        now.since(self.active_at()) < interval_us
+    }
+
     /// 准入按未结算的整帧收费。只有请求仍在窗口内时，单列其延长的阻塞。
     fn charge(&self, now: Time, interval_us: u64, reserve: u64) -> Cost {
-        let recent = now.since(self.active_at()) < interval_us;
+        let recent = self.recent(now, interval_us);
         let bytes = if recent { self.body_bytes } else { 0 };
         let reference = if recent { reserve } else { 0 };
         #[cfg(feature = "network-trace")]

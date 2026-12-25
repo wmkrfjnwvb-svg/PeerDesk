@@ -136,6 +136,10 @@ async fn with_proof_support(
     host_new: bool,
     viewer_new: bool,
 ) -> TestResult {
+    // 各场都实际占用编解码器，过载场还主动阻塞解码线程。隔离墙钟测量，
+    // 保持场内的采集、网络、编解码并行，计时从取得测试资源后开始。
+    static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _session = SESSION.lock().await;
     let policy = Policy::recommended();
     let hid = Identity::generate()?;
     let cid = Identity::generate()?;

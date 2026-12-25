@@ -6589,10 +6589,16 @@ mod tests {
                     }
                 };
                 let status = floor.map(|q| enc.set_min_frame_qp(q));
+                // 连发 90 帧只在最后取会占满有界回调队列。像实时路径一样按序
+                // 收取结果，保留空码流丢帧标记。只在结尾强制排空，避免额外关键帧。
+                let mut out = Vec::with_capacity(90);
                 for i in 0..90 {
-                    enc.submit(&nv12, bps, i % 30 == 0).unwrap();
+                    if let Some(frame) = enc.encode(&nv12, bps, i % 30 == 0).unwrap() {
+                        out.push(Ok(frame));
+                    }
                 }
-                let out = enc.flush().unwrap();
+                out.extend(enc.flush().unwrap());
+                assert_eq!(out.len(), 90, "每次提交必须收到输出或明确的丢帧回执");
                 let (mut dropped, mut keys, mut total) = (Vec::new(), Vec::new(), 0usize);
                 for (i, one) in out.iter().enumerate() {
                     let (data, key) = one.as_ref().unwrap();

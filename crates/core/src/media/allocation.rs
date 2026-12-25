@@ -107,7 +107,8 @@ impl SendBudget {
         true
     }
 
-    pub(super) fn occupancy_us(self, rate_bps: u64) -> u64 {
+    #[must_use]
+    pub fn occupancy_us(self, rate_bps: u64) -> u64 {
         let media_us = self.reserved.media_bytes().saturating_mul(8_000_000) / rate_bps.max(1);
         media_us.saturating_add(self.probe_us)
     }

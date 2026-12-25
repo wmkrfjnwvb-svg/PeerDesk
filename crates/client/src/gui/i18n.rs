@@ -1896,7 +1896,7 @@ pub const ZH: Strings = Strings {
     trial_fallback: "已回退读回",
     trial_host: "对端已确认",
     low_latency_scope: "仅对新建远程桌面生效",
-    low_latency_tip: "开启后，新建的远程桌面会尝试降低操作延迟。已有会话重连时保留原设置，重启客户端后开关恢复关闭。",
+    low_latency_tip: "开启后，新建的远程桌面会优先降低操作延迟。已有会话重连时保留原设置，重启应用后开关恢复关闭。",
     recent_title: "最近连接",
     recent_count: "{n} 台",
     recent_count_of: "{shown} / {total} 台",
