@@ -17,6 +17,7 @@ pub(super) fn policy() -> Result<Policy, crate::Error> {
             #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
             "bridge" => policy.bridge = true,
             "spacing" => policy.spacing = true,
+            "burst-tail" => policy.burst_tail = true,
             "defer-probe" => policy.defer_probe = true,
             "clock" => policy.clock = true,
             "progress" => policy.reserve = Reserve::Progress,

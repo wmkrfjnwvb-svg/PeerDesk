@@ -103,7 +103,6 @@ impl Flight {
     }
 
     /// 实际发布过的校验片数。编码报价不保证与最终分片布局一致。
-    #[cfg(feature = "h264-plan-repair")]
     pub(super) fn protection(&self, id: u32) -> usize {
         self.0
             .iter()

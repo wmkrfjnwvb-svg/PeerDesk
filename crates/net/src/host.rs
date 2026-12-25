@@ -1175,13 +1175,18 @@ impl Accepted {
         media.set_reports(true);
         let spacing = std::env::var_os("PEERDESK_PARITY_SPACING").is_some_and(|v| v == "1");
         let defer_probe = std::env::var_os("PEERDESK_DEFER_PROBE").is_some_and(|v| v == "1");
-        if spacing || defer_probe {
+        let burst_tail = std::env::var_os("PEERDESK_BURST_TAIL").is_some_and(|v| v == "1");
+        if spacing || defer_probe || burst_tail {
             media.set_planner_policy(peerdesk_core::media::planner::Policy {
                 spacing,
                 defer_probe,
+                burst_tail,
                 ..Default::default()
             });
-            crate::note!(info, "调度试验 spacing={spacing} defer_probe={defer_probe}");
+            crate::note!(
+                info,
+                "调度试验 spacing={spacing} defer_probe={defer_probe} burst_tail={burst_tail}"
+            );
         }
         let stage_on = caps.has(Caps::STAGE_TIMING);
         if stage_on {
@@ -1555,6 +1560,11 @@ impl Accepted {
                     for cluster in media.take_probes_for(&pacer) {
                         buffer.trains.enqueue(cluster);
                         pacer.push_probe(cluster);
+                    }
+                    if !encoding && !pending_change {
+                        if let Some(packet) = media.take_burst_tail(link.now(), &pacer) {
+                            pacer.push(vec![packet]);
+                        }
                     }
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                 }

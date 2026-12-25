@@ -2785,6 +2785,15 @@ impl MediaSender {
             .report_pending(now, &requests.progress, &requests.missing, |id| {
                 !self.network.attempts.received(id)
             });
+        if self.plan_policy.burst_tail && self.reports && self.codec == Codec::H264 {
+            self.timing.tails.observe(
+                now,
+                input.feedback.recv_bytes_per_s,
+                input.feedback.queue_delay_us,
+                self.rtt_us,
+            );
+            self.note_tail_requests(now, &requests);
+        }
         Ok(self.plan_repairs(now, &requests, history, observe))
     }
 
@@ -3832,6 +3841,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod activity;
+    mod burst_tail;
     mod coordinator;
     mod idle_restore;
     mod large_frame;

@@ -67,6 +67,33 @@ pub struct Decision {
     pub reason: Reason,
 }
 
+/// 空反馈的 queue_delay_us 也为零。只让两个有吞吐的连续低排队样本
+/// 授权提前补片。普通 NACK 不受此条件和时限影响。
+#[derive(Debug, Default)]
+pub(super) struct TailRisk {
+    low: Option<Time>,
+    confirmed: bool,
+    candidate: Option<(Time, u32)>,
+}
+
+impl TailRisk {
+    pub(super) fn observe(&mut self, now: Time, received: u32, queue_us: u32, rtt: u64) {
+        if received == 0 || queue_us > 16_666 {
+            self.low = None;
+            self.confirmed = false;
+            self.candidate = None;
+            return;
+        }
+        self.confirmed = self.low.is_some_and(|t| now > t && now.since(t) <= rtt);
+        self.low = Some(now);
+    }
+
+    fn ready(&self, now: Time, rtt: u64) -> Option<u32> {
+        let (at, frame) = self.candidate?;
+        (self.confirmed && now.since(self.low?) <= rtt && now.since(at) <= rtt).then_some(frame)
+    }
+}
+
 /// 缓存仅提供内容，能否再发送由在途状态决定。不得从缓存寿命推算帧寿命。
 pub(super) struct Inventory<'a> {
     pub flight: &'a Flight,
@@ -571,6 +598,79 @@ impl super::MediaSender {
                 None
             },
         }
+    }
+
+    // 同一份反馈中两帧都只差末片。只标记此刻已经交网且布局一致的
+    // 最新帧，后续新帧不能继承风险。乱序也会触发缺口，不能直接判丢。
+    pub(super) fn note_tail_requests(&mut self, now: Time, requests: &Requests) {
+        let [a, b] = requests.missing.as_slice() else {
+            return;
+        };
+        if a.0 == b.0 || a.1 != b.1 || a.1 == 0 || self.timing.tails.low != Some(now) {
+            return;
+        }
+        let count = usize::from(a.1) + 1;
+        for &id in [a, b] {
+            if !self.flight.contains(id.0)
+                || !requests.progress.contains(&id)
+                || self.network.attempts.received(id)
+                || self
+                    .recent
+                    .iter()
+                    .find(|k| k.frame == id.0)
+                    .is_none_or(|k| k.packets.len() != count)
+            {
+                return;
+            }
+        }
+        let Some(tail) = self.recent.back() else {
+            return;
+        };
+        if tail.packets.len() == count
+            && tail.frame != a.0
+            && tail.frame != b.0
+            && self.network.attempts.last_complete(tail.frame).is_some()
+        {
+            self.timing.tails.candidate = Some((now, tail.frame));
+        }
+    }
+
+    /// 调用者保证没有新的画面或在编帧。只为最后一帧尝试一次，
+    /// 不绕过真实交网的重传间隔、节奏器余额或单轮修复上限。
+    pub fn take_burst_tail(&mut self, now: Time, pacer: &crate::pacer::Pacer) -> Option<Outgoing> {
+        let frame = self.timing.tails.ready(now, self.rtt_us)?;
+        if !self.plan_policy.burst_tail
+            || self.timing.output_pending
+            || self.wants_frame()
+            || self.key_pending()
+            || self.start_probing()
+            || self.pending_probe.is_some()
+            || !pacer.is_empty()
+            || self.input_since.is_some()
+            || self.flight.protection(frame) != 0
+        {
+            return None;
+        }
+        let tail = self.recent.back()?;
+        let pending = self.flight.frames().next()?;
+        let last = tail.packets.last()?;
+        let id = last.fragment?;
+        let elapsed = now.since(self.network.attempts.last_complete(frame)?);
+        if pending.id != frame
+            || tail.frame != frame
+            || pending.progress.is_some()
+            || pending.requested.is_some()
+            || elapsed < self.resend_after_us()
+            || elapsed >= self.cfg.deadline_us
+            || self.network.attempts.retry(id).is_some()
+            || !self.network.attempts.beyond_report(id)
+            || self.send_budget(pacer).available() < last.body_bytes()
+        {
+            return None;
+        }
+        let packet = self.enqueue_quiet(now, id)?;
+        self.timing.tails.candidate = None;
+        Some(packet)
     }
 
     fn quiet_tail(&self, now: Time, feedback_us: u64) -> Option<&Kept> {

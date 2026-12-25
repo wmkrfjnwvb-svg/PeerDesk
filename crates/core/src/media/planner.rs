@@ -24,6 +24,8 @@ pub struct Policy {
     pub next_refinement: bool,
     /// 低频小帧发生排队突增时，错开已经预算的单包校验。
     pub spacing: bool,
+    /// 多帧缺尾并停更时在原有重传额度内试发一片。
+    pub burst_tail: bool,
     /// 远距离链路允许已等过操作时限的变化先于下一组起步探测。
     pub defer_probe: bool,
     pub clock: bool,
@@ -71,11 +73,12 @@ pub(super) struct Timing {
     pub(super) yielded_to: Option<(u32, Time)>,
     pub(super) coexisting: Option<Time>,
     spacing: bool,
+    pub(super) tails: super::repair::TailRisk,
     pub(super) deferred_probe: Option<u32>,
     inter: Option<(Time, u64)>,
     interaction: Option<Interaction>,
     last_content: bool,
-    output_pending: bool,
+    pub(super) output_pending: bool,
     pub(super) last_change: Option<Time>,
 }
 

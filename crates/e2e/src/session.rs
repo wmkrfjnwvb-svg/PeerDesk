@@ -1164,6 +1164,11 @@ impl<'a> Pair<'a> {
 
                 self.pacer.push_probe(cluster);
             }
+            if !self.pending && !self.encoding.busy() {
+                if let Some(packet) = self.tx.take_burst_tail(now, &self.pacer) {
+                    self.pacer.push(vec![packet]);
+                }
+            }
             #[cfg(feature = "h264-quiet-retry")]
             if self.s.temporal && !self.pending && !self.encoding.busy() && self.pacer.is_empty() {
                 #[cfg(feature = "h264-quiet-window")]
