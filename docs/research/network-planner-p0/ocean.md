@@ -67,3 +67,31 @@
 第 10 轮固定候选与[第 9 轮](full.md)使用相同种子 1、原始时长和分辨率。依次运行 RFC 8867 第 5.1 至 5.8 节的 15 个变体和 pd-video-call。对照为第 9 轮已存的候选报告。9 组 16 项去掉含运行耗时的第一行后，按组逐字比较均一致。网络类型抽样输出也完全一致。[本轮多流报告](evidence/t10-rfc-trial.md.gz) · [网络抽样](evidence/t10-nettype.md)
 
 命令沿用第 9 轮，候选设为 `PEERDESK_SIM_PLANNER=scroll,anticipate,next,small-tail,bridge,spacing`。程序在 `/workspace/p4/bin/{rfc,nettype}`，分组结果在 `/workspace/p4/parts`，基线在 `/workspace/p3/parts/*-b.md`。只确认这些报告的精度和固定种子，不能据此验收实机操作延迟。下一步完成全部桌面场景配对，保留异步软件解码首次变晚的结果。
+
+## 桌面全部链路复核完成，未通过全量验收
+
+使用 `440522b` 的固定 H.264 仿真程序，SHA-256 为 `3963f18b2460c59c4004764c3bdbcba05b065123bb07e592cac42021e1c34d6d`。对照为第 9 轮候选，本轮只增加 spacing。每条记录逐项核对原始输入、同源模式、变化数、基线程序、阶段表和逐帧表摘要。另行试验的 direct-rgb、retain-rgb、实机交互分支开关和 Windows 直显补丁不在这一组里。
+
+| 统计范围 | 条数 | 阶段表和逐帧表均相同 | 冻结变化 | 比较门槛未通过 |
+|---|---:|---:|---:|---:|
+| 全部输入 | 5,527 | 5,525 | 4,419 → 4,417 | 1 |
+| 按世界去重 | 5,517 | 5,515 | 4,419 → 4,417 | 1 |
+| 固定组 P0 | 98 | 98 | 3 → 3 | 0 |
+| 其中动画 | 48 | 48 | 0 → 0 | 0 |
+| 其中操作 | 23 | 23 | 0 → 0 | 0 |
+| A3 | 430 | 429 | 4,035 → 4,033 | 0 |
+| 异步软件换窗 | 1 | 0 | 1 → 1 | 1 |
+
+各行有重叠。全清单 367,420 次变化中，两侧都交付 366,101 次，1,319 次仍未交付。合计发送均为 5,186,690,913 字节。亮度 PSNR 无配对降低，430,530 幅原有采集零丢失，4 幅提前，1 幅变晚。4 次提前来自跨洋 `0347c131907d6820`。变化等待超过 200 ms 的次数从 33,082 降至 33,078，和按事件计的冻结次数口径不同。全组变化等待 P50 / P95 均为 57.807 / 287.359 ms，不能用它判断约 40 ms RTT 的真实输入到界面延迟。
+
+5,526 条同步仿真均无新增退步。唯一未通过项仍为前述 `user/cd192d2ff9fc7564` 异步解码第二帧延后 43.423 ms，保留原始主表，两个检查命令均返回 2。复核生成的逐场表和分组表与首跑逐字节一致。没有将其归因于未触发的校验错开策略。A3 仍有一个下行出口全程零容量的世界无画面。当前不启用默认策略。下一步在相同源帧的独立解码程序中同时记录线程 CPU 时间、墙钟和交付时刻，区分软件处理与调度等待，再以配对画面、画质和最大间隔检查单场。
+
+[分组汇总](evidence/t10-suite.csv) · [5,526 条逐场配对](evidence/t10-paired.csv.gz) · [布里斯班 1 条](evidence/t10-by-sa/paired.csv)及[许可](evidence/t10-by-sa/NOTICE.md)。原始输入来源与许可同[第 9 轮](full.md)，微软轨迹见 [CC BY 4.0](../../../crates/e2e/traces/mmsys24/README.md)。在仓库根目录对工作区原始材料执行以下命令可复核，不重新运行或覆盖换窗首样。
+
+```bash
+d=docs/research/network-planner-p0
+python3 -B "$d/replay_suite.py" /workspace/p3/survey /workspace/p4/t4 \
+  --history /workspace/p3/history --population /workspace/p3/population \
+  --before /workspace/p3/final31
+python3 -B "$d/suite_summary.py" /workspace/p3/final31 /workspace/p4/t4 /workspace/p4/verified.csv
+```
