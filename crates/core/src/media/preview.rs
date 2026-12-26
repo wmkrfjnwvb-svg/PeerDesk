@@ -4,6 +4,7 @@
 //! a static reference. A full field keeps the original row-zero fallback.
 //! The 6 redundant length bytes describe the older row. Sequence positions,
 //! lengths and the primary reassembler's ordinary delivery schedule stay put.
+mod probe;
 use super::{DeliveryLog, MediaReceiver, MediaSender};
 use crate::proto::{VideoHeader, HEADER_LEN, MAX_DATAGRAM, VIDEO_HEADER_LEN};
 use crate::transport::{Frame, Reassembler, VideoPacket, RS_PARITY_PREFIX};
@@ -74,6 +75,7 @@ fn combine(out: &mut [u8], src: &[u8]) {
 
 #[derive(Default, Debug)]
 pub(super) struct Encoder {
+    copy: probe::Copy,
     next: Option<(u32, Shape, Vec<u8>)>,
 }
 
@@ -209,6 +211,7 @@ struct Pending {
 
 #[derive(Default, Debug)]
 pub(super) struct Decoder {
+    collect: Option<probe::Collect>,
     records: BTreeMap<u32, Record>,
     early: BTreeMap<u32, Pending>,
     skipped: std::collections::BTreeSet<u32>,

@@ -28,7 +28,12 @@ impl Probes {
             s.changed();
         }
     }
-    pub(crate) fn fill(&mut self, body: &mut [u8], now: u64) {
+    pub(crate) fn fill(
+        &mut self,
+        body: &mut [u8],
+        now: Time,
+        media: &peerdesk_core::media::MediaSender,
+    ) {
         if let Some(rx) = &self.incoming {
             if let Ok(s) = rx.try_recv() {
                 self.ready = Some(s);
@@ -36,7 +41,7 @@ impl Probes {
             }
         }
         if let Some(s) = self.ready.as_mut() {
-            s.fill(body, now);
+            s.fill_planned(body, now, media);
         }
     }
 }

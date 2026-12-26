@@ -427,7 +427,7 @@ fn send_paced(
     work.submit.measure(|| {
         for mut o in batch.packets {
             if o.flags & peerdesk_core::pacer::FLAG_PADDING != 0 {
-                work.office.fill(&mut o.body, now.micros());
+                work.office.fill(&mut o.body, now, media);
                 if matches!(o.body.get(12..16), Some(b"PTS1" | b"PTX2" | b"PTI1")) {
                     work.probes += 1;
                 }
@@ -1176,16 +1176,18 @@ impl Accepted {
         let spacing = std::env::var_os("PEERDESK_PARITY_SPACING").is_some_and(|v| v == "1");
         let defer_probe = std::env::var_os("PEERDESK_DEFER_PROBE").is_some_and(|v| v == "1");
         let burst_tail = std::env::var_os("PEERDESK_BURST_TAIL").is_some_and(|v| v == "1");
-        if spacing || defer_probe || burst_tail {
+        let probe_detail = std::env::var_os("PEERDESK_PROBE_DETAIL").is_some_and(|v| v == "1");
+        if spacing || defer_probe || burst_tail || probe_detail {
             media.set_planner_policy(peerdesk_core::media::planner::Policy {
                 spacing,
                 defer_probe,
                 burst_tail,
+                probe_detail,
                 ..Default::default()
             });
             crate::note!(
                 info,
-                "调度试验 spacing={spacing} defer_probe={defer_probe} burst_tail={burst_tail}"
+                "调度试验 spacing={spacing} defer_probe={defer_probe} burst_tail={burst_tail} probe_detail={probe_detail}"
             );
         }
         let stage_on = caps.has(Caps::STAGE_TIMING);

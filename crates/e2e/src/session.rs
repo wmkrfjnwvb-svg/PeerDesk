@@ -520,6 +520,10 @@ impl<'a> Pair<'a> {
         if s.temporal && s.fec == peerdesk_core::transport::Fec::Rs {
             tx.enable_recovery_preview();
             rx.enable_recovery_preview();
+            #[cfg(feature = "h264-plan-clock")]
+            if policy.probe_copy {
+                rx.enable_probe_copy();
+            }
         }
 
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
@@ -1962,6 +1966,7 @@ impl<N: Network<Packet>> Tagged<'_, N> {
         bytes: Vec<u8>,
         now: Time,
         packet: &peerdesk_core::media::Outgoing,
+        _tx: &MediaSender,
     ) {
         #[cfg(feature = "h264-probe-text")]
         let bytes = {
@@ -1972,7 +1977,7 @@ impl<N: Network<Packet>> Tagged<'_, N> {
                     .checked_sub(packet.body.len())
                     .and_then(|head| bytes.get_mut(head..))
                 {
-                    self.patch.fill(body, now.micros());
+                    self.patch.fill_planned(body, now, _tx);
                 }
             }
             bytes

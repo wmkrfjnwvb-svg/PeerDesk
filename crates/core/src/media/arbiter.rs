@@ -195,6 +195,17 @@ impl MediaSender {
                 }
             }
         }
+        #[cfg(feature = "h264-recovery-preview")]
+        if self.plan_policy.probe_copy
+            && batch
+                .packets
+                .first()
+                .is_some_and(|p| matches!(p.kind, PacketKind::Probe(_)))
+        {
+            if let Some(frame) = pacer.probe_candidate() {
+                self.copy_probe_frame(now, frame, &mut batch);
+            }
+        }
         batch
     }
 }

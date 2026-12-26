@@ -28,6 +28,9 @@ pub struct Policy {
     pub burst_tail: bool,
     /// 远距离链路允许已等过操作时限的变化先于下一组起步探测。
     pub defer_probe: bool,
+    /// 已获批的后续起步探测只借用空白载荷，携带首屏同源文字。
+    pub probe_detail: bool,
+    pub probe_copy: bool,
     pub clock: bool,
     pub reserve: Reserve,
     pub repair: bool,
@@ -223,6 +226,33 @@ impl MediaSender {
             }
         }
         pacer.push(out);
+    }
+
+    /// 可附带无损文字的额外探测槽数。只消费本组本来就要发送的空白，
+    /// 不向节奏器申请新包，也不把试探上限当作持续带宽。
+    #[must_use]
+    pub fn probe_detail_slots(&self, now: Time, group: u32) -> u64 {
+        if !self.plan_policy.probe_detail
+            || self.codec != super::Codec::H264
+            || !self.reports
+            || !self.probe_ids
+            || self.input_since.is_some()
+            || self.decode_retry_at(now).is_some()
+        {
+            return 0;
+        }
+        let Some(p) = self.start_probe.filter(|p| p.id == group) else {
+            return 0;
+        };
+        // 只复用上一轮测量通过后实际批准的后续组。
+        if now.since(p.sent_at) >= Deadline::TARGET_US || p.prev_target_bps == 0 {
+            return 0;
+        }
+        let path = self.path_budget(now);
+        let usable = Deadline::TARGET_US.saturating_sub(path.queue_us());
+        let slots = path.bytes_in(usable) / u64::from(crate::cc::probe::PROBE_PACKET_BYTES);
+        // 给接收端的 32 份队列留出首轮、静止补清与乱序余量。
+        slots.min(4 * crate::pacer::MIN_BURST_PACKETS)
     }
 
     /// 创建会话时设置。调度器只读本会话已经收到的信号。
@@ -817,6 +847,40 @@ mod tests {
 
     fn sender() -> MediaSender {
         MediaSender::detached(SenderConfig::default(), Codec::H264)
+    }
+
+    #[test]
+    fn probe_detail_requires_a_new_confirmed_train_and_preserves_the_media_budget() {
+        let mut tx = sender();
+        tx.set_reports(true);
+        tx.set_probe_ids(true);
+        tx.set_start_probe(true);
+        let now = Time(200_000);
+        tx.probe_on_candidate(now, tx.rate_bps() * 3);
+        let first = tx.pending_probe.unwrap();
+        tx.plan_policy.probe_detail = true;
+        assert_eq!(tx.probe_detail_slots(now, first.id), 0);
+        tx.record_start_probe(now, first.target_bps, true);
+        let second = tx.pending_probe.unwrap();
+        assert_ne!(first.id, second.id);
+        let original = tx.rate_bps();
+        assert_eq!(tx.probe_detail_slots(now, first.id), 0);
+        let grant = tx.probe_detail_slots(now, second.id);
+        assert!((1..=16).contains(&grant));
+        assert_eq!(tx.rate_bps(), original);
+        assert_eq!(tx.pending_probe.unwrap().packets, second.packets);
+        assert_eq!(
+            tx.probe_detail_slots(now.plus(Deadline::TARGET_US), second.id),
+            0
+        );
+        tx.input_since = Some(now);
+        assert_eq!(tx.probe_detail_slots(now, second.id), 0);
+        tx.input_since = None;
+        tx.set_probe_ids(false);
+        assert_eq!(tx.probe_detail_slots(now, second.id), 0);
+        tx.set_probe_ids(true);
+        tx.plan_policy.probe_detail = false;
+        assert_eq!(tx.probe_detail_slots(now, second.id), 0);
     }
 
     #[test]

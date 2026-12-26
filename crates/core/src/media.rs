@@ -3577,6 +3577,19 @@ impl MediaReceiver {
                 self.metrics
                     .on_probe(now, send_time, u32::from_le_bytes(*id), total, body.len());
             }
+            #[cfg(feature = "h264-recovery-preview")]
+            if let Some(last) = self
+                .decoded
+                .filter(|id| self.reassembler.floor() == Some(*id))
+            {
+                if let Some(frame) = self
+                    .preview
+                    .as_mut()
+                    .and_then(|rx| rx.probe_frame(now, last, body))
+                {
+                    return Ok(self.accept(frame, Some(last)).into_iter().collect());
+                }
+            }
             return Ok(Vec::new());
         }
         let mut r = Reader::new(body);

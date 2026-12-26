@@ -130,7 +130,22 @@ impl Sender {
         // in the first two nominal 30 fps intervals.
         self.ready = now.saturating_add(66_667);
     }
-    pub(super) fn fill(&mut self, body: &mut [u8], now: u64) {
+    pub(super) fn fill_planned(
+        &mut self,
+        body: &mut [u8],
+        now: peerdesk_core::Time,
+        tx: &peerdesk_core::media::MediaSender,
+    ) {
+        let slots = body
+            .first_chunk::<4>()
+            .map_or(0, |id| tx.probe_detail_slots(now, u32::from_le_bytes(*id)));
+        self.fill_with_slots(body, now.micros(), slots);
+    }
+    #[cfg(test)]
+    fn fill(&mut self, body: &mut [u8], now: u64) {
+        self.fill_with_slots(body, now, 0);
+    }
+    fn fill_with_slots(&mut self, body: &mut [u8], now: u64, _slots: u64) {
         if !self.enabled || self.blocks.is_empty() || now < self.ready {
             return;
         }
@@ -141,7 +156,7 @@ impl Sender {
         self.observe_probe(_header);
         #[cfg(feature = "h264-startup-text")]
         if self.remaining == 0 && matches!(self.idle, IdleBurst::Waiting) {
-            self.copies.fill(_header, padding, &self.blocks);
+            self.copies.fill(_header, padding, &self.blocks, _slots);
             return;
         }
         if self.remaining == 0 || padding.iter().any(|&x| x != 0) {
@@ -516,6 +531,47 @@ mod tests {
         let mut cancelled = initial(group);
         cancelled.changed();
         assert_eq!(probe(&mut cancelled, group, 4, false)[MARK], 0);
+    }
+
+    #[cfg(feature = "h264-scroll-strip")]
+    #[test]
+    fn planned_detail_only_uses_blank_slots_of_one_later_train() {
+        let first = 0x4000_0001;
+        let mut sender = initial(first);
+        let mut control = initial(first);
+        for i in 4..8 {
+            assert_eq!(
+                probe(&mut sender, first, i, false),
+                probe(&mut control, first, i, false)
+            );
+        }
+        let mut fill = |group: u32, index: u32, occupied: bool, slots: u64| {
+            let mut b = blank();
+            for (word, value) in b[..MARK].chunks_exact_mut(4).zip([group, index, 8]) {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            b[MARK] = u8::from(occupied);
+            let before = b.clone();
+            sender.fill_with_slots(&mut b, 300_000, slots);
+            assert_eq!(before[..MARK], b[..MARK]);
+            if occupied || b[MARK..BEGIN] != *TAG {
+                assert_eq!(before, b);
+                return false;
+            }
+            true
+        };
+        assert!(!fill(first + 1, 0, false, 0));
+        assert!(!fill(first + 1, 1, true, 2));
+        assert!(fill(first + 1, 2, false, 2));
+        assert!(fill(first + 1, 3, false, 2));
+        assert!(!fill(first + 1, 4, false, 2));
+        assert!(!fill(first + 2, 0, false, 4));
+        for i in 0..4 {
+            assert_eq!(
+                probe(&mut sender, 0x8000_0001, i, false),
+                probe(&mut control, 0x8000_0001, i, false)
+            );
+        }
     }
 
     #[test]

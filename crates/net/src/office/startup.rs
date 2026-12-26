@@ -10,23 +10,36 @@ pub(super) struct CopyBurst {
     group: Option<[u8; 4]>,
     used: Vec<usize>,
     sent: u64,
+    extension: Option<[u8; 4]>,
+    extra: u64,
 }
 impl CopyBurst {
-    pub(super) fn fill(&mut self, head: &[u8; MARK], padding: &mut [u8], blocks: &[tile::Packet]) {
+    pub(super) fn fill(
+        &mut self,
+        head: &[u8; MARK],
+        padding: &mut [u8],
+        blocks: &[tile::Packet],
+        slots: u64,
+    ) {
         let [id, idx, total] = head.as_chunks::<4>().0 else {
             return;
         };
         let i = u32::from_le_bytes(*idx);
         if u32::from_le_bytes(*id) >> 30 != 1
             || i >= u32::from_le_bytes(*total)
-            || self.sent
-                >= if cfg!(feature = "h264-scroll-strip") {
-                    MIN_BURST_PACKETS
-                } else {
-                    MIN_BURST_PACKETS / 2
-                }
             || padding.iter().any(|&x| x != 0)
-            || self.group.get_or_insert(*id) != id
+        {
+            return;
+        }
+        let next_group = self.group.get_or_insert(*id) != id;
+        let base = if cfg!(feature = "h264-scroll-strip") {
+            MIN_BURST_PACKETS
+        } else {
+            MIN_BURST_PACKETS / 2
+        };
+        let extend = next_group || self.sent >= base;
+        if extend
+            && (self.extra >= slots || (next_group && self.extension.get_or_insert(*id) != id))
         {
             return;
         }
@@ -53,6 +66,10 @@ impl CopyBurst {
             *tag = *TAG;
         }
         if tag == TAG {
+            if extend {
+                self.extra += 1;
+                return;
+            }
             #[cfg(feature = "h264-scroll-strip")]
             if self.sent >= MIN_BURST_PACKETS / 2 {
                 *tag = *EXTRA;

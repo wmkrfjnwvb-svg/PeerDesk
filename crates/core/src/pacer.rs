@@ -292,6 +292,21 @@ impl Pacer {
         self.no_burst_until = now.plus(span);
     }
 
+    // 只看尚未开始交网的第一幅原片。补发仍保留在队首，不移动、不退费。
+    #[cfg(feature = "h264-recovery-preview")]
+    pub(crate) fn probe_candidate(&self) -> Option<u32> {
+        let head = self
+            .queue
+            .iter()
+            .find(|p| p.kind != PacketKind::Retransmit)?;
+        match (head.kind, head.fragment) {
+            (PacketKind::Media, Some((id, 0))) if head.flags & crate::media::FLAG_PARITY == 0 => {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn starting_frame(&self) -> Option<u32> {
         let head = self.queue.front()?;
         match (head.kind, head.fragment) {

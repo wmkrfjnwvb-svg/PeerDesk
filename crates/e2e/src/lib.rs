@@ -1411,23 +1411,34 @@ impl Stage for PixelStage {
             return Some(id);
         }
         let frame = frame?;
-        #[cfg(feature = "h264-scroll-strip")]
-        self.patch.before_present(now.micros(), frame.frame_id);
+        let id = frame.frame_id;
         let base = reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone()));
+        // 副本在普通分片之前交给解码器。以实际完整载荷判定大帧，
+        // 不能等普通分片迟到才计入已显示的连续大帧。
+        #[cfg(all(feature = "h264-scroll-strip", feature = "h264-recovery-preview"))]
+        if header.flags & peerdesk_core::pacer::FLAG_PADDING != 0
+            && rx
+                .preview_len(id)
+                .is_some_and(|n| n > 15 * peerdesk_core::proto::MAX_DATAGRAM)
+        {
+            self.patch.mark_large(id);
+        }
+        #[cfg(feature = "h264-scroll-strip")]
+        self.patch.before_present(now.micros(), id);
         #[cfg(feature = "h264-probe-text")]
-        let base = self.patch.compose(frame.frame_id, base);
+        let base = self.patch.compose(id, base);
         #[cfg(feature = "h264-scroll-strip")]
         self.display.update(&base);
         #[cfg(all(feature = "h264-plan-repair", feature = "h264-scroll-strip"))]
         {
-            if self.preview_frame.is_some_and(|id| frame.frame_id <= id) {
+            if self.preview_frame.is_some_and(|preview| id <= preview) {
                 return None;
             }
             self.preview_frame = None;
-            self.presented = Some(frame.frame_id);
+            self.presented = Some(id);
         }
         self.shown = Some(base);
-        Some(frame.frame_id)
+        Some(id)
     }
 
     fn sharp(&self) -> bool {
@@ -1781,7 +1792,7 @@ fn send_ready(
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
-        net.send(header.seq, datagram, now, &o);
+        net.send(header.seq, datagram, now, &o, tx);
         tx.on_packet_dispatched(now, header.seq, &o, Some(dispatch.rate_bps));
     }
     Ok(bytes)
