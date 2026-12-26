@@ -1,0 +1,74 @@
+{
+  "independent_off": 20,
+  "gate": {
+    "n": 430,
+    "same": 429,
+    "no_picture": 1,
+    "p10_lt43": 194,
+    "quality_down": 0,
+    "capture_measured": 429,
+    "capture_gt60": 344,
+    "changes_measured": 429,
+    "changes_missing": 1,
+    "no_change_response": 1,
+    "changes_gt60": 371,
+    "pending": 914,
+    "freezes": 4032,
+    "more_freezes": 0,
+    "longer_gap": 0,
+    "regressions": 0,
+    "failed_w18": 0
+  },
+  "totals": {
+    "matched": 194311,
+    "faster": 1,
+    "later": 0,
+    "lost": 0,
+    "b_freezes": 4033,
+    "a_freezes": 4032,
+    "capture_earlier": 1,
+    "capture_later": 0,
+    "capture_higher": 0,
+    "capture_lower": 0,
+    "capture_added": 0,
+    "capture_lost": 0,
+    "b_sent_bytes": 626544533,
+    "a_sent_bytes": 626544533
+  },
+  "relative_pass": true,
+  "first_frames": [
+    {
+      "case": "867fdff5cb946444",
+      "line": 942,
+      "before": {
+        "world_hash": "867fdff5cb946444",
+        "seed": "5785637061521758189",
+        "session": "1",
+        "screen": "1",
+        "source": "482",
+        "event": "shown",
+        "at_us": "32175920",
+        "frame_id": "502",
+        "captured_source": "482",
+        "captured_us": "31966347",
+        "luma_psnr_db": "46.457464763687916"
+      },
+      "after": {
+        "world_hash": "867fdff5cb946444",
+        "seed": "5785637061521758189",
+        "session": "1",
+        "screen": "1",
+        "source": "482",
+        "event": "shown",
+        "at_us": "32165537",
+        "frame_id": "502",
+        "captured_source": "482",
+        "captured_us": "31966347",
+        "luma_psnr_db": "46.457464763687916"
+      }
+    }
+  ],
+  "changed": [
+    "a3/wifi-crowded/8"
+  ]
+}
