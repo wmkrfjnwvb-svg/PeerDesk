@@ -22,7 +22,11 @@
 "Keyboard" = "键盘";
 "Hide keyboard" = "收起键盘";
 "Disconnect" = "断开";
-"Disconnect?" = "断开远程连接？";
+"Disconnect from remote desktop?" = "断开远程桌面连接？";
+"To view %@ again, you’ll need to reconnect." = "断开后，需要重新连接才能查看「%@」的屏幕。";
+"You’ll need to reconnect to see the remote screen again." = "断开后，需要重新连接才能查看远端屏幕。";
+"Discard unsent input and disconnect?" = "放弃未发送的内容并断开连接？";
+"Discard and disconnect" = "放弃并断开";
 "Cancel" = "取消";
 
 "Recent devices" = "最近连接";
@@ -88,7 +92,9 @@
 "Save" = "保存";
 "The server is saved after connecting. Account services always use peerdesk.cn." = "连接成功后保存服务器地址。账号服务始终使用 peerdesk.cn。";
 "Clear recent devices" = "清空最近连接";
-"Clear recent devices?" = "清空最近连接记录？";
+"Clear all recent connections on this device?" = "清空本机的所有最近连接记录？";
+"Clear history" = "清空记录";
+"Saved devices and passwords will be kept." = "已保存的设备和密码会保留。";
 
 "Connect to a device" = "连接远程设备";
 "Remember password" = "记住密码";
@@ -115,7 +121,9 @@
 "Privacy" = "隐私";
 "Remembered passwords stay in this device’s Keychain and are not synced with your account." = "记住的密码保存在本机钥匙串中，不会同步到账号。";
 "Forget saved passwords" = "清除已记住的密码";
-"Forget passwords on this device?" = "清除当前身份在本机记住的所有设备密码？";
+"Forget all passwords saved on this device while signed out?" = "清除未登录时在本机记住的所有设备密码？";
+"Forget this account’s saved passwords on this device?" = "清除当前账号在本机记住的所有设备密码？";
+"Forget passwords" = "清除密码";
 "Account services always use peerdesk.cn." = "账号服务始终使用 peerdesk.cn。";
 "Use default" = "恢复默认";
 "Saved" = "已保存";
@@ -174,6 +182,8 @@
 "Checking sign-in options…" = "正在检查可用的登录方式…";
 "Keyboard shortcuts" = "键盘快捷键";
 "Switch tools and end this session?" = "结束当前会话并切换工具？";
+"End this session and discard unsent input?" = "结束当前会话并放弃未发送的内容？";
+"Discard and open %@" = "放弃并打开%@";
 "Switch tools" = "切换工具";
 "Rotate toolbar" = "切换工具条方向";
 "Connection details" = "连接详情";

@@ -7,15 +7,12 @@ struct RemoteScreen: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var toolbarBounds = CGRect.zero
     @State private var collapsed = false
-    @State private var tucked = false
     @State private var information = false
     @State private var verticalOverride: Bool?
     @State private var anchor: CGPoint?
-    @State private var moving = false
     @State private var dragOrigin: CGPoint?
     @State private var destination: DeviceAction?
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    @State private var confirm = false
+    @State private var disconnect: DisconnectPrompt?
     @State private var failedSwitch = false
 
     var body: some View {
@@ -33,14 +30,10 @@ struct RemoteScreen: View {
         .accessibilityHidden(!session.connected)
         .allowsHitTesting(session.connected)
         .overlay { if !session.connected { connectionProgress } }
-        .task(id: collapsed && !moving && !voiceOver) {
-            guard collapsed && !moving && !voiceOver else { return }
-            try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled { tucked = true }
-        }
         .onChange(of: session.connected) { _, connected in
             if connected { reveal() }
         }
+        .onChange(of: session.controls.inputID) { _, _ in disconnect = nil }
         .onChange(of: session.notice) { _, text in
             if !text.isEmpty { reveal(); information = true }
         }
@@ -62,9 +55,19 @@ struct RemoteScreen: View {
         .alert("Couldn’t change session settings", isPresented: $failedSwitch) {
             Button("OK") {}
         }
-        .confirmationDialog("Disconnect?", isPresented: $confirm) {
-            Button("Disconnect", role: .destructive) { session.stop() }
+        .alert("Disconnect from remote desktop?", isPresented: Binding(
+            get: { disconnect != nil }, set: { if !$0 { disconnect = nil } }
+        ), presenting: disconnect) { request in
             Button("Cancel", role: .cancel) {}
+            Button("Disconnect", role: .destructive) {
+                if request.isCurrent(in: session.controls) { session.stop() }
+            }
+        } message: { request in
+            if let device = request.device {
+                Text("To view \(device) again, you’ll need to reconnect.")
+            } else {
+                Text("You’ll need to reconnect to see the remote screen again.")
+            }
         }
     }
 
@@ -100,7 +103,6 @@ struct RemoteScreen: View {
 
     private func reveal() {
         collapsed = false
-        tucked = false
         information = false
     }
 
@@ -116,15 +118,20 @@ struct RemoteScreen: View {
         return Group {
             if collapsed {
                 Button(action: reveal) {
-                    Image(systemName: session.controls.access != .control ? "eye.fill" :
-                            (left ? "chevron.right" : "chevron.left"))
-                        .font(.headline)
-                        .frame(width: tucked ? 28 : 44, height: tucked ? 58 : 64)
-                        .background(Color.white.opacity(tucked ? 0.82 : 0.98), in: Capsule())
-                        .frame(width: 44, height: 76, alignment: left ? .leading : .trailing)
-                        .contentShape(Rectangle())
+                    VStack(spacing: 3) {
+                        if let symbol = session.controls.access.symbol {
+                            Image(systemName: symbol).font(.caption)
+                        }
+                        Image(systemName: left ? "chevron.right" : "chevron.left").font(.headline)
+                    }
+                    .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                    .frame(width: 32, height: 56)
+                    .background(Color.white.opacity(0.94), in: Capsule())
+                    .frame(width: 44, height: 76, alignment: left ? .leading : .trailing)
+                    .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Show toolbar")
+                .accessibilityValue(Text(session.controls.access.label))
                 .accessibilityIdentifier("assistant.show")
                 .simultaneousGesture(drag(in: area))
             } else {
@@ -147,11 +154,12 @@ struct RemoteScreen: View {
                     }
                     .accessibilityLabel("Hide toolbar")
                     .accessibilityIdentifier("assistant.hide")
-                    Button { confirm = true } label: {
+                    Button { disconnect = DisconnectPrompt(controls: session.controls, name: session.name) } label: {
                         Image(systemName: "power").foregroundStyle(Color(red: 0.72, green: 0.16, blue: 0.2))
                             .frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Disconnect")
+                    .accessibilityIdentifier("assistant.disconnect")
                 }
                 .padding(3)
                 .background(.white, in: RoundedRectangle(cornerRadius: 14))
@@ -174,12 +182,10 @@ struct RemoteScreen: View {
                     dragOrigin = CGPoint(x: toolbarBounds.midX, y: toolbarBounds.midY)
                 }
                 guard let origin = dragOrigin else { return }
-                moving = true
-                tucked = false
                 anchor = CGPoint(x: min(1, max(0, (origin.x + value.translation.width) / max(1, area.width))),
                                  y: min(1, max(0, (origin.y + value.translation.height) / max(1, area.height))))
             }
-            .onEnded { _ in moving = false; dragOrigin = nil }
+            .onEnded { _ in dragOrigin = nil }
     }
 
     @ViewBuilder private func toolbar(vertical: Bool) -> some View {
@@ -205,15 +211,19 @@ struct RemoteScreen: View {
                     Image(systemName: paused ? "eye.fill" : "eye").frame(width: 44, height: 44)
                         .background(paused ? Color.blue.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
                 }.accessibilityLabel(paused ? Text("Resume control") : Text("View only"))
-            } else {
-                Image(systemName: "lock.fill").frame(width: 44, height: 44).accessibilityLabel("View only · host")
+            } else if let symbol = session.controls.access.symbol {
+                Image(systemName: symbol).frame(width: 44, height: 44)
+                    .accessibilityLabel(Text(session.controls.access.label))
             }
             if session.controls.access == .control {
                 Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
-                    Image(systemName: "keyboard").frame(width: 44, height: 44)
+                    Image(systemName: session.controls.typing ? "keyboard.chevron.compact.down" : "keyboard")
+                        .frame(width: 44, height: 44)
                         .background(session.controls.typing ? Color.blue.opacity(0.16) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 9))
-                }.accessibilityLabel("Keyboard")
+                }
+                .accessibilityLabel(session.controls.typing ? Text("Hide keyboard") : Text("Keyboard"))
+                .accessibilityIdentifier("assistant.keyboard")
             }
             ForEach([DeviceAction.files, .terminal]) { action in
                 Button { destination = action } label: {
@@ -271,6 +281,7 @@ struct RemoteScreen: View {
                 Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
             }
             .accessibilityLabel("Hide keyboard")
+            .accessibilityIdentifier("remote.hideKeyboard")
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
         .background(Color(red: 0.07, green: 0.12, blue: 0.19))
@@ -283,6 +294,26 @@ struct RemoteScreen: View {
     }
 }
 
+private extension RemoteAccess {
+    var symbol: String? {
+        switch self {
+        case .control: return nil
+        case .viewOnly: return "eye.fill"
+        case .restricted: return "lock.fill"
+        case .pending: return "hourglass"
+        }
+    }
+
+    var label: LocalizedStringKey {
+        switch self {
+        case .control: return "Remote control"
+        case .viewOnly: return "View only"
+        case .restricted: return "View only · host"
+        case .pending: return "Checking access…"
+        }
+    }
+}
+
 private struct AccessLabel: View {
     let access: RemoteAccess
 
@@ -291,11 +322,11 @@ private struct AccessLabel: View {
         case .control:
             EmptyView()
         case .viewOnly:
-            Label("View only", systemImage: "eye.fill").foregroundStyle(.cyan)
+            Label(access.label, systemImage: "eye.fill").foregroundStyle(.cyan)
         case .restricted:
-            Label("View only · host", systemImage: "lock.fill").foregroundStyle(.orange)
+            Label(access.label, systemImage: "lock.fill").foregroundStyle(.orange)
         case .pending:
-            Label("Checking access…", systemImage: "hourglass").foregroundStyle(.secondary)
+            Label(access.label, systemImage: "hourglass").foregroundStyle(.secondary)
         }
     }
 }

@@ -41,6 +41,20 @@ final class PeerDeskUITests: XCTestCase {
     }
 
     @MainActor
+    private func cancelDialog(_ app: XCUIApplication, title: String) {
+        let heading = app.staticTexts[title]
+        XCTAssertTrue(heading.waitForExistence(timeout: 4))
+        let cancel = app.buttons["Cancel"].firstMatch
+        if UIDevice.current.userInterfaceIdiom == .pad && !cancel.exists {
+            // A regular-width iPad dismisses the popover by tapping outside.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.15)).tap()
+        } else {
+            tap(cancel)
+        }
+        XCTAssertTrue(heading.waitForNonExistence(timeout: 4))
+    }
+
+    @MainActor
     private func tab(_ label: String, in app: XCUIApplication) {
         // Regular-width iPadOS can put the tabs in a navigation toolbar.
         let item = app.tabBars.buttons[label].firstMatch
@@ -148,6 +162,33 @@ final class PeerDeskUITests: XCTestCase {
     }
 
     @MainActor
+    func testHiddenInputIsProtectedOnDisconnectAndToolSwitch() async throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = try launch()
+        choose("Terminal", in: app)
+        tap(app.buttons["Hide input"])
+        let field = app.secureTextFields["terminal.input"]
+        tap(field)
+        field.typeText("synthetic")
+        tap(app.buttons["Disconnect"])
+        let confirmation = app.alerts["Discard unsent input and disconnect?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 4))
+        XCTAssertFalse(confirmation.staticTexts["synthetic"].exists)
+        tap(confirmation.buttons["Cancel"])
+        tap(app.buttons["Switch tools"])
+        tap(app.buttons["Files"])
+        XCTAssertTrue(app.buttons["Discard and open Files"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.staticTexts["synthetic"].exists)
+        cancelDialog(app, title: "End this session and discard unsent input?")
+        XCTAssertTrue(field.exists)
+        tap(app.buttons["Show input"])
+        XCTAssertEqual(app.textFields["terminal.input"].value as? String, "synthetic")
+        tap(app.buttons["Files"])
+        tap(app.buttons["Discard and open Files"])
+        XCTAssertTrue(app.buttons["files.place"].firstMatch.waitForExistence(timeout: 4))
+    }
+
+    @MainActor
     func testMenuFileBrowserAndDownloadConfirmation() async throws {
         let app = try launch()
         choose("Files", in: app)
@@ -165,6 +206,36 @@ final class PeerDeskUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Upload"].waitForExistence(timeout: 4))
         tap(app.buttons["Disconnect"])
         XCTAssertTrue(app.buttons["connect"].waitForExistence(timeout: 4))
+    }
+
+    @MainActor
+    func testSeparateHistoryAndPasswordConfirmations() async throws {
+        let app = try launch()
+        tab("Settings", in: app)
+        tap(app.buttons["This device"])
+        let forget = app.buttons["settings.forgetPasswords"]
+        let recent = app.buttons["settings.clearRecent"]
+        tap(forget)
+        cancelDialog(app, title: "Forget all passwords saved on this device while signed out?")
+        XCTAssertGreaterThanOrEqual(forget.frame.height, 44)
+        tap(recent)
+        cancelDialog(app, title: "Clear all recent connections on this device?")
+        XCTAssertGreaterThanOrEqual(recent.frame.height, 44)
+        XCTAssertTrue(recent.isEnabled)
+        tap(recent)
+        tap(app.buttons["Clear history"])
+        let disabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: recent)
+        await fulfillment(of: [disabled], timeout: 4)
+        choose("Remote control", in: app)
+        XCTAssertTrue(app.staticTexts["Connecting…"].waitForExistence(timeout: 5))
+        tap(app.buttons["Cancel"])
+        tab("Settings", in: app)
+        tap(app.buttons["This device"])
+        tap(forget)
+        tap(app.buttons["Forget passwords"])
+        choose("Remote control", in: app)
+        XCTAssertTrue(app.secureTextFields["home.password"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["home.authenticate"].isEnabled)
     }
 
     @MainActor
@@ -231,6 +302,42 @@ final class PeerDeskUITests: XCTestCase {
     }
 
     @MainActor
+    func testRemoteKeyboardAndDisconnectCancellation() async throws {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = try launch(connected: true)
+        tap(app.buttons["connect"])
+        tap(app.buttons["home.authenticate"])
+        let keyboard = app.buttons["assistant.keyboard"]
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 4))
+        XCTAssertTrue(keyboard.isHittable)
+        tap(keyboard)
+        XCTAssertTrue(app.buttons["remote.hideKeyboard"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["remote.hideKeyboard"].isHittable)
+        XCTAssertTrue(app.buttons["assistant.disconnect"].isHittable)
+        XCTAssertEqual(keyboard.label, "Hide keyboard")
+        tap(app.buttons["assistant.disconnect"])
+        let confirmation = app.alerts["Disconnect from remote desktop?"]
+        let message = confirmation.staticTexts["To view 000 000 001 again, you’ll need to reconnect."]
+        XCTAssertTrue(message.waitForExistence(timeout: 4))
+        capture(app, "Disconnect with keyboard")
+        try await rotate(.landscapeLeft, in: app)
+        XCTAssertTrue(confirmation.buttons["Cancel"].isHittable)
+        tap(confirmation.buttons["Cancel"])
+        try await rotate(.portrait, in: app)
+        tap(app.buttons["remote.hideKeyboard"])
+        XCTAssertTrue(app.buttons["remote.hideKeyboard"].waitForNonExistence(timeout: 4))
+        XCTAssertEqual(keyboard.label, "Keyboard")
+        tap(app.buttons["assistant.hide"])
+        tap(app.buttons["assistant.show"])
+        XCTAssertFalse(confirmation.exists)
+        tap(app.buttons["assistant.disconnect"])
+        XCTAssertTrue(message.waitForExistence(timeout: 4))
+        tap(confirmation.buttons["Disconnect"])
+        XCTAssertTrue(app.buttons["connect"].waitForExistence(timeout: 4))
+    }
+
+    @MainActor
     func testAssistantAcrossRotations() async throws {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -250,6 +357,9 @@ final class PeerDeskUITests: XCTestCase {
         XCTAssertTrue(reveal.waitForExistence(timeout: 4))
         XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
         XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
+        XCTAssertEqual(reveal.value as? String, "Remote control")
+        XCTAssertTrue(reveal.isHittable)
+        capture(app, "Assistant side handle")
         tap(reveal)
         XCTAssertTrue(collapse.waitForExistence(timeout: 4))
     }
@@ -275,6 +385,11 @@ final class PeerDeskUITests: XCTestCase {
             capture(app, "Terminal draft - \(orientation.rawValue)")
         }
         tap(app.buttons["Disconnect"])
+        let confirmation = app.alerts["Discard unsent input and disconnect?"]
+        tap(confirmation.buttons["Cancel"])
+        XCTAssertEqual(command.value as? String, "echo mobile")
+        tap(app.buttons["Disconnect"])
+        tap(confirmation.buttons["Discard and disconnect"])
         XCTAssertTrue(app.buttons["connect"].waitForExistence(timeout: 4))
         choose("Files", in: app)
         tap(app.buttons["files.place"].firstMatch)

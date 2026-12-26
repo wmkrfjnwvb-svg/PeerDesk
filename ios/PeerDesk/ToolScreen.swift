@@ -9,6 +9,8 @@ struct ToolScreen: View {
     @State private var destination: DeviceAction?
     @State private var textScale: CGFloat = 1
     @State private var confirm = false
+    @State private var hasDraft = false
+    @State private var discard = false
 
     @State private var switching = false
     @State private var history = false
@@ -34,16 +36,24 @@ struct ToolScreen: View {
                     if !tool.message.isEmpty { Text(verbatim: tool.message).font(.footnote) }
                 }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if tool.action == .terminal {
-                TerminalScreen(tool: tool, textScale: textScale)
+                TerminalScreen(tool: tool, textScale: textScale, hasDraft: $hasDraft)
             } else {
                 FileBrowser(tool: tool, importing: $importing, history: $history)
             }
         }
         .background(Color.peerSurface)
-        .confirmationDialog("Switch tools and end this session?", isPresented: Binding(
+        .alert("Discard unsent input and disconnect?", isPresented: $discard) {
+            Button("Discard and disconnect", role: .destructive, action: done)
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(hasDraft ? Text("End this session and discard unsent input?") :
+                            Text("Switch tools and end this session?"), isPresented: Binding(
             get: { destination != nil }, set: { if !$0 { destination = nil } }
         ), titleVisibility: .visible, presenting: destination) { action in
-            Button(action.title) { switchTool(action) }
+            Button(role: hasDraft ? .destructive : nil) { switchTool(action) } label: {
+                if hasDraft { Text("Discard and open \(Text(action.title))") }
+                else { Text(action.title) }
+            }
             Button("Cancel", role: .cancel) {}
         }
     }
@@ -109,6 +119,7 @@ struct ToolScreen: View {
             }
             Button {
                 if tool.transfer != nil { confirm = true }
+                else if tool.ready && hasDraft { discard = true }
                 else { done() }
             } label: {
                 Image(systemName: "power").foregroundStyle(.red).frame(width: 44, height: 44)
@@ -438,6 +449,8 @@ private struct ExportFile: UIViewControllerRepresentable {
 private struct TerminalScreen: View {
     @ObservedObject var tool: ToolSession
     let textScale: CGFloat
+    // Only expose whether there is unsent input. Private text stays in this view.
+    @Binding var hasDraft: Bool
     @State private var draft = ""
     @State private var hidden = false
     @FocusState private var typing: Bool
@@ -470,6 +483,7 @@ private struct TerminalScreen: View {
                     else { TextField("Command or input", text: $draft) }
                 }
                 .accessibilityIdentifier("terminal.input")
+                .onChange(of: draft.isEmpty) { _, empty in hasDraft = !empty }
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .font(.body.monospaced()).focused($typing).submitLabel(.send)
                 .padding(.horizontal, 10).frame(minHeight: 44)

@@ -44,6 +44,23 @@ enum RemoteAccess {
     case pending, control, viewOnly, restricted
 }
 
+struct DisconnectPrompt {
+    private let inputID: UUID
+    let device: String?
+
+    init(controls: SessionControls, name: String) {
+        inputID = controls.inputID
+        let line = name.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let short = line.count > 32 ? line.prefix(20) + "…" + line.suffix(11) : Substring(line)
+        device = short.isEmpty ? nil : String(short)
+    }
+
+    // 同一次轮询可能完成重连，旧弹窗不能断开新连接。键盘和布局变化不影响确认。
+    func isCurrent(in controls: SessionControls) -> Bool {
+        controls.authenticated && controls.inputID == inputID
+    }
+}
+
 struct SessionControls {
     private(set) var authenticated = false
     private var restricted: Bool?

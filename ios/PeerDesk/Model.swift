@@ -68,7 +68,7 @@ struct DesktopGeometry {
 
     mutating func resize(canvas: CGSize, video: CGSize) {
         guard self.canvas != canvas || self.video != video else { return }
-        let sameCanvas = self.canvas == canvas
+        let previous = self.canvas
         let oldAspect = self.video.width / max(1, self.video.height)
         self.canvas = canvas
         self.video = video
@@ -77,9 +77,19 @@ struct DesktopGeometry {
             return
         }
         let aspect = video.width / video.height
-        if sameCanvas && !rect.isEmpty && abs(oldAspect - aspect) < 0.001 { return }
-        magnification = 1
-        rect = CGRect(origin: .zero, size: fitSize)
+        if !rect.isEmpty && abs(oldAspect - aspect) < 0.001 {
+            guard previous != canvas else { return }
+            // 键盘和快捷栏会改变可用高度。尽量让原先屏幕中央的远端位置留在中央。
+            let x = (previous.width / 2 - rect.minX) / rect.width
+            let y = (previous.height / 2 - rect.minY) / rect.height
+            let width = fitSize.width * magnification
+            let height = fitSize.height * magnification
+            rect = CGRect(x: canvas.width / 2 - x * width, y: canvas.height / 2 - y * height,
+                          width: width, height: height)
+        } else {
+            magnification = 1
+            rect = CGRect(origin: .zero, size: fitSize)
+        }
         constrain()
     }
 

@@ -3,6 +3,38 @@ import XCTest
 @testable import PeerDesk
 
 final class ViewOnlyTests: XCTestCase {
+    func testDisconnectPromptIsBoundToTheCurrentConnection() {
+        var controls = SessionControls()
+        controls.receive(.peer("Studio", nil))
+        controls.receive(.viewOnly(false))
+        let prompt = DisconnectPrompt(controls: controls, name: "  Studio\n  Mac\u{2028}工作站  ")
+        XCTAssertEqual(prompt.device, "Studio Mac 工作站")
+        controls.setTyping(true)
+        XCTAssertTrue(prompt.isCurrent(in: controls))
+        controls.setTyping(false)
+        XCTAssertTrue(prompt.isCurrent(in: controls))
+        controls.receive(.reconnecting(1))
+        XCTAssertFalse(prompt.isCurrent(in: controls))
+        controls.receive(.peer("Studio", nil))
+        controls.receive(.viewOnly(false))
+        XCTAssertFalse(prompt.isCurrent(in: controls))
+        controls.receive(.viewOnly(true))
+        let restricted = DisconnectPrompt(controls: controls, name: "  \n\t ")
+        XCTAssertNil(restricted.device)
+        XCTAssertTrue(restricted.isCurrent(in: controls))
+        controls.receive(.ended(true, nil))
+        XCTAssertFalse(restricted.isCurrent(in: controls))
+    }
+
+    func testDisconnectNamePreservesTheDistinguishingSuffix() throws {
+        let raw = "Lab-" + String(repeating: "🖥️", count: 80) + "-42"
+        let name = try XCTUnwrap(DisconnectPrompt(controls: SessionControls(), name: raw).device)
+        XCTAssertLessThanOrEqual(name.count, 32)
+        XCTAssertTrue(name.hasPrefix("Lab-"))
+        XCTAssertTrue(name.hasSuffix("-42"))
+        XCTAssertTrue(name.contains("…"))
+    }
+
     private func policy(_ value: String) throws -> SessionEvent {
         let json = #"{"type":"view_only","restricted":\#(value)}"#
         return try JSONDecoder().decode(SessionEvent.self, from: Data(json.utf8))

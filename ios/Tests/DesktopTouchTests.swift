@@ -7,6 +7,27 @@ final class DesktopTouchTests: XCTestCase {
     private let top = CGPoint(x: 100, y: 30)
     private let center = CGPoint(x: 195, y: 400)
 
+    func testOpeningAndClosingKeyboardKeepsZoomAndRemoteFocus() {
+        var view = DesktopGeometry()
+        view.resize(canvas: canvas, video: video)
+        view.zoom(3, around: CGPoint(x: 130, y: 400))
+        view.pan(-40, 0)
+        let before = view.rect
+        let focus = (center.x - before.minX) / before.width
+        for height: CGFloat in [748, 432, 188, 432, 748, 800] {
+            let area = CGSize(width: canvas.width, height: height)
+            view.resize(canvas: area, video: video)
+            let fit = min(area.width / video.width, area.height / video.height)
+            XCTAssertEqual(view.rect.width, video.width * fit * 3, accuracy: 0.001)
+            XCTAssertEqual((center.x - view.rect.minX) / view.rect.width, focus, accuracy: 0.001)
+            XCTAssertEqual(view.rect.midY, height / 2, accuracy: 0.001)
+            XCTAssertTrue(view.accepts(CGPoint(x: center.x, y: height / 2)))
+        }
+        XCTAssertEqual(view.rect.minX, before.minX, accuracy: 0.001)
+        view.resize(canvas: canvas, video: CGSize(width: 1080, height: 1920))
+        XCTAssertEqual(view.rect.width, canvas.width, accuracy: 0.001)
+    }
+
     func testAssistantAvoidsPortraitPictureAndKeepsTheHandleReachable() {
         let toolbar = CGSize(width: 370, height: 50)
         let point = AssistantPlacement.center(canvas: canvas, video: video, toolbar: toolbar,

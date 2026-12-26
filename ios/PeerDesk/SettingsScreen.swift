@@ -157,27 +157,43 @@ struct SettingsScreen: View {
                 caption("Privacy", "lock.shield")
                 Text("Remembered passwords stay in this device’s Keychain and are not synced with your account.")
                     .font(.footnote).foregroundStyle(Color.peerMuted)
-                Button("Forget saved passwords", role: .destructive) {
+                Button(role: .destructive) {
                     confirmPasswords = true
-                }.frame(minHeight: 44)
-                    .confirmationDialog("Forget passwords on this device?", isPresented: $confirmPasswords) {
-                        Button("Forget saved passwords", role: .destructive) { session.forgetPasswords() }
-                    }
+                } label: {
+                    Text("Forget saved passwords").frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("settings.forgetPasswords")
+                .confirmationDialog(account.profile == nil ?
+                    Text("Forget all passwords saved on this device while signed out?") :
+                    Text("Forget this account’s saved passwords on this device?"),
+                    isPresented: $confirmPasswords, titleVisibility: .visible) {
+                    Button("Forget passwords", role: .destructive) { session.forgetPasswords() }
+                    Button("Cancel", role: .cancel) {}
+                }
                 if !session.passwordNotice.isEmpty {
                     Text(session.passwordNotice).font(.footnote).foregroundStyle(Color.peerWarning)
                 }
                 Divider()
                 HStack {
-                    Button("Clear recent devices", role: .destructive) { confirmRecent = true }
-                        .disabled(session.history.devices.isEmpty)
-                        .confirmationDialog("Clear recent devices?", isPresented: $confirmRecent) {
-                            Button("Clear recent devices", role: .destructive) {
-                                for item in session.history.devices { session.remove(item) }
-                            }
+                    Button(role: .destructive) { confirmRecent = true } label: {
+                        Text("Clear recent devices").frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("settings.clearRecent")
+                    .disabled(session.history.devices.isEmpty)
+                    .confirmationDialog("Clear all recent connections on this device?",
+                                        isPresented: $confirmRecent, titleVisibility: .visible) {
+                        Button("Clear history", role: .destructive) {
+                            for item in session.history.devices { session.remove(item) }
                         }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Saved devices and passwords will be kept.")
+                    }
                     Spacer()
                     Text(verbatim: "\(session.history.devices.count)").foregroundStyle(Color.peerMuted)
-                }.frame(minHeight: 44)
+                }
             }.card()
         }
     }
