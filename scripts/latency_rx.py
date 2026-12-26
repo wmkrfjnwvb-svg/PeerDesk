@@ -24,7 +24,7 @@ def records(fields, key, width):
         yield tuple(map(int, parts))
 
 
-def window(line):
+def window(line, *, include_host=False):
     tag = TAG.search(line)
     if not tag or 'response_ids=' not in line:
         return
@@ -39,15 +39,18 @@ def window(line):
             raise ValueError('duplicate receiver timing')
         rx[seq, frame] = values
     for (seq, stamp, shown), stage in zip(ids, records(fields, stages, 8), strict=True):
-        frame, total, before, _, _, _, elapsed, present = stage
+        frame, total, before, change, wait, encode, elapsed, present = stage
         if frame != shown:
             raise ValueError('different shown frame in response stages')
         values = rx.pop((seq, shown), None)
         # Work between assembly and enqueue and timestamp granularity can leave
         # a residual. Do not redistribute it or count receiver times twice.
         extra = ['', '', '', '', ''] if values is None else [*values, elapsed - sum(values)]
-        yield [*tag.groups(), seq, stamp, shown, total, before, elapsed, present,
+        row = [*tag.groups(), seq, stamp, shown, total, before, elapsed, present,
                *extra, int(fields.get('stages_omitted', '0'))]
+        if include_host:
+            row.extend((change, wait, encode))
+        yield row
     if rx:
         raise ValueError('receiver timing without corresponding input and shown frame')
 

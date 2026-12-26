@@ -32,3 +32,17 @@
 原始文件为 `/workspace/p8/last/worker{1..3}.log` 与 `receiver{1..3}.log`，相应程序 SHA-256 为 `9792915388737bacd581897c541af894a96cc1242173f6bf5b8c0c26dfffceb0` 和 `7e56314eef980b82fd079a5be673c45dd2cf5adfb4b3ce2e65e18d1a30f20b26`。
 
 [acc989d 的原生复查](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/51778680636)中，Mac 音频本次通过，idle_completion 再次为 16/16 交付，最后两次发送相隔 68.912 ms，末帧排队未达到测试要求。Windows 和三个 live 通过。Linux 覆盖率、ms-02560 冻结与最长等待、两种 WAN 启动模糊期仍不通过。T22 全量正在继续，接收日志只改 net 控制端，不进入桌面和多流仿真程序。
+
+## 双端采集与接收的逐笔复核
+
+在同一次 Windows 控制 Mac 的会话中，让每次输入都产生可辨认的画面变化。双方保留导出，先核会话，再看逐笔。以下两个命令只读本地文件。使用同一组归档，避免两侧样本窗口不同。
+
+```bash
+python3 -B scripts/latency_ab.py controller.tar.gz host.tar.gz > sessions.csv
+python3 -B scripts/latency_capture.py --stages controller.tar.gz host.tar.gz > operations-by-input.csv
+```
+
+- 先用 `sessions.csv` 核对协商、D3D11 实际状态、覆盖率、未响应、待处理和共帧输入。明细受每秒 24 条限制，不能用明细条数替代会话分母。对每轮 RTT 35–45 ms 的样本独立核对 P95 与画质、连续性。只有输入戳时不能据此判定像素可读。
+- `pairing` 通过会话、组别、输入序号对齐两端。`rx_pairing` 再核对带戳帧号、实际交付帧号和总耗时。同一画面可以覆盖多笔输入。只有双方 `matched` 且确认协商时才用完整分段定位。旧版缺少接收四段时标为 `stages_only`。单边、重复冲突、早于输入的画面及超出明细上限的样本保留原有缺失标记或计数。
+- `crossing_60ms` 只看控制端同一时钟的三个连续区间，严格超过 60,000 µs 才算越线。依次区分 `before_packet`（首包到达时已超时）、`receive`（首包至会话取到画面）、`present`（交给界面），另有 `within` 和总时长不一致的 `inconsistent`。这是跨过目标的阶段，无法单独说明原因。
+- `stamp_change_us`、`stamp_wait_us` 和 `stamp_encode_us` 是被控端操作戳记录的首变、派发等待及编码耗时。它们与首包前总时长重叠。戳重发时可能属于前一幅画面。接收端组帧、线程排队、服务和交回按实际显示帧核对。各分段不能重复求和或直接相减两台机器的时钟。旧版默认导出列不变。
