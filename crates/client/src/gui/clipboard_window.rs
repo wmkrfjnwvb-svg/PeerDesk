@@ -7,10 +7,7 @@ use peerdesk_net::clipsync::FileTransfer;
 
 use super::files::{duration_text, size_text, transfer_title};
 use super::i18n::Strings;
-use super::theme::{
-    self, font, icon, link_button, secondary_button, space, text, ControlSize, Palette,
-    SignalColors, Weight,
-};
+use super::theme::{self, font, icon, link_button, space, text, Palette, SignalColors, Weight};
 
 #[derive(Debug)]
 pub struct PasteWindow {
@@ -147,6 +144,8 @@ impl TransferView<'_> {
         if self.state.active() || self.state.auto_closes() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        let screen = ctx.screen_rect().size();
+        let m = theme::DialogMetrics::for_size(screen);
         let mut pressed = false;
         egui::Window::new(s.xfer_title)
             .id(egui::Id::new(("clipboard-progress", ctx.viewport_id())))
@@ -154,23 +153,35 @@ impl TransferView<'_> {
             .resizable(false)
             .collapsible(false)
             .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(p.surface)
-                    .corner_radius(14)
-                    .inner_margin(20.),
-            )
+            .frame(m.frame(ctx, &p))
             .show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() - 64.).clamp(220., 408.));
-                ui.spacing_mut().item_spacing.y = space::S10;
-                self.header(ui, &p, s);
-                self.details(ui, &p, s);
+                ui.set_width(m.content_width(screen, 408.));
+                ui.spacing_mut().item_spacing.y = m.gap * 0.5;
+                self.header(ui, &p, s, m);
+                // 文件列表单独虚拟滚动。长错误仅在详情区滚动，不挤走取消或关闭。
+                let h = (screen.y - 304.).clamp(28., 140.);
+                let list = if *expanded {
+                    h + ui.spacing().item_spacing.y
+                } else {
+                    0.
+                };
+                let divider = if screen.y <= 260. { 0. } else { space::S12 };
+                let fixed = 2. * (f32::from(m.padding) + m.button_height + m.gap)
+                    + space::S16
+                    + divider
+                    + list;
+                egui::ScrollArea::vertical()
+                    .id_salt("clipboard-details")
+                    .auto_shrink([false, true])
+                    .min_scrolled_height(space::S28)
+                    .max_height((screen.y - fixed).max(space::S28))
+                    .show(ui, |ui| self.details(ui, &p, s, m));
                 if *expanded {
-                    let h = (ctx.screen_rect().height() - 304.).clamp(30., 140.);
                     ui.spacing_mut().interact_size.y = space::S24;
                     ui.spacing_mut().item_spacing.y = space::S4;
                     egui::ScrollArea::vertical()
                         .max_height(h)
+                        .min_scrolled_height(space::S28)
                         .auto_shrink([false, true])
                         .show_rows(ui, space::S24, self.names.len(), |ui, range| {
                             for name in self.names.iter().skip(range.start).take(range.len()) {
@@ -189,7 +200,9 @@ impl TransferView<'_> {
                             }
                         });
                 }
-                ui.separator();
+                if divider > 0. {
+                    ui.separator();
+                }
                 ui.horizontal(|ui| {
                     if self.names.len() > 1 {
                         let (arrow, label) = if *expanded {
@@ -207,20 +220,27 @@ impl TransferView<'_> {
                         } else {
                             s.xfer_close
                         };
-                        pressed =
-                            secondary_button(ui, &p, action, ControlSize::Small, true).clicked();
+                        pressed = theme::secondary_button_width(
+                            ui,
+                            &p,
+                            action,
+                            m.control_size(),
+                            true,
+                            m.button_width,
+                        )
+                        .clicked();
                     });
                 });
             });
         pressed
     }
 
-    fn header(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
+    fn header(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings, m: theme::DialogMetrics) {
         let (color, mark, summary) = self.state.appearance(p, s);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S12;
             let (tile, _) =
-                ui.allocate_exact_size(egui::Vec2::splat(space::S36), egui::Sense::hover());
+                ui.allocate_exact_size(egui::Vec2::splat(m.button_height), egui::Sense::hover());
             ui.painter().rect_filled(tile, 10., color.soft);
             ui.painter().text(
                 tile.center(),
@@ -229,14 +249,13 @@ impl TransferView<'_> {
                 theme::font_id(font::ICON_LARGE, Weight::Regular),
                 color.text,
             );
-            ui.label(text(summary, font::SUBTITLE, Weight::Semibold).color(p.ink));
+            ui.label(text(summary, m.title, Weight::Semibold).color(p.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (done, total) = self.bytes;
                 if self.state == Phase::Running && total > 0 {
                     let percent = (u128::from(done) * 100 / u128::from(total)).min(100);
                     ui.label(
-                        text(format!("{percent}%"), font::HEADING, Weight::Semibold)
-                            .color(color.text),
+                        text(format!("{percent}%"), m.title, Weight::Semibold).color(color.text),
                     );
                 } else if self.state.active() {
                     ui.add(egui::Spinner::new().size(font::ICON).color(color.solid));
@@ -245,9 +264,9 @@ impl TransferView<'_> {
         });
     }
 
-    fn details(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
+    fn details(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings, m: theme::DialogMetrics) {
         let title = transfer_title(self.names, s);
-        ui.add(egui::Label::new(text(&title, font::BODY, Weight::Medium)).truncate())
+        ui.add(egui::Label::new(text(&title, m.body, Weight::Medium)).truncate())
             .on_hover_text(format!("{} · {title}", self.peer));
         if let Phase::Failed(message) = self.state {
             let _ = ui.add(
@@ -271,20 +290,19 @@ impl TransferView<'_> {
                     .corner_radius(4),
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S12;
-            let _ = theme::muted(
-                ui,
-                p,
-                &format!("{} / {}", size_text(done), size_text(total)),
-            );
-            if self.state.active() && done < total {
-                let rate = speed(done, total, self.age, s);
-                if !rate.is_empty() {
-                    let _ = theme::muted(ui, p, &rate);
-                }
+        let mut summary = format!("{} / {}", size_text(done), size_text(total));
+        if self.state.active() && done < total {
+            let rate = speed(done, total, self.age, s);
+            if !rate.is_empty() {
+                summary.push_str(if ui.available_width() < 320. {
+                    "\n"
+                } else {
+                    "    "
+                });
+                summary.push_str(&rate);
             }
-        });
+        }
+        ui.add(egui::Label::new(text(summary, font::SMALL, Weight::Regular).color(p.muted)).wrap());
     }
 }
 #[cfg(test)]
@@ -347,6 +365,61 @@ mod tests {
                         let mut expanded = true;
                         assert!(!view.show(ctx, strings, &mut expanded));
                     });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_expanded_transfers_keep_cancel_and_close_visible() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 240.));
+        let error = "Transfer failed. ".repeat(80);
+        let names = vec!["Presentation.pdf".to_owned(); 15];
+        for s in [&ZH, &crate::gui::i18n::EN] {
+            for (state, action) in [
+                (Phase::Failed(&error), s.xfer_close),
+                (Phase::Running, s.xfer_cancel),
+            ] {
+                let ctx = Context::default();
+                let _ = theme::install(&ctx);
+                let view = TransferView {
+                    names: &names,
+                    peer: "Studio",
+                    bytes: (100, 400),
+                    age: Duration::from_secs(2),
+                    state,
+                };
+                let mut expanded = true;
+                let mut draw = || {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            assert!(!view.show(ctx, s, &mut expanded));
+                        },
+                    )
+                };
+                draw();
+                draw();
+                let output = draw();
+                for label in [
+                    action,
+                    s.xfer_collapse,
+                    state.appearance(&Palette::LIGHT, s).2,
+                ] {
+                    let visible = output.shapes.iter().any(|sh| {
+                        let egui::Shape::Text(t) = &sh.shape else {
+                            return false;
+                        };
+                        t.galley.text().ends_with(label)
+                            && sh
+                                .clip_rect
+                                .intersect(screen)
+                                .contains_rect(t.visual_bounding_rect())
+                    });
+                    assert!(visible, "missing {label}");
                 }
             }
         }

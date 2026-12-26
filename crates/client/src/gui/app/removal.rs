@@ -1,8 +1,7 @@
 //! 从设备簿删除与清空最近连接有不同的后果。只在明确确认后修改设备簿和凭据。
 use super::{
-    book_error, danger_button, egui, font, icon, muted, os_icon, pad, radius, secondary_button,
-    space, text, Align, App, Book, ControlSize, Id, Instant, Layout, Palette, Status, Strings,
-    Weight,
+    book_error, egui, font, icon, muted, os_icon, pad, radius, space, text, theme, Align, App,
+    Book, Id, Instant, Layout, Palette, Status, Strings, Weight,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -137,18 +136,32 @@ fn dialog(
     content: &Details,
     fresh: bool,
 ) -> Option<bool> {
+    let m = theme::DialogMetrics::for_size(ctx.screen_rect().size());
     let modal = egui::Modal::new(egui::Id::new("device-book-removal"))
-        .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(space::S24, space::S24)))
+        .frame(m.frame(ctx, p))
         .show(ctx, |ui| {
             super::book_dialog::heading(ui, p.problem, icon::TRASH, content.title);
             identity(ui, p, content);
-            ui.add_space(space::S8);
-            ui.add(egui::Label::new(text(content.hint, font::BODY, Weight::Regular)).wrap());
-            ui.add_space(space::S16);
+            ui.add_space(m.gap * 0.5);
+            ui.add(egui::Label::new(text(content.hint, m.body, Weight::Regular)).wrap());
+            ui.add_space(m.gap);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = space::S10;
-                let confirm = danger_button(ui, p, content.title, ControlSize::Medium);
-                let cancel = secondary_button(ui, p, s.cancel, ControlSize::Medium, true);
+                ui.spacing_mut().item_spacing.x = m.gap;
+                let confirm = theme::danger_button_width(
+                    ui,
+                    p,
+                    content.title,
+                    m.control_size(),
+                    m.button_width,
+                );
+                let cancel = theme::secondary_button_width(
+                    ui,
+                    p,
+                    s.cancel,
+                    m.control_size(),
+                    true,
+                    m.button_width,
+                );
                 if fresh {
                     cancel.request_focus();
                 }
@@ -171,7 +184,6 @@ mod tests {
     use super::*;
     use crate::gui::app::MAIN_WINDOW;
     use crate::gui::i18n::{EN, ZH};
-    use crate::gui::theme;
     use egui::{Event, Key, Modifiers, PointerButton};
 
     fn key(key: Key) -> Vec<Event> {
@@ -194,16 +206,17 @@ mod tests {
         vec![Event::PointerMoved(at), button(true), button(false)]
     }
 
-    fn interact(s: &Strings, action: impl Fn(&egui::FullOutput) -> Vec<Event>) -> Option<bool> {
+    fn interact(
+        s: &Strings,
+        size: [f32; 2],
+        action: impl Fn(&egui::FullOutput) -> Vec<Event>,
+    ) -> Option<bool> {
         let ctx = egui::Context::default();
         let _ = theme::install(&ctx);
         let mut answer = None;
         let mut draw = |events, fresh| {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    MAIN_WINDOW.into(),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
                 events,
                 ..Default::default()
             };
@@ -227,36 +240,44 @@ mod tests {
 
     #[test]
     fn closing_the_prompt_or_pressing_enter_does_not_remove_a_device() {
-        assert_eq!(interact(&ZH, |_| vec![]), None);
+        assert_eq!(interact(&ZH, MAIN_WINDOW, |_| vec![]), None);
         for events in [
             key(Key::Escape),
             key(Key::Enter),
             click(egui::pos2(15., 15.)),
         ] {
-            assert_eq!(interact(&ZH, |_| events.clone()), Some(false));
+            assert_eq!(interact(&ZH, MAIN_WINDOW, |_| events.clone()), Some(false));
         }
     }
 
     #[test]
     fn only_the_destructive_button_confirms_even_for_very_long_names() {
         for s in [&ZH, &EN] {
-            for (label, expected) in [(s.cancel, false), (s.forget_device, true)] {
-                let result = interact(s, |output| {
-                    let center = output
-                        .shapes
-                        .iter()
-                        .rev()
-                        .find_map(|shape| {
-                            let egui::Shape::Text(t) = &shape.shape else {
-                                return None;
-                            };
-                            (t.galley.text() == label).then(|| t.visual_bounding_rect().center())
-                        })
-                        .expect("visible button");
-                    assert!(center.x < MAIN_WINDOW[0] && center.y < MAIN_WINDOW[1]);
-                    click(center)
-                });
-                assert_eq!(result, Some(expected));
+            for size in [MAIN_WINDOW, [360., 300.]] {
+                for (label, expected) in [(s.cancel, false), (s.forget_device, true)] {
+                    let result = interact(s, size, |output| {
+                        let center = output
+                            .shapes
+                            .iter()
+                            .rev()
+                            .find_map(|shape| {
+                                let egui::Shape::Text(t) = &shape.shape else {
+                                    return None;
+                                };
+                                (t.galley.text() == label).then(|| {
+                                    assert!(egui::Rect::from_min_size(
+                                        egui::Pos2::ZERO,
+                                        size.into()
+                                    )
+                                    .contains_rect(t.visual_bounding_rect()));
+                                    t.visual_bounding_rect().center()
+                                })
+                            })
+                            .expect("visible button");
+                        click(center)
+                    });
+                    assert_eq!(result, Some(expected));
+                }
             }
         }
     }

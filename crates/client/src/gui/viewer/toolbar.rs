@@ -17,30 +17,16 @@ impl Viewer {
         p: &Palette,
         s: &Strings,
     ) -> Option<bool> {
-        let screen = ctx.screen_rect();
-        let compact = screen.width() < 430. || screen.height() < 300.;
-        let padding = if compact { 14 } else { 20 };
-        let frame = Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(size::LINE, p.line))
-            .corner_radius(radius::PANEL)
-            .shadow(ctx.style().visuals.popup_shadow)
-            .inner_margin(egui::Margin::same(padding));
+        let screen = ctx.screen_rect().size();
+        let m = theme::DialogMetrics::for_size(screen);
         let modal = egui::Modal::new(egui::Id::new(("disconnect", self.id)))
-            .frame(frame)
+            .frame(m.frame(ctx, p))
             .backdrop_color(Color32::from_black_alpha(115))
             .show(ctx, |ui| {
-                let width = (screen.width() - space::S24).min(408.) - 2. * f32::from(padding);
-                ui.set_width(width.max(180.));
+                let width = m.content_width(screen, 368.);
+                ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = space::S8;
-                ui.label(
-                    text(
-                        s.disconnect_prompt,
-                        if compact { font::HEADING } else { font::TITLE },
-                        Weight::Semibold,
-                    )
-                    .color(p.ink),
-                );
+                ui.label(text(s.disconnect_prompt, m.title, Weight::Semibold).color(p.ink));
                 let clean = self
                     .device_name()
                     .split_whitespace()
@@ -55,29 +41,36 @@ impl Viewer {
                     ui,
                     device,
                     (width - space::S24).max(space::S48),
-                    theme::font_id(font::BODY, Weight::Regular),
+                    theme::font_id(m.body, Weight::Regular),
                 );
                 ui.add(
                     egui::Label::new(
                         text(
                             s.disconnect_body.replace("{name}", &name),
-                            font::BODY,
+                            m.body,
                             Weight::Regular,
                         )
                         .color(p.muted),
                     )
                     .wrap(),
                 );
-                ui.add_space(if compact { space::S4 } else { space::S12 });
+                ui.add_space(m.gap);
                 ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), space::S36),
+                    vec2(ui.available_width(), m.button_height),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = space::S12;
-                        let size = ControlSize::Medium;
-                        let go = theme::danger_button_width(ui, p, s.disconnect, size, 80.);
-                        let cancel =
-                            theme::secondary_button_width(ui, p, s.cancel, size, true, 80.);
+                        ui.spacing_mut().item_spacing.x = m.gap;
+                        let size = m.control_size();
+                        let go =
+                            theme::danger_button_width(ui, p, s.disconnect, size, m.button_width);
+                        let cancel = theme::secondary_button_width(
+                            ui,
+                            p,
+                            s.cancel,
+                            size,
+                            true,
+                            m.button_width,
+                        );
                         if ui.memory(|m| m.focused().is_none()) {
                             cancel.request_focus();
                         }

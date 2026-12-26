@@ -358,6 +358,50 @@ fn a_short_file_menu_keeps_keyboard_navigation_and_selection() {
 }
 
 #[test]
+fn compact_file_dialogs_keep_actions_visible_for_long_paths_and_batches() {
+    for s in [&ZH, &EN] {
+        let mut page = Page::new("compact-dialog", s, false);
+        page.size = egui::vec2(320., 240.);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, page.size);
+        let visible = |view: &FullOutput, label: &str| {
+            assert!(
+                view.shapes.iter().rev().any(|sh| matches!(&sh.shape,
+                    egui::Shape::Text(t) if t.galley.text() == label &&
+                    sh.clip_rect.intersect(screen).contains_rect(t.visual_bounding_rect())
+                )),
+                "missing {label}"
+            );
+        };
+        page.window.props = Some(vec![("Path".into(), "/folder/".repeat(100))]);
+        visible(&page.render(), s.xfer_close);
+        page.click(s.xfer_close, PointerButton::Primary);
+        assert!(page.window.props.is_none());
+
+        let items = (1..=8)
+            .map(|i| Picked {
+                dir: String::new(),
+                name: format!("file-{i}.pdf"),
+                is_dir: false,
+            })
+            .collect();
+        page.window.delete = Some(DeletePrompt::new(Side::Local, items, PeerOs::Windows));
+        let view = page.render();
+        visible(&view, s.fm_delete_perm_btn);
+        visible(&view, s.cancel);
+        visible(
+            &view,
+            &page.window.delete.as_ref().unwrap().confirm_label(s),
+        );
+        page.click(s.fm_delete_perm_btn, PointerButton::Primary);
+        let view = page.render();
+        visible(&view, s.fm_delete_forever);
+        visible(&view, s.cancel);
+        page.click(s.cancel, PointerButton::Primary);
+        assert!(page.window.delete.is_none());
+    }
+}
+
+#[test]
 fn permanent_delete_can_be_cancelled_without_changing_the_selection() {
     for s in [&ZH, &EN] {
         let mut page = Page::new("permanent-cancel", s, false);

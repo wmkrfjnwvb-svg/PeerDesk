@@ -995,6 +995,83 @@ impl ControlSize {
     }
 }
 
+/// 对话框按当前可用逻辑尺寸分档。只收紧排版，保留可点击的最小高度和焦点环。
+#[derive(Clone, Copy)]
+pub(super) struct DialogMetrics {
+    pub title: f32,
+    pub body: f32,
+    pub gap: f32,
+    pub padding: u8,
+    pub radius: u8,
+    pub button_width: f32,
+    pub button_height: f32,
+    control: ControlSize,
+}
+
+impl DialogMetrics {
+    pub(super) fn for_size(screen: Vec2) -> Self {
+        let compact = screen.x <= 440. || screen.y <= 320.;
+        let control = if compact {
+            ControlSize::Small
+        } else {
+            ControlSize::Medium
+        };
+        Self {
+            title: if compact { 15. } else { font::HEADING },
+            body: control.font(),
+            gap: if compact { space::S8 } else { space::S12 },
+            padding: if compact { 16 } else { 20 },
+            radius: if compact { 10 } else { 14 },
+            button_width: if compact { 68. } else { 80. },
+            button_height: control.height(),
+            control,
+        }
+    }
+
+    pub(super) fn control_size(self) -> ControlSize {
+        self.control
+    }
+
+    /// 内容宽度不含内边距和描边。窗口缩窄后保留两侧可点击的遮罩。
+    pub(super) fn content_width(self, screen: Vec2, max_inner: f32) -> f32 {
+        let edge = if self.control == ControlSize::Small {
+            space::S20
+        } else {
+            space::S24
+        };
+        let inset = edge + f32::from(self.padding) + size::LINE;
+        (screen.x - 2. * inset).max(0.).min(max_inner)
+    }
+
+    /// 取消固定在主操作左边，长标签按字宽扩展，键盘操作和鼠标走同一条路径。
+    pub(super) fn actions(self, ui: &mut Ui, p: &Palette, action: &str, cancel: &str) -> bool {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), self.button_height),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = self.gap;
+                let go = primary_button_width(ui, p, action, self.control, true, self.button_width);
+                if secondary_button_width(ui, p, cancel, self.control, true, self.button_width)
+                    .clicked()
+                {
+                    ui.close();
+                }
+                go.clicked()
+            },
+        )
+        .inner
+    }
+
+    pub(super) fn frame(self, ctx: &egui::Context, p: &Palette) -> Frame {
+        Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(size::LINE, p.line))
+            .corner_radius(self.radius)
+            .shadow(ctx.style().visuals.popup_shadow)
+            .inner_margin(f32::from(self.padding))
+    }
+}
+
 /// 按指定的大小放一个按钮。不能点时保持不透明（egui 默认把整个控件变淡，白字会看不清），
 /// 由调用方给出不能点时的颜色。
 fn add_button(
@@ -1013,11 +1090,18 @@ fn add_button(
     ui.visuals_mut().disabled_alpha = old_alpha;
     if response.has_focus() && response.enabled() {
         let p = Palette::of(ui.ctx());
+        // 弹框中的动作紧靠排列，焦点环向内画，避免取消看起来比旁边的主按钮大一圈。
+        let in_dialog = ui.memory(|m| m.top_modal_layer() == Some(ui.layer_id()));
+        let (rect, kind) = if in_dialog {
+            (response.rect, StrokeKind::Inside)
+        } else {
+            (response.rect.expand(1.), StrokeKind::Outside)
+        };
         ui.painter().rect_stroke(
-            response.rect.expand(1.),
+            rect,
             radius::CONTROL,
             Stroke::new(size::LINE_STRONG, p.ring),
-            StrokeKind::Outside,
+            kind,
         );
     }
     response
@@ -1034,6 +1118,15 @@ fn hover_wash(ui: &Ui, response: &Response, on: Color32) {
     };
     ui.painter()
         .rect_filled(response.rect, radius::CONTROL, wash);
+    // 实心操作的背景可能和蓝色焦点环相近，再用按钮前景色标出内沿。
+    if response.has_focus() && ui.memory(|m| m.top_modal_layer() == Some(ui.layer_id())) {
+        ui.painter().rect_stroke(
+            response.rect.shrink(size::LINE_STRONG),
+            radius::CONTROL - size::LINE_STRONG,
+            Stroke::new(size::LINE, on),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 /// 主按钮：主色底、反色字。一个区域里只放一个。
@@ -1423,27 +1516,32 @@ pub fn big_input(
     hint: &str,
     secret: bool,
 ) -> Response {
-    field(ui, p, value, hint, secret, pad(space::S14, space::S10))
+    field(ui, p, value, hint, secret, ControlSize::Large)
 }
 
-fn field(
+pub(super) fn field(
     ui: &mut Ui,
     p: &Palette,
     value: &mut String,
     hint: &str,
     secret: bool,
-    margin: Margin,
+    size: ControlSize,
 ) -> Response {
+    let (margin, hint_size, input_size) = if size == ControlSize::Large {
+        (pad(space::S14, space::S10), font::BODY, font::SUBTITLE)
+    } else {
+        (pad(space::S10, space::S6), font::SMALL, font::BODY)
+    };
     add_field(
         ui,
         p,
         egui::TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).size(font::BODY).color(p.muted))
+            .hint_text(RichText::new(hint).size(hint_size).color(p.muted))
             .password(secret)
-            .font(font_id(font::SUBTITLE, Weight::Regular))
+            .font(font_id(input_size, Weight::Regular))
             .margin(margin)
             .vertical_align(Align::Center)
-            .min_size(Vec2::new(0.0, size::CONTROL_LARGE))
+            .min_size(Vec2::new(0.0, size.height()))
             .desired_width(f32::INFINITY),
     )
 }

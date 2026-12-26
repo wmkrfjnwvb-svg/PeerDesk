@@ -487,38 +487,59 @@ impl Viewer {
                 PowerAction::Restart => s.power_restart,
                 PowerAction::Shutdown => s.power_shutdown,
             };
-            let screen = ctx.screen_rect();
+            let screen = ctx.screen_rect().size();
+            let m = super::theme::DialogMetrics::for_size(screen);
             let _ = egui::Modal::new(egui::Id::new(("power-confirm", self.id)))
-                .frame(Frame::window(&ctx.style()).inner_margin(egui::Margin::symmetric(20, 16)))
+                .frame(m.frame(ctx, p))
                 .show(ctx, |ui| {
-                    ui.set_width((screen.width() - 64.).clamp(180., 404.));
-                    ui.label(text(title, font::SUBTITLE, Weight::Semibold).color(p.ink));
+                    ui.set_width(m.content_width(screen, 404.));
+                    ui.spacing_mut().item_spacing = vec2(m.gap, space::S8);
+                    ui.label(text(title, m.title, Weight::Semibold).color(p.ink));
                     ui.spacing_mut().scroll = super::theme::menu_scroll();
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, true])
-                        .max_height((screen.height() - 146.).max(54.))
+                        .max_height((screen.y - 140.).max(54.))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(body.replace("{name}", &name)).color(p.muted),
+                                    text(body.replace("{name}", &name), m.body, Weight::Regular)
+                                        .color(p.muted),
                                 )
                                 .wrap(),
                             );
                         });
-                    ui.add_space(space::S6);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if super::theme::danger_button(ui, p, go, ControlSize::Medium).clicked() {
-                            choice = Some(true);
-                        }
-                        let back =
-                            secondary_button(ui, p, s.power_cancel, ControlSize::Medium, true);
-                        if ui.memory(|m| m.focused().is_none()) {
-                            back.request_focus();
-                        }
-                        if back.clicked() {
-                            choice = Some(false);
-                        }
-                    });
+                    ui.add_space(m.gap);
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), m.button_height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if super::theme::danger_button_width(
+                                ui,
+                                p,
+                                go,
+                                m.control_size(),
+                                m.button_width,
+                            )
+                            .clicked()
+                            {
+                                choice = Some(true);
+                            }
+                            let back = super::theme::secondary_button_width(
+                                ui,
+                                p,
+                                s.power_cancel,
+                                m.control_size(),
+                                true,
+                                m.button_width,
+                            );
+                            if ui.memory(|m| m.focused().is_none()) {
+                                back.request_focus();
+                            }
+                            if back.clicked() {
+                                choice = Some(false);
+                            }
+                        },
+                    );
                 });
             // Esc 等于取消
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1797,19 +1818,27 @@ impl Viewer {
                 status.fix(s).unwrap_or_default(),
                 status.details()
             );
-            egui::Window::new(s.busy_title)
-                .frame(Frame::window(&ctx.style()).inner_margin(egui::Margin::symmetric(18, 14)))
+            let screen = ctx.screen_rect().size();
+            let m = super::theme::DialogMetrics::for_size(screen);
+            egui::Window::new(RichText::new(s.busy_title).size(m.title).strong())
+                .frame(m.frame(ctx, &p))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(text);
-                    ui.add_space(space::S8);
-                    if ui.button(RichText::new(s.upgrade).strong()).clicked() {
+                    ui.set_width(m.content_width(screen, 404.));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .max_height((screen.y - 166.).max(48.))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(text).size(m.body));
+                            if self.show_upgrade {
+                                ui.label(RichText::new(s.upgrade_hint).size(m.body));
+                            }
+                        });
+                    ui.add_space(m.gap);
+                    if secondary_button(ui, &p, s.upgrade, m.control_size(), true).clicked() {
                         self.show_upgrade = true;
-                    }
-                    if self.show_upgrade {
-                        ui.label(s.upgrade_hint);
                     }
                 });
         }
@@ -1978,54 +2007,39 @@ impl Viewer {
         let mut answer = None;
         // Keep both decisions and the timeout outside the scrollable explanation.
         // The remote viewer can be as small as 320 × 240 logical pixels.
-        let screen = ctx.screen_rect();
-        let compact = screen.width() < RELAY_DIALOG_WIDTH + 64.;
-        let padding: i8 = if compact { 12 } else { 20 };
-        let room = screen.size() - egui::Vec2::splat(2. * (f32::from(padding) + space::S10));
-        let frame = Frame::new()
-            .fill(p.surface)
-            .stroke(egui::Stroke::new(super::theme::size::LINE, p.line))
-            .corner_radius(12)
-            .inner_margin(egui::Margin::same(padding));
+        let screen = ctx.screen_rect().size();
+        let m = super::theme::DialogMetrics::for_size(screen);
+        let width = m.content_width(screen, RELAY_DIALOG_WIDTH);
+        let compact = width < RELAY_DIALOG_WIDTH;
         let _ = egui::Modal::new(egui::Id::new(("relay-ask", self.id)))
-            .frame(frame)
+            .frame(m.frame(ctx, &p))
             .show(ctx, |ui| {
-                ui.set_width(RELAY_DIALOG_WIDTH.min(room.x.max(0.)));
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.x = m.gap;
                 ui.spacing_mut().item_spacing.y = space::S6;
-                let footer = if compact { 80. } else { 56. };
+                // 记住选择和两个决定常驻，可滚动区只用于原因、资费和细节。
+                let footer = m.button_height + 38. + if compact { 22. } else { 0. };
                 ui.spacing_mut().scroll = super::theme::menu_scroll();
                 egui::ScrollArea::vertical()
                     .id_salt(("relay-explanation", self.id))
-                    .max_height((room.y - footer).max(48.))
+                    .max_height((screen.y - 2. * f32::from(m.padding) - 32. - footer).max(48.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(text(&d.title, font::SUBTITLE, Weight::Semibold))
-                                .wrap(),
-                        );
-                        ui.add_space(space::S4);
+                        ui.add(egui::Label::new(text(&d.title, m.title, Weight::Semibold)).wrap());
+                        // 第一屏优先说明下一步的路径和额度，再提供直连失败的诊断。
+                        ui.add(egui::Label::new(text(&d.relay, m.body, Weight::Regular)).wrap());
+                        if let Some(quota) = d.quota {
+                            ui.label(text(quota, font::SMALL, Weight::Medium).color(p.accent.text));
+                        }
                         ui.add(
                             egui::Label::new(
-                                text(d.reason, font::BODY, Weight::Regular).color(p.muted),
+                                text(d.reason, m.body, Weight::Regular).color(p.muted),
                             )
                             .wrap(),
                         )
                         .on_hover_text(&d.details);
-                        ui.add(
-                            egui::Label::new(text(&d.relay, font::BODY, Weight::Regular)).wrap(),
-                        );
-                        if let Some(quota) = d.quota {
-                            ui.label(text(quota, font::SMALL, Weight::Medium).color(p.accent.text));
-                        }
-                        ui.add_space(space::S4);
-                        super::theme::checkbox(
-                            ui,
-                            &p,
-                            &mut self.relay_remember,
-                            s.relay_remember,
-                            true,
-                        );
                     });
+                super::theme::checkbox(ui, &p, &mut self.relay_remember, s.relay_remember, true);
                 ui.add_space(space::S4);
                 let countdown = text(&d.countdown, font::CAPTION, Weight::Regular).color(p.muted);
                 if compact {
@@ -2036,11 +2050,28 @@ impl Viewer {
                         ui.label(countdown);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_button(ui, &p, s.relay_use, ControlSize::Medium, true).clicked()
+                        if super::theme::primary_button_width(
+                            ui,
+                            &p,
+                            s.relay_use,
+                            m.control_size(),
+                            true,
+                            m.button_width,
+                        )
+                        .clicked()
                         {
                             answer = Some(RelayAnswer::Use);
                         }
-                        if secondary_button(ui, &p, s.cancel, ControlSize::Medium, true).clicked() {
+                        if super::theme::secondary_button_width(
+                            ui,
+                            &p,
+                            s.cancel,
+                            m.control_size(),
+                            true,
+                            m.button_width,
+                        )
+                        .clicked()
+                        {
                             answer = Some(RelayAnswer::Decline);
                         }
                     });
@@ -2744,6 +2775,86 @@ mod control_flow_tests {
     }
 
     #[test]
+    fn confirmation_scales_with_the_viewport_and_keeps_usable_actions() {
+        for s in [&ZH, &EN] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.click(icon::PHONE_DISCONNECT);
+            for (w, h, title, body, min_width, height) in [
+                (320., 240., 15., 13., 68., 32.),
+                (1180., 760., 18., 14., 80., 36.),
+                (400., 300., 15., 13., 68., 32.),
+            ] {
+                screen.size = vec2(w, h);
+                screen.position(s.disconnect_prompt);
+                let (out, _) = screen.draw(vec![]);
+                let label = |target: &str| {
+                    out.shapes
+                        .iter()
+                        .rev()
+                        .find_map(|item| {
+                            let egui::Shape::Text(t) = &item.shape else {
+                                return None;
+                            };
+                            (t.galley.text().contains(target)).then(|| {
+                                (
+                                    t.visual_bounding_rect(),
+                                    t.galley.job.sections[0].format.font_id.size,
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| panic!("missing {target}"))
+                };
+                let (heading, points) = label(s.disconnect_prompt);
+                assert_eq!(points, title, "title at {w}×{h}");
+                let (description, points) = label(&screen.viewer.device_name());
+                assert_eq!(points, body);
+                assert!(description.top() > heading.bottom());
+                let (cancel, cancel_pt) = label(s.cancel);
+                let (confirm, confirm_pt) = label(s.disconnect);
+                assert_eq!((cancel_pt, confirm_pt), (body, body));
+                // 带阴影的面板由 egui 打包为一组图形，外层同位置还有整屏遮罩。
+                let rect_for = |content| {
+                    out.shapes
+                        .iter()
+                        .flat_map(|shape| {
+                            if let egui::Shape::Vec(parts) = &shape.shape {
+                                parts.as_slice()
+                            } else {
+                                std::slice::from_ref(&shape.shape)
+                            }
+                        })
+                        .filter_map(|part| {
+                            let egui::Shape::Rect(r) = part else {
+                                return None;
+                            };
+                            (r.rect.contains_rect(content)
+                                && r.rect.width() >= min_width
+                                && r.rect.height() >= height)
+                                .then_some(r.rect)
+                        })
+                        .min_by(|a, b| a.area().total_cmp(&b.area()))
+                        .unwrap()
+                };
+                let panel = rect_for(heading.union(description).union(confirm));
+                assert!(
+                    panel.left() >= 19. && panel.right() <= w - 19.,
+                    "{w}×{h}: {panel:?}, heading {heading:?}"
+                );
+                assert!(panel.top() >= 12. && panel.bottom() <= h - 12.);
+                let back = rect_for(cancel);
+                let go = rect_for(confirm);
+                assert_eq!((back.height(), go.height()), (height, height));
+                assert!(back.right() + 7. <= go.left());
+                assert!(back.top() >= description.bottom() + 8.);
+                assert!(
+                    panel.contains_rect(go.expand(10.)),
+                    "{w}x{h} {panel:?} go {go:?} back {back:?} title {heading:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn disconnect_prompt_handles_long_and_missing_device_names() {
         for s in [&EN, &ZH] {
             for name in ["  ", "Studio\nOffice", &"Workstation".repeat(200)] {
@@ -3344,17 +3455,15 @@ mod control_flow_tests {
                 screen.viewer.demo = Some(RelayDemo::AskOwn);
                 assert!(!screen.click(s.relay_use));
                 assert!(screen.viewer.demo.is_none());
-                if width >= 420. {
-                    screen.viewer.demo = Some(RelayDemo::Ask);
-                    screen.click(s.relay_remember);
-                    assert!(screen.viewer.relay_remember);
-                    assert!(!screen.click(s.cancel));
-                    assert!(screen.viewer.demo.is_none());
-                    assert!(!screen.viewer.relay_remember);
-                    screen.viewer.demo = Some(RelayDemo::Ask);
-                    screen.click(s.relay_remember);
-                    assert!(screen.click(s.relay_use));
-                }
+                screen.viewer.demo = Some(RelayDemo::Ask);
+                screen.click(s.relay_remember);
+                assert!(screen.viewer.relay_remember);
+                assert!(!screen.click(s.cancel));
+                assert!(screen.viewer.demo.is_none());
+                assert!(!screen.viewer.relay_remember);
+                screen.viewer.demo = Some(RelayDemo::Ask);
+                screen.click(s.relay_remember);
+                assert!(screen.click(s.relay_use));
             }
         }
     }

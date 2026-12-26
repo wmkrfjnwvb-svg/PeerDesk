@@ -460,18 +460,18 @@ pub fn speed_eta_text(speed: Option<f64>, eta: Option<u64>, s: &Strings) -> Stri
 /// 窗口头部那一句：连接中、正在粘贴、粘完了、失败。
 #[must_use]
 pub fn head(job: &Job, summary: &Summary, s: &Strings) -> String {
-    let fill = |text: &str| {
-        text.replace("{n}", &job.files.to_string())
-            .replace("{name}", &job.name)
-    };
-    match &job.stage {
-        Stage::Connecting { .. } | Stage::Asking { .. } => fill(s.xfer_connecting),
-        Stage::Failed(_) => fill(s.xfer_failed_head),
+    let select = |one, many| if job.files == 1 { one } else { many };
+    let template = match &job.stage {
+        Stage::Connecting { .. } | Stage::Asking { .. } => s.xfer_connecting,
+        Stage::Failed(_) => select(s.xfer_failed_head_one, s.xfer_failed_head),
         Stage::Queued if summary.finished() && summary.failed == 0 && summary.cancelled == 0 => {
-            fill(s.xfer_pasted_head)
+            select(s.xfer_pasted_head_one, s.xfer_pasted_head)
         }
-        Stage::Queued => fill(s.xfer_paste_head),
-    }
+        Stage::Queued => select(s.xfer_paste_head_one, s.xfer_paste_head),
+    };
+    template
+        .replace("{n}", &job.files.to_string())
+        .replace("{name}", &job.name)
 }
 
 /// 关窗口时要不要问：有 `active` 个任务没传完才问。
@@ -787,6 +787,34 @@ mod tests {
         );
         assert_eq!(speed_eta_text(Some(2048.0), None, &ZH), "2.0 KB/s");
         assert_eq!(speed_eta_text(None, Some(3), &ZH), "");
+    }
+
+    #[test]
+    fn paste_titles_distinguish_one_file_in_progress_success_and_failure() {
+        let now = Instant::now();
+        let (mut q, ids) = queue_with(1);
+        let running = Summary::of(q.tasks(), now);
+        q.finish(ids[0], State::Done(1));
+        let done = Summary::of(q.tasks(), now);
+        for (n, count) in [(1, "1 file"), (3, "3 files")] {
+            let mut j = job(now);
+            j.files = n;
+            j.stage = Stage::Queued;
+            assert_eq!(
+                head(&j, &running, &EN),
+                format!("Pasting {count} to Mac mini")
+            );
+            assert_eq!(head(&j, &done, &EN), format!("Pasted {count} to Mac mini"));
+            j.stage = Stage::Failed(Why::TooOld);
+            assert_eq!(
+                head(&j, &done, &EN),
+                format!("Could not paste {count} to Mac mini")
+            );
+            assert_eq!(
+                head(&j, &done, &ZH),
+                format!("没能把 {n} 个文件粘贴到 Mac mini")
+            );
+        }
     }
 
     #[test]

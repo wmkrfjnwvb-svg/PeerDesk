@@ -202,7 +202,7 @@ fn the_dialog_says_why_and_what_the_relay_costs() {
         ServerKind::SelfHosted,
         &EN,
     );
-    assert_eq!(own.title, "Can't connect directly to “Studio”");
+    assert_eq!(own.title, "Direct link to “Studio” failed");
     assert_eq!(
         own.relay,
         "With the relay, the screen goes through your server with about 9 ms of delay."

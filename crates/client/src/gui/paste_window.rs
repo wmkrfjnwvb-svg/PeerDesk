@@ -11,7 +11,7 @@ use super::i18n::Strings;
 use super::paste::{self, CloseChoice, Job, RowState, Stage, Summary};
 use super::reasons::transfer_failed;
 use super::theme::{
-    self, danger_button, font, icon, icon_button, link_button, muted, notice, pad, primary_button,
+    self, danger_button, font, icon, icon_button, link_button, muted, notice, pad,
     secondary_button, space, text, ControlSize, Palette, Signal, Weight,
 };
 use super::transfers::{Direction, State, Task};
@@ -568,17 +568,20 @@ pub fn job_window(ctx: &egui::Context, v: &View<'_>, job: &Job, tasks: &[&Task])
                         .inner_margin(pad(space::S20, space::S16)),
                 )
                 .show(ctx, |ui| {
-                    ui.label(text(
-                        paste::head(job, &summary, s),
-                        font::SUBTITLE,
-                        Weight::Semibold,
-                    ));
+                    let m = theme::DialogMetrics::for_size(ctx.screen_rect().size());
+                    let title = paste::head(job, &summary, s);
+                    ui.add(egui::Label::new(text(&title, m.title, Weight::Semibold)).truncate())
+                        .on_hover_text(title);
                     if let (Some(dest), true) = (&job.dest, matches!(job.stage, Stage::Queued)) {
                         let line = s
                             .xfer_to
                             .replace("{name}", &job.name)
                             .replace("{dir}", dest);
-                        muted(ui, p, &line);
+                        ui.add(
+                            egui::Label::new(text(&line, m.body, Weight::Regular).color(p.muted))
+                                .truncate(),
+                        )
+                        .on_hover_text(line);
                     }
                     ui.add_space(space::S12);
                     match &job.stage {
@@ -589,21 +592,49 @@ pub fn job_window(ctx: &egui::Context, v: &View<'_>, job: &Job, tasks: &[&Task])
                             });
                         }
                         Stage::Failed(why) => {
-                            notice(ui, p, Signal::Problem, |ui, colors| {
-                                ui.label(
-                                    text(why.text(&job.name, s), font::BODY, Weight::Regular)
-                                        .color(colors.text),
-                                );
-                            });
-                            ui.add_space(space::S12);
+                            let reserve = m.button_height + m.gap + ui.spacing().item_spacing.y;
+                            egui::ScrollArea::vertical()
+                                .max_height((ui.available_height() - reserve).max(space::S36))
+                                .min_scrolled_height(space::S36)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    notice(ui, p, Signal::Problem, |ui, colors| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                text(
+                                                    why.text(&job.name, s),
+                                                    m.body,
+                                                    Weight::Regular,
+                                                )
+                                                .color(colors.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                            ui.add_space(m.gap);
                             ui.horizontal(|ui| {
-                                if primary_button(ui, p, s.xfer_retry, ControlSize::Medium, true)
-                                    .clicked()
+                                if theme::primary_button_width(
+                                    ui,
+                                    p,
+                                    s.xfer_retry,
+                                    m.control_size(),
+                                    true,
+                                    m.button_width,
+                                )
+                                .clicked()
                                 {
                                     acts.push(Action::RetryJob(job.id));
                                 }
-                                if secondary_button(ui, p, s.xfer_close, ControlSize::Medium, true)
-                                    .clicked()
+                                if theme::secondary_button_width(
+                                    ui,
+                                    p,
+                                    s.xfer_close,
+                                    m.control_size(),
+                                    true,
+                                    m.button_width,
+                                )
+                                .clicked()
                                 {
                                     acts.push(Action::CloseJob(job.id));
                                 }
@@ -613,8 +644,15 @@ pub fn job_window(ctx: &egui::Context, v: &View<'_>, job: &Job, tasks: &[&Task])
                             acts.extend(task_list(ui, v, tasks, false));
                             if summary.finished() {
                                 ui.add_space(space::S8);
-                                if secondary_button(ui, p, s.xfer_close, ControlSize::Medium, true)
-                                    .clicked()
+                                if theme::secondary_button_width(
+                                    ui,
+                                    p,
+                                    s.xfer_close,
+                                    m.control_size(),
+                                    true,
+                                    m.button_width,
+                                )
+                                .clicked()
                                 {
                                     acts.push(Action::CloseJob(job.id));
                                 }
@@ -639,43 +677,50 @@ pub fn close_dialog(
 ) -> Option<CloseChoice> {
     let (title, body) = paste::close_text(active, s);
     let mut choice = None;
-    let screen = ctx.screen_rect();
-    let compact = screen.height() < 300. || screen.width() < 400.;
-    let padding = if compact { space::S12 } else { space::S24 };
-    let frame = egui::Frame::new()
-        .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0_f32, p.line))
-        .corner_radius(theme::radius::PANEL)
-        .inner_margin(pad(padding, padding.min(space::S20)));
+    let screen = ctx.screen_rect().size();
+    let m = theme::DialogMetrics::for_size(screen);
     let _ = egui::Modal::new(egui::Id::new("close-xfer"))
-        .frame(frame)
+        .frame(m.frame(ctx, p))
         .show(ctx, |ui| {
-            ui.set_width((screen.width() - space::S24).clamp(240., 420.) - 2. * padding);
-            ui.spacing_mut().item_spacing.y = space::S8;
-            ui.label(text(&title, font::SUBTITLE, Weight::Semibold));
+            ui.set_width(m.content_width(screen, 380.));
+            ui.spacing_mut().item_spacing = vec2(m.gap, m.gap);
+            ui.label(text(&title, m.title, Weight::Semibold));
             // 缩小窗口时只滚动说明，避免把取消或停止按钮挤出屏幕。
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
-                .max_height((screen.height() - 166.).max(32.))
+                .max_height((screen.y - 178.).max(32.))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(body).color(p.muted)).wrap());
+                    ui.add(
+                        egui::Label::new(text(body, m.body, Weight::Regular).color(p.muted)).wrap(),
+                    );
                 });
-            if !compact {
-                ui.add_space(space::S8);
-            }
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), space::S36),
+                vec2(ui.available_width(), m.button_height),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    let keep = primary_button(ui, p, s.close_xfer_keep, ControlSize::Medium, true);
+                    let keep = theme::primary_button_width(
+                        ui,
+                        p,
+                        s.close_xfer_keep,
+                        m.control_size(),
+                        true,
+                        m.button_width,
+                    );
                     if ui.memory(|m| m.focused().is_none()) {
                         keep.request_focus();
                     }
                     if keep.clicked() {
                         choice = Some(CloseChoice::Keep);
                     }
-                    if secondary_button(ui, p, s.close_xfer_back, ControlSize::Medium, true)
-                        .clicked()
+                    if theme::secondary_button_width(
+                        ui,
+                        p,
+                        s.close_xfer_back,
+                        m.control_size(),
+                        true,
+                        m.button_width,
+                    )
+                    .clicked()
                     {
                         choice = Some(CloseChoice::Back);
                     }
@@ -683,10 +728,10 @@ pub fn close_dialog(
             );
             ui.separator();
             let stop = egui::Button::new(
-                text(s.close_xfer_stop, font::BODY, Weight::Medium).color(p.problem.text),
+                text(s.close_xfer_stop, m.body, Weight::Medium).color(p.problem.text),
             )
             .frame(false)
-            .min_size(vec2(0., space::S28));
+            .min_size(vec2(0., m.button_height));
             if ui.add(stop).clicked() {
                 choice = Some(CloseChoice::Stop);
             }

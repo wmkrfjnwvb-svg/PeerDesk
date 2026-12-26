@@ -1052,8 +1052,12 @@ pub struct Strings {
     pub xfer_title: &'static str,
     /// 粘贴文件时传输窗口的头部。
     pub xfer_paste_head: &'static str,
+    /// 粘贴单个文件时的标题。
+    pub xfer_paste_head_one: &'static str,
     /// 粘贴完成后的头部。
     pub xfer_pasted_head: &'static str,
+    /// 粘贴单个文件成功时的标题。
+    pub xfer_pasted_head_one: &'static str,
     /// 第一次粘贴要先连文件通道。
     pub xfer_connecting: &'static str,
     /// 列表头部的合计。
@@ -1258,6 +1262,8 @@ pub struct Strings {
     pub fm_properties: &'static str,
     /// 拖影、确认框里多项的写法。
     pub fm_and_more: &'static str,
+    /// 多项删除确认标题中的总数。
+    pub fm_item_count: &'static str,
     /// 拖放：放进自己里面。
     pub fm_drop_into_self: &'static str,
     /// 拖放：对方不支持移动。
@@ -1420,6 +1426,8 @@ pub struct Strings {
     pub xfer_and_more: &'static str,
     /// 粘贴失败时的头部（原因在下面的提示条里）。
     pub xfer_failed_head: &'static str,
+    /// 粘贴单个文件失败时的标题。
+    pub xfer_failed_head_one: &'static str,
     /// 下载任务第二行：从哪里来。
     pub xfer_from: &'static str,
     /// 设备的文件会话没有了。
@@ -1932,7 +1940,9 @@ pub const ZH: Strings = Strings {
     transfers_count: "{n} 个进行中",
     xfer_title: "传输",
     xfer_paste_head: "正在把 {n} 个文件粘贴到 {name}",
+    xfer_paste_head_one: "正在把 1 个文件粘贴到 {name}",
     xfer_pasted_head: "已把 {n} 个文件粘贴到 {name}",
+    xfer_pasted_head_one: "已把 1 个文件粘贴到 {name}",
     xfer_connecting: "正在连接 {name} 的文件通道…",
     xfer_summary: "{n} 个进行中 · {speed} · 剩余 {eta}",
     xfer_speed_eta: "{speed} · 剩余 {eta}",
@@ -2039,6 +2049,7 @@ pub const ZH: Strings = Strings {
     fm_copy_path: "复制路径",
     fm_properties: "属性",
     fm_and_more: "{first} 等 {n} 项",
+    fm_item_count: "{n} 项",
     fm_drop_into_self: "不能把文件夹移到它自己里面",
     fm_drop_old: "对方的版本太旧，不支持移动。升级对方的 PeerDesk 后可用",
     fm_name_exists: "这里已经有叫 {name} 的项目，请换一个名字",
@@ -2120,6 +2131,7 @@ pub const ZH: Strings = Strings {
     close_xfer_back: "取消",
     xfer_and_more: "{first} 等 {n} 项",
     xfer_failed_head: "没能把 {n} 个文件粘贴到 {name}",
+    xfer_failed_head_one: "没能把 1 个文件粘贴到 {name}",
     xfer_from: "← {name}：{dir}",
     xfer_session_gone: "文件通道已经关闭",
     xfer_confirm_keep: "保留",
@@ -2590,7 +2602,7 @@ pub const EN: Strings = Strings {
     home_connect_title: "Connect to a remote computer",
     paste_no_target: "Copy a device code or IP address first.",
     home_code_or_addr: "Device code or address",
-    home_password_hint: "Temporary password or security password",
+    home_password_hint: "Temporary or security password",
     remote_control: "Remote control",
     low_latency_test: "Low latency test",
     trial_off: "A · Off",
@@ -2628,7 +2640,9 @@ pub const EN: Strings = Strings {
     transfers_count: "{n} in progress",
     xfer_title: "Transfers",
     xfer_paste_head: "Pasting {n} files to {name}",
+    xfer_paste_head_one: "Pasting 1 file to {name}",
     xfer_pasted_head: "Pasted {n} files to {name}",
+    xfer_pasted_head_one: "Pasted 1 file to {name}",
     xfer_connecting: "Connecting the file channel to {name}…",
     xfer_summary: "{n} active · {speed} · {eta} left",
     xfer_speed_eta: "{speed} · {eta} left",
@@ -2664,13 +2678,13 @@ pub const EN: Strings = Strings {
     relay_ask: "Always ask",
     relay_auto: "Auto relay",
     relay_never: "Direct only",
-    relay_dialog_title: "Can't connect directly to “{name}”",
+    relay_dialog_title: "Direct link to “{name}” failed",
     relay_why_both_hard: "Why: both networks are hard to get through (symmetric NAT), so a direct connection almost never works.",
     relay_why_mine_hard: "Why: your network is hard to get through, and this attempt didn't make it.",
     relay_why_peer_hard: "Why: their network is hard to get through, and this attempt didn't make it.",
     relay_why_plain: "Why: the direct attempt got no reply; their network may block UDP.",
-    relay_line: "With the relay, the screen goes through the server with about {ms} ms of delay, and counts toward relay data.",
-    relay_line_no_rtt: "With the relay, the screen goes through the server and counts toward relay data.",
+    relay_line: "Via the server: about {ms} ms of delay. Uses relay data.",
+    relay_line_no_rtt: "The screen goes through the server and uses relay data.",
     relay_line_own: "With the relay, the screen goes through your server with about {ms} ms of delay.",
     relay_line_own_no_rtt: "With the relay, the screen goes through your server.",
     relay_quota_preview: "Relay is free during the preview",
@@ -2735,6 +2749,7 @@ pub const EN: Strings = Strings {
     fm_copy_path: "Copy path",
     fm_properties: "Properties",
     fm_and_more: "{first} and {n} items",
+    fm_item_count: "{n} items",
     fm_drop_into_self: "A folder can't be moved into itself.",
     fm_drop_old: "The other PeerDesk is too old to move files. Update it first.",
     fm_name_exists: "There is already an item named {name} here. Choose another name.",
@@ -2816,6 +2831,7 @@ pub const EN: Strings = Strings {
     close_xfer_back: "Cancel",
     xfer_and_more: "{first} · {n} items",
     xfer_failed_head: "Could not paste {n} files to {name}",
+    xfer_failed_head_one: "Could not paste 1 file to {name}",
     xfer_from: "← {name}: {dir}",
     xfer_session_gone: "The file channel was closed",
     xfer_confirm_keep: "Keep",

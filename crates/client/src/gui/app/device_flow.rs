@@ -372,6 +372,47 @@ impl Shell {
         }
     }
 
+    // 最短窗口首次打开也能直接输入并连接；切到设置时首项不能被两行目录挤走。
+    fn check_compact_pages(&mut self, s: &Strings) {
+        use SettingsGroup::{About, General, ThisPc};
+        for (width, scale) in [(400., 2.), (360., 1.75)] {
+            let size = egui::vec2(width, 300.);
+            for (page, group, labels) in [
+                (super::Page::Home, General, &[s.code_hint, s.connect][..]),
+                (super::Page::Settings, General, &[s.autostart_label]),
+                (super::Page::Settings, ThisPc, &[s.host_view_only]),
+                (super::Page::Settings, About, &[s.check_update]),
+                (super::Page::Devices, General, &[s.devices_title]),
+                (
+                    super::Page::Transfers,
+                    General,
+                    &[s.transfer_history, s.xfer_none],
+                ),
+            ] {
+                self.app.page = page;
+                self.app.settings_group = group;
+                self.draw_at(vec![], size, scale);
+                let out = self.draw_at(vec![], size, scale);
+                for label in labels {
+                    let visible = out.shapes.iter().any(|item| {
+                        matches!(&item.shape, egui::Shape::Text(t)
+                            if t.galley.text() == *label
+                                && !t.galley.elided
+                                && item.clip_rect.contains_rect(t.visual_bounding_rect())
+                                && t.visual_bounding_rect().bottom() < 260.
+                                && t.galley.job.sections.iter().all(|section|
+                                    section.format.font_id.size <= font::TITLE))
+                    });
+                    assert!(
+                        visible,
+                        "{page:?} at {width} × 300: missing or oversized {label}"
+                    );
+                }
+            }
+        }
+        self.app.page = super::Page::Home;
+    }
+
     // 主窗在 800 × 600 放大到 200% 后，每页底部的实际操作仍能滚进视口。
     fn check_short_scroll(&mut self, s: &Strings) {
         let size = egui::vec2(400., 300.);
@@ -405,6 +446,78 @@ impl Shell {
         assert!(missing.is_empty(), "unreachable at 400 × 300: {missing:?}");
         self.app.page = super::Page::Home;
         self.draw(vec![Event::PointerGone]);
+    }
+
+    // 在最窄可用内容区直接画弹框，检查文字实际矩形和按钮间距，不触发安装、连接或权限变更。
+    fn check_dialogs(&mut self, s: &Strings) {
+        let size = egui::vec2(360., 300.);
+        let area = egui::Rect::from_min_size(Pos2::ZERO, size);
+        self.app.form.addr = "987654321".into();
+        self.app.password_prompt = true;
+        self.app.updater.state = update::State::Available(peerdesk_core::update::Manifest {
+            platform: "linux-x64".into(),
+            version: "0.2.0".into(),
+            commit: "33ff44a".into(),
+            commit_time: 1200,
+            file: "demo".into(),
+            size: 5_000_000,
+            sha256: "a".repeat(64),
+        });
+        let permission = if self.app.host_view_only {
+            s.host_view_only_disable
+        } else {
+            s.host_view_only_enable
+        };
+        type Prompt = fn(&mut App, &egui::Context, &Palette);
+        let prompts: [(Prompt, &str, &str); 3] = [
+            (App::connection_prompt, s.connect, s.cancel),
+            (App::update_prompt, s.update_install, s.update_later),
+            (App::confirm_permission_change, permission, s.cancel),
+        ];
+        for (show, action, cancel) in prompts {
+            let mut draw = || {
+                self.ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(area),
+                        ..Default::default()
+                    },
+                    |ctx| show(&mut self.app, ctx, &Palette::of(ctx)),
+                )
+            };
+            for _ in 0..3 {
+                draw();
+            }
+            let out = draw();
+            let mut labels = Vec::new();
+            for item in &out.shapes {
+                if let egui::Shape::Text(t) = &item.shape {
+                    let r = t.visual_bounding_rect();
+                    let name = t.galley.text();
+                    // 空密码输入层没有字形，由另一层绘制提示。
+                    if name.is_empty() {
+                        continue;
+                    }
+                    assert!(
+                        area.shrink(12.).contains_rect(r)
+                            && item.clip_rect.expand(1.).contains_rect(r),
+                        "{name:?} at {r:?}, clip {:?}",
+                        item.clip_rect
+                    );
+                    labels.push((name, r));
+                }
+            }
+            let find = |name| {
+                labels
+                    .iter()
+                    .rev()
+                    .find(|(caption, _)| *caption == name)
+                    .unwrap_or_else(|| panic!("missing {name} in {labels:?}"))
+                    .1
+            };
+            let (back, go) = (find(cancel), find(action));
+            assert!(back.right() + space::S8 < go.left());
+            assert!((back.center().y - go.center().y).abs() < 2.);
+        }
     }
 
     fn labels(&mut self) -> Vec<(String, Pos2)> {
@@ -508,6 +621,7 @@ fn launch_navigation(s: &'static Strings) {
             .unwrap();
     }
     shell.check_resizing(s);
+    shell.check_compact_pages(s);
     shell.check_short_scroll(s);
     shell.choose(s.nav_transfers);
     shell.choose(s.xfer_pick);
@@ -547,4 +661,5 @@ fn launch_navigation(s: &'static Strings) {
     shell.choose(s.nav_start);
     assert_eq!(shell.app.page, super::Page::Home);
     assert!(shell.app.host.is_none() && shell.app.watcher.is_none());
+    shell.check_dialogs(s);
 }

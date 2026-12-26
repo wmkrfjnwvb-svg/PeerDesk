@@ -252,10 +252,7 @@ mod tests {
         assert_eq!(require_password("temporary", &ZH), Ok(()));
         assert_eq!(require_password("security", &EN), Ok(()));
         assert_eq!(ZH.home_password_hint, "临时密码或安全密码");
-        assert_eq!(
-            EN.home_password_hint,
-            "Temporary password or security password"
-        );
+        assert_eq!(EN.home_password_hint, "Temporary or security password");
     }
 
     #[test]

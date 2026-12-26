@@ -1,16 +1,18 @@
 //! 设备和分组共用一套对话框。输入只改草稿，按保存或在输入框里回车才写入设备簿。
 use super::{
-    book_error, egui, font, icon, muted, os_icon, pad, primary_button, secondary_button, size,
-    space, text, theme, Align, Book, ControlSize, Device, Editing, Layout, Palette, Strings,
-    Weight,
+    book_error, egui, font, icon, muted, os_icon, pad, space, text, theme, Align, Book, Device,
+    Editing, Layout, Palette, Strings, Weight,
 };
 use crate::gui::book::{BookError, MAX_NAME};
 
 pub(super) fn heading(ui: &mut egui::Ui, colors: theme::SignalColors, glyph: &str, title: &str) {
-    ui.set_width(392.);
+    let screen = ui.ctx().screen_rect().size();
+    let m = theme::DialogMetrics::for_size(screen);
+    ui.set_width(m.content_width(screen, 392.));
+    ui.spacing_mut().item_spacing.y = m.gap * 0.5;
     ui.horizontal(|ui| {
         let (area, _) =
-            ui.allocate_exact_size(egui::Vec2::splat(size::CONTROL), egui::Sense::hover());
+            ui.allocate_exact_size(egui::Vec2::splat(m.button_height), egui::Sense::hover());
         ui.painter()
             .circle_filled(area.center(), area.width() / 2., colors.soft);
         ui.painter().text(
@@ -21,9 +23,9 @@ pub(super) fn heading(ui: &mut egui::Ui, colors: theme::SignalColors, glyph: &st
             colors.text,
         );
         ui.add_space(space::S4);
-        ui.label(text(title, font::HEADING, Weight::Semibold));
+        ui.label(text(title, m.title, Weight::Semibold));
     });
-    ui.add_space(space::S12);
+    ui.add_space(m.gap * 0.5);
 }
 
 pub(super) struct Editor {
@@ -84,6 +86,7 @@ impl Editor {
     }
 
     fn form(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Strings) -> bool {
+        let m = theme::DialogMetrics::for_size(ui.ctx().screen_rect().size());
         let device = matches!(self.target, Editing::RenameDevice(_));
         let hint = if device {
             s.device_name_hint
@@ -114,11 +117,21 @@ impl Editor {
             input.request_focus();
         }
         self.feedback(ui, p, s, n, device);
-        ui.add_space(space::S12);
+        ui.add_space(m.gap * 0.5);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = space::S10;
-            let save = primary_button(ui, p, s.save, ControlSize::Medium, valid);
-            if secondary_button(ui, p, s.cancel, ControlSize::Medium, true).clicked() {
+            ui.spacing_mut().item_spacing.x = m.gap;
+            let save =
+                theme::primary_button_width(ui, p, s.save, m.control_size(), valid, m.button_width);
+            if theme::secondary_button_width(
+                ui,
+                p,
+                s.cancel,
+                m.control_size(),
+                true,
+                m.button_width,
+            )
+            .clicked()
+            {
                 ui.close();
             }
             valid && (save.clicked() || submit)
@@ -161,7 +174,7 @@ impl Editor {
         book: &mut Book,
     ) -> bool {
         let modal = egui::Modal::new(egui::Id::new("device-book-name"))
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(space::S24, space::S24)))
+            .frame(theme::DialogMetrics::for_size(ctx.screen_rect().size()).frame(ctx, p))
             .show(ctx, |ui| {
                 self.title(ui, p, s, book);
                 self.form(ui, p, s)

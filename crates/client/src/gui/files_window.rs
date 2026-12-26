@@ -32,7 +32,7 @@ use super::files_paths::{self, Fallback, FilePaths};
 use super::i18n::Strings;
 use super::paste::{self, CloseChoice, Job};
 use super::paste_window;
-use super::theme::{font, icon, pad, radius, secondary_button, size, space, ControlSize, Palette};
+use super::theme::{font, icon, pad, radius, size, space, ControlSize, Palette};
 use super::transfers::{Direction, Queue, Runner, State};
 
 /// 一行的高度。
@@ -3144,94 +3144,146 @@ impl FilesWindow {
 
     /// 删除确认：说清楚东西去哪、找不找得回来。永久删除要在第二步再确认一次。
     fn delete_ui(&mut self, ctx: &egui::Context, p: &Palette, link: Option<&Arc<Link>>) {
+        use super::theme;
         let Some(mut prompt) = self.delete.take() else {
             return;
         };
         let mut confirm = false;
         let mut cancel = false;
         let mut escalate = false;
+        let screen = ctx.screen_rect().size();
+        let m = theme::DialogMetrics::for_size(screen);
         let _ = egui::Modal::new(egui::Id::new("files-delete"))
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(space::S20, space::S16)))
+            .frame(m.frame(ctx, p))
             .show(ctx, |ui| {
-                ui.set_width(460.0_f32.min(ctx.screen_rect().width() - 56.));
-                ui.spacing_mut().item_spacing.y = space::S8;
+                ui.set_width(m.content_width(screen, 460.));
+                ui.spacing_mut().item_spacing = egui::vec2(m.gap, m.gap);
+                let title = prompt.title(self.s);
+                let heading = if prompt.items.len() > 1 {
+                    let count = self
+                        .s
+                        .fm_item_count
+                        .replace("{n}", &prompt.items.len().to_string());
+                    let template = if prompt.permanent() {
+                        self.s.fm_delete_perm_q
+                    } else {
+                        self.s.fm_delete_q
+                    };
+                    template.replace("{names}", &count)
+                } else {
+                    theme::middle_ellipsis(
+                        ui,
+                        &title,
+                        ui.available_width(),
+                        theme::font_id(m.title, theme::Weight::Semibold),
+                    )
+                };
                 ui.add(
                     egui::Label::new(
-                        super::theme::text(
-                            prompt.title(self.s),
-                            font::SUBTITLE,
-                            super::theme::Weight::Semibold,
-                        )
-                        .color(p.ink),
+                        theme::text(heading, m.title, theme::Weight::Semibold).color(p.ink),
                     )
                     .truncate()
                     .selectable(false),
                 )
-                .on_hover_text(prompt.title(self.s));
-                ui.label(RichText::new(prompt.body(self.s)).color(p.muted));
-                ui.separator();
-                ui.add_space(space::S6);
-                for item in prompt.items.iter().take(6) {
-                    ui.add(
-                        egui::Label::new(format!(
-                            "{}  {}",
-                            if item.is_dir {
-                                icon::FOLDER
-                            } else {
-                                icon::FILE
-                            },
-                            item.name
-                        ))
-                        .truncate(),
-                    )
-                    .on_hover_text(&item.name);
-                }
-                if prompt.items.len() > 6 {
-                    ui.label(
-                        RichText::new(
-                            self.s
-                                .fm_more_items
-                                .replace("{n}", &prompt.items.len().to_string()),
-                        )
-                        .color(p.muted),
-                    );
-                }
-                ui.add_space(space::S8);
-                ui.horizontal(|ui| {
-                    let (fill, text) = match prompt.stage {
-                        DeleteStage::Trash => (p.ink, p.on_ink),
-                        DeleteStage::Permanent => (p.danger_fill, egui::Color32::WHITE),
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(prompt.confirm_label(self.s)).color(text),
+                .on_hover_text(title);
+
+                // 窄窗把永久删除入口单独放一行。第二步重新从顶部显示风险提示。
+                let stack = prompt.stage == DeleteStage::Trash && ui.available_width() < 440.;
+                let actions = (m.button_height + m.gap) * if stack { 2. } else { 1. };
+                let fixed = 2. * f32::from(m.padding) + m.title + m.gap + actions + space::S36;
+                egui::ScrollArea::vertical()
+                    .id_salt(("delete-details", prompt.permanent()))
+                    .auto_shrink([false, true])
+                    .max_height((screen.y - fixed).max(space::S36))
+                    .min_scrolled_height(space::S36)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = m.gap * 0.5;
+                        ui.add(
+                            egui::Label::new(
+                                theme::text(prompt.body(self.s), m.body, theme::Weight::Regular)
+                                    .color(p.muted),
                             )
-                            .fill(fill)
-                            .min_size(egui::vec2(0., size::CONTROL_SMALL)),
-                        )
+                            .wrap(),
+                        );
+                        for item in prompt.items.iter().take(6) {
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{}  {}",
+                                    if item.is_dir {
+                                        icon::FOLDER
+                                    } else {
+                                        icon::FILE
+                                    },
+                                    item.name
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(&item.name);
+                        }
+                        if prompt.items.len() > 6 {
+                            ui.label(
+                                RichText::new(
+                                    self.s
+                                        .fm_more_items
+                                        .replace("{n}", &prompt.items.len().to_string()),
+                                )
+                                .color(p.muted),
+                            );
+                        }
+                    });
+                let permanent_link = |ui: &mut egui::Ui| {
+                    theme::link_button(ui, p, self.s.fm_delete_perm_btn)
+                        .on_hover_text(self.s.fm_delete_perm_tip)
                         .clicked()
-                    {
-                        confirm = true;
-                    }
-                    let back = secondary_button(ui, p, self.s.cancel, ControlSize::Small, true);
-                    if ui.memory(|m| m.focused().is_none()) {
-                        back.request_focus();
-                    }
-                    if back.clicked() {
-                        cancel = true;
-                    }
-                    if prompt.stage == DeleteStage::Trash {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if super::theme::link_button(ui, p, self.s.fm_delete_perm_btn)
-                                .on_hover_text(self.s.fm_delete_perm_tip)
-                                .clicked()
-                            {
-                                escalate = true;
-                            }
-                        });
-                    }
-                });
+                };
+                if stack {
+                    escalate = permanent_link(ui);
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), m.button_height),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let label = prompt.confirm_label(self.s);
+                        confirm = match prompt.stage {
+                            DeleteStage::Trash => theme::primary_button_width(
+                                ui,
+                                p,
+                                &label,
+                                m.control_size(),
+                                true,
+                                m.button_width,
+                            ),
+                            DeleteStage::Permanent => theme::danger_button_width(
+                                ui,
+                                p,
+                                &label,
+                                m.control_size(),
+                                m.button_width,
+                            ),
+                        }
+                        .clicked();
+                        let back = theme::secondary_button_width(
+                            ui,
+                            p,
+                            self.s.cancel,
+                            m.control_size(),
+                            true,
+                            m.button_width,
+                        );
+                        if ui.memory(|m| m.focused().is_none()) {
+                            back.request_focus();
+                        }
+                        cancel = back.clicked();
+                        if prompt.stage == DeleteStage::Trash && !stack {
+                            escalate = ui
+                                .with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    permanent_link,
+                                )
+                                .inner;
+                        }
+                    },
+                );
             });
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             cancel = true;
@@ -3249,39 +3301,66 @@ impl FilesWindow {
 
     /// 属性。
     fn props_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        use super::theme;
         let Some(rows) = self.props.clone() else {
             return;
         };
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let screen = ctx.screen_rect().size();
+        let m = theme::DialogMetrics::for_size(screen);
         let _ = egui::Modal::new(egui::Id::new("files-props"))
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(space::S20, space::S16)))
+            .frame(m.frame(ctx, p))
             .show(ctx, |ui| {
-                ui.set_width(396.0_f32.min(ctx.screen_rect().width() - 56.));
+                ui.set_width(m.content_width(screen, 396.));
+                ui.spacing_mut().item_spacing.y = m.gap;
                 ui.label(
-                    super::theme::text(
-                        self.s.fm_properties,
-                        font::SUBTITLE,
-                        super::theme::Weight::Semibold,
-                    )
-                    .color(p.ink),
+                    theme::text(self.s.fm_properties, m.title, theme::Weight::Semibold)
+                        .color(p.ink),
                 );
-                ui.separator();
-                ui.add_space(space::S4);
-                egui::Grid::new("files-props-grid")
-                    .num_columns(2)
-                    .max_col_width((ui.available_width() - 120.).max(110.))
-                    .spacing([space::S16, space::S10])
+                let fixed =
+                    2. * f32::from(m.padding) + m.title + 2. * m.gap + m.button_height + space::S36;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height((screen.y - fixed).max(space::S36))
+                    .min_scrolled_height(space::S36)
                     .show(ui, |ui| {
+                        // 长路径换行时字段名仍与首行对齐。
+                        ui.spacing_mut().interact_size.y = m.body;
                         for (k, v) in &rows {
-                            ui.label(RichText::new(k).color(p.muted));
-                            ui.add(egui::Label::new(v).wrap().selectable(true));
-                            ui.end_row();
+                            ui.horizontal_top(|ui| {
+                                let label_width = (ui.available_width() * 0.35).min(110.);
+                                ui.allocate_ui(egui::vec2(label_width, m.body), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            theme::text(k, m.body, theme::Weight::Regular)
+                                                .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(theme::text(
+                                        v,
+                                        m.body,
+                                        theme::Weight::Regular,
+                                    ))
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
                         }
                     });
-                ui.add_space(space::S8);
-                if secondary_button(ui, p, self.s.xfer_close, ControlSize::Small, true).clicked() {
-                    close = true;
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close |= theme::secondary_button_width(
+                        ui,
+                        p,
+                        self.s.xfer_close,
+                        m.control_size(),
+                        true,
+                        m.button_width,
+                    )
+                    .clicked();
+                });
             });
         if close {
             self.props = None;
