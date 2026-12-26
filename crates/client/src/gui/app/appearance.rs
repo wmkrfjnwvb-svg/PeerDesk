@@ -99,8 +99,8 @@ fn mini_window(painter: &Painter, rect: Rect, mode: Appearance) {
     };
     let block = |x, y, w, h| Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h));
     for (x, p) in [(0., left), (50., right)] {
-        painter.rect_filled(block(x, 0., 50., 48.), space::S2, p.row_hover);
-        painter.rect_filled(block(x, 0., 50., 9.), space::S2, p.track);
+        painter.rect_filled(block(x, 0., 50., 48.), space::S2, p.bg);
+        painter.rect_filled(block(x, 0., 50., 9.), space::S2, p.surface);
     }
     painter.circle_filled(rect.min + vec2(6., 4.5), space::S2, left.accent.solid);
     painter.rect_filled(block(11., 3., 14., 3.), space::S2, left.muted);

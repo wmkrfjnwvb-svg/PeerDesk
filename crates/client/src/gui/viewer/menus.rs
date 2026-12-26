@@ -96,7 +96,12 @@ fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
     let signal = if danger { p.problem } else { p.accent };
     let feedback =
         crate::gui::theme::transition(ui, response.id.with("command-highlight"), hot || selected);
-    paint.rect_filled(rect, radius::CONTROL, signal.soft.gamma_multiply(feedback));
+    let fill = if response.is_pointer_button_down_on() {
+        crate::gui::theme::lerp(signal.soft, signal.text, 0.1)
+    } else {
+        signal.soft.gamma_multiply(feedback)
+    };
+    paint.rect_filled(rect, radius::CONTROL, fill);
     if response.has_focus() {
         paint.rect_stroke(
             rect,
@@ -156,7 +161,7 @@ fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
             egui::Stroke::new(1.0_f32, p.line),
             egui::StrokeKind::Inside,
         );
-        paint.galley(pos, cap, p.muted);
+        paint.galley_with_override_text_color(pos, cap, if hot { p.link() } else { p.ink });
     }
     let font = font_id(font::BODY, Weight::Regular);
     let shown =
@@ -234,6 +239,10 @@ pub(super) fn power(anchor: &Response, p: &Palette, s: &Strings) -> Option<Power
     choice
 }
 
+pub(super) fn back_to_toolbar(ui: &mut Ui, p: &Palette, s: &Strings) -> bool {
+    secondary_button(ui, p, s.back_to_toolbar, ControlSize::Small, true).clicked()
+}
+
 pub(super) fn display(
     ui: &mut Ui,
     p: &Palette,
@@ -243,7 +252,7 @@ pub(super) fn display(
 ) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        close = icon_button(ui, p, icon::CARET_RIGHT, s.close, ControlSize::Small).clicked();
+        close = back_to_toolbar(ui, p, s);
         ui.label(text(s.d_picture, font::BODY, Weight::Semibold));
     });
     for (glyph, label, key, value, dismiss) in [

@@ -589,6 +589,7 @@ pub struct Strings {
     pub collapse: &'static str,
     /// 展开工具条
     pub expand: &'static str,
+    pub back_to_toolbar: &'static str,
     /// 局域网地址
     pub lan_addresses: &'static str,
     /// 开启后，别人可以用设备码连接这台电脑
@@ -1676,6 +1677,7 @@ pub const ZH: Strings = Strings {
     host_view_only_disable: "恢复控制权限",
     collapse: "收起工具条",
     expand: "展开工具条",
+    back_to_toolbar: "返回工具条",
     lan_addresses: "局域网地址",
     host_off_hint: "开启后，别人可以用设备码连接这台电脑",
     unattended: "无人值守",
@@ -2368,6 +2370,7 @@ pub const EN: Strings = Strings {
     host_view_only_disable: "Restore control",
     collapse: "Hide toolbar",
     expand: "Show toolbar",
+    back_to_toolbar: "Back to toolbar",
     lan_addresses: "LAN addresses",
     host_off_hint: "Turn on to let others connect to this computer",
     unattended: "Unattended",

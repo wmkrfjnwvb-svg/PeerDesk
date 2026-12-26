@@ -65,15 +65,6 @@ const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 const MAIN_MARGIN: i8 = 20;
 const INLINE_NAV_WIDTH: f32 = 920.0;
 
-// A8 的页面底色，输入框和弹出菜单仍使用白色表面。
-fn workspace_background(p: &Palette) -> egui::Color32 {
-    if p.dark {
-        p.surface
-    } else {
-        egui::Color32::from_rgb(0xed, 0xf1, 0xf6)
-    }
-}
-
 const WINDOW_RADIUS: u8 = 12;
 
 /// 标题和安装包共用同一张位图。每个界面只解码一次。
@@ -1644,7 +1635,8 @@ impl App {
     /// 最近连接列表的外框。
     fn list_frame<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         egui::Frame::new()
-            .fill(workspace_background(p))
+            .fill(p.surface)
+            .corner_radius(radius::PANEL)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -3139,7 +3131,8 @@ impl App {
         let wide = ui.available_width() >= HISTORY_WIDE;
         let snapshot = self.open_snapshot();
         egui::Frame::new()
-            .fill(workspace_background(p))
+            .fill(p.surface)
+            .corner_radius(radius::PANEL)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -4121,7 +4114,7 @@ impl eframe::App for App {
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()
-                    .fill(workspace_background(&p))
+                    .fill(p.surface)
                     .corner_radius(egui::CornerRadius {
                         nw: WINDOW_RADIUS,
                         ne: WINDOW_RADIUS,
@@ -4134,7 +4127,7 @@ impl eframe::App for App {
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()
-                    .fill(workspace_background(&p))
+                    .fill(p.surface)
                     .corner_radius(egui::CornerRadius {
                         sw: WINDOW_RADIUS,
                         se: WINDOW_RADIUS,
@@ -4157,20 +4150,12 @@ impl eframe::App for App {
         let body = ctx.available_rect();
         let gutter = ((body.width() - PAGE_MAX_WIDTH) * 0.5).max(f32::from(MAIN_MARGIN));
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(if self.page != Page::Permissions {
-                        workspace_background(&p)
-                    } else {
-                        p.bg
-                    })
-                    .inner_margin(egui::Margin {
-                        left: MAIN_MARGIN,
-                        right: MAIN_MARGIN,
-                        top: 16,
-                        bottom: 28,
-                    }),
-            )
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+                left: MAIN_MARGIN,
+                right: MAIN_MARGIN,
+                top: 16,
+                bottom: 28,
+            }))
             .show(ctx, |ui| {
                 let area = ui.available_rect_before_wrap();
                 let mut centered = ui.new_child(egui::UiBuilder::new().max_rect(

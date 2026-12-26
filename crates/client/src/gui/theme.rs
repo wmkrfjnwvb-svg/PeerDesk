@@ -275,22 +275,22 @@ impl Palette {
     /// 浅色（设计稿）。
     pub const LIGHT: Self = Self {
         dark: false,
-        bg: Color32::from_rgb(0xF6, 0xF8, 0xFA),
+        bg: Color32::from_rgb(0xF2, 0xF5, 0xF9),
         surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ink: Color32::from_rgb(0x18, 0x23, 0x35),
+        ink: Color32::from_rgb(0x11, 0x1C, 0x2C),
         on_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        muted: Color32::from_rgb(0x53, 0x62, 0x79),
-        disabled: Color32::from_rgb(0x69, 0x7A, 0x8E),
-        line: Color32::from_rgb(0xDF, 0xE5, 0xEC),
-        line_strong: Color32::from_rgb(0xAF, 0xBF, 0xD3),
-        line_soft: Color32::from_rgb(0xEA, 0xF0, 0xF6),
-        hover: Color32::from_rgb(0xE6, 0xEE, 0xF9),
-        row_hover: Color32::from_rgb(0xF5, 0xF7, 0xFA),
-        track: Color32::from_rgb(0xE4, 0xEB, 0xF3),
+        muted: Color32::from_rgb(0x45, 0x54, 0x6A),
+        disabled: Color32::from_rgb(0x58, 0x67, 0x7B),
+        line: Color32::from_rgb(0xCA, 0xD4, 0xE0),
+        line_strong: Color32::from_rgb(0x77, 0x86, 0x9B),
+        line_soft: Color32::from_rgb(0xDC, 0xE3, 0xEC),
+        hover: Color32::from_rgb(0xE2, 0xE8, 0xF1),
+        row_hover: Color32::from_rgb(0xEC, 0xF0, 0xF6),
+        track: Color32::from_rgb(0xDD, 0xE5, 0xEF),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x19, 0x5B, 0xC7),
-            soft: Color32::from_rgb(0xE5, 0xEF, 0xFF),
-            text: Color32::from_rgb(0x15, 0x4F, 0xBF),
+            solid: Color32::from_rgb(0x15, 0x5F, 0xDC),
+            soft: Color32::from_rgb(0xDA, 0xE9, 0xFF),
+            text: Color32::from_rgb(0x10, 0x4F, 0xB8),
         },
         on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         ring: Color32::from_rgb(0x27, 0x67, 0xDC),
@@ -322,22 +322,22 @@ impl Palette {
     /// 深色。保留与浅色相同的层次，按钮底与选中状态的文字使用不同亮度。
     pub const DARK: Self = Self {
         dark: true,
-        bg: Color32::from_rgb(0x10, 0x17, 0x22),
-        surface: Color32::from_rgb(0x19, 0x23, 0x32),
-        ink: Color32::from_rgb(0xED, 0xF3, 0xFC),
-        on_ink: Color32::from_rgb(0x17, 0x25, 0x36),
-        muted: Color32::from_rgb(0xAB, 0xBD, 0xD3),
-        disabled: Color32::from_rgb(0x8D, 0xA1, 0xBA),
-        line: Color32::from_rgb(0x2F, 0x40, 0x55),
-        line_strong: Color32::from_rgb(0x47, 0x5E, 0x79),
-        line_soft: Color32::from_rgb(0x24, 0x33, 0x49),
-        hover: Color32::from_rgb(0x27, 0x3A, 0x52),
-        row_hover: Color32::from_rgb(0x22, 0x34, 0x4D),
-        track: Color32::from_rgb(0x2A, 0x3A, 0x4F),
+        bg: Color32::from_rgb(0x10, 0x15, 0x1E),
+        surface: Color32::from_rgb(0x1C, 0x25, 0x33),
+        ink: Color32::from_rgb(0xF5, 0xF8, 0xFF),
+        on_ink: Color32::from_rgb(0x14, 0x22, 0x35),
+        muted: Color32::from_rgb(0xBE, 0xCB, 0xDD),
+        disabled: Color32::from_rgb(0x9A, 0xAD, 0xBF),
+        line: Color32::from_rgb(0x3F, 0x50, 0x67),
+        line_strong: Color32::from_rgb(0x75, 0x8A, 0xA5),
+        line_soft: Color32::from_rgb(0x30, 0x3E, 0x52),
+        hover: Color32::from_rgb(0x35, 0x46, 0x5E),
+        row_hover: Color32::from_rgb(0x26, 0x33, 0x46),
+        track: Color32::from_rgb(0x30, 0x40, 0x57),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x31, 0x69, 0xDB),
-            soft: Color32::from_rgb(0x20, 0x3D, 0x62),
-            text: Color32::from_rgb(0x98, 0xC1, 0xFF),
+            solid: Color32::from_rgb(0x30, 0x68, 0xDC),
+            soft: Color32::from_rgb(0x19, 0x3F, 0x73),
+            text: Color32::from_rgb(0xA7, 0xD0, 0xFF),
         },
         on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         ring: Color32::from_rgb(0x91, 0xB9, 0xFF),
@@ -479,7 +479,7 @@ pub fn visuals(p: &Palette) -> Visuals {
     let line = Stroke::new(size::LINE, p.line);
     v.panel_fill = p.bg;
     v.window_fill = p.surface;
-    v.window_stroke = Stroke::new(size::LINE, p.line_soft);
+    v.window_stroke = Stroke::new(size::LINE, p.line);
     v.window_corner_radius = CornerRadius::from(radius::PANEL);
     v.menu_corner_radius = CornerRadius::from(radius::PANEL);
     let shadow = Shadow {
@@ -1375,7 +1375,13 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: bo
         egui::Shape::rect_filled(
             response.rect,
             radius::CONTROL,
-            p.hover.gamma_multiply(hover),
+            if selected {
+                p.accent.soft
+            } else if response.is_pointer_button_down_on() {
+                p.track
+            } else {
+                p.hover.gamma_multiply(hover)
+            },
         ),
     );
     let active = transition(ui, response.id.with("nav-selected"), selected);
@@ -1412,10 +1418,9 @@ fn field(
     secret: bool,
     margin: Margin,
 ) -> Response {
-    // 输入框的边框比面板的线重一档
-    let old = ui.visuals().widgets.inactive.bg_stroke;
-    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(size::LINE, p.line_strong);
-    let response = ui.add(
+    add_field(
+        ui,
+        p,
         egui::TextEdit::singleline(value)
             .hint_text(RichText::new(hint).size(font::BODY).color(p.muted))
             .password(secret)
@@ -1424,8 +1429,16 @@ fn field(
             .vertical_align(Align::Center)
             .min_size(Vec2::new(0.0, size::CONTROL_LARGE))
             .desired_width(f32::INFINITY),
-    );
-    ui.visuals_mut().widgets.inactive.bg_stroke = old;
+    )
+}
+
+/// 输入和搜索共用边界与悬停反馈，焦点颜色交给 TextEdit 处理。
+fn add_field(ui: &mut Ui, p: &Palette, field: egui::TextEdit<'_>) -> Response {
+    let old = ui.visuals().widgets.clone();
+    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(size::LINE, p.line_strong);
+    ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(size::LINE, p.ring);
+    let response = ui.add(field);
+    ui.visuals_mut().widgets = old;
     response
 }
 
@@ -1549,7 +1562,9 @@ pub fn search_input(
         bottom: space::S6,
     };
     let inner = width + 2. * space::S10 - margin.left - margin.right;
-    let mut edit = ui.add(
+    let mut edit = add_field(
+        ui,
+        p,
         egui::TextEdit::singleline(value)
             .hint_text(RichText::new(s.recent_search_hint).color(p.muted))
             .margin(margin)
@@ -2432,6 +2447,28 @@ mod tests {
             for signal in [Signal::Direct, Signal::Relay, Signal::Problem, Signal::Idle] {
                 let ratio = contrast(p.signal(signal).solid, p.surface);
                 assert!(ratio >= 3.0, "dark={} {signal:?}: {ratio:.2}", p.dark);
+            }
+        }
+    }
+
+    #[test]
+    fn field_edges_and_control_states_remain_legible_in_both_palettes() {
+        for p in [Palette::LIGHT, Palette::DARK] {
+            for bg in [p.bg, p.surface, p.row_hover] {
+                assert!(
+                    contrast(p.line_strong, bg) >= 3.0,
+                    "input border, dark={}",
+                    p.dark
+                );
+                assert!(
+                    contrast(p.disabled, bg) >= 4.5,
+                    "disabled text, dark={}",
+                    p.dark
+                );
+            }
+            for bg in [p.hover, p.accent.soft] {
+                assert!(contrast(p.accent.text, bg) >= 4.5);
+                assert!(contrast(p.ring, bg) >= 3.0);
             }
         }
     }

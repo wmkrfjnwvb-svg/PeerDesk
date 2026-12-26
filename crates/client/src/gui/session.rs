@@ -1664,6 +1664,10 @@ impl ViewHandle {
             .put(0, Picture::Rgb(Arc::new(Screen::new(320, 192, 0))), None);
     }
 
+    pub(super) fn offline_restrict_control(&self) {
+        self.slot.host_view_only.store(true, Ordering::Release);
+    }
+
     pub(super) fn offline_sound(&self) -> watch::Receiver<bool> {
         self.sound.subscribe()
     }

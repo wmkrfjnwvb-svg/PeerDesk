@@ -3,6 +3,17 @@
 日期：2026-12-06。状态：设计稿，未改代码。样稿：`/tmp/claude-0/-home-user-peerdesk/a4149fae-328b-5bde-8281-bf0aeca8fdf1/scratchpad/ui-mockup/index.html`（单文件，可切换页面和深浅色）。
 各界面的布局和状态见 `pages/*.md`；页面文件覆盖本文件。
 
+## PC 客户端更新 · 2026-12-26
+
+[桌面助手](pages/remote-toolbar.md)采用顶边固定开关。桌面配色沿用蓝色和冷灰，面板、输入框边线、可点击文字及选中背景分别取色。选中导航还有下划线。浅深色按钮均用白字。具体颜色以 [theme.rs 的 Palette](../../../crates/client/src/gui/theme.rs) 为准，以下原始设计稿保留作历史参考。
+
+| 对比度 | 浅色 | 深色 |
+|---|---:|---:|
+| 输入框边线与面板 | 3.71∶1 | 4.36∶1 |
+| 次要文字与面板 | 7.69∶1 | 9.38∶1 |
+| 选中文字与选中背景 | 6.03∶1 | 6.56∶1 |
+| 主按钮文字与底色 | 5.67∶1 | 5.07∶1 |
+
 ## 0. 设计基准和取舍
 
 基准：ui-ux-pro-max（MIT），命令参数 `--density 7 --variance 3 --motion 3`，关键词 remote desktop / developer tool / device management。

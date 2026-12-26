@@ -4,7 +4,7 @@ use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, Stro
 
 /// 只给本机信息铺一层底色。连接目标的表单保留普通输入框的背景和焦点颜色。
 pub(super) fn host_fill(p: &Palette) -> Color32 {
-    lerp(p.surface, p.accent.soft, 0.48)
+    p.accent.soft
 }
 
 /// 右侧只为本机凭据着色，跟随连接表单实际高度。
