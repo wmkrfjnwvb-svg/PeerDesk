@@ -318,51 +318,6 @@ fn switching_respects_the_setting() {
     );
 }
 
-/// 建议：中继比直连快 15 ms 以上时“改用中继”；走中继、直连也通时“改回直连”；直接连地址、
-/// 正在换路径、量不到时不给。
-#[test]
-fn suggestions_follow_the_measured_round_trips() {
-    let official = ServerKind::Official;
-    let faster = counts(Some(Route::Direct), Some(58_000), Some(22_000));
-    let g = Suggestion::of(&faster, official, false).unwrap();
-    assert_eq!(
-        g,
-        Suggestion::UseRelay {
-            direct_ms: 58,
-            relay_ms: 22
-        }
-    );
-    assert_eq!(g.to(), Route::Relay);
-    assert_eq!(g.chip(&ZH), "中继更快");
-    assert_eq!(
-        g.headline(&ZH),
-        "中继更快：直连 58 ms，中继 22 ms（连接时实测）"
-    );
-    assert_eq!(Suggestion::of(&faster, ServerKind::None, false), None);
-    assert_eq!(Suggestion::of(&faster, official, true), None);
-    // 只快 8 ms：不值得建议
-    let close = counts(Some(Route::Direct), Some(30_000), Some(22_000));
-    assert_eq!(Suggestion::of(&close, official, false), None);
-    let unknown = counts(Some(Route::Direct), Some(30_000), None);
-    assert_eq!(Suggestion::of(&unknown, official, false), None);
-
-    let back = counts(Some(Route::Relay), Some(9_000), Some(22_000));
-    let g = Suggestion::of(&back, ServerKind::SelfHosted, false).unwrap();
-    assert_eq!(g, Suggestion::BackToDirect { direct_ms: 9 });
-    assert_eq!(g.to(), Route::Direct);
-    assert_eq!(g.chip(&EN), "Direct works");
-    assert_eq!(
-        g.headline(&EN),
-        "Direct also works: 9 ms (measured when connecting), without going through the server"
-    );
-    let stuck = counts(Some(Route::Relay), None, Some(22_000));
-    assert_eq!(Suggestion::of(&stuck, official, false), None);
-    assert_eq!(
-        Suggestion::of(&counts(None, Some(1), Some(1)), official, false),
-        None
-    );
-}
-
 /// 换路径的按钮和说明：改用官方服务器的中继提额度，其余只说画面会停一下。
 #[test]
 fn switch_buttons_say_what_happens() {
@@ -440,14 +395,14 @@ fn the_mover_has_an_exit_from_every_state() {
 fn extras_that_do_not_fit_shrink_or_move_into_the_tooltip() {
     let width = |full, compact| Width { full, compact };
     let items = [
-        (Extra::Suggest, width(60.0, Some(20.0))),
+        (Extra::Progress, width(60.0, Some(20.0))),
         (Extra::Used, width(50.0, None)),
         (Extra::Quota, width(20.0, None)),
     ];
     assert_eq!(
         fit(100.0, &items, 8.0),
         (
-            vec![(Extra::Suggest, Shown::Full), (Extra::Quota, Shown::Full)],
+            vec![(Extra::Progress, Shown::Full), (Extra::Quota, Shown::Full)],
             vec![Extra::Used]
         )
     );
@@ -455,19 +410,19 @@ fn extras_that_do_not_fit_shrink_or_move_into_the_tooltip() {
         fit(500.0, &items, 8.0),
         (
             vec![
-                (Extra::Suggest, Shown::Full),
+                (Extra::Progress, Shown::Full),
                 (Extra::Used, Shown::Full),
                 (Extra::Quota, Shown::Full)
             ],
             vec![]
         )
     );
-    // 完整的建议放不下，只留图标；剩下的地方还放得下额度
+    // 完整的进度放不下，只留转圈；剩下的地方还放得下额度
     assert_eq!(
         fit(60.0, &items, 8.0),
         (
             vec![
-                (Extra::Suggest, Shown::Compact),
+                (Extra::Progress, Shown::Compact),
                 (Extra::Quota, Shown::Full)
             ],
             vec![Extra::Used]
@@ -475,6 +430,6 @@ fn extras_that_do_not_fit_shrink_or_move_into_the_tooltip() {
     );
     assert_eq!(
         fit(-10.0, &items, 8.0),
-        (vec![], vec![Extra::Suggest, Extra::Used, Extra::Quota])
+        (vec![], vec![Extra::Progress, Extra::Used, Extra::Quota])
     );
 }

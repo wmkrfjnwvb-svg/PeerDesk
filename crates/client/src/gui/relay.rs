@@ -289,82 +289,6 @@ pub fn relay_used(counts: &Counts, s: &Strings) -> Option<String> {
     })
 }
 
-/// 工具条上的建议。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Suggestion {
-    /// 中继比直连快 15 ms 以上（连接时实测）：可以改用中继。
-    UseRelay {
-        /// 直连往返（毫秒）。
-        direct_ms: u64,
-        /// 中继往返（毫秒）。
-        relay_ms: u64,
-    },
-    /// 正在走中继，直连也通：可以改回直连。
-    BackToDirect {
-        /// 直连往返（毫秒）。
-        direct_ms: u64,
-    },
-}
-
-impl Suggestion {
-    /// 按当前路径和连接时测得的往返给建议；直接连地址的会话（没有别的路径）、正在换路径时不给。
-    #[must_use]
-    pub fn of(counts: &Counts, kind: ServerKind, moving: bool) -> Option<Self> {
-        if !kind.can_switch() || moving {
-            return None;
-        }
-        let rtts = counts.rtts;
-        match counts.route? {
-            Route::Direct => rtts
-                .direct_us
-                .zip(rtts.relay_us)
-                .filter(|_| rtts.relay_faster())
-                .map(|(direct, relay)| Self::UseRelay {
-                    direct_ms: ms(direct),
-                    relay_ms: ms(relay),
-                }),
-            Route::Relay => rtts.direct_us.map(|direct| Self::BackToDirect {
-                direct_ms: ms(direct),
-            }),
-        }
-    }
-
-    /// 要换到的路径。
-    #[must_use]
-    pub const fn to(self) -> Route {
-        match self {
-            Self::UseRelay { .. } => Route::Relay,
-            Self::BackToDirect { .. } => Route::Direct,
-        }
-    }
-
-    /// 工具条上的短标签。
-    #[must_use]
-    pub const fn chip(self, s: &Strings) -> &'static str {
-        match self {
-            Self::UseRelay { .. } => s.suggest_relay_chip,
-            Self::BackToDirect { .. } => s.suggest_direct_chip,
-        }
-    }
-
-    /// 建议弹层的第一句（带实测的往返）。
-    #[must_use]
-    pub fn headline(self, s: &Strings) -> String {
-        match self {
-            Self::UseRelay {
-                direct_ms,
-                relay_ms,
-            } => s
-                .suggest_relay_text
-                .replace("{direct}", &direct_ms.to_string())
-                .replace("{relay}", &relay_ms.to_string()),
-            Self::BackToDirect { direct_ms } => s
-                .suggest_direct_text
-                .replace("{direct}", &direct_ms.to_string()),
-        }
-    }
-}
-
 /// 换到 `to` 的按钮文字。
 #[must_use]
 pub const fn switch_label(to: Route, s: &Strings) -> &'static str {
@@ -455,7 +379,7 @@ impl Mover {
     }
 }
 
-/// 徽标弹层、建议里能换到哪条路径。直接连地址的会话没有服务器可问，不能换；设置是“不用中继”时
+/// 网络状态面板里能换到哪条路径。直接连地址的会话没有服务器可问，不能换；设置是“不用中继”时
 /// 不碰中继，所以不给“改用中继”（已经在中继上的，改回直连照常给）。
 #[must_use]
 pub const fn switch_to(route: Route, kind: ServerKind, setting: RelayPolicy) -> Option<Route> {
@@ -480,8 +404,8 @@ const fn gap(s: &Strings) -> &'static str {
 /// 工具条上徽标后面可以放的几项，按重要程度排在前面的先放。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Extra {
-    /// 建议（改用中继、改回直连）或者换路径的进度。
-    Suggest,
+    /// 换路径的进度。
+    Progress,
     /// 本次中继多少流量。
     Used,
     /// 额度（预览版 · 中继不计费）。
@@ -506,7 +430,7 @@ pub enum Shown {
     Compact,
 }
 
-/// 工具条最宽 760，放不下的项不截断：按重要程度依次放，每项占自己的宽度加 `gap`；完整的放不下先试紧凑的，
+/// 工具条上放不下的项不截断：按重要程度依次放，每项占自己的宽度加 `gap`；完整的放不下先试紧凑的，
 /// 还放不下就挪进徽标的悬停提示（后面更窄的还能放）。返回放得下的（和怎么显示）、放不下的。
 #[must_use]
 pub fn fit(room: f32, items: &[(Extra, Width)], gap: f32) -> (Vec<(Extra, Shown)>, Vec<Extra>) {

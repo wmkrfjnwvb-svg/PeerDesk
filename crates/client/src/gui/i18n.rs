@@ -1162,14 +1162,6 @@ pub struct Strings {
     pub relay_sidebar_usage_hint: &'static str,
     /// 工具条：这次访问经过中继的流量，`{size}` 是大小。
     pub relay_used: &'static str,
-    /// 工具条建议：中继更快。
-    pub suggest_relay_chip: &'static str,
-    /// 工具条建议：直连也通。
-    pub suggest_direct_chip: &'static str,
-    /// 建议弹层：中继更快，`{direct}`、`{relay}` 是连接时测得的往返。
-    pub suggest_relay_text: &'static str,
-    /// 建议弹层：直连也通，`{direct}` 是连接时测得的往返。
-    pub suggest_direct_text: &'static str,
     /// 按钮：改用中继。
     pub switch_to_relay: &'static str,
     /// 按钮：改回直连。
@@ -1999,10 +1991,6 @@ pub const ZH: Strings = Strings {
     relay_sidebar_usage: "本次中继 {size}",
     relay_sidebar_usage_hint: "只统计当前打开的会话，关闭后不保留。",
     relay_used: "本次中继 {size}",
-    suggest_relay_chip: "中继更快",
-    suggest_direct_chip: "直连也通",
-    suggest_relay_text: "中继更快：直连 {direct} ms，中继 {relay} ms（连接时实测）",
-    suggest_direct_text: "直连也通：直连 {direct} ms（连接时实测），不经过服务器",
     switch_to_relay: "改用中继",
     switch_to_direct: "改回直连",
     switch_note_quota: "用中继额度，切换时画面停约 1 秒",
@@ -2699,10 +2687,6 @@ pub const EN: Strings = Strings {
     relay_sidebar_usage: "Relay usage  {size}",
     relay_sidebar_usage_hint: "Includes open sessions only. Closing a session removes its usage.",
     relay_used: "Relayed {size}",
-    suggest_relay_chip: "Relay is faster",
-    suggest_direct_chip: "Direct works",
-    suggest_relay_text: "The relay is faster: direct {direct} ms, relay {relay} ms (measured when connecting)",
-    suggest_direct_text: "Direct also works: {direct} ms (measured when connecting), without going through the server",
     switch_to_relay: "Switch to relay",
     switch_to_direct: "Switch back to direct",
     switch_note_quota: "Uses relay data; the screen pauses about 1 second while switching",

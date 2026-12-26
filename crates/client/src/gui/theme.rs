@@ -922,6 +922,18 @@ pub fn pill_within(
     signal: Signal,
     max_text: f32,
 ) -> Response {
+    status_pill(ui, p, label, signal, max_text, false)
+}
+
+/// 可展开的状态只有一个点击和焦点区域，覆盖状态点、文字和箭头。
+pub(super) fn status_pill(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    signal: Signal,
+    max_text: f32,
+    expandable: bool,
+) -> Response {
     let colors = p.signal(signal);
     let mut job = egui::text::LayoutJob::simple_singleline(
         label.to_owned(),
@@ -935,18 +947,61 @@ pub fn pill_within(
         overflow_character: Some('…'),
     };
     let galley = ui.painter().layout_job(job);
-    let size = Vec2::new(
-        space::S12 + size::DOT + space::S8 + galley.size().x + space::S12,
-        galley.size().y + 2.0 * space::S4,
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    let (pad, gap, arrow) = if expandable {
+        (space::S8, space::S6, space::S6 + font::CAPTION)
+    } else {
+        (space::S12, space::S8, 0.)
+    };
+    let width = pad * 2. + size::DOT + gap + galley.size().x + arrow;
+    let height = if expandable {
+        size::CONTROL_SMALL
+    } else {
+        galley.size().y + 2. * space::S4
+    };
+    let sense = if expandable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     let painter = ui.painter();
     painter.rect_filled(rect, radius::CONTROL, colors.soft);
-    let dot = egui::pos2(rect.left() + space::S12 + size::DOT / 2.0, rect.center().y);
+    let response = if expandable {
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, label));
+        if open || response.hovered() || response.has_focus() {
+            let line = if response.has_focus() {
+                size::LINE_STRONG
+            } else {
+                size::LINE
+            };
+            painter.rect_stroke(
+                rect,
+                radius::CONTROL,
+                Stroke::new(line, p.ring),
+                StrokeKind::Inside,
+            );
+        }
+        painter.text(
+            rect.right_center() - Vec2::new(pad + font::CAPTION / 2., 0.),
+            egui::Align2::CENTER_CENTER,
+            if open {
+                icon::CARET_UP
+            } else {
+                icon::CARET_DOWN
+            },
+            FontId::proportional(font::CAPTION),
+            colors.text,
+        );
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+        response
+    };
+    let dot = egui::pos2(rect.left() + pad + size::DOT / 2., rect.center().y);
     paint_dot(painter, dot, p, signal);
     let at = egui::pos2(
-        dot.x + size::DOT / 2.0 + space::S8,
+        dot.x + size::DOT / 2.0 + gap,
         rect.center().y - galley.size().y / 2.0,
     );
     painter.galley(at, galley, colors.text);

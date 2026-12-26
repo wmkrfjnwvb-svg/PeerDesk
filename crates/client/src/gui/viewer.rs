@@ -11,9 +11,9 @@ mod menus;
 mod toolbar;
 
 use super::assistant::{os_label, Shortcut};
-use super::relay::{self, Extra, Mover, ServerKind, Shown, Suggestion, Width};
+use super::relay::{self, Extra, Mover, ServerKind, Shown, Width};
 use super::theme::{
-    font, icon, muted, pill, pill_within, primary_button, secondary_button, space, text,
+    font, icon, muted, pill, primary_button, secondary_button, space, status_pill, text,
     ControlSize, Palette, Signal, Weight,
 };
 use peerdesk_core::signal::PunchPlan;
@@ -149,13 +149,13 @@ pub struct Viewer {
 /// 工具条、弹框显示的往返、路径、流量换成这里摆的数，好在一台机器上截到各个状态（只给截图用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayDemo {
-    /// 直连 · 58 ms，没有建议。
+    /// 直连 · 58 ms。
     Direct,
-    /// 中继 · 22 ms，本次中继 120 MB（打不通时同意了中继，直连没通过，没有建议）。
+    /// 中继 · 22 ms，本次中继 120 MB（打不通时同意了中继，直连没通过）。
     Relay,
-    /// 直连 58 ms、中继 22 ms：“中继更快”的建议弹层打开。
+    /// 直连 58 ms，同时测得中继 22 ms。
     Suggest,
-    /// 用户改用了中继，直连也通：“改回直连”的建议弹层打开。
+    /// 用户改用了中继，仍有直连测量值。
     Back,
     /// 打不通时的弹框（官方服务器）。
     Ask,
@@ -998,24 +998,6 @@ impl Viewer {
                             self.assistant_options = false;
                         }
                         let restricted = self.handle.host_view_only();
-                        if let Some(route) = counts.route.or(self.phase.route()) {
-                            let title = relay::badge(route, None, s);
-                            let badge = ui.add_enabled(
-                                live,
-                                egui::Button::new(format!("{}  {title}", icon::WIFI_HIGH))
-                                    .frame_when_inactive(false),
-                            );
-                            let mut change = None;
-                            let _ = egui::Popup::from_toggle_button_response(&badge)
-                                .frame(menus::frame(ctx, &p))
-                                .show(|ui| {
-                                    change = self.path_panel(ui, &p, s, &counts, kind, route, None);
-                                });
-                            if let Some(to) = change {
-                                self.handle.switch_path(to);
-                                self.mover.start(to, Instant::now());
-                            }
-                        }
                         let sound = self.handle.sound() && !restricted;
                         if toolbar_toggle(
                             ui,
@@ -1156,7 +1138,7 @@ impl Viewer {
                                 ctx.request_repaint();
                             }
                             ui.separator();
-                            // 设备名；后面是连接徽标（直连 · 58 ms / 中继 · 22 ms）、建议、本次中继流量、额度
+                            // 设备名；后面是连接徽标（直连 · 58 ms / 中继 · 22 ms）、本次中继流量、额度
                             let name = if self.demo.is_some() {
                                 self.device_name()
                             } else {
@@ -1196,7 +1178,9 @@ impl Viewer {
                                         (NetLevel::Good, _) | (_, None) => (base, calm),
                                         (level, Some(cause)) => {
                                             let (short, hint) = net_texts(cause, s);
-                                            net_hint = Some(hint);
+                                            // 状态按钮只放一个指标，优先显示异常。完整往返保留在详情里。
+                                            net_hint = Some(format!("{base} · {short}\n{hint}"));
+                                            let base = relay::badge(route, None, s);
                                             let color = if level == NetLevel::Poor {
                                                 Signal::Problem
                                             } else {
@@ -1227,13 +1211,28 @@ impl Viewer {
                                 toolbar_width(screen.width()) - ui.min_rect().width() - rest
                             };
                             let route = counts.route.or(self.phase.route());
+                            let now = Instant::now();
+                            let progress = self.mover.progress(now, s);
                             // 超窄窗口只显示完整路径名，延迟和网络提示保留在悬停说明与路径面板。
-                            let compact_state = if tiny && live && !waiting {
-                                route.map(|r| relay::badge(r, None, s))
-                            } else {
-                                None
-                            };
-                            let shown = if vertical {
+                            let max_text = (room - PILL_PADDING).clamp(40., TOOLBAR_STATE_WIDTH);
+                            let compact_state = route.filter(|_| live && !waiting).and_then(|r| {
+                                let fits = !tiny
+                                    && ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            state.clone(),
+                                            super::theme::font_id(font::BODY, Weight::Medium),
+                                            p.ink,
+                                        )
+                                        .size()
+                                        .x
+                                        <= max_text;
+                                (!fits).then(|| relay::badge(r, None, s))
+                            });
+                            let expandable = live && route.is_some();
+                            let shown = if vertical && expandable {
+                                toolbar_menu(ui, &p, icon::WIFI_HIGH, &state, true)
+                            } else if vertical {
                                 ui.add(
                                     egui::Label::new(text_color(
                                         icon::WIFI_HIGH,
@@ -1243,36 +1242,25 @@ impl Viewer {
                                     .selectable(false),
                                 )
                             } else {
-                                pill_within(
+                                status_pill(
                                     ui,
                                     &p,
                                     compact_state.as_deref().unwrap_or(&state),
                                     color,
-                                    (room - PILL_PADDING).clamp(40.0, TOOLBAR_STATE_WIDTH),
+                                    max_text,
+                                    expandable,
                                 )
                             };
                             let mut tip = if let Some(hint) = net_hint {
-                                format!("{state}\n{hint}")
+                                hint
                             } else if let ViewPhase::Ended { status, .. } = &self.phase {
                                 // 完整原因、办法和核心的原文悬停可见
                                 ended_report(status, s)
                             } else {
                                 state.clone()
                             };
-                            // 徽标后面：建议（或换路径的进度）、本次中继流量、额度。工具条宽度有限，
+                            // 徽标后面：换路径的进度、本次中继流量、额度。工具条宽度有限，
                             // 放不下的不截断，挪进徽标的悬停提示
-                            let now = Instant::now();
-                            // 只建议能换过去的路径（设置是“不用中继”时不建议改用中继）
-                            let setting = self.handle.relay_setting();
-                            let can = route.and_then(|r| relay::switch_to(r, kind, setting));
-                            let suggestion = if live {
-                                Suggestion::of(&counts, kind, self.mover.moving(now).is_some())
-                                    .filter(|g| Some(g.to()) == can)
-                            } else {
-                                None
-                            };
-                            let progress = self.mover.progress(now, s);
-                            let chip = progress.or(suggestion.map(|g| g.chip(s)));
                             let used = if live {
                                 relay::relay_used(&counts, s)
                             } else {
@@ -1295,18 +1283,12 @@ impl Viewer {
                                 compact: None,
                             };
                             let mut items = Vec::new();
-                            if let Some(t) = chip {
-                                // 放不下时建议只留图标（换路径的进度只留转圈），文字在它自己的悬停提示里
-                                let compact = if progress.is_some() {
-                                    font::SMALL + space::S4
-                                } else {
-                                    width(ui, icon::ARROWS_LEFT_RIGHT, font::ICON) + CHIP_PADDING
-                                };
+                            if let Some(t) = progress {
                                 items.push((
-                                    Extra::Suggest,
+                                    Extra::Progress,
                                     Width {
-                                        full: width(ui, t, font::SMALL) + CHIP_PADDING,
-                                        compact: Some(compact),
+                                        full: width(ui, t, font::SMALL) + font::SMALL + space::S4,
+                                        compact: Some(font::SMALL + space::S4),
                                     },
                                 ));
                             }
@@ -1324,9 +1306,7 @@ impl Viewer {
                             };
                             for extra in hidden {
                                 let line = match extra {
-                                    Extra::Suggest => suggestion
-                                        .map(|g| g.headline(s))
-                                        .or(progress.map(str::to_owned)),
+                                    Extra::Progress => progress.map(str::to_owned),
                                     Extra::Used => used.clone(),
                                     Extra::Quota => quota.map(str::to_owned),
                                 };
@@ -1338,14 +1318,7 @@ impl Viewer {
                             if tiny {
                                 tip = format!("{name}\n{tip}");
                             }
-                            let badge = if live {
-                                shown
-                                    .interact(egui::Sense::click())
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            } else {
-                                shown
-                            };
-                            let badge = badge.on_hover_text(tip);
+                            let badge = shown.on_hover_text(tip);
                             let mut go = None;
                             if live {
                                 if let Some(route) = route {
@@ -1356,65 +1329,25 @@ impl Viewer {
                                         )
                                         .gap(space::S6)
                                         .show(|ui| {
-                                            go = self
-                                                .path_panel(ui, &p, s, &counts, kind, route, None);
+                                            go = self.path_panel(ui, &p, s, &counts, kind, route);
                                         });
                                 }
                             }
-                            if let Some(how) = shown_as(Extra::Suggest) {
+                            if let (Some(how), Some(t)) = (shown_as(Extra::Progress), progress) {
                                 ui.add_space(space::S6);
-                                if let Some(t) = progress {
-                                    let spin = ui
-                                        .add(egui::Spinner::new().size(font::SMALL).color(p.muted));
-                                    match how {
-                                        Shown::Full => {
-                                            ui.label(
-                                                text(t, font::SMALL, Weight::Medium).color(p.muted),
-                                            );
-                                        }
-                                        Shown::Compact => {
-                                            let _ = spin.on_hover_text(t);
-                                        }
+                                let spin =
+                                    ui.add(egui::Spinner::new().size(font::SMALL).color(p.muted));
+                                match how {
+                                    Shown::Full => {
+                                        ui.label(
+                                            text(t, font::SMALL, Weight::Medium).color(p.muted),
+                                        );
                                     }
-                                    ctx.request_repaint_after(Duration::from_secs(1));
-                                } else if let (Some(g), Some(route)) = (suggestion, route) {
-                                    let label = match how {
-                                        Shown::Full => text(g.chip(s), font::SMALL, Weight::Medium),
-                                        Shown::Compact => {
-                                            RichText::new(icon::ARROWS_LEFT_RIGHT).size(font::ICON)
-                                        }
-                                    };
-                                    let chip = egui::Button::new(label.color(p.accent.text))
-                                        .fill(p.accent.soft)
-                                        .stroke(egui::Stroke::NONE)
-                                        .corner_radius(10)
-                                        .min_size(vec2(0.0, 24.0));
-                                    let chip = ui.add(chip).on_hover_text(g.headline(s));
-                                    let demo_open = matches!(
-                                        self.demo,
-                                        Some(RelayDemo::Suggest | RelayDemo::Back)
-                                    );
-                                    let _ = egui::Popup::from_toggle_button_response(&chip)
-                                        .frame(menus::frame(ctx, &p))
-                                        .open_memory(
-                                            demo_open.then_some(egui::SetOpenCommand::Bool(true)),
-                                        )
-                                        .close_behavior(
-                                            egui::PopupCloseBehavior::CloseOnClickOutside,
-                                        )
-                                        .gap(space::S6)
-                                        .show(|ui| {
-                                            go = self.path_panel(
-                                                ui,
-                                                &p,
-                                                s,
-                                                &counts,
-                                                kind,
-                                                route,
-                                                Some(g),
-                                            );
-                                        });
+                                    Shown::Compact => {
+                                        let _ = spin.on_hover_text(t);
+                                    }
                                 }
+                                ctx.request_repaint_after(Duration::from_secs(1));
                             }
                             if let (Some(_), Some(t)) = (shown_as(Extra::Used), &used) {
                                 ui.add_space(space::S6);
@@ -1927,9 +1860,7 @@ impl Viewer {
         outcome
     }
 
-    /// 徽标、建议点开的弹层：路径（或建议）、额度、本次中继流量，下面是换到另一条路径的按钮和说明。
-    /// 点了按钮返回要换到的路径。
-    #[allow(clippy::too_many_arguments)]
+    /// 仅从网络状态打开。用户确认切换后才返回目标路径。
     fn path_panel(
         &self,
         ui: &mut egui::Ui,
@@ -1938,26 +1869,26 @@ impl Viewer {
         counts: &Counts,
         kind: ServerKind,
         route: Route,
-        suggestion: Option<Suggestion>,
     ) -> Option<Route> {
         ui.set_width(PATH_PANEL_WIDTH.min((ui.ctx().screen_rect().width() - 44.).max(160.)));
-        ui.spacing_mut().item_spacing.y = space::S4;
-        match suggestion {
-            Some(g) => {
-                ui.add(egui::Label::new(text(g.headline(s), font::BODY, Weight::Semibold)).wrap());
-            }
-            None => {
-                menus::heading(
-                    ui,
-                    p,
-                    icon::WIFI_HIGH,
-                    &relay::badge(route, counts.rtt, s),
-                    "",
-                );
-                if !self.phase.detail().is_empty() && self.demo.is_none() {
-                    let _ = muted(ui, p, self.phase.detail());
-                }
-            }
+        let short = ui.ctx().screen_rect().height() <= 320.;
+        ui.spacing_mut().item_spacing.y = if short { space::S2 } else { space::S4 };
+        let cause = self.net.shown().1.map(|cause| net_texts(cause, s).0);
+        menus::heading(
+            ui,
+            p,
+            icon::WIFI_HIGH,
+            &relay::badge(route, counts.rtt, s),
+            cause.as_deref().unwrap_or_default(),
+        );
+        if !short && !self.phase.detail().is_empty() && self.demo.is_none() {
+            ui.add(
+                egui::Label::new(
+                    text(self.phase.detail(), font::SMALL, Weight::Regular).color(p.muted),
+                )
+                .truncate(),
+            )
+            .on_hover_text(self.phase.detail());
         }
         if let Some(q) = kind.quota(s) {
             let _ = muted(ui, p, q);
@@ -1980,11 +1911,7 @@ impl Viewer {
             .wrap(),
         );
         let label = relay::switch_label(to, s);
-        let button = if suggestion.is_some() {
-            primary_button(ui, p, label, ControlSize::Small, enabled)
-        } else {
-            secondary_button(ui, p, label, ControlSize::Small, enabled)
-        };
+        let button = primary_button(ui, p, label, ControlSize::Small, enabled);
         if button.clicked() {
             ui.close();
             return Some(to);
@@ -2257,11 +2184,9 @@ const TOOLBAR_STATE_WIDTH: f32 = 130.0;
 /// 状态标签后面那些控件（菜单、图标按钮、断开、分隔线）占的宽度，用来算状态还能占多少。
 /// 这是第一帧的估计值，之后用上一帧量到的（见 `toolbar_rest`）。
 const TOOLBAR_REST_WIDTH: f32 = 430.0;
-/// 状态标签文字两边的圆点和内边距。
-const PILL_PADDING: f32 = 40.0;
-/// 工具条上建议按钮文字两边的内边距。
-const CHIP_PADDING: f32 = 16.0;
-/// 徽标、建议点开的弹层的宽度。
+/// 状态按钮的圆点、间距和下拉箭头。
+const PILL_PADDING: f32 = 48.0;
+/// 网络状态面板的宽度。
 const PATH_PANEL_WIDTH: f32 = 360.0;
 /// 打不通时的弹框的内容宽度。
 const RELAY_DIALOG_WIDTH: f32 = 440.0;
@@ -2827,7 +2752,9 @@ mod control_flow_tests {
                             let egui::Shape::Rect(r) = part else {
                                 return None;
                             };
-                            (r.rect.contains_rect(content)
+                            // 投影和面板面积相同，投影有偏移，不能用它判断面板边距。
+                            (r.blur_width == 0.
+                                && r.rect.contains_rect(content)
                                 && r.rect.width() >= min_width
                                 && r.rect.height() >= height)
                                 .then_some(r.rect)
@@ -2841,6 +2768,7 @@ mod control_flow_tests {
                     "{w}×{h}: {panel:?}, heading {heading:?}"
                 );
                 assert!(panel.top() >= 12. && panel.bottom() <= h - 12.);
+                assert!(panel.center().distance(pos2(w / 2., h / 2.)) < 1.);
                 let back = rect_for(cancel);
                 let go = rect_for(confirm);
                 assert_eq!((back.height(), go.height()), (height, height));
@@ -3170,6 +3098,65 @@ mod control_flow_tests {
             screen.caps = None;
             screen.click(icon::ARROWS_CLOCKWISE);
             assert!(!egui::Popup::is_any_open(&screen.ctx));
+        }
+    }
+
+    #[test]
+    fn network_status_is_the_only_way_to_switch_paths() {
+        for s in [&ZH, &EN] {
+            for (sample, entry, to) in [
+                (RelayDemo::Suggest, s.badge_direct, Route::Relay),
+                (RelayDemo::Back, s.badge_relay, Route::Direct),
+            ] {
+                for (w, h) in [(1180., 760.), (320., 240.)] {
+                    let mut screen = Screen::connected(s, PeerOs::Windows);
+                    screen.size = vec2(w, h);
+                    screen.viewer.demo = Some(sample);
+                    screen
+                        .viewer
+                        .net
+                        .push(&peerdesk_net::controller::LinkQuality {
+                            loss_permille: 60,
+                            ..Default::default()
+                        });
+                    let labels = screen.labels();
+                    // 用完整文字定位，避免误点同样带“中继”的用量说明。
+                    let loss = s.net_loss.replace("{n}", "6");
+                    let entry = if w < TINY_TOOLBAR {
+                        entry.to_owned()
+                    } else {
+                        format!("{entry} · {loss}")
+                    };
+                    assert!(
+                        labels.iter().all(|t| ![
+                            "中继更快",
+                            "直连可用",
+                            "直连也通",
+                            "Direct works",
+                            "Relay is faster",
+                            icon::ARROWS_LEFT_RIGHT
+                        ]
+                        .iter()
+                        .any(|old| t.contains(old))),
+                        "{labels:?}"
+                    );
+                    assert!(!egui::Popup::is_any_open(&screen.ctx));
+                    screen.click(&entry);
+                    assert!(
+                        egui::Popup::is_any_open(&screen.ctx),
+                        "{sample:?}, {w}: {labels:?}"
+                    );
+                    screen.position(&loss);
+                    screen.position(relay::switch_label(to, s));
+                    screen.draw(vec![escape(true, false)]);
+                    screen.draw(vec![escape(false, false)]);
+                    assert!(!egui::Popup::is_any_open(&screen.ctx));
+                    assert!(screen.viewer.mover.moving(Instant::now()).is_none());
+                    screen.click(&entry);
+                    screen.click(relay::switch_label(to, s));
+                    assert_eq!(screen.viewer.mover.moving(Instant::now()), Some(to));
+                }
+            }
         }
     }
 
