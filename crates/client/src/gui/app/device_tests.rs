@@ -247,6 +247,17 @@ fn status_and_last_connection_stay_aligned_across_button_states() {
                 })
                 .collect::<Vec<_>>()
         };
+        for (glyph, action) in [
+            (icon::FOLDER, s.row_files),
+            (icon::TERMINAL_WINDOW, s.row_terminal),
+        ] {
+            let caption = format!("{glyph}  {action}");
+            let xs = positions(&[&caption]);
+            assert!(
+                matches!(xs.as_slice(), [a, b] if (a - b).abs() < 1.),
+                "action moved: {xs:?}"
+            );
+        }
         for xs in [positions(&[on.status, off.status]), positions(&[&on.last])] {
             assert_eq!(xs.len(), 3, "missing column for {:?}", s.lang);
             assert!(

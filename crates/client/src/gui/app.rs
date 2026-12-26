@@ -1,4 +1,4 @@
-//! 主窗口（eframe 接线）：左侧导航（首页、设备、传输、设置）和底部状态行；首页是“这台电脑”和
+//! 主窗口（eframe 接线）：顶部导航（首页、设备、传输、设置）和底部状态行；首页是“这台电脑”和
 //! “连接远程电脑”双栏工作区与最近连接。
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
@@ -61,11 +61,13 @@ use crate::{EXIT_FAILED, EXIT_OK};
 
 /// 自测模式：启动后自动开启被控、再连接本机。值为 `host` 时只开启被控。CI 用它截图。
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
-/// 固定窗口里给首页的设备码和操作留足宽度。
+/// 主窗口两侧留白，给首页的设备码和操作留足宽度。
 const MAIN_MARGIN: i8 = 20;
-const INLINE_NAV_WIDTH: f32 = 920.0;
+// 品牌、三项导航和窗口按钮放不下时，在标题下另起一行。
+const INLINE_NAV_WIDTH: f32 = 680.;
 
-const WINDOW_RADIUS: u8 = 12;
+// macOS 的全尺寸内容视图由系统裁角。二次裁角会露出不透明窗口的黑色底层。
+const WINDOW_RADIUS: u8 = if cfg!(target_os = "macos") { 0 } else { 12 };
 
 /// 标题和安装包共用同一张位图。每个界面只解码一次。
 fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
@@ -93,12 +95,14 @@ const GROUP_ROW_HEIGHT: f32 = 40.0;
 const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
 const PAGE_MAX_WIDTH: f32 = 1152.0;
 /// 内容区至少这么宽，凭据和连接表单才并排。
-const HOME_CARDS_WIDE: f32 = 778.0;
+const HOME_CARDS_WIDE: f32 = 660.;
 /// 最近连接搜索框在中英文下共用的最小和首选宽度。
 const SEARCH_MIN_WIDTH: f32 = 90.0;
 const SEARCH_WIDTH: f32 = 220.0;
 /// 当连接错误或权限提醒展开时，列表最少还能看到两行。
 const LIST_MIN_HEIGHT: f32 = size::DEVICE_ROW * 2.0;
+/// 再矮时，设备页的两行筛选和标签会占满视口，需要连同页头一起滚动。
+const SHORT_PANEL: f32 = 360.;
 /// 内容区至少这么宽，最近连接的行才显示时间、终端和文件的文字。
 const HISTORY_WIDE: f32 = 732.0;
 /// 远程窗口标题的开头，后面是设备码或地址。
@@ -156,7 +160,7 @@ pub fn run() -> u8 {
         .with_title(s.app_title)
         .with_app_id("peerdesk")
         .with_inner_size(MAIN_WINDOW)
-        .with_min_inner_size([720., 600.])
+        .with_min_inner_size(super::chrome::MAIN_MIN_SIZE)
         .with_resizable(true)
         .with_maximize_button(true);
     viewport = super::chrome::configure(viewport);
@@ -385,7 +389,7 @@ impl SettingsGroup {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
     /// 首页（启动默认页）：这台电脑、连接远程电脑、最近连接。
     Home,
@@ -507,16 +511,11 @@ impl App {
         let inline = ui.ctx().screen_rect().width() >= INLINE_NAV_WIDTH;
         let s = self.s;
         ui.horizontal(|ui| {
-            ui.set_height(if ui.available_width() > 1150. {
-                82.
-            } else {
-                size::TITLE_BAR
-            });
+            ui.set_height(size::TITLE_BAR);
+            let show_name = ui.available_width() >= 420.;
             ui.spacing_mut().item_spacing.x = space::S4;
             ui.add_space(if cfg!(target_os = "macos") {
                 82.0
-            } else if ui.available_width() > 1150. {
-                66.
             } else {
                 space::S20
             });
@@ -526,7 +525,9 @@ impl App {
                     if let Some(id) = installed_icon(ui.ctx()) {
                         let _ = ui.image((id, egui::Vec2::splat(space::S28)));
                     }
-                    ui.label(text("PeerDesk", font::HEADING, Weight::Semibold).color(p.ink));
+                    if show_name {
+                        ui.label(text("PeerDesk", font::HEADING, Weight::Semibold).color(p.ink));
+                    }
                 })
                 .response
                 .interact(egui::Sense::click());
@@ -804,13 +805,23 @@ impl App {
 
     /// 两列共用底板，由较高一列自然决定高度，不用记住上一帧的尺寸。
     fn home_column(ui: &mut egui::Ui, host: bool, add: impl FnOnce(&mut egui::Ui)) {
+        let compact = ui.ctx().screen_rect().height() < 650.;
+        let inset = if !host {
+            0
+        } else if ui.available_width() < 372. {
+            16
+        } else {
+            24
+        };
+        let vertical = if !host {
+            0
+        } else if compact {
+            12
+        } else {
+            20
+        };
         egui::Frame::new()
-            .inner_margin(egui::Margin {
-                left: if host { 24 } else { 0 },
-                right: if host { 24 } else { 0 },
-                top: if host { 20 } else { 0 },
-                bottom: if host { 20 } else { 0 },
-            })
+            .inner_margin(egui::Margin::symmetric(inset, vertical))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // 两列无缝衔接，列内图标与文字仍保留独立间距。
@@ -924,7 +935,8 @@ impl App {
                 let _ =
                     pill(ui, p, s.view_only, Signal::Relay).on_hover_text(s.host_view_only_hint);
             }
-            ui.add_space(space::S8);
+            ui.add_space(space::S6);
+            let _ = muted(ui, p, s.device_code);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S8;
                 ui.set_min_height(size::CONTROL_LARGE);
@@ -952,11 +964,9 @@ impl App {
                 .and_then(Access::temporary)
                 .map(str::to_owned)
             {
-                ui.add_space(space::S8);
+                ui.add_space(space::S6);
+                let _ = muted(ui, p, s.temporary);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.available_width() > 320. {
-                        let _ = muted(ui, p, s.temporary);
-                    }
                     ui.spacing_mut().item_spacing.x = space::S4;
                     ui.set_min_height(size::CONTROL);
                     let shown = if self.password_visible_since.is_some() {
@@ -1100,16 +1110,16 @@ impl App {
             let width = ui.available_width();
             let title_size =
                 (width / 14.7)
-                    .clamp(26., 42.)
+                    .clamp(24., 32.)
                     .min(if s.lang == super::i18n::Lang::En {
                         width / 15.
                     } else {
-                        42.
+                        32.
                     });
             ui.label(
                 text(s.home_connect_title, title_size.max(18.), Weight::Semibold).color(p.ink),
             );
-            ui.add_space(if width > 500. { 24. } else { 12. });
+            ui.add_space(space::S12);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S4;
                 let compact = ui.available_width() < 390.;
@@ -1168,7 +1178,23 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 4.;
                     ui.horizontal(|ui| {
                         ui.set_height(height - if tall { 14. } else { 10. });
-                        let button = if width > 480. { 105. } else { 82. };
+                        // 按实际按钮文字预留位置，避免英文箭头或已打开标记把右侧凭据推出边距。
+                        let arrow = width > 380.;
+                        let button = if opened {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    format!("{}  {label}", icon::CHECK),
+                                    theme::font_id(ControlSize::Large.font(), Weight::Medium),
+                                    p.ink,
+                                )
+                                .size()
+                                .x
+                                + 2. * ControlSize::Large.padding()
+                        } else if arrow {
+                            105.
+                        } else {
+                            82.
+                        };
                         let w = (ui.available_width() - button - 4.).max(60.);
                         let entry = ui.allocate_ui_with_layout(
                             egui::vec2(w, 44.),
@@ -1185,7 +1211,7 @@ impl App {
                                 .on_hover_text(s.open_tip.replace("{name}", label))
                                 .clicked();
                         } else {
-                            let title = if width > 350. {
+                            let title = if arrow {
                                 format!("{}  {}", s.connect, icon::ARROW_RIGHT)
                             } else {
                                 s.connect.to_owned()
@@ -1342,7 +1368,7 @@ impl App {
     }
 
     fn history_search(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let width = (ui.available_width() - space::S12).clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
+        let width = (ui.available_width() - space::S20).clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
         let search = ui
             .scope(|ui| {
                 ui.visuals_mut().extreme_bg_color = p.bg;
@@ -1444,6 +1470,7 @@ impl App {
         let content = history::content(total, shown);
         let on_devices_page = devices_tab.is_some();
         if total > 0 || !on_devices_page {
+            let stacked = ui.available_width() < 600. && total > 0;
             ui.horizontal(|ui| {
                 ui.set_min_height(size::CONTROL);
                 if on_devices_page {
@@ -1454,7 +1481,7 @@ impl App {
                         let _ = muted(ui, p, &history::count_text(total, shown, s));
                     }
                 }
-                if total == 0 {
+                if total == 0 || (stacked && !on_devices_page) {
                     return;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1465,9 +1492,19 @@ impl App {
                     } else {
                         self.recent_filter_menu(ui, p, &mut acts);
                     }
-                    self.history_search(ui, p);
+                    if !stacked {
+                        self.history_search(ui, p);
+                    }
                 });
             });
+            if stacked {
+                ui.horizontal(|ui| {
+                    if !on_devices_page {
+                        self.recent_filter_menu(ui, p, &mut acts);
+                    }
+                    self.history_search(ui, p);
+                });
+            }
             ui.add_space(space::S6);
         }
         // 点了“查看原因”的离线设备：说明原因和办法
@@ -1578,11 +1615,7 @@ impl App {
                 // 列表占满页面剩下的高度（至少放得下几行），自己滚动；卡片和标题行不动
                 let used = ui.cursor().top() - ui.min_rect().top();
                 let wide = ui.available_width() >= HISTORY_WIDE;
-                let reserve = if wide && on_devices_page {
-                    device_list::HEADER
-                } else {
-                    0.
-                };
+                let reserve = if wide { device_list::HEADER } else { 0. };
                 let height = super::home::whole_rows(
                     self.panel_height - used - 2.0 * size::LINE - reserve,
                     size::DEVICE_ROW,
@@ -1601,7 +1634,7 @@ impl App {
                     std::collections::HashMap::new()
                 };
                 Self::list_frame(ui, p, |ui| {
-                    if wide && on_devices_page {
+                    if wide {
                         device_list::header(ui, p, s);
                     }
                     // 滚动条只用右侧预留的 12 点空白。筛选结果变多时列仍与表头对齐。
@@ -1642,6 +1675,7 @@ impl App {
     fn list_frame<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         egui::Frame::new()
             .fill(p.surface)
+            .stroke(egui::Stroke::new(size::LINE, p.line))
             .corner_radius(radius::PANEL)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1699,27 +1733,44 @@ impl App {
     fn devices_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
         if ui.available_height() > 0. {
+            let stacked = ui.available_width() < 560.;
             ui.horizontal(|ui| {
                 ui.label(text(
                     self.s.devices_title,
-                    font::CODE_COMPACT,
+                    if stacked {
+                        font::TITLE
+                    } else {
+                        font::CODE_COMPACT
+                    },
                     Weight::Semibold,
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = format!("{}  {}", icon::PLUS, self.s.new_connection);
-                    if primary_button(ui, p, &label, ControlSize::Large, true).clicked() {
+                    let size = if stacked {
+                        ControlSize::Medium
+                    } else {
+                        ControlSize::Large
+                    };
+                    if primary_button(ui, p, &label, size, true).clicked() {
                         self.page = Page::Home;
                         self.connect_mode = Intent::Remote;
                         self.focus_addr = true;
                     }
-                    ui.add_space(space::S8);
-                    latency_choice(ui, p, self.s, &mut self.low_latency_test, false);
+                    if !stacked {
+                        ui.add_space(space::S8);
+                        latency_choice(ui, p, self.s, &mut self.low_latency_test, false);
+                    }
                 });
             });
+            if stacked {
+                ui.horizontal(|ui| {
+                    latency_choice(ui, p, self.s, &mut self.low_latency_test, false)
+                });
+            }
             ui.add_space(space::S12);
         }
-        // 最近、收藏的列表自己滚；分组、同一网络没有内层滚动，这里整块滚（始终只有一个滚动区域）
-        if matches!(self.tab, Tab::Recent | Tab::Favorites) {
+        // 短窗已经在外层滚动。常规窗口的分组和同一网络需要独立的滚动区。
+        if self.panel_height < SHORT_PANEL || matches!(self.tab, Tab::Recent | Tab::Favorites) {
             self.devices_section(ui, p);
         } else {
             egui::ScrollArea::vertical()
@@ -2516,7 +2567,15 @@ impl App {
                 section_title(ui, s.access_title, picker);
             } else {
                 section_title(ui, s.access_title, |_| {});
-                ui.horizontal_wrapped(picker);
+                if ui.available_width() >= 422. {
+                    ui.horizontal(picker);
+                } else {
+                    for (mode, label) in modes {
+                        if theme::radio(ui, p, &mut editor.mode, mode, label).changed() {
+                            *editor = Editor::new(editor.mode);
+                        }
+                    }
+                }
             }
             let has_secret = access.mode != Mode::Temporary;
             let hint = match editor.mode {
@@ -3216,12 +3275,18 @@ impl App {
         self.permission_guide(ui, p);
         let wide = ui.available_width() >= HOME_CARDS_WIDE;
         let tint = ui.painter().add(egui::Shape::Noop);
-        let ribbon = ui.painter().add(egui::Shape::Noop);
         let width = ui.available_width();
         if wide {
-            let gap = (width * 0.08).clamp(24., 92.);
-            let left = (width * 0.5365).round().min(width - 378. - gap);
-            ui.add_space(if width > 1000. { 44. } else { 14. });
+            let gap = ((width - 660.) * 0.12 + 24.).min(72.);
+            let left = (width * 0.54).round().min(width - 316. - gap);
+            let short = self.panel_height < 500.;
+            ui.add_space(if short {
+                space::S4
+            } else if width > 1000. {
+                space::S20
+            } else {
+                space::S12
+            });
             let minimum = super::home::card_min_height(self.panel_height).min(200.);
             let rect = ui
                 .horizontal_top(|ui| {
@@ -3249,21 +3314,21 @@ impl App {
                 .rect;
             ui.painter()
                 .set(tint, home_art::workspace(rect, left + gap, p));
-            ui.painter().set(
-                ribbon,
-                home_art::waves(rect.with_min_x(rect.left() + left + gap), p),
-            );
         } else {
             self.connect_card(ui, p);
             ui.add_space(space::S12);
             let host = egui::Frame::new().show(ui, |ui| self.this_pc_card(ui, p));
             ui.painter()
                 .set(tint, home_art::workspace(host.response.rect, 0., p));
-            ui.painter()
-                .set(ribbon, home_art::waves(host.response.rect, p));
         }
         self.terminal_in_use(ui, p);
-        ui.add_space(if width > 1000. { 48. } else { 20. });
+        ui.add_space(if self.panel_height < 500. {
+            space::S10
+        } else if width > 1000. {
+            32.
+        } else {
+            space::S20
+        });
         self.recent_section(ui, p, None);
     }
 
@@ -3353,15 +3418,22 @@ impl App {
 
     fn settings_body(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.spacing_mut().scroll = theme::menu_scroll();
-        egui::ScrollArea::vertical()
-            .id_salt(self.settings_group)
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.settings_group {
-                SettingsGroup::General => self.settings_general(ui, p),
-                SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
-                SettingsGroup::Network => self.settings_network(ui, p),
-                SettingsGroup::About => self.settings_about(ui, p),
-            });
+        let group = self.settings_group;
+        let short = self.panel_height < SHORT_PANEL;
+        let mut body = |ui: &mut egui::Ui| match group {
+            SettingsGroup::General => self.settings_general(ui, p),
+            SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
+            SettingsGroup::Network => self.settings_network(ui, p),
+            SettingsGroup::About => self.settings_about(ui, p),
+        };
+        if short {
+            body(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt(group)
+                .auto_shrink([false, false])
+                .show(ui, body);
+        }
     }
 
     /// 设置·通用：开机自启、语言、外观、日志。
@@ -3975,34 +4047,37 @@ impl App {
                     .as_ref()
                     .is_some_and(|st| st.running && st.code.is_some());
             let (label, signal) = server_badge(self.server.server(s).is_ok(), registered, s);
-            let _ = dot(ui, p, signal);
-            ui.label(text(label, font::SMALL, Weight::Regular).color(p.muted));
+            let available = ui.available_width();
             let relay_bytes = self
                 .views
                 .iter()
                 .filter_map(|(v, _)| v.relay_usage_bytes())
                 .fold(0_u64, u64::saturating_add);
-            let (rule, _) =
-                ui.allocate_exact_size(egui::vec2(space::S12, space::S16), egui::Sense::hover());
-            ui.painter().vline(
-                rule.center().x,
-                rule.y_range(),
-                egui::Stroke::new(size::LINE, p.line),
-            );
-            ui.label(
-                text(
-                    format!(
-                        "{}  {}",
-                        icon::CHART_BAR,
-                        s.relay_sidebar_usage
-                            .replace("{size}", &super::files::size_text(relay_bytes))
-                    ),
-                    font::SMALL,
-                    Weight::Regular,
+            let usage = s
+                .relay_sidebar_usage
+                .replace("{size}", &super::files::size_text(relay_bytes));
+            let _ = dot(ui, p, signal).on_hover_text(format!("{label} · {usage}"));
+            if available >= 428. {
+                ui.label(text(label, font::SMALL, Weight::Regular).color(p.muted));
+            }
+            if available >= 626. {
+                let (rule, _) = ui
+                    .allocate_exact_size(egui::vec2(space::S12, space::S16), egui::Sense::hover());
+                ui.painter().vline(
+                    rule.center().x,
+                    rule.y_range(),
+                    egui::Stroke::new(size::LINE, p.line),
+                );
+                ui.label(
+                    text(
+                        format!("{}  {usage}", icon::CHART_BAR),
+                        font::SMALL,
+                        Weight::Regular,
+                    )
+                    .color(p.muted),
                 )
-                .color(p.muted),
-            )
-            .on_hover_text(s.relay_sidebar_usage_hint);
+                .on_hover_text(s.relay_sidebar_usage_hint);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.appearance_switch(ui, p);
                 self.language_menu(ui, p);
@@ -4063,11 +4138,16 @@ pub(super) fn open_folder(dir: &std::path::Path) -> Result<(), String> {
 }
 
 impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if cfg!(target_os = "macos") {
+            visuals.window_fill.to_normalized_gamma_f32()
+        } else {
+            egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        super::chrome::update_limits(ctx);
         let connected = matches!(
             self.phase,
             HostPhase::Busy {
@@ -4142,13 +4222,14 @@ impl eframe::App for App {
                     .inner_margin(pad(space::S24, 0.0)),
             )
             .show(ctx, |ui| self.footer(ui, &p));
-        if ctx.available_rect().width() < INLINE_NAV_WIDTH {
-            egui::TopBottomPanel::bottom("compact-navigation")
+        if ctx.screen_rect().width() < INLINE_NAV_WIDTH {
+            egui::TopBottomPanel::top("compact-navigation")
                 .resizable(false)
                 .frame(egui::Frame::new().fill(p.surface).inner_margin(pad(8., 4.)))
                 .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(((ui.available_width() - 260.) / 2.).max(0.));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = space::S4;
+                        ui.add_space(((ui.available_width() - 270.) / 2.).max(0.));
                         self.app_navigation(ui, &p);
                     });
                 });
@@ -4172,20 +4253,24 @@ impl eframe::App for App {
                 ));
                 let ui = &mut centered;
                 self.panel_height = ui.available_height();
-                match self.page {
+                let page = self.page;
+                let scroll_page = self.panel_height < SHORT_PANEL
+                    || matches!(page, Page::Home | Page::Permissions);
+                let group = (page == Page::Settings).then_some(self.settings_group);
+                let mut draw = |ui: &mut egui::Ui| match page {
+                    Page::Home => self.home_page(ui, &p),
                     Page::Devices => self.devices_page(ui, &p),
                     Page::Transfers => self.transfers_page(ui, &p),
                     Page::Settings => self.settings_page(ui, &p),
-                    Page::Home | Page::Permissions => {
-                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            if self.page == Page::Home {
-                                self.home_page(ui, &p);
-                            } else {
-                                self.permissions_page(ui, &p);
-                            }
-                        });
-                    }
+                    Page::Permissions => self.permissions_page(ui, &p),
+                };
+                if scroll_page {
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("page", page, group))
+                        .show(ui, draw);
+                } else {
+                    draw(ui);
                 }
             });
 
@@ -4497,6 +4582,7 @@ fn history_row(
         egui::pos2(rect.left() + space::S36, mid),
         egui::Vec2::splat(space::S36),
     );
+    ui.painter().rect_filled(tile, radius::CONTROL, p.row_hover);
     let ink = p.ink;
     ui.painter().text(
         tile.center(),
@@ -4548,21 +4634,30 @@ fn history_row(
             acts.push(Act::Connect(row.id));
         }
     } else {
+        // 在线和离线切换时为主操作保留同宽位置，避免文件和终端跟着左右移动。
+        let size = ControlSize::Small;
+        let width = [s.connect, s.view_reason]
+            .into_iter()
+            .map(|label| {
+                cell.painter()
+                    .layout_no_wrap(
+                        label.to_owned(),
+                        theme::font_id(size.font(), Weight::Semibold),
+                        p.ink,
+                    )
+                    .size()
+                    .x
+                    + 2. * size.padding()
+            })
+            .fold(76., f32::max);
         match row.primary {
             history::Primary::Connect => {
                 // 悬停的那一行是实心主按钮，其余行描边；尺寸一样，悬停不跳
-                if row_primary_button(&mut cell, p, s.connect, ControlSize::Small, hot).clicked() {
+                if row_primary_button(&mut cell, p, s.connect, size, hot, width).clicked() {
                     acts.push(Act::Connect(row.id));
                 }
             }
             history::Primary::ViewReason => {
-                let size = ControlSize::Small;
-                let title = cell.painter().layout_no_wrap(
-                    s.remote_control.to_owned(),
-                    theme::font_id(size.font(), Weight::Semibold),
-                    p.accent.text,
-                );
-                let width = title.size().x + 2. * size.padding();
                 if theme::secondary_button_width(&mut cell, p, s.view_reason, size, true, width)
                     .clicked()
                 {
@@ -4573,6 +4668,8 @@ fn history_row(
     }
     if wide || menu.is_none() {
         let compact = !wide || device_list::Columns::new(rect, s.lang).compact;
+        // 只降低不可用操作的明度，不让二次淡化抹去图标。
+        cell.visuals_mut().disabled_alpha = 0.76;
         let mut side = |label, opened: bool, action| {
             let enabled = row.side_enabled || opened;
             let response = if compact {
@@ -4612,18 +4709,25 @@ fn history_row(
             .layout(Layout::top_down(Align::LEFT)),
     );
     text_cell.style_mut().interaction.selectable_labels = false;
-    text_cell.spacing_mut().item_spacing.y = space::S2;
+    text_cell.spacing_mut().item_spacing.y = space::S4;
     // 办公设备常用相同的前缀和不同的编号，长名称保留首尾。
     let title = theme::middle_ellipsis(
         &text_cell,
         &row.title,
         names.width(),
-        theme::font_id(font::BODY, Weight::Semibold),
+        theme::font_id(font::SUBTITLE, Weight::Semibold),
     );
     text_cell
-        .add(egui::Label::new(text(title, font::BODY, Weight::Semibold)).truncate())
+        .add(egui::Label::new(text(title, font::SUBTITLE, Weight::Semibold)).truncate())
         .on_hover_text(&row.title);
-    let caption = if wide { &row.identity } else { &row.second };
+    // 短行优先保留可核对的设备码，避免只看见「设备码 9…」。
+    let caption = if wide {
+        &row.identity
+    } else if names.width() < 190. && !row.address.is_empty() {
+        &row.address
+    } else {
+        &row.second
+    };
     text_cell
         .add(
             egui::Label::new(text(caption, font::SMALL, Weight::Regular).color(p.muted)).truncate(),

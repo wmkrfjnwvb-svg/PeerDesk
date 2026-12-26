@@ -282,14 +282,129 @@ struct Shell {
 
 impl Shell {
     fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW.into())),
+        self.draw_at(events, MAIN_WINDOW.into(), 1.)
+    }
+
+    fn draw_at(&mut self, events: Vec<Event>, size: egui::Vec2, scale: f32) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
         self.ctx.run(input, |ctx| {
             eframe::App::update(&mut self.app, ctx, &mut self.frame)
         })
+    }
+
+    fn check_resizing(&mut self, s: &Strings) {
+        // 同一个窗口来回跨过原有断点。系统像素密度与应用可用宽度分别变化。
+        for (width, scale) in [
+            (919., 2.),
+            (960., 1.),
+            (720., 2.),
+            (640., 1.25),
+            (480., 1.5),
+            (800., 1.75),
+            (360., 2.),
+            (719., 1.5),
+            (920., 1.),
+            (1180., 2.),
+        ] {
+            let size = egui::vec2(width, if width <= 800. { 600. } else { 680. });
+            self.draw_at(vec![], size, scale);
+            let out = self.draw_at(vec![], size, scale);
+            let mut last = 0.;
+            for label in [s.nav_start, s.nav_devices, s.nav_transfers] {
+                let mut hits = out.shapes.iter().filter_map(|item| {
+                    let egui::Shape::Text(t) = &item.shape else {
+                        return None;
+                    };
+                    (t.galley.text() == label).then_some((t.visual_bounding_rect(), item.clip_rect))
+                });
+                let (r, clip) = hits
+                    .next()
+                    .unwrap_or_else(|| panic!("missing {label} at {width}"));
+                assert!(hits.next().is_none(), "duplicate {label} at {width}");
+                assert!(
+                    r.top() >= 0.
+                        && r.bottom() <= 108.
+                        && r.left() >= last
+                        && r.right() <= width
+                        && clip.contains_rect(r),
+                    "{label} at {width} x{scale}: {r:?}, clip={clip:?}"
+                );
+                last = r.right();
+            }
+            if width >= 720. {
+                for label in [s.code_hint, s.device_code, s.temporary, s.recent_title] {
+                    assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+                        egui::Shape::Text(t) if t.galley.text() == label && item.clip_rect.contains_rect(t.visual_bounding_rect()))),
+                        "missing field {label} at {width}");
+                }
+            }
+            if width >= 800. {
+                // 最近连接与凭据卡片都应保留右侧边距。英文按钮曾把整页撑宽。
+                for shape in &out.shapes {
+                    if let egui::Shape::Rect(r) = &shape.shape {
+                        if r.rect.width() > 250.
+                            && r.rect.height() > 140.
+                            && r.stroke.color == Palette::of(&self.ctx).line
+                        {
+                            assert!(
+                                r.rect.right() <= width - f32::from(MAIN_MARGIN) + 1.,
+                                "right gutter at {width}: {:?}",
+                                r.rect
+                            );
+                        }
+                    }
+                }
+                for label in [s.col_name, s.col_status, s.col_last, s.col_actions] {
+                    assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+                        egui::Shape::Text(t) if t.galley.text() == label && item.clip_rect.contains_rect(t.visual_bounding_rect()))),
+                        "missing column {label} at {width}");
+                }
+            }
+        }
+    }
+
+    // 主窗在 800 × 600 放大到 200% 后，每页底部的实际操作仍能滚进视口。
+    fn check_short_scroll(&mut self, s: &Strings) {
+        let size = egui::vec2(400., 300.);
+        let mut missing = Vec::new();
+        for (page, target) in [
+            (super::Page::Transfers, s.xfer_pick),
+            (super::Page::Devices, "987 654 321"),
+            (super::Page::Settings, s.open_logs),
+        ] {
+            self.app.page = page;
+            self.app.settings_group = SettingsGroup::General;
+            self.draw_at(vec![Event::PointerMoved(egui::pos2(140., 160.))], size, 1.);
+            let found = (0..32).any(|_| {
+                let wheel = Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -32.),
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let out = self.draw_at(vec![wheel], size, 1.);
+                out.shapes.iter().any(|item| {
+                    matches!(&item.shape,
+                    egui::Shape::Text(t) if t.galley.text().contains(target)
+                        && item.clip_rect.contains_rect(t.visual_bounding_rect())
+                        && t.visual_bounding_rect().bottom() <= 260.)
+                })
+            });
+            if !found {
+                missing.push(target);
+            }
+        }
+        assert!(missing.is_empty(), "unreachable at 400 × 300: {missing:?}");
+        self.app.page = super::Page::Home;
+        self.draw(vec![Event::PointerGone]);
     }
 
     fn labels(&mut self) -> Vec<(String, Pos2)> {
@@ -392,6 +507,8 @@ fn launch_navigation(s: &'static Strings) {
             )
             .unwrap();
     }
+    shell.check_resizing(s);
+    shell.check_short_scroll(s);
     shell.choose(s.nav_transfers);
     shell.choose(s.xfer_pick);
     assert_eq!(shell.app.page, super::Page::Devices);

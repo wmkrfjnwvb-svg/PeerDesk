@@ -110,11 +110,7 @@ fn mini_window(painter: &Painter, rect: Rect, mode: Appearance) {
         painter.rect_filled(block(9., y, 36., 4.), space::S2, left.track);
     }
     painter.rect_filled(block(9., 27., 36., 6.), space::S2, left.accent.solid);
-    painter.rect_filled(
-        block(50., 13., 46., 22.),
-        space::S2,
-        super::home_art::host_fill(&right),
-    );
+    painter.rect_filled(block(50., 13., 46., 22.), space::S2, right.surface);
     painter.rect_filled(block(55., 18., 27., 4.), space::S2, right.ink);
     painter.rect_filled(block(55., 26., 16., 3.), space::S2, right.muted);
     for (x, p) in [(4., left), (50., right)] {

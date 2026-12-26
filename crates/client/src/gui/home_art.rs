@@ -1,55 +1,17 @@
 //! 首页的双栏工作区、列表反馈和传输方向示意。只绘制，不接收输入。
 use super::theme::{self, lerp, radius, size, space, Palette};
-use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+use eframe::egui::{self, vec2, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 
-/// 只给本机信息铺一层底色。连接目标的表单保留普通输入框的背景和焦点颜色。
-pub(super) fn host_fill(p: &Palette) -> Color32 {
-    p.accent.soft
-}
-
-/// 右侧只为本机凭据着色，跟随连接表单实际高度。
+/// 两栏之间留白。本机信息用内描边分区，不改变凭据和按钮位置。
 pub(super) fn workspace(rect: Rect, split: f32, p: &Palette) -> Shape {
     let host = Rect::from_min_max(rect.left_top() + vec2(split, 0.), rect.right_bottom());
-    Shape::rect_filled(host, radius::PANEL, host_fill(p))
-}
-
-/// Two translucent ribbons beneath the credentials, clipped to the card corners.
-pub(super) fn waves(rect: Rect, p: &Palette) -> Shape {
-    let mut mesh = egui::Mesh::default();
-    const STEPS: u32 = 80;
-    for band in [0_u32, 1] {
-        let offset = band * (STEPS + 1) * 2;
-        for step in 0..=STEPS {
-            let t = step as f32 / STEPS as f32;
-            let x = t * rect.width();
-            let inset = (12. - x.min(rect.width() - x)).max(0.);
-            let corner = 12. - (144. - inset * inset).sqrt();
-            let bottom = rect.bottom() - corner;
-            let z = (t * 5.0 - 0.3).cos();
-            let depth = if band == 0 {
-                (24. + 24. * z - 35. * t).max(0.)
-            } else {
-                8. + 75. * t * t
-            };
-            let tone = p
-                .link()
-                .gamma_multiply(if band == 0 { 0.12 } else { 0.065 });
-            mesh.colored_vertex(
-                egui::pos2(rect.left() + x, bottom),
-                tone.gamma_multiply(0.12),
-            );
-            mesh.colored_vertex(
-                egui::pos2(rect.left() + x, (rect.bottom() - depth).min(bottom)),
-                tone,
-            );
-            if step > 0 {
-                let i = offset + 2 * step;
-                mesh.add_triangle(i - 2, i - 1, i);
-                mesh.add_triangle(i, i - 1, i + 1);
-            }
-        }
-    }
-    Shape::mesh(mesh)
+    Shape::Rect(egui::epaint::RectShape::new(
+        host,
+        radius::PANEL,
+        p.surface,
+        Stroke::new(size::LINE, p.line),
+        StrokeKind::Inside,
+    ))
 }
 
 /// 悬停只调整背景，不改动设备行高度、图标位置和右键菜单热区。
@@ -109,10 +71,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn light_workspace_keeps_both_columns_white_and_outlines_credentials() {
+        let p = Palette::LIGHT;
+        assert_eq!(p.bg, egui::Color32::WHITE);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 200.));
+        assert!(matches!(workspace(rect, 500., &p), Shape::Rect(r)
+            if r.fill == egui::Color32::WHITE && r.stroke.width >= size::LINE && r.stroke.color == p.line));
+    }
+
+    #[test]
     fn local_credentials_keep_readable_contrast() {
         for palette in [Palette::LIGHT, Palette::DARK] {
             for fg in [palette.ink, palette.muted, palette.link()] {
-                assert!(theme::contrast(fg, host_fill(&palette)) >= 4.5);
+                assert!(theme::contrast(fg, palette.surface) >= 4.5);
             }
         }
     }

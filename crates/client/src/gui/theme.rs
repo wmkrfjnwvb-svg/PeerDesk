@@ -148,7 +148,7 @@ pub mod size {
     /// 开关里的圆钮离边的距离。
     pub const TOGGLE_INSET: f32 = 3.0;
     /// 设备行、最近连接的行高（两行文字）。
-    pub const DEVICE_ROW: f32 = 82.0;
+    pub const DEVICE_ROW: f32 = 72.0;
     /// 普通输入框的默认宽度。
     pub const INPUT_WIDTH: f32 = 240.0;
 }
@@ -275,7 +275,7 @@ impl Palette {
     /// 浅色（设计稿）。
     pub const LIGHT: Self = Self {
         dark: false,
-        bg: Color32::from_rgb(0xF2, 0xF5, 0xF9),
+        bg: Color32::WHITE,
         surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         ink: Color32::from_rgb(0x11, 0x1C, 0x2C),
         on_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
@@ -285,11 +285,11 @@ impl Palette {
         line_strong: Color32::from_rgb(0x77, 0x86, 0x9B),
         line_soft: Color32::from_rgb(0xDC, 0xE3, 0xEC),
         hover: Color32::from_rgb(0xE2, 0xE8, 0xF1),
-        row_hover: Color32::from_rgb(0xEC, 0xF0, 0xF6),
+        row_hover: Color32::from_rgb(0xF3, 0xF6, 0xFA),
         track: Color32::from_rgb(0xDD, 0xE5, 0xEF),
         accent: SignalColors {
             solid: Color32::from_rgb(0x15, 0x5F, 0xDC),
-            soft: Color32::from_rgb(0xDA, 0xE9, 0xFF),
+            soft: Color32::from_rgb(0xE8, 0xF1, 0xFF),
             text: Color32::from_rgb(0x10, 0x4F, 0xB8),
         },
         on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
@@ -417,12 +417,17 @@ fn credential(ui: &mut Ui, width: f32, job: egui::text::LayoutJob) {
 }
 
 pub(super) fn local_code(ui: &mut Ui, p: &Palette, code: &str) {
+    let compact = ui.available_width() < LOCAL_CODE_WIDTH + size::CONTROL_SMALL + space::S8;
     credential(
         ui,
-        LOCAL_CODE_WIDTH,
+        if compact { 206. } else { LOCAL_CODE_WIDTH },
         spaced(
             code,
-            font::CODE,
+            if compact {
+                font::CODE_COMPACT
+            } else {
+                font::CODE
+            },
             Weight::Semibold,
             font::CODE_TRACKING,
             p.ink,
@@ -1172,9 +1177,10 @@ pub fn row_primary_button(
     label: &str,
     size: ControlSize,
     hot: bool,
+    width: f32,
 ) -> Response {
     if hot {
-        return primary_button(ui, p, label, size, true);
+        return primary_button_width(ui, p, label, size, true, width);
     }
     let button = egui::Button::new(text(label, size.font(), Weight::Semibold).color(p.accent.text))
         .fill(p.surface)
@@ -1183,7 +1189,7 @@ pub fn row_primary_button(
     add_button(
         ui,
         button,
-        Vec2::new(0.0, size.height()),
+        Vec2::new(width, size.height()),
         size.padding(),
         true,
     )
@@ -2142,7 +2148,7 @@ mod tests {
                 let p = Palette::of(ui.ctx());
                 for hot in [false, true] {
                     sizes.push(
-                        row_primary_button(ui, &p, "远程控制", size, hot)
+                        row_primary_button(ui, &p, "远程控制", size, hot, 0.)
                             .rect
                             .size(),
                     );
@@ -2208,12 +2214,13 @@ mod tests {
             let mut rect = None;
             let _ = frames(vec![vec![]], |ui| {
                 let p = Palette::of(ui.ctx());
-                rect = Some(row_primary_button(ui, &p, "远程控制", ControlSize::Small, hot).rect);
+                rect =
+                    Some(row_primary_button(ui, &p, "远程控制", ControlSize::Small, hot, 0.).rect);
             });
             let target = rect.map(|r| r.center()).unwrap();
             let clicks = frames(vec![vec![], click_at(target), vec![]], |ui| {
                 let p = Palette::of(ui.ctx());
-                row_primary_button(ui, &p, "远程控制", ControlSize::Small, hot).clicked()
+                row_primary_button(ui, &p, "远程控制", ControlSize::Small, hot, 0.).clicked()
             });
             assert_eq!(
                 clicks.iter().filter(|c| **c).count(),
