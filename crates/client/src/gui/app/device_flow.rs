@@ -349,6 +349,14 @@ fn launch_navigation(s: &'static Strings) {
     ] {
         shell.choose(name);
         assert_eq!(shell.app.connect_mode, intent);
+        assert_eq!(
+            shell
+                .labels()
+                .iter()
+                .any(|(text, _)| text == s.low_latency_test),
+            intent == Intent::Remote,
+        );
+        assert!(shell.app.low_latency_test);
     }
     // Submitting the target must not start a connection before password confirmation.
     shell.app.form.addr = "987654321".to_owned();
@@ -358,10 +366,15 @@ fn launch_navigation(s: &'static Strings) {
     shell.draw(vec![]);
     assert!(shell.app.password_prompt);
     assert!(shell.app.views.is_empty());
+    shell.draw(vec![press(Key::Enter)]);
+    assert!(shell.app.password_prompt && shell.app.password_error.is_some());
+    assert!(shell.app.views.is_empty());
+    shell.draw(vec![]);
     shell.app.form_password = "unsaved-test".to_owned();
     shell.draw(vec![press(Key::Escape)]);
     assert!(!shell.app.password_prompt);
     assert!(shell.app.form_password.is_empty());
+    assert!(shell.app.password_error.is_none());
     shell.app.form.addr.clear();
     shell.choose(s.nav_transfers);
     shell.choose(s.connect);

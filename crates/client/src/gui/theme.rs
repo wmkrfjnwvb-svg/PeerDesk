@@ -1295,6 +1295,16 @@ pub fn open_icon_button(
 
 /// 危险操作按钮（结束会话、断开）：红底白字。
 pub fn danger_button(ui: &mut Ui, p: &Palette, label: &str, size: ControlSize) -> Response {
+    danger_button_width(ui, p, label, size, 0.)
+}
+
+pub(super) fn danger_button_width(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    size: ControlSize,
+    width: f32,
+) -> Response {
     let button = egui::Button::new(text(label, size.font(), Weight::Semibold).color(ON_DANGER))
         .fill(p.danger_fill)
         .stroke(Stroke::NONE)
@@ -1302,7 +1312,7 @@ pub fn danger_button(ui: &mut Ui, p: &Palette, label: &str, size: ControlSize) -
     let response = add_button(
         ui,
         button,
-        Vec2::new(0.0, size.height()),
+        Vec2::new(width, size.height()),
         size.padding(),
         true,
     );

@@ -1668,6 +1668,12 @@ impl ViewHandle {
         self.slot.host_view_only.store(true, Ordering::Release);
     }
 
+    pub(super) fn offline_input(&mut self) -> tokio::sync::mpsc::Receiver<InputEvent> {
+        let (input, events) = tokio::sync::mpsc::channel(256);
+        self.input = input;
+        events
+    }
+
     pub(super) fn offline_sound(&self) -> watch::Receiver<bool> {
         self.sound.subscribe()
     }

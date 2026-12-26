@@ -1,6 +1,6 @@
 //! 顶部助手的开合与手动定位。把手独立于工具条，切换时保留原点击位置。
 use super::*;
-use crate::gui::theme::{radius, size};
+use crate::gui::theme::{self, radius, size};
 use egui::{Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType};
 
 fn clamp_x(screen: Rect, x: f32, inset: f32) -> f32 {
@@ -10,6 +10,92 @@ fn clamp_x(screen: Rect, x: f32, inset: f32) -> f32 {
 }
 
 impl Viewer {
+    /// 仅供当前会话使用，返回 None 表示等待用户选择。
+    pub(super) fn disconnect_dialog(
+        &self,
+        ctx: &egui::Context,
+        p: &Palette,
+        s: &Strings,
+    ) -> Option<bool> {
+        let screen = ctx.screen_rect();
+        let compact = screen.width() < 430. || screen.height() < 300.;
+        let padding = if compact { 14 } else { 20 };
+        let frame = Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(size::LINE, p.line))
+            .corner_radius(radius::PANEL)
+            .shadow(ctx.style().visuals.popup_shadow)
+            .inner_margin(egui::Margin::same(padding));
+        let modal = egui::Modal::new(egui::Id::new(("disconnect", self.id)))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(115))
+            .show(ctx, |ui| {
+                let width = (screen.width() - space::S24).min(408.) - 2. * f32::from(padding);
+                ui.set_width(width.max(180.));
+                ui.spacing_mut().item_spacing.y = space::S8;
+                ui.label(
+                    text(
+                        s.disconnect_prompt,
+                        if compact { font::HEADING } else { font::TITLE },
+                        Weight::Semibold,
+                    )
+                    .color(p.ink),
+                );
+                let clean = self
+                    .device_name()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let device = if clean.is_empty() {
+                    s.remote_device
+                } else {
+                    &clean
+                };
+                let name = theme::middle_ellipsis(
+                    ui,
+                    device,
+                    (width - space::S24).max(space::S48),
+                    theme::font_id(font::BODY, Weight::Regular),
+                );
+                ui.add(
+                    egui::Label::new(
+                        text(
+                            s.disconnect_body.replace("{name}", &name),
+                            font::BODY,
+                            Weight::Regular,
+                        )
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(if compact { space::S4 } else { space::S12 });
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), space::S36),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = space::S12;
+                        let size = ControlSize::Medium;
+                        let go = theme::danger_button_width(ui, p, s.disconnect, size, 80.);
+                        let cancel =
+                            theme::secondary_button_width(ui, p, s.cancel, size, true, 80.);
+                        if ui.memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            ui.close();
+                        }
+                        go.clicked()
+                    },
+                )
+                .inner
+            });
+        if modal.should_close() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            Some(false)
+        } else {
+            modal.inner.then_some(true)
+        }
+    }
+
     pub(super) fn hide_tools(&mut self) {
         self.assistant = false;
         self.assistant_options = false;

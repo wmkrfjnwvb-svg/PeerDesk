@@ -75,6 +75,8 @@ pub struct Viewer {
     showing_yuv: bool,
     size: [u16; 2],
     input: InputState,
+    /// 本机弹框消失时仍按着的键，后续重复和松键也只属于本机。
+    local_keys: std::collections::HashSet<egui::Key>,
     overlay: bool,
     fps: FpsMeter,
     frames_seen: u64,
@@ -321,6 +323,7 @@ impl Viewer {
             showing_yuv: false,
             size: [0, 0],
             input: InputState::new(),
+            local_keys: Default::default(),
             // 截图用：PEERDESK_GUI_DETAILS=1 一打开就显示详情面板
             overlay: std::env::var_os("PEERDESK_GUI_DETAILS").is_some(),
             fps: FpsMeter::default(),
@@ -893,6 +896,17 @@ impl Viewer {
         // 默认只显示顶边把手。用户主动移动或旋转后，重新展开仍用上次的位置。
         let screen = ctx.screen_rect();
         let mut control = live && !waiting && !self.handle.view_only();
+        // 只有本机菜单或确认占用按键。普通工具条打开时，Esc 仍由远端接收。
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let back = self.assistant_options
+            && !self.confirm_stop
+            && !popup_open
+            && !self.closing
+            && self.power.confirming().is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if back {
+            self.assistant_options = false;
+        }
         self.toolbar_tab(ctx, &p, s);
         let vertical = self.assistant && self.assistant_vertical;
         let at = self.assistant_at.unwrap_or_else(|| {
@@ -914,7 +928,6 @@ impl Viewer {
             self.assistant,
             vertical,
             self.assistant_options,
-            self.confirm_stop,
         )))
         .movable(false)
         .fade_in(false)
@@ -932,13 +945,11 @@ impl Viewer {
             if vertical {
                 ui.set_max_height((screen.height() - space::S16).max(space::S48));
             }
-            ui.set_max_width(
-                if vertical && !self.assistant_options && !self.confirm_stop {
-                    56.
-                } else {
-                    toolbar_width(screen.width())
-                },
-            );
+            ui.set_max_width(if vertical && !self.assistant_options {
+                56.
+            } else {
+                toolbar_width(screen.width())
+            });
             if !self.assistant {
                 self.toolbar_notices(ui, &p, failure);
                 return;
@@ -951,20 +962,6 @@ impl Viewer {
                 .shadow(ctx.style().visuals.popup_shadow);
             frame.show(ui, |ui| {
                 // 窄窗把状态和操作分成两行，避免文件、终端、断开藏在横向滚动区外。
-                if self.confirm_stop {
-                    ui.horizontal_wrapped(|ui| {
-                        if secondary_button(ui, &p, s.cancel, ControlSize::Small, true).clicked() {
-                            self.confirm_stop = false;
-                        }
-                        if super::theme::danger_button(ui, &p, s.disconnect, ControlSize::Small)
-                            .clicked()
-                        {
-                            self.confirm_stop = false;
-                            request_disconnect = true;
-                        }
-                    });
-                    return;
-                }
                 if self.assistant_options {
                     if screen.width() < 540. {
                         ui.set_width(244.);
@@ -1566,8 +1563,35 @@ impl Viewer {
             toolbar.show(ctx, contents);
         }
 
-        self.power_ui(ctx, s, &p);
-        self.relay_dialog(ctx, s, &mut outcome);
+        // 窗口的关闭键和工具条进入同一条确认路径。未连上或已结束时仍可直接关窗。
+        let window_close = ctx.input(|i| i.viewport().close_requested());
+        let transferring = super::paste::ask_on_close(self.busy_transfers);
+        if window_close {
+            if live || transferring || self.confirm_stop {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_stop = true;
+            } else {
+                request_disconnect = true;
+            }
+        }
+        if self.confirm_stop || request_disconnect {
+            egui::Popup::close_all(ctx);
+            if self.power.confirming().is_some() {
+                self.power.cancel();
+            }
+            if transferring {
+                self.closing = true;
+                self.confirm_stop = false;
+                request_disconnect = false;
+            }
+        }
+        self.closing &= transferring;
+        let exit_prompt = self.confirm_stop || self.closing;
+        let power_dialog = self.power.confirming().is_some();
+        if !exit_prompt {
+            self.power_ui(ctx, s, &p);
+            self.relay_dialog(ctx, s, &mut outcome);
+        }
 
         let mut do_retry = false;
         egui::CentralPanel::default()
@@ -1830,34 +1854,33 @@ impl Viewer {
                 self.paste_window = None;
             }
         }
-        // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
-        if self.closing || self.confirm_stop || request_disconnect {
-            // A remote key can still be held down when the close prompt opens.
+        // 打开、确认、取消当帧都留在本机。先释放已按住的远端按键。
+        if exit_prompt
+            || power_dialog
+            || request_disconnect
+            || back
+            || popup_open
+            || egui::Popup::is_any_open(ctx)
+        {
+            ctx.input(|i| self.local_keys.clone_from(&i.keys_down));
             if let Some(event) = self.input.release_all() {
                 let _ = self.handle.send(event);
             }
-            control = false;
+        } else {
+            control &= matches!(self.phase, ViewPhase::Connected { .. });
+            self.forward_input(ctx, picture, control);
         }
-        control &= matches!(self.phase, ViewPhase::Connected { .. });
-        self.forward_input(ctx, picture, control);
-        let window_close = ctx.input(|i| i.viewport().close_requested());
-        if request_disconnect || window_close {
-            if super::paste::ask_on_close(self.busy_transfers) {
-                // 这台设备上还有文件在传：先问继续在后台传，还是结束
-                if window_close {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                }
-                self.closing = true;
-            } else {
-                self.stop();
-                outcome.open = false;
+        if self.confirm_stop {
+            if let Some(disconnect) = self.disconnect_dialog(ctx, &p, s) {
+                self.confirm_stop = false;
+                request_disconnect = disconnect;
             }
         }
-        if self.closing && !super::paste::ask_on_close(self.busy_transfers) {
-            self.closing = false;
+        if request_disconnect {
+            self.stop();
+            outcome.open = false;
         }
         if self.closing {
-            let p = Palette::of(ctx);
             match super::paste_window::close_dialog(ctx, &p, s, self.busy_transfers) {
                 Some(super::paste::CloseChoice::Keep) => {
                     self.stop();
@@ -2091,6 +2114,14 @@ impl Viewer {
         };
         let wheel_blocked = pointer.is_some_and(over_ui);
         events.retain(|event| {
+            if let egui::Event::Key {key, pressed, repeat, ..} = event {
+                if self.local_keys.contains(key) {
+                    if !*repeat {
+                        self.local_keys.remove(key);
+                    }
+                    return *pressed && !*repeat;
+                }
+            }
             let blocked = matches!(event, egui::Event::PointerMoved(pos) if over_ui(*pos))
                 || matches!(event, egui::Event::PointerButton { pos, pressed: true, .. } if over_ui(*pos))
                 || (wheel_blocked && matches!(event, egui::Event::MouseWheel { .. }));
@@ -2467,11 +2498,26 @@ mod control_flow_tests {
             }
         }
         fn draw(&mut self, events: Vec<egui::Event>) -> (egui::FullOutput, bool) {
-            let input = egui::RawInput {
+            self.draw_frame(events, false)
+        }
+        fn draw_frame(
+            &mut self,
+            events: Vec<egui::Event>,
+            close: bool,
+        ) -> (egui::FullOutput, bool) {
+            let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 events,
                 ..Default::default()
             };
+            if close {
+                input
+                    .viewports
+                    .entry(input.viewport_id)
+                    .or_default()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
             let mut remember = false;
             let output = self.ctx.run(input, |ctx| {
                 let outcome = self.viewer.pump(self.s);
@@ -2559,6 +2605,235 @@ mod control_flow_tests {
                         .then(|| t.galley.text().to_owned())
                 })
                 .collect()
+        }
+    }
+
+    fn escape(pressed: bool, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn escape_repeat_and_release_stay_on_the_local_side() {
+        for action in [icon::PHONE_DISCONNECT, icon::KEYBOARD, icon::DOTS_THREE] {
+            let mut screen = Screen::connected(&EN, PeerOs::Windows);
+            screen.click(action);
+            let mut events = screen.viewer.handle.offline_input();
+            screen.draw(vec![escape(true, false)]);
+            assert!(events.try_recv().is_err());
+            screen.draw(vec![escape(true, true)]);
+            screen.draw(vec![escape(false, false)]);
+            assert!(events.try_recv().is_err());
+            for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+                screen.draw(vec![escape(pressed, repeat)]);
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(peerdesk_core::input::InputEvent::Key { down, .. }) if down == pressed
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_power_keeps_mouse_press_and_release_in_the_modal() {
+        let mut screen = Screen::connected(&EN, PeerOs::Windows);
+        screen.click(icon::ARROWS_CLOCKWISE);
+        screen.click(EN.power_restart);
+        let pos = screen.position(EN.power_cancel);
+        let mut events = screen.viewer.handle.offline_input();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        screen.draw(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+        screen.draw(vec![pointer(false)]);
+        screen.draw(vec![]);
+        assert!(screen.viewer.power.can_ask());
+        assert!(events.try_recv().is_err());
+    }
+
+    fn key_down(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn local_power_confirmation_never_sends_keystrokes_to_the_desktop() {
+        let mut screen = Screen::connected(&ZH, PeerOs::Windows);
+        screen.click(icon::ARROWS_CLOCKWISE);
+        screen.click(ZH.power_shutdown);
+        screen.position(ZH.power_cancel);
+        screen.draw(vec![key_down(egui::Key::A)]);
+        assert!(!screen.viewer.input.anything_down());
+        screen.draw(vec![key_down(egui::Key::Escape)]);
+        assert!(screen.viewer.power.can_ask());
+        assert!(!screen.viewer.input.anything_down());
+    }
+
+    #[test]
+    fn local_escape_backs_out_one_level_without_disconnect_or_remote_input() {
+        for action in [icon::PHONE_DISCONNECT, icon::DOTS_THREE] {
+            let mut screen = Screen::connected(&EN, PeerOs::Windows);
+            screen.click(action);
+            assert!(screen.viewer.confirm_stop || screen.viewer.assistant_options);
+            screen.draw(vec![key_down(egui::Key::Escape)]);
+            assert!(!screen.viewer.confirm_stop && !screen.viewer.assistant_options);
+            assert!(screen.viewer.assistant && screen.last.as_ref().is_some_and(|o| o.open));
+            assert!(!screen.viewer.input.anything_down());
+            screen.position(icon::KEYBOARD);
+        }
+    }
+
+    #[test]
+    fn escape_in_a_popup_stays_local_but_the_plain_toolbar_forwards_keys() {
+        let mut screen = Screen::connected(&ZH, PeerOs::Windows);
+        screen.click(icon::KEYBOARD);
+        assert!(egui::Popup::is_any_open(&screen.ctx));
+        screen.draw(vec![key_down(egui::Key::Escape)]);
+        assert!(!egui::Popup::is_any_open(&screen.ctx));
+        assert!(!screen.viewer.input.anything_down());
+        screen.draw(vec![key_down(egui::Key::A)]);
+        assert!(screen.viewer.input.anything_down());
+    }
+
+    #[test]
+    fn titlebar_close_asks_only_in_a_live_session_and_clicking_outside_is_local() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            let (out, _) = screen.draw_frame(vec![], true);
+            assert!(screen.viewer.confirm_stop && screen.last.as_ref().is_some_and(|o| o.open));
+            assert!(out
+                .viewport_output
+                .values()
+                .flat_map(|v| &v.commands)
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)));
+            screen.position(s.cancel);
+            let mut events = screen.viewer.handle.offline_input();
+            let pos = pos2(100., 200.);
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            screen.draw(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+            screen.draw(vec![pointer(false)]);
+            assert!(!screen.viewer.confirm_stop && screen.last.as_ref().is_some_and(|o| o.open));
+            assert!(events.try_recv().is_err());
+            screen.viewer.set_busy_transfers(3);
+            screen.draw_frame(vec![], true);
+            assert!(screen.viewer.closing && !screen.viewer.confirm_stop);
+            screen.click(s.close_xfer_back);
+            assert!(!screen.viewer.closing);
+            let mut starting = Screen::new(s, 320., 240.);
+            starting.draw_frame(vec![], true);
+            assert!(starting.last.as_ref().is_some_and(|o| !o.open));
+        }
+    }
+
+    #[test]
+    fn disconnect_prompt_handles_long_and_missing_device_names() {
+        for s in [&EN, &ZH] {
+            for name in ["  ", "Studio\nOffice", &"Workstation".repeat(200)] {
+                let mut screen = Screen::connected(s, PeerOs::Windows);
+                screen.viewer.demo = None;
+                screen.viewer.peer_name = name.into();
+                screen.viewer.title.clear();
+                screen.size = vec2(320., 240.);
+                screen.click(icon::PHONE_DISCONNECT);
+                screen.position(s.disconnect_prompt);
+                screen.position(if name.trim().is_empty() {
+                    s.remote_device
+                } else if name.contains('\n') {
+                    "Studio Office"
+                } else {
+                    "…"
+                });
+                screen.position(s.disconnect);
+                screen.click(s.cancel);
+                assert!(screen.last.as_ref().is_some_and(|o| o.open));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_disconnect_never_places_the_destructive_choice_under_the_opening_click() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.size = vec2(320., 240.);
+            let pos = screen.position(icon::PHONE_DISCONNECT);
+            screen.click(icon::PHONE_DISCONNECT);
+            screen.position(s.disconnect);
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            screen.draw(vec![
+                egui::Event::PointerMoved(pos),
+                press(true),
+                press(false),
+            ]);
+            assert!(screen.last.as_ref().is_some_and(|o| o.open));
+        }
+    }
+
+    #[test]
+    fn disconnect_confirmation_identifies_the_device_and_keeps_transfer_choices_visible() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.size = vec2(320., 240.);
+            screen.click(icon::PHONE_DISCONNECT);
+            let target = screen.viewer.device_name();
+            let at = screen.position(&target);
+            assert!(at.y > 70.);
+            screen.click(s.cancel);
+            screen.viewer.set_busy_transfers(1);
+            screen.click(icon::PHONE_DISCONNECT);
+            assert!(screen.viewer.closing && !screen.viewer.confirm_stop);
+            screen.position(&super::super::paste::close_text(1, s).0);
+            screen.position(s.close_xfer_keep);
+            screen.position(s.close_xfer_stop);
+            screen.click(s.close_xfer_back);
+            assert!(
+                !screen.viewer.closing
+                    && screen
+                        .last
+                        .as_ref()
+                        .is_some_and(|o| o.open && !o.stop_transfers)
+            );
+        }
+    }
+
+    #[test]
+    fn long_failure_still_allows_retry_in_a_small_window() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::new(s, 320., 240.);
+            screen.viewer.phase = ViewPhase::Ended {
+                status: crate::gui::state::Status::error("A long connection failure. ".repeat(30)),
+                summary: None,
+                route: None,
+                notice: None,
+            };
+            screen
+                .viewer
+                .set_reconnect(Box::new(ViewHandle::offline_ui), None);
+            screen.position(s.copy_details);
+            screen.click(s.retry);
+            assert!(matches!(screen.viewer.phase, ViewPhase::Connecting));
         }
     }
 
@@ -2716,8 +2991,7 @@ mod control_flow_tests {
             screen.position(icon::CARET_UP);
             screen.viewer.set_busy_transfers(1);
             screen.click(icon::PHONE_DISCONNECT);
-            assert!(screen.viewer.confirm_stop);
-            screen.click(s.disconnect);
+            assert!(!screen.viewer.confirm_stop);
             assert!(screen.viewer.closing);
             assert!(screen
                 .last

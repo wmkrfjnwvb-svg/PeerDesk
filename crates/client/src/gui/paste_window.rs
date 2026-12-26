@@ -639,58 +639,57 @@ pub fn close_dialog(
 ) -> Option<CloseChoice> {
     let (title, body) = paste::close_text(active, s);
     let mut choice = None;
-    // 压暗背后，挡住点击
-    egui::Area::new(egui::Id::new("close-xfer-shade"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(egui::Pos2::ZERO)
+    let screen = ctx.screen_rect();
+    let compact = screen.height() < 300. || screen.width() < 400.;
+    let padding = if compact { space::S12 } else { space::S24 };
+    let frame = egui::Frame::new()
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, p.line))
+        .corner_radius(theme::radius::PANEL)
+        .inner_margin(pad(padding, padding.min(space::S20)));
+    let _ = egui::Modal::new(egui::Id::new("close-xfer"))
+        .frame(frame)
         .show(ctx, |ui| {
-            let rect = ctx.screen_rect();
-            ui.painter()
-                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(110));
-            let _ = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-        });
-    egui::Area::new(egui::Id::new("close-xfer"))
-        .order(egui::Order::Tooltip)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0_f32, p.line))
-                .corner_radius(theme::radius::PANEL)
-                .inner_margin(pad(space::S24, space::S20))
+            ui.set_width((screen.width() - space::S24).clamp(240., 420.) - 2. * padding);
+            ui.spacing_mut().item_spacing.y = space::S8;
+            ui.label(text(&title, font::SUBTITLE, Weight::Semibold));
+            // 缩小窗口时只滚动说明，避免把取消或停止按钮挤出屏幕。
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height((screen.height() - 166.).max(32.))
                 .show(ui, |ui| {
-                    ui.set_width(
-                        (ctx.screen_rect().width() - space::S24).clamp(240., 420.)
-                            - 2. * space::S24,
-                    );
-                    ui.label(text(&title, font::SUBTITLE, Weight::Semibold));
-                    ui.add_space(space::S8);
                     ui.add(egui::Label::new(RichText::new(body).color(p.muted)).wrap());
-                    ui.add_space(space::S20);
-                    ui.horizontal_wrapped(|ui| {
-                        let keep =
-                            primary_button(ui, p, s.close_xfer_keep, ControlSize::Medium, true);
-                        if ui.memory(|m| m.focused().is_none()) {
-                            keep.request_focus();
-                        }
-                        if keep.clicked() {
-                            choice = Some(CloseChoice::Keep);
-                        }
-                        if secondary_button(ui, p, s.close_xfer_back, ControlSize::Medium, true)
-                            .clicked()
-                        {
-                            choice = Some(CloseChoice::Back);
-                        }
-                    });
-                    ui.add_space(space::S8);
-                    let stop = egui::Button::new(
-                        text(s.close_xfer_stop, font::BODY, Weight::Medium).color(p.problem.text),
-                    )
-                    .frame(false);
-                    if ui.add(stop).clicked() {
-                        choice = Some(CloseChoice::Stop);
-                    }
                 });
+            if !compact {
+                ui.add_space(space::S8);
+            }
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), space::S36),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let keep = primary_button(ui, p, s.close_xfer_keep, ControlSize::Medium, true);
+                    if ui.memory(|m| m.focused().is_none()) {
+                        keep.request_focus();
+                    }
+                    if keep.clicked() {
+                        choice = Some(CloseChoice::Keep);
+                    }
+                    if secondary_button(ui, p, s.close_xfer_back, ControlSize::Medium, true)
+                        .clicked()
+                    {
+                        choice = Some(CloseChoice::Back);
+                    }
+                },
+            );
+            ui.separator();
+            let stop = egui::Button::new(
+                text(s.close_xfer_stop, font::BODY, Weight::Medium).color(p.problem.text),
+            )
+            .frame(false)
+            .min_size(vec2(0., space::S28));
+            if ui.add(stop).clicked() {
+                choice = Some(CloseChoice::Stop);
+            }
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         choice = Some(CloseChoice::Back);

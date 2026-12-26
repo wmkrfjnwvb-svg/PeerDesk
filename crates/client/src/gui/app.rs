@@ -1226,9 +1226,15 @@ impl App {
             }
             // 即便当前选中了文件或终端，下面的最近连接仍可直接启动远程桌面。
             ui.add_space(space::S4);
-            ui.horizontal(|ui| {
-                latency_choice(ui, p, s, &mut self.low_latency_test, true);
-            });
+            // 文件和终端不会使用桌面编码选项，切回远程桌面时保留之前的选择。
+            if self.connect_mode == Intent::Remote {
+                ui.horizontal(|ui| {
+                    latency_choice(ui, p, s, &mut self.low_latency_test, true);
+                });
+            } else {
+                // 切换入口时不挪动下方的连接反馈或最近设备。
+                ui.allocate_space(egui::vec2(0., space::S28));
+            }
             self.connect_feedback(ui, p);
         });
         // 没填就点：错误显示在输入框标签处，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
