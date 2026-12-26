@@ -6,6 +6,7 @@ use peerdesk_core::signal::format_code;
 
 use super::i18n::Strings;
 use super::reasons;
+use super::relay::ServerKind;
 use super::session::{HostEvent, Summary, ViewEvent};
 use peerdesk_net::reason::{Failure, Reason};
 use peerdesk_net::rendezvous::Path as Route;
@@ -397,8 +398,9 @@ impl ViewPhase {
 
 /// 路径的名字。
 #[must_use]
-pub const fn route_name(route: Option<Route>, s: &Strings) -> &'static str {
+pub const fn route_name(route: Option<Route>, kind: ServerKind, s: &Strings) -> &'static str {
     match route {
+        Some(Route::Direct) if matches!(kind, ServerKind::None) => s.ip_direct,
         Some(Route::Direct) => s.direct,
         Some(Route::Relay) => s.relay,
         None => s.not_available,
@@ -1040,9 +1042,15 @@ mod tests {
         );
         assert_eq!(ViewPhase::Connecting.headline(s), EN.connecting);
 
-        assert_eq!(route_name(Some(Route::Direct), s), "direct");
-        assert_eq!(route_name(Some(Route::Relay), s), "relay");
-        assert_eq!(route_name(None, s), "n/a");
+        assert_eq!(
+            route_name(Some(Route::Direct), ServerKind::Official, s),
+            "P2P"
+        );
+        assert_eq!(
+            route_name(Some(Route::Relay), ServerKind::Official, s),
+            "relay"
+        );
+        assert_eq!(route_name(None, ServerKind::None, s), "n/a");
         assert_eq!(
             Status::info("x"),
             Status {

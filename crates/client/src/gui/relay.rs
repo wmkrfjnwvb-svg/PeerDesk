@@ -264,13 +264,19 @@ pub fn explain_timeout(status: &mut Status, expired: bool, s: &Strings) {
     }
 }
 
-/// 连接徽标：直连 · 58 ms / 中继 · 22 ms（还没量到往返时只写路径）。
+/// 连接徽标：P2P · 58 ms / 中继 · 22 ms（还没量到往返时只写路径）。
 #[must_use]
-pub fn badge(route: Route, rtt: Option<Duration>, s: &Strings) -> String {
-    let name = match route {
-        Route::Direct => s.badge_direct,
-        Route::Relay => s.badge_relay,
+pub fn badge(route: Route, kind: ServerKind, rtt: Option<Duration>, s: &Strings) -> String {
+    let name = match (route, kind) {
+        (Route::Direct, ServerKind::None) => s.ip_direct,
+        (Route::Direct, _) => s.badge_direct,
+        (Route::Relay, _) => s.badge_relay,
     };
+    with_rtt(name, rtt)
+}
+
+/// 工具条、网络面板共用相同的往返时间格式。
+pub(super) fn with_rtt(name: &str, rtt: Option<Duration>) -> String {
     match rtt {
         Some(rtt) => format!(
             "{name} · {} ms",
@@ -380,7 +386,7 @@ impl Mover {
 }
 
 /// 网络状态面板里能换到哪条路径。直接连地址的会话没有服务器可问，不能换；设置是“不用中继”时
-/// 不碰中继，所以不给“改用中继”（已经在中继上的，改回直连照常给）。
+/// 不碰中继，所以不给“改用中继”（已经在中继上的，仍可改用 P2P）。
 #[must_use]
 pub const fn switch_to(route: Route, kind: ServerKind, setting: RelayPolicy) -> Option<Route> {
     if !kind.can_switch() {

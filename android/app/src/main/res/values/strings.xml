@@ -35,7 +35,7 @@
     <string name="back_again_to_disconnect">Press back again to disconnect</string>
     <string name="export_diagnostics">Export diagnostics</string>
     <string name="diag_share_title">PeerDesk diagnostics</string>
-    <string name="route_direct">Direct</string>
+    <string name="route_direct">P2P</string>
     <string name="route_relay">Relay</string>
 
     <!-- 状态行 -->

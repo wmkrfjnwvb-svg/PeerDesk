@@ -1148,7 +1148,7 @@ pub struct Strings {
     pub relay_countdown: &'static str,
     /// 弹框没人点、按取消处理后的说明，`{n}` 是等了多少秒。
     pub relay_timed_out: &'static str,
-    /// 工具条徽标：直连。
+    /// 工具条徽标：设备间的 P2P 连接。
     pub badge_direct: &'static str,
     /// 工具条徽标：中继。
     pub badge_relay: &'static str,
@@ -1164,7 +1164,7 @@ pub struct Strings {
     pub relay_used: &'static str,
     /// 按钮：改用中继。
     pub switch_to_relay: &'static str,
-    /// 按钮：改回直连。
+    /// 按钮：改用 P2P。
     pub switch_to_direct: &'static str,
     /// 改用中继按钮旁的说明（官方服务器）。
     pub switch_note_quota: &'static str,
@@ -1172,9 +1172,9 @@ pub struct Strings {
     pub switch_note: &'static str,
     /// 工具条：正在改用中继。
     pub switching_relay: &'static str,
-    /// 工具条：正在改回直连。
+    /// 工具条：正在改用 P2P。
     pub switching_direct: &'static str,
-    /// 工具条提示：改回直连没成功。
+    /// 工具条提示：改用 P2P 失败。
     pub switch_failed_direct: &'static str,
     /// 工具条提示：改用中继没成功。
     pub switch_failed_relay: &'static str,
@@ -1518,7 +1518,7 @@ pub const ZH: Strings = Strings {
     latency: "画面延迟",
     path: "路径",
     resolution: "分辨率",
-    direct: "直连",
+    direct: "P2P 直连",
     relay: "中继",
     not_available: "暂无",
     live_stats_pending: "会话结束时给出",
@@ -1984,7 +1984,7 @@ pub const ZH: Strings = Strings {
     relay_use: "使用中继连接",
     relay_countdown: "{n} 秒内不选就按取消处理",
     relay_timed_out: "{n} 秒内没有选择，按取消处理。",
-    badge_direct: "直连",
+    badge_direct: "P2P",
     badge_relay: "中继",
     relay_preview_short: "预览版 · 中继不计费",
     relay_own_server: "自建服务器",
@@ -1992,13 +1992,13 @@ pub const ZH: Strings = Strings {
     relay_sidebar_usage_hint: "只统计当前打开的会话，关闭后不保留。",
     relay_used: "本次中继 {size}",
     switch_to_relay: "改用中继",
-    switch_to_direct: "改回直连",
+    switch_to_direct: "改用 P2P",
     switch_note_quota: "用中继额度，切换时画面停约 1 秒",
     switch_note: "切换时画面停约 1 秒",
     switching_relay: "正在改用中继…",
-    switching_direct: "正在改回直连…",
-    switch_failed_direct: "没能改回直连，继续用中继。",
-    switch_failed_relay: "没能改用中继，继续直连。",
+    switching_direct: "正在改用 P2P…",
+    switch_failed_direct: "没能改用 P2P，继续用中继。",
+    switch_failed_relay: "没能改用中继，继续使用 P2P。",
     perm_check_title: "权限检查",
     perm_check_fix: "去授权",
     xfer_to_top: "置顶",
@@ -2214,7 +2214,7 @@ pub const EN: Strings = Strings {
     latency: "frame latency",
     path: "path",
     resolution: "resolution",
-    direct: "direct",
+    direct: "P2P",
     relay: "relay",
     not_available: "n/a",
     live_stats_pending: "shown when the session ends",
@@ -2680,7 +2680,7 @@ pub const EN: Strings = Strings {
     relay_use: "Connect via relay",
     relay_countdown: "Cancels in {n} s if you don't choose",
     relay_timed_out: "No choice was made within {n} seconds, so the connection was cancelled.",
-    badge_direct: "Direct",
+    badge_direct: "P2P",
     badge_relay: "Relay",
     relay_preview_short: "Preview · relay is free",
     relay_own_server: "Self-hosted server",
@@ -2688,13 +2688,13 @@ pub const EN: Strings = Strings {
     relay_sidebar_usage_hint: "Includes open sessions only. Closing a session removes its usage.",
     relay_used: "Relayed {size}",
     switch_to_relay: "Switch to relay",
-    switch_to_direct: "Switch back to direct",
+    switch_to_direct: "Switch to P2P",
     switch_note_quota: "Uses relay data; the screen pauses about 1 second while switching",
     switch_note: "The screen pauses about 1 second while switching",
     switching_relay: "Switching to relay…",
-    switching_direct: "Switching back to direct…",
-    switch_failed_direct: "Couldn't switch back to direct, so the relay stays on.",
-    switch_failed_relay: "Couldn't switch to the relay, so the direct connection stays on.",
+    switching_direct: "Switching to P2P…",
+    switch_failed_direct: "Couldn't switch to P2P, so the relay stays on.",
+    switch_failed_relay: "Couldn't switch to the relay, so the P2P connection stays on.",
     perm_check_title: "Permission check",
     perm_check_fix: "Grant access",
     xfer_to_top: "Move to top",

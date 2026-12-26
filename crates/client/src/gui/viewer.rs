@@ -149,7 +149,7 @@ pub struct Viewer {
 /// 工具条、弹框显示的往返、路径、流量换成这里摆的数，好在一台机器上截到各个状态（只给截图用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayDemo {
-    /// 直连 · 58 ms。
+    /// P2P · 58 ms。
     Direct,
     /// 中继 · 22 ms，本次中继 120 MB（打不通时同意了中继，直连没通过）。
     Relay,
@@ -1138,7 +1138,7 @@ impl Viewer {
                                 ctx.request_repaint();
                             }
                             ui.separator();
-                            // 设备名；后面是连接徽标（直连 · 58 ms / 中继 · 22 ms）、本次中继流量、额度
+                            // 设备名；后面是连接徽标（P2P · 58 ms / 中继 · 22 ms）、本次中继流量、额度
                             let name = if self.demo.is_some() {
                                 self.device_name()
                             } else {
@@ -1168,7 +1168,7 @@ impl Viewer {
                                 }
                                 ViewPhase::Connected { route, .. } => {
                                     let route = counts.route.unwrap_or(*route);
-                                    let base = relay::badge(route, counts.rtt, s);
+                                    let base = relay::badge(route, kind, counts.rtt, s);
                                     let calm = match route {
                                         Route::Direct => Signal::Direct,
                                         Route::Relay => Signal::Relay,
@@ -1180,7 +1180,7 @@ impl Viewer {
                                             let (short, hint) = net_texts(cause, s);
                                             // 状态按钮只放一个指标，优先显示异常。完整往返保留在详情里。
                                             net_hint = Some(format!("{base} · {short}\n{hint}"));
-                                            let base = relay::badge(route, None, s);
+                                            let base = relay::badge(route, kind, None, s);
                                             let color = if level == NetLevel::Poor {
                                                 Signal::Problem
                                             } else {
@@ -1227,7 +1227,7 @@ impl Viewer {
                                         .size()
                                         .x
                                         <= max_text;
-                                (!fits).then(|| relay::badge(r, None, s))
+                                (!fits).then(|| relay::badge(r, kind, None, s))
                             });
                             let expandable = live && route.is_some();
                             let shown = if vertical && expandable {
@@ -1778,7 +1778,7 @@ impl Viewer {
 
         // 详情面板：两端的网络、画面、编解码（工具条“详情”按钮或 F12 打开）
         if self.overlay {
-            let route = route_name(counts.route.or(self.phase.route()), s);
+            let route = route_name(counts.route.or(self.phase.route()), kind, s);
             let path = match self.phase.detail() {
                 "" => route.to_owned(),
                 detail => format!("{route} · {detail}"),
@@ -1878,7 +1878,7 @@ impl Viewer {
             ui,
             p,
             icon::WIFI_HIGH,
-            &relay::badge(route, counts.rtt, s),
+            &relay::with_rtt(route_name(Some(route), kind, s), counts.rtt),
             cause.as_deref().unwrap_or_default(),
         );
         if !short && !self.phase.detail().is_empty() && self.demo.is_none() {
@@ -3147,6 +3147,9 @@ mod control_flow_tests {
                         "{sample:?}, {w}: {labels:?}"
                     );
                     screen.position(&loss);
+                    if to == Route::Relay {
+                        screen.position(s.direct);
+                    }
                     screen.position(relay::switch_label(to, s));
                     screen.draw(vec![escape(true, false)]);
                     screen.draw(vec![escape(false, false)]);
@@ -3157,6 +3160,21 @@ mod control_flow_tests {
                     assert_eq!(screen.viewer.mover.moving(Instant::now()), Some(to));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn entering_an_ip_keeps_its_own_network_label_and_has_no_relay_action() {
+        for s in [&ZH, &EN] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.viewer.demo = None;
+            screen.size = vec2(320., 240.);
+            screen.click(s.ip_direct);
+            assert!(egui::Popup::is_any_open(&screen.ctx));
+            assert!(!screen
+                .labels()
+                .iter()
+                .any(|text| text.contains(s.switch_to_relay) || text.contains(s.badge_direct)));
         }
     }
 

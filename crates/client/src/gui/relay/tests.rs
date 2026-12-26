@@ -270,14 +270,33 @@ fn counts(route: Option<Route>, direct_us: Option<u64>, relay_us: Option<u64>) -
 #[test]
 fn the_badge_and_the_relayed_bytes() {
     assert_eq!(
-        badge(Route::Direct, Some(Duration::from_micros(58_400)), &ZH),
-        "直连 · 58 ms"
+        badge(
+            Route::Direct,
+            ServerKind::Official,
+            Some(Duration::from_micros(58_400)),
+            &ZH
+        ),
+        "P2P · 58 ms"
     );
     assert_eq!(
-        badge(Route::Relay, Some(Duration::from_micros(21_500)), &EN),
+        badge(
+            Route::Relay,
+            ServerKind::Official,
+            Some(Duration::from_micros(21_500)),
+            &EN
+        ),
         "Relay · 22 ms"
     );
-    assert_eq!(badge(Route::Relay, None, &ZH), "中继");
+    assert_eq!(badge(Route::Relay, ServerKind::Official, None, &ZH), "中继");
+    assert_eq!(
+        badge(Route::Direct, ServerKind::SelfHosted, None, &EN),
+        "P2P"
+    );
+    assert_eq!(badge(Route::Direct, ServerKind::None, None, &ZH), "IP 直连");
+    assert_eq!(
+        badge(Route::Direct, ServerKind::None, None, &EN),
+        "Direct IP"
+    );
     let on_relay = counts(Some(Route::Relay), None, Some(22_000));
     assert_eq!(
         relay_used(&on_relay, &ZH),
@@ -294,7 +313,7 @@ fn the_badge_and_the_relayed_bytes() {
     assert_eq!(relay_used(&counts(None, None, None), &ZH), None);
 }
 
-/// 能换到哪条路径：直接连地址的不能换；“不用中继”时不给改用中继，已经在中继上的照常能改回直连。
+/// 能换到哪条路径：直接连地址的不能换；“不用中继”时不给改用中继，已经在中继上的照常能改用 P2P。
 #[test]
 fn switching_respects_the_setting() {
     let official = ServerKind::Official;
@@ -322,7 +341,7 @@ fn switching_respects_the_setting() {
 #[test]
 fn switch_buttons_say_what_happens() {
     assert_eq!(switch_label(Route::Relay, &ZH), "改用中继");
-    assert_eq!(switch_label(Route::Direct, &ZH), "改回直连");
+    assert_eq!(switch_label(Route::Direct, &ZH), "改用 P2P");
     assert_eq!(
         switch_note(Route::Relay, ServerKind::Official, &ZH),
         "用中继额度，切换时画面停约 1 秒"
@@ -357,9 +376,9 @@ fn the_mover_has_an_exit_from_every_state() {
     mover.connected(Route::Relay);
     assert_eq!(mover.moving(t0), None);
 
-    // 改回直连没换成：提示原因，留在中继上
+    // 改用 P2P 失败：提示原因，留在中继上
     mover.start(Route::Direct, t0);
-    assert_eq!(mover.progress(t0, &EN), Some("Switching back to direct…"));
+    assert_eq!(mover.progress(t0, &EN), Some("Switching to P2P…"));
     mover.failed(
         Route::Direct,
         Reason::NoRoute,
@@ -371,7 +390,7 @@ fn the_mover_has_an_exit_from_every_state() {
     assert_eq!(
         line,
         format!(
-            "没能改回直连，继续用中继。{}",
+            "没能改用 P2P，继续用中继。{}",
             reason_text(Reason::NoRoute, ZH.lang).cause
         )
     );
@@ -380,7 +399,7 @@ fn the_mover_has_an_exit_from_every_state() {
     mover.failed(Route::Relay, Reason::ServerUnreachable, "x".into(), t0);
     let (line, _) = mover.failure(t0, &EN).unwrap();
     assert!(
-        line.starts_with("Couldn't switch to the relay, so the direct connection stays on. "),
+        line.starts_with("Couldn't switch to the relay, so the P2P connection stays on. "),
         "{line}"
     );
     // 再发要求：旧的提示清掉；超过时限没有结论就不再显示“正在切换”
