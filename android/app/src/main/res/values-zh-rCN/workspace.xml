@@ -31,4 +31,5 @@
     <string name="workspace_limit">一次最多可选择 50 个文件。</string>
     <string name="workspace_axis">换向</string>
     <string name="workspace_performance">%1$d × %2$d  ·  解码 %3$d ms  ·  排队 %4$d ms</string>
+    <string name="workspace_back_more">返回更多操作</string>
 </resources>

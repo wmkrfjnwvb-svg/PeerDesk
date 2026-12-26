@@ -35,4 +35,8 @@
     <string name="mt_backspace">退格键</string>
     <string name="mt_hidden">输入已隐藏</string>
     <string name="mt_dismiss">关闭提示</string>
+    <string name="mt_discard_title">丢弃未发送的命令？</string>
+    <string name="mt_discard_body">关闭终端后，未发送的命令将丢失。</string>
+    <string name="mt_discard_close">丢弃并关闭</string>
+    <string name="mt_switch_draft">切换后会丢弃未发送的命令并结束当前会话，需重新验证身份。</string>
 </resources>

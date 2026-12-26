@@ -238,7 +238,8 @@ class TouchRouter(private val tapSlopPx: Float = 8f) {
                 }
                 Role.Close -> if (up && hitTest?.invoke(op.x, op.y) == Zone.Close) mouse.add(MouseEvent.Collapse)
                 is Role.Mini -> {
-                    if (move) {
+                    // 快速拖动可能只收到按下和抬起。判定点击前也要计入最后一段位移。
+                    if ((move || up) && (op.x != role.lastX || op.y != role.lastY)) {
                         if (!role.moved && hypot(op.x - role.downX, op.y - role.downY) > tapSlopPx) role.moved = true
                         if (role.moved) {
                             // 第一次超过阈值时把之前走过的那段也补上，小图标不会落后手指

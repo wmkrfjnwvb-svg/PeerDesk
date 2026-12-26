@@ -30,3 +30,12 @@ class BackPressTracker(private val windowMs: Long = 2000L, private val clock: ()
         firstAt = null
     }
 }
+
+/** 对端名只作补充说明，不能用换行或方向控制符挤走断开提示。按码点截断，避免拆开代理对。 */
+internal fun disconnectPeerLabel(raw: String?): String? {
+    val name = raw?.replace(Regex("[\\p{Z}\\p{Cc}\\p{Cf}]+"), " ")?.trim().orEmpty()
+    if (name.isEmpty()) return null
+    val limit = 18
+    return if (name.codePointCount(0, name.length) <= limit) name
+    else name.substring(0, name.offsetByCodePoints(0, limit - 1)) + "…"
+}

@@ -87,19 +87,24 @@ internal fun MobileToolsScreen(
             if (activity?.isChangingConfigurations != true) model.close()
         }
     }
-    var confirm by remember { mutableStateOf(false) }
-    fun close() { if (model.transfer != null || model.toSave != null) confirm = true else onClose() }
+    // 草稿可能含口令，仅随当前工具保存在内存中，不写入系统保存状态。
+    val draft = remember(model, terminal) { mutableStateOf("") }
+    val hasDraft by remember(draft) { derivedStateOf { terminal && draft.value.isNotEmpty() } }
+    var confirm by remember(model, terminal) { mutableStateOf(false) }
+    fun close() {
+        if (hasDraft || model.transfer != null || model.toSave != null) confirm = true else onClose()
+    }
     BackHandler { if (!terminal && model.canGoBack) model.back() else close() }
     if (confirm) {
         AlertDialog(onDismissRequest = { confirm = false }, shape = RoundedCornerShape(16.dp),
-            containerColor = MaterialTheme.colorScheme.surface, title = { Text(stringResource(R.string.mt_stop_title)) },
-            text = { Text(stringResource(R.string.mt_stop_body)) },
+            containerColor = MaterialTheme.colorScheme.surface, title = { Text(stringResource(if (hasDraft) R.string.mt_discard_title else R.string.mt_stop_title)) },
+            text = { Text(stringResource(if (hasDraft) R.string.mt_discard_body else R.string.mt_stop_body)) },
             confirmButton = {
                 TextButton(onClick = onClose, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                    Text(stringResource(R.string.mt_stop))
+                    Text(stringResource(if (hasDraft) R.string.mt_discard_close else R.string.mt_stop))
                 }
             },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.mt_continue)) } })
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(if (hasDraft) R.string.mt_cancel else R.string.mt_continue)) } })
     }
     val colors = MaterialTheme.colorScheme
     // Measure after system bars, cutouts and IME. Orientation alone misses split-screen
@@ -110,7 +115,7 @@ internal fun MobileToolsScreen(
         val width = maxWidth
         var typeSize by remember { mutableIntStateOf(14) }
         Column(Modifier.fillMaxSize()) {
-            if (!short) ToolHeader(model, terminal, code, compact, ::close, typeSize, onSwitch, width) { typeSize = it }
+            if (!short) ToolHeader(model, terminal, hasDraft, code, compact, ::close, typeSize, onSwitch, width) { typeSize = it }
             if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             model.notice?.let {
                 Surface(color = if (it.error) colors.errorContainer else colors.primaryContainer,
@@ -131,7 +136,7 @@ internal fun MobileToolsScreen(
                 val keyWidth = if (short || (compact && width >= 480.dp)) {
                     (width - 300.dp - if (short) 48.dp else 0.dp).coerceAtLeast(76.dp)
                 } else null
-                TerminalPanel(model, compact, inlineClose, keyWidth, typeSize)
+                TerminalPanel(model, compact, inlineClose, keyWidth, typeSize, draft)
             } else {
                 FilePanel(model, compact, inlineClose, showUploadLabel = width >= 460.dp * LocalDensity.current.fontScale,
                     paired = width >= 740.dp && !short && LocalDensity.current.fontScale <= 1.4f)
@@ -148,7 +153,7 @@ private fun CloseTool(close: () -> Unit) {
 }
 
 @Composable
-private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, compact: Boolean, close: () -> Unit, typeSize: Int, onSwitch: ((DeviceAction) -> Unit)?, width: Dp, resize: (Int) -> Unit) {
+private fun ToolHeader(model: MobileToolModel, terminal: Boolean, hasDraft: Boolean, code: String, compact: Boolean, close: () -> Unit, typeSize: Int, onSwitch: ((DeviceAction) -> Unit)?, width: Dp, resize: (Int) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val label = stringResource(when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait })
     val color = when {
@@ -195,7 +200,7 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, 
                 }
                 Spacer(Modifier.weight(1f))
                 TextButton({
-                    if (model.transfer != null || model.toSave != null) close() else ending = true
+                    if (hasDraft || model.transfer != null || model.toSave != null) close() else ending = true
                 }, colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
                     modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp)) {
@@ -213,7 +218,7 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, code: String, 
                 val title = stringResource(R.string.workspace_switch, stringResource(destination.title))
                 AlertDialog(onDismissRequest = { switching = null },
                     title = { Text(title) },
-                    text = { Text(stringResource(R.string.workspace_warn)) },
+                    text = { Text(stringResource(if (hasDraft) R.string.mt_switch_draft else R.string.workspace_warn)) },
                     confirmButton = {
                         TextButton({ switching = null; onSwitch(destination) },
                             enabled = model.transfer == null && model.toSave == null) { Text(title) }
@@ -521,8 +526,9 @@ private val terminalKeys = listOf("Ctrl+C" to "\u0003", "Tab" to "\t", "Esc" to 
 @Composable
 private fun ColumnScope.TerminalPanel(
     model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, keyWidth: Dp?, typeSize: Int,
+    draft: MutableState<String>,
 ) {
-    var command by remember { mutableStateOf("") }
+    var command by draft
     var hidden by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     fun submit() {

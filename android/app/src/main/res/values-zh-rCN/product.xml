@@ -50,4 +50,11 @@
     <string name="mobile_server_title">连接服务器</string>
     <string name="mobile_official_reset">恢复官方服务器</string>
     <string name="mobile_server_save_note">服务器地址会自动保存。账号服务始终使用 peerdesk.cn。</string>
+    <string name="recent_remove_title">从最近连接中移除？</string>
+    <string name="recent_remove_note">同时清除本机为这台设备保存的密码。</string>
+    <string name="recent_remove_action">移除</string>
+    <string name="book_remove_cloud">将从当前账号的云端设备簿删除这条记录。本机保存的密码会保留。</string>
+    <string name="book_remove_local">仅从本机设备簿删除这条记录。已保存的密码会保留。</string>
+    <string name="recent_clear_filters">清空搜索和筛选</string>
+    <string name="recent_close_search">关闭搜索</string>
 </resources>

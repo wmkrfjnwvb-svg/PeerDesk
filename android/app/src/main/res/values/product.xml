@@ -50,4 +50,11 @@
     <string name="mobile_server_title">Connection server</string>
     <string name="mobile_official_reset">Use default server</string>
     <string name="mobile_server_save_note">The server address is saved automatically. Account services use peerdesk.cn.</string>
+    <string name="recent_remove_title">Remove from recent devices?</string>
+    <string name="recent_remove_note">This also clears any password saved locally for this connection.</string>
+    <string name="recent_remove_action">Remove</string>
+    <string name="book_remove_cloud">This removes the device from your cloud list. Locally saved passwords are kept.</string>
+    <string name="book_remove_local">This removes the device only from your local list. Saved passwords are kept.</string>
+    <string name="recent_clear_filters">Clear search and filters</string>
+    <string name="recent_close_search">Close search</string>
 </resources>

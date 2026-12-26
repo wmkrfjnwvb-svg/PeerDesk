@@ -35,4 +35,8 @@
     <string name="mt_backspace">Backspace</string>
     <string name="mt_hidden">Hidden input</string>
     <string name="mt_dismiss">Dismiss message</string>
+    <string name="mt_discard_title">Discard unsent command?</string>
+    <string name="mt_discard_body">Closing the terminal will discard the command you have not sent.</string>
+    <string name="mt_discard_close">Discard and close</string>
+    <string name="mt_switch_draft">Switching will discard the unsent command and end this session. You will need to sign in again.</string>
 </resources>

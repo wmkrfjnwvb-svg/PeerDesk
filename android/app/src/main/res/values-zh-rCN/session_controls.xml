@@ -7,7 +7,10 @@
     <string name="session_hide_keyboard">收起键盘</string>
     <string name="toolbar_info">连接详情</string>
     <string name="toolbar_axis">切换工具栏方向</string>
-    <string name="toolbar_confirm">结束与 %1$s 的会话？</string>
+    <string name="toolbar_confirm">断开远程连接？</string>
+    <string name="toolbar_disconnect_peer">再次访问“%1$s”需要重新连接。</string>
+    <string name="toolbar_disconnect_unknown">再次访问这台设备需要重新连接。</string>
+    <string name="toolbar_disconnecting">正在断开…</string>
     <string name="mt_smaller">减小字号</string>
     <string name="mt_larger">增大字号</string>
     <string name="toolbar_reconnect">结束当前远控并重新连接这台设备？工具连接需要单独验证权限。</string>

@@ -62,6 +62,31 @@ class ProductUiTest {
         app.onNodeWithText(name).assertIsDisplayed()
     }
 
+    @Test fun recentRemovalRequiresConfirmationAndEmptySearchCanBeReset() {
+        ready()
+        val peer = RecentDevice("", "261783502", "Studio", PeerOs.Windows)
+        app.runOnIdle {
+            val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            @Suppress("UNCHECKED_CAST")
+            val input = PeerDeskViewModel::class.java.getDeclaredField("_ui").apply {
+                isAccessible = true
+            }.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<UiState>
+            input.value = vm.ui.value.copy(recent = listOf(peer))
+        }
+        icon(R.string.workspace_search).performScrollTo().performClick()
+        text(R.string.workspace_search).performScrollTo().performTextInput("missing")
+        text(R.string.device_empty_search).performScrollTo().assertIsDisplayed()
+        text(R.string.recent_clear_filters).performScrollTo().performClick()
+        icon(R.string.recent_more, peer.name).performScrollTo().performClick()
+        text(R.string.recent_remove).performClick()
+        text(R.string.recent_remove_note).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        icon(R.string.recent_more, peer.name).performScrollTo().performClick()
+        text(R.string.recent_remove).performClick()
+        text(R.string.recent_remove_action).performClick()
+        icon(R.string.recent_more, peer.name).assertDoesNotExist()
+    }
+
     @Test fun deviceBookAcceptsFormattedCodesAndPromptsBeforeOpeningEachTool() {
         ready()
         addDevice()
@@ -88,6 +113,10 @@ class ProductUiTest {
         text(R.string.device_empty_search).assertIsDisplayed()
         icon(R.string.device_clear_search).performClick()
         app.onNodeWithText("Studio").assertIsDisplayed()
+        icon(R.string.recent_more, "Studio").performClick()
+        text(R.string.book_delete).performClick()
+        text(R.string.book_remove_local).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
         icon(R.string.recent_more, "Studio").performClick()
         text(R.string.book_delete).performClick()
         app.onNode(hasText(app.activity.getString(R.string.book_delete)) and hasClickAction()).performClick()

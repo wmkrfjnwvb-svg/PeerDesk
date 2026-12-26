@@ -156,6 +156,18 @@ class MouseAssistTest {
         assertTrue(up.touches.isEmpty())
     }
 
+    @Test fun miniDragCanCrossSlopOnlyOnRelease() {
+        val router = TouchRouter(8f).also { it.hitTest = { _, _ -> Zone.Mini } }
+        route(router, MotionEvent.ACTION_DOWN, 0, Triple(1, 10f, 20f))
+        val up = route(router, MotionEvent.ACTION_UP, 0, Triple(1, 40f, 60f))
+        assertEquals(listOf<MouseEvent>(MouseEvent.MiniMove(30f, 40f), MouseEvent.DragEnd), up.mouse)
+        assertTrue(up.touches.isEmpty())
+        route(router, MotionEvent.ACTION_DOWN, 0, Triple(1, 10f, 20f))
+        route(router, MotionEvent.ACTION_MOVE, 0, Triple(1, 40f, 60f))
+        val last = route(router, MotionEvent.ACTION_UP, 0, Triple(1, 45f, 61f))
+        assertEquals(listOf<MouseEvent>(MouseEvent.MiniMove(5f, 1f), MouseEvent.DragEnd), last.mouse)
+    }
+
     @Test fun miniDoesNotSendInputsAndOutsideIsForwarded() {
         val mini = miniLayout(cw, ch, 1f, 0.5f, sizes)
         val r = TouchRouter(8f).also { it.hitTest = { x, y -> if (mini.contains(x, y)) Zone.Mini else null } }

@@ -7,7 +7,10 @@
     <string name="session_hide_keyboard">Hide keyboard</string>
     <string name="toolbar_info">Connection details</string>
     <string name="toolbar_axis">Rotate toolbar</string>
-    <string name="toolbar_confirm">Disconnect from %1$s?</string>
+    <string name="toolbar_confirm">Disconnect remote session?</string>
+    <string name="toolbar_disconnect_peer">To access %1$s again, you’ll need to reconnect.</string>
+    <string name="toolbar_disconnect_unknown">To access this device again, you’ll need to reconnect.</string>
+    <string name="toolbar_disconnecting">Disconnecting…</string>
     <string name="mt_smaller">Decrease font size</string>
     <string name="mt_larger">Increase font size</string>
     <string name="toolbar_reconnect">End remote control and reconnect to the same device for this tool? The host must authorize the new connection.</string>

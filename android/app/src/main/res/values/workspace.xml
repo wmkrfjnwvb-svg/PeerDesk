@@ -31,4 +31,5 @@
     <string name="workspace_limit">Select up to 50 documents at once.</string>
     <string name="workspace_axis">Rotate</string>
     <string name="workspace_performance">%1$d × %2$d  ·  Decode %3$d ms  ·  Queue %4$d ms</string>
+    <string name="workspace_back_more">Back to more actions</string>
 </resources>

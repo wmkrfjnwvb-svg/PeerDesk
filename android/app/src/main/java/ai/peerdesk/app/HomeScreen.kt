@@ -431,12 +431,18 @@ private fun Devices(
     edit?.device?.let { device ->
         AlertDialog(onDismissRequest = { edit = null },
             title = { Text(stringResource(R.string.book_delete)) },
-            text = { Text(device.name + " · " + formatCode(device.code)) },
-            confirmButton = {
-                TextButton({ change(device, true) }) {
-                    Text(stringResource(R.string.book_delete), color = MaterialTheme.colorScheme.error)
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(formatCode(device.code) + " · " + device.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(if (cloud) R.string.book_remove_cloud else R.string.book_remove_local))
                 }
-            }, dismissButton = { TextButton({ edit = null }) { Text(stringResource(R.string.session_cancel)) } })
+            },
+            confirmButton = {
+                TextButton({ change(device, true) }, enabled = ready,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    Text(stringResource(R.string.book_delete))
+                }
+            }, dismissButton = { TextButton({ edit = null }) { Text(stringResource(R.string.mt_cancel)) } })
     }
 }
 

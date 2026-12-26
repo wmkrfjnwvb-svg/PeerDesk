@@ -130,11 +130,14 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     LaunchedEffect(grant, imeBottom, barH, ui.containerH) {
         if (grant != null) vm.onImeChanged(grant, if (imeVisible && ui.containerH > 0f) ui.containerH - imeBottom - barH else null)
     }
+    fun hideKeyboard() {
+        (ctx as? Activity)?.window?.let { WindowCompat.getInsetsController(it, hostView).hide(WindowInsetsCompat.Type.ime()) }
+    }
     DisposableEffect(grant) {
         onDispose {
             if (grant != null) {
                 keyCatcher?.clearFocus()
-                (ctx as? Activity)?.window?.let { WindowCompat.getInsetsController(it, hostView).hide(WindowInsetsCompat.Type.ime()) }
+                hideKeyboard()
             }
         }
     }
@@ -177,10 +180,12 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     var toolbarBottom by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(cutout, toolbarBottom) { vm.onSafeInsets(toolbarBottom, cutout) }
 
-    // 返回键：第一次显示工具条并提示，2 秒内再按一次才断开（边缘滑动手势操作时容易误触）
+    // 系统输入法通常先消费返回。事件到达应用时也优先收键盘，不启动断开倒计时。
+    LaunchedEffect(grant, imeVisible) { vm.resetBackHint() }
     val backHint = stringResource(R.string.back_again_to_disconnect)
     BackHandler {
         if (!ui.connected) vm.disconnect()
+        else if (imeVisible) hideKeyboard()
         else if (vm.onBackPressed() == BackAction.ShowHint) Toast.makeText(ctx, backHint, Toast.LENGTH_SHORT).show()
     }
 
@@ -262,18 +267,11 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             return@Box
         }
 
-        fun toggleKeyboard() {
-            val v = keyCatcher
-            val window = (ctx as? Activity)?.window
-            if (v != null && window != null) {
-                val controller = WindowCompat.getInsetsController(window, v)
-                if (imeVisible) {
-                    controller.hide(WindowInsetsCompat.Type.ime())
-                } else {
-                    v.requestFocus()
-                    controller.show(WindowInsetsCompat.Type.ime())
-                }
-            }
+        fun showKeyboard() {
+            val v = keyCatcher ?: return
+            val window = (ctx as? Activity)?.window ?: return
+            v.requestFocus()
+            WindowCompat.getInsetsController(window, v).show(WindowInsetsCompat.Type.ime())
         }
 
         var switchTo by remember(grant) { mutableStateOf<DeviceAction?>(null) }
@@ -290,16 +288,27 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             )
         }
         var disconnect by remember { mutableStateOf(false) }
-        if (disconnect) androidx.compose.material3.AlertDialog(
-            onDismissRequest = { disconnect = false },
-            title = { Text(stringResource(R.string.toolbar_confirm, ui.peer?.name.orEmpty())) },
-            confirmButton = { TextButton(onClick = vm::disconnect) { Text(stringResource(R.string.toolbar_disconnect)) } },
-            dismissButton = { TextButton(onClick = { disconnect = false }) { Text(stringResource(R.string.session_cancel)) } },
+        var restoreKeyboard by remember(grant) { mutableStateOf(false) }
+        // 取消时只恢复同一授权下原本打开的键盘，不用 toggle，以免反向收起。
+        LaunchedEffect(disconnect, grant) {
+            if (!disconnect && restoreKeyboard) {
+                restoreKeyboard = false
+                if (!imeVisible && grant != null) showKeyboard()
+            }
+        }
+        if (disconnect) SessionDisconnectDialog(
+            ui.peer?.name, onCancel = { disconnect = false }, onConfirm = vm::disconnect,
         )
         SessionToolbar(
             ui, imeVisible, onBottom = { toolbarBottom = it },
-            onKeyboard = ::toggleKeyboard, onToggle = vm::toggleToolbar,
-            onTool = { switchTo = it }, onViewOnly = vm::changeViewOnly, onDisconnect = { disconnect = true },
+            onKeyboard = { if (imeVisible) hideKeyboard() else showKeyboard() }, onToggle = vm::toggleToolbar,
+            onTool = { vm.resetBackHint(); switchTo = it }, onViewOnly = vm::changeViewOnly,
+            onDisconnect = {
+                vm.resetBackHint()
+                restoreKeyboard = imeVisible
+                disconnect = true
+            },
+            onOpenMore = vm::resetBackHint,
         )
         if (grant == null) return@Box
         key(grant) {
@@ -317,11 +326,46 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                     onKey = { vm.pressKey(grant, it) },
                     onModifier = { vm.toggleModifier(grant, it) },
                     onShortcut = { vm.shortcut(grant, it) },
-                    onHide = ::toggleKeyboard,
+                    onHide = ::hideKeyboard,
                 )
             }
         }
     }
+}
+
+@Composable
+internal fun SessionDisconnectDialog(peerName: String?, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val name = remember(peerName) { disconnectPeerLabel(peerName) }
+    var stopping by remember { mutableStateOf(false) }
+    fun cancel() {
+        if (!stopping) onCancel()
+    }
+    fun confirm() {
+        if (stopping) return
+        stopping = true
+        onConfirm()
+    }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = ::cancel,
+        title = { Text(stringResource(R.string.toolbar_confirm)) },
+        text = {
+            val message = if (name == null) stringResource(R.string.toolbar_disconnect_unknown)
+            else stringResource(R.string.toolbar_disconnect_peer, name)
+            Text(message)
+        },
+        confirmButton = {
+            Button(
+                onClick = ::confirm, enabled = !stopping,
+                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
+            ) {
+                Text(stringResource(if (stopping) R.string.toolbar_disconnecting else R.string.toolbar_disconnect))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = ::cancel, enabled = !stopping) { Text(stringResource(R.string.mt_cancel)) }
+        },
+    )
 }
 
 @Composable
@@ -381,27 +425,24 @@ internal fun SessionToolbar(
     onViewOnly: (Boolean) -> Boolean,
     onDisconnect: () -> Unit,
     onTool: ((DeviceAction) -> Unit)? = null,
+    onOpenMore: () -> Unit = {},
 ) {
     // The assistant floats over the existing projection, never changes its input transform.
     LaunchedEffect(Unit) { onBottom(0f) }
     val colors = MaterialTheme.colorScheme
     val retry = ui.reconnecting != null
     var axis by remember { mutableStateOf<Boolean?>(null) }
-    var showInfo by remember { mutableStateOf(false) }
-    var edge by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var anchor by remember { mutableStateOf<Offset?>(null) }
     val expanded = ui.toolbarVisible || retry
-    LaunchedEffect(expanded, dragging) {
-        edge = false
-        if (!expanded && !dragging) {
-            delay(2000L)
-            edge = true
-        }
-    }
     val readonly = ui.verified && ui.input == null
     var more by remember(expanded, readonly, retry) { mutableStateOf(false) }
-    LaunchedEffect(more) { if (!more) showInfo = false }
+    var showInfo by remember(more) { mutableStateOf(false) }
+    // 系统返回和工具栏箭头逐层退出，不能把查看统计当成第一次断开请求。
+    fun backInToolbar() {
+        if (showInfo) showInfo = false else more = false
+    }
+    BackHandler(enabled = more && !imeVisible, onBack = ::backInToolbar)
     val detail = expanded && (showInfo || retry || readonly || ui.coreNotice != null || ui.quality?.let(::diagnoseNetwork) != null)
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
         .padding(bottom = if (imeVisible) 56.dp else 0.dp)) {
@@ -442,8 +483,8 @@ internal fun SessionToolbar(
         androidx.compose.material3.Surface(
             modifier = Modifier.offset { IntOffset((x * w).roundToInt(), (y * h).roundToInt()) }
                 .onSizeChanged { size = it }.widthIn(max = if (detail) 410.dp else 480.dp),
-            shape = RoundedCornerShape(14.dp), shadowElevation = if (edge) 0.dp else 5.dp,
-            color = if (edge) colors.primaryContainer.copy(alpha = .95f) else colors.surface.copy(alpha = .98f),
+            shape = RoundedCornerShape(14.dp), shadowElevation = if (expanded) 5.dp else 0.dp,
+            color = if (expanded) colors.surface.copy(alpha = .98f) else colors.primaryContainer.copy(alpha = .95f),
             contentColor = colors.onSurface,
         ) {
             if (!expanded) {
@@ -459,17 +500,14 @@ internal fun SessionToolbar(
                     }
                     IconButton(onClick = onToggle, modifier = drag.size(48.dp, 72.dp)) {
                         Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show),
-                            Modifier.rotate(if (edge) (if (x < .5f) -90f else 90f) else 0f), tint = colors.primary)
+                            Modifier.rotate(if (x < .5f) -90f else 90f), tint = colors.primary)
                     }
                 }
             } else {
                 @Composable fun actions() {
                     if (more && !retry && !readonly) {
-                        IconButton({
-                            more = false
-                            showInfo = false
-                        }, modifier = drag.size(48.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.workspace_back),
+                        IconButton(onClick = ::backInToolbar, modifier = drag.size(48.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(if (showInfo) R.string.workspace_back_more else R.string.workspace_back),
                                 tint = colors.primary)
                         }
                         @Composable fun option(caption: Int, onClick: () -> Unit, icon: @Composable () -> Unit) {
@@ -494,7 +532,7 @@ internal fun SessionToolbar(
                                 tint = if (showInfo) colors.primary else colors.onSurface)
                         }
                         if (maxHeight >= 288.dp && maxWidth >= 290.dp) {
-                            option(R.string.workspace_axis, { axis = !vertical; more = false; showInfo = false }) {
+                            option(R.string.workspace_axis, { axis = !vertical; more = false }) {
                                 Icon(Icons.Filled.Refresh, stringResource(R.string.toolbar_axis), Modifier.size(20.dp))
                             }
                         }
@@ -528,7 +566,7 @@ internal fun SessionToolbar(
                         }
                     }
                     if (!retry && !readonly) {
-                        IconButton(onClick = { more = true }, modifier = Modifier.size(48.dp)) {
+                        IconButton(onClick = { onOpenMore(); more = true }, modifier = Modifier.size(48.dp)) {
                             Icon(painterResource(R.drawable.ic_settings_outline), stringResource(R.string.workspace_more))
                         }
                         if (maxHeight >= 288.dp && maxWidth >= 290.dp) {

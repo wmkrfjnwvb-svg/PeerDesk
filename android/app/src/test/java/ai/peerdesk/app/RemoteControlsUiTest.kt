@@ -71,6 +71,30 @@ class RemoteControlsUiTest {
         }) { controls() }
     }
 
+    @Test fun disconnectCanBeCancelledAndOnlyConfirmsOnce() {
+        var visible by mutableStateOf(true)
+        var confirmed = 0
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                if (visible) SessionDisconnectDialog("Studio\nMac", { visible = false }, { confirmed++ })
+            }
+        }
+        text(R.string.toolbar_confirm).assertIsDisplayed()
+        app.onNodeWithText(RuntimeEnvironment.getApplication().getString(
+            R.string.toolbar_disconnect_peer, "Studio Mac"
+        )).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        text(R.string.toolbar_confirm).assertDoesNotExist()
+        app.runOnIdle {
+            assertEquals(0, confirmed)
+            visible = true
+        }
+        text(R.string.toolbar_disconnect).performClick()
+        text(R.string.toolbar_disconnecting).assertIsNotEnabled()
+        text(R.string.mt_cancel).assertIsNotEnabled()
+        app.runOnIdle { assertEquals(1, confirmed) }
+    }
+
     @Test fun sharingRequiresConsentAndNeverRetainsControlAfterCancel() {
         app.setContent { MaterialTheme(colorScheme = PeerDeskLightColors) { HostCard("test.invalid") } }
         text(R.string.share_confirm).assertDoesNotExist()
@@ -341,6 +365,8 @@ class RemoteControlsUiTest {
         app.saveUiShot("assistant-more-$size")
         icon(R.string.toolbar_info).performClick()
         app.saveUiShot("assistant-detail-$size")
+        icon(R.string.workspace_back_more).performClick()
+        icon(R.string.toolbar_info).assertIsDisplayed()
         icon(R.string.workspace_back).performClick()
         icon(R.string.toolbar_hide).performClick()
         app.waitForIdle()

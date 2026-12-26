@@ -369,6 +369,29 @@ class MobileToolsUiTest {
         app.saveUiShot("tools-files-dark")
     }
 
+    @Test fun unsentCommandSurvivesCancelledCloseAndSwitch() {
+        show(true)
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("echo draft")
+        button(R.string.mt_close).performClick()
+        text(R.string.mt_discard_title).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        input.assertTextContains("echo draft")
+        button(R.string.workspace_menu).performClick()
+        val context = RuntimeEnvironment.getApplication()
+        app.onNodeWithContentDescription(context.getString(
+            R.string.workspace_switch, context.getString(R.string.device_files)
+        )).performClick()
+        text(R.string.mt_switch_draft).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        button(R.string.workspace_end).performClick()
+        text(R.string.mt_discard_close).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        input.assertTextContains("echo draft")
+        assertTrue(peer.actions.none { it.first == "input" })
+        assertEquals(1, peer.sessions)
+    }
+
     @Test fun interruptNeverSendsAnUnsubmittedPrivateDraft() {
         peer.history = true
         show(true)

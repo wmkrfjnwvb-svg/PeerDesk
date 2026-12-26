@@ -561,11 +561,15 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
      * 界面报告键盘状态：visibleBottom 是可见区域的下沿（键盘顶，有快捷键栏时是它的顶），键盘没弹出传 null。
      * 弹出时顶起量按 [imeShiftOnOpen]，之后（键盘高度变化）按 [imeShiftOnNewPoint]，关闭回 0。
      */
+    @Synchronized
     fun onImeChanged(grant: InputGrant, visibleBottom: Float?) {
+        // 收起快捷栏就取消尚未发出的组合键。状态流可能重试更新，清理只执行一次。
+        if (visibleBottom == null && _ui.value.acceptsInput(grant)) grant.shortcuts.reset()
         _ui.update { s ->
             if (!s.acceptsInput(grant)) return@update s
-            if (visibleBottom == null) return@update if (s.imeVisibleBottom == null && s.imeShift == 0f) s
-            else s.copy(imeVisibleBottom = null, imeShift = 0f)
+            if (visibleBottom == null) return@update s.copy(
+                imeVisibleBottom = null, imeShift = 0f, locked = emptySet(),
+            )
             val p = s.inputPoint
             val shift = if (p == null) 0f else {
                 val y = inputPointY(s.rect, p.second)
@@ -698,7 +702,10 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 显示/收起工具条：上边距变了，重新夹住平移。 */
-    fun toggleToolbar() = setToolbarVisible(!_ui.value.toolbarVisible)
+    fun toggleToolbar() {
+        resetBackHint()
+        setToolbarVisible(!_ui.value.toolbarVisible)
+    }
 
     private fun setToolbarVisible(visible: Boolean) {
         _ui.update { reclamp(it.copy(toolbarVisible = visible)) }
@@ -718,6 +725,8 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     // —— 返回键 ——
 
     private val backTracker = BackPressTracker(BACK_WINDOW_MS) { SystemClock.uptimeMillis() }
+
+    fun resetBackHint() = backTracker.reset()
 
     /**
      * 会话中按返回：第一次显示工具条并让界面提示，2 秒内再按一次才断开。

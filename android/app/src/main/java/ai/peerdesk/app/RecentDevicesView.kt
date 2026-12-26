@@ -35,7 +35,8 @@ internal fun RecentDevicesView(
             Text(stringResource(R.string.recent_devices), Modifier.weight(1f),
                 style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             IconButton({ search = !search; query = "" }) {
-                Icon(if (search) Icons.Default.Close else Icons.Default.Search, stringResource(R.string.workspace_search))
+                Icon(if (search) Icons.Default.Close else Icons.Default.Search,
+                    stringResource(if (search) R.string.recent_close_search else R.string.workspace_search))
             }
             Box {
                 TextButton({ menu = true }) {
@@ -52,6 +53,15 @@ internal fun RecentDevicesView(
         }
         if (search) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
             label = { Text(stringResource(R.string.workspace_search)) }, colors = workspaceFieldColors(), shape = ControlShape)
+        if (matches.isEmpty()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.device_empty_search), Modifier.weight(1f))
+                TextButton(onClick = { query = ""; filter = null }) {
+                    Text(stringResource(R.string.recent_clear_filters))
+                }
+            }
+            return@Column
+        }
         if (matches.size > 3) {
             TextButton(onClick = { expanded = !expanded }) {
                 Text(stringResource(if (expanded) R.string.recent_collapse else R.string.recent_all))
@@ -75,6 +85,7 @@ internal fun RecentDevicesView(
 @Composable
 private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (RecentDevice) -> Unit, action: (RecentDevice, DeviceAction) -> Unit) {
     var menu by remember { mutableStateOf(false) }
+    var confirmRemoval by remember(d) { mutableStateOf(false) }
     val code = formatCode(d.code)
     val name = d.name.ifBlank { code }
     val server = d.server.ifEmpty { stringResource(R.string.connect_server_official) }
@@ -117,9 +128,31 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 ActionMenuItems { choice -> menu = false; action(d, choice) }
-                DropdownMenuItem(text = { Text(stringResource(R.string.recent_remove)) },
-                    onClick = { menu = false; remove(d) })
+                DropdownMenuItem(text = { Text(stringResource(R.string.recent_remove), color = MaterialTheme.colorScheme.error) },
+                    onClick = { menu = false; confirmRemoval = true })
             }
         }
     }
+    if (confirmRemoval) AlertDialog(
+        onDismissRequest = { confirmRemoval = false },
+        title = { Text(stringResource(R.string.recent_remove_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(detail, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(stringResource(R.string.recent_remove_note))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (confirmRemoval) {
+                    confirmRemoval = false
+                    remove(d)
+                }
+            }) { Text(stringResource(R.string.recent_remove_action), color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = {
+            TextButton(onClick = { confirmRemoval = false }) { Text(stringResource(R.string.mt_cancel)) }
+        },
+    )
 }
