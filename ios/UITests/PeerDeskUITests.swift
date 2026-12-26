@@ -338,6 +338,24 @@ final class PeerDeskUITests: XCTestCase {
     }
 
     @MainActor
+    func testDetailsFitBetweenButtonsWithLargeText() throws {
+        let app = try launch(largeText: true, connected: true)
+        tap(app.buttons["connect"])
+        tap(app.buttons["home.authenticate"])
+        tap(app.buttons["Connection details"])
+        let back = app.buttons["assistant.back"]
+        let name = app.staticTexts["assistant.peer"]
+        let hide = app.buttons["assistant.hide"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertTrue(back.isHittable && hide.isHittable && app.buttons["assistant.disconnect"].isHittable)
+        XCTAssertGreaterThanOrEqual(name.frame.minX, back.frame.maxX)
+        XCTAssertLessThanOrEqual(name.frame.maxX, hide.frame.minX)
+        capture(app, "Assistant details with large text")
+        tap(back)
+        XCTAssertTrue(app.buttons["assistant.keyboard"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testAssistantAcrossRotations() async throws {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }

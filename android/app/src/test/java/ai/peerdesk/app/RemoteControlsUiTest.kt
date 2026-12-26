@@ -218,6 +218,24 @@ class RemoteControlsUiTest {
     }
 
     @Test
+    fun toolbarReservesTheMeasuredShortcutHeightForLargeText() {
+        val state = session()
+        val shortcutHeight = 92.dp
+        app.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                Box(Modifier.width(320.dp).height(182.dp)) {
+                    SessionToolbar(
+                        state, true, onBottom = {}, onKeyboard = {}, onToggle = {},
+                        onViewOnly = { false }, onDisconnect = {}, shortcutBarHeight = shortcutHeight,
+                    )
+                }
+            }
+        }
+        val keyboard = icon(R.string.toolbar_keyboard).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        assertTrue(keyboard.getUnclippedBoundsInRoot().bottom <= 182.dp - shortcutHeight)
+    }
+
+    @Test
     @Config(qualifiers = "w375dp-h56dp-land-xhdpi")
     fun shortcutKeySendsChordAndReleasesModifier() {
         var state by mutableStateOf(session())

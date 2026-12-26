@@ -218,6 +218,27 @@ class MobileToolsUiTest {
     }
 
     @Test
+    fun narrowTerminalKeepsCloseAndMenuTargetsAtLargeType() {
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            viewport.value = DpSize(320.dp, 300.dp)
+            show(true)
+            text(R.string.mt_ready).assertIsDisplayed()
+            button(R.string.mt_close).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+            button(R.string.mt_larger).assertWidthIsAtLeast(48.dp)
+            app.runOnIdle { viewport.value = DpSize(320.dp, 240.dp) }
+            button(R.string.mt_send).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            app.onNode(hasSetTextAction()).assertIsDisplayed()
+            button(R.string.workspace_menu).performClick()
+            app.runOnIdle { viewport.value = DpSize(248.dp, 300.dp) }
+            button(R.string.workspace_end).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+            button(R.string.workspace_back).assertWidthIsAtLeast(48.dp)
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w640dp-h320dp-land-xhdpi")
     fun landscapeLargeTypeLeavesRoomForTheListingAndExport() {
         RuntimeEnvironment.setFontScale(2f)

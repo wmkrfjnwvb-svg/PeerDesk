@@ -75,6 +75,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.widthIn
@@ -309,6 +310,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                 disconnect = true
             },
             onOpenMore = vm::resetBackHint,
+            shortcutBarHeight = with(density) { barH.toDp() },
         )
         if (grant == null) return@Box
         key(grant) {
@@ -426,6 +428,7 @@ internal fun SessionToolbar(
     onDisconnect: () -> Unit,
     onTool: ((DeviceAction) -> Unit)? = null,
     onOpenMore: () -> Unit = {},
+    shortcutBarHeight: Dp = 56.dp,
 ) {
     // The assistant floats over the existing projection, never changes its input transform.
     LaunchedEffect(Unit) { onBottom(0f) }
@@ -445,7 +448,8 @@ internal fun SessionToolbar(
     BackHandler(enabled = more && !imeVisible, onBack = ::backInToolbar)
     val detail = expanded && (showInfo || retry || readonly || ui.coreNotice != null || ui.quality?.let(::diagnoseNetwork) != null)
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
-        .padding(bottom = if (imeVisible) 56.dp else 0.dp)) {
+        // 56 dp covers the first layout pass. Large text can increase the measured key row.
+        .padding(bottom = if (imeVisible) maxOf(56.dp, shortcutBarHeight) else 0.dp)) {
         val width = constraints.maxWidth
         val height = constraints.maxHeight
         val toolCount = if (onTool != null && ui.input != null) 2 else 0

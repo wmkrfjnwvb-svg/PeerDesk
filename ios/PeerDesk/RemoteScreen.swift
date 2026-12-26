@@ -5,6 +5,7 @@ struct RemoteScreen: View {
     let video: PDVideo
     @Environment(\.verticalSizeClass) private var heightClass
     @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .caption) private var detailsHeight: CGFloat = 112
     @State private var toolbarBounds = CGRect.zero
     @State private var collapsed = false
     @State private var information = false
@@ -111,6 +112,7 @@ struct RemoteScreen: View {
     private func assistant(in area: CGSize) -> some View {
         let vertical = !information && (verticalOverride ?? (area.width > area.height)) && area.height >= 198
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        let stripWidth = min(264, max(44, area.width - 142))
         let center = AssistantPlacement.center(canvas: area, video: video.pictureSize,
                                                toolbar: toolbarBounds.size, vertical: vertical,
                                                collapsed: collapsed, anchor: anchor)
@@ -142,12 +144,16 @@ struct RemoteScreen: View {
                         .contentShape(Rectangle())
                         .gesture(drag(in: area))
                         .accessibilityHidden(true)
-                    ScrollView(information ? [.vertical, .horizontal] : (vertical ? .vertical : .horizontal)) {
-                        layout { toolbar(vertical: vertical) }
+                    if information {
+                        details.frame(width: stripWidth, height: min(detailsHeight, 180, max(44, area.height - 12)))
+                    } else {
+                        ScrollView(vertical ? .vertical : .horizontal) {
+                            layout { toolbar(vertical: vertical) }
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(width: vertical ? 44 : stripWidth,
+                               height: vertical ? min(264, max(44, area.height - 142)) : 44)
                     }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(width: vertical ? 44 : min(264, max(44, area.width - 142)),
-                           height: vertical ? min(264, max(44, area.height - 142)) : (information ? min(112, max(44, area.height - 12)) : 44))
                     Button { collapsed = true; information = false } label: {
                         Image(systemName: "chevron.down")
                             .frame(width: 44, height: 44)
@@ -188,56 +194,62 @@ struct RemoteScreen: View {
             .onEnded { _ in dragOrigin = nil }
     }
 
-    @ViewBuilder private func toolbar(vertical: Bool) -> some View {
-        let inputID = session.controls.inputID
-        if information {
+    private var details: some View {
+        HStack(spacing: 0) {
             Button { information = false } label: {
                 Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
-            }.accessibilityLabel("Back")
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: session.name).font(.caption.bold()).truncationMode(.middle).lineLimit(1)
-                connectionStatus
-                if !session.notice.isEmpty {
-                    Text(verbatim: session.notice).font(.caption).foregroundStyle(.orange)
+            }.accessibilityLabel("Back").accessibilityIdentifier("assistant.back")
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: session.name).font(.caption.bold()).truncationMode(.middle).lineLimit(1)
+                        .accessibilityIdentifier("assistant.peer")
+                    connectionStatus
+                    if !session.notice.isEmpty {
+                        Text(verbatim: session.notice).font(.caption).foregroundStyle(.orange)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8).background(Color(red: 0.08, green: 0.13, blue: 0.19), in: RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(.white)
             }
-            .frame(width: 184, alignment: .leading)
-            .padding(8).background(Color(red: 0.08, green: 0.13, blue: 0.19), in: RoundedRectangle(cornerRadius: 10))
-            .foregroundStyle(.white)
-        } else {
-            if session.controls.access == .control || session.controls.access == .viewOnly {
-                let paused = session.controls.access == .viewOnly
-                Button { failedSwitch = !session.setViewOnly(!paused) } label: {
-                    Image(systemName: paused ? "eye.fill" : "eye").frame(width: 44, height: 44)
-                        .background(paused ? Color.blue.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
-                }.accessibilityLabel(paused ? Text("Resume control") : Text("View only"))
-            } else if let symbol = session.controls.access.symbol {
-                Image(systemName: symbol).frame(width: 44, height: 44)
-                    .accessibilityLabel(Text(session.controls.access.label))
-            }
-            if session.controls.access == .control {
-                Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
-                    Image(systemName: session.controls.typing ? "keyboard.chevron.compact.down" : "keyboard")
-                        .frame(width: 44, height: 44)
-                        .background(session.controls.typing ? Color.blue.opacity(0.16) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 9))
-                }
-                .accessibilityLabel(session.controls.typing ? Text("Hide keyboard") : Text("Keyboard"))
-                .accessibilityIdentifier("assistant.keyboard")
-            }
-            ForEach([DeviceAction.files, .terminal]) { action in
-                Button { destination = action } label: {
-                    Image(systemName: action.icon).frame(width: 44, height: 44)
-                }.accessibilityLabel(Text(action.title))
-                    .disabled(session.controls.access != .control)
-            }
-            Button { verticalOverride = !vertical } label: {
-                Image(systemName: "arrow.triangle.2.circlepath").frame(width: 44, height: 44)
-            }.accessibilityLabel("Rotate toolbar").accessibilityIdentifier("assistant.rotate")
-            Button { information = true } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-            }.accessibilityLabel("Connection details")
+            .scrollBounceBehavior(.basedOnSize)
         }
+    }
+
+    @ViewBuilder private func toolbar(vertical: Bool) -> some View {
+        let inputID = session.controls.inputID
+        if session.controls.access == .control || session.controls.access == .viewOnly {
+            let paused = session.controls.access == .viewOnly
+            Button { failedSwitch = !session.setViewOnly(!paused) } label: {
+                Image(systemName: paused ? "eye.fill" : "eye").frame(width: 44, height: 44)
+                    .background(paused ? Color.blue.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+            }.accessibilityLabel(paused ? Text("Resume control") : Text("View only"))
+        } else if let symbol = session.controls.access.symbol {
+            Image(systemName: symbol).frame(width: 44, height: 44)
+                .accessibilityLabel(Text(session.controls.access.label))
+        }
+        if session.controls.access == .control {
+            Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
+                Image(systemName: session.controls.typing ? "keyboard.chevron.compact.down" : "keyboard")
+                    .frame(width: 44, height: 44)
+                    .background(session.controls.typing ? Color.blue.opacity(0.16) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 9))
+            }
+            .accessibilityLabel(session.controls.typing ? Text("Hide keyboard") : Text("Keyboard"))
+            .accessibilityIdentifier("assistant.keyboard")
+        }
+        ForEach([DeviceAction.files, .terminal]) { action in
+            Button { destination = action } label: {
+                Image(systemName: action.icon).frame(width: 44, height: 44)
+            }.accessibilityLabel(Text(action.title))
+                .disabled(session.controls.access != .control)
+        }
+        Button { verticalOverride = !vertical } label: {
+            Image(systemName: "arrow.triangle.2.circlepath").frame(width: 44, height: 44)
+        }.accessibilityLabel("Rotate toolbar").accessibilityIdentifier("assistant.rotate")
+        Button { information = true } label: {
+            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+        }.accessibilityLabel("Connection details")
     }
 
     private var connectionStatus: some View {

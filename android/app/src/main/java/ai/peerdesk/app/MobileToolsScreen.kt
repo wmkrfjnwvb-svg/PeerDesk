@@ -113,6 +113,7 @@ internal fun MobileToolsScreen(
         val compact = maxHeight < 430.dp
         val short = maxHeight < 220.dp
         val width = maxWidth
+        val inlineKeys = compact && (width >= 480.dp || (maxHeight < 300.dp && width >= 320.dp))
         var typeSize by remember { mutableIntStateOf(14) }
         Column(Modifier.fillMaxSize()) {
             if (!short) ToolHeader(model, terminal, hasDraft, code, compact, ::close, typeSize, onSwitch, width) { typeSize = it }
@@ -133,7 +134,7 @@ internal fun MobileToolsScreen(
             val inlineClose: (() -> Unit)? = if (short) ::close else null
             if (terminal) {
                 // Leave space for the editor and send button. Only the shortcuts scroll.
-                val keyWidth = if (short || (compact && width >= 480.dp)) {
+                val keyWidth = if (short || inlineKeys) {
                     (width - 300.dp - if (short) 48.dp else 0.dp).coerceAtLeast(76.dp)
                 } else null
                 TerminalPanel(model, compact, inlineClose, keyWidth, typeSize, draft)
@@ -162,11 +163,14 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, hasDraft: Bool
         else -> colors.tertiary
     }
     val title = stringResource(if (terminal) R.string.mt_terminal else R.string.mt_files)
-    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp,
+    var menu by remember(onSwitch != null) { mutableStateOf(false) }
+    // The compact terminal needs four 48 dp targets and 20 dp of padding before any text.
+    val statusBelow = compact && terminal && width < 212.dp + 184.dp * LocalDensity.current.fontScale
+    val tightMenu = menu && width < 261.dp // Five targets, a divider and the usual padding.
+    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = if (tightMenu) 4.dp else 16.dp,
         top = if (compact) 0.dp else 6.dp, bottom = if (compact) 0.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (onSwitch != null) {
-            var menu by remember { mutableStateOf(false) }
             var switching by remember { mutableStateOf<DeviceAction?>(null) }
             var ending by remember { mutableStateOf(false) }
             if (menu) {
@@ -175,14 +179,15 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, hasDraft: Bool
                 IconButton({ menu = false }, Modifier.size(48.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.workspace_back))
                 }
-                VerticalDivider(Modifier.height(20.dp), color = colors.outlineVariant)
+                if (!tightMenu) VerticalDivider(Modifier.height(20.dp), color = colors.outlineVariant)
+                val menuButton = if (wide) Modifier.heightIn(min = 48.dp) else Modifier.size(48.dp)
                 val other = if (terminal) DeviceAction.Files else DeviceAction.Terminal
                 for (action in listOf(DeviceAction.Control, other)) {
                     val caption = stringResource(action.title)
                     val description = stringResource(R.string.workspace_switch, caption)
                     TextButton(
                         onClick = { switching = action }, enabled = model.transfer == null && model.toSave == null,
-                        modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
+                        modifier = menuButton,
                         colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
                         contentPadding = PaddingValues(horizontal = if (wide) 16.dp else 8.dp),
                     ) {
@@ -202,7 +207,7 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, hasDraft: Bool
                 TextButton({
                     if (hasDraft || model.transfer != null || model.toSave != null) close() else ending = true
                 }, colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
-                    modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
+                    modifier = menuButton,
                     contentPadding = PaddingValues(horizontal = 8.dp)) {
                     Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.workspace_end))
                     if (wide) Text(stringResource(R.string.workspace_end), Modifier.padding(start = 8.dp).clearAndSetSemantics {})
@@ -240,7 +245,7 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, hasDraft: Bool
                 if (large) ConnectionLabel(label, color)
             }
         }
-        if (!large) ConnectionLabel(label, color)
+        if (!large && !statusBelow) ConnectionLabel(label, color)
         if (terminal) {
             for (delta in listOf(-1, 1)) {
                 val description = stringResource(if (delta < 0) R.string.mt_smaller else R.string.mt_larger)
@@ -254,6 +259,9 @@ private fun ToolHeader(model: MobileToolModel, terminal: Boolean, hasDraft: Bool
         if (onSwitch != null) IconButton(close, Modifier.size(48.dp)) {
             Icon(Icons.Default.Close, stringResource(R.string.mt_close))
         }
+    }
+    if (statusBelow && !menu) {
+        Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 4.dp)) { ConnectionLabel(label, color) }
     }
     HorizontalDivider(color = colors.outlineVariant)
 }
