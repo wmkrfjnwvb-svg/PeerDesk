@@ -137,6 +137,8 @@ struct Finger {
     start: (f32, f32),
     last: (f32, f32),
     down_ms: u64,
+    /// 一旦越过防抖距离，即使移回起点或加入第二根手指，也不能再算点按。
+    moved: bool,
 }
 
 impl Finger {
@@ -146,11 +148,15 @@ impl Finger {
             start: (t.x, t.y),
             last: (t.x, t.y),
             down_ms: t.t_ms,
+            moved: false,
         }
     }
 
-    fn moved_from_start(&self) -> f32 {
-        distance(self.start, self.last)
+    fn update(&mut self, t: &Touch, slop: f32) {
+        self.last = (t.x, t.y);
+        if !self.moved && distance(self.start, self.last) > slop {
+            self.moved = true;
+        }
     }
 }
 
@@ -169,8 +175,8 @@ enum Two {
 enum State {
     /// 没有手指。
     Idle,
-    /// 一根手指，还没到长按。`moved` 是超过了防抖距离（之后就是滑动，不再算点击和长按）。
-    One { f: Finger, moved: bool },
+    /// 一根手指，还没到长按。
+    One(Finger),
     /// 长按到点了、手指还没动：松开是右键，动了就开始拖拽。
     Held { f: Finger },
     /// 拖拽中：左键按着，跟着手指走。
@@ -251,10 +257,10 @@ impl Gestures {
             let mut ours = false;
             for t in touches.iter().filter(|t| t.phase == Phase::Move) {
                 if t.id == a.id {
-                    a.last = (t.x, t.y);
+                    a.update(t, self.slop);
                     ours = true;
                 } else if t.id == b.id {
-                    b.last = (t.x, t.y);
+                    b.update(t, self.slop);
                     ours = true;
                 }
             }
@@ -293,13 +299,10 @@ impl Gestures {
         let mut out = Vec::new();
         let state = std::mem::replace(&mut self.state, State::Idle);
         self.state = match (state, t.phase) {
-            (State::Idle, Phase::Down) => State::One {
-                f: Finger::new(t),
-                moved: false,
-            },
+            (State::Idle, Phase::Down) => State::One(Finger::new(t)),
             // 没按着就来的移动、抬起（例如上一个手势中途换了模式）：忽略
             (State::Idle, Phase::Move | Phase::Up | Phase::Cancel) => State::Idle,
-            (State::One { f, moved }, phase) => self.one(f, moved, t, phase, &mut out),
+            (State::One(f), phase) => self.one(f, t, phase, &mut out),
             (State::Held { f }, phase) => self.held(f, t, phase, &mut out),
             (State::Drag { f }, phase) => self.drag(f, t, phase, &mut out),
             (
@@ -334,8 +337,8 @@ impl Gestures {
 
     /// 时间到了：手指按着不动够久就震一下（之后松开是右键、拖动是拖拽）。有手指按着时界面每隔几十毫秒调一次。
     pub fn tick(&mut self, now_ms: u64) -> Vec<Action> {
-        if let State::One { f, moved: false } = self.state {
-            if now_ms.saturating_sub(f.down_ms) >= LONG_PRESS_MS {
+        if let State::One(f) = self.state {
+            if !f.moved && now_ms.saturating_sub(f.down_ms) >= LONG_PRESS_MS {
                 self.state = State::Held { f };
                 return vec![Action::Haptic];
             }
@@ -343,14 +346,7 @@ impl Gestures {
         Vec::new()
     }
 
-    fn one(
-        &mut self,
-        mut f: Finger,
-        mut moved: bool,
-        t: &Touch,
-        phase: Phase,
-        out: &mut Vec<Action>,
-    ) -> State {
+    fn one(&mut self, mut f: Finger, t: &Touch, phase: Phase, out: &mut Vec<Action>) -> State {
         if t.id != f.id {
             if phase == Phase::Down && t.t_ms.saturating_sub(f.down_ms) <= LONG_PRESS_MS {
                 // 第二根手指：进入双指。第一根的起点挪到现在的位置：两指距离、中点都从两根都按下的这一刻量
@@ -367,23 +363,21 @@ impl Gestures {
                     since: t.t_ms,
                 };
             }
-            return State::One { f, moved };
+            return State::One(f);
         }
         match phase {
-            Phase::Down => State::One { f, moved },
-            Phase::Move => {
+            Phase::Down => State::One(f),
+            Phase::Move | Phase::Up => {
+                // 快速滑动可能只有按下和抬起两次采样。不能把滑动的起点发成远端点击。
                 let prev = f.last;
-                f.last = (t.x, t.y);
-                if !moved && f.moved_from_start() > self.slop {
-                    moved = true;
-                }
-                if moved {
+                f.update(t, self.slop);
+                if f.moved && f.last != prev {
                     Self::slide(prev, f.last, out);
                 }
-                State::One { f, moved }
-            }
-            Phase::Up => {
-                if !moved {
+                if phase == Phase::Move {
+                    return State::One(f);
+                }
+                if !f.moved {
                     let button = if t.t_ms.saturating_sub(f.down_ms) >= LONG_PRESS_MS {
                         RIGHT
                     } else {
@@ -413,8 +407,8 @@ impl Gestures {
         match phase {
             Phase::Down => State::Held { f },
             Phase::Move => {
-                f.last = (t.x, t.y);
-                if f.moved_from_start() <= self.slop {
+                f.update(t, self.slop);
+                if !f.moved {
                     return State::Held { f };
                 }
                 out.push(Action::Input(self.pointer_at(f.start)));
@@ -423,7 +417,10 @@ impl Gestures {
                 State::Drag { f }
             }
             Phase::Up => {
-                self.click(RIGHT, f.start, out);
+                f.update(t, self.slop);
+                if !f.moved {
+                    self.click(RIGHT, f.start, out);
+                }
                 State::Idle
             }
             Phase::Cancel => State::Idle,
@@ -499,17 +496,24 @@ impl Gestures {
             (Phase::Move, Some(first)) => {
                 let before = midpoint(a.last, b.last);
                 if first {
-                    a.last = (t.x, t.y);
+                    a.update(t, self.slop);
                 } else {
-                    b.last = (t.x, t.y);
+                    b.update(t, self.slop);
                 }
                 self.two_moved(a, b, what, dist, scroll, since, t.t_ms, before, out)
             }
             (Phase::Up | Phase::Cancel, Some(first)) => {
                 let quick = t.t_ms.saturating_sub(a.down_ms) <= TWO_FINGER_TAP_MS
                     && b.down_ms.saturating_sub(a.down_ms) <= TWO_FINGER_GAP_MS;
-                if phase == Phase::Up && what == Two::Undecided && quick {
-                    self.click(RIGHT, midpoint(a.last, b.last), out);
+                // 等另一根手指跟上时仍是 Undecided。不能把已经动过的两指当成右键。
+                let at = midpoint(a.last, b.last);
+                if first {
+                    a.update(t, self.slop);
+                } else {
+                    b.update(t, self.slop);
+                }
+                if phase == Phase::Up && what == Two::Undecided && quick && !a.moved && !b.moved {
+                    self.click(RIGHT, at, out);
                 }
                 State::Done {
                     ids: vec![if first { b.id } else { a.id }],
@@ -802,6 +806,78 @@ mod tests {
         assert!(s.touch(&t(1, Phase::Cancel, 500.0, 350.0, 1300)).is_empty());
         assert!(s.touch(&t(1, Phase::Up, 500.0, 350.0, 1400)).is_empty());
         assert!(s.tick(1500).is_empty());
+    }
+
+    #[test]
+    fn fast_swipe_reported_only_on_release_never_clicks_remote_buttons() {
+        for duration in [50, LONG_PRESS_MS] {
+            let mut s = g();
+            s.touch(&t(1, Phase::Down, 500.0, 350.0, 0));
+            assert_eq!(
+                s.touch(&t(1, Phase::Up, 530.0, 350.0, duration)),
+                vec![Action::Pan { dx: 30.0, dy: 0.0 }]
+            );
+            assert_eq!(s.state, State::Idle);
+        }
+        // 震动后直到松手才报告越界，也不能凭松手虚构远端按键。
+        let mut s = g();
+        s.touch(&t(1, Phase::Down, 500.0, 350.0, 0));
+        assert_eq!(s.tick(LONG_PRESS_MS), vec![Action::Haptic]);
+        assert!(s.touch(&t(1, Phase::Up, 530.0, 350.0, 550)).is_empty());
+    }
+
+    #[test]
+    fn slight_release_drift_keeps_normal_clicks_and_the_next_gesture_is_independent() {
+        let mut s = g();
+        s.touch(&t(1, Phase::Down, 400.0, 350.0, 0));
+        s.touch(&t(2, Phase::Down, 600.0, 350.0, 10));
+        assert_eq!(
+            s.touch(&t(1, Phase::Up, 406.0, 358.0, 60)),
+            center_click(RIGHT)
+        );
+        assert!(s.touch(&t(2, Phase::Up, 600.0, 350.0, 70)).is_empty());
+        s.touch(&t(1, Phase::Down, 500.0, 350.0, 80));
+        assert_eq!(
+            s.touch(&t(1, Phase::Up, 500.0, 360.0, 110)),
+            center_click(LEFT)
+        );
+    }
+
+    #[test]
+    fn unfinished_two_finger_swipe_does_not_open_a_remote_menu() {
+        for batched in [false, true] {
+            for first in [1, 2] {
+                let mut s = g();
+                s.touch(&t(1, Phase::Down, 400.0, 350.0, 0));
+                s.touch(&t(2, Phase::Down, 600.0, 350.0, 15));
+                // 第一根先动又移回，尚在等另一根跟上。
+                for y in [390.0, 350.0] {
+                    let m = t(1, Phase::Move, 400.0, y, 40);
+                    let out = if batched { s.moves(&[m]) } else { s.touch(&m) };
+                    assert!(out.is_empty());
+                }
+                let x = if first == 1 { 400.0 } else { 600.0 };
+                assert!(s.touch(&t(first, Phase::Up, x, 350.0, 90)).is_empty());
+                assert!(s
+                    .touch(&t(3 - first, Phase::Up, 1000.0 - x, 350.0, 95))
+                    .is_empty());
+                assert_eq!(s.state, State::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn joining_a_pan_or_lifting_away_cannot_turn_it_into_a_two_finger_tap() {
+        for pan in [true, false] {
+            let mut s = g();
+            s.touch(&t(1, Phase::Down, 400.0, 350.0, 0));
+            if pan {
+                s.touch(&t(1, Phase::Move, 440.0, 350.0, 10));
+            }
+            s.touch(&t(2, Phase::Down, 600.0, 350.0, 20));
+            let x = if pan { 600.0 } else { 620.0 };
+            assert!(s.touch(&t(2, Phase::Up, x, 350.0, 60)).is_empty());
+        }
     }
 
     #[test]
@@ -1240,6 +1316,7 @@ mod tests {
             start,
             last,
             down_ms: 0,
+            moved: false,
         };
         let slop = 10.0;
         // 两根都动、夹角在 45°–90° 之间：中点走得远（距离变化的 2 倍以上）是滚动；分不出先等，到时限按哪个量大定
