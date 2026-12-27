@@ -1,7 +1,7 @@
 package ai.peerdesk.app
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -73,14 +73,16 @@ internal fun SectionTabs(items: List<Int>, selected: Int, select: (Int) -> Unit)
 internal fun SettingsPage(
     ui: UiState, vm: PeerDeskViewModel, account: AccountModel, tab: SettingsTab, select: (SettingsTab) -> Unit,
 ) {
-    Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 840.dp).fillMaxSize()
-        .padding(horizontal = 16.dp)) {
-        Text(stringResource(R.string.tab_settings), Modifier.padding(top = 20.dp, bottom = 10.dp),
+    // Let the heading and tabs move out of the way when the keyboard leaves only a few rows.
+    val scroll = key(tab) { rememberScrollState() }
+    Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 1060.dp).fillMaxSize()
+        .verticalScroll(scroll).padding(horizontal = 16.dp)) {
+        Text(stringResource(R.string.tab_settings), Modifier.padding(top = 16.dp, bottom = 10.dp),
             style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
         SectionTabs(SettingsTab.entries.map { it.label }, tab.ordinal) { select(SettingsTab.entries[it]) }
         key(tab) {
-            Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-                .padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 when (tab) {
                     SettingsTab.General -> {
                         AccountCard(account)
@@ -220,15 +222,13 @@ private fun SavedPasswords(vm: PeerDeskViewModel) {
             Text(stringResource(R.string.mobile_clear_credentials))
         }
     }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
-        title = { Text(stringResource(R.string.mobile_clear_credentials)) },
-        text = { Text(stringResource(R.string.mobile_clear_confirm)) },
-        confirmButton = {
-            TextButton({ vm.clearSavedPasswords(); count = vm.savedCount(); confirm = false }) {
-                Text(stringResource(R.string.mobile_clear), color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = { TextButton({ confirm = false }) { Text(stringResource(R.string.session_cancel)) } })
+    if (confirm) WorkspaceDialog(
+        title = stringResource(R.string.mobile_clear_credentials),
+        confirmLabel = stringResource(R.string.mobile_clear),
+        onDismiss = { confirm = false },
+        onConfirm = { vm.clearSavedPasswords(); count = vm.savedCount(); confirm = false },
+        destructive = true,
+    ) { Text(stringResource(R.string.mobile_clear_confirm)) }
 }
 
 @Composable
@@ -240,7 +240,7 @@ private fun AboutApp(vm: PeerDeskViewModel) {
     var result by remember { mutableStateOf<UpdateResult?>(null) }
     var browserFailed by remember { mutableStateOf(false) }
     fun open(url: String) {
-        browserFailed = !vm.openPublicPage { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+        browserFailed = !vm.openPublicPage { ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
     }
     Surface(Modifier.fillMaxWidth(), shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

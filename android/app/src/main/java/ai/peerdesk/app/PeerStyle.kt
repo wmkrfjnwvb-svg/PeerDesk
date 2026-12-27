@@ -25,12 +25,11 @@ import androidx.compose.ui.unit.dp
 internal val ColorScheme.connected: Color
     get() = if (surface.luminance() < .5f) Color(0xFF6DE0B4) else Color(0xFF087A5A)
 
-internal val PeerBlue = Color(0xFF195BC7)
-internal val ControlShape = RoundedCornerShape(8.dp)
+internal val ControlShape = RoundedCornerShape(6.dp)
 
 @Composable
 internal fun actionColors() = ButtonDefaults.buttonColors(
-    containerColor = PeerBlue, contentColor = Color.White,
+    containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
     disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
     disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
 )

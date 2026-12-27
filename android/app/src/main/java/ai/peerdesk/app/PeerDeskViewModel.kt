@@ -112,6 +112,21 @@ data class UiState(
     val rect: ViewRect get() = rectOf(view, containerW, containerH, aspect)
     /** 实际显示的矩形：向上顶起 [imeShift]。SurfaceView 的位置和 setView 都用它。 */
     val shownRect: ViewRect get() = rect.copy(top = rect.top - imeShift)
+
+    /** Preserve the remote point under the center while rotating or resizing a split. */
+    internal fun inContainer(width: Float, height: Float): UiState {
+        if (width <= 0f || height <= 0f || width == containerW && height == containerH) return this
+        val previous = rect
+        val resized = rectOf(view, width, height, aspect)
+        val adjusted = if (previous.width > 0f && previous.height > 0f) view.copy(
+            panX = view.panX * (resized.width / previous.width),
+            panY = view.panY * (resized.height / previous.height),
+        ) else view
+        return copy(containerW = width, containerH = height,
+            view = clampState(adjusted, width, height, aspect, insets))
+    }
+
+
     fun hitsDesktop(x: Float, y: Float): Boolean {
         val box = shownRect
         val safe = insets
@@ -480,7 +495,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onContainerSize(w: Float, h: Float) {
         if (w != _ui.value.containerW || h != _ui.value.containerH) trace.addContainer(SystemClock.uptimeMillis(), w, h)
-        _ui.update { it.copy(containerW = w, containerH = h, view = clampState(it.view, w, h, it.aspect, it.insets)) }
+        _ui.update { it.inContainer(w, h) }
         pushView()
     }
 
@@ -702,6 +717,16 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun setToolbarVisible(visible: Boolean) {
         _ui.update { reclamp(it.copy(toolbarVisible = visible)) }
+        pushView()
+    }
+
+    fun zoomDesktop(increase: Boolean) {
+        _ui.update { it.zoomStep(increase) }
+        pushView()
+    }
+
+    fun fitDesktop() {
+        _ui.update { reclamp(it.copy(view = ViewState())) }
         pushView()
     }
 

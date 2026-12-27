@@ -13,6 +13,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.TextLayoutResult
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -36,15 +39,20 @@ class MobileToolsUiTest {
         var file = "Design notes.pdf"
         var noLocations = false
         var history = false
+        var waitingForShell = false
+        fun firstFrame() { events.add("""{"type":"screen","text":"$ ","cursorVisible":true}""") }
         var sessions = 0
         val sizes = mutableListOf<Pair<Int, Int>>()
         var finishDownload = false
+        var deepFolders = false
+        var rejectNextInput = false
         private val places = """{"type":"places","items":[{"label":"Documents","path":"/Documents"},{"label":"Downloads","path":"/Downloads"},{"label":"Studio","path":"/Users/studio"}]}"""
         fun end() { events.add("""{"type":"ended","message":"Session ended by the other computer"}""") }
         val actions = mutableListOf<Pair<String, String>>()
         override fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long {
             sessions++
             events.add("""{"type":"ready"}""")
+            if (terminal && waitingForShell) return 1L
             events.add(if (terminal && history) {
                 """{"type":"screen","text":"studio  ~  % pwd\n/Users/studio\n\nstudio  ~  % ls -1 Documents\nAssets\nDesign notes.pdf\nPrototypes\nRoadmap.md\n\nstudio  ~  % ","cursorRow":9,"cursorCol":13,"cursorVisible":true}"""
             } else if (terminal) """{"type":"screen","text":"studio  ~  %","cursorRow":0,"cursorCol":13,"cursorVisible":true}"""
@@ -52,10 +60,18 @@ class MobileToolsUiTest {
             return 1L
         }
         override fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean {
+            if (op == "input" && rejectNextInput) {
+                rejectNextInput = false
+                return false
+            }
             actions += op to a
             when (op) {
                 "resize" -> sizes += a.toInt() to b.toInt()
-                "list" -> if (a.endsWith("/Prototypes")) {
+                "list" -> if (deepFolders && a == "/Documents/Assets") {
+                    events.add("""{"type":"list","path":"/Documents/Assets","items":[{"name":"Textures","dir":true,"size":0,"modified":0}]}""")
+                } else if (deepFolders && a == "/Documents/Assets/Textures") {
+                    events.add("""{"type":"list","path":"/Documents/Assets/Textures","items":[]}""")
+                } else if (a.endsWith("/Prototypes")) {
                     events.add("""{"type":"list","path":"/Documents/Prototypes","items":[]}""")
                 } else events.add("""{"type":"list","path":"/Documents","items":[{"name":"Prototypes","dir":true,"size":0,"modified":0},{"name":"Assets","dir":true,"size":0,"modified":1782478800},{"name":"$file","dir":false,"size":5242880,"modified":1782420400},{"name":"Roadmap.md","dir":false,"size":32768,"modified":1782110000},{"name":"Studio assets.zip","dir":false,"size":31457280,"modified":1781859600},{"name":"Wireframes.png","dir":false,"size":240192,"modified":1781763200}]}""")
                 "places" -> events.add(places)
@@ -72,6 +88,8 @@ class MobileToolsUiTest {
     }
 
     private val peer = Peer()
+    private var closed = 0
+    private var switched: DeviceAction? = null
     private lateinit var tools: MobileToolModel
     private val viewport = mutableStateOf<DpSize?>(null)
     private fun show(terminal: Boolean, dark: Boolean = terminal) {
@@ -86,7 +104,7 @@ class MobileToolsUiTest {
                     modifier = viewport.value?.let { Modifier.size(it) } ?: Modifier,
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    MobileToolsScreen("", "123456789", "fixture", terminal, model = model, onSwitch = {}, onClose = {})
+                    MobileToolsScreen("", "123456789", "fixture", terminal, model = model, onSwitch = { switched = it }, onClose = { closed++ })
                 }
             }
         }
@@ -320,6 +338,22 @@ class MobileToolsUiTest {
         text(R.string.mt_upload).assertIsEnabled()
     }
 
+    @Test fun shellWaitsForFirstFrameBeforeAcceptingCommandsAndChangingSize() {
+        peer.waitingForShell = true
+        show(true)
+        receive()
+        text(R.string.mt_wait).assertIsDisplayed()
+        button(R.string.mt_send).assertIsNotEnabled()
+        app.onNodeWithText("Tab").assertIsNotEnabled()
+        assertTrue(peer.actions.isEmpty())
+        app.saveUiShot("terminal-awaiting-host")
+        peer.firstFrame()
+        receive()
+        text(R.string.mt_ready).assertIsDisplayed()
+        button(R.string.mt_send).assertIsEnabled()
+        assertTrue(peer.sizes.isNotEmpty())
+    }
+
     @Test
     @Config(qualifiers = "w812dp-h375dp-land-xhdpi")
     fun terminatedShellDisablesInputButKeepsTheLastPage() {
@@ -337,11 +371,16 @@ class MobileToolsUiTest {
             listOf("\u001b", "\u001b[A", "\u001b[B", "\u001b[D", "\u001b[C", "\u0004", "\u007f"),
             peer.actions.filter { it.first == "input" }.map { it.second },
         )
+        button(R.string.mt_hide).performClick()
+        app.onNode(hasSetTextAction()).performTextInput("discard pending private draft")
         peer.end()
         receive()
         app.onNodeWithText("studio  ~  %").assertIsDisplayed()
-        app.onNodeWithText("Tab").assertIsNotEnabled()
-        button(R.string.mt_send).assertIsNotEnabled()
+        app.onNodeWithText("discard pending private draft").assertDoesNotExist()
+        app.onNodeWithTag("terminal-cursor").assertDoesNotExist()
+        app.onNode(hasSetTextAction()).assertDoesNotExist()
+        app.onNodeWithText("Tab").assertDoesNotExist()
+        button(R.string.mt_send).assertDoesNotExist()
         text(R.string.mt_ended).assertIsDisplayed()
         app.saveUiShot("tools-ended")
     }
@@ -437,19 +476,19 @@ class MobileToolsUiTest {
         app.onNodeWithText(peer.file).performClick()
         receive()
         app.saveUiShot("progress-$size")
-        button(R.string.workspace_menu).performClick()
+        if (size == "PhonePortrait") button(R.string.workspace_menu).performClick()
         app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(
             R.string.workspace_switch, RuntimeEnvironment.getApplication().getString(R.string.device_control)
         )).assertIsNotEnabled()
-        button(R.string.workspace_back).performClick()
+        if (size == "PhonePortrait") button(R.string.workspace_back).performClick()
         text(R.string.mt_cancel).performClick()
         receive()
         assertTrue(peer.actions.any { it.first == "cancel" })
         button(R.string.mt_dismiss).performClick()
-        button(R.string.workspace_menu).performClick()
+        if (size == "PhonePortrait") button(R.string.workspace_menu).performClick()
         button(R.string.workspace_rotate).assertIsDisplayed()
         app.saveUiShot("files-menu-$size")
-        button(R.string.workspace_back).performClick()
+        if (size == "PhonePortrait") button(R.string.workspace_back).performClick()
         button(R.string.mt_refresh).assertIsDisplayed()
     }
 
@@ -472,15 +511,431 @@ class MobileToolsUiTest {
         button(R.string.mt_larger).assertIsDisplayed().performClick()
         receive()
         button(R.string.mt_smaller).assertIsDisplayed().performClick()
-        button(R.string.workspace_menu).performClick()
+        if (size == "PhonePortrait") button(R.string.workspace_menu).performClick()
         app.saveUiShot("terminal-menu-$size")
         app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(
             R.string.workspace_switch, RuntimeEnvironment.getApplication().getString(R.string.device_files)
         )).performClick()
         text(R.string.workspace_warn).assertIsDisplayed()
         text(R.string.mt_cancel).performClick()
-        button(R.string.workspace_back).performClick()
+        if (size == "PhonePortrait") button(R.string.workspace_back).performClick()
         button(R.string.mt_larger).assertIsDisplayed()
         assertEquals(1, peer.sessions)
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w568dp-h280dp-land-xhdpi")
+    fun compactLandscapePreservesBothSidesOfTheFileBrowser() {
+        show(false)
+        insets()
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        text(R.string.workspace_local).assertIsDisplayed().performClick()
+        text(R.string.workspace_choose).assertIsDisplayed().assertIsEnabled()
+        val doc = android.net.Uri.parse("content://fixture/Notes.txt")
+        app.runOnIdle { tools.selectDocuments(listOf(doc)) }
+        app.waitUntil(5_000) { tools.documents.size == 1 }
+        app.onNodeWithText("Notes.txt").performScrollTo().performClick()
+        text(R.string.mt_cancel).performClick()
+        text(R.string.workspace_remote).assertIsDisplayed().performClick()
+        app.onNodeWithText("/Documents").assertIsDisplayed()
+        button(R.string.mt_refresh).assertIsDisplayed()
+        app.saveUiShot("compact-browser-switch")
+        assertEquals(1, peer.sessions)
+        assertTrue(peer.actions.none { it.first == "upload" })
+    }
+
+    @Test @Config(qualifiers = "w320dp-h480dp-port-xhdpi")
+    fun narrowSplitWithImeRetainsAUsableEditorAndPrompt() {
+        show(true)
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("draft-command")
+        insets(310)
+        app.saveUiShot("compact-editor")
+        app.onNodeWithText("studio  ~  %").assertIsDisplayed()
+        input.assertIsDisplayed().assertIsFocused().assertWidthIsAtLeast(132.dp)
+        button(R.string.mt_hide).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.mt_send).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.mt_close).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        assertTrue(peer.actions.none { it.first == "input" })
+        button(R.string.mt_hide).performClick()
+        button(R.string.workspace_shortcuts).assertIsDisplayed().performClick()
+        app.onNodeWithText("Tab").assertIsDisplayed().performClick()
+        assertEquals(listOf("\t"), peer.actions.filter { it.first == "input" }.map { it.second })
+        insets()
+        button(R.string.mt_unhide).performClick()
+        input.assertTextContains("draft-command")
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun transferControlsStayVisibleWhileBrowsingALongLocalSelection() {
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        val documents = (1..25).map { android.net.Uri.parse("content://fixture/entry-$it.txt") }
+        app.runOnIdle { tools.selectDocuments(documents) }
+        app.waitUntil(5_000) { tools.documents.size == documents.size }
+        app.onNodeWithText("entry-25.txt").performScrollTo().assertIsDisplayed()
+        app.onNodeWithText(peer.file).performClick()
+        receive()
+        text(R.string.mt_cancel).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        text(R.string.workspace_local).assertIsDisplayed()
+        app.saveUiShot("transfer-scrolled")
+        text(R.string.mt_cancel).performClick()
+        receive()
+        assertTrue(peer.actions.any { it.first == "cancel" })
+        assertTrue(peer.actions.none { it.first == "upload" })
+    }
+
+    @Test @Config(qualifiers = "w390dp-h844dp-port-hdpi")
+    fun cursorTracksLastPromptAfterChangingFontSize() {
+        peer.history = true
+        show(true)
+        repeat(4) {
+            val output = app.onNodeWithText("Roadmap.md", substring = true)
+            val results = mutableListOf<TextLayoutResult>()
+            output.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
+            val layout = results.single()
+            val cursor = app.onNodeWithTag("terminal-cursor").fetchSemanticsNode().boundsInRoot
+            val origin = output.fetchSemanticsNode().boundsInRoot.top
+            val row = layout.lineCount - 1
+            assertTrue("Cursor must stay on the final row", cursor.center.y - origin >= layout.getLineTop(row))
+            assertTrue("Cursor should underline prompt", cursor.center.y - origin <= layout.getLineBottom(row) + 2f)
+            button(R.string.mt_larger).performClick()
+            receive()
+        }
+    }
+
+    @Test @Config(qualifiers = "w568dp-h280dp-land-xhdpi")
+    fun changingSidesPreservesTheRemoteScrollPosition() {
+        show(false)
+        insets()
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Wireframes.png"))
+        app.onNodeWithText("Wireframes.png").assertIsDisplayed()
+        text(R.string.workspace_local).performClick()
+        text(R.string.workspace_choose).assertIsDisplayed()
+        text(R.string.workspace_remote).performClick()
+        app.onNodeWithText("Wireframes.png").assertIsDisplayed()
+        assertEquals(1, peer.actions.count { it.first == "list" })
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h480dp-port-xhdpi")
+    fun largeTypeKeyboardKeepsCommandAndPromptReadable() {
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            show(true)
+            val input = app.onNode(hasSetTextAction())
+            input.performTextInput("pwd")
+            insets(310)
+            app.saveUiShot("terminal-large-compact-ime")
+            app.onNodeWithText("studio  ~  %").assertIsDisplayed().assertHeightIsAtLeast(32.dp)
+            input.assertIsDisplayed().assertIsFocused().assertWidthIsAtLeast(132.dp)
+            button(R.string.mt_hide).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+            button(R.string.mt_send).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+            insets(0)
+            input.assertIsFocused().assertTextContains("pwd")
+            assertTrue(peer.actions.none { it.first == "input" })
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test @Config(qualifiers = "w248dp-h320dp-port-xhdpi")
+    fun smallestSplitWindowCanStillEditCommands() {
+        show(true)
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("date")
+        insets(154)
+        app.saveUiShot("terminal-smallest-split")
+        app.onNodeWithText("studio  ~  %").assertIsDisplayed()
+        input.assertIsDisplayed().assertIsFocused().assertWidthIsAtLeast(120.dp)
+        button(R.string.mt_hide).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.mt_send).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.workspace_menu).performClick()
+        button(R.string.mt_close).assertIsDisplayed()
+        app.onNodeWithText("Esc").performScrollTo().performClick()
+        input.performImeAction()
+        assertEquals(listOf("\u001b", "date\r"), peer.actions.filter { it.first == "input" }.map { it.second })
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
+    fun searchFiltersListedFilesLocallyWithoutNavigatingOrSending() {
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        val before = peer.actions.toList()
+        button(R.string.workspace_find_files).assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        val input = app.onNode(hasSetTextAction()).assertIsFocused()
+        input.performTextInput("PDF")
+        app.onNodeWithText(peer.file).assertIsDisplayed()
+        app.onNodeWithText("Assets").assertDoesNotExist()
+        app.saveUiShot("file-search")
+        input.performTextReplacement("../")
+        text(R.string.workspace_no_file_match).assertIsDisplayed()
+        button(R.string.device_clear_search).performClick()
+        app.onNodeWithText("Assets").assertIsDisplayed()
+        button(R.string.workspace_close_file_search).performClick()
+        button(R.string.mt_refresh).assertIsDisplayed()
+        assertEquals(before, peer.actions)
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun folderPathCanJumpOnlyToPreviouslyOpenedParents() {
+        peer.deepFolders = true
+        show(false)
+        insets()
+        for (folder in listOf("Documents", "Assets", "Textures")) {
+            app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(folder))
+            app.onNodeWithText(folder).performClick()
+            receive()
+        }
+        button(R.string.workspace_path).performClick()
+        text(R.string.workspace_current_folder).assertIsDisplayed()
+        app.saveUiShot("file-ancestors")
+        app.onNodeWithText("/Documents").performScrollTo().assertIsDisplayed().performClick()
+        receive()
+        assertEquals(listOf("/Documents", "/Documents/Assets", "/Documents/Assets/Textures", "/Documents"),
+            peer.actions.filter { it.first == "list" }.map { it.second })
+        button(R.string.workspace_path).performClick()
+        text(R.string.mt_locations).performScrollTo().performClick()
+        receive()
+        app.onNodeWithText("Downloads").assertIsDisplayed()
+        assertEquals(0, peer.actions.count { it.first == "download" })
+    }
+
+    @Test @Config(qualifiers = "w320dp-h480dp-port-xhdpi")
+    fun restrictedHeightStillShowsSearchResultsAndRetainsTheSameQuery() {
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        button(R.string.workspace_find_files).performClick()
+        val query = app.onNode(hasSetTextAction())
+        query.performTextInput("PDF")
+        insets(334)
+        app.saveUiShot("files-narrow-search-ime")
+        query.assertIsFocused().assertTextContains("PDF")
+        app.onNodeWithText(peer.file).assertIsDisplayed()
+        app.onNode(hasScrollToIndexAction()).assertHeightIsAtLeast(48.dp)
+        app.onNode(hasClickAction() and hasText(peer.file)).assertHeightIsAtLeast(48.dp)
+        insets()
+        query.assertIsFocused().assertTextContains("PDF")
+        button(R.string.workspace_close_file_search).performClick()
+        text(R.string.workspace_local).assertIsDisplayed()
+        app.onNodeWithText("Assets").assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "w640dp-h320dp-land-xhdpi")
+    fun retryingAMaskedCommandRetainsTheDraftAndClearsOnlyTheLocalSendFailure() {
+        show(true)
+        button(R.string.mt_hide).performClick()
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("hidden fixture")
+        insets(176)
+        peer.rejectNextInput = true
+        input.performImeAction()
+        app.saveUiShot("terminal-failed-ime")
+        input.assertIsFocused().assertIsDisplayed()
+        button(R.string.mt_unhide).assertIsDisplayed()
+        input.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+        val display = input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        assertEquals("•".repeat("hidden fixture".length), display)
+        text(R.string.workspace_send_failed).assertIsDisplayed()
+        assertTrue(peer.actions.none { it.first == "input" })
+        app.onNodeWithText("studio  ~  %").assertIsDisplayed().assertHeightIsAtLeast(16.dp)
+        button(R.string.mt_send).performClick()
+        assertEquals(listOf("hidden fixture\r"), peer.actions.filter { it.first == "input" }.map { it.second })
+        text(R.string.workspace_send_failed).assertDoesNotExist()
+        text(R.string.mt_hidden).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "w248dp-h384dp-port-xhdpi")
+    fun narrowToolMenuKeepsBothSwitchesAndExitAtUsableSize() {
+        show(true)
+        insets()
+        button(R.string.workspace_menu).performClick()
+        app.saveUiShot("terminal-narrow-actions")
+        button(R.string.workspace_end).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.workspace_back).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        val context = RuntimeEnvironment.getApplication()
+        for (label in listOf(R.string.device_control, R.string.device_files)) {
+            app.onNodeWithContentDescription(context.getString(R.string.workspace_switch, context.getString(label)))
+                .performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        }
+        button(R.string.workspace_rotate).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.workspace_end).performClick()
+        text(R.string.workspace_end_title).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        assertEquals(0, closed)
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun activeShellConfirmsExitAndCancelRestoresTheSameEditor() {
+        show(true)
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("pwd")
+        insets(176)
+        button(R.string.mt_close).performClick()
+        text(R.string.workspace_end_title).assertIsDisplayed()
+        app.saveUiShot("terminal-confirm-exit")
+        text(R.string.mt_cancel).assertHeightIsAtLeast(48.dp).performClick()
+        input.assertTextContains("pwd")
+        assertEquals(0, closed)
+        assertEquals(1, peer.sessions)
+        insets()
+        button(R.string.mt_close).performClick()
+        text(R.string.workspace_end).assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, closed)
+        assertTrue(peer.actions.none { it.first == "input" })
+    }
+
+    @Test @Config(qualifiers = "w320dp-h240dp-land-xhdpi")
+    fun largeTextSplitWindowRetainsTheListingAndExportActions() {
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            peer.finishDownload = true
+            show(false)
+            app.onNodeWithText("Documents").performClick()
+            receive()
+            app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(peer.file))
+            app.onNodeWithText(peer.file).performClick()
+            receive()
+            app.saveUiShot("files-split-export")
+            app.onNode(hasScrollToIndexAction()).assertHeightIsAtLeast(48.dp)
+            app.onNode(hasText(RuntimeEnvironment.getApplication().getString(R.string.mt_save)) or
+                hasContentDescription(RuntimeEnvironment.getApplication().getString(R.string.mt_save)))
+                .assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+            app.onNode(hasText(RuntimeEnvironment.getApplication().getString(R.string.mt_discard)) or
+                hasContentDescription(RuntimeEnvironment.getApplication().getString(R.string.mt_discard)))
+                .assertHeightIsAtLeast(48.dp).assertIsDisplayed().performClick()
+            app.onNodeWithText(peer.file).assertIsDisplayed()
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test @Config(qualifiers = "w900dp-h820dp-land-xhdpi")
+    fun wideToolRailPrecedesTheCanvasAndConfirmsSwitchWithoutDroppingTheDraft() {
+        viewport.value = DpSize(844.dp, 390.dp)
+        show(true)
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("pwd")
+        val terminal = button(R.string.device_terminal)
+        terminal.assertIsSelected().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        val bounds = terminal.getBoundsInRoot()
+        assertTrue(bounds.right <= app.onNodeWithText("studio  ~  %").getBoundsInRoot().left)
+        app.runOnIdle { viewport.value = DpSize(320.dp, 640.dp) }
+        receive()
+        button(R.string.workspace_menu).assertIsDisplayed()
+        input.assertTextContains("pwd").assertIsFocused()
+        app.runOnIdle { viewport.value = DpSize(844.dp, 390.dp) }
+        receive()
+        terminal.assertIsSelected().assertIsDisplayed()
+        input.assertTextContains("pwd").assertIsFocused()
+        val context = RuntimeEnvironment.getApplication()
+        val files = app.onNodeWithContentDescription(context.getString(R.string.workspace_switch,
+            context.getString(R.string.device_files)))
+        files.assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
+        text(R.string.workspace_warn).assertIsDisplayed()
+        app.saveUiShot("terminal-switch-wide")
+        text(R.string.mt_cancel).performClick()
+        assertEquals(null, switched)
+        input.assertTextContains("pwd")
+        files.performClick()
+        app.onNode(hasClickAction() and hasAnyAncestor(isDialog()) and
+            hasText(context.getString(R.string.workspace_switch, context.getString(R.string.device_files))))
+            .performClick()
+        assertEquals(DeviceAction.Files, switched)
+        assertEquals(1, peer.sessions)
+        assertTrue(peer.actions.none { it.first == "input" })
+    }
+
+    @Test fun naturalOrderingKeepsFoldersFirstAndIgnoresMissingMetadata() {
+        val entries = listOf(
+            MobileEntry("Report 10.txt", false, 0L, 0L),
+            MobileEntry("Report 2.txt", false, 100L, 64L),
+            MobileEntry("Report 1.txt", false, 90L, 101L),
+            MobileEntry("folder", true, 0L, 0L),
+            MobileEntry("Unknown", false, -1L, Long.MAX_VALUE),
+        )
+        fun by(order: FolderOrder) = entries.orderedBy(order, java.util.Locale.US).map { it.name }
+        assertEquals(listOf("folder", "Report 1.txt", "Report 2.txt", "Report 10.txt", "Unknown"),
+            by(FolderOrder.Name))
+        assertEquals(listOf("folder", "Report 1.txt", "Report 2.txt", "Report 10.txt", "Unknown"),
+            by(FolderOrder.Modified))
+        assertEquals(listOf("folder", "Report 2.txt", "Report 1.txt", "Report 10.txt", "Unknown"),
+            by(FolderOrder.Size))
+        assertEquals("Report 10.txt", entries.first().name)
+    }
+
+    @Test @Config(qualifiers = "w390dp-h844dp-port-xhdpi")
+    fun sortingIsLocalAndStaysSelectedAfterRefreshAndFolderChanges() {
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        val before = peer.actions.toList()
+        fun y(file: String) = app.onNodeWithText(file).getBoundsInRoot().top
+        assertTrue(y("Design notes.pdf") < y("Studio assets.zip"))
+        button(R.string.workspace_path).performClick()
+        text(R.string.workspace_order_name).assertIsSelected()
+        text(R.string.workspace_order_size).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        assertTrue(y("Studio assets.zip") < y("Design notes.pdf"))
+        assertEquals(before, peer.actions)
+        app.saveUiShot("files-by-size")
+        button(R.string.mt_refresh).performClick()
+        receive()
+        assertTrue(y("Studio assets.zip") < y("Design notes.pdf"))
+        app.onNodeWithText("Prototypes").performClick()
+        receive()
+        button(R.string.mt_up).performClick()
+        receive()
+        button(R.string.workspace_path).performClick()
+        text(R.string.workspace_order_size).performScrollTo().assertIsSelected()
+        app.saveUiShot("files-order-menu")
+        text(R.string.workspace_order_modified).performClick()
+        assertTrue(y("Design notes.pdf") < y("Studio assets.zip"))
+        assertTrue(peer.actions.none { it.first == "download" || it.first == "upload" })
+    }
+
+    @Test @Config(qualifiers = "w640dp-h320dp-land-xhdpi")
+    fun shallowRailCanSwitchBetweenFilesAndTerminalWithoutHidingInput() {
+        show(true)
+        val context = RuntimeEnvironment.getApplication()
+        val files = app.onNodeWithContentDescription(context.getString(R.string.workspace_switch,
+            context.getString(R.string.device_files)))
+        val desktop = app.onNodeWithContentDescription(context.getString(R.string.workspace_switch,
+            context.getString(R.string.device_control)))
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("date")
+        insets(96)
+        files.assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+        desktop.assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+        button(R.string.device_terminal).assertIsSelected().assertHeightIsAtLeast(48.dp)
+        app.saveUiShot("terminal-200dp")
+        insets(176)
+        files.assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
+        text(R.string.workspace_warn).assertIsDisplayed()
+        text(R.string.mt_cancel).performClick()
+        input.assertTextContains("date").assertIsDisplayed()
+        button(R.string.workspace_menu).performClick()
+        desktop.performScrollTo().assertIsDisplayed()
+        assertEquals(null, switched)
+        assertTrue(peer.actions.none { it.first == "input" })
+    }
+
+    @Test fun oversizedInputExplainsTheLimitWithoutSendingOrDroppingTheDraft() {
+        show(true)
+        val editor = app.onNode(hasSetTextAction())
+        editor.performTextInput("pending")
+        app.runOnIdle {
+            assertFalse(tools.send("input", "文".repeat(21846) + "\r"))
+        }
+        text(R.string.workspace_input_limit).assertIsDisplayed()
+        editor.assertTextContains("pending")
+        assertTrue(peer.actions.none { it.first == "input" })
+        app.saveUiShot("terminal-input-limit")
+        button(R.string.mt_send).performClick()
+        text(R.string.workspace_input_limit).assertDoesNotExist()
+        assertEquals(listOf("pending\r"), peer.actions.filter { it.first == "input" }.map { it.second })
     }
 }

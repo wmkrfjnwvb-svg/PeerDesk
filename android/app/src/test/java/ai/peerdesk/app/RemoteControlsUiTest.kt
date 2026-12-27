@@ -1,8 +1,19 @@
 package ai.peerdesk.app
 
 import android.animation.ValueAnimator
+import android.graphics.Insets
+import android.view.WindowInsets
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.ViewRootForTest
 import android.view.KeyEvent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -156,17 +167,19 @@ class RemoteControlsUiTest {
         var ime by mutableStateOf(false)
         var disconnected = false
         app.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.5f)) {
-                SampleDesktop {
-                    SessionToolbar(
-                        state, ime && state.input != null, onBottom = {}, onKeyboard = { ime = !ime },
-                        onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
-                        onViewOnly = {
-                            state = checkNotNull(state.requestViewOnly(it, 1L) { true })
-                            true
-                        },
-                        onDisconnect = { disconnected = true },
-                    )
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.5f)) {
+                    SampleDesktop {
+                        SessionToolbar(
+                            state, ime && state.input != null, onBottom = {}, onKeyboard = { ime = !ime },
+                            onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
+                            onViewOnly = {
+                                state = checkNotNull(state.requestViewOnly(it, 1L) { true })
+                                true
+                            },
+                            onDisconnect = { disconnected = true },
+                        )
+                    }
                 }
             }
         }
@@ -270,7 +283,7 @@ class RemoteControlsUiTest {
         var active by mutableStateOf(false)
         val samples = mutableListOf<Color>()
         val off = PeerDeskLightColors.surfaceVariant
-        val on = PeerBlue
+        val on = PeerDeskLightColors.primary
         try {
             manager.setIsPowerSaveMode(false)
             scale(1f)
@@ -333,6 +346,10 @@ class RemoteControlsUiTest {
         }
         icon(R.string.toolbar_keyboard).assertIsDisplayed()
         app.saveUiShot("assistant-$size")
+        if (size == "PhoneLandscape") {
+            assertTrue("The assistant should occupy the left letterbox",
+                icon(R.string.toolbar_hide).getBoundsInRoot().right <= 90.dp)
+        }
         icon(R.string.toolbar_axis).performClick()
         app.saveUiShot("assistant-alt-$size")
         icon(R.string.toolbar_axis).performClick()
@@ -350,5 +367,322 @@ class RemoteControlsUiTest {
         app.saveUiShot("assistant-edge-$size")
         icon(R.string.toolbar_show).performClick()
         icon(R.string.toolbar_keyboard).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-port-xhdpi")
+    fun phoneAssistantKeepsBothToolsDirectlyReachable() {
+        val actions = mutableListOf<DeviceAction>()
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                SampleDesktop {
+                    SessionToolbar(
+                        session().copy(quality = quality), false, onBottom = {}, onKeyboard = {},
+                        onToggle = {}, onViewOnly = { false }, onDisconnect = {}, onTool = { actions += it },
+                    )
+                }
+            }
+        }
+        app.saveUiShot("assistant-320")
+        for (label in listOf(R.string.device_files, R.string.device_terminal)) {
+            icon(label).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+        }
+        assertEquals(listOf(DeviceAction.Files, DeviceAction.Terminal), actions)
+        icon(R.string.workspace_more).performClick()
+        icon(R.string.toolbar_axis).assertIsDisplayed().performClick()
+        icon(R.string.device_terminal).assertIsDisplayed()
+        icon(R.string.toolbar_disconnect).assertIsDisplayed()
+        app.saveUiShot("assistant-320-vertical")
+    }
+
+    @Test @Config(qualifiers = "w640dp-h320dp-land-xhdpi")
+    fun consentIsReadableAtDoubleSizeInLandscape() {
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            app.setContent {
+                MaterialTheme(colorScheme = PeerDeskLightColors) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) { HostCard("test.invalid") }
+                }
+            }
+            text(R.string.share_start).performScrollTo().performClick()
+            text(R.string.share_disclosure).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(56.dp)
+            text(R.string.share_allow).performScrollTo().assertIsDisplayed().assertIsOff().performClick()
+            text(R.string.share_access_notice).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(56.dp)
+            app.saveUiShot("share-landscape-large")
+            text(R.string.share_access_settings).assertIsDisplayed()
+            text(R.string.share_cancel).assertIsDisplayed().performClick()
+            text(R.string.share_confirm).assertDoesNotExist()
+            app.runOnIdle { assertEquals(HostPhase.Idle, ShareService.status.value.phase) }
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun assistantDragAndImeStayInsideTheSafeArea() {
+        var state by mutableStateOf(session().copy(quality = quality))
+        var chosen by mutableStateOf<DeviceAction?>(null)
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskDarkColors) {
+                val density = LocalDensity.current
+                var keyHeight by remember { mutableStateOf(56.dp) }
+                SampleDesktop {
+                    Box(Modifier.fillMaxSize()) {
+                        SessionToolbar(
+                            state, true, onBottom = {}, onKeyboard = {},
+                            onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
+                            onViewOnly = { false }, onDisconnect = {}, onTool = { chosen = it },
+                            shortcutHeight = keyHeight, keyboardTray = { expand ->
+                                SessionShortcutBar(state,
+                                    Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged {
+                                        keyHeight = with(density) { it.height.toDp() }
+                                    }, onKey = {}, onModifier = {}, onShortcut = {}, onHide = {},
+                                    onTool = { chosen = it }, onExpand = expand)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        app.runOnIdle {
+            view.dispatchApplyWindowInsets(WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 48, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 80, 0))
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, 340))
+                .setVisible(WindowInsets.Type.ime(), true).build())
+        }
+        val shortcut = icon(R.string.session_hide_keyboard).assertIsDisplayed().getBoundsInRoot()
+        assertTrue("Keyboard control must clear the navigation bar", shortcut.right <= 600.dp)
+        assertTrue("Keyboard control must clear the IME", shortcut.bottom <= 150.dp)
+        icon(R.string.toolbar_hide).assertDoesNotExist()
+        icon(R.string.device_files).assertIsDisplayed().performClick()
+        app.runOnIdle { assertEquals(DeviceAction.Files, chosen) }
+        val terminal = icon(R.string.device_terminal).assertIsDisplayed().getBoundsInRoot()
+        assertEquals(shortcut.top, terminal.top)
+        text(R.string.key_tab).assertIsDisplayed()
+        app.saveUiShot("assistant-compact-ime")
+        icon(R.string.workspace_more).performClick()
+        val handle = icon(R.string.toolbar_hide)
+        val before = handle.getBoundsInRoot()
+        handle.performTouchInput { swipe(center, center + Offset(-130f, -6f)) }
+        val after = handle.getBoundsInRoot()
+        assertTrue("Assistant must follow the drag", after.left < before.left)
+        assertTrue("Assistant must clear status bar", after.top >= 24.dp)
+        assertTrue("Assistant must stay above shortcuts", after.bottom <= shortcut.top)
+        icon(R.string.device_terminal).assertIsDisplayed().performClick()
+        app.runOnIdle { assertEquals(DeviceAction.Terminal, chosen) }
+        app.saveUiShot("assistant-expanded-ime")
+        handle.performClick()
+        handle.assertDoesNotExist()
+        icon(R.string.device_files).assertIsDisplayed()
+        icon(R.string.workspace_more).performClick()
+        assertEquals(after.left, handle.getBoundsInRoot().left)
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
+    fun recentActionsDisambiguateDevicesWithTheSameName() {
+        val peers = listOf(
+            RecentDevice("", "123456789", "Studio", PeerOs.Windows),
+            RecentDevice("", "987654321", "Studio", PeerOs.MacOs),
+        )
+        val calls = mutableListOf<Pair<String, DeviceAction>>()
+        var selected = ""
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        RecentDevicesView(peers, { selected = it.code }, {}, { peer, action -> calls += peer.code to action })
+                    }
+                }
+            }
+        }
+        app.saveUiShot("recent-same-name")
+        app.onNodeWithText("123 456 789", substring = true).performClick()
+        assertEquals("123456789", selected)
+        app.onNodeWithContentDescription("Files · Studio · 987 654 321").performScrollTo()
+            .assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        app.onNodeWithContentDescription("Terminal · Studio · 123 456 789").performScrollTo()
+            .assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        app.runOnIdle {
+            assertEquals(listOf("987654321" to DeviceAction.Files, "123456789" to DeviceAction.Terminal), calls)
+        }
+    }
+
+    @Test @Config(qualifiers = "w208dp-h384dp-port-xhdpi")
+    fun splitAssistantStacksInsteadOfClippingTheActionMenu() {
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskDarkColors) {
+                SampleDesktop {
+                    SessionToolbar(session().copy(quality = quality), false, onBottom = {}, onKeyboard = {},
+                        onToggle = {}, onViewOnly = { false }, onDisconnect = {}, onTool = {})
+                }
+            }
+        }
+        app.saveUiShot("assistant-split")
+        for (label in listOf(R.string.toolbar_hide, R.string.toolbar_keyboard, R.string.device_files,
+            R.string.device_terminal, R.string.workspace_more, R.string.toolbar_disconnect)) {
+            icon(label).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        }
+        icon(R.string.workspace_more).performClick()
+        icon(R.string.toolbar_info).assertIsDisplayed().performClick()
+        app.onNodeWithText("Studio MacBook Pro").assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "w208dp-h156dp-land-xhdpi")
+    fun splitKeyboardKeepsToolsShortcutsAndDismissalAvailable() {
+        val events = mutableListOf<Int>()
+        var expanded = false
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskDarkColors) {
+                SampleDesktop {
+                    Box(Modifier.fillMaxSize()) {
+                        SessionShortcutBar(session(), Modifier.align(Alignment.BottomCenter),
+                            onKey = { events += it }, onModifier = {}, onShortcut = {},
+                            onHide = {}, onTool = {}, onExpand = { expanded = true })
+                    }
+                }
+            }
+        }
+        app.saveUiShot("assistant-split-typing")
+        for (label in listOf(R.string.device_files, R.string.device_terminal,
+            R.string.workspace_shortcuts, R.string.session_hide_keyboard)) {
+            icon(label).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        }
+        icon(R.string.workspace_shortcuts).performClick()
+        text(R.string.key_tab).performScrollTo().assertIsDisplayed().performClick()
+        assertEquals(listOf(KeyEvent.KEYCODE_TAB), events)
+        icon(R.string.workspace_more).assertIsDisplayed().performClick()
+        assertTrue(expanded)
+    }
+
+    @Test @Config(qualifiers = "w320dp-h240dp-land-xhdpi")
+    fun veryShortConsentKeepsDisclosureChoiceAndCancelReachableAtDoubleSize() {
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            app.setContent {
+                MaterialTheme(colorScheme = PeerDeskDarkColors) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) { HostCard("test.invalid") }
+                }
+            }
+            text(R.string.share_start).performScrollTo().performClick()
+            app.saveUiShot("share-split-large")
+            text(R.string.share_disclosure).performScrollTo().assertIsDisplayed()
+            text(R.string.share_allow).performScrollTo().assertIsDisplayed().assertIsOff().performClick()
+            text(R.string.share_access_notice).performScrollTo().assertIsDisplayed()
+            text(R.string.share_access_settings).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            app.saveUiShot("share-split-actions")
+            text(R.string.share_cancel).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+            text(R.string.share_confirm).assertDoesNotExist()
+            app.runOnIdle { assertEquals(HostPhase.Idle, ShareService.status.value.phase) }
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-port-xhdpi")
+    fun zoomedAssistantCanRestoreTheDesktopWithoutAConnectionOrInputChange() {
+        var current by mutableStateOf(session().copy(quality = quality, view = ViewState(3f, 80f, 0f)))
+        val grant = current.input
+        var fits = 0
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                SampleDesktop {
+                    SessionToolbar(current, false, onBottom = {}, onKeyboard = {}, onToggle = {},
+                        onTool = { error("fit should not launch a tool") }, onViewOnly = { false },
+                        onDisconnect = { error("fit should not disconnect") }, onFit = {
+                            fits++
+                            current = current.copy(view = ViewState())
+                        })
+                }
+            }
+        }
+        icon(R.string.workspace_more).performClick()
+        app.saveUiShot("assistant-zoom-menu")
+        icon(R.string.toolbar_disconnect).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        icon(R.string.workspace_fit_desktop).assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, fits)
+        assertEquals(grant, current.input)
+        icon(R.string.device_files).assertIsDisplayed()
+        icon(R.string.workspace_more).performClick()
+        icon(R.string.workspace_fit_desktop).assertDoesNotExist()
+        icon(R.string.workspace_back).performClick()
+        app.runOnIdle { current = current.hostRestriction(true, 2L).copy(view = ViewState(2f, 22f, 0f)) }
+        icon(R.string.toolbar_keyboard).assertDoesNotExist()
+        icon(R.string.workspace_fit_desktop).assertIsDisplayed().performClick()
+        assertEquals(2, fits)
+        assertEquals(null, current.input)
+    }
+
+    @Test @Config(qualifiers = "w156dp-h208dp-port-xhdpi")
+    fun extremelyNarrowKeyboardOffersAFullSizeMenuWithDismissal() {
+        var hidden = false
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskDarkColors) {
+                SampleDesktop {
+                    Box(Modifier.fillMaxSize()) {
+                        SessionShortcutBar(session(), Modifier.align(Alignment.BottomCenter),
+                            onKey = {}, onModifier = {}, onShortcut = {}, onHide = { hidden = true },
+                            onTool = {}, onExpand = {})
+                    }
+                }
+            }
+        }
+        app.saveUiShot("assistant-tiny-typing")
+        icon(R.string.device_files).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        icon(R.string.device_terminal).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        icon(R.string.workspace_shortcuts).assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
+        icon(R.string.workspace_more).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        icon(R.string.session_hide_keyboard).assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
+        assertTrue(hidden)
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
+    fun singleTapZoomSupportsRepeatedAdjustmentsAndFitWithoutSendingInput() {
+        var current by mutableStateOf(session().copy(quality = quality, containerW = 320f, containerH = 640f))
+        val grant = current.input
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskDarkColors) {
+                SampleDesktop {
+                    SessionToolbar(current, false, onBottom = {}, onKeyboard = {}, onToggle = {},
+                        onTool = { error("Zoom must not switch tools") }, onViewOnly = { false },
+                        onDisconnect = { error("Zoom must not disconnect") },
+                        onFit = { current = current.copy(view = ViewState()) },
+                        onZoom = { current = current.zoomStep(it) })
+                }
+            }
+        }
+        icon(R.string.workspace_more).performClick()
+        icon(R.string.workspace_zoom_desktop).assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
+        icon(R.string.workspace_zoom_out).assertIsNotEnabled()
+        repeat(2) { icon(R.string.workspace_zoom_in).assertHeightIsAtLeast(48.dp).performClick() }
+        app.onNodeWithText("150%").assertIsDisplayed()
+        icon(R.string.workspace_zoom_out).performClick()
+        app.onNodeWithText("125%").assertIsDisplayed()
+        app.saveUiShot("assistant-zoom-controls")
+        text(R.string.workspace_fit_desktop).assertIsDisplayed().performClick()
+        assertEquals(ViewState(), current.view)
+        assertEquals(grant, current.input)
+        icon(R.string.device_terminal).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "w320dp-h112dp-land-xhdpi")
+    fun shortReconnectPrioritizesTheReasonAndOffersImmediateCancellation() {
+        val current = session().retrying(CoreEvent.Reconnecting(2, ""))
+        var closed = false
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskDarkColors) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    SampleDesktop {
+                        SessionToolbar(current, false, onBottom = {}, onKeyboard = {}, onToggle = {},
+                            onViewOnly = { false }, onDisconnect = { closed = true })
+                    }
+                }
+            }
+        }
+        val retry = RuntimeEnvironment.getApplication().getString(R.string.session_reconnecting, 2)
+        app.onNodeWithText(retry).assertIsDisplayed()
+        app.saveUiShot("session-retry-short")
+        icon(R.string.toolbar_disconnect).assertHeightIsAtLeast(48.dp).assertIsDisplayed().performClick()
+        assertTrue(closed)
     }
 }

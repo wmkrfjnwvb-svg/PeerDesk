@@ -1,6 +1,9 @@
 package ai.peerdesk.app
 
 import android.content.Intent
+import android.graphics.Insets
+import android.view.WindowInsets
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.*
 import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
@@ -80,7 +83,11 @@ class ProductUiTest {
             app.onNode(hasText(app.activity.getString(action)) and hasAnyAncestor(isPopup())).performClick()
             text(R.string.connect_password).assertIsDisplayed()
             text(R.string.connect_button).assertIsNotEnabled()
-            if (action == R.string.device_terminal) app.saveUiShot("terminal-login-en")
+            if (action == R.string.device_terminal) {
+                icon(R.string.connect_show_password).assertIsDisplayed().performClick()
+                icon(R.string.connect_hide_password).performClick()
+                app.saveUiShot("terminal-login-en")
+            }
             app.onNodeWithText("123 456 789").assertIsDisplayed()
             text(R.string.session_cancel).performClick()
         }
@@ -203,6 +210,10 @@ class ProductUiTest {
                 app.saveUiShot("tools-menu-terminal")
             }
             icon(R.string.mt_close).assertIsDisplayed().performClick()
+            if (action == R.string.device_terminal) {
+                text(R.string.workspace_end_title).assertIsDisplayed()
+                text(R.string.workspace_end).performClick()
+            }
         }
         app.onNodeWithText("Studio").performScrollTo().assertIsDisplayed()
     }
@@ -298,5 +309,259 @@ class ProductUiTest {
         app.saveUiShot("transfers-$size")
         icon(R.string.tab_settings).performClick()
         app.saveUiShot("settings-$size")
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
+    fun narrowHomeAtDoubleTextSizeExposesAllConnectionModes() {
+        ready()
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            app.saveUiShot("home-320-large")
+            for (tab in listOf(R.string.tab_connect, R.string.tab_devices, R.string.workspace_transfers)) {
+                val labels = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                val destination = SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab)
+                app.onNode(hasText(app.activity.getString(tab)) and hasAnyAncestor(destination),
+                    useUnmergedTree = true).assertIsDisplayed()
+                    .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(labels) }
+                assertEquals(1, labels.single().lineCount)
+                org.junit.Assert.assertFalse(labels.single().isLineEllipsized(0))
+            }
+            for (action in listOf(R.string.device_control, R.string.device_files, R.string.device_terminal)) {
+                icon(action).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+                    .performClick().assertIsSelected()
+            }
+            app.onNodeWithTag("request-password").performScrollTo().assertTextContains(
+                app.activity.getString(R.string.workspace_open_terminal))
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w844dp-h390dp-land-hdpi")
+    fun landscapeDestinationsAreInTheLeftRail() {
+        ready()
+        val input = app.onNodeWithTag("target-code").getBoundsInRoot()
+        val devices = text(R.string.tab_devices).getBoundsInRoot()
+        val transfers = text(R.string.workspace_transfers).getBoundsInRoot()
+        org.junit.Assert.assertTrue("Device navigation must precede content", devices.right <= input.left)
+        org.junit.Assert.assertTrue("Tabs must stack", transfers.top >= devices.bottom)
+        text(R.string.tab_devices).performClick()
+        text(R.string.book_add).assertIsDisplayed()
+        icon(R.string.tab_settings).performClick()
+        text(R.string.mobile_settings_about).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun terminalAuthenticationFitsAboveTheKeyboard() {
+        ready()
+        icon(R.string.device_terminal).performClick()
+        app.onNodeWithTag("target-code").performTextInput("123 456 789")
+        requestPassword()
+        val field = text(R.string.connect_password).assertIsFocused()
+        val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        fun keyboard(height: Int) {
+            app.runOnIdle {
+                view.dispatchApplyWindowInsets(WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 48, 0, 0))
+                    .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 80, 0))
+                    .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, height * 2))
+                    .setVisible(WindowInsets.Type.ime(), height > 0).build())
+            }
+            app.waitForIdle()
+        }
+        keyboard(146)
+        field.assertIsDisplayed().assertIsFocused()
+        field.performTextInput("fixture")
+        icon(R.string.connect_show_password).assertIsDisplayed()
+        text(R.string.device_terminal).assertIsDisplayed().assertIsEnabled()
+        app.saveUiShot("password-landscape-ime")
+        val caption = text(R.string.connect_password_note).assertIsDisplayed().getBoundsInRoot()
+        org.junit.Assert.assertTrue("Leave space above the keyboard", caption.bottom <= 166.dp)
+        text(R.string.remember_password).assertIsDisplayed()
+        keyboard(182)
+        text(R.string.connect_password_note).performScrollTo().assertIsDisplayed()
+        field.performScrollTo().assertIsFocused()
+        text(R.string.device_terminal).assertIsDisplayed()
+        app.onNodeWithText("123 456 789").assertIsDisplayed()
+        text(R.string.remember_password).assertIsDisplayed()
+        val top = text(R.string.connect_password_note).getUnclippedBoundsInRoot().top
+        org.junit.Assert.assertTrue("Header must remain within the status bar inset", top >= 24.dp)
+        app.saveUiShot("password-landscape-tall-ime")
+        keyboard(0)
+        field.assertIsDisplayed().assertIsFocused()
+        text(R.string.remember_password).assertIsDisplayed()
+        text(R.string.device_terminal).assertIsEnabled()
+        keyboard(146)
+        field.assertIsDisplayed().assertIsFocused()
+        icon(R.string.connect_show_password).performClick()
+        icon(R.string.connect_hide_password).assertIsDisplayed()
+        app.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
+        app.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        icon(R.string.connect_show_password).assertExists()
+        dismissPassword()
+    }
+
+    @Test @Config(qualifiers = "w844dp-h390dp-land-xhdpi")
+    fun splitScreenKeepsSelectedToolAndFocus() {
+        ready()
+        icon(R.string.device_terminal).performClick()
+        val code = app.onNodeWithTag("target-code")
+        code.performTextInput("123 456")
+        val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        for (right in listOf(480, 0)) {
+            app.runOnIdle {
+                view.dispatchApplyWindowInsets(WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, right, 0)).build())
+            }
+            code.assertIsFocused()
+            icon(R.string.device_terminal).assertIsSelected()
+            app.onNodeWithTag("request-password").assertTextContains(app.activity.getString(R.string.workspace_open_terminal))
+        }
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
+    fun compactDeviceRowExposesEachToolWithoutOpeningAMenu() {
+        ready()
+        addDevice(name = "Studio")
+        for (label in listOf(R.string.device_files, R.string.device_terminal, R.string.device_control)) {
+            val action = app.onNodeWithContentDescription(app.activity.getString(label) + " · Studio · 123 456 789")
+            action.performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            app.saveUiShot("devices-320")
+            action.performClick()
+            text(R.string.connect_password).assertIsDisplayed()
+            text(R.string.connect_button).assertIsNotEnabled()
+            text(R.string.session_cancel).performClick()
+        }
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
+    fun largeEnglishDeviceEditorPreservesValidationAndNavigation() {
+        ready()
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            text(R.string.tab_devices).performClick()
+            app.saveUiShot("devices-empty-large-en")
+            val heading = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            text(R.string.workspace_my_devices)
+                .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(heading) }
+            assertEquals(1, heading.single().lineCount)
+            text(R.string.book_add).assertIsDisplayed().performClick()
+            text(R.string.connect_code).performScrollTo().performTextInput("123-456-789")
+            text(R.string.book_name).performScrollTo().performTextInput("Studio")
+            text(R.string.book_save).performScrollTo().assertIsEnabled()
+            app.saveUiShot("device-editor-large-en")
+            text(R.string.book_save).performClick()
+            app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Studio"))
+            app.onNodeWithText("Studio").assertIsDisplayed()
+            app.saveUiShot("devices-one-large-en")
+            app.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+            text(R.string.book_add).performClick()
+            text(R.string.connect_code).performScrollTo().performTextInput("123456789")
+            text(R.string.book_duplicate).performScrollTo().assertIsDisplayed()
+            text(R.string.book_save).assertIsNotEnabled()
+            text(R.string.mt_cancel).performScrollTo().performClick()
+            icon(R.string.tab_settings).performClick()
+            text(R.string.account_login).performScrollTo().assertIsDisplayed()
+            app.saveUiShot("settings-large-en")
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h640dp-port-xhdpi")
+    fun transfersOffersFileSetupWithoutStartingAConnection() {
+        ready()
+        text(R.string.workspace_transfers).performClick()
+        text(R.string.workspace_history).assertIsDisplayed()
+        app.saveUiShot("transfers-empty")
+        text(R.string.workspace_new_transfer).assertHeightIsAtLeast(48.dp).performClick()
+        icon(R.string.device_files).assertIsSelected()
+        text(R.string.connect_password).assertDoesNotExist()
+        app.onNodeWithTag("request-password").assertTextContains(app.activity.getString(R.string.workspace_open_files))
+        val sample = listOf(
+            CompletedTransfer("会议记录.pdf", "123456789", false),
+            CompletedTransfer("Design review – 04 – prototype frames and visual reference.zip", "987654321", true),
+        )
+        app.runOnIdle {
+            val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            assertEquals(null, vm.ui.value.tool)
+            for (transfer in sample.reversed()) {
+                vm.setCode(transfer.code)
+                vm.setPassword("fixture")
+                vm.launchAction(DeviceAction.Files)
+                val tool = checkNotNull(vm.ui.value.tool)
+                vm.completed(tool, transfer.name, transfer.upload)
+                vm.closeTool(tool)
+            }
+            vm.setCode("")
+        }
+        text(R.string.workspace_transfers).performClick()
+        sample.forEach { transfer -> app.onNodeWithText(transfer.name).assertIsDisplayed() }
+        app.onNodeWithText("123 456 789", substring = true).assertIsDisplayed()
+        app.onNodeWithText("987 654 321", substring = true).assertIsDisplayed()
+        app.saveUiShot("transfers-complete")
+    }
+
+    @Test @Config(qualifiers = "w320dp-h480dp-port-xhdpi")
+    fun compactDeviceEditorMovesFocusAndKeepsSaveAboveTheKeyboard() {
+        ready()
+        text(R.string.tab_devices).performClick()
+        text(R.string.book_add).performClick()
+        val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        fun keyboard(height: Int) {
+            app.runOnIdle {
+                view.dispatchApplyWindowInsets(WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 48, 0, 0))
+                    .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, 40))
+                    .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, height * 2))
+                    .setVisible(WindowInsets.Type.ime(), height > 0).build())
+            }
+            app.mainClock.advanceTimeBy(300)
+            app.waitForIdle()
+        }
+        val code = text(R.string.connect_code)
+        val name = text(R.string.book_name)
+        code.performScrollTo().performTextInput("123456789")
+        keyboard(292)
+        text(R.string.tab_devices).assertDoesNotExist()
+        code.assertIsFocused().assertIsDisplayed()
+        code.performImeAction()
+        name.assertIsFocused().assertIsDisplayed().performTextInput("Studio")
+        app.saveUiShot("device-editor-ime")
+        val save = text(R.string.book_save).performScrollTo().assertIsDisplayed().assertIsEnabled()
+        val bounds = save.getBoundsInRoot()
+        org.junit.Assert.assertTrue("Save must fit between the system bars and keyboard",
+            bounds.top >= 24.dp && bounds.bottom <= 188.dp && bounds.bottom - bounds.top >= 48.dp)
+        app.saveUiShot("device-editor-save-ime")
+        keyboard(0)
+        text(R.string.tab_devices).assertIsDisplayed()
+        name.assertTextContains("Studio")
+        save.performScrollTo().performClick()
+        app.onNodeWithText("Studio").assertExists()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun leavingAToolRestoresTheOriginalOrientationRequest() {
+        ready()
+        val original = app.activity.requestedOrientation
+        app.runOnIdle {
+            val peer = MobileToolsUiTest.Peer()
+            val factory = viewModelFactory { initializer { MobileToolModel(app.activity.application, peer) } }
+            ViewModelProvider(app.activity, factory)[MobileToolModel::class.java]
+            val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            vm.setCode("123456789")
+            vm.setPassword("fixture")
+            vm.launchAction(DeviceAction.Files)
+        }
+        app.onNodeWithText("Documents").assertIsDisplayed()
+        icon(R.string.workspace_rotate).assertIsEnabled().performClick()
+        app.runOnIdle {
+            assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+                app.activity.requestedOrientation)
+        }
+        icon(R.string.mt_close).performClick()
+        app.waitForIdle()
+        app.runOnIdle { assertEquals(original, app.activity.requestedOrientation) }
     }
 }

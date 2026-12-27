@@ -14,16 +14,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -34,7 +30,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -143,96 +138,77 @@ internal fun HostCard(server: String) {
     )
     if (confirm && !state.active) {
         val step = consentStep(input, inputReady, grants.requestNotify, grants.notify)
-        AlertDialog(
-            containerColor = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(16.dp),
-            onDismissRequest = { confirm = false },
-            title = { Text(stringResource(R.string.share_confirm)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(stringResource(R.string.share_disclosure))
-                    val choice = RoundedCornerShape(12.dp)
-                    val colors = MaterialTheme.colorScheme
-                    Surface(shape = choice, color = feedbackColor(if (input) colors.primaryContainer else colors.background)) {
-                        Row(
-                            Modifier.fillMaxWidth().clip(choice)
-                                .toggleable(input, role = Role.Checkbox) { input = it }
-                                .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Checkbox(input, onCheckedChange = null)
-                            Text(stringResource(R.string.share_allow), style = MaterialTheme.typography.titleSmall)
-                        }
-                    }
-                    if (input) Text(stringResource(R.string.share_access_notice))
-                    val hint = when (step) {
-                        HostConsent.InputSettings -> R.string.share_access_needed
-                        HostConsent.NotifySettings, HostConsent.NotifyPermission -> R.string.share_notify_needed
-                        HostConsent.ScreenCapture -> null
-                    }
-                    if (hint != null) Text(
-                        stringResource(hint),
-                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        color = colors.onSurface, style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            },
-            dismissButton = { TextButton({ confirm = false }) { Text(stringResource(R.string.share_cancel)) } },
-            confirmButton = {
-                Button(
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    onClick = {
-                        when (step) {
-                            HostConsent.InputSettings -> openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            HostConsent.NotifySettings -> openNotifications()
-                            HostConsent.NotifyPermission, HostConsent.ScreenCapture -> {
-                                request = ShareRequest(server.trim(), input, step)
-                                confirm = false
-                                if (step == HostConsent.NotifyPermission && Build.VERSION.SDK_INT >= 33) {
-                                    runCatching { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }.onFailure {
-                                        request = null
-                                        failure = R.string.share_notify_needed
-                                    }
-                                } else requestCapture()
+        WorkspaceDialog(
+            title = stringResource(R.string.share_confirm),
+            confirmLabel = stringResource(when (step) {
+                HostConsent.InputSettings -> R.string.share_access_settings
+                HostConsent.NotifySettings -> R.string.share_notify_settings
+                HostConsent.NotifyPermission -> R.string.share_notify_request
+                HostConsent.ScreenCapture -> R.string.share_continue
+            }),
+            dismissLabel = stringResource(R.string.share_cancel),
+            onDismiss = { confirm = false },
+            onConfirm = {
+                when (step) {
+                    HostConsent.InputSettings -> openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    HostConsent.NotifySettings -> openNotifications()
+                    HostConsent.NotifyPermission, HostConsent.ScreenCapture -> {
+                        request = ShareRequest(server.trim(), input, step)
+                        confirm = false
+                        if (step == HostConsent.NotifyPermission && Build.VERSION.SDK_INT >= 33) {
+                            runCatching { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }.onFailure {
+                                request = null
+                                failure = R.string.share_notify_needed
                             }
-                        }
-                    },
-                ) {
-                    Text(stringResource(when (step) {
-                        HostConsent.InputSettings -> R.string.share_access_settings
-                        HostConsent.NotifySettings -> R.string.share_notify_settings
-                        HostConsent.NotifyPermission -> R.string.share_notify_request
-                        HostConsent.ScreenCapture -> R.string.share_continue
-                    }))
+                        } else requestCapture()
+                    }
                 }
             },
-        )
+        ) {
+            Text(stringResource(R.string.share_disclosure))
+            val choice = ControlShape
+            val colors = MaterialTheme.colorScheme
+            Surface(shape = choice, color = feedbackColor(if (input) colors.primaryContainer else colors.background)) {
+                Row(
+                    Modifier.fillMaxWidth().clip(choice)
+                        .toggleable(input, role = Role.Checkbox) { input = it }
+                        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Checkbox(input, onCheckedChange = null)
+                    Text(stringResource(R.string.share_allow), style = MaterialTheme.typography.titleSmall)
+                }
+            }
+            if (input) Text(stringResource(R.string.share_access_notice))
+            val hint = when (step) {
+                HostConsent.InputSettings -> R.string.share_access_needed
+                HostConsent.NotifySettings, HostConsent.NotifyPermission -> R.string.share_notify_needed
+                HostConsent.ScreenCapture -> null
+            }
+            if (hint != null) Text(
+                stringResource(hint),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = colors.onSurface, style = MaterialTheme.typography.bodyMedium,
+            )
+        }
     }
     if (details && state.phase == HostPhase.Waiting) {
-        AlertDialog(
-            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-            containerColor = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(16.dp),
-            onDismissRequest = { details = false },
-            title = { Text(stringResource(R.string.share_waiting)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(stringResource(R.string.share_id))
-                    Text(formatCode(state.code), style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
-                    Text(stringResource(R.string.share_password))
-                    Text(state.password, style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
-                    Text(stringResource(R.string.share_hint))
-                }
-            },
-            confirmButton = {
-                Button({ details = false }, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) {
-                    Text(stringResource(R.string.share_hide))
-                }
-            },
-            dismissButton = { TextButton(::stop) { Text(stringResource(R.string.share_stop)) } },
-        )
+        WorkspaceDialog(
+            title = stringResource(R.string.share_waiting),
+            confirmLabel = stringResource(R.string.share_hide),
+            dismissLabel = stringResource(R.string.share_stop),
+            onDismiss = { details = false },
+            onConfirm = { details = false },
+            onSecondary = ::stop,
+            securePolicy = SecureFlagPolicy.SecureOn,
+        ) {
+            Text(stringResource(R.string.share_id))
+            Text(formatCode(state.code), style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
+            Text(stringResource(R.string.share_password))
+            Text(state.password, style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
+            Text(stringResource(R.string.share_hint))
+        }
     }
 }
 
@@ -256,21 +232,10 @@ internal fun HostPanel(
         HostPhase.Connected -> if (state.controls) R.string.share_controlled else R.string.share_connected
     }
     Surface(
-        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp),
         color = colors.surfaceContainerLow,
     ) {
-        Column(Modifier.drawBehind {
-            val w = size.width
-            val h = size.height
-            val wave = Path().apply {
-                moveTo(0f, h * .80f)
-                cubicTo(.52f * w, h * 1.15f, .64f * w, h * .56f, w, h * .60f)
-                lineTo(w, h)
-                lineTo(0f, h)
-                close()
-            }
-            drawPath(wave, colors.primary.copy(alpha = .065f))
-        }.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.size(22.dp), tint = colors.primary)
                 Text(

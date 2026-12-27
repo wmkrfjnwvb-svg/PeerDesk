@@ -32,7 +32,17 @@ internal data class SelectedDocument(val uri: Uri, val name: String, val size: L
 internal data class MobilePlace(val label: String, val path: String)
 internal data class TerminalPage(val text: String, val row: Int, val col: Int, val cursor: Boolean)
 internal data class TransferStatus(val name: String, val done: Long = 0L, val total: Long = 0L)
-internal data class ToolNotice(val text: String, val error: Boolean = false)
+internal data class ToolNotice(
+    val text: String,
+    val error: Boolean = false,
+    val failedOperation: String? = null,
+)
+
+// Match the native mobile input limit. The supplied payload already includes Enter or Tab.
+private const val INPUT_BYTES = 65_536
+internal fun fitsTerminalInput(payload: String): Boolean =
+    payload.length in 1..INPUT_BYTES && (payload.length <= INPUT_BYTES / 3 ||
+        payload.toByteArray(Charsets.UTF_8).size <= INPUT_BYTES)
 
 internal fun safeMobileName(name: String): Boolean = name.isNotBlank() && name != "." && name != ".." &&
     name.toByteArray().size <= 255 && name.none { it == '/' || it == '\\' || it.isISOControl() }
@@ -95,6 +105,7 @@ internal class MobileToolModel(
     private var localBusy by mutableStateOf(false)
     val idle get() = ready && !loading && transfer == null && !localBusy && toSave == null
     val canGoBack get() = path.isNotEmpty() && idle
+    val ancestors: List<String> get() = stack
     private fun message(id: Int, vararg args: Any) = application.getString(id, *args)
 
     fun open(server: String, code: String, password: String, terminal: Boolean) {
@@ -111,7 +122,7 @@ internal class MobileToolModel(
                 var n = 0
                 while (n++ < 16 && !ended) {
                     val raw = connection.poll(h) ?: break
-                    try { receive(JSONObject(raw)) } catch (_: Exception) {
+                    try { receive(JSONObject(raw), terminal) } catch (_: Exception) {
                         notice = ToolNotice(message(R.string.mt_failed), true)
                         ready = false
                         ended = true
@@ -122,9 +133,11 @@ internal class MobileToolModel(
         }
     }
 
-    private fun receive(event: JSONObject) {
+    private fun receive(event: JSONObject, terminal: Boolean) {
         when (event.getString("type")) {
-            "ready" -> { ready = true; notice = null }
+            // The link is authenticated before the host starts its shell. Sending
+            // resize now would generate a local blank frame in the Rust worker.
+            "ready" -> { ready = !terminal; notice = null }
             "places" -> {
                 val items = event.getJSONArray("items")
                 places = List(items.length()) {
@@ -159,8 +172,11 @@ internal class MobileToolModel(
                 toSave = file
                 promptSave = true
             }
-            "screen" -> page = TerminalPage(event.getString("text"), event.optInt("cursorRow"),
-                event.optInt("cursorCol"), event.optBoolean("cursorVisible"))
+            "screen" -> {
+                page = TerminalPage(event.getString("text"), event.optInt("cursorRow"),
+                    event.optInt("cursorCol"), event.optBoolean("cursorVisible"))
+                ready = true
+            }
             "error", "ended" -> {
                 ended = event.getString("type") == "ended"
                 if (ended) ready = false
@@ -174,8 +190,18 @@ internal class MobileToolModel(
     }
 
     fun send(op: String, a: String = "", b: String = "", c: String = ""): Boolean {
-        if (ready && handle != 0L && connection.send(handle, op, a, b, c)) return true
-        notice = ToolNotice(message(R.string.mt_failed), true)
+        if (op == "input" && !fitsTerminalInput(a)) {
+            notice = ToolNotice(message(R.string.workspace_input_limit), error = true, failedOperation = op)
+            return false
+        }
+        if (ready && handle != 0L && connection.send(handle, op, a, b, c)) {
+            // A resize can arrive while the keyboard opens. Only acknowledge the
+            // same operation that failed; never retain its command or payload.
+            if (notice?.failedOperation == op) notice = null
+            return true
+        }
+        val failure = if (op == "input") R.string.workspace_send_failed else R.string.mt_failed
+        notice = ToolNotice(message(failure), error = true, failedOperation = op)
         return false
     }
     fun dismiss() { if (!ended) notice = null }
@@ -191,9 +217,23 @@ internal class MobileToolModel(
         if (path.isEmpty()) loading = send("places") else list(path, stack)
     }
     fun back() {
+        if (stack.isNotEmpty()) backTo(stack.lastIndex) else locations()
+    }
+    fun backTo(index: Int) {
+        // Never construct a parent by splitting a remote path. A server can expose
+        // multiple roots, different separators, or canonicalise the selected folder.
+        if (!canGoBack || index !in stack.indices) return
+        notice = null
+        list(stack[index], stack.take(index))
+    }
+    fun locations() {
         if (!canGoBack) return
-        if (stack.isNotEmpty()) list(stack.last(), stack.dropLast(1))
-        else { path = ""; entries = emptyList(); truncated = false }
+        notice = null
+        stack = emptyList()
+        nextStack = emptyList()
+        path = ""
+        entries = emptyList()
+        truncated = false
     }
     private fun newStage(): File {
         val dir = File(application.cacheDir, "tool-" + UUID.randomUUID())

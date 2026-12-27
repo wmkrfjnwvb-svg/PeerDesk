@@ -18,7 +18,6 @@
     <string name="account_login">登录</string>
     <string name="account_logout">退出本机账号</string>
     <string name="account_refresh">刷新</string>
-    <string name="book_local">仅本机</string>
     <string name="book_remote">账号设备</string>
     <string name="book_note">选择设备将填入设备码，使用当前服务器。此列表不保存密码。</string>
     <string name="book_unavailable">设备同步失败，请刷新确认结果。</string>
@@ -26,11 +25,10 @@
     <string name="book_edit">编辑设备</string>
     <string name="book_delete">删除设备</string>
     <string name="book_search">按名称或设备码搜索</string>
-    <string name="book_name">名称（1 至 40 个字符）</string>
+    <string name="book_name">设备名称</string>
     <string name="book_duplicate">此设备码已存在。</string>
     <string name="book_save">保存</string>
     <string name="book_favorite">收藏 %1$s</string>
     <string name="book_unfavorite">取消收藏 %1$s</string>
-    <string name="book_empty">暂无符合条件的设备</string>
     <string name="book_cloud_note">此处更改会同步到当前账号，不影响仅本机列表。</string>
 </resources>

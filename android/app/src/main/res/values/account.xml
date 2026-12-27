@@ -18,7 +18,6 @@
     <string name="account_login">Sign in</string>
     <string name="account_logout">Sign out of this device</string>
     <string name="account_refresh">Refresh</string>
-    <string name="book_local">On this phone</string>
     <string name="book_remote">Account devices</string>
     <string name="book_note">Select a device to fill its code on the current server. No passwords are saved here.</string>
     <string name="book_unavailable">Could not sync devices. Refresh to check changes.</string>
@@ -26,11 +25,10 @@
     <string name="book_edit">Edit device</string>
     <string name="book_delete">Delete device</string>
     <string name="book_search">Search by name or code</string>
-    <string name="book_name">Name (1–40 characters)</string>
+    <string name="book_name">Device name</string>
     <string name="book_duplicate">This code is already listed.</string>
     <string name="book_save">Save</string>
     <string name="book_favorite">Add %1$s to favorites</string>
     <string name="book_unfavorite">Remove %1$s from favorites</string>
-    <string name="book_empty">No devices to show</string>
     <string name="book_cloud_note">Changes here sync to this account. Devices on this phone stay separate.</string>
 </resources>
