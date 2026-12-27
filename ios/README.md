@@ -17,6 +17,8 @@ The PeerDesk scheme includes the app, unit tests and UI tests. The application t
 
 ## Validation
 
+On Linux or macOS with a Swift toolchain, run `./check-layout.sh` from this directory. The script parses app sources for iOS 17 device and Debug simulator targets and runs the Foundation-only tests in a temporary Swift package. It covers toolbar and keyboard geometry, desktop touch boundaries, access-state changes, terminal input, file sorting, file names and remote paths. When available, `plutil` checks the Simplified Chinese string table. Native SwiftUI rendering and dynamic color contrast checks require the Apple SDK.
+
 From `ios/`, generate the project and select an available iPhone simulator. The UI tests run in the Debug configuration.
 
 ```sh
@@ -30,7 +32,9 @@ xcodebuild test -project PeerDesk.xcodeproj -scheme PeerDesk -configuration Debu
 
 The UI tests set `PEERDESK_OFFLINE_UI=1` in the simulator process. This fixture is compiled only for Debug simulators. It resets a dedicated preferences suite on each launch, keeps synthetic credentials in memory and blocks account restoration, external links, live peer connections and local file access from the tools. Tests exercise the actual app menus, device search, password selection, connection cancellation, terminal input, remote file browsing, download confirmation, account error state, server save and update status. The result bundle includes screenshots in English and Simplified Chinese, with landscape, large text and dark appearance cases.
 
-The fixture does not test real authentication, media, StoreKit availability or file providers. Use a real Mac or Windows host to verify the first frame, screen rotation, in-session resolution changes, text entry, left and right clicks, zoom, reconnect and disconnect. Check a second session after backgrounding. A frame accepted by AVFoundation does not prove the display time or visual quality on a device. The Linux checks cover the Rust bridge, Swift model and Swift syntax only.
+The optional fixtures `PEERDESK_PREVIEW_CONNECTED`, `PEERDESK_PREVIEW_RESTRICTED`, `PEERDESK_PREVIEW_APPROVAL`, `PEERDESK_PREVIEW_FAIL_ONCE`, `PEERDESK_PREVIEW_TRANSFERS`, `PEERDESK_PREVIEW_BUSY_TRANSFER` and `PEERDESK_PREVIEW_OPENING` are active only in offline mode on a Debug simulator. They exercise the assistant, host-enforced viewing restrictions, the approval-code form, a pending shell, failed commands, sample transfer history and cancelling an in-progress transfer without contacting a host or sending a code. The simulator tests also check that switching tools and rotating during entry preserve or explicitly discard the right draft.
+
+The fixture does not test real authentication, media, StoreKit availability or file providers. Use a real Mac or Windows host to verify the first frame, screen rotation, in-session resolution changes, text entry, left and right clicks, zoom, reconnect and disconnect. Check a second session after backgrounding. A frame accepted by AVFoundation does not prove the display time or visual quality on a device. Run the Rust bridge checks separately from `check-layout.sh`.
 
 ## App Store updates
 
@@ -38,13 +42,23 @@ The release client checks for an update only while the connection page is active
 
 ## Device actions and credentials
 
-The connection form, recent devices and saved-device menus can open remote control, a terminal or remote files. A missing password returns to the form with the requested action selected. The terminal and file browser each authenticate through their own tool connection. Neither requests video or system-wide input access.
+The connection form, recent devices and saved-device menus can open remote control, a terminal or remote files. The password sheet identifies the destination and selected action. Closing a tool returns to the matching mode on the connection form. The terminal and file browser each authenticate through their own tool connection. Neither requests video or system-wide input access.
+
+Terminal input is limited to 64 KiB of UTF-8 per send, including the submitted key. Oversized input stays editable. When the remote shell exits, the final screen remains readable on the open page with input disabled. Closing the page, locking the device or moving into the background clears it.
 
 Remembering a password is opt-in. The client updates the Keychain only after the desktop or tool connection authenticates. Each item is scoped to the account, server and device code, uses device-only accessibility while unlocked and disables synchronization. Removing a recent entry and explicitly forgetting saved passwords are separate actions.
 
 The **About** panel can check the current App Store version and open the official website. The same production transaction and product checks apply to manual and automatic lookups. A local or TestFlight build must use its original distribution channel.
 
 ## On-device verification
+
+Run `./capture-ui.sh` on a Mac to export UI test attachments for both an iPhone and an iPad. Include a small phone and an iPad split view in manual checks. Repeat with the software keyboard enabled, a hardware keyboard and larger accessibility text.
+
+- Rotate the home screen with a connection mode selected. Confirm that all three actions remain reachable and the side rail switches back to the bottom tabs on a portrait phone.
+- Drag the assistant to each edge, collapse it and wait for it to tuck away. Reopen it and start typing. Verify that both tools and keyboard dismissal remain on-screen, and that a modal prompt prevents input reaching the remote desktop.
+- Pinch to enlarge a desktop and pan to one corner. Toggle the keyboard and rotate twice. Check that the same content stays centered whenever it fits. Try the assistant’s **Zoom in** and **Zoom out** commands in both control and view-only sessions. Choose **Fit desktop to screen** and check that the complete display is visible and touch mapping is still accurate.
+- Enter a terminal command and rotate without sending. Confirm output, lock, send and keyboard dismissal remain reachable. Cancel a disconnect and verify the draft. Repeat with an empty command field to protect a running shell. Check that a failed send retains input.
+- Open a long directory path, change the sort order in **Folder details**, reload the list, filter the folder by name, dismiss the filter, enter transfer history and return. Rotate between split and single panes with an upload staged. Verify file selection, cancellation and the active directory.
 
 1. Switch between tabs, choose the same device from several entry points and reconnect. Verify that a password typed for one server cannot carry over to another server using the same code. A failed sign-in must leave the previously saved credential intact.
 2. Open a terminal on an authorized host. Check UTF-8 input, Tab, arrows, Ctrl+C, private input, rotation and disconnect. Verify that a host with terminal access disabled rejects the request.

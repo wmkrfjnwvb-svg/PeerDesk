@@ -26,6 +26,10 @@ enum AppRuntime {
 enum OfflinePeer {
     static let code = "000000001"
 
+    static func preview(_ flag: String) -> Bool {
+        AppRuntime.offline && ProcessInfo.processInfo.environment["PEERDESK_PREVIEW_" + flag] == "1"
+    }
+
     static func makeDefaults() -> UserDefaults {
         let suite = "cn.peerdesk.remote.offline-ui"
         guard let defaults = UserDefaults(suiteName: suite) else { fatalError("Missing UI test suite") }
@@ -69,14 +73,21 @@ enum OfflinePeer {
         case "places":
             return .places([RemotePlace(label: "Documents", path: "/fixture")])
         case "list":
-            let entries = [RemoteEntry(name: "Empty", dir: true, size: 0),
-                           RemoteEntry(name: "sample.txt", dir: false, size: 1024)]
+            var entries = [RemoteEntry(name: "Empty", dir: true, size: 0),
+                           RemoteEntry(name: "sample.txt", dir: false, size: 1024, modified: 1_789_434_166)]
+            if preview("TRANSFERS") {
+                entries.append(RemoteEntry(name: "archive.zip", dir: false, size: 100, modified: 1_680_100_000))
+                entries.append(RemoteEntry(name: "video.mov", dir: false, size: 80_000_000))
+            }
             return .listing(argument, argument == "/fixture" ? entries : [], false)
+        case "cancel" where preview("BUSY_TRANSFER"):
+            return .error(String(localized: "Transfer cancelled."))
         case "input":
             // An allowlisted reply, never a shell and never an echo of private input.
             let text: String
             switch argument {
             case "echo mobile\r": text = "mobile"
+            case "exit\r": return .ended("")
             case "\t": text = "tab-only"
             case "\u{03}": text = "^C"
             default: text = "$"

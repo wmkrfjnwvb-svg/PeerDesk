@@ -1,93 +1,7 @@
 import Foundation
 import SwiftUI
 
-struct RemotePlace: Decodable, Identifiable {
-    let label: String
-    let path: String
-    var id: String { path }
-}
-
-struct RemoteEntry: Decodable, Identifiable {
-    let name: String
-    let dir: Bool
-    let size: UInt64
-    var id: String { name }
-}
-
-/// Private drafts are submitted only by Return or the explicit Send button.
-/// Editing shortcuts must never carry a draft into a different remote prompt.
-struct TerminalInput {
-    let payload: String
-    private let interrupt: Bool
-    private let includesDraft: Bool
-
-    func clearsDraft(sent: Bool) -> Bool { interrupt || (sent && includesDraft) }
-
-    init(draft: String, hidden: Bool, shortcut: String? = nil) {
-        if let shortcut {
-            interrupt = shortcut == "\u{03}" || shortcut == "\u{1b}"
-            includesDraft = !hidden && !interrupt
-            payload = (includesDraft ? draft : "") + shortcut
-        } else {
-            interrupt = false
-            includesDraft = true
-            payload = draft + "\r"
-        }
-    }
-}
-
-struct TerminalFrame: Decodable, Equatable {
-    let text: String
-    let cols, rows: Int
-    let cursorRow, cursorCol: Int?
-    let cursorVisible: Bool?
-}
-
-enum ToolEvent: Decodable {
-    case ready, places([RemotePlace]), listing(String, [RemoteEntry], Bool)
-    case progress(UInt64, UInt64), uploaded(String), downloaded(String, String)
-    case screen(TerminalFrame), error(String), ended(String), unknown
-
-    private enum Key: String, CodingKey {
-        case type, path, items, truncated, name, done, total, message
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: Key.self)
-        switch try c.decode(String.self, forKey: .type) {
-        case "ready": self = .ready
-        case "places": self = .places(try c.decode([RemotePlace].self, forKey: .items))
-        case "list":
-            self = .listing(try c.decode(String.self, forKey: .path),
-                            try c.decode([RemoteEntry].self, forKey: .items),
-                            try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false)
-        case "progress":
-            self = .progress(try c.decode(UInt64.self, forKey: .done), try c.decode(UInt64.self, forKey: .total))
-        case "uploaded": self = .uploaded(try c.decode(String.self, forKey: .name))
-        case "downloaded":
-            self = .downloaded(try c.decode(String.self, forKey: .name), try c.decode(String.self, forKey: .path))
-        case "screen": self = .screen(try TerminalFrame(from: decoder))
-        case "error": self = .error(try c.decodeIfPresent(String.self, forKey: .message) ?? "")
-        case "ended": self = .ended(try c.decodeIfPresent(String.self, forKey: .message) ?? "")
-        default: self = .unknown
-        }
-    }
-}
-
-/// Treat a remote path as opaque. Never hand it to a local file operation.
-enum ToolFiles {
-    static func child(_ name: String, in directory: String) -> String? {
-        guard !directory.isEmpty, !directory.utf8.contains(0), valid(name) else { return nil }
-        if directory.hasSuffix("/") || directory.hasSuffix("\\") { return directory + name }
-        let windows = directory.hasPrefix("\\\\") || directory.dropFirst().first == ":"
-        return directory + (windows ? "\\" : "/") + name
-    }
-
-    static func valid(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".."
-            && !name.contains("/") && !name.contains("\\") && !name.utf8.contains(0)
-    }
-
+extension ToolFiles {
     private static let prefix = "peerdesk-transfer-"
 
     /// Called once on app launch, before opening any tool. Only reclaim our own UUID folders.
@@ -195,6 +109,7 @@ final class ToolSession: ObservableObject {
     @Published private(set) var places = [RemotePlace]()
     @Published private(set) var trail = [String]()
     @Published private(set) var entries = [RemoteEntry]()
+    @Published private(set) var order = RemoteEntry.Order.name
     @Published private(set) var truncated = false
     @Published private(set) var loading = true
     @Published private(set) var transfer: ToolTransfer?
@@ -202,20 +117,32 @@ final class ToolSession: ObservableObject {
     @Published private(set) var screen: TerminalFrame?
     var folder: String? { trail.last }
     var canBrowse: Bool { ready && !loading && transfer == nil }
+    // The transport can be ready before the host has opened its shell.
+    var canType: Bool { action == .terminal && ready && !ended && screen != nil }
     private var pendingTrail: [String]?
     private var handle: OpaquePointer?
     private var timer: Timer?
     private let decoder = JSONDecoder()
-    private var lastSize = ""
+    private var lastSize: TerminalGrid?
 
     #if DEBUG && targetEnvironment(simulator)
+    private var failNextAction = false
+
     init(offline form: ConnectionForm, action: DeviceAction, onReady: @escaping () -> Void) {
         self.action = action
         device = RecentDevice(form: form, name: nil, os: nil).formattedCode
         self.onReady = onReady
+        failNextAction = OfflinePeer.preview("FAIL_ONCE")
         receive(.ready)
+        if action == .terminal && OfflinePeer.preview("OPENING") { return }
         if let first = OfflinePeer.response(to: action == .terminal ? "input" : "places") {
             receive(first)
+        }
+        if action == .files && OfflinePeer.preview("BUSY_TRANSFER") {
+            // Display-only fixture. No staging folder, download or export is opened.
+            transfer = ToolTransfer(folder: URL(fileURLWithPath: "/fixture", isDirectory: true),
+                                    name: "Quarterly report · 设备清单 · final revision.pdf",
+                                    phase: .receiving, done: 393_216, total: 1_048_576)
         }
     }
     #endif
@@ -234,7 +161,9 @@ final class ToolSession: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    func close() {
+    func close() { finish(keepLastFrame: false) }
+
+    private func finish(keepLastFrame: Bool) {
         timer?.invalidate()
         timer = nil
         if let old = handle {
@@ -242,7 +171,7 @@ final class ToolSession: ObservableObject {
             pd_tool_stop(old)
         }
         onReady = nil
-        screen = nil
+        if !keepLastFrame { screen = nil }
         entries = []
         places = []
         trail = []
@@ -287,10 +216,7 @@ final class ToolSession: ObservableObject {
             if next.isEmpty { next.append(path) } else { next[next.count - 1] = path }
             trail = next
             pendingTrail = nil
-            entries = items.sorted {
-                if $0.dir != $1.dir { return $0.dir }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            }
+            entries = order.sorted(items)
             truncated = more
             loading = false
         case .progress(let done, let total):
@@ -325,7 +251,11 @@ final class ToolSession: ObservableObject {
             failTransfer(reason.isEmpty ? String(localized: "Couldn’t complete this action.") : reason)
         case .ended(let reason):
             message = reason.isEmpty ? String(localized: "Session ended") : reason
-            close()
+            // The worker publishes its final screen just before process exit.
+            // Release the connection now and retain only this read-only frame
+            // while the page is open. Explicit close, lock and background clear it.
+            let hasOutput = screen?.text.contains { !$0.isWhitespace } == true
+            finish(keepLastFrame: canType && hasOutput)
         case .unknown: break
         }
     }
@@ -336,6 +266,12 @@ final class ToolSession: ObservableObject {
         if AppRuntime.offline {
             guard ready else { return false }
             if op == "resize" { return true }
+            if failNextAction && (op == "list" || op == "input") {
+                failNextAction = false
+                message = String(localized: "Couldn’t send the request. Try again.")
+                return false
+            }
+            message = ""
             guard let event = OfflinePeer.response(to: op, argument: a) else { return false }
             // As with polling, deliver only after browse() has registered the pending path.
             Task { [weak self] in
@@ -350,7 +286,8 @@ final class ToolSession: ObservableObject {
             message = String(localized: "Couldn’t send the request. Try again.")
             return false
         }
-        message = ""
+        // Resizing the grid must not dismiss an error from the last user action.
+        if op != "resize" { message = "" }
         return true
     }
 
@@ -364,9 +301,19 @@ final class ToolSession: ObservableObject {
         browse([place.path])
     }
 
-    func back() {
-        guard !trail.isEmpty else { return }
-        browse(Array(trail.dropLast()))
+    func back() { returnTo(depth: trail.count - 1) }
+
+    // Only revisit locations already opened in the current session. No local
+    // path parsing or construction of a parent on the remote filesystem.
+    func returnTo(depth: Int) {
+        guard trail.indices.contains(depth) else { return }
+        browse(Array(trail.prefix(depth)))
+    }
+
+    func sort(by next: RemoteEntry.Order) {
+        guard next != order else { return }
+        order = next
+        entries = next.sorted(entries)
     }
 
     func refresh() { browse(trail) }
@@ -378,6 +325,10 @@ final class ToolSession: ObservableObject {
             pendingTrail = target
             loading = true
         }
+    }
+
+    func dismissNotice() {
+        if ready && !ended { message = "" }
     }
 
     func pickerFailed() { message = String(localized: "Couldn’t open the selected file.") }
@@ -446,7 +397,7 @@ final class ToolSession: ObservableObject {
         export = nil
         let previous = transfer
         transfer = nil
-        if let dir = previous?.folder { try? FileManager.default.removeItem(at: dir) }
+        if !AppRuntime.offline, let dir = previous?.folder { try? FileManager.default.removeItem(at: dir) }
     }
 
     private func failTransfer(_ reason: String) {
@@ -454,12 +405,22 @@ final class ToolSession: ObservableObject {
         message = reason
     }
 
-    func input(_ text: String) -> Bool { send("input", text) }
+    func input(_ text: String) -> Bool {
+        guard canType else { return false }
+        if let problem = TerminalInput.problem(with: text) {
+            switch problem {
+            case .tooLong: message = String(localized: "Input exceeds 64 KiB. Shorten it before sending.")
+            case .nullCharacter: message = String(localized: "Remove the null character before sending.")
+            }
+            return false
+        }
+        return send("input", text)
+    }
 
-    func resize(columns: Int, rows: Int) {
-        let cols = String(min(256, max(8, columns)))
-        let lines = String(min(128, max(2, rows)))
-        let key = cols + "x" + lines
-        if ready && lastSize != key && send("resize", cols, lines) { lastSize = key }
+    func resize(_ grid: TerminalGrid) {
+        // The native renderer also emits a frame after a resize. Wait for
+        // the first host-driven frame so resizing cannot unlock input early.
+        guard canType, grid != lastSize else { return }
+        if send("resize", String(grid.columns), String(grid.rows)) { lastSize = grid }
     }
 }

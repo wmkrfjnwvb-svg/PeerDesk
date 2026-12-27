@@ -42,29 +42,53 @@ extension String {
 }
 
 enum AssistantPlacement {
-    // Use bottom letterboxing on tall screens and the trailing edge on wide
-    // screens. Clamping never modifies the video or its touch coordinates.
+    static func margins(canvas: CGSize, video: CGSize) -> CGSize {
+        let aspect = video.width > 0 && video.height > 0 ? video.width / video.height : 16.0 / 9.0
+        return CGSize(width: max(0, canvas.width - canvas.height * aspect) / 2,
+                      height: max(0, canvas.height - canvas.width / aspect) / 2)
+    }
+
+    // Aim for the lower or leading letterbox. Give up outer padding before
+    // taking space from the picture. The video and its input mapping stay fixed.
     static func center(canvas: CGSize, video: CGSize, toolbar: CGSize, vertical: Bool,
                        collapsed: Bool, anchor: CGPoint?) -> CGPoint {
-        let aspect: CGFloat = video.width > 0 && video.height > 0 ? video.width / video.height : 16.0 / 9.0
-        let bottom = (canvas.height + min(canvas.height, canvas.width / aspect)) / 2
-        let defaultY = bottom + 64 < canvas.height ? bottom + 34 : canvas.height - 34
-        let initial = vertical ? CGPoint(x: canvas.width - 32, y: canvas.height / 2) :
-            CGPoint(x: canvas.width / 2, y: defaultY)
+        let gap = margins(canvas: canvas, video: video)
+        let defaultX = toolbar.width / 2 + min(7, max(0, gap.width - toolbar.width) / 2)
+        let bottomSpace = max(0, gap.height - toolbar.height)
+        let defaultY = canvas.height - toolbar.height / 2 - bottomSpace + min(8, bottomSpace / 2)
+        let initial = vertical ? CGPoint(x: defaultX, y: canvas.height / 2)
+                               : CGPoint(x: canvas.width / 2, y: defaultY)
         let point = anchor.map { CGPoint(x: $0.x * canvas.width, y: $0.y * canvas.height) } ?? initial
         let halfWidth = min(canvas.width, max(44, toolbar.width)) / 2
         let halfHeight = min(canvas.height, max(44, toolbar.height)) / 2
-        let edge = point.x < canvas.width / 2 ? halfWidth : canvas.width - halfWidth
+        let edge = point.x <= canvas.width / 2 ? halfWidth : canvas.width - halfWidth
         return CGPoint(x: collapsed ? edge : min(canvas.width - halfWidth, max(halfWidth, point.x)),
                        y: min(canvas.height - halfHeight, max(halfHeight, point.y)))
     }
 }
 
 struct DesktopGeometry {
+    enum ZoomRange { case minimum, adjustable, maximum }
+    enum ZoomChange { case smaller, larger, fit }
+    private static let maximumZoom: CGFloat = 5
     private(set) var rect: CGRect = .zero
     private var canvas: CGSize = .zero
     private var video: CGSize = .zero
     private var magnification: CGFloat = 1
+    private var focus = CGPoint(x: 0.5, y: 0.5)
+    var zoomRange: ZoomRange {
+        if magnification <= 1 { return .minimum }
+        return magnification >= Self.maximumZoom ? .maximum : .adjustable
+    }
+
+    mutating func apply(_ change: ZoomChange) {
+        let center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+        switch change {
+        case .smaller: zoom(1 / 1.5, around: center)
+        case .larger: zoom(1.5, around: center)
+        case .fit: fit()
+        }
+    }
 
     mutating func resize(canvas: CGSize, video: CGSize) {
         guard self.canvas != canvas || self.video != video else { return }
@@ -77,10 +101,34 @@ struct DesktopGeometry {
             return
         }
         let aspect = video.width / video.height
-        if sameCanvas && !rect.isEmpty && abs(oldAspect - aspect) < 0.001 { return }
+        guard abs(oldAspect - aspect) < 0.001 else { fit(); return }
+        if sameCanvas && !rect.isEmpty { return }
+        place()
+    }
+
+    mutating func fit() {
         magnification = 1
-        rect = CGRect(origin: .zero, size: fitSize)
+        focus = CGPoint(x: 0.5, y: 0.5)
+        place()
+    }
+
+    // Preserve the user's last focus across transient keyboard and rotation
+    // frames. A temporary centered letterbox must not overwrite it.
+    private mutating func place() {
+        guard canvas.width > 0, canvas.height > 0, video.width > 0, video.height > 0 else {
+            rect = .zero
+            return
+        }
+        let width = fitSize.width * magnification
+        let height = fitSize.height * magnification
+        rect = CGRect(x: canvas.width / 2 - focus.x * width,
+                      y: canvas.height / 2 - focus.y * height, width: width, height: height)
         constrain()
+    }
+
+    private mutating func rememberFocus() {
+        if rect.width > canvas.width { focus.x = (canvas.width / 2 - rect.minX) / rect.width }
+        if rect.height > canvas.height { focus.y = (canvas.height / 2 - rect.minY) / rect.height }
     }
 
     private var fitSize: CGSize {
@@ -90,19 +138,22 @@ struct DesktopGeometry {
 
     mutating func zoom(_ factor: CGFloat, around anchor: CGPoint) {
         guard !rect.isEmpty, factor.isFinite, factor > 0 else { return }
-        let next = min(5, max(1, magnification * factor))
+        let next = min(Self.maximumZoom, max(1, magnification * factor))
+        if next == 1 { fit(); return }
         let scale = next / magnification
         magnification = next
         rect = CGRect(x: anchor.x + (rect.minX - anchor.x) * scale,
                       y: anchor.y + (rect.minY - anchor.y) * scale,
                       width: rect.width * scale, height: rect.height * scale)
         constrain()
+        rememberFocus()
     }
 
     mutating func pan(_ x: CGFloat, _ y: CGFloat) {
         guard !rect.isEmpty, x.isFinite, y.isFinite else { return }
         rect = rect.offsetBy(dx: x, dy: y)
         constrain()
+        rememberFocus()
     }
 
     private mutating func constrain() {

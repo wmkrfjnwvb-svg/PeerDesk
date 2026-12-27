@@ -23,28 +23,6 @@ private final class MockDevicePasswords: DevicePasswords {
 }
 
 final class MobileToolsTests: XCTestCase {
-    func testTerminalShortcutsNeverFlushPrivateDrafts() {
-        let draft = "synthetic-input"
-        for key in ["\t", "\u{1b}[A", "\u{1b}[B", "\u{1b}[C", "\u{1b}[D", "\u{7f}", "\u{04}"] {
-            let stroke = TerminalInput(draft: draft, hidden: true, shortcut: key)
-            XCTAssertEqual(stroke.payload, key)
-            XCTAssertFalse(stroke.clearsDraft(sent: true))
-        }
-        for hidden in [true, false] {
-            for key in ["\u{03}", "\u{1b}"] {
-                let interrupt = TerminalInput(draft: draft, hidden: hidden, shortcut: key)
-                XCTAssertEqual(interrupt.payload, key)
-                XCTAssertTrue(interrupt.clearsDraft(sent: true))
-                XCTAssertTrue(interrupt.clearsDraft(sent: false))
-            }
-            let enter = TerminalInput(draft: draft, hidden: hidden)
-            XCTAssertEqual(enter.payload, draft + "\r")
-            XCTAssertTrue(enter.clearsDraft(sent: true))
-            XCTAssertFalse(enter.clearsDraft(sent: false))
-        }
-        XCTAssertEqual(TerminalInput(draft: "ls", hidden: false, shortcut: "\t").payload, "ls\t")
-    }
-
     func testDisplayedCodesCanBePastedIntoDeviceSearchWithoutChangingNames() throws {
         var book = DeviceBook()
         book.save(try XCTUnwrap(BookEntry(code: "000000001", name: "Lab Studio", favorite: true)))
@@ -110,6 +88,29 @@ final class MobileToolsTests: XCTestCase {
     }
 
     @MainActor
+    func testPasswordConfirmationStaysBoundToTheChosenAccountServerDeviceAndTool() async throws {
+        let suite = "PeerDeskTest." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = Session(defaults: defaults, passwords: MockDevicePasswords())
+        session.edit(code: "123456789", server: "studio")
+        let selection = try XCTUnwrap(session.selectedConnection)
+        session.form.password = "draft"
+        XCTAssertEqual(session.selectedConnection, selection)
+        session.selectTool(.terminal)
+        XCTAssertNotEqual(session.selectedConnection, selection)
+        session.selectTool(.desktop)
+        session.edit(code: "123456780")
+        XCTAssertNotEqual(session.selectedConnection, selection)
+        session.edit(code: "123456789", server: "another")
+        XCTAssertNotEqual(session.selectedConnection, selection)
+        session.edit(server: " studio ")
+        XCTAssertEqual(session.selectedConnection, selection)
+        session.setOwner("account")
+        XCTAssertNotEqual(session.selectedConnection, selection)
+    }
+
+    @MainActor
     func testSelectingToolBeforeEnteringCodeKeepsModeAndResetsSecret() async throws {
         let suite = "PeerDeskTest." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -166,35 +167,6 @@ final class MobileToolsTests: XCTestCase {
         XCTAssertEqual(StoreRelease.check(data, appID: 76, bundle: "app", installed: "1"), .current)
         XCTAssertEqual(StoreRelease.check(data, appID: 42, bundle: "app", installed: "1"), .unavailable)
         XCTAssertEqual(StoreRelease.check(Data(), appID: 76, bundle: "app", installed: "1"), .unavailable)
-    }
-
-    func testToolEventsAndRemotePaths() throws {
-        let parser = JSONDecoder()
-        func read(_ text: String) throws -> ToolEvent {
-            try parser.decode(ToolEvent.self, from: Data(text.utf8))
-        }
-        guard case .listing(let path, let items, let truncated) = try read(
-            #"{"type":"list","path":"C:\\Files","items":[{"name":"报告.txt","dir":false,"size":51,"modified":1}],"truncated":true}"#
-        ) else { return XCTFail("expected list") }
-        XCTAssertTrue(truncated)
-        XCTAssertEqual(items.first?.size, 51)
-        XCTAssertEqual(ToolFiles.child("folder", in: path), "C:\\Files\\folder")
-        XCTAssertEqual(ToolFiles.child("folder", in: "/"), "/folder")
-        XCTAssertEqual(ToolFiles.child("证据", in: "/home"), "/home/证据")
-        for name in ["", "..", ".", "a/b", "a\\b", "a\0b"] {
-            XCTAssertNil(ToolFiles.child(name, in: "/tmp"))
-        }
-        guard case .screen(let frame) = try read(
-            #"{"type":"screen","text":"hello\r\nworld","cols":80,"rows":24,"cursorRow":1,"cursorCol":5,"cursorVisible":true}"#
-        ) else { return XCTFail("expected screen") }
-        XCTAssertEqual(frame.cursorCol, 5)
-        XCTAssertEqual(frame.text, "hello\r\nworld")
-        guard case .progress(let done, let total) = try read(
-            #"{"type":"progress","done":5000000000,"total":9000000000}"#
-        ) else { return XCTFail("expected progress") }
-        XCTAssertEqual(done, 5_000_000_000)
-        XCTAssertEqual(total, 9_000_000_000)
-        XCTAssertThrowsError(try read(#"{"type":"downloaded","name":"noPath"}"#))
     }
 
     func testOnlyTheRequestedRegularFileCanLeavePrivateStaging() throws {

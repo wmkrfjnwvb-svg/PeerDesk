@@ -25,6 +25,7 @@ struct SettingsScreen: View {
     @State private var confirmRecent = false
     @State private var confirmPasswords = false
     @State private var server = ""
+    @State private var appliedServer: String?
     @State private var customServer = false
     @State private var saved = false
     @State private var update: UpdateCheck?
@@ -49,8 +50,14 @@ struct SettingsScreen: View {
         .modifier(MainPageBackground())
         .background(Color.peerBackground)
         .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(heightClass == .compact ? .inline : .automatic)
         .onChange(of: session.form.endpoint, initial: true) { _, value in
+            // A tab change may rerun the initial callback. Only a different
+            // active server should replace unsaved network settings.
+            guard appliedServer != value else { return }
+            appliedServer = value
             server = value
+            saved = false
             customServer = !value.isEmpty
         }
     }
@@ -137,7 +144,7 @@ struct SettingsScreen: View {
             }.card()
             VStack(alignment: .leading, spacing: 10) {
                 caption("Touch gestures", "hand.tap")
-                Text("Touch instructions").font(.subheadline).foregroundStyle(Color.peerMuted)
+                TouchGuide()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.card()
         }
@@ -157,29 +164,52 @@ struct SettingsScreen: View {
                 caption("Privacy", "lock.shield")
                 Text("Remembered passwords stay in this device’s Keychain and are not synced with your account.")
                     .font(.footnote).foregroundStyle(Color.peerMuted)
-                Button("Forget saved passwords", role: .destructive) {
-                    confirmPasswords = true
-                }.frame(minHeight: 44)
-                    .confirmationDialog("Forget passwords on this device?", isPresented: $confirmPasswords) {
-                        Button("Forget saved passwords", role: .destructive) { session.forgetPasswords() }
-                    }
+                Button(role: .destructive) { confirmPasswords = true } label: {
+                    Text("Forget saved passwords").frame(minHeight: 44)
+                }
+                .confirmationDialog("Forget passwords on this device?", isPresented: $confirmPasswords,
+                                    titleVisibility: .visible) {
+                    Button("Forget saved passwords", role: .destructive) { session.forgetPasswords() }
+                    Button("Cancel", role: .cancel) {}
+                }
                 if !session.passwordNotice.isEmpty {
                     Text(session.passwordNotice).font(.footnote).foregroundStyle(Color.peerWarning)
                 }
                 Divider()
                 HStack {
-                    Button("Clear recent devices", role: .destructive) { confirmRecent = true }
-                        .disabled(session.history.devices.isEmpty)
-                        .confirmationDialog("Clear recent devices?", isPresented: $confirmRecent) {
-                            Button("Clear recent devices", role: .destructive) {
-                                for item in session.history.devices { session.remove(item) }
-                            }
+                    Button(role: .destructive) { confirmRecent = true } label: {
+                        Text("Clear recent devices").frame(minHeight: 44)
+                    }
+                    .disabled(session.history.devices.isEmpty)
+                    .confirmationDialog("Clear recent devices?", isPresented: $confirmRecent,
+                                        titleVisibility: .visible) {
+                        Button("Clear recent devices", role: .destructive) {
+                            for item in session.history.devices { session.remove(item) }
                         }
+                        Button("Cancel", role: .cancel) {}
+                    }
                     Spacer()
                     Text(verbatim: "\(session.history.devices.count)").foregroundStyle(Color.peerMuted)
                 }.frame(minHeight: 44)
             }.card()
         }
+    }
+
+    private var nextServer: String {
+        customServer ? server.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    }
+
+    private var canSaveServer: Bool {
+        !customServer || (!nextServer.isEmpty && !nextServer.utf8.contains(0))
+    }
+
+    private func saveServer() {
+        guard canSaveServer else { return }
+        editingAddress = false
+        server = nextServer
+        session.saveServer(server)
+        appliedServer = session.form.endpoint
+        saved = true
     }
 
     private var network: some View {
@@ -203,25 +233,29 @@ struct SettingsScreen: View {
                 TextField("Server address", text: $server)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     .focused($editingAddress).fieldStyle(editingAddress)
+                    .submitLabel(.done).onSubmit(saveServer)
                     .onChange(of: server) { _, value in if value != session.form.endpoint { saved = false } }
                     .accessibilityIdentifier("network.server")
             } else {
                 Label("PeerDesk server", systemImage: "server.rack")
                     .font(.subheadline).foregroundStyle(Color.peerMuted)
             }
+            if !canSaveServer {
+                Text("Enter a server address or use the default.")
+                    .font(.footnote).foregroundStyle(Color.peerWarning)
+            } else if nextServer != session.form.endpoint {
+                Text("Save to apply the new server.").font(.footnote).foregroundStyle(Color.peerMuted)
+            }
             Text("Account services always use peerdesk.cn.").font(.footnote).foregroundStyle(Color.peerMuted)
             let layout = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 14))
             layout {
-                Button {
-                    editingAddress = false
-                    server = customServer ? server.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                    session.saveServer(server)
-                    saved = true
-                } label: {
+                Button(action: saveServer) {
                     Label("Save", systemImage: "checkmark")
-                }.buttonStyle(PeerActionStyle())
-                .disabled(customServer && (server.utf8.contains(0) || server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                }
+                .buttonStyle(PeerActionStyle())
+                .accessibilityIdentifier("network.save")
+                .disabled(!canSaveServer)
                 if customServer {
                     Button { customServer = false } label: { Text("Use default").frame(minHeight: 44) }
                 }

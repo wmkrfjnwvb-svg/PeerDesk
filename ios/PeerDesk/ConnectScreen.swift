@@ -1,0 +1,473 @@
+import SwiftUI
+
+struct ConnectScreen: View {
+    @ObservedObject var session: Session
+    let hasSidebar: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var heightClass
+    @State private var serverOpen = false
+    @Binding var askingPassword: Bool
+    @Binding var showingAccount: Bool
+    @State private var search = ""
+    @State private var expanded = false
+    @State private var platform = ""
+    @State private var showCodeError = false
+    @FocusState private var field: Field?
+    private enum Field { case code, server, search }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let page = DevicePageLayout(width: proxy.size.width, largeType: typeSize >= .xxLarge)
+            ScrollView {
+                VStack(alignment: .leading, spacing: heightClass == .compact ? 12 : 20) {
+                    header
+                    if !session.notice.isEmpty {
+                        Label(session.notice, systemImage: "info.circle")
+                            .font(.callout).foregroundStyle(Color.peerMuted)
+                    }
+                    content(page)
+                    Text("Leaving PeerDesk ends the session.")
+                        .font(.footnote).foregroundStyle(Color.peerMuted)
+                }
+                .frame(maxWidth: page.pageWidth, alignment: .leading)
+                .padding(.horizontal, page.margin)
+                .padding(.top, heightClass == .compact ? 4 : 8).padding(.bottom, 20)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .background(Color.peerPage)
+        .navigationDestination(isPresented: $showingAccount) { AccountScreen() }
+        .onChange(of: session.form.code) { _, _ in showCodeError = false }
+        .toolbar {
+            if field == .code || field == .server {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Button { field = nil } label: {
+                        Image(systemName: "keyboard.chevron.compact.down").toolGlyph().toolTarget()
+                    }
+                    .accessibilityLabel("Hide keyboard")
+                    Spacer()
+                    if field == .code {
+                        Button(action: requestPassword) {
+                            ViewThatFits(in: .horizontal) {
+                                Text(session.action.primaryTitle).fixedSize()
+                                Image(systemName: "arrow.right").toolGlyph().toolTarget()
+                            }
+                        }
+                        .accessibilityLabel(Text(session.action.primaryTitle))
+                        .disabled(session.form.code.count != 9)
+                    }
+                }
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            if hasSidebar { heading } else { Brand() }
+            Spacer(minLength: 4)
+            Button { showingAccount = true } label: {
+                ViewThatFits(in: .horizontal) {
+                    Label("Account", systemImage: "person.crop.circle").fixedSize()
+                    Image(systemName: "person.crop.circle").accessibilityLabel("Account")
+                }.frame(minWidth: 44, minHeight: 44)
+            }.accessibilityIdentifier("home.account")
+        }
+    }
+
+    private var heading: some View {
+        Text("Connect to a device")
+            .font(heightClass == .compact ? .title3.bold() : .title2.bold())
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func content(_ page: DevicePageLayout) -> some View {
+        let axis = page.twoColumns ? AnyLayout(HStackLayout(alignment: .top, spacing: DevicePageLayout.gap))
+                                   : AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
+        return axis {
+            VStack(alignment: .leading, spacing: 24) {
+                credentials
+                recent(page)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            options.frame(maxWidth: page.twoColumns ? DevicePageLayout.optionsWidth : .infinity, alignment: .leading)
+        }
+    }
+
+    private func requestPassword() {
+        guard session.form.code.count == 9 else {
+            showCodeError = true
+            field = .code
+            return
+        }
+        field = nil
+        askingPassword = true
+    }
+
+    private var credentials: some View {
+        VStack(alignment: .leading, spacing: heightClass == .compact ? 6 : 14) {
+            if !hasSidebar { heading }
+            ConnectionActions(prefix: "home.mode.", selection: session.action, choose: session.selectTool)
+            HStack(spacing: 4) {
+                TextField("Device code", text: Binding(get: { session.form.code }, set: { session.edit(code: $0) }),
+                          prompt: Text("9 digits"))
+                    .keyboardType(.numberPad).textContentType(.none)
+                    .font(.body.monospacedDigit()).tracking(0.6)
+                    .focused($field, equals: .code).onSubmit { requestPassword() }
+                    .accessibilityIdentifier("home.code")
+                if !session.form.code.isEmpty {
+                    Button {
+                        session.edit(code: "")
+                        field = .code
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").toolGlyph().toolTarget()
+                    }
+                    .foregroundStyle(Color.peerMuted).accessibilityLabel("Clear device code")
+                } else {
+                    PasteButton(payloadType: String.self) { values in
+                        guard let raw = values.first else { return }
+                        let digits = raw.filter { !$0.isWhitespace }
+                        guard digits.count == 9, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                            showCodeError = true
+                            return
+                        }
+                        session.edit(code: digits)
+                    }
+                    .labelStyle(.iconOnly).buttonBorderShape(.roundedRectangle).frame(minWidth: 44, minHeight: 44)
+                }
+            }
+            .padding(.leading, 14).padding(.trailing, 5).padding(.vertical, 5)
+            .inputSurface(focused: field == .code, warning: showCodeError)
+            if showCodeError {
+                Label("Enter a 9-digit device code.", systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(Color.peerWarning)
+            }
+            Button(action: requestPassword) {
+                Label(session.action.primaryTitle, systemImage: session.action.icon)
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PeerActionStyle())
+            .accessibilityIdentifier("connect")
+        }
+    }
+
+    private func connect(_ device: RecentDevice, action: DeviceAction) {
+        session.select(device)
+        session.selectTool(action)
+        serverOpen = false
+        requestPassword()
+    }
+
+    private func recent(_ page: DevicePageLayout) -> some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let devices = session.history.devices.filter { device in
+            (platform.isEmpty || device.os == platform) &&
+                (query.isEmpty || device.name.localizedCaseInsensitiveContains(query) ||
+                 device.code.contains(query.filter { !$0.isWhitespace }) ||
+                 device.server.localizedCaseInsensitiveContains(query))
+        }
+        let platforms = Set(session.history.devices.map(\.os).filter { !$0.isEmpty }).sorted()
+        return VStack(alignment: .leading, spacing: 0) {
+            let heading = page.inlineFilters ? AnyLayout(HStackLayout(spacing: 8))
+                                             : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            heading {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Recent devices").font(.headline)
+                    if !platform.isEmpty {
+                        Text(verbatim: platform).font(.subheadline).foregroundStyle(Color.peerAction)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                        TextField("Search", text: $search).textInputAutocapitalization(.never)
+                            .autocorrectionDisabled().accessibilityIdentifier("home.search")
+                            .focused($field, equals: .search).submitLabel(.search)
+                            .onSubmit { field = nil }
+                        if !search.isEmpty {
+                            Button { search = "" } label: {
+                                Image(systemName: "xmark.circle.fill").toolGlyph().toolTarget()
+                            }.accessibilityLabel("Clear search")
+                        }
+                    }
+                    .font(.subheadline).padding(.leading, 10).padding(.trailing, search.isEmpty ? 10 : 0)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .inputSurface(focused: field == .search, inset: true)
+                    Menu {
+                        Button("All devices") { platform = "" }
+                        ForEach(platforms, id: \.self) { option in
+                            Button { platform = option } label: {
+                                if platform == option { Label(option, systemImage: "checkmark") }
+                                else { Text(verbatim: option) }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: platform.isEmpty ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+                            .toolGlyph().toolTarget()
+                    }
+                    .accessibilityLabel("Filter devices")
+                    .accessibilityValue(platform.isEmpty ? Text("All devices") : Text(verbatim: platform))
+                    .disabled(platforms.isEmpty)
+                }
+                .frame(maxWidth: page.inlineFilters ? 290 : .infinity)
+            }
+            .padding(.bottom, 10)
+            .onChange(of: platforms) { _, current in
+                if !current.contains(platform) { platform = "" }
+            }
+            Divider()
+            if devices.isEmpty {
+                if session.history.devices.isEmpty {
+                    Text("No recent devices").font(.subheadline).foregroundStyle(Color.peerMuted)
+                        .padding(.vertical, 18)
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("No matching devices").font(.subheadline).foregroundStyle(Color.peerMuted)
+                        Button {
+                            field = nil
+                            search = ""
+                            platform = ""
+                        } label: { Text("Reset filters").frame(minHeight: 44) }
+                    }
+                    .padding(.vertical, 12)
+                }
+            }
+            ForEach(devices.prefix(expanded ? devices.count : 3)) { device in
+                recentRow(device, inline: page.inlineDeviceActions)
+                Divider()
+            }
+            if devices.count > 3 {
+                Button { expanded.toggle() } label: {
+                    Group {
+                        if expanded { Text("Show less") } else { Text("Show all") }
+                    }.frame(minWidth: 44, minHeight: 44)
+                }
+            }
+        }
+    }
+
+    private func recentRow(_ device: RecentDevice, inline: Bool) -> some View {
+        let destination = [device.name, device.formattedCode, device.server]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        return DeviceRow(inline: inline, prefix: "recent.inline.", destination: destination,
+                         choose: { connect(device, action: $0) }) {
+            Button {
+                let selected = session.action
+                session.select(device)
+                session.selectTool(selected)
+                field = .code
+            } label: { deviceLabel(device) }
+            .buttonStyle(.plain)
+            .accessibilityHint("Use this device code")
+        } options: {
+            Menu {
+                ForEach(DeviceAction.allCases) { action in
+                    Button { connect(device, action: action) } label: {
+                        Label(action.title, systemImage: action.icon)
+                    }
+                }
+                Divider()
+                Button("Remove from recent devices", role: .destructive) { session.remove(device) }
+            } label: {
+                Image(systemName: "ellipsis").toolGlyph().toolTarget()
+            }.accessibilityLabel("More actions")
+        }
+    }
+
+    private func deviceLabel(_ device: RecentDevice) -> some View {
+        HStack(spacing: 12) {
+            if !typeSize.isAccessibilitySize {
+                Image(systemName: device.os == "macOS" ? "laptopcomputer" : "desktopcomputer")
+                    .font(.title2).frame(width: 32).accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: device.name.isEmpty ? device.formattedCode : device.name)
+                    .font(.subheadline.bold()).lineLimit(2).truncationMode(.middle)
+                let details = [device.name.isEmpty ? "" : device.formattedCode, device.os]
+                    .filter { !$0.isEmpty }.joined(separator: "  ·  ")
+                if !details.isEmpty { Text(verbatim: details).font(.caption.monospacedDigit()).foregroundStyle(Color.peerMuted) }
+                if !device.server.isEmpty {
+                    Text(verbatim: device.server).lineLimit(1).truncationMode(.middle)
+                        .font(.caption).foregroundStyle(Color.peerMuted)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            DisclosureGroup(isExpanded: $serverOpen) {
+                TextField("Server address", text: Binding(get: { session.form.server }, set: { session.edit(server: $0) }))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .keyboardType(.URL).focused($field, equals: .server)
+                    .fieldStyle(field == .server).padding(.top, 12)
+                Text("Leave blank to use the PeerDesk server.").font(.footnote).foregroundStyle(Color.peerMuted)
+            } label: {
+                Label {
+                    if session.form.endpoint.isEmpty { Text("PeerDesk server") }
+                    else { Text(verbatim: session.form.endpoint).lineLimit(1).truncationMode(.middle) }
+                } icon: { Image(systemName: "server.rack").foregroundStyle(.tint) }
+                .frame(minHeight: 44)
+            }
+            Divider()
+            DisclosureGroup {
+                TouchGuide().padding(.top, 10)
+            } label: {
+                Label("Touch gestures", systemImage: "hand.tap").frame(minHeight: 44)
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+// Present above the tab container. Device selection can change the selected
+// tab in the same transaction, before its navigation stack is visible.
+struct PasswordPrompt: View {
+    @ObservedObject var session: Session
+    @Binding var askingPassword: Bool
+    @Binding var approval: ConnectionSelection?
+    @Environment(\.scenePhase) private var scene
+    @FocusState private var focused: Bool
+    @State private var reveal = false
+
+    private func submitPassword() {
+        guard session.form.ready else { focused = true; return }
+        approval = session.selectedConnection
+        askingPassword = false
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let short = proxy.size.height < 310
+            VStack(spacing: 0) {
+                promptHeader(short: short)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: short ? 8 : 14) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) { destination }.fixedSize()
+                            VStack(alignment: .leading, spacing: 6) { destination }
+                        }
+                        if !session.form.endpoint.isEmpty || !short {
+                            Group {
+                                if session.form.endpoint.isEmpty { Text("PeerDesk server") }
+                                else { Text(verbatim: session.form.endpoint) }
+                            }
+                            .font(.footnote).foregroundStyle(Color.peerMuted)
+                            .accessibilityIdentifier("home.endpoint")
+                        }
+                        password
+                        Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
+                            .font(.subheadline).frame(minHeight: 44)
+                            .disabled(session.form.code.count != 9)
+                        if session.passwordNotice.isEmpty {
+                            Text("Use a temporary or security password.").font(.footnote).foregroundStyle(Color.peerMuted)
+                        } else {
+                            Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
+                                .font(.footnote).foregroundStyle(Color.peerWarning)
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, short ? 8 : 16)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .scrollBounceBehavior(.basedOnSize)
+                if !short {
+                    Button(action: submitPassword) {
+                        Text(session.action.primaryTitle).font(.headline).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PeerActionStyle())
+                    .disabled(!session.form.ready)
+                    .accessibilityIdentifier("home.authenticate")
+                    .padding(.horizontal, 20).padding(.vertical, 12)
+                }
+            }
+        }
+        .onAppear { if session.form.password.isEmpty { focused = true } }
+        .onChange(of: session.selectedConnection) { _, _ in
+            reveal = false
+            approval = nil
+            askingPassword = false
+        }
+        .onChange(of: scene) { _, phase in
+            if phase != .active { reveal = false }
+        }
+        .modifier(PrivacyCover())
+        .presentationDetents([.height(448), .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder private var destination: some View {
+        Label(session.action.title, systemImage: session.action.icon).font(.headline)
+        Text(verbatim: RecentDevice(form: session.form, name: nil, os: nil).formattedCode)
+            .font(.title3.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
+    }
+
+    private func promptHeader(short: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button { askingPassword = false } label: {
+                Image(systemName: "xmark").toolGlyph().toolTarget()
+            }
+            .accessibilityLabel("Cancel")
+            Text("Password").font(.headline)
+                .frame(maxWidth: .infinity).accessibilityAddTraits(.isHeader)
+            if short {
+                Button(action: submitPassword) {
+                    Image(systemName: "arrow.right").toolGlyph(.semibold)
+                        .toolTarget()
+                        .background(Color.peerPrimary, in: RoundedRectangle(cornerRadius: 6))
+                        .foregroundStyle(Color.peerOnPrimary)
+                }
+                .disabled(!session.form.ready)
+                .opacity(session.form.ready ? 1 : 0.5)
+                .accessibilityLabel(Text(session.action.primaryTitle))
+                .accessibilityIdentifier("home.authenticate")
+            } else {
+                Color.clear.frame(width: 44, height: 44)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, short ? 2 : 8)
+    }
+
+    private var password: some View {
+        HStack {
+            Group {
+                if reveal {
+                    TextField("Password", text: $session.form.password)
+                } else {
+                    SecureField("Password", text: $session.form.password)
+                }
+            }
+            .accessibilityIdentifier("home.password")
+            .textContentType(.password)
+            .privacySensitive()
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused($focused)
+            .submitLabel(.go)
+            .onSubmit { submitPassword() }
+            Button {
+                let restoreKeyboard = focused
+                reveal.toggle()
+                if restoreKeyboard {
+                    Task { @MainActor in
+                        await Task.yield()
+                        if scene == .active { focused = true }
+                    }
+                }
+            } label: {
+                Image(systemName: reveal ? "eye.slash" : "eye")
+                    .toolGlyph().toolTarget()
+            }
+            .foregroundStyle(Color.peerMuted)
+            .accessibilityLabel(reveal ? Text("Hide password") : Text("Show password"))
+        }
+        .fieldStyle(focused)
+    }
+}

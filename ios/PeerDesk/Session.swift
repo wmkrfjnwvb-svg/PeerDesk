@@ -7,7 +7,7 @@ struct GestureChange: Decodable {
 }
 
 enum DeviceAction: String, CaseIterable, Identifiable {
-    case desktop, terminal, files
+    case desktop, files, terminal
     var id: String { rawValue }
     var title: LocalizedStringKey {
         switch self {
@@ -16,6 +16,14 @@ enum DeviceAction: String, CaseIterable, Identifiable {
         case .files: return "Files"
         }
     }
+    var primaryTitle: LocalizedStringKey {
+        switch self {
+        case .desktop: return "Connect"
+        case .files: return "Open files"
+        case .terminal: return "Open terminal"
+        }
+    }
+
     var icon: String {
         switch self {
         case .desktop: return "desktopcomputer"
@@ -23,6 +31,13 @@ enum DeviceAction: String, CaseIterable, Identifiable {
         case .files: return "folder"
         }
     }
+}
+
+// The password sheet may finish dismissing after the signed-in account changes.
+// Bind confirmation to the displayed destination without keeping a secret copy.
+struct ConnectionSelection: Equatable {
+    let target: PasswordTarget
+    let action: DeviceAction
 }
 
 @MainActor
@@ -45,6 +60,9 @@ final class Session: ObservableObject {
     private var pausedDraft: (target: PasswordTarget, text: String)?
     var idle: Bool { handle == nil && tool == nil && video == nil }
     private var target: PasswordTarget? { PasswordTarget(owner: owner, form: form) }
+    var selectedConnection: ConnectionSelection? {
+        target.map { ConnectionSelection(target: $0, action: action) }
+    }
     @Published private(set) var name = "PeerDesk"
     @Published private(set) var metrics = ""
     @Published private(set) var notice = ""
@@ -60,6 +78,14 @@ final class Session: ObservableObject {
     init(defaults: UserDefaults = .standard, passwords: any DevicePasswords = LocalPasswords()) {
         self.defaults = defaults
         self.passwords = passwords
+        #if DEBUG && targetEnvironment(simulator)
+        if OfflinePeer.preview("TRANSFERS") {
+            transfers = [
+                TransferRecord(name: "Report.pdf", device: "000 000 001", upload: false),
+                TransferRecord(name: "Notes.txt", device: "000 000 001", upload: true)
+            ]
+        }
+        #endif
         history = DeviceHistory(data: defaults.data(forKey: "recent"))
         form.server = defaults.string(forKey: "server") ?? ""
         form.code = defaults.string(forKey: "code") ?? ""
@@ -222,9 +248,10 @@ final class Session: ObservableObject {
             if action == .desktop {
                 name = RecentDevice(form: form, name: nil, os: nil).formattedCode
                 metrics = String(localized: "Connecting…")
-                if ProcessInfo.processInfo.environment["PEERDESK_PREVIEW_CONNECTED"] == "1" {
+                if OfflinePeer.preview("CONNECTED") {
                     controls.receive(.peer("Studio", "Windows"))
-                    controls.receive(.viewOnly(false))
+                    let restricted = OfflinePeer.preview("RESTRICTED")
+                    controls.receive(.viewOnly(restricted))
                     metrics = "Direct · 24 ms · 60 fps"
                 }
                 video = PDVideo()
@@ -281,7 +308,7 @@ final class Session: ObservableObject {
         if let tool {
             tool.close()
             self.tool = nil
-            action = .desktop
+            // Return to the selected tool, without starting a new session.
             notice = message
         }
         guard handle != nil || video != nil else { return }
@@ -331,6 +358,9 @@ final class Session: ObservableObject {
     }
 
     func setViewOnly(_ enabled: Bool) -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if AppRuntime.offline { return controls.setViewOnly(enabled) { _ in true } }
+        #endif
         guard let handle else { return false }
         return controls.setViewOnly(enabled) { pd_view_only(handle, $0) }
     }
