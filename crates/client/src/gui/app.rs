@@ -3770,88 +3770,14 @@ impl App {
         let _ = muted(ui, p, s.perm_subtitle);
         ui.add_space(space::S14);
 
-        // 两项权限的状态
-        let items = [
-            (
-                names.screen,
-                s.perm_screen_what,
-                self.perms.screen_capture,
-                icon::MONITOR,
-            ),
-            (
-                names.input,
-                s.perm_input_what,
-                self.perms.input_injection,
-                icon::CURSOR_CLICK,
-            ),
-        ];
-        // 每张卡片里直接放授权按钮：用户不用往下翻就能操作
-        let screen_first = !self.perms.screen_capture;
-        let mut clicked = None;
-        ui.columns(2, |cols| {
-            for (i, (col, (name, what, ok, glyph))) in cols.iter_mut().zip(items).enumerate() {
-                let screen = i == 0;
-                panel(col, p, |ui| {
-                    ui.set_min_height(120.0);
-                    // 标题一行，状态单独一行：英文标题很长，放同一行会和状态标签重叠
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(glyph).size(font::TITLE).color(p.ink));
-                        ui.add(egui::Label::new(text(name, font::BODY, Weight::Semibold)).wrap());
-                    });
-                    ui.add_space(space::S6);
-                    ui.horizontal(|ui| {
-                        if ok {
-                            ui.label(
-                                text(s.perm_granted, font::SMALL, Weight::Medium)
-                                    .color(p.direct.text),
-                            );
-                            let _ = dot(ui, p, Signal::Direct);
-                        } else {
-                            let _ = pill(ui, p, s.perm_missing, Signal::Relay);
-                        }
-                    });
-                    ui.add_space(space::S6);
-                    let _ = muted(ui, p, what);
-                    if ok {
-                        return;
-                    }
-                    ui.add_space(space::S10);
-                    ui.horizontal(|ui| {
-                        // 先做的那一项用主按钮，另一项用普通按钮，引导用户按顺序来
-                        let request = if screen {
-                            Action::RequestScreen
-                        } else {
-                            Action::RequestInput
-                        };
-                        let settings = if screen {
-                            Action::OpenScreenSettings
-                        } else {
-                            Action::OpenInputSettings
-                        };
-                        let primary = screen == screen_first;
-                        let r = if primary {
-                            primary_button(ui, p, s.perm_request, ControlSize::Medium, true)
-                        } else {
-                            ui.add(
-                                egui::Button::new(s.perm_request).min_size(egui::vec2(120.0, 40.0)),
-                            )
-                        };
-                        if r.clicked() {
-                            clicked = Some(request);
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(s.perm_open_settings)
-                                    .min_size(egui::vec2(0.0, 40.0)),
-                            )
-                            .clicked()
-                        {
-                            clicked = Some(settings);
-                        }
-                    });
-                });
-            }
-        });
+        let clicked = permission_controls(
+            ui,
+            p,
+            s,
+            &names,
+            self.perms.screen_capture,
+            self.perms.input_injection,
+        );
         if let Some(action) = clicked {
             self.perform(action);
         }
@@ -4645,4 +4571,129 @@ const fn os_icon(os: PeerOs) -> &'static str {
 /// 树里第 `depth` 层往右缩进多少。
 fn indent_of(depth: usize) -> f32 {
     space::S24 * f32::from(u8::try_from(depth).unwrap_or(u8::MAX))
+}
+
+fn permission_controls(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    names: &peerdesk_platform::guide::MacSettingsNames,
+    capture: bool,
+    input: bool,
+) -> Option<Action> {
+    // 两项权限的状态
+    let items = [
+        (names.screen, s.perm_screen_what, capture, icon::MONITOR),
+        (names.input, s.perm_input_what, input, icon::CURSOR_CLICK),
+    ];
+    let mut clicked = None;
+    let [recording, accessibility] = items;
+    let mut show = |ui: &mut egui::Ui, screen: bool| {
+        let (name, what, ok, glyph) = if screen { recording } else { accessibility };
+        panel(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(glyph).size(font::TITLE).color(p.ink));
+                ui.label(text(name, font::BODY, Weight::Semibold));
+                if ok {
+                    let _ = pill(ui, p, s.perm_granted, Signal::Direct);
+                } else {
+                    let _ = pill(ui, p, s.perm_missing, Signal::Relay);
+                }
+            });
+            ui.add_space(space::S6);
+            let _ = muted(ui, p, what);
+            if ok {
+                return;
+            }
+            ui.add_space(space::S10);
+            ui.horizontal_wrapped(|ui| {
+                let (request, settings) = if screen {
+                    (Action::RequestScreen, Action::OpenScreenSettings)
+                } else {
+                    (Action::RequestInput, Action::OpenInputSettings)
+                };
+                // 只强调下一项待授权的操作。
+                let button = if screen != capture {
+                    primary_button
+                } else {
+                    secondary_button
+                };
+                if button(ui, p, s.perm_request, ControlSize::Medium, true).clicked() {
+                    clicked = Some(request);
+                }
+                if secondary_button(ui, p, s.perm_open_settings, ControlSize::Medium, true)
+                    .clicked()
+                {
+                    clicked = Some(settings);
+                }
+            });
+        });
+    };
+    // 两列时每栏需容纳完整的英文系统设置名称、状态和按钮。
+    if ui.available_width() >= 920. {
+        ui.columns(2, |cols| {
+            for (col, screen) in cols.iter_mut().zip([true, false]) {
+                show(col, screen);
+            }
+        });
+    } else {
+        show(ui, true);
+        ui.add_space(space::S6);
+        show(ui, false);
+    }
+    clicked
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::gui::i18n::Lang;
+    #[test]
+    fn guide_actions_fit_the_available_content_area() {
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        for lang in [Lang::En, Lang::Zh] {
+            let s = strings(lang);
+            let names = mac_settings_names(15, lang == Lang::En);
+            for w in [500., 580., 700., 840., 940., 1020.] {
+                let frame = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, 800.),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run(frame, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            assert!(permission_controls(
+                                ui,
+                                &Palette::LIGHT,
+                                s,
+                                &names,
+                                false,
+                                false
+                            )
+                            .is_none());
+                            assert!(
+                                ui.min_rect().width() <= w + 1.,
+                                "{} > {w}",
+                                ui.min_rect().width()
+                            );
+                        });
+                });
+                let mut actions = 0;
+                for item in out.shapes {
+                    if let egui::Shape::Text(t) = item.shape {
+                        if [s.perm_request, s.perm_open_settings].contains(&t.galley.text()) {
+                            actions += 1;
+                            assert!(t.visual_bounding_rect().right() <= w);
+                        }
+                    }
+                }
+                assert_eq!(actions, 4);
+            }
+        }
+    }
 }
