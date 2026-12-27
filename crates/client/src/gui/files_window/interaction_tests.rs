@@ -410,3 +410,122 @@ fn select_all_from_header_keeps_the_other_pane_untouched() {
         assert_eq!(page.window.local.picked().len(), 2);
     }
 }
+
+#[test]
+fn tools_and_active_file_remain_identifiable_in_a_short_window() {
+    for s in [&EN, &ZH] {
+        let mut page = Page::new("compact-navigation", s, false);
+        let file = "design-review-0498.pdf";
+        std::fs::write(page.dir.join("files").join(file), b"test").unwrap();
+        page.render();
+        page.key(Key::F5);
+        for (width, height) in [(640., 420.), (740., 1060.), (1024., 600.), (1380., 900.)] {
+            page.size = egui::vec2(width, height);
+            let view = page.render();
+            assert!(
+                hit(&view, icon::TERMINAL_WINDOW).is_some(),
+                "terminal hidden at {width}"
+            );
+            assert!(
+                hit(&view, s.fm_title_peer).is_some(),
+                "file title clipped at {width}"
+            );
+            assert!(hit(&view, file).is_some(), "short name lost at {width}");
+            if width >= 1024. {
+                let tab = hit(&view, s.row_terminal).unwrap();
+                assert!(
+                    tab.x < 100. && tab.y > 100.,
+                    "missing left tool rail: {tab:?}"
+                );
+            }
+            assert!(page.window.take_switch().is_none());
+        }
+    }
+}
+
+#[test]
+fn rename_survives_a_shorter_viewport_and_reveals_the_active_editor() {
+    let mut page = Page::new("rename-viewport", &EN, false);
+    for index in 0..20 {
+        std::fs::write(page.dir.join(format!("files/z-{index:02}.txt")), b"").unwrap();
+    }
+    page.size = egui::vec2(1200., 900.);
+    page.render();
+    page.key(Key::F5);
+    page.key(Key::End);
+    page.key(Key::F2);
+    page.render();
+    assert!(page.window.local.rename.is_some());
+    page.size = egui::vec2(640., 420.);
+    let view = page.render();
+    assert!(
+        hit(&view, "z-19.txt").is_some(),
+        "resizing hid the in-place editor"
+    );
+    page.frame(vec![Event::Text("edited".into())]);
+    page.key(Key::Enter);
+    assert!(page.dir.join("files/edited.txt").is_file());
+}
+
+#[test]
+fn opening_transfer_history_leaves_a_usable_file_row() {
+    for s in [&EN, &ZH] {
+        let mut page = Page::new("history-viewport", s, false);
+        page.size = egui::vec2(640., 420.);
+        page.add("alpha.txt");
+        page.window.history = Some(true);
+        page.render();
+        let visible = page.window.pane_ui_state(Side::Local).view_h;
+        assert!(visible >= ROW_H, "history reduced the list to {visible}");
+    }
+}
+
+#[test]
+fn paging_by_one_visible_list_never_skips_unseen_items() {
+    let mut page = Page::new("paging", &ZH, false);
+    for index in 0..60 {
+        std::fs::write(page.dir.join(format!("files/z-{index:02}.txt")), b"").unwrap();
+    }
+    page.render();
+    page.key(Key::F5);
+    for size in [[640., 420.], [1050., 1030.]] {
+        page.size = size.into();
+        page.render();
+        page.key(Key::Home);
+        let rows = page.window.local.rows();
+        let available = page.window.pane_ui_state(Side::Local).view_h;
+        let index = (available / ROW_H).floor().to_usize().unwrap().max(1);
+        page.key(Key::PageDown);
+        assert_eq!(
+            page.window.local.selection.cursor(),
+            Some(rows[index].item().unwrap().path.as_str())
+        );
+        page.key(Key::PageUp);
+        assert_eq!(
+            page.window.local.selection.cursor(),
+            Some(rows[0].item().unwrap().path.as_str())
+        );
+    }
+}
+
+#[test]
+fn address_shortcut_selects_the_local_path_and_escape_restores_it() {
+    let mut page = Page::new("address", &EN, false);
+    page.render();
+    let original = page.window.local.path.clone();
+    for pressed in [true, false] {
+        page.frame(vec![Event::Key {
+            key: Key::L,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+    }
+    page.render();
+    page.frame(vec![Event::Text("replacement".into())]);
+    assert_eq!(page.window.local.addr_text(), "replacement");
+    page.key(Key::Escape);
+    assert_eq!(page.window.local.addr_text(), original);
+    assert!(page.window.remote.addr_text().is_empty());
+}

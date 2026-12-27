@@ -34,6 +34,7 @@ use super::paste::{self, CloseChoice, Job};
 use super::paste_window;
 use super::theme::{font, icon, pad, radius, secondary_button, size, space, ControlSize, Palette};
 use super::transfers::{Direction, Queue, Runner, State};
+use super::{launch::Tool, session_nav};
 
 /// 一行的高度。
 const ROW_H: f32 = 46.0;
@@ -258,6 +259,7 @@ struct Band {
 struct PaneUi {
     scroll_y: f32,
     view_h: f32,
+    focus_address: bool,
     band: Option<Band>,
     /// 下一帧滚动到这一项。
     scroll_to: Option<String>,
@@ -1254,6 +1256,17 @@ impl FilesWindow {
             Copy,
             Paste,
         }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L)) {
+            if self.focus == Side::Local || link.is_some() {
+                self.pane_ui_state(self.focus).focus_address = true;
+            }
+            return;
+        }
+        let count = (self.pane_ui_state(self.focus).view_h / ROW_H)
+            .floor()
+            .to_isize()
+            .unwrap_or(1)
+            .max(1);
         let mut cmds = Vec::new();
         ctx.input_mut(|i| {
             for (key, step) in [
@@ -1261,8 +1274,8 @@ impl FilesWindow {
                 (Key::ArrowUp, Step::Up),
                 (Key::Home, Step::First),
                 (Key::End, Step::Last),
-                (Key::PageDown, Step::Page(10)),
-                (Key::PageUp, Step::Page(-10)),
+                (Key::PageDown, Step::Page(count)),
+                (Key::PageUp, Step::Page(-count)),
             ] {
                 if i.consume_key(Modifiers::SHIFT, key) {
                     cmds.push(Cmd::Move(step, true));
@@ -1812,6 +1825,11 @@ impl FilesWindow {
         let s = self.s;
         let pending = !self.queue.tasks().is_empty();
 
+        let connected = self.session.is_some() && link.is_some();
+        if let Some(target) = session_nav::rail(ctx, &p, s, Tool::Files, connected) {
+            self.switch = self.session.clone().map(|device| (device, target));
+            self.session_tools = false;
+        }
         egui::TopBottomPanel::top("files-tools")
             .exact_height(54.)
             .show_separator_line(true)
@@ -1826,11 +1844,11 @@ impl FilesWindow {
                         ui,
                         &p,
                         if self.session_tools {
-                            icon::CARET_RIGHT
+                            icon::CARET_LEFT
                         } else {
-                            icon::MONITOR
+                            icon::DOTS_THREE
                         },
-                        s.fm_title,
+                        s.more_menu,
                     )
                     .clicked()
                     {
@@ -1875,13 +1893,20 @@ impl FilesWindow {
                         });
                         return;
                     }
-                    let label = self.session.as_deref().unwrap_or(s.fm_title);
+                    if !session_nav::has_rail(ctx) {
+                        if let Some(target) =
+                            session_nav::shortcuts(ui, &p, s, Tool::Files, connected)
+                        {
+                            self.switch = self.session.clone().map(|device| (device, target));
+                        }
+                    }
+                    let label = self.session.as_deref().unwrap_or(s.fm_title_peer);
                     let label = self
                         .roster
                         .iter()
                         .find(|item| item.title == label && !item.name.is_empty())
                         .map_or(label, |item| item.name.as_str());
-                    let title_w = (ui.available_width() - 400.).clamp(48., 320.);
+                    let title_w = (ui.available_width() - 368.).clamp(106., 360.);
                     ui.scope(|ui| {
                         ui.set_max_width(title_w);
                         ui.add(
@@ -1958,9 +1983,9 @@ impl FilesWindow {
         if self.history.unwrap_or(pending) || self.runner.is_err() {
             egui::TopBottomPanel::bottom("files-transfers")
                 .resizable(true)
-                .default_height(200.0)
-                .height_range(100.0..=(ctx.screen_rect().height() - 245.0).max(100.0))
-                // 传输列表是一层独立的面（面色、上沿一条重线），和上面灰底上的两张白卡分得开
+                .default_height((ctx.available_rect().height() * 0.32).clamp(108., 210.))
+                // Preserve a complete row even with two lines of navigation.
+                .height_range(100.0..=(ctx.available_rect().height() - 236.).max(100.0))
                 .frame(
                     egui::Frame::new()
                         .fill(p.surface)
@@ -2124,6 +2149,7 @@ impl FilesWindow {
                 connected,
                 egui::TextEdit::singleline(value)
                     .font(egui::FontId::proportional(font::SMALL))
+                    .background_color(if connected { p.bg } else { p.surface })
                     .margin(pad(space::S8, space::S8))
                     .id_salt(("address", title))
                     .desired_width(width),
@@ -2190,6 +2216,37 @@ impl FilesWindow {
             })
             .inner
             .unwrap_or_else(|| address(ui, &mut typed, f32::INFINITY));
+        if std::mem::take(&mut self.pane_ui_state(side).focus_address) && connected {
+            edit.request_focus();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), edit.id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(typed.chars().count()),
+                )));
+            state.store(ui.ctx(), edit.id);
+        }
+        if edit.has_focus() {
+            self.focus = side;
+        }
+        if connected {
+            ui.painter().rect_stroke(
+                edit.rect,
+                radius::CONTROL,
+                if edit.has_focus() {
+                    egui::Stroke::new(size::LINE_STRONG, p.ring)
+                } else {
+                    egui::Stroke::new(size::LINE, p.line)
+                },
+                egui::StrokeKind::Inside,
+            );
+            let shortcut = ui
+                .ctx()
+                .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::L));
+            edit.clone()
+                .on_hover_text(format!("{}  ·  {shortcut}\n{typed}", self.s.fm_p_where));
+        }
         if self.pane_ref(side).tree.truncated {
             ui.label(RichText::new(self.s.fm_too_many).color(p.relay.text));
         }
@@ -2332,6 +2389,17 @@ impl FilesWindow {
         if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(pane_rect) {
             self.focus = side;
         }
+        // 键盘文件操作作用于当前栏。整栏标线在路径很长时也能看清。
+        let active = self.focus == side;
+        ui.painter().hline(
+            pane_rect.x_range(),
+            pane_rect.top(),
+            egui::Stroke::new(
+                size::LINE_STRONG,
+                if active { p.accent.solid } else { p.line },
+            ),
+        );
+        ui.add_space(space::S4);
         self.pane_header(ui, p, side, link);
 
         let rows = self.pane_ref(side).rows();
@@ -2344,7 +2412,10 @@ impl FilesWindow {
         let dragged = egui::DragAndDrop::payload::<Dragged>(ui.ctx());
         let sort = self.pane_ref(side).tree.sort();
         let width = ui.available_width();
-        let compact_time = width < 420.0;
+        // Below this width the size and date move under the name. Column
+        // buttons keep their existing sort actions in both arrangements.
+        let stacked = width < 420.;
+        let compact_time = width < 462.;
         let (size_w, time_w) = if width < 350. {
             (68.0, 72.0)
         } else if compact_time {
@@ -2352,7 +2423,7 @@ impl FilesWindow {
         } else {
             (SIZE_W, TIME_W)
         };
-        let checkable = width >= 350.;
+        let checkable = width >= 274.;
         let right_gap = if checkable { space::S28 } else { 0. };
         let name_w = (width - size_w - time_w - right_gap).max(72.0);
         let mut events: Vec<RowEvent> = Vec::new();
@@ -2440,15 +2511,25 @@ impl FilesWindow {
                     | egui::scroll_area::ScrollSource::SCROLL_BAR,
             );
         // 方向键、按字母跳转选中的项要滚到看得见
-        let want = self.pane_ui_state(side).scroll_to.take();
+        let h = ui.available_height().max(ROW_H);
+        let st = self.pane_ui_state(side);
+        let y = st.scroll_y;
+        let resized = (st.view_h - h).abs() > 1.;
+        // A smaller viewport may no longer contain the focused row, for
+        // example after a window rotation while renaming a file.
+        let want = st.scroll_to.take().or_else(|| {
+            if !resized {
+                return None;
+            }
+            if let Some(edit) = &rename {
+                return Some(child(&edit.dir, &edit.from));
+            }
+            sel.cursor().map(str::to_owned)
+        });
         if let Some(idx) = want.and_then(|path| {
             rows.iter()
-                .position(|r| r.item().is_some_and(|i| i.path == path))
+                .position(|r| r.item().is_some_and(|item| item.path == path))
         }) {
-            let (y, h) = (
-                self.pane_ui_state(side).scroll_y,
-                self.pane_ui_state(side).view_h,
-            );
             let top = idx.to_f32().unwrap_or(0.0) * ROW_H;
             if top < y {
                 area = area.vertical_scroll_offset(top);
@@ -2496,7 +2577,8 @@ impl FilesWindow {
                     ui.allocate_exact_size(egui::vec2(row_w, ROW_H), egui::Sense::click_and_drag());
                 let selected = sel.contains(&item.path);
                 let cy = rect.center().y;
-                let name_right = rect.right() - right_gap - time_w - size_w - space::S8;
+                let metadata = if stacked { 0. } else { time_w + size_w };
+                let name_right = rect.right() - right_gap - metadata - space::S8;
                 let indent = item.depth.to_f32().unwrap_or(0.0) * INDENT;
                 let mut x = rect.left() + space::S6 + indent.min((name_w - 102.).max(0.));
                 // 底色：选中、悬停、可以放的文件夹
@@ -2637,7 +2719,7 @@ impl FilesWindow {
                 if let Some(edit) = renaming {
                     let edit_rect = egui::Rect::from_min_max(
                         egui::pos2(x - 4.0, rect.top() + 1.0),
-                        egui::pos2(name_right.max(x + 80.0), rect.bottom() - 1.0),
+                        egui::pos2(rect.right() - right_gap - space::S6, rect.bottom() - 1.0),
                     );
                     let id = egui::Id::new(("rename", title, &item.path));
                     if edit.fresh {
@@ -2713,38 +2795,57 @@ impl FilesWindow {
                     )
                 });
                 ui.painter().with_clip_rect(clip).text(
-                    egui::pos2(x, cy),
+                    egui::pos2(x, if stacked { cy - 9. } else { cy }),
                     Align2::LEFT_CENTER,
                     name,
                     font,
                     p.ink,
                 );
-                if !item.entry.dir {
-                    ui.painter().text(
-                        egui::pos2(rect.right() - right_gap - time_w - 10.0, cy),
-                        Align2::RIGHT_CENTER,
-                        size_text(item.entry.size),
+                let full_time = time_text(item.entry.modified);
+                if stacked {
+                    let details = if item.entry.dir {
+                        full_time
+                    } else {
+                        format!("{}  ·  {full_time}", size_text(item.entry.size))
+                    };
+                    let small = egui::FontId::proportional(font::CAPTION);
+                    let shown =
+                        super::theme::middle_ellipsis(ui, &details, clip.width(), small.clone());
+                    let stamp = ui.painter().with_clip_rect(clip).text(
+                        egui::pos2(x, cy + 10.),
+                        Align2::LEFT_CENTER,
+                        shown,
+                        small,
+                        p.muted,
+                    );
+                    if ui.rect_contains_pointer(stamp) {
+                        let _ = r.clone().on_hover_text(details);
+                    }
+                } else {
+                    if !item.entry.dir {
+                        ui.painter().text(
+                            egui::pos2(rect.right() - right_gap - time_w - 10.0, cy),
+                            Align2::RIGHT_CENTER,
+                            size_text(item.entry.size),
+                            egui::FontId::proportional(font::SMALL),
+                            p.muted,
+                        );
+                    }
+                    let time = if compact_time {
+                        full_time.get(5..).unwrap_or(&full_time)
+                    } else {
+                        &full_time
+                    };
+                    let stamp = ui.painter().text(
+                        egui::pos2(rect.right() - right_gap - time_w + 6.0, cy),
+                        Align2::LEFT_CENTER,
+                        time,
                         egui::FontId::proportional(font::SMALL),
                         p.muted,
                     );
-                }
-                let full_time = time_text(item.entry.modified);
-                let time = if width < 350. {
-                    full_time.get(5..10).unwrap_or(&full_time)
-                } else if compact_time {
-                    full_time.get(5..).unwrap_or(&full_time)
-                } else {
-                    &full_time
-                };
-                let stamp = ui.painter().text(
-                    egui::pos2(rect.right() - right_gap - time_w + 6.0, cy),
-                    Align2::LEFT_CENTER,
-                    time,
-                    egui::FontId::proportional(font::SMALL),
-                    p.muted,
-                );
-                if compact_time && ui.rect_contains_pointer(stamp) {
-                    let _ = r.clone().on_hover_text(full_time);
+                    if compact_time && ui.rect_contains_pointer(stamp) {
+                        let _ = r.clone().on_hover_text(full_time);
+                    }
                 }
                 // 交互
                 let on_tri = r

@@ -46,6 +46,7 @@ pub mod stats;
 pub mod terminal;
 mod terminal_window;
 pub mod theme;
+mod session_nav;
 mod tool_banner;
 pub mod transfers;
 mod tray;
