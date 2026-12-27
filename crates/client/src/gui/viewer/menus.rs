@@ -14,7 +14,18 @@ pub(super) fn frame(ctx: &egui::Context, p: &Palette) -> Frame {
 fn panel(anchor: &Response, p: &Palette, width: f32, body: impl FnOnce(&mut Ui)) {
     let screen = anchor.ctx.screen_rect();
     let width = width.min((screen.width() - 36.0).max(100.0));
+    // Keep the menu inside the viewport with a gutter even when the
+    // trigger sits on the very first or last button of a draggable strip.
+    let x = anchor.rect.left().clamp(
+        screen.left() + 8.,
+        (screen.right() - width - 26.).max(screen.left() + 8.),
+    );
+    let bounds = Rect::from_min_size(
+        pos2(x, anchor.rect.top()),
+        vec2(width + 18., anchor.rect.height()),
+    );
     let _ = egui::Popup::menu(anchor)
+        .anchor(bounds)
         .gap(space::S6)
         .frame(frame(&anchor.ctx, p))
         .width(width)
@@ -181,7 +192,7 @@ pub(super) fn shortcuts(
         // The toolbar is draggable. Keep all shortcuts reachable above or below it.
         let screen = ui.ctx().screen_rect();
         let space = (screen.bottom() - anchor.rect.bottom()).max(anchor.rect.top() - screen.top());
-        let height = (space - 36.).max(96.);
+        let height = (space - 26.).max(96.);
         ui.set_max_height(height);
         heading(ui, p, icon::KEYBOARD, s.shortcuts, os_label(os, s));
         let step = space::S36 + ui.spacing().item_spacing.y;
@@ -243,7 +254,7 @@ pub(super) fn display(
 ) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        close = icon_button(ui, p, icon::CARET_RIGHT, s.close, ControlSize::Small).clicked();
+        close = icon_button(ui, p, icon::CARET_LEFT, s.close, ControlSize::Small).clicked();
         ui.label(text(s.d_picture, font::BODY, Weight::Semibold));
     });
     for (glyph, label, key, value, dismiss) in [

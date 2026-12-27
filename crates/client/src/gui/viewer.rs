@@ -540,7 +540,7 @@ impl Viewer {
                     Frame::new()
                         .fill(p.surface)
                         .stroke(egui::Stroke::new(1.0_f32, colors.solid))
-                        .corner_radius(14)
+                        .corner_radius(super::theme::radius::PANEL)
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_max_width(520.0);
@@ -889,20 +889,23 @@ impl Viewer {
         self.power_step(ctx, s, live);
         let counts = self.counts();
         let kind = self.server_kind();
-        // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认靠下或使用右侧留白，
+        // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认靠上，宽屏优先用左侧留白，
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
         let screen = ctx.screen_rect();
         let mut control = live && !waiting && !self.handle.view_only();
         let picture_visible = !waiting;
         if !self.orientation_set && picture_visible {
-            // Prefer the pillarbox gutter on wide windows; otherwise use the lower edge.
+            // Use the left pillarbox gutter when the entire strip fits outside the picture.
             let frame = fit(screen, self.size, ctx.pixels_per_point(), self.original);
             self.assistant_vertical = screen.height() >= 400.
-                && (screen.width() > 1.9 * screen.height()
-                    || screen.right() - frame.right() >= 105.);
+                && (screen.width() > 1.9 * screen.height() || frame.left() - screen.left() >= 80.);
         }
-        let vertical = self.assistant && self.assistant_vertical;
+        // Preserve the chosen orientation. If a rotation temporarily leaves
+        // too little room, two rows keep both tools and disconnect reachable.
+        let min_strip_height = if screen.width() < 540. { 500. } else { 400. };
+        let vertical =
+            self.assistant && self.assistant_vertical && screen.height() >= min_strip_height;
         let hidden = !self.assistant
             && self.assistant_collapsed.is_some_and(|when| {
                 if let Some(left) = Duration::from_secs(2).checked_sub(when.elapsed()) {
@@ -912,20 +915,30 @@ impl Viewer {
                     true
                 }
             });
+        // Park automatic layouts in the left gutter. A manually rotated
+        // strip stays on the right unless the user has dragged it elsewhere.
+        let left = !self.orientation_set && self.assistant_vertical;
         let mut at = self.assistant_at.unwrap_or_else(|| {
             if hidden {
-                pos2(screen.right() - 22., screen.center().y - 38.)
-            } else if vertical && !self.assistant_options {
-                pos2(screen.right() - 36., screen.center().y - 184.)
-            } else if picture_visible {
-                let h = if screen.width() < STACKED_TOOLBAR {
-                    100.
-                } else {
-                    68.
-                };
-                pos2(screen.center().x, screen.bottom() - h)
+                pos2(
+                    if left {
+                        screen.left() + 22.
+                    } else {
+                        screen.right() - 22.
+                    },
+                    screen.center().y - 38.,
+                )
+            } else if vertical && !self.assistant_options && !self.confirm_stop {
+                pos2(
+                    if left {
+                        screen.left() + 40.
+                    } else {
+                        screen.right() - 40.
+                    },
+                    screen.center().y - 184.,
+                )
             } else {
-                screen.center_top() + vec2(0.0, 8.0)
+                screen.center_top() + vec2(0., space::S12)
             }
         });
         if hidden {
@@ -938,7 +951,7 @@ impl Viewer {
                 at.y.clamp(screen.top(), (screen.bottom() - 76.).max(screen.top()));
         }
         let mut request_disconnect = false;
-        egui::Area::new(egui::Id::new((
+        let assistant_area = egui::Area::new(egui::Id::new((
             "assistant",
             self.id,
             vertical,
@@ -960,14 +973,14 @@ impl Viewer {
                 let glyph = if at.x < screen.center().x {
                     icon::CARET_RIGHT
                 } else {
-                    "‹"
+                    icon::CARET_LEFT
                 };
                 let wake = ui
                     .add_sized(
                         vec2(44., 76.),
                         egui::Button::new(text_color(glyph, font::ICON_LARGE, p.link()))
                             .fill(p.accent.soft)
-                            .corner_radius(10)
+                            .corner_radius(super::theme::radius::PANEL)
                             .sense(egui::Sense::click_and_drag()),
                     )
                     .on_hover_text(s.expand);
@@ -1001,17 +1014,23 @@ impl Viewer {
             let frame = Frame::new()
                 .fill(p.surface)
                 .stroke(egui::Stroke::new(1.0_f32, p.line))
-                .corner_radius(11)
+                .corner_radius(super::theme::radius::PANEL)
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .shadow(egui::epaint::Shadow {
-                    offset: [0, 7],
-                    blur: 26,
+                    offset: [0, 2],
+                    blur: 8,
                     spread: 0,
-                    color: Color32::from_black_alpha(52),
+                    color: p.shadow,
                 });
             frame.show(ui, |ui| {
                 // 窄窗把状态和操作分成两行，避免文件、终端、断开藏在横向滚动区外。
                 if self.confirm_stop {
+                    let device = self.device_name();
+                    ui.set_width((screen.width() - 52.).clamp(180., 288.));
+                    ui.add(
+                        egui::Label::new(text(&device, font::BODY, Weight::Semibold)).truncate(),
+                    )
+                    .on_hover_text(device);
                     ui.horizontal_wrapped(|ui| {
                         if secondary_button(ui, &p, s.cancel, ControlSize::Small, true).clicked() {
                             self.confirm_stop = false;
@@ -1026,21 +1045,18 @@ impl Viewer {
                     return;
                 }
                 if self.assistant_options {
-                    if screen.width() < 540. {
-                        ui.set_width(244.);
-                        if menus::display(ui, &p, s, &mut self.original, &mut self.overlay) {
-                            self.assistant_options = false;
-                        }
+                    ui.set_width(260.);
+                    if menus::display(ui, &p, s, &mut self.original, &mut self.overlay) {
+                        self.assistant_options = false;
+                    }
+                    // The tall strip has no dedicated audio/fullscreen row.
+                    // Use the same picture panel and append just those controls.
+                    if !vertical || screen.width() < 540. {
                         return;
                     }
-                    ui.set_max_width(500.);
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.;
-                        if icon_button(ui, &p, icon::CARET_RIGHT, s.close, ControlSize::Small)
-                            .clicked()
-                        {
-                            self.assistant_options = false;
-                        }
+                        ui.spacing_mut().item_spacing.x = space::S4;
                         let restricted = self.handle.host_view_only();
                         if let Some(route) = counts.route.or(self.phase.route()) {
                             let title = relay::badge(route, None, s);
@@ -1100,30 +1116,6 @@ impl Viewer {
                                 self.fullscreen,
                             ));
                         }
-                        if ui
-                            .selectable_label(self.overlay, s.details)
-                            .on_hover_text("F12")
-                            .clicked()
-                        {
-                            self.overlay = !self.overlay;
-                            self.assistant_options = false;
-                        }
-                        ui.separator();
-                        if ui
-                            .selectable_label(self.original, s.original_size)
-                            .clicked()
-                        {
-                            self.original = !self.original;
-                        }
-                        if ui
-                            .selectable_label(
-                                self.original,
-                                if self.original { icon::CHECK } else { "1:1" },
-                            )
-                            .clicked()
-                        {
-                            self.original = !self.original;
-                        }
                     });
                     return;
                 }
@@ -1136,7 +1128,12 @@ impl Viewer {
                 let drag_handle = |this: &mut Self, ui: &mut egui::Ui| {
                     // 拖动把手：按住拖整个助手（收起时也能拖）
                     let grip = ui
-                        .add(
+                        .add_sized(
+                            if vertical {
+                                vec2(32., 22.)
+                            } else {
+                                vec2(24., 32.)
+                            },
                             egui::Label::new(
                                 RichText::new(icon::DOTS_SIX_VERTICAL)
                                     .size(font::ICON)
@@ -1151,6 +1148,21 @@ impl Viewer {
                         } else {
                             "Drag to move, click to switch orientation"
                         });
+                    if grip.hovered() || grip.has_focus() || grip.dragged() {
+                        ui.painter().rect_stroke(
+                            grip.rect.expand(1.),
+                            super::theme::radius::CONTROL,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if grip.has_focus() {
+                                    p.ring
+                                } else {
+                                    p.line_strong
+                                },
+                            ),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
                     if grip.clicked() {
                         this.orientation_set = true;
                         this.assistant_vertical = !this.assistant_vertical;
@@ -1231,7 +1243,7 @@ impl Viewer {
                                         .color(p.accent.text),
                                     )
                                     .fill(p.accent.soft)
-                                    .corner_radius(10)
+                                    .corner_radius(super::theme::radius::PANEL)
                                 } else {
                                     egui::Button::new(
                                         RichText::new(format!(
@@ -1513,7 +1525,7 @@ impl Viewer {
                                     let chip = egui::Button::new(label.color(p.accent.text))
                                         .fill(p.accent.soft)
                                         .stroke(egui::Stroke::NONE)
-                                        .corner_radius(10)
+                                        .corner_radius(super::theme::radius::PANEL)
                                         .min_size(vec2(0.0, 24.0));
                                     let chip = ui.add(chip).on_hover_text(g.headline(s));
                                     let demo_open = matches!(
@@ -1579,13 +1591,8 @@ impl Viewer {
                             } else {
                                 s.power_menu
                             };
-                            let power = toolbar_menu(
-                                ui,
-                                &p,
-                                icon::ARROWS_CLOCKWISE,
-                                tip,
-                                control && power_ok && idle,
-                            );
+                            let power =
+                                toolbar_menu(ui, &p, icon::POWER, tip, control && power_ok && idle);
                             if let Some(action) = menus::power(&power, &p, s) {
                                 self.power.ask(action);
                             }
@@ -1739,7 +1746,7 @@ impl Viewer {
                 Frame::new()
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0_f32, p.problem.solid))
-                    .corner_radius(10)
+                    .corner_radius(super::theme::radius::PANEL)
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(line).color(p.ink)).wrap())
@@ -2006,7 +2013,15 @@ impl Viewer {
                 };
                 rows.local.push((s.low_latency_test, value));
             }
-            self.overlay = details::show(ctx, self.id, s, &p, &path, rows.as_ref());
+            self.overlay = details::show(
+                ctx,
+                self.id,
+                s,
+                &p,
+                &path,
+                rows.as_ref(),
+                assistant_area.response.rect,
+            );
         }
         if let Some(window) = &mut self.paste_window {
             if !window.show(ctx, s, &self.peer_name) {
@@ -2145,7 +2160,7 @@ impl Viewer {
         let frame = Frame::new()
             .fill(p.surface)
             .stroke(egui::Stroke::new(super::theme::size::LINE, p.line))
-            .corner_radius(12)
+            .corner_radius(super::theme::radius::PANEL)
             .inner_margin(egui::Margin::same(padding));
         let _ = egui::Modal::new(egui::Id::new(("relay-ask", self.id)))
             .frame(frame)
@@ -2695,6 +2710,24 @@ mod control_flow_tests {
     }
 
     #[test]
+    fn display_options_keep_a_single_return_target_across_a_resize() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.click(icon::DOTS_THREE);
+            for (w, h) in [(1440., 900.), (320., 240.), (700., 520.)] {
+                screen.size = vec2(w, h);
+                for label in [s.d_picture, s.original_size, s.details, icon::CARET_LEFT] {
+                    screen.position(label);
+                }
+            }
+            screen.click(icon::CARET_LEFT);
+            assert!(!screen.viewer.assistant_options);
+            screen.click(icon::FOLDER_OPEN);
+            assert!(screen.last.as_ref().is_some_and(|o| o.open_files));
+        }
+    }
+
+    #[test]
     fn assistant_shortcuts_identify_the_target_and_dismiss_after_sending() {
         for s in [&ZH, &EN] {
             for os in [PeerOs::Windows, PeerOs::Mac, PeerOs::Linux] {
@@ -2745,7 +2778,7 @@ mod control_flow_tests {
                 icon::FOLDER_OPEN,
                 icon::TERMINAL_WINDOW,
                 icon::KEYBOARD,
-                icon::ARROWS_CLOCKWISE,
+                icon::POWER,
             ] {
                 screen.click(glyph);
                 assert!(screen
@@ -2779,9 +2812,9 @@ mod control_flow_tests {
             screen.click(icon::CARET_UP);
             screen.viewer.assistant_collapsed = Some(Instant::now() - Duration::from_secs(3));
             screen.size = vec2(960., 640.);
-            let grip = screen.position("‹");
+            let grip = screen.position(icon::CARET_LEFT);
             assert!(grip.x >= screen.size.x - 45.);
-            screen.click("‹");
+            screen.click(icon::CARET_LEFT);
             assert!(screen.viewer.assistant);
             assert!(screen.viewer.assistant_vertical);
             screen.click(icon::DOTS_SIX_VERTICAL);
@@ -2797,10 +2830,83 @@ mod control_flow_tests {
             let mut screen = Screen::connected(s, PeerOs::Windows);
             screen.size = vec2(1160., 410.);
             screen.viewer.size = [1160, 410];
-            assert!(screen.position(icon::PHONE_DISCONNECT).x > 1080.);
+            assert!(screen.position(icon::PHONE_DISCONNECT).x < 80.);
             screen.click(icon::DOTS_THREE);
             screen.position(icon::CORNERS_OUT);
             screen.position(icon::SPEAKER_SLASH);
+        }
+    }
+
+    #[test]
+    fn automatic_toolbar_keeps_the_remote_taskbar_clear() {
+        for s in [&EN, &ZH] {
+            let mut window = Screen::connected(s, PeerOs::Windows);
+            for (width, height) in [(480., 300.), (320., 240.), (860., 600.), (1440., 900.)] {
+                window.size = vec2(width, height);
+                let files = window.position(icon::FOLDER_OPEN);
+                let term = window.position(icon::TERMINAL_WINDOW);
+                assert!(
+                    files.y < 104. && term.y < 104.,
+                    "tools covered taskbar at {width}×{height}: {files:?} {term:?}"
+                );
+            }
+            window.size = vec2(1520., 700.);
+            assert!(window.position(icon::FOLDER_OPEN).x < 80.);
+            assert!(window.position(icon::TERMINAL_WINDOW).x < 80.);
+        }
+    }
+
+    #[test]
+    fn details_close_never_hits_the_assistant_after_rotation() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.viewer.orientation_set = true;
+            screen.viewer.assistant_vertical = true;
+            for (w, h) in [
+                (360., 640.),
+                (320., 520.),
+                (480., 300.),
+                (720., 480.),
+                (320., 240.),
+            ] {
+                screen.size = vec2(w, h);
+                screen.viewer.overlay = true;
+                screen.viewer.assistant_at = Some(pos2(w - 36., 60.));
+                screen.click(icon::X);
+                assert!(!screen.viewer.overlay, "details close blocked at {w}×{h}");
+                assert!(
+                    screen.viewer.assistant,
+                    "details click collapsed toolbar at {w}×{h}"
+                );
+                screen.click(icon::TERMINAL_WINDOW);
+                assert!(screen.last.as_ref().is_some_and(|o| o.open_terminal));
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_tools_survive_a_portrait_to_landscape_resize() {
+        for s in [&EN, &ZH] {
+            let mut screen = Screen::connected(s, PeerOs::Windows);
+            screen.click(icon::DOTS_SIX_VERTICAL);
+            for (w, h) in [
+                (540., 850.),
+                (390., 844.),
+                (844., 390.),
+                (480., 300.),
+                (320., 240.),
+                (1024., 360.),
+                (540., 850.),
+            ] {
+                screen.size = vec2(w, h);
+                screen.position(icon::PHONE_DISCONNECT);
+                screen.position(icon::CARET_UP);
+                screen.click(icon::FOLDER_OPEN);
+                assert!(screen.last.as_ref().is_some_and(|o| o.open_files));
+                screen.click(icon::TERMINAL_WINDOW);
+                assert!(screen.last.as_ref().is_some_and(|o| o.open_terminal));
+            }
+            assert!(screen.viewer.assistant_vertical);
         }
     }
 
@@ -2828,7 +2934,7 @@ mod control_flow_tests {
         for s in [&EN, &ZH] {
             let mut screen = Screen::connected(s, PeerOs::Linux);
             let from = screen.position(icon::DOTS_SIX_VERTICAL);
-            let to = from + vec2(4., -82.);
+            let to = from + vec2(4., 82.);
             let press = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 pressed,
@@ -2839,7 +2945,7 @@ mod control_flow_tests {
             screen.draw(vec![egui::Event::PointerMoved(to)]);
             screen.draw(vec![press(to, false)]);
             let after = screen.position(icon::DOTS_SIX_VERTICAL);
-            assert!(after.y <= from.y - 72.);
+            assert!(after.y >= from.y + 72.);
             screen.click(icon::CARET_UP);
             assert!(!screen.viewer.assistant);
             screen.click(icon::CARET_DOWN);
@@ -2853,7 +2959,7 @@ mod control_flow_tests {
         for s in [&EN, &ZH] {
             let mut screen = Screen::connected(s, PeerOs::Windows);
             screen.size = vec2(320., 240.);
-            screen.click(icon::ARROWS_CLOCKWISE);
+            screen.click(icon::POWER);
             screen.click(s.power_shutdown);
             assert_eq!(
                 screen.viewer.power.confirming(),
@@ -2873,14 +2979,14 @@ mod control_flow_tests {
                 (s.power_restart, PowerAction::Restart),
                 (s.power_shutdown, PowerAction::Shutdown),
             ] {
-                screen.click(icon::ARROWS_CLOCKWISE);
+                screen.click(icon::POWER);
                 screen.click(label);
                 assert_eq!(screen.viewer.power.confirming(), Some(action));
                 screen.click(s.power_cancel);
                 assert!(screen.viewer.power.can_ask());
             }
             screen.caps = None;
-            screen.click(icon::ARROWS_CLOCKWISE);
+            screen.click(icon::POWER);
             assert!(!egui::Popup::is_any_open(&screen.ctx));
         }
     }
@@ -2958,6 +3064,25 @@ mod control_flow_tests {
         a.click(icon::FOLDER_OPEN);
         assert!(a.last.as_ref().is_some_and(|o| o.open_files));
         assert!(a.labels().iter().any(|v| v.contains(ZH.badge_direct)));
+    }
+
+    #[test]
+    fn detail_status_and_essential_metrics_remain_visible_beside_the_strip() {
+        for s in [&EN, &ZH] {
+            let mut a = Screen::connected(s, PeerOs::Windows);
+            a.viewer.orientation_set = true;
+            a.viewer.assistant_vertical = true;
+            let q = sample_quality();
+            a.viewer.net.push(&q);
+            a.viewer.quality = Some(q);
+            a.viewer.overlay = true;
+            for width in [320., 360., 375., 390., 430., 480.] {
+                a.size = vec2(width, 680.);
+                for item in [s.d_title, s.d_good, s.d_rtt, s.d_loss, "38 ms", "0.3%"] {
+                    a.position(item);
+                }
+            }
+        }
     }
 
     #[test]

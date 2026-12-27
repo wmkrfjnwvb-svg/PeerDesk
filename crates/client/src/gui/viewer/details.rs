@@ -2,9 +2,43 @@
 use super::*;
 use crate::gui::{
     state::DetailRows,
-    theme::{font_id, quiet_icon},
+    theme::{font_id, quiet_icon, radius},
 };
 use egui::{Align, Layout, Ui};
+
+/// Choose the largest unobstructed space next to the actual toolbar. This
+/// also handles user positioning, stacked rows and a change of orientation.
+fn panel_bounds(screen: Rect, bar: Rect) -> Rect {
+    let room = screen.shrink(10.);
+    let bar = bar.expand(8.);
+    let candidates = [
+        room.with_min_y(bar.bottom().max(room.top())),
+        room.with_max_y(bar.top().min(room.bottom())),
+        room.with_min_x(bar.right().max(room.left())),
+        room.with_max_x(bar.left().min(room.right())),
+    ];
+    let score = |r: Rect| {
+        let width = r.width().clamp(0., 366.);
+        let height = r.height().clamp(0., 480.);
+        // Always preserve the heading and a usable scroll viewport.
+        if width >= 202. && height >= 100. {
+            width * height
+        } else {
+            0.
+        }
+    };
+    let mut best = candidates[0];
+    for r in &candidates[1..] {
+        if score(*r) > score(best) {
+            best = *r;
+        }
+    }
+    if score(best) == 0. {
+        room
+    } else {
+        best
+    }
+}
 
 pub(super) fn show(
     ctx: &egui::Context,
@@ -13,20 +47,17 @@ pub(super) fn show(
     p: &Palette,
     path: &str,
     rows: Option<&DetailRows>,
+    bar: Rect,
 ) -> bool {
     let screen = ctx.screen_rect();
-    let width = (screen.width() - 54.).clamp(175., 336.);
-    let top = if screen.width() < STACKED_TOOLBAR {
-        104.
-    } else {
-        64.
-    };
-    let height = (screen.height() - top - 76.).max(36.);
+    let bounds = panel_bounds(screen, bar);
+    let width = (bounds.width() - 30.).clamp(160., 336.);
+    let height = (bounds.height() - 66.).max(36.);
     let short = height < 120.;
     let mut open = true;
     egui::Area::new(egui::Id::new(("connection-details", id)))
         .order(egui::Order::Middle)
-        .anchor(Align2::RIGHT_TOP, vec2(-12., top))
+        .anchor(Align2::RIGHT_TOP, bounds.right_top() - screen.right_top())
         .default_size(vec2(width + 30., height + 64.))
         .show(ctx, |ui| {
             menus::frame(ctx, p)
@@ -36,12 +67,17 @@ pub(super) fn show(
                     ui.set_max_height(height + 48.);
                     ui.spacing_mut().item_spacing.y = space::S6;
                     ui.horizontal(|ui| {
-                        ui.label(text(s.d_title, font::SUBTITLE, Weight::Semibold).color(p.ink));
+                        let title_size = if width < 218. {
+                            font::BODY
+                        } else {
+                            font::SUBTITLE
+                        };
+                        ui.label(text(s.d_title, title_size, Weight::Semibold).color(p.ink));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if quiet_icon(ui, p, icon::X, s.close).clicked() {
                                 open = false;
                             }
-                            if let Some(data) = rows {
+                            if let Some(data) = rows.filter(|_| width >= 292.) {
                                 let signal = status_color(data.level);
                                 let _ = pill(ui, p, data.status, signal).on_hover_text(s.d_net);
                             }
@@ -56,6 +92,11 @@ pub(super) fn show(
                             ui.spacing_mut().item_spacing.y = space::S4;
                             if !short || rows.is_none() {
                                 ui.horizontal(|ui| {
+                                    if let Some(data) = rows.filter(|_| width < 292.) {
+                                        let signal = status_color(data.level);
+                                        let _ =
+                                            pill(ui, p, data.status, signal).on_hover_text(s.d_net);
+                                    }
                                     ui.label(
                                         RichText::new(icon::WIFI_HIGH)
                                             .size(font::ICON)
@@ -91,6 +132,10 @@ pub(super) fn show(
                             }
                             metrics(ui, p, &data.metrics);
                             if short {
+                                if width < 292. {
+                                    let signal = status_color(data.level);
+                                    let _ = pill(ui, p, data.status, signal).on_hover_text(s.d_net);
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         text(
@@ -138,9 +183,52 @@ fn status_color(level: NetLevel) -> Signal {
 }
 
 fn metrics(ui: &mut Ui, p: &Palette, metrics: &[(&str, String); 3]) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.), egui::Sense::hover());
+    let width = ui.available_width();
+    // A long latency value must not run into the next column in a side panel.
+    let compact = metrics.iter().any(|(key, value)| {
+        let measure = |label: &str, font| {
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font, p.ink)
+                .size()
+                .x
+        };
+        let label = measure(key, font_id(font::CAPTION, Weight::Medium));
+        let number = measure(value, font_id(font::BODY, Weight::Semibold));
+        label.max(number) + space::S12 > width / 3.
+    });
+    if compact {
+        Frame::new()
+            .fill(p.row_hover)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .corner_radius(radius::CONTROL)
+            .show(ui, |ui| {
+                ui.set_width(width - space::S16);
+                for (key, value) in metrics {
+                    ui.horizontal(|ui| {
+                        ui.label(text(*key, font::SMALL, Weight::Medium).color(p.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(text(value, font::BODY, Weight::Semibold).color(p.ink));
+                        });
+                    });
+                }
+            });
+        return;
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 64.), egui::Sense::hover());
+    response.widget_info(|| {
+        let text = metrics
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text)
+    });
     let paint = ui.painter();
-    paint.rect_filled(rect, 10., if p.dark { p.bg } else { p.row_hover });
+    paint.rect_filled(
+        rect,
+        radius::CONTROL,
+        if p.dark { p.bg } else { p.row_hover },
+    );
     let width = rect.width() / 3.;
     for (i, (label, value)) in (0_u8..).zip(metrics) {
         let x = rect.left() + width * f32::from(i);
@@ -178,31 +266,44 @@ fn section(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, rows: &[(&str, St
     ui.add_space(space::S4);
     ui.horizontal(|ui| {
         ui.label(RichText::new(glyph).size(font::ICON).color(p.accent.text));
-        ui.label(text(title, font::BODY, Weight::Semibold).color(p.ink));
+        ui.add(egui::Label::new(text(title, font::BODY, Weight::Semibold).color(p.ink)).wrap());
     });
     ui.add_space(space::S2);
     for (name, value) in rows {
-        // 长编解码器、网络描述和英文标签按各自栏宽换行，不改变浮窗宽度。
+        // Avoid splitting codec names, units or trailing parentheses across
+        // narrow columns. Long pairs become a label and a full-width value.
         let width = ui.available_width();
         let paint = ui.painter();
         let label = paint.layout(
             (*name).into(),
             font_id(font::SMALL, Weight::Regular),
             p.muted,
-            width * 0.46,
+            width,
         );
         let data = paint.layout(
             value.clone(),
             font_id(font::SMALL, Weight::Medium),
             p.ink,
-            width - label.size().x - space::S12,
+            width,
         );
-        let h = label.size().y.max(data.size().y).max(20.);
+        let stacked = label.size().x + data.size().x + space::S12 > width
+            || label.rows.len() > 1
+            || data.rows.len() > 1;
+        let h = if stacked {
+            label.size().y + data.size().y + space::S4
+        } else {
+            label.size().y.max(data.size().y).max(20.)
+        };
         let (rect, response) = ui.allocate_exact_size(vec2(width, h), egui::Sense::hover());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} {value}"))
         });
         let paint = ui.painter();
+        if stacked {
+            paint.galley(rect.left_top(), label, p.muted);
+            paint.galley(rect.left_bottom() - vec2(0., data.size().y), data, p.ink);
+            continue;
+        }
         paint.galley(
             rect.left_center() - vec2(0., label.size().y / 2.),
             label,
