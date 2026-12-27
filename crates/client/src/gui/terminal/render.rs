@@ -445,7 +445,7 @@ pub fn show(
     if opts.take_focus || response.clicked() || response.drag_started() {
         response.request_focus();
     }
-    let focused = response.has_focus();
+    let focused = ui.is_enabled() && response.has_focus();
     if focused {
         ui.memory_mut(|mem| {
             mem.set_focus_lock_filter(
@@ -472,9 +472,12 @@ pub fn show(
     // 内容的原点：翻到 scrollback 顶上、要画分隔线时，整体往下让一行
     let strip = view.skip_visible().is_some();
     let origin = inner.min + vec2(0.0, if strip { m.cell_h } else { 0.0 });
-    handle_input(
-        ui, &response, view, cache, &m, origin, focused, opts, &mut shown,
-    );
+    // Keep parsing output while a local confirmation owns the input.
+    if ui.is_enabled() {
+        handle_input(
+            ui, &response, view, cache, &m, origin, focused, opts, &mut shown,
+        );
+    }
     let mut clock = Instant::now;
     let parse_start = Instant::now();
     let parsed = view.pump(opts.now, super::feed::FRAME_BUDGET, &mut clock);
@@ -838,7 +841,7 @@ fn paint(
         );
     }
     if view.tab().dimmed() {
-        painter.rect_filled(area, 0.0, scheme.bg.gamma_multiply(0.55));
+        painter.rect_filled(area, 0.0, scheme.bg.gamma_multiply(0.16));
     }
 }
 
