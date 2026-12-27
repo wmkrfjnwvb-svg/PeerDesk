@@ -63,15 +63,11 @@ use crate::{EXIT_FAILED, EXIT_OK};
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 /// 固定窗口里给首页的设备码和操作留足宽度。
 const MAIN_MARGIN: i8 = 20;
-const INLINE_NAV_WIDTH: f32 = 920.0;
+const RAIL_BREAKPOINT: f32 = 1096.;
+const RAIL_WIDTH: f32 = 148.;
 
-// A8 的页面底色，输入框和弹出菜单仍使用白色表面。
 fn workspace_background(p: &Palette) -> egui::Color32 {
-    if p.dark {
-        p.surface
-    } else {
-        egui::Color32::from_rgb(0xed, 0xf1, 0xf6)
-    }
+    p.surface
 }
 
 const WINDOW_RADIUS: u8 = 12;
@@ -99,10 +95,10 @@ fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
 }
 
 const GROUP_ROW_HEIGHT: f32 = 40.0;
-const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
+const MAIN_WINDOW: [f32; 2] = [1120.0, 720.0];
 const PAGE_MAX_WIDTH: f32 = 1152.0;
 /// 内容区至少这么宽，凭据和连接表单才并排。
-const HOME_CARDS_WIDE: f32 = 778.0;
+const HOME_CARDS_WIDE: f32 = 816.0;
 /// 最近连接搜索框在中英文下共用的最小和首选宽度。
 const SEARCH_MIN_WIDTH: f32 = 90.0;
 const SEARCH_WIDTH: f32 = 220.0;
@@ -513,19 +509,12 @@ impl App {
 
     /// 宽窗将导航并入标题栏，窄窗另起一行，给系统按钮和拖动区留出空间。
     fn app_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let inline = ui.ctx().screen_rect().width() >= INLINE_NAV_WIDTH;
         let s = self.s;
         ui.horizontal(|ui| {
-            ui.set_height(if ui.available_width() > 1150. {
-                82.
-            } else {
-                size::TITLE_BAR
-            });
+            ui.set_height(size::TITLE_BAR);
             ui.spacing_mut().item_spacing.x = space::S4;
             ui.add_space(if cfg!(target_os = "macos") {
                 82.0
-            } else if ui.available_width() > 1150. {
-                66.
             } else {
                 space::S20
             });
@@ -552,10 +541,6 @@ impl App {
             if brand.clicked() {
                 open_url(update::WEBSITE);
             }
-            if inline {
-                ui.add_space(space::S28);
-                self.app_navigation(ui, p);
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(space::S8);
                 super::chrome::controls(ui, p, s);
@@ -571,24 +556,26 @@ impl App {
                     );
                 }
                 self.more_menu(ui, p);
-                if theme::quiet_icon(ui, p, icon::GEAR_SIX, s.nav_settings).clicked() {
-                    self.page = Page::Settings;
-                }
                 super::chrome::drag_space(ui);
             });
         });
     }
 
-    fn app_navigation(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn app_navigation(&mut self, ui: &mut egui::Ui, p: &Palette, compact: bool) {
         let s = self.s;
         let active = self.files.active_transfers();
-        for (page, label) in [
-            (Page::Home, s.nav_start),
-            (Page::Devices, s.nav_devices),
-            (Page::Transfers, s.nav_transfers),
+        for (page, glyph, label) in [
+            (Page::Home, icon::MONITOR, s.nav_start),
+            (Page::Devices, icon::DESKTOP_TOWER, s.nav_devices),
+            (Page::Transfers, icon::DOWNLOAD_SIMPLE, s.nav_transfers),
+            (Page::Settings, icon::GEAR_SIX, s.nav_settings),
         ] {
-            let selected = self.page == page;
-            let response = nav_item(ui, p, "", label, selected);
+            if page == Page::Settings {
+                ui.add_space(space::S6);
+                ui.separator();
+                ui.add_space(space::S6);
+            }
+            let response = theme::destination(ui, p, glyph, label, self.page == page, compact);
             if response.clicked() {
                 self.page = page;
             }
@@ -815,8 +802,8 @@ impl App {
     fn home_column(ui: &mut egui::Ui, host: bool, add: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::new()
             .inner_margin(egui::Margin {
-                left: if host { 24 } else { 0 },
-                right: if host { 24 } else { 0 },
+                left: if host { 16 } else { 0 },
+                right: if host { 16 } else { 0 },
                 top: if host { 20 } else { 0 },
                 bottom: if host { 20 } else { 0 },
             })
@@ -940,9 +927,11 @@ impl App {
                 match code {
                     Some(code) => {
                         theme::local_code(ui, p, &format_code(code));
-                        if theme::quiet_icon(ui, p, icon::COPY, s.copy_address).clicked() {
-                            self.copy(ui, &code.to_string());
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::quiet_icon(ui, p, icon::COPY, s.copy_address).clicked() {
+                                self.copy(ui, &code.to_string());
+                            }
+                        });
                     }
                     None if waiting => {
                         ui.add(egui::Spinner::new().size(font::ICON).color(p.muted));
@@ -962,10 +951,8 @@ impl App {
                 .map(str::to_owned)
             {
                 ui.add_space(space::S8);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.available_width() > 320. {
-                        let _ = muted(ui, p, s.temporary);
-                    }
+                let _ = muted(ui, p, s.temporary);
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S4;
                     ui.set_min_height(size::CONTROL);
                     let shown = if self.password_visible_since.is_some() {
@@ -979,18 +966,21 @@ impl App {
                     } else {
                         (icon::EYE, s.show_password)
                     };
-                    if theme::quiet_icon(ui, p, eye, tip).clicked() {
-                        self.password_visible_since =
-                            self.password_visible_since.is_none().then(Instant::now);
-                    }
-                    if theme::quiet_icon(ui, p, icon::COPY, s.copy_password).clicked() {
-                        self.copy(ui, &password);
-                    }
-                    // 旧密码立即失效，已经连着的会话不受影响（说明写在悬停提示里，不弹窗）
-                    let tip = format!("{} — {}", s.new_password, s.home_password_note);
-                    if theme::quiet_icon(ui, p, icon::ARROWS_CLOCKWISE, &tip).clicked() {
-                        self.renew_password();
-                    }
+                    // Keep all three targets anchored even if a revealed password
+                    // has a different measured width from the bullets.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let renew = format!("{} — {}", s.new_password, s.home_password_note);
+                        if theme::quiet_icon(ui, p, icon::ARROWS_CLOCKWISE, &renew).clicked() {
+                            self.renew_password();
+                        }
+                        if theme::quiet_icon(ui, p, icon::COPY, s.copy_password).clicked() {
+                            self.copy(ui, &password);
+                        }
+                        if theme::quiet_icon(ui, p, eye, tip).clicked() {
+                            self.password_visible_since =
+                                self.password_visible_since.is_none().then(Instant::now);
+                        }
+                    });
                 });
             } else if service.is_none() {
                 ui.add_space(space::S12);
@@ -1107,18 +1097,8 @@ impl App {
         let open = self.open_snapshot().of(&form_title);
         Self::home_column(ui, false, |ui| {
             let width = ui.available_width();
-            let title_size =
-                (width / 14.7)
-                    .clamp(26., 42.)
-                    .min(if s.lang == super::i18n::Lang::En {
-                        width / 15.
-                    } else {
-                        42.
-                    });
-            ui.label(
-                text(s.home_connect_title, title_size.max(18.), Weight::Semibold).color(p.ink),
-            );
-            ui.add_space(if width > 500. { 24. } else { 12. });
+            ui.label(text(s.home_connect_title, font::SECRET, Weight::Semibold).color(p.ink));
+            ui.add_space(space::S12);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S4;
                 let compact = ui.available_width() < 390.;
@@ -1132,11 +1112,7 @@ impl App {
                     (
                         Intent::Files,
                         icon::FOLDER,
-                        if width >= 500. {
-                            s.fm_toolbar_files
-                        } else {
-                            s.row_files
-                        },
+                        s.row_files,
                         s.files_after_connect,
                     ),
                     (
@@ -1170,14 +1146,26 @@ impl App {
             let stroke = ui.painter().add(egui::Shape::Noop);
             let rect = egui::Frame::new()
                 .fill(p.surface)
-                .corner_radius(12)
+                .corner_radius(radius::PANEL)
                 .inner_margin(if tall { 7 } else { 5 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.x = 4.;
                     ui.horizontal(|ui| {
                         ui.set_height(height - if tall { 14. } else { 10. });
-                        let button = if width > 480. { 105. } else { 82. };
+                        let button = if opened {
+                            // Include the check mark, translated label and button padding
+                            // in the reserved width before allocating the address editor.
+                            let size = ControlSize::Large;
+                            let title = ui.painter().layout_no_wrap(
+                                format!("{}  {label}", icon::CHECK),
+                                theme::font_id(size.font(), Weight::Medium),
+                                p.direct.text,
+                            );
+                            title.size().x + 2. * size.padding() + 2.
+                        } else {
+                            105.
+                        };
                         let w = (ui.available_width() - button - 4.).max(60.);
                         let entry = ui.allocate_ui_with_layout(
                             egui::vec2(w, 44.),
@@ -1194,10 +1182,15 @@ impl App {
                                 .on_hover_text(s.open_tip.replace("{name}", label))
                                 .clicked();
                         } else {
-                            let title = if width > 350. {
-                                format!("{}  {}", s.connect, icon::ARROW_RIGHT)
+                            let action = match self.connect_mode {
+                                Intent::Remote => s.connect,
+                                Intent::Files => s.row_files,
+                                Intent::Terminal => s.row_terminal,
+                            };
+                            let title = if width > 480. {
+                                format!("{action}  {}", icon::ARROW_RIGHT)
                             } else {
-                                s.connect.to_owned()
+                                action.to_owned()
                             };
                             submit |= theme::connect_action(ui, p, &title, button, tall).clicked();
                         }
@@ -1216,7 +1209,7 @@ impl App {
                 stroke,
                 egui::Shape::rect_stroke(
                     rect.expand(1.),
-                    12,
+                    radius::PANEL,
                     egui::Stroke::new(
                         if focused { 3.0_f32 } else { 1.0_f32 },
                         border.gamma_multiply(if focused { 0.18 } else { 0.12 }),
@@ -1226,7 +1219,7 @@ impl App {
             );
             ui.painter().rect_stroke(
                 rect,
-                12,
+                radius::PANEL,
                 egui::Stroke::new(1.0_f32, border),
                 egui::StrokeKind::Inside,
             );
@@ -1452,7 +1445,7 @@ impl App {
                 if on_devices_page {
                     self.device_count(ui, p, &rows, total, server_only);
                 } else {
-                    ui.label(text(s.recent_title, font::SECRET, Weight::Semibold));
+                    ui.label(text(s.recent_title, font::HEADING, Weight::Semibold));
                     if total > 0 {
                         let _ = muted(ui, p, &history::count_text(total, shown, s));
                     }
@@ -1581,11 +1574,7 @@ impl App {
                 // 列表占满页面剩下的高度（至少放得下几行），自己滚动；卡片和标题行不动
                 let used = ui.cursor().top() - ui.min_rect().top();
                 let wide = ui.available_width() >= HISTORY_WIDE;
-                let reserve = if wide && on_devices_page {
-                    device_list::HEADER
-                } else {
-                    0.
-                };
+                let reserve = if wide { device_list::HEADER } else { 0. };
                 let height = super::home::whole_rows(
                     self.panel_height - used - 2.0 * size::LINE - reserve,
                     size::DEVICE_ROW,
@@ -1604,7 +1593,7 @@ impl App {
                     std::collections::HashMap::new()
                 };
                 Self::list_frame(ui, p, |ui| {
-                    if wide && on_devices_page {
+                    if wide {
                         device_list::header(ui, p, s);
                     }
                     // 滚动条只用右侧预留的 12 点空白。筛选结果变多时列仍与表头对齐。
@@ -1702,11 +1691,7 @@ impl App {
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
         if ui.available_height() > 0. {
             ui.horizontal(|ui| {
-                ui.label(text(
-                    self.s.devices_title,
-                    font::CODE_COMPACT,
-                    Weight::Semibold,
-                ));
+                ui.label(text(self.s.devices_title, font::SECRET, Weight::Semibold));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = format!("{}  {}", icon::PLUS, self.s.new_connection);
                     if primary_button(ui, p, &label, ControlSize::Large, true).clicked() {
@@ -1736,11 +1721,7 @@ impl App {
         let s = self.s;
         ui.horizontal(|ui| {
             ui.set_height(size::NAV_ITEM);
-            ui.label(text(
-                s.transfer_history,
-                font::CODE_COMPACT,
-                Weight::Semibold,
-            ));
+            ui.label(text(s.transfer_history, font::SECRET, Weight::Semibold));
             if self.files.has_transfers() && self.can_open_files() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if secondary_button(ui, p, s.open_files, ControlSize::Medium, true).clicked() {
@@ -3215,56 +3196,42 @@ impl App {
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
         self.update_notice(ui, p);
         self.permission_guide(ui, p);
-        let wide = ui.available_width() >= HOME_CARDS_WIDE;
-        let tint = ui.painter().add(egui::Shape::Noop);
-        let ribbon = ui.painter().add(egui::Shape::Noop);
         let width = ui.available_width();
-        if wide {
-            let gap = (width * 0.08).clamp(24., 92.);
-            let left = (width * 0.5365).round().min(width - 378. - gap);
-            ui.add_space(if width > 1000. { 44. } else { 14. });
-            let minimum = super::home::card_min_height(self.panel_height).min(200.);
+        ui.add_space(space::S8);
+        if width >= HOME_CARDS_WIDE {
+            // Only the two connection tasks share a row. Recent devices get
+            // the full work area so identical names can be resolved by code.
+            let gap = space::S24;
+            let host = 374.;
+            let split = width - host;
+            let tint = ui.painter().add(egui::Shape::Noop);
             let rect = ui
                 .horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.;
-                    for (w, host) in [(left, false), (width - left - gap, true)] {
-                        if host {
-                            ui.add_space(gap);
-                        }
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(w, 0.),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(w);
-                                ui.set_min_height(minimum);
-                                if host {
-                                    self.this_pc_card(ui, p);
-                                } else {
-                                    self.connect_card(ui, p);
-                                }
-                            },
-                        );
-                    }
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.vertical(|ui| {
+                        ui.set_width(split - gap);
+                        self.connect_card(ui, p);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(host);
+                        self.this_pc_card(ui, p);
+                    });
                 })
                 .response
                 .rect;
-            ui.painter()
-                .set(tint, home_art::workspace(rect, left + gap, p));
-            ui.painter().set(
-                ribbon,
-                home_art::waves(rect.with_min_x(rect.left() + left + gap), p),
-            );
+            ui.painter().set(tint, home_art::workspace(rect, split, p));
         } else {
             self.connect_card(ui, p);
-            ui.add_space(space::S12);
-            let host = egui::Frame::new().show(ui, |ui| self.this_pc_card(ui, p));
-            ui.painter()
-                .set(tint, home_art::workspace(host.response.rect, 0., p));
-            ui.painter()
-                .set(ribbon, home_art::waves(host.response.rect, p));
+            ui.add_space(space::S16);
+            let tint = ui.painter().add(egui::Shape::Noop);
+            let rect = egui::Frame::new()
+                .show(ui, |ui| self.this_pc_card(ui, p))
+                .response
+                .rect;
+            ui.painter().set(tint, home_art::workspace(rect, 0., p));
         }
         self.terminal_in_use(ui, p);
-        ui.add_space(if width > 1000. { 48. } else { 20. });
+        ui.add_space(space::S20);
         self.recent_section(ui, p, None);
     }
 
@@ -3302,11 +3269,7 @@ impl App {
     /// 宽窗口保留设置目录，窄窗口用顶部标签给表单留足宽度。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if ui.available_height() > 450. {
-            ui.label(text(
-                self.s.nav_settings,
-                font::CODE_COMPACT,
-                Weight::Semibold,
-            ));
+            ui.label(text(self.s.nav_settings, font::SECRET, Weight::Semibold));
             ui.add_space(space::S16);
         }
         if ui.available_width() >= 1120. {
@@ -4143,17 +4106,23 @@ impl eframe::App for App {
                     .inner_margin(pad(space::S24, 0.0)),
             )
             .show(ctx, |ui| self.footer(ui, &p));
-        if ctx.available_rect().width() < INLINE_NAV_WIDTH {
-            egui::TopBottomPanel::bottom("compact-navigation")
-                .resizable(false)
-                .frame(egui::Frame::new().fill(p.surface).inner_margin(pad(8., 4.)))
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(((ui.available_width() - 260.) / 2.).max(0.));
-                        self.app_navigation(ui, &p);
-                    });
-                });
-        }
+        // The same four destinations stay mounted when the window rotates or
+        // the display scale changes. Only the icon and label arrangement changes.
+        let compact = ctx.available_rect().width() < RAIL_BREAKPOINT;
+        let rail = if compact { 88. } else { RAIL_WIDTH };
+        let inset = if compact { space::S6 } else { space::S12 };
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .exact_width(rail)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(pad(inset, space::S20)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = space::S6;
+                self.app_navigation(ui, &p, compact);
+            });
         let body = ctx.available_rect();
         let gutter = ((body.width() - PAGE_MAX_WIDTH) * 0.5).max(f32::from(MAIN_MARGIN));
         egui::CentralPanel::default()
@@ -4428,7 +4397,7 @@ fn side_button(
         let caption = format!("{}  {}", label.0, label.1);
         ui.add_enabled(
             row.side_enabled,
-            egui::Button::new(text(caption, font::SMALL, Weight::Regular).color(color))
+            egui::Button::new(text(&caption, font::SMALL, Weight::Regular).color(color))
                 .min_size(egui::vec2(space::S48 + space::S12, size::CONTROL_SMALL))
                 .frame_when_inactive(false),
         )
@@ -4580,7 +4549,7 @@ fn history_row(
             }
         }
     }
-    if wide || menu.is_none() {
+    if rect.width() >= 480. || menu.is_none() {
         let compact = !wide || device_list::Columns::new(rect, s.lang).compact;
         let mut side = |label, opened: bool, action| {
             let enabled = row.side_enabled || opened;
@@ -4632,10 +4601,15 @@ fn history_row(
     text_cell
         .add(egui::Label::new(text(title, font::BODY, Weight::Semibold)).truncate())
         .on_hover_text(&row.title);
-    let caption = if wide { &row.identity } else { &row.second };
+    let caption = if wide {
+        row.identity.clone()
+    } else {
+        format!("{} · {}", row.identity, row.status)
+    };
     text_cell
         .add(
-            egui::Label::new(text(caption, font::SMALL, Weight::Regular).color(p.muted)).truncate(),
+            egui::Label::new(text(&caption, font::SMALL, Weight::Regular).color(p.muted))
+                .truncate(),
         )
         .on_hover_text(format!("{}\n{}", row.identity, row.status_detail));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.title));

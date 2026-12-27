@@ -275,6 +275,7 @@ fn navigate_and_identify_devices() {
 }
 
 struct Shell {
+    size: egui::Vec2,
     ctx: egui::Context,
     app: App,
     frame: eframe::Frame,
@@ -283,7 +284,7 @@ struct Shell {
 impl Shell {
     fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW.into())),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
             ..Default::default()
         };
@@ -335,10 +336,69 @@ fn launch_navigation(s: &'static Strings) {
         ipv6: false,
     };
     let mut shell = Shell {
+        size: MAIN_WINDOW.into(),
         ctx,
         app,
         frame: eframe::Frame::_new_kittest(),
     };
+    // The same destinations stay on the left in landscape, portrait and at
+    // fractional scaling breakpoints. Switching pages must preserve the draft.
+    shell.app.form.addr = "123456789".to_owned();
+    for [w, h] in [
+        [720., 600.],
+        [768., 1024.],
+        [960., 680.],
+        [1095., 640.],
+        [1096., 640.],
+        [1440., 900.],
+    ] {
+        shell.size = egui::vec2(w, h);
+        let labels = shell.labels();
+        for name in [s.nav_start, s.nav_devices, s.nav_transfers, s.nav_settings] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, pos)| text == name && pos.x < 150.),
+                "left navigation missing {name:?} at {w}x{h}: {labels:?}"
+            );
+        }
+        // Revealing the password must not push its copy and renew actions to
+        // a second line. Keep those targets stationary in both languages.
+        let control = |glyph: &str| {
+            labels
+                .iter()
+                .find(|(label, _)| label == glyph)
+                .unwrap_or_else(|| panic!("missing credential control {glyph} at {w}x{h}"))
+                .1
+        };
+        let eye = control(icon::EYE);
+        let renew = control(icon::ARROWS_CLOCKWISE);
+        assert!(
+            (eye.y - renew.y).abs() < 3.,
+            "credential actions wrapped at {w}x{h}: {eye:?}, {renew:?}"
+        );
+        assert!(labels.iter().any(|(label, point)| label == icon::COPY
+            && point.x > eye.x
+            && point.x < renew.x
+            && (point.y - eye.y).abs() < 3.));
+        if w >= 960. {
+            assert!(
+                eye.x > w * 0.6 && eye.y < 300.,
+                "credentials should sit beside the connection form at {w}x{h}"
+            );
+        }
+        shell.choose(s.nav_devices);
+        assert_eq!(shell.app.page, super::Page::Devices);
+        shell.choose(s.nav_transfers);
+        assert_eq!(shell.app.page, super::Page::Transfers);
+        shell.choose(s.nav_settings);
+        assert_eq!(shell.app.page, super::Page::Settings);
+        shell.choose(s.nav_start);
+        assert_eq!(shell.app.page, super::Page::Home);
+        assert_eq!(shell.app.form.addr.replace(' ', ""), "123456789");
+    }
+    shell.size = MAIN_WINDOW.into();
+    shell.app.form.addr.clear();
     assert!(!shell.app.low_latency_test);
     shell.choose(s.low_latency_test);
     assert!(shell.app.low_latency_test);
@@ -379,6 +439,17 @@ fn launch_navigation(s: &'static Strings) {
             )
             .unwrap();
     }
+    let home = shell.labels();
+    assert!(
+        home.iter().any(|(label, _)| label == s.col_last),
+        "full-width recent connections should show the last connection"
+    );
+    for code in ["987 654 321", "987 654 322"] {
+        assert!(
+            home.iter().any(|(label, _)| label.contains(code)),
+            "home must distinguish same-name computers: {code}"
+        );
+    }
     shell.choose(s.nav_transfers);
     shell.choose(s.xfer_pick);
     assert_eq!(shell.app.page, super::Page::Devices);
@@ -392,6 +463,16 @@ fn launch_navigation(s: &'static Strings) {
             "device code is clipped: {code}, {labels:?}"
         );
     }
+    shell.size = egui::vec2(720., 600.);
+    let compact = shell.labels();
+    for glyph in [icon::FOLDER, icon::TERMINAL_WINDOW] {
+        assert_eq!(
+            compact.iter().filter(|(label, _)| label == glyph).count(),
+            2,
+            "each compact device row should offer direct file and terminal access"
+        );
+    }
+    shell.size = MAIN_WINDOW.into();
     shell.choose(icon::GEAR_SIX);
     for group in [
         SettingsGroup::About,
