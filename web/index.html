@@ -6,7 +6,15 @@
     <title>PeerDesk 管理中心</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main class="startup">
+        <h1>PeerDesk 管理中心</h1>
+        <p role="status">正在加载管理页面…</p>
+        <p>长时间没有响应时，请检查网络连接和浏览器的 JavaScript 设置。也可以直接查看节点状态。</p>
+        <a href="">重新加载</a>
+        <a href="/api/status">查看节点状态（JSON）</a>
+      </main>
+    </div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>
