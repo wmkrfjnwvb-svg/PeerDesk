@@ -7,6 +7,10 @@ cd "$(dirname "$0")/.."
 case "${1:-desktop}" in
   desktop)
     cargo test --locked -p peerdesk --lib -- \
+      gui::app::appearance::tests:: \
+      gui::app::permission_tests:: \
+      gui::guide_art::tests:: \
+      gui::terminal::colors::tests::schemes_are_readable_and_follow_the_ui \
       gui::app::device_flow:: \
       gui::app::device_tests:: \
       gui::app::recent_cards:: \
