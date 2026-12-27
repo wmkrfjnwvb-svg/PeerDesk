@@ -82,14 +82,15 @@ impl DeviceMenu<'_> {
 
     fn shortcuts(&self, ui: &mut Ui, p: &Palette, s: &Strings, acts: &mut Vec<Act>) {
         let id = self.device.id;
+        // 与设备行和会话工具栏保持相同顺序。
         for (glyph, label, running, action) in [
+            (icon::FOLDER, s.row_files, self.open.files, Act::Files(id)),
             (
                 icon::TERMINAL_WINDOW,
                 s.row_terminal,
                 self.open.terminal,
                 Act::Terminal(id),
             ),
-            (icon::FOLDER, s.row_files, self.open.files, Act::Files(id)),
         ] {
             let mut button = item(p, glyph, label);
             if running {

@@ -135,12 +135,11 @@ impl super::App {
         total: usize,
         server_only: bool,
     ) {
-        let registered = self.device_code.is_some()
-            || self
-                .service
-                .as_ref()
-                .is_some_and(|st| st.running && st.code.is_some());
-        let label = if registered && server_only && rows.len() == total {
+        // 设备订阅独立于本机被控注册。收到完整结果前只显示设备数。
+        let known = rows
+            .iter()
+            .all(|row| matches!(row.dot, history::Dot::Online | history::Dot::Offline));
+        let label = if known && server_only && rows.len() == total {
             let online = rows
                 .iter()
                 .filter(|r| r.dot == history::Dot::Online)
@@ -159,7 +158,7 @@ impl super::App {
         );
         if galley.size().x <= ui.available_width() {
             let count = ui.label(galley);
-            if !registered {
+            if !known && server_only {
                 count.on_hover_text(self.s.devices_status_unknown);
             }
         }

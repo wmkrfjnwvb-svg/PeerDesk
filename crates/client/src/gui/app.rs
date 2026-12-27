@@ -2468,7 +2468,7 @@ impl App {
 
     fn access_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             let Ok(access) = &mut self.access else {
                 section_title(ui, s.access_title, |_| {});
                 ui.colored_label(p.problem.text, s.access_locked);
@@ -2683,7 +2683,7 @@ impl App {
         let s = self.s;
         let mut on = self.term_host.enabled();
         let mut changed = false;
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             section_title(ui, s.allow_terminal, |ui| {
                 changed = toggle(ui, p, &mut on, s.allow_terminal, true).changed();
             });
@@ -2705,7 +2705,7 @@ impl App {
         let mut on =
             super::power_host::switch(&self.data_dir).load(std::sync::atomic::Ordering::Relaxed);
         let mut changed = false;
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             section_title(ui, s.allow_power, |ui| {
                 changed = toggle(ui, p, &mut on, s.allow_power, true).changed();
             });
@@ -3272,7 +3272,7 @@ impl App {
             ui.label(text(self.s.nav_settings, font::SECRET, Weight::Semibold));
             ui.add_space(space::S16);
         }
-        if ui.available_width() >= 1120. {
+        if ui.available_width() >= 900. {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(184.);
@@ -3410,7 +3410,7 @@ impl App {
         self.refresh_permissions(ui.ctx());
         self.view_only_settings(ui, p);
         self.access_settings(ui, p);
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             section_title(ui, s.perm_check_title, |_| {});
             for (what, ok, glyph) in [
                 (s.perm_screen_what, self.perms.screen_capture, icon::MONITOR),
@@ -3454,14 +3454,9 @@ impl App {
     fn settings_network(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         self.relay_policy_card(ui, p);
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             // 现在用的是哪个服务器、连上没有（默认官方服务器，什么都不用填）
-            let registered = self.device_code.is_some()
-                || self
-                    .service
-                    .as_ref()
-                    .is_some_and(|st| st.running && st.code.is_some());
-            let (state, signal) = server_badge(self.server.server(s).is_ok(), registered, s);
+            let (state, signal) = self.connection_badge();
             let in_use = if self.server.is_custom() {
                 format!("{}  {}", s.server_custom, self.server.addr.trim())
             } else {
@@ -3531,7 +3526,7 @@ impl App {
                 };
             }
         });
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             section_title(ui, s.section_ports, |ui| {
                 if icon_button(ui, p, icon::ARROWS_CLOCKWISE, s.refresh, ControlSize::Small)
                     .clicked()
@@ -3615,7 +3610,7 @@ impl App {
     /// “打不通时”：每次询问、自动用中继、不用中继。新连接按它决定（见 `relay::plan`）。
     fn relay_policy_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             let mut chosen = self.relay_policy;
             let options = super::settings::RelayPolicy::ALL.map(|policy| (policy, policy.label(s)));
             if ui.available_width() >= 610.0 {
@@ -3696,7 +3691,7 @@ impl App {
             }
         });
         ui.add_space(space::S24);
-        panel(ui, p, |ui| {
+        theme::settings_section(ui, p, |ui| {
             match self.fingerprint.clone() {
                 Ok(fp) => {
                     section_title(ui, s.fingerprint, |ui| {
@@ -3853,18 +3848,23 @@ impl App {
         });
     }
 
+    /// 已缓存设备号不代表当前注册仍有效，页脚与网络设置共用状态。
+    fn connection_badge(&self) -> (&'static str, Signal) {
+        let registered = (self.device_code.is_some() && !self.register_failed)
+            || self
+                .service
+                .as_ref()
+                .is_some_and(|st| st.running && st.code.is_some());
+        server_badge(self.server.server(self.s).is_ok(), registered, self.s)
+    }
+
     /// 只显示真实会话的中继字节数，避免误读为账户总余额。
     fn footer(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.horizontal(|ui| {
             ui.set_height(40.);
             ui.spacing_mut().item_spacing.x = space::S8;
-            let registered = (self.device_code.is_some() && !self.register_failed)
-                || self
-                    .service
-                    .as_ref()
-                    .is_some_and(|st| st.running && st.code.is_some());
-            let (label, signal) = server_badge(self.server.server(s).is_ok(), registered, s);
+            let (label, signal) = self.connection_badge();
             let _ = dot(ui, p, signal);
             ui.label(text(label, font::SMALL, Weight::Regular).color(p.muted));
             let relay_bytes = self

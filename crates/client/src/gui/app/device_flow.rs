@@ -472,8 +472,66 @@ fn launch_navigation(s: &'static Strings) {
             "each compact device row should offer direct file and terminal access"
         );
     }
+    let count = history::count_text(2, 2, s);
+    assert!(
+        compact.iter().any(|(label, _)| label == &count),
+        "Devices with unknown presence must not appear offline: {compact:?}"
+    );
+    for (code, pin) in [("987654321", "a"), ("987654322", "b")] {
+        shell
+            .app
+            .book
+            .learn_fingerprint(code, &pin.repeat(64))
+            .unwrap();
+    }
+    shell.app.presence_demo = true;
+    let known = shell.labels();
+    let online = s
+        .devices_online_count
+        .replace("{on}", "2")
+        .replace("{total}", "2");
+    assert!(
+        known.iter().any(|(label, _)| label == &online),
+        "Missing online count: {known:?}"
+    );
     shell.size = MAIN_WINDOW.into();
     shell.choose(icon::GEAR_SIX);
+    shell.choose(SettingsGroup::Network.label(s));
+    shell.app.register_failed = true;
+    let labels = shell.labels();
+    assert!(
+        !labels.iter().any(|(label, _)| label == s.server_online),
+        "Network settings disagree with the footer: {labels:?}"
+    );
+    shell.app.register_failed = false;
+    shell.size = egui::vec2(1120., 720.);
+    let tabs = shell.labels();
+    let general = tabs
+        .iter()
+        .find(|(label, _)| label == SettingsGroup::General.label(s))
+        .unwrap()
+        .1;
+    let network = tabs
+        .iter()
+        .find(|(label, _)| label == SettingsGroup::Network.label(s))
+        .unwrap()
+        .1;
+    assert!(
+        (general.y - network.y).abs() > 25.,
+        "Default window should have a left settings list"
+    );
+    shell.size = egui::vec2(720., 600.);
+    shell.choose(SettingsGroup::ThisPc.label(s));
+    shell.choose(s.security);
+    let security = shell.labels();
+    assert!(
+        security
+            .iter()
+            .any(|(label, _)| label == s.security_confirm),
+        "Missing confirmation field: {security:?}"
+    );
+    shell.choose(s.temporary);
+    shell.size = MAIN_WINDOW.into();
     for group in [
         SettingsGroup::About,
         SettingsGroup::Network,
