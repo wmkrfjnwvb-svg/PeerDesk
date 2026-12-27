@@ -529,3 +529,97 @@ fn address_shortcut_selects_the_local_path_and_escape_restores_it() {
     assert_eq!(page.window.local.addr_text(), original);
     assert!(page.window.remote.addr_text().is_empty());
 }
+
+#[test]
+fn connected_session_does_not_reserve_an_empty_notice() {
+    use crate::gui::state::ViewPhase;
+    let mut page = Page::new("file-banner", &ZH, false);
+    let session = Session {
+        title: "PeerDesk — 123 456 789".into(),
+        link: None,
+        name: String::new(),
+        phase: ViewPhase::Connected {
+            peer: String::new(),
+            remote: "127.0.0.1:4433".parse().unwrap(),
+            route: peerdesk_net::rendezvous::Path::Direct,
+            detail: String::new(),
+        },
+    };
+    page.window.open_for(&session.title);
+    let baseline = hit(&page.render(), ZH.sc_select_all).unwrap().y;
+    for _ in 0..2 {
+        let frame = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, page.size)),
+            ..Default::default()
+        };
+        let output = page.ctx.run(frame, |ctx| {
+            page.window.ui(ctx, std::slice::from_ref(&session), None);
+        });
+        let position = hit(&output, ZH.sc_select_all).unwrap().y;
+        assert!(
+            (baseline - position).abs() <= 1.,
+            "toolbar moved {baseline} -> {position}"
+        );
+    }
+}
+
+#[test]
+fn narrow_file_window_retains_the_end_of_the_peer_address() {
+    let mut page = Page::new("file-peer", &EN, false);
+    page.window
+        .open_for("PeerDesk — [2001:db8:1234:5678:9012:3456:abcd:ff00]:48172");
+    page.size = egui::vec2(640., 420.);
+    let output = page.render();
+    assert!(output.shapes.iter().any(|item| {
+        let egui::Shape::Text(t) = &item.shape else {
+            return false;
+        };
+        let shown: String = t
+            .galley
+            .rows
+            .iter()
+            .flat_map(|row| row.glyphs.iter().map(|g| g.chr))
+            .collect();
+        shown.ends_with("48172") && t.visual_bounding_rect().right() <= item.clip_rect.right()
+    }));
+}
+
+#[test]
+fn long_parent_path_keeps_the_open_folder_identifiable() {
+    let mut page = Page::new("file-folder", &EN, false);
+    page.size = egui::vec2(640., 420.);
+    page.window.local.path = format!("/Projects/{}/Renders", "Design/".repeat(16));
+    let output = page.render();
+    assert!(hit(&output, "Renders").is_some());
+}
+
+#[test]
+fn shortened_address_returns_the_complete_directory_on_focus_and_copy() {
+    let mut page = Page::new("file-addr-long", &ZH, false);
+    page.size = egui::vec2(640., 420.);
+    let full = format!("C:\\{}Renders", "Archive\\Drafts\\".repeat(6));
+    page.window.local.path.clone_from(&full);
+    let view = page.render();
+    let short = view
+        .shapes
+        .iter()
+        .find_map(|item| {
+            let egui::Shape::Text(t) = &item.shape else {
+                return None;
+            };
+            let shown = t.galley.text();
+            (shown.starts_with("C:") && shown.ends_with("Renders") && shown.contains('…'))
+                .then_some(shown)
+        })
+        .expect("preserve the drive and folder without abrupt clipping");
+    page.click(short, PointerButton::Primary);
+    let _ = page.render();
+    let copied = page.frame(vec![Event::Copy]);
+    assert!(copied
+        .platform_output
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if *t ==full)));
+    page.key(Key::Escape);
+    assert_eq!(page.window.local.addr_text(), full);
+}

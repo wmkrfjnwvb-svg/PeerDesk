@@ -1809,6 +1809,7 @@ impl FilesWindow {
             .session
             .as_deref()
             .and_then(|t| sessions.iter().find(|s| s.title == t))
+            .filter(|s| !matches!(s.phase, super::state::ViewPhase::Connected { .. }))
         {
             let mut click = None;
             egui::TopBottomPanel::top("files-banner")
@@ -1900,19 +1901,36 @@ impl FilesWindow {
                             self.switch = self.session.clone().map(|device| (device, target));
                         }
                     }
-                    let label = self.session.as_deref().unwrap_or(s.fm_title_peer);
-                    let label = self
-                        .roster
-                        .iter()
-                        .find(|item| item.title == label && !item.name.is_empty())
-                        .map_or(label, |item| item.name.as_str());
-                    let title_w = (ui.available_width() - 368.).clamp(106., 360.);
+                    let session = self.session.as_deref();
+                    let label = session
+                        .and_then(|title| {
+                            self.roster
+                                .iter()
+                                .find(|item| item.title == title && !item.name.is_empty())
+                        })
+                        .map_or_else(
+                            || session.map_or(s.fm_title_peer, device_code),
+                            |item| item.name.as_str(),
+                        );
+                    let title_w = (ui.available_width() - 368.).clamp(118., 360.);
+                    let weight = super::theme::Weight::Semibold;
+                    let size = if title_w < 164. {
+                        font::BODY
+                    } else {
+                        font::SUBTITLE
+                    };
+                    let shown = super::theme::middle_ellipsis(
+                        ui,
+                        label,
+                        title_w,
+                        super::theme::font_id(size, weight),
+                    );
                     ui.scope(|ui| {
                         ui.set_max_width(title_w);
                         ui.add(
-                            egui::Label::new(RichText::new(label).size(16.).strong()).truncate(),
+                            egui::Label::new(super::theme::text(shown, size, weight)).truncate(),
                         )
-                        .on_hover_text(label);
+                        .on_hover_text(session.unwrap_or(label));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let side = self.focus;
@@ -2139,23 +2157,68 @@ impl FilesWindow {
                 {
                     self.remote_notice(ui, p, link);
                 }
+                // 长路径会在中间省略。把当前文件夹单独放在栏头，
+                // 深目录、网络共享和两个同名上级路径都可以直接核对。
+                if connected && !self.pane_ref(side).loading && ui.available_width() > 72. {
+                    let path = &self.pane_ref(side).path;
+                    let name = path
+                        .trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default();
+                    if !name.is_empty() && name != path {
+                        let weight = super::theme::Weight::Regular;
+                        let shown = super::theme::middle_ellipsis(
+                            ui,
+                            name,
+                            ui.available_width() - space::S4,
+                            super::theme::font_id(font::SMALL, weight),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                super::theme::text(shown, font::SMALL, weight).color(p.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(path);
+                    }
+                }
             });
         });
         // 地址框与工具在宽栏合并，窄栏为可编辑路径单独留出一行。
         let mut typed = self.pane_ref(side).addr_text().to_owned();
         let compact = ui.available_width() < 430.;
         let address = |ui: &mut egui::Ui, value: &mut String, width| {
-            ui.add_enabled(
+            let id = ui.make_persistent_id(("address", title));
+            let font = egui::FontId::proportional(font::SMALL);
+            let editing = ui.memory(|m| m.has_focus(id));
+            let mut shortened = false;
+            // 仅改变显示，路径本身仍完整交给 TextEdit。第一次点入被省略的
+            // 路径时选中全文，避免把省略号的字形位置当成实际的插入点。
+            let mut layout = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, available: f32| {
+                let shown =
+                    super::theme::middle_ellipsis(ui, buffer.as_str(), available, font.clone());
+                shortened = shown != buffer.as_str();
+                ui.painter().layout_no_wrap(shown, font.clone(), p.ink)
+            };
+            let field = egui::TextEdit::singleline(value)
+                .font(font.clone())
+                .background_color(if connected { p.bg } else { p.surface })
+                .margin(pad(space::S8, space::S8))
+                .id(id)
+                .desired_width(width);
+            let edit = ui.add_enabled(
                 connected,
-                egui::TextEdit::singleline(value)
-                    .font(egui::FontId::proportional(font::SMALL))
-                    .background_color(if connected { p.bg } else { p.surface })
-                    .margin(pad(space::S8, space::S8))
-                    .id_salt(("address", title))
-                    .desired_width(width),
-            )
+                if editing {
+                    field
+                } else {
+                    field.layouter(&mut layout)
+                },
+            );
+            let reveal = edit.gained_focus() && shortened;
+            (edit, reveal)
         };
-        let edit = ui
+        let (edit, reveal) = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S4;
                 // 预置位置
@@ -2216,7 +2279,7 @@ impl FilesWindow {
             })
             .inner
             .unwrap_or_else(|| address(ui, &mut typed, f32::INFINITY));
-        if std::mem::take(&mut self.pane_ui_state(side).focus_address) && connected {
+        if (std::mem::take(&mut self.pane_ui_state(side).focus_address) || reveal) && connected {
             edit.request_focus();
             let mut state = egui::TextEdit::load_state(ui.ctx(), edit.id).unwrap_or_default();
             state
