@@ -1341,13 +1341,6 @@ impl TerminalWindow {
                                 ui.label(RichText::new(t.cause).color(colors.text));
                                 ui.label(RichText::new(t.fix).color(colors.text));
                             });
-                            if !why.is_empty() {
-                                ui.add(
-                                    egui::Label::new(RichText::new(why).small().color(p.muted))
-                                        .truncate(),
-                                )
-                                .on_hover_text(why);
-                            }
                             ui.add_space(space::S8);
                             ui.horizontal(|ui| {
                                 retry =
@@ -1361,6 +1354,21 @@ impl TerminalWindow {
                                     true,
                                 )
                                 .clicked();
+                                // 原始诊断可能来自另一语言或旧版主机。保持可查看、可复制，
+                                // 不让它和本地化的处理建议并列出现。
+                                if !why.is_empty()
+                                    && secondary_button(
+                                        ui,
+                                        p,
+                                        s.copy_details,
+                                        ControlSize::Medium,
+                                        true,
+                                    )
+                                    .on_hover_text(why)
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(why.clone());
+                                }
                             });
                         }
                         Listing::Ready(list) => {
@@ -1652,7 +1660,7 @@ mod ui_tests {
             })
         }
 
-        fn click(&mut self, width: f32, glyph: &str) {
+        fn click(&mut self, width: f32, glyph: &str) -> egui::FullOutput {
             self.frame(width, vec![]);
             let output = self.frame(width, vec![]);
             let pos = output
@@ -1679,7 +1687,46 @@ mod ui_tests {
             self.frame(
                 width,
                 vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-            );
+            )
+        }
+    }
+
+    #[test]
+    fn unavailable_host_shows_a_recovery_path_and_keeps_raw_details_copyable() {
+        use peerdesk_term::proto::RefuseCode;
+        for (s, expected) in [(&EN, "desktop app"), (&crate::gui::i18n::ZH, "桌面端")] {
+            let mut bar = Strip::new();
+            bar.window.set_strings(s);
+            bar.window.preview(Preview::Picker, b"", false);
+            let details = peerdesk_net::term::NOT_INSTALLED;
+            bar.window.picker.as_mut().unwrap().listing = Listing::Failed(ListFailure {
+                code: Some(RefuseCode::Unavailable),
+                details: details.into(),
+            });
+            bar.frame(480., vec![]);
+            let out = bar.frame(480., vec![]);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 300.));
+            for label in [s.term_retry, s.term_pick_cancel, s.copy_details, expected] {
+                assert!(
+                    out.shapes.iter().any(|item| {
+                        matches!(&item.shape, egui::Shape::Text(t)
+                        if t.galley.text().contains(label)
+                        && screen.intersect(item.clip_rect).contains_rect(t.visual_bounding_rect()))
+                    }),
+                    "missing or clipped {label}"
+                );
+            }
+            assert!(!out.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Text(t) if t.galley.text().contains(details))
+            }));
+            let click = bar.click(480., s.copy_details);
+            assert!(click
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| { matches!(c, egui::OutputCommand::CopyText(text) if text == details) }));
+            bar.click(480., s.term_pick_cancel);
+            assert!(bar.window.picker.is_none());
         }
     }
 
