@@ -19,6 +19,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -26,6 +29,28 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+
+/** Measure selected labels before allocating the rail so a wrapped caption
+ * cannot push the terminal below the fold in a short landscape window. */
+@Composable
+internal fun toolCaptionWidth(height: Dp): Dp {
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+    val captions = listOf(stringResource(R.string.workspace_desktop),
+        stringResource(R.string.device_files), stringResource(R.string.device_terminal))
+    val sizes = remember(captions, density, style, measurer) {
+        captions.map { measurer.measure(it, style, softWrap = false).size }
+    }
+    return with(density) {
+        // 8dp outside, 8dp between tabs, divider, and two 48dp utility buttons.
+        val needed = sizes.fold(113.dp) { total, size ->
+            total + maxOf(52.dp, 42.dp + size.height.toDp())
+        }
+        val width = maxOf(76.dp, sizes.maxOf { it.width }.toDp() + 16.dp)
+        if (needed + 2.dp > height || width > 100.dp) 48.dp else width
+    }
+}
 
 @Composable
 internal fun ToolRail(

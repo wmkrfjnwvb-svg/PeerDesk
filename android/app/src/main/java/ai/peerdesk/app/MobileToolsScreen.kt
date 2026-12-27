@@ -121,9 +121,14 @@ internal fun MobileToolsScreen(
         val compact = maxHeight < 430.dp
         val scale = LocalDensity.current.fontScale
         val rail = onSwitch != null && maxHeight >= 96.dp && maxWidth >= 560.dp && (compact || maxWidth >= 600.dp)
-        val iconRail = maxHeight < 304.dp || maxWidth < 724.dp || maxWidth < 510.dp * scale
-        val expandedRail = !iconRail && maxWidth >= 1100.dp && scale <= 1.25f
-        val railWidth = when { iconRail -> 48.dp; expandedRail -> 164.dp; else -> 76.dp }
+        val expandedRail = rail && maxHeight >= 304.dp && maxWidth >= 1100.dp && scale <= 1.25f
+        val railWidth = when {
+            !rail -> 0.dp
+            expandedRail -> 164.dp
+            maxHeight < 304.dp || maxWidth < 724.dp -> 48.dp
+            else -> toolCaptionWidth(maxHeight)
+        }
+        val iconRail = railWidth == 48.dp
         val width = if (rail) maxWidth - railWidth - 1.dp else maxWidth
         val fileRail = compact && width >= 432.dp * LocalDensity.current.fontScale.coerceAtMost(1.2f)
         val short = maxHeight < if (!terminal && !fileRail) 292.dp else 220.dp

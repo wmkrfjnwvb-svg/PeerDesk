@@ -923,6 +923,33 @@ class MobileToolsUiTest {
         assertTrue(peer.actions.none { it.first == "input" })
     }
 
+    @Test @Config(qualifiers = "w812dp-h412dp-land-xhdpi")
+    fun largeTypeKeepsTheAlternateToolFullyVisibleWithoutScrolling() {
+        RuntimeEnvironment.setFontScale(1.5f)
+        try {
+            show(false)
+            val context = RuntimeEnvironment.getApplication()
+            val terminal = app.onNodeWithContentDescription(context.getString(
+                R.string.workspace_switch, context.getString(R.string.device_terminal)))
+            for (height in listOf(304, 310, 320, 336, 359, 360, 384, 394, 412)) {
+                viewport.value = DpSize(812.dp, height.dp)
+                receive()
+                if (height == 412) app.saveUiShot("files-rail-large-type")
+                val node = terminal.fetchSemanticsNode()
+                val visible = node.boundsInRoot.height / app.density.density
+                assertTrue("Terminal visible for only ${visible}dp in a ${height}dp window", visible >= 48f)
+                assertEquals("Part of the tab is clipped at ${height}dp",
+                    node.size.height.toFloat(), node.boundsInRoot.height, 1f)
+            }
+            terminal.performClick()
+            text(R.string.workspace_warn).assertIsDisplayed()
+            text(R.string.mt_cancel).performClick()
+            assertNull(switched)
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
     @Test fun oversizedInputExplainsTheLimitWithoutSendingOrDroppingTheDraft() {
         show(true)
         val editor = app.onNode(hasSetTextAction())
