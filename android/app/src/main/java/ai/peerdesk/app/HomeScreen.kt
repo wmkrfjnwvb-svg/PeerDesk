@@ -2,6 +2,10 @@ package ai.peerdesk.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.font.FontWeight
@@ -44,7 +48,10 @@ internal val ColorScheme.workspaceSurface: Color
 internal fun workspaceFieldColors(): TextFieldColors {
     val fill = MaterialTheme.colorScheme.surfaceContainerLow
     return OutlinedTextFieldDefaults.colors(
-        unfocusedContainerColor = fill, focusedContainerColor = fill, errorContainerColor = fill,
+        unfocusedContainerColor = fill, focusedContainerColor = MaterialTheme.colorScheme.surface,
+        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+        focusedBorderColor = MaterialTheme.colorScheme.primary, errorContainerColor = fill,
+        unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
 
@@ -134,15 +141,17 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
                 ) {
                     WorkspaceBrand(compact = !expanded, short = short)
                     Page.entries.forEach { destination ->
-                        Destination(destination, page, Modifier.fillMaxWidth(), expanded, short, select)
+                        Destination(destination, page, Modifier.fillMaxWidth(), expanded, short, select, rail = true)
                     }
                 }
                 VerticalDivider(color = colors.outlineVariant)
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                if (!rail && !short && !typing) {
-                    WorkspaceBrand(compact = false, short = false)
-                    HorizontalDivider(color = colors.outlineVariant)
+                if (!rail && !short && !typing && page == Page.Connect) {
+                    WorkspaceBrand(compact = false, short = false, custom = ui.server.isNotBlank()) {
+                        settings = SettingsTab.Network
+                        page = Page.Settings
+                    }
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().background(colors.workspaceCanvas),
                     contentAlignment = Alignment.TopCenter) {
@@ -159,7 +168,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
                             page = Page.Connect
                         }
                         Page.Settings -> SettingsPage(ui, vm, account, settings, { settings = it })
-                        Page.Devices -> Devices(account, ui, wide, choose = { code ->
+                        Page.Devices -> Devices(account, ui, wide, short = maxHeight < 480.dp, choose = { code ->
                             vm.chooseBookDevice(code)
                             page = Page.Connect
                         }, launch = { code, action ->
@@ -170,7 +179,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
                 }
                 if (!rail && !(typing && short)) {
                     HorizontalDivider(color = colors.outlineVariant)
-                    Column(Modifier.fillMaxWidth().selectableGroup().padding(4.dp)) {
+                    Column(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 4.dp, vertical = 1.dp)) {
                         Page.entries.chunked(if (twoRows) 2 else 4).forEach { destinations ->
                             Row(Modifier.fillMaxWidth()) {
                                 destinations.forEach { destination ->
@@ -190,46 +199,74 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
 @Composable
 private fun TransferHistory(transfers: List<CompletedTransfer>, openFiles: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    LazyColumn(Modifier.widthIn(max = 1060.dp).fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp)) {
-        item {
-            FlowRow(Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(8.dp),
-                itemVerticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.workspace_transfers), Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                Button(openFiles, Modifier.heightIn(min = 48.dp), shape = ControlShape, colors = actionColors(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
-                    Icon(painterResource(R.drawable.ic_folder_outline), null, Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.workspace_new_transfer))
+    var filter by rememberSaveable { mutableIntStateOf(0) }
+    val visible = transfers.filter { filter == 0 || it.upload == (filter == 1) }
+    BoxWithConstraints(Modifier.widthIn(max = 960.dp).fillMaxSize()) {
+        val compact = maxHeight < 390.dp || LocalDensity.current.fontScale > 1.35f
+        val inset = if (compact) 0.dp else ((maxHeight - 390.dp) * .32f).coerceIn(0.dp, 145.dp)
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(
+            start = PhoneGutter, top = 14.dp, end = PhoneGutter, bottom = 28.dp)) {
+            item {
+                FlowRow(Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+                    PhoneTitle(R.string.workspace_transfers)
+                    if (transfers.isNotEmpty()) TextButton(openFiles, Modifier.heightIn(min = 48.dp)) {
+                        Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.pocket_move_files))
+                    }
                 }
             }
-            Text(stringResource(R.string.workspace_history), Modifier.padding(bottom = 16.dp),
-                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-            if (transfers.isNotEmpty()) HorizontalDivider(color = colors.outlineVariant)
-        }
-        items(transfers) { task ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 76.dp).padding(vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(if (task.upload) R.drawable.ic_tool_upload else R.drawable.ic_tool_download),
-                    null, tint = colors.primary)
-                Column(Modifier.weight(1f).padding(horizontal = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(task.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                    val direction = if (task.upload) R.string.workspace_uploaded_to else R.string.workspace_saved_from
-                    Text(stringResource(direction, formatCode(task.code)), style = MaterialTheme.typography.bodyMedium,
-                        color = colors.onSurfaceVariant)
+            if (transfers.isEmpty()) {
+                item {
+                    Spacer(Modifier.height(inset))
+                    EmptyWorkspace(R.string.pocket_empty_transfers, R.string.pocket_empty_files,
+                        compact, art = { TransferArt() }) {
+                        PhoneAction(R.string.workspace_new_transfer, R.drawable.ic_folder_outline, onClick = openFiles)
+                    }
                 }
-                Icon(Icons.Default.Check, null, tint = colors.connected)
+            } else {
+                item {
+                    SectionTabs(listOf(R.string.pocket_transfer_all, R.string.pocket_uploads, R.string.pocket_downloads),
+                        filter) { filter = it }
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (visible.isEmpty()) item {
+                    Text(stringResource(R.string.pocket_no_direction), Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                        textAlign = TextAlign.Center, color = colors.onSurfaceVariant)
+                }
+                items(visible) { task ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 80.dp).padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        val ink = if (task.upload) colors.primary else colors.connected
+                        Box(Modifier.size(40.dp).background(ink.copy(alpha = .08f), RoundedCornerShape(11.dp)),
+                            contentAlignment = Alignment.Center) {
+                            Icon(painterResource(if (task.upload) R.drawable.ic_tool_upload else R.drawable.ic_tool_download),
+                                null, Modifier.size(21.dp), tint = ink)
+                        }
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(task.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                            val dir = if (task.upload) R.string.workspace_uploaded_to else R.string.workspace_saved_from
+                            Text(stringResource(dir, formatCode(task.code)), style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant)
+                        }
+                        Icon(Icons.Default.Check, null, Modifier.size(18.dp), tint = colors.connected)
+                    }
+                    HorizontalDivider(Modifier.padding(start = 52.dp), color = colors.outlineVariant)
+                }
             }
-            HorizontalDivider(color = colors.outlineVariant)
+            item {
+                Text(stringResource(R.string.workspace_history), Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                    color = colors.onSurfaceVariant, textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }
 
 @Composable
-private fun WorkspaceBrand(compact: Boolean, short: Boolean) {
+private fun WorkspaceBrand(compact: Boolean, short: Boolean, custom: Boolean = false, network: (() -> Unit)? = null) {
     val title = stringResource(R.string.app_name)
     val mark = painterResource(R.drawable.peerdesk_mark)
     if (compact) {
@@ -240,10 +277,24 @@ private fun WorkspaceBrand(compact: Boolean, short: Boolean) {
                 fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     } else {
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 14.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = PhoneGutter, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            androidx.compose.foundation.Image(mark, null, Modifier.size(26.dp))
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            androidx.compose.foundation.Image(mark, null, Modifier.size(25.dp))
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                letterSpacing = (-.4).sp, maxLines = 1)
+            Spacer(Modifier.weight(1f))
+            if (network != null) {
+                val label = stringResource(if (custom) R.string.pocket_self_hosted else R.string.connect_server_official)
+                val ink = MaterialTheme.colorScheme.onSurfaceVariant
+                Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp).clip(ControlShape)
+                    .clickable(role = Role.Button, onClick = network).padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    val iconOnly = LocalDensity.current.fontScale > 1.2f
+                    Icon(painterResource(R.drawable.ic_server), if (iconOnly) label else null, Modifier.size(17.dp), tint = ink)
+                    if (!iconOnly) Text(label, style = MaterialTheme.typography.labelMedium, color = ink)
+                }
+            }
         }
     }
 }
@@ -251,7 +302,7 @@ private fun WorkspaceBrand(compact: Boolean, short: Boolean) {
 @Composable
 private fun Destination(
     destination: Page, page: Page, modifier: Modifier, expanded: Boolean, short: Boolean, select: (Page) -> Unit,
-    horizontal: Boolean = false, iconsOnly: Boolean = false,
+    horizontal: Boolean = false, iconsOnly: Boolean = false, rail: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val active = destination == page
@@ -260,14 +311,15 @@ private fun Destination(
     val image = when (destination) {
         Page.Connect -> R.drawable.ic_desktop
         Page.Devices -> R.drawable.ic_devices_outline
-        Page.Transfers -> R.drawable.ic_tool_download
+        Page.Transfers -> R.drawable.ic_transfer_pair
         Page.Settings -> R.drawable.ic_settings_outline
     }
     val target = modifier.heightIn(min = if (expanded || horizontal || short) 48.dp else 60.dp)
-        .background(feedbackColor(if (active) colors.primaryContainer else Color.Transparent), ControlShape)
+        .background(feedbackColor(if (active && rail) colors.primaryContainer else Color.Transparent), ControlShape)
+        .clip(ControlShape)
         .selectable(active, role = Role.Tab) { select(destination) }
     @Composable fun symbol() {
-        Icon(painterResource(image), if (destination == Page.Settings || iconsOnly) label else null, Modifier.size(21.dp), tint = ink)
+        Icon(painterResource(image), if (destination == Page.Settings || iconsOnly) label else null, Modifier.size(22.dp), tint = ink)
     }
     @Composable fun caption() {
         Text(label, if (destination == Page.Settings) Modifier.clearAndSetSemantics {} else Modifier, color = ink,
@@ -286,16 +338,16 @@ private fun Destination(
         Column(target, horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
             symbol()
-            if (!iconsOnly) caption()
+            if (!iconsOnly) { Spacer(Modifier.height(2.dp)); caption() }
         }
     }
 }
 
-private data class Edit(val device: BookDevice? = null, val delete: Boolean = false)
+private data class Edit(val device: BookDevice? = null, val delete: Boolean = false, val suggestion: RecentDevice? = null)
 
 @Composable
 private fun Devices(
-    model: AccountModel, ui: UiState, wide: Boolean, choose: (String) -> Unit, launch: (String, DeviceAction) -> Unit,
+    model: AccountModel, ui: UiState, wide: Boolean, short: Boolean, choose: (String) -> Unit, launch: (String, DeviceAction) -> Unit,
 ) {
     val owner = model.owner
     var cloud by remember(owner) { mutableStateOf(false) }
@@ -304,6 +356,9 @@ private fun Devices(
     var edit by remember(owner, cloud) { mutableStateOf<Edit?>(null) }
     val devices = if (cloud) model.remote.orEmpty() else model.local
     val ready = !cloud || (!model.busy && model.remote != null && model.issue == null)
+    // The address book stores only a code, so never suggest a peer on a different server.
+    val suggested = if (cloud || !ready || devices.size >= 200 || query.isNotBlank() || favorites) emptyList()
+        else ui.recent.filter { it.server == ui.server.trim() && devices.none { saved -> saved.code == it.code } }
     val filtered = remember(devices, query, favorites) { devices.visibleDevices(query, favorites) }
     fun change(d: BookDevice, remove: Boolean) {
         if (cloud) model.sync(d, remove) else model.editLocal(d, remove)
@@ -312,29 +367,31 @@ private fun Devices(
     LaunchedEffect(cloud) { if (cloud && model.remote == null) model.sync() }
     edit?.takeUnless { it.delete }?.let { request ->
         BackHandler { edit = null }
-        DeviceEditor(request.device, devices, cloud, { edit = null }) { change(it, false) }
+        DeviceEditor(request.device, devices, cloud, request.suggestion, { edit = null }) { change(it, false) }
         return
     }
+    val colors = MaterialTheme.colorScheme
+    val empty = devices.isEmpty() && ready && query.isBlank() && !favorites
+    val scale = LocalDensity.current.fontScale
+    val compact = scale > 1.25f || short
+    val emptyAction = empty && suggested.isEmpty() && !compact
     LazyColumn(
-        modifier = Modifier.safeDrawingPadding().imePadding().widthIn(max = 1060.dp).fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.safeDrawingPadding().imePadding().widthIn(max = 960.dp).fillMaxSize(),
+        contentPadding = PaddingValues(start = PhoneGutter, top = 14.dp, end = PhoneGutter, bottom = 24.dp),
     ) {
         item {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.workspace_my_devices), Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                PhoneTitle(R.string.workspace_my_devices, Modifier.heightIn(min = 40.dp).padding(top = 3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (cloud) IconButton({ model.sync() }, enabled = !model.busy, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Default.Refresh, stringResource(R.string.account_refresh))
                     }
-                    Button({ edit = Edit() }, modifier = Modifier.heightIn(min = 48.dp),
-                        enabled = ready && devices.size < 200, shape = ControlShape, colors = actionColors(),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+                    if (!emptyAction) TextButton({ edit = Edit() }, modifier = Modifier.heightIn(min = 48.dp),
+                        enabled = ready && devices.size < 200, shape = ControlShape) {
                         Icon(Icons.Default.Add, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text(stringResource(R.string.book_add))
+                        Text(stringResource(R.string.book_add), fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -344,13 +401,11 @@ private fun Devices(
                 cloud = it == 1
             }
         }
-        item {
+        if (!empty) item {
             @Composable fun search(modifier: Modifier) {
                 OutlinedTextField(query, { query = it.take(128) }, modifier, singleLine = true,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline),
+                    shape = RoundedCornerShape(12.dp), colors = workspaceFieldColors(),
+                    textStyle = MaterialTheme.typography.bodyMedium,
                     leadingIcon = { Icon(Icons.Default.Search, null) },
                     trailingIcon = if (query.isNotEmpty()) {{
                         IconButton({ query = "" }, modifier = Modifier.size(48.dp)) { Icon(Icons.Default.Close, stringResource(R.string.device_clear_search)) }
@@ -383,24 +438,24 @@ private fun Devices(
                 if (wide) search(Modifier.width(280.dp))
             }
             if (!wide) search(Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
         }
         if (cloud && model.busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         if (cloud || model.issue == R.string.account_expired) model.issue?.let { issue ->
             item { Text(stringResource(issue), color = MaterialTheme.colorScheme.error) }
         }
-        if (filtered.isEmpty() && ready) item {
-            val (title, note) = when {
-                query.isNotBlank() -> R.string.device_empty_search to R.string.device_search_note
-                favorites -> R.string.device_no_favorites to R.string.device_star_note
-                else -> R.string.device_empty_title to R.string.device_empty_note
+        if (empty && suggested.isEmpty()) item {
+            if (!compact) Spacer(Modifier.height(54.dp))
+            EmptyWorkspace(R.string.device_empty_title, R.string.device_empty_note, compact,
+                art = { EmptyBookArt() }) {
+                if (emptyAction) PhoneAction(R.string.book_add, R.drawable.ic_devices_outline) { edit = Edit() }
             }
-            Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 36.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    DeviceBadge(PeerOs.Unknown)
-                    Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
-                    Text(stringResource(note), style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        } else if (filtered.isEmpty() && ready && !empty) item {
+            val (title, note) = if (query.isNotBlank()) R.string.device_empty_search to R.string.device_search_note
+                else R.string.device_no_favorites to R.string.device_star_note
+            EmptyWorkspace(title, note, true, art = {}) {
+                TextButton({ query = ""; favorites = false }, Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.pocket_clear_filter))
                 }
             }
         }
@@ -411,7 +466,7 @@ private fun Devices(
             val identity = if (devices.count { it.name == device.name } > 1)
                 device.name + " · " + formatCode(device.code) else device.name
             DeviceEntry(device.name, formatCode(device.code), caption, os, select = { choose(device.code) },
-                open = { launch(device.code, it) }) {
+                open = { launch(device.code, it) }, hardwareName = known?.name ?: device.name) {
                 IconButton({ change(device.copy(favorite = !device.favorite), false) }, enabled = ready, modifier = Modifier.size(48.dp)) {
                     if (device.favorite) Icon(Icons.Default.Star, stringResource(R.string.book_unfavorite, identity),
                         tint = MaterialTheme.colorScheme.primary)
@@ -436,6 +491,35 @@ private fun Devices(
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
+        if (suggested.isNotEmpty()) {
+            item {
+                if (empty) Text(stringResource(R.string.device_empty_note), Modifier.padding(top = 4.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                PhoneSection(R.string.pocket_recent_add, Modifier.padding(top = 24.dp, bottom = 6.dp))
+            }
+            items(suggested, key = { "add-" + it.code }) { peer ->
+                val number = formatCode(peer.code)
+                val label = peer.name.ifBlank { number }
+                Row(Modifier.fillMaxWidth().clip(ControlShape).testTag("add-recent-" + peer.code)
+                    .clickable(role = Role.Button, onClickLabel = stringResource(R.string.pocket_select_recent, label)) {
+                        edit = Edit(suggestion = peer)
+                    }.heightIn(min = 76.dp).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    DesktopThumbnail(peer.os, label)
+                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                        Text(label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val detail = listOf(number.takeIf { peer.name.isNotBlank() }, peer.os.caption.takeIf { it.isNotEmpty() })
+                            .filterNotNull().joinToString("  ·  ")
+                        if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
+                    Box(Modifier.size(36.dp).background(colors.primaryContainer, RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Add, null, Modifier.size(20.dp), tint = colors.onPrimaryContainer)
+                    }
+                }
+                HorizontalDivider(Modifier.padding(start = 66.dp), color = colors.outlineVariant)
+            }
+        }
     }
     edit?.device?.let { device ->
         WorkspaceDialog(
@@ -450,16 +534,16 @@ private fun Devices(
 
 @Composable
 private fun DeviceEditor(
-    old: BookDevice?, list: List<BookDevice>, cloud: Boolean, dismiss: () -> Unit, save: (BookDevice) -> Unit,
+    old: BookDevice?, list: List<BookDevice>, cloud: Boolean, suggestion: RecentDevice?, dismiss: () -> Unit, save: (BookDevice) -> Unit,
 ) {
-    var code by remember { mutableStateOf(old?.code.orEmpty()) }
-    var name by remember { mutableStateOf(old?.name.orEmpty()) }
+    var code by remember { mutableStateOf(old?.code ?: suggestion?.code.orEmpty()) }
+    var name by remember { mutableStateOf(old?.name ?: suggestion?.name.orEmpty()) }
     val duplicate = old == null && list.any { it.code == code }
     val displayName = name.trim()
     val length = displayName.codePointCount(0, displayName.length)
     val valid = runCatching { BookDevice(code, displayName, old?.favorite ?: false) }.getOrNull()
     Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 640.dp).fillMaxSize()
-        .verticalScroll(rememberScrollState()).padding(16.dp),
+        .verticalScroll(rememberScrollState()).padding(horizontal = PhoneGutter, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(if (old == null) R.string.book_add else R.string.book_edit),
@@ -467,25 +551,25 @@ private fun DeviceEditor(
                 fontWeight = FontWeight.SemiBold)
             TextButton(dismiss, Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.mt_cancel)) }
         }
-        Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Surface(shape = ControlShape, color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 OutlinedTextField(code, {
                     val digits = it.filterNot { c -> c.isWhitespace() || c == '-' }
                     if (digits.length <= 9 && digits.all { c -> c in '0'..'9' }) code = digits
                 }, Modifier.fillMaxWidth(), readOnly = old != null, isError = duplicate, singleLine = true,
                     visualTransformation = CodeTransformation,
-                    shape = ControlShape, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number,
+                    colors = workspaceFieldColors(), shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number,
                         imeAction = androidx.compose.ui.text.input.ImeAction.Next),
                     label = { Text(stringResource(R.string.connect_code)) })
                 if (duplicate) Text(stringResource(R.string.book_duplicate), color = MaterialTheme.colorScheme.error)
                 OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), singleLine = true,
-                    shape = ControlShape, isError = length > 40,
+                    colors = workspaceFieldColors(), shape = RoundedCornerShape(12.dp), isError = length > 40,
                     supportingText = { Text(stringResource(R.string.workspace_name_length, length)) },
                     label = { Text(stringResource(R.string.book_name)) })
                 Text(stringResource(if (cloud) R.string.book_cloud_note else R.string.book_note),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button({ valid?.let(save) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    shape = ControlShape, enabled = !duplicate && valid != null, colors = actionColors()) {
+                    shape = RoundedCornerShape(12.dp), enabled = !duplicate && valid != null, colors = actionColors()) {
                     Text(stringResource(R.string.book_save))
                 }
             }

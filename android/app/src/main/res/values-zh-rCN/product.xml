@@ -5,8 +5,8 @@
     <string name="device_save_failed">手机无法保存密码，请检查系统锁屏设置。</string>
     <string name="device_all">全部</string>
     <string name="device_starred">收藏</string>
-    <string name="device_empty_title">添加常用设备</string>
-    <string name="device_empty_note">保存名称和设备码，下次就能从这里连接。</string>
+    <string name="device_empty_title">还没有常用设备</string>
+    <string name="device_empty_note">保存设备码和名称，下次可直接从这里连接。</string>
     <string name="device_no_favorites">暂无收藏</string>
     <string name="device_empty_search">未找到设备</string>
     <string name="device_search_note">请换个名称或设备码试试。</string>
@@ -27,12 +27,11 @@
     <string name="mobile_auto">跟随系统</string>
     <string name="mobile_light">浅色</string>
     <string name="mobile_dark">深色</string>
-    <string name="mobile_credentials">已记住的密码</string>
+    <string name="mobile_credentials">已保存的密码</string>
     <plurals name="mobile_credential_count">
-        <item quantity="one">本机已为 %1$d 台设备保存密码，密码不会同步到账号。</item>
-        <item quantity="other">本机已为 %1$d 台设备保存密码，密码不会同步到账号。</item>
+        <item quantity="other">%1$d 台 · 密码仅保存在本机</item>
     </plurals>
-    <string name="mobile_clear_credentials">清除已记住的密码</string>
+    <string name="mobile_clear_credentials">清除已保存的密码</string>
     <string name="mobile_clear_confirm">下次连接每台设备时都需重新输入密码。</string>
     <string name="mobile_clear">清除</string>
     <string name="mobile_gestures">手势与输入</string>
@@ -49,5 +48,5 @@
     <string name="mobile_release_note">手动检查公开发布的安装包，安装前由系统请求确认。</string>
     <string name="mobile_server_title">连接服务器</string>
     <string name="mobile_official_reset">恢复官方服务器</string>
-    <string name="mobile_server_save_note">服务器地址会自动保存。账号服务始终使用 peerdesk.cn。</string>
+    <string name="mobile_server_save_note">地址自动保存，账号服务仍使用 peerdesk.cn。</string>
 </resources>

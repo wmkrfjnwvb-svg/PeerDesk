@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
@@ -95,7 +96,7 @@ private fun Signal(ui: UiState, active: Boolean, open: () -> Unit) {
 }
 
 @Composable
-private fun EdgeHandle(ui: UiState, edge: Dock, drag: Modifier, open: () -> Unit) {
+private fun EdgeHandle(ui: UiState, edge: Dock, modifier: Modifier, open: () -> Unit) {
     val side = edge == Dock.Left || edge == Dock.Right
     val at = when (edge) {
         Dock.Top -> Alignment.TopCenter
@@ -105,7 +106,7 @@ private fun EdgeHandle(ui: UiState, edge: Dock, drag: Modifier, open: () -> Unit
     }
     val label = stringResource(R.string.toolbar_show)
     // A shallow visual tab, but a full touch target. Dragging consumes the click.
-    Box(drag.size(if (side) 48.dp else 100.dp, if (side) 100.dp else 48.dp)
+    Box(modifier.size(if (side) 48.dp else 100.dp, if (side) 100.dp else 48.dp)
         .semantics { contentDescription = label }
         .clickable(role = Role.Button, interactionSource = null, indication = null, onClick = open),
         contentAlignment = at) {
@@ -139,10 +140,11 @@ private val LocalActionScroll = compositionLocalOf<ScrollState?> { null }
 
 @Composable
 internal fun AssistantAction(
-    icon: Int, label: Int, caption: Int = label, active: Boolean = false,
-    danger: Boolean = false, enabled: Boolean = true, checked: Boolean? = null, action: () -> Unit,
+    icon: Int, label: Int, modifier: Modifier = Modifier, caption: Int = label,
+    active: Boolean = false, danger: Boolean = false, enabled: Boolean = true, checked: Boolean? = null,
+    actionLabel: String? = null, action: () -> Unit,
 ) {
-    val description = stringResource(label)
+    val description = actionLabel ?: stringResource(label)
     val colors = MaterialTheme.colorScheme
     val color = when {
         !enabled -> colors.onSurface.copy(alpha = .38f)
@@ -163,7 +165,7 @@ internal fun AssistantAction(
     val interaction = if (checked != null) Modifier.toggleable(checked, enabled, Role.Checkbox) { activate() }
         else Modifier.clickable(enabled, role = Role.Button, onClick = ::activate)
     Column(
-        Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+        modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .onGloballyPositioned { coords ->
                 val visible = coords.boundsInWindow()
                 clipped = when {
@@ -354,11 +356,11 @@ internal fun SessionToolbar(
                                     { more = false; it() }
                                 }) { open ->
                                     AssistantAction(R.drawable.ic_desktop_zoom, R.string.workspace_zoom_desktop,
-                                        R.string.cloud_zoom, action = open)
+                                        caption = R.string.cloud_zoom, action = open)
                                 }
                                 if (fit != null && onZoom == null) {
                                     AssistantAction(R.drawable.ic_fit_desktop, R.string.workspace_fit_desktop,
-                                        R.string.cloud_fit) { more = false; fit() }
+                                        caption = R.string.cloud_fit) { more = false; fit() }
                                 }
                             }
                             if (!more && !readonly) {
@@ -368,7 +370,7 @@ internal fun SessionToolbar(
                                             if (ui.mouseExpanded) R.string.cloud_mouse else R.string.cloud_touch,
                                             active = true) { info = false; onMouse() }
                                     }
-                                    AssistantAction(R.drawable.ic_keys, R.string.toolbar_keyboard, R.string.cloud_keys,
+                                    AssistantAction(R.drawable.ic_keys, R.string.toolbar_keyboard, caption = R.string.cloud_keys,
                                         active = imeVisible, checked = imeVisible) { info = false; onKeyboard() }
                                     RotateTool(assistant = true)
                                     if (onTool != null) {
@@ -379,12 +381,12 @@ internal fun SessionToolbar(
                                     }
                                 }
                                 AssistantAction(R.drawable.ic_session_options, R.string.workspace_more,
-                                    R.string.cloud_session) { info = false; more = true }
+                                    caption = R.string.cloud_session) { info = false; more = true }
                             }
                             if (readonly) RotateTool(assistant = true)
                             if (more || readonly || !portrait || onTool == null) {
                                 AssistantAction(R.drawable.ic_power_session, R.string.toolbar_disconnect,
-                                    R.string.cloud_end, danger = true) { info = false; onDisconnect() }
+                                    caption = R.string.cloud_end, danger = true) { info = false; onDisconnect() }
                             }
                         }
                     }
@@ -402,16 +404,17 @@ internal fun SessionToolbar(
         }
         if (info && !inline) {
             val cardWidth = minOf(330.dp, width)
-            val panelWidth = with(density) { cardWidth.roundToPx() }
-            val center = gapX + (freeW * anchor.x).roundToInt() + with(density) {
-                (if (compact) 24.dp else 72.dp).roundToPx()
-            }
-            val x = (center - panelWidth / 2).coerceIn(gapX, maxOf(gapX, constraints.maxWidth - gapX - panelWidth))
+            // Keep the leading edge attached to the strip, even in landscape. Measure
+            // the sheet before placing it above a low handle so no frame spills off screen.
+            val x = gapX + (freeW * anchor.x).roundToInt()
+            val center = x + with(density) { (if (compact) 24.dp else 72.dp).roundToPx() }
             val y = gapY + (freeH * anchor.y).roundToInt()
-            var panelHeight by remember { mutableIntStateOf(0) }
-            val panelOffset = if (above) y - panelHeight else y + measured.height
-            Box(Modifier.offset { IntOffset(x, panelOffset) }.width(cardWidth)
-                .heightIn(max = available).onSizeChanged { panelHeight = it.height }) {
+            Box(Modifier.layout { child, limit ->
+                val sheet = child.measure(limit)
+                layout(sheet.width, sheet.height) {
+                    sheet.place(x, if (above) y - sheet.height else y + measured.height)
+                }
+            }.width(cardWidth).heightIn(max = available)) {
                 Surface(Modifier.padding(top = if (above) 0.dp else 8.dp, bottom = if (above) 8.dp else 0.dp),
                     color = colors.surface, shape = RoundedCornerShape(12.dp), shadowElevation = 5.dp) {
                     ConnectionDetails(ui, onRoute, { info = false }, ::fold, drag)
@@ -434,7 +437,7 @@ internal fun SessionToolbar(
 
 @Composable
 private fun ConnectionDetails(
-    ui: UiState, switch: ((Route) -> Unit)?, back: () -> Unit, fold: () -> Unit, drag: Modifier,
+    ui: UiState, switch: ((Route) -> Unit)?, back: () -> Unit, fold: () -> Unit, modifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val ctx = LocalContext.current
@@ -454,7 +457,7 @@ private fun ConnectionDetails(
     val metrics = if (q == null) "" else stringResource(R.string.cloud_metrics, q.rttMs, formatLoss(q.lossPermille))
     val perf = if (q == null) "" else stringResource(R.string.workspace_performance, q.width, q.height, q.decodeMs, q.queueMs)
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-        Row(drag.fillMaxWidth().heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier.fillMaxWidth().heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(back, Modifier.size(48.dp)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.workspace_back), Modifier.size(19.dp))
             }

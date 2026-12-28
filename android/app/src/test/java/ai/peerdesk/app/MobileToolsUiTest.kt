@@ -442,6 +442,29 @@ class MobileToolsUiTest {
         assertEquals(listOf("$command pwd\r"), peer.actions.filter { it.first == "input" }.map { it.second })
     }
 
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h800dp-port-xhdpi")
+    fun terminalSearchCyclesVisibleOutputWithoutSendingOrChangingTheDraft() {
+        peer.history = true
+        show(true, dark = false)
+        app.onNode(hasSetTextAction()).performTextInput("draft")
+        button(R.string.cloud_find).performClick()
+        val find = app.onNode(hasSetTextAction() and isFocused())
+        find.performTextInput("STUDIO")
+        app.onNodeWithText("1 / 4").assertIsDisplayed()
+        button(R.string.pocket_prev_match).assertHeightIsAtLeast(48.dp).performClick()
+        app.onNodeWithText("4 / 4").assertIsDisplayed()
+        button(R.string.pocket_next_match).performClick()
+        app.onNodeWithText("1 / 4").assertIsDisplayed()
+        app.onNodeWithText("Ctrl+C").assertDoesNotExist()
+        app.saveUiShot("mobile-terminal-find")
+        find.performTextReplacement("missing")
+        app.onNodeWithText("0 / 0").assertIsDisplayed()
+        button(R.string.pocket_next_match).assertDoesNotExist()
+        button(R.string.pocket_end_find).performClick()
+        app.onNode(hasSetTextAction()).assertTextContains("draft")
+        assertTrue(peer.actions.none { it.first == "input" })
+    }
+
     @Test fun darkListingExposesFullNamesAndDownload() {
         show(false, dark = true)
         app.onNodeWithText("Documents").performClick()

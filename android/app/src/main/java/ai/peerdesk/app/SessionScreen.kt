@@ -470,7 +470,7 @@ internal fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
     val watching = ui.localViewOnly
     val context = LocalContext.current
     val label = if (watching) R.string.view_only_resume else R.string.view_only
-    AssistantAction(R.drawable.ic_eye, label, if (watching) R.string.cloud_resume else R.string.cloud_watch,
+    AssistantAction(R.drawable.ic_eye, label, caption = if (watching) R.string.cloud_resume else R.string.cloud_watch,
         active = watching, checked = watching) {
         if (!change(!watching)) Toast.makeText(context, R.string.view_only_failed, Toast.LENGTH_SHORT).show()
     }

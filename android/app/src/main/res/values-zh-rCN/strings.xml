@@ -9,7 +9,7 @@
     <string name="connect_password_note">可使用临时密码或安全密码。</string>
     <string name="connect_button">连接</string>
     <string name="connect_bad_code">设备码是 9 位数字。</string>
-    <string name="connect_background_note">离开应用后会断开连接，回来需要重新连接。</string>
+    <string name="connect_background_note">离开应用会断开远程连接</string>
     <string name="connect_ended_background">应用切到了后台，连接已断开。请重新连接。</string>
     <string name="connect_no_surface">显示面不可用。请关闭应用后重新打开。</string>
 
@@ -55,7 +55,7 @@
 
     <!-- 连接页：服务器默认官方的，自己的服务器收在“高级”里；失败提示的按钮和详情 -->
     <string name="connect_server">服务器地址</string>
-    <string name="connect_server_note">留空就用官方服务器。只有自建了 PeerDesk 服务器才需要填。</string>
+    <string name="connect_server_note">使用自建服务器时填写地址，留空使用官方服务器。</string>
     <string name="connect_server_official">官方服务器</string>
     <string name="connect_server_custom">自建服务器 · %1$s</string>
     <string name="action_retry">重试</string>

@@ -3,6 +3,8 @@ package ai.peerdesk.app
 import android.content.Intent
 import androidx.core.net.toUri
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -50,7 +52,8 @@ internal fun AccountPanel(
     val signedOut = name == null && prefix == null
     val discoverable = signedOut && methods == null
     @Composable fun discoverButton(modifier: Modifier = Modifier) {
-        OutlinedButton(discover, enabled = !busy, shape = ControlShape, modifier = modifier.then(action)) {
+        FilledTonalButton(discover, enabled = !busy, shape = ControlShape, modifier = modifier.then(action),
+            contentPadding = PaddingValues(horizontal = 17.dp, vertical = 8.dp)) {
             Text(stringResource(if (issue == null) R.string.account_login else R.string.action_retry))
         }
     }
@@ -62,18 +65,20 @@ internal fun AccountPanel(
         val compact = maxWidth < 288.dp * LocalDensity.current.fontScale
         Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(Icons.Default.Person, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
+                Box(Modifier.size(40.dp).background(colors.primaryContainer, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Person, null, Modifier.size(22.dp), tint = colors.onPrimaryContainer)
+                }
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.account), Modifier.semantics { heading() },
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     if (name != null) Text(name, style = MaterialTheme.typography.bodyMedium)
                     if (signedOut && !compact) Text(stringResource(R.string.account_note),
-                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
                 if (discoverable && !compact) discoverButton()
             }
             if (signedOut && compact) Text(stringResource(R.string.account_note),
-                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (prefix == null) errorMessage()
             if (discoverable && compact) discoverButton(Modifier.fillMaxWidth())

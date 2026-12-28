@@ -103,7 +103,7 @@ internal fun ToolRail(
                 CompactToolMenu(onlyOther, canSwitch, select, end)
             } else {
                 HorizontalDivider(color = colors.outlineVariant)
-                RotateTool(expanded)
+                RotateTool(expanded = expanded)
                 ToolUtility(R.drawable.ic_power_session, R.string.workspace_end, expanded, end, danger = true)
             }
         }
@@ -142,7 +142,7 @@ private fun CompactToolMenu(
 }
 
 @Composable
-internal fun RotateTool(expanded: Boolean = false, assistant: Boolean = false) {
+internal fun RotateTool(modifier: Modifier = Modifier, expanded: Boolean = false, assistant: Boolean = false) {
     val activity = LocalActivity.current
     val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     val enabled = activity != null && !activity.isInMultiWindowMode
@@ -152,8 +152,8 @@ internal fun RotateTool(expanded: Boolean = false, assistant: Boolean = false) {
     }
     if (assistant) {
         AssistantAction(R.drawable.ic_rotate_device, R.string.workspace_rotate,
-            if (portrait) R.string.cloud_landscape else R.string.cloud_portrait, enabled = enabled,
-            action = ::rotate)
+            caption = if (portrait) R.string.cloud_landscape else R.string.cloud_portrait, enabled = enabled,
+            modifier = modifier, action = ::rotate)
     } else {
         ToolUtility(R.drawable.ic_rotate_device, R.string.workspace_rotate, expanded, ::rotate, enabled = enabled)
     }

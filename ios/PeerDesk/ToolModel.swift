@@ -1,5 +1,36 @@
 import Foundation
 
+/// Search only the latest output frame. The local editor and its hidden draft
+/// are deliberately not part of the searchable text.
+struct TerminalMatches {
+    let text: String
+    let ranges: [Range<String.Index>]
+    let index: Int
+
+    init(text: String, query: String, index: Int) {
+        self.text = text
+        var hits = [Range<String.Index>]()
+        if !query.isEmpty {
+            var cursor = text.startIndex
+            while cursor < text.endIndex,
+                  let hit = text.range(of: query, options: .caseInsensitive, range: cursor..<text.endIndex),
+                  !hit.isEmpty {
+                hits.append(hit)
+                cursor = hit.upperBound
+            }
+        }
+        ranges = hits
+        self.index = hits.isEmpty ? 0 : min(max(0, index), hits.count - 1)
+    }
+
+    var active: Range<String.Index>? { ranges.isEmpty ? nil : ranges[index] }
+
+    func step(back: Bool) -> Int {
+        guard !ranges.isEmpty else { return 0 }
+        return (index + (back ? ranges.count - 1 : 1)) % ranges.count
+    }
+}
+
 /// Private drafts are submitted only by Return or its on-screen equivalent.
 /// Editing shortcuts must never carry a draft into a different remote prompt.
 struct TerminalInput {

@@ -13,7 +13,10 @@ import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -47,9 +50,9 @@ private fun permissions(context: Context) = Permissions(
 
 /** 每次返回应用只刷新状态。只有用户点过确认按钮才允许启动系统授权界面。 */
 @Composable
-internal fun HostCard(server: String) {
+internal fun HostCard(server: String, inSettings: Boolean = false) {
     if (LocalActivityResultRegistryOwner.current == null) {
-        HostPanel(HostStatus(), {}, {}, {})
+        HostPanel(HostStatus(), {}, {}, {}, inSettings = inSettings)
         return
     }
     val context = LocalContext.current
@@ -135,6 +138,7 @@ internal fun HostCard(server: String) {
         pending = request != null,
         failure = failure,
         onNotifications = ::openNotifications,
+        inSettings = inSettings,
     )
     if (confirm && !state.active) {
         val step = consentStep(input, inputReady, grants.requestNotify, grants.notify)
@@ -221,9 +225,11 @@ internal fun HostPanel(
     pending: Boolean = false,
     failure: Int? = null,
     onNotifications: () -> Unit = {},
+    inSettings: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val shape = ControlShape
+    val backdrop = if (inSettings) colors.surface else colors.surfaceContainerLow
     val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
     val message = when (state.phase) {
         HostPhase.Idle -> failure ?: state.notice ?: R.string.share_intro
@@ -231,9 +237,34 @@ internal fun HostPanel(
         HostPhase.Waiting -> R.string.share_waiting
         HostPhase.Connected -> if (state.controls) R.string.share_controlled else R.string.share_connected
     }
+    if (!state.active && state.phase == HostPhase.Idle && failure == null && state.notice == null) {
+        Surface(modifier = Modifier.fillMaxWidth(), shape = PanelCorner, color = backdrop) {
+            BoxWithConstraints(Modifier.fillMaxWidth().clickable(enabled = !pending, role = Role.Button,
+                onClickLabel = stringResource(R.string.share_start), onClick = start).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                val small = maxWidth < 272.dp * LocalDensity.current.fontScale
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(painterResource(R.drawable.ic_devices_outline), null, Modifier.size(22.dp), tint = colors.primary)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(stringResource(R.string.share_title), style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(if (small) R.string.share_start else R.string.pocket_share_notice),
+                            color = if (small) colors.primary else colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!small) Text(stringResource(R.string.share_start), color = colors.primary,
+                            style = MaterialTheme.typography.labelLarge)
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(19.dp), tint = colors.primary)
+                    }
+                }
+            }
+        }
+        return
+    }
     Surface(
-        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp),
-        color = colors.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(), shape = PanelCorner,
+        color = backdrop,
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

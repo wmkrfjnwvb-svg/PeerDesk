@@ -3,7 +3,7 @@
     <string name="tab_devices">Devices</string>
     <string name="tab_settings">Settings</string>
     <string name="account">Account</string>
-    <string name="account_note">Sign in at peerdesk.cn in your browser. Remote access still requires permission.</string>
+    <string name="account_note">Sync your devices. Remote access requires permission.</string>
     <string name="account_sms">Sign in with SMS</string>
     <string name="account_wechat">Sign in with WeChat QR</string>
     <string name="account_both">Choose SMS or WeChat on the website</string>

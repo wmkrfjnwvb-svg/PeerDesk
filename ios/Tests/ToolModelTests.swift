@@ -3,6 +3,22 @@ import XCTest
 @testable import PeerDesk
 
 final class ToolModelTests: XCTestCase {
+    func testTerminalMatchesWrapAndRespectUnicodeBoundaries() throws {
+        let text = "桌面文件\n   📁 File 你好\nfile"
+        let first = TerminalMatches(text: text, query: "FILE", index: 0)
+        XCTAssertEqual(first.ranges.map { String(text[$0]) }, ["File", "file"])
+        XCTAssertEqual(first.step(back: true), 1)
+        let last = TerminalMatches(text: text, query: "file", index: 33)
+        XCTAssertEqual(last.step(back: false), 0)
+        let found = try XCTUnwrap(last.active)
+        XCTAssertEqual(String(text[found]), "file")
+        let annotated = AttributedString(text)
+        XCTAssertNotNil(Range(found, in: annotated))
+        XCTAssertNil(TerminalMatches(text: "", query: "x", index: 2).active)
+        XCTAssertTrue(TerminalMatches(text: text, query: "", index: 0).ranges.isEmpty)
+        XCTAssertEqual(TerminalMatches(text: "aaaa", query: "aa", index: 0).ranges.count, 2)
+    }
+
     func testCreateFolderUsesOneNewComponentOnly() throws {
         let entries = [RemoteEntry(name: "existing", dir: true, size: 0)]
         for name in ["", ".", "..", "a/b", "a\\b", " ", "existing", "a\u{0}", "a\nb"] {

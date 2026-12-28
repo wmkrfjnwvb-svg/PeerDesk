@@ -172,7 +172,7 @@ internal fun MobileToolsScreen(
                 if (terminal) {
                     TerminalPanel(model, compact, inlineClose, typeSize, prompt)
                 } else {
-                    FilePanel(model, compact, inlineClose, peerLabel = peerName.ifBlank { formatCode(code) }, allowBack = !menu,
+                    FilePanel(model, compact, inlineClose, narrow = width < 340.dp, peerLabel = peerName.ifBlank { formatCode(code) }, allowBack = !menu,
                         paired = width >= 690.dp * scale.coerceIn(1f, 1.35f) && !short && scale <= 1.4f,
                         sideRail = fileRail)
                 }
@@ -286,10 +286,27 @@ private fun ToolHeader(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.workspace_back))
                 }
                 VerticalDivider(Modifier.height(20.dp), color = colors.outlineVariant)
+                val other = if (terminal) DeviceAction.Files else DeviceAction.Terminal
+                if (!compact && width >= 316.dp * scale.coerceAtLeast(1f)) {
+                    // Label all four actions on phones, sharing the remote toolbar's visual language.
+                    for (action in listOf(DeviceAction.Control, other)) {
+                        AssistantAction(action.icon, action.title,
+                            caption = if (action == DeviceAction.Control) R.string.workspace_desktop else action.title,
+                            enabled = model.transfer == null && model.toSave == null,
+                            modifier = Modifier.weight(1f),
+                            actionLabel = stringResource(R.string.workspace_switch, stringResource(action.title))) {
+                            onSwitch(action)
+                        }
+                    }
+                    RotateTool(assistant = true, modifier = Modifier.weight(1f))
+                    VerticalDivider(Modifier.height(20.dp), color = colors.outlineVariant)
+                    AssistantAction(R.drawable.ic_power_session, R.string.workspace_end, caption = R.string.cloud_end,
+                        danger = true, modifier = Modifier.weight(1f), action = end)
+                    return@Row
+                }
                 // Keep Back and End fixed even at the smallest split-window widths.
                 Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically) {
-                    val other = if (terminal) DeviceAction.Files else DeviceAction.Terminal
                     for (action in listOf(DeviceAction.Control, other)) {
                         val caption = stringResource(action.title)
                         val description = stringResource(R.string.workspace_switch, caption)
@@ -348,7 +365,7 @@ private fun ToolHeader(
 @Composable
 private fun ColumnScope.FilePanel(
     model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?,
-    allowBack: Boolean, paired: Boolean, sideRail: Boolean, peerLabel: String,
+    allowBack: Boolean, paired: Boolean, sideRail: Boolean, narrow: Boolean, peerLabel: String,
 ) {
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::upload)
@@ -470,7 +487,7 @@ private fun ColumnScope.FilePanel(
             HorizontalDivider(color = colors.outlineVariant)
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                val large = LocalDensity.current.fontScale > 1.3f
+                val large = LocalDensity.current.fontScale > 1.3f || narrow
                 if (large) OutlinedButton({ creating = true }, enabled = idle, shape = ControlShape,
                     modifier = Modifier.size(48.dp), contentPadding = PaddingValues(0.dp)) {
                     Icon(painterResource(R.drawable.ic_new_folder), stringResource(R.string.cloud_folder))
@@ -622,7 +639,7 @@ private fun ColumnScope.FilePanel(
     @Composable fun Side(isLocal: Boolean, modifier: Modifier) {
         val active = isLocal == local
         val title = stringResource(if (isLocal) R.string.workspace_local else R.string.workspace_remote)
-        val tint = if (active) colors.onSurface else colors.onSurfaceVariant
+        val tint = if (active) colors.primary else colors.onSurfaceVariant
         val plate = if (active) colors.surface else Color.Transparent
         Column(modifier.clip(ControlShape)
             .selectable(selected = active, onClick = { focus.clearFocus(); local = isLocal }, role = Role.Tab)
@@ -634,7 +651,7 @@ private fun ColumnScope.FilePanel(
                 null, Modifier.size(20.dp), tint = tint)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                 Text(title, color = tint, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    style = MaterialTheme.typography.labelLarge, maxLines = if (sideRail) 2 else 1,
+                    style = MaterialTheme.typography.labelLarge, maxLines = if (sideRail || LocalDensity.current.fontScale > 1.35f) 2 else 1,
                     overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                 if (!isLocal && !sideRail && !compact && peerLabel.isNotBlank() && LocalDensity.current.fontScale < 1.4f) {
                     Text(" · $peerLabel", color = tint, style = MaterialTheme.typography.labelMedium,
@@ -693,7 +710,7 @@ private fun FileEmpty(message: Int, compact: Boolean, retry: (() -> Unit)? = nul
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = if (compact) 12.dp else 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (!compact) Icon(painterResource(R.drawable.ic_folder_outline), null, Modifier.size(44.dp), tint = colors.onSurfaceVariant)
+        if (!compact) FileGlyph(true, R.drawable.ic_folder_outline, colors.primary, false)
         Text(stringResource(message), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
         if (retry != null) FilledTonalButton(onClick = retry, shape = ControlShape) {
             Text(stringResource(R.string.mt_refresh))
@@ -720,17 +737,21 @@ private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean
         folder -> colors.primary
         icon == R.drawable.ic_image_file || icon == R.drawable.ic_video_file -> Color(0xFF8658D9)
         ext == "pdf" -> colors.error
+        ext in listOf("xls", "xlsx", "csv", "ods") -> colors.connected
+        ext in listOf("doc", "docx", "odt") -> colors.primary
+        icon == R.drawable.ic_archive_file -> colors.tertiary
         else -> colors.onSurfaceVariant
     }
     Row(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button,
         onClickLabel = if (folder) null else download, onClick = choose)
-        .heightIn(min = if (compact) 48.dp else 60.dp)
+        .heightIn(min = if (compact) 48.dp else 64.dp)
         .padding(start = if (compact) 12.dp else 16.dp, end = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (!large) Icon(painterResource(icon), null, Modifier.size(21.dp), tint = tint)
+        if (!large) FileGlyph(folder, icon, tint, compact)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                style = MaterialTheme.typography.bodyMedium, letterSpacing = 0.sp)
+                style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                fontSize = if (compact) 14.sp else 15.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.sp)
             if (sub.isNotBlank()) Text(sub, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, letterSpacing = 0.sp)
         }
@@ -757,5 +778,5 @@ private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean
             }
         }
     }
-    HorizontalDivider(Modifier.padding(start = if (large) 12.dp else 48.dp, end = 16.dp), color = colors.outlineVariant)
+    HorizontalDivider(Modifier.padding(start = if (large) 12.dp else if (compact) 49.dp else 59.dp, end = 16.dp), color = colors.outlineVariant)
 }

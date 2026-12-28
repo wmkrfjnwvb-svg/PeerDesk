@@ -1,6 +1,8 @@
 package ai.peerdesk.app
 
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -55,7 +57,7 @@ internal val DeviceAction.icon: Int get() = when (this) {
 @Composable
 internal fun DeviceEntry(
     name: String, code: String, detail: String, os: PeerOs, select: () -> Unit,
-    open: (DeviceAction) -> Unit, trailing: @Composable RowScope.() -> Unit,
+    open: (DeviceAction) -> Unit, hardwareName: String = name, trailing: @Composable RowScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val identity = if (name == code) code else "$name · $code"
@@ -63,10 +65,13 @@ internal fun DeviceEntry(
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val stacked = maxWidth < 460.dp * scale
         val showLabels = maxWidth >= (if (stacked) 246.dp else 660.dp) * scale
-        val withIcons = !showLabels || !stacked || maxWidth >= 326.dp * scale
-        val badge = maxWidth >= 210.dp * scale
+        val withIcons = !showLabels || !stacked || maxWidth >= 300.dp * scale
+        val badge = maxWidth >= 236.dp * scale
         @Composable fun RowScope.actions() {
             for (action in connectionModes) {
+                if (stacked && action != DeviceAction.Control) {
+                    VerticalDivider(Modifier.height(15.dp), color = colors.outlineVariant)
+                }
                 val primary = action == DeviceAction.Control
                 val description = stringResource(action.title) + " · " + identity
                 val width = if (stacked) Modifier.weight(1f) else Modifier.widthIn(min = 48.dp)
@@ -75,39 +80,40 @@ internal fun DeviceEntry(
                     modifier = width.heightIn(min = 48.dp).semantics { contentDescription = description },
                     contentPadding = PaddingValues(horizontal = if (stacked) 4.dp else 10.dp, vertical = 8.dp),
                     colors = ButtonDefaults.textButtonColors(
-                        contentColor = if (primary) colors.onPrimaryContainer else colors.primary,
-                        containerColor = if (primary) colors.primaryContainer else Color.Transparent,
+                        contentColor = if (primary) colors.primary else colors.onSurface,
+                        containerColor = Color.Transparent,
                     ),
                 ) {
-                    if (withIcons) Icon(painterResource(action.icon), null, Modifier.size(20.dp))
+                    if (withIcons) Icon(painterResource(action.icon), null, Modifier.size(17.dp))
                     if (showLabels) {
                         Text(stringResource(if (primary) R.string.connect_button else action.title),
                             Modifier.padding(start = if (withIcons) 6.dp else 0.dp).clearAndSetSemantics {},
-                            style = MaterialTheme.typography.labelLarge)
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp))
                     }
                 }
             }
         }
-        Column(Modifier.fillMaxWidth().padding(vertical = if (stacked) 6.dp else 0.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = if (stacked) 60.dp else 74.dp),
+        Column(Modifier.fillMaxWidth().padding(top = if (stacked) 7.dp else 0.dp, bottom = if (stacked) 10.dp else 0.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = if (stacked) 57.dp else 76.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).heightIn(min = 48.dp)
                     .clickable(onClickLabel = stringResource(R.string.recent_select), onClick = select)
                     .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    if (badge) DeviceBadge(os)
+                    if (badge) DesktopThumbnail(os, hardwareName)
                     Column(Modifier.weight(1f).padding(start = if (badge) 12.dp else 0.dp, end = 8.dp)) {
                         Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp), fontWeight = FontWeight.SemiBold)
                         Text(detail, maxLines = if (stacked) 3 else 2, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp), color = colors.onSurfaceVariant)
                     }
                 }
                 if (!stacked) actions()
                 trailing()
             }
-            if (stacked) Row(Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)) { actions() }
+            if (stacked) Row(Modifier.fillMaxWidth().padding(top = 4.dp)
+                .clip(RoundedCornerShape(11.dp)).background(colors.surfaceContainerLow),
+                verticalAlignment = Alignment.CenterVertically) { actions() }
         }
     }
 }
@@ -176,6 +182,8 @@ internal fun DeviceAuthorization(
         }
         val scale = LocalDensity.current.fontScale
         val short = maxHeight < 325.dp
+        val peer = ui.recent.firstOrNull { it.matches(ui.server, ui.code) }
+            ?.takeIf { overlay && maxHeight >= 368.dp && scale <= 1.3f && it.name.isNotBlank() }
         val inline = short && maxWidth >= 420.dp * scale
         val choiceInHeader = inline && maxWidth >= 500.dp * scale && scale <= 1.15f && !ui.saveFailed
         val shallow = choiceInHeader && maxHeight < 144.dp && maxWidth >= 540.dp * scale
@@ -192,7 +200,7 @@ internal fun DeviceAuthorization(
         Surface(
             modifier = Modifier.widthIn(max = if (inline) 600.dp else 462.dp)
                 .padding(margin).semantics { paneTitle = name },
-            shape = RoundedCornerShape(12.dp), color = colors.surface, border = thinBorder(),
+            shape = if (short) ControlShape else PanelCorner, color = colors.surface, border = thinBorder(),
         ) {
             Column(
                 Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
@@ -201,15 +209,21 @@ internal fun DeviceAuthorization(
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (scale <= 1.3f) Icon(painterResource(action.icon), null, Modifier.size(24.dp), tint = colors.primary)
+                    if (peer != null && this@BoxWithConstraints.maxWidth >= 360.dp) DesktopThumbnail(peer.os, peer.name)
+                    else if (scale <= 1.3f) Icon(painterResource(action.icon), null, Modifier.size(24.dp), tint = colors.primary)
                     Column(Modifier.weight(1f)) {
+                        if (peer != null) Text(peer.name, Modifier.semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (!overlay && !short) Text(name, Modifier.semantics { heading() },
                             style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                        Text(formatCode(ui.code), style = MaterialTheme.typography.titleMedium,
-                            fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                        Text(formatCode(ui.code),
+                            style = if (peer == null) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (peer == null) FontWeight.SemiBold else FontWeight.Normal)
                         if (!short || ui.server.isNotBlank()) {
                             Text(ui.server.ifBlank { stringResource(R.string.connect_server_official) },
-                                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
                     }
                     if (shallow) hint(Modifier.weight(1f))
@@ -222,7 +236,7 @@ internal fun DeviceAuthorization(
                     Button(onClick = { if (valid) submit() }, enabled = valid,
                         modifier = modifier.heightIn(min = 50.dp),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        shape = ControlShape, colors = actionColors()) {
+                        shape = RoundedCornerShape(11.dp), colors = actionColors()) {
                         Text(if (overlay) name else stringResource(R.string.connect_button), fontWeight = FontWeight.SemiBold)
                     }
                 }
@@ -235,7 +249,7 @@ internal fun DeviceAuthorization(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done,
                             autoCorrectEnabled = false),
                         keyboardActions = KeyboardActions(onDone = { if (valid) submit() }),
-                        colors = workspaceFieldColors(), shape = ControlShape, singleLine = true,
+                        colors = workspaceFieldColors(), shape = RoundedCornerShape(12.dp), singleLine = true,
                         visualTransformation = if (revealed) VisualTransformation.None else PasswordVisualTransformation(),
                         label = { Text(stringResource(R.string.connect_password), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         trailingIcon = {

@@ -9,6 +9,8 @@ struct TerminalScreen: View {
     @Binding var canRecall: Bool
     let showIdentity: Bool
     @State private var query = ""
+    @State private var hitIndex = 0
+    @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var searchFocus: Bool
     let done: () -> Void
     @State private var showMessage = false
@@ -36,9 +38,10 @@ struct TerminalScreen: View {
             let cell = CGSize(width: ("M" as NSString).size(withAttributes: [.font: font]).width,
                               height: font.lineHeight)
             let layout = TerminalLayout(size: geometry.size, notice: !tool.message.isEmpty)
+            let matches = TerminalMatches(text: tool.screen?.text ?? "", query: finding ? query : "", index: hitIndex)
             VStack(spacing: 0) {
                 if finding {
-                    searchBar
+                    searchBar(matches, width: geometry.size.width)
                 } else if showIdentity && !editing {
                     HStack(spacing: 9) {
                         Circle().fill(tool.ended ? Color.peerMuted : Color.peerSuccess).frame(width: 7, height: 7)
@@ -49,7 +52,7 @@ struct TerminalScreen: View {
                         Spacer(minLength: 0)
                     }.padding(.horizontal, 16).frame(height: 44).background(Color.peerNav)
                 }
-                display(font: font, cell: cell, inset: layout.inset)
+                display(font: font, cell: cell, inset: layout.inset, matches: matches)
                 if tool.ended {
                     HStack(spacing: 4) {
                         ToolNotice(message: status, expanded: $showMessage)
@@ -79,6 +82,7 @@ struct TerminalScreen: View {
         .onChange(of: draft.isEmpty && !composing && !hidden && !finding, initial: true) { _, allowed in
             canRecall = allowed
         }
+        .onChange(of: query) { _, _ in hitIndex = 0 }
         .onChange(of: finding) { _, active in
             if active { setKeyboard(false) } else { query = "" }
             searchFocus = active
@@ -98,34 +102,66 @@ struct TerminalScreen: View {
         .onDisappear { draft = ""; proposedPaste = nil; hasDraft = false }
     }
 
-    private var output: Text {
-        let plain = tool.screen?.text ?? ""
-        guard finding && !query.isEmpty else { return Text(verbatim: plain) }
-        var result = AttributedString(plain)
-        var start = result.startIndex
-        while start < result.endIndex, let match = result[start...].range(of: query, options: [.caseInsensitive]) {
-            guard !match.isEmpty else { break }
-            result[match].backgroundColor = Color.yellow
-            result[match].foregroundColor = Color.black
-            start = match.upperBound
+    private func output(_ matches: TerminalMatches) -> Text {
+        guard !matches.ranges.isEmpty else { return Text(verbatim: matches.text) }
+        var result = AttributedString(matches.text)
+        for (index, hit) in matches.ranges.enumerated() {
+            guard let range = Range(hit, in: result) else { continue }
+            result[range].backgroundColor = index == matches.index
+                ? Color(red: 1, green: 0.82, blue: 0.47)
+                : Color(red: 0.67, green: 0.78, blue: 0.98)
+            result[range].foregroundColor = Color.black
         }
         return Text(result)
     }
 
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(Color.peerMuted)
+    private func searchBar(_ matches: TerminalMatches, width: CGFloat) -> some View {
+        let arrows = width >= 320 && typeSize < .xxLarge && matches.ranges.count > 1
+        return HStack(spacing: 4) {
+            if width >= 375 && !typeSize.isAccessibilitySize {
+                Image(systemName: "magnifyingglass").foregroundStyle(Color.peerMuted).accessibilityHidden(true)
+            }
             TextField("Find in terminal", text: $query)
                 .focused($searchFocus).autocorrectionDisabled().textInputAutocapitalization(.never)
-                .submitLabel(.done).onSubmit { searchFocus = false }
+                .submitLabel(.search).onSubmit {
+                    hitIndex = matches.step(back: false)
+                    searchFocus = false
+                }
                 .accessibilityIdentifier("terminal.query")
             if !query.isEmpty {
-                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").toolTarget() }
-                    .accessibilityLabel("Clear search")
+                if width >= 280 && !typeSize.isAccessibilitySize {
+                    let current = matches.active == nil ? 0 : matches.index + 1
+                    Text(verbatim: "\(current) / \(matches.ranges.count)")
+                        .font(.caption.monospacedDigit()).lineLimit(1)
+                        .foregroundStyle(matches.active == nil ? Color.peerDanger : Color.peerMuted)
+                        .accessibilityIdentifier("terminal.matchCount")
+                }
+                if arrows {
+                    Button { hitIndex = matches.step(back: true) } label: {
+                        Image(systemName: "chevron.up").toolTarget()
+                    }.accessibilityLabel("Previous match")
+                    Button { hitIndex = matches.step(back: false) } label: {
+                        Image(systemName: "chevron.down").toolTarget()
+                    }.accessibilityLabel("Next match")
+                } else {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill").toolTarget() }
+                        .accessibilityLabel("Clear search")
+                }
             }
-            Button("Done") { finding = false }.frame(minWidth: 44, minHeight: 44)
+            Button { finding = false } label: {
+                Image(systemName: "xmark").toolTarget()
+            }.accessibilityLabel("Done")
         }
-        .padding(.horizontal, 12).frame(height: 46).background(Color.peerNav)
+        .padding(.leading, 12).padding(.trailing, 4).frame(minHeight: 46).background(Color.peerNav)
+    }
+
+    private func matchOrigin(_ matches: TerminalMatches, font: UIFont) -> CGPoint? {
+        guard let active = matches.active else { return nil }
+        let prefix = matches.text[..<active.lowerBound]
+        let row = prefix.lazy.filter(\.isNewline).count
+        let lastLine = prefix.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last ?? ""
+        let x = (String(lastLine) as NSString).size(withAttributes: [.font: font]).width
+        return CGPoint(x: x, y: CGFloat(row) * font.lineHeight)
     }
 
     private func setKeyboard(_ show: Bool) {
@@ -155,21 +191,28 @@ struct TerminalScreen: View {
         }
     }
 
-    private func display(font: UIFont, cell: CGSize, inset: CGFloat) -> some View {
+    private func display(font: UIFont, cell: CGSize, inset: CGFloat, matches: TerminalMatches) -> some View {
         GeometryReader { geometry in
             let available = CGSize(width: max(0, geometry.size.width - 2 * inset),
                                    height: max(0, geometry.size.height - 2 * inset))
             let grid = TerminalGrid(available: available, cell: cell)
             let origin = tool.screen.map { TerminalLayout.insertion(screen: $0, available: available, cell: cell) } ?? .zero
             let point = typing ? CGPoint(x: max(0, caret.minX), y: origin.y + max(0, caret.minY)) : origin
+            let target = matchOrigin(matches, font: font)
             ScrollViewReader { scroller in
                 ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
-                        output
+                        output(matches)
                             .font(Font(font)).fixedSize()
                             .foregroundStyle(Color.terminalInk).textSelection(.enabled)
+                        if let target {
+                            Color.clear.frame(width: cell.width, height: cell.height)
+                                .accessibilityHidden(true).allowsHitTesting(false)
+                                .id("terminal.match").padding(.leading, target.x).padding(.top, target.y)
+                        }
                         if tool.canType {
                             editor(font: font, cell: cell, origin: origin, width: available.width)
+                                .allowsHitTesting(!finding)
                             Rectangle()
                                 .fill(!editing && draft.isEmpty && tool.screen?.cursorVisible == true
                                       ? Color.terminalCursor : Color.clear)
@@ -205,7 +248,11 @@ struct TerminalScreen: View {
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: point) { _, _ in if editing { scroller.scrollTo("cursor") } }
+                .onChange(of: target) { _, point in
+                    if point != nil { scroller.scrollTo("terminal.match") }
+                }
+                .onChange(of: finding) { _, active in if !active { scroller.scrollTo("cursor") } }
+                .onChange(of: point) { _, _ in if editing && !finding { scroller.scrollTo("cursor") } }
                 .onChange(of: tool.screen) { previous, _ in
                     if followNextFrame || previous == nil { scroller.scrollTo("cursor") }
                     followNextFrame = false
@@ -216,7 +263,7 @@ struct TerminalScreen: View {
                     try? await Task.sleep(for: .milliseconds(90))
                     guard !Task.isCancelled else { return }
                     tool.resize(grid)
-                    scroller.scrollTo("cursor")
+                    if !finding { scroller.scrollTo("cursor") }
                 }
             }
         }

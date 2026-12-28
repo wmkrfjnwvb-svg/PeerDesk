@@ -8,8 +8,8 @@
     <string name="workspace_remote">Remote</string>
     <string name="workspace_destination">Open a remote folder first.</string>
     <string name="workspace_transfers">Transfers</string>
-    <string name="workspace_history">Recent uploads and downloads from this app session.</string>
-    <string name="workspace_hint">Enter device code</string>
+    <string name="workspace_history">Completed transfers from this app session only.</string>
+    <string name="workspace_hint">9-digit device code</string>
     <string name="workspace_menu">Session actions</string>
     <string name="workspace_warn">This will end the current session. Authenticate again to switch tools.</string>
     <string name="workspace_switch">Switch to %1$s</string>
@@ -42,7 +42,7 @@
     <string name="workspace_name_length">%1$d / 40 characters</string>
     <string name="workspace_close_device_search">Close device search</string>
     <string name="workspace_send_failed">Not sent. Check your connection.</string>
-    <string name="workspace_new_transfer">Set up file transfer</string>
+    <string name="workspace_new_transfer">Connect to transfer files</string>
     <string name="workspace_uploaded_to">Uploaded to %1$s</string>
     <string name="workspace_saved_from">Saved from %1$s</string>
     <string name="workspace_fit">Fit</string>

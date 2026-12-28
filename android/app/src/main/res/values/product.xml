@@ -5,8 +5,8 @@
     <string name="device_save_failed">This phone could not save your password. Check the device lock settings.</string>
     <string name="device_all">All</string>
     <string name="device_starred">Favorites</string>
-    <string name="device_empty_title">Add a device</string>
-    <string name="device_empty_note">Save a name and a device code for quick access.</string>
+    <string name="device_empty_title">No saved devices</string>
+    <string name="device_empty_note">Save a device code and name to reconnect here.</string>
     <string name="device_no_favorites">No favorites yet</string>
     <string name="device_empty_search">No matching devices</string>
     <string name="device_search_note">Try another name or device code.</string>
@@ -29,8 +29,8 @@
     <string name="mobile_dark">Dark</string>
     <string name="mobile_credentials">Saved passwords</string>
     <plurals name="mobile_credential_count">
-        <item quantity="one">Saved on this phone for %1$d device. Passwords never sync to your account.</item>
-        <item quantity="other">Saved on this phone for %1$d devices. Passwords never sync to your account.</item>
+        <item quantity="one">%1$d device · Stored only on this phone</item>
+        <item quantity="other">%1$d devices · Stored only on this phone</item>
     </plurals>
     <string name="mobile_clear_credentials">Clear saved passwords</string>
     <string name="mobile_clear_confirm">You will need to enter a password the next time you connect to each device.</string>
@@ -49,5 +49,5 @@
     <string name="mobile_release_note">Updates are checked only when you tap the button. Android will ask before installing.</string>
     <string name="mobile_server_title">Connection server</string>
     <string name="mobile_official_reset">Use default server</string>
-    <string name="mobile_server_save_note">The server address is saved automatically. Account services use peerdesk.cn.</string>
+    <string name="mobile_server_save_note">Saved automatically. Accounts still use peerdesk.cn.</string>
 </resources>

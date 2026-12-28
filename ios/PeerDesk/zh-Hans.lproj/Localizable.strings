@@ -291,3 +291,5 @@
 "No transfers in this direction." = "这个方向还没有传输记录。";
 "Connect to a device to send or receive files." = "连接设备，在手机和电脑间收发文件。";
 "Devices you connect to will appear here." = "连接成功后，可在这里快速访问。";
+"Previous match" = "上一个匹配项";
+"Next match" = "下一个匹配项";

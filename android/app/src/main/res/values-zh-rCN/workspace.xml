@@ -8,8 +8,8 @@
     <string name="workspace_remote">远端</string>
     <string name="workspace_destination">请先打开远端目标文件夹。</string>
     <string name="workspace_transfers">传输</string>
-    <string name="workspace_history">这里只显示本次使用期间已完成的上传和下载。</string>
-    <string name="workspace_hint">输入设备码</string>
+    <string name="workspace_history">仅显示本次使用期间完成的传输</string>
+    <string name="workspace_hint">输入 9 位设备码</string>
     <string name="workspace_menu">会话操作</string>
     <string name="workspace_warn">切换后会结束当前会话，需重新验证身份。</string>
     <string name="workspace_switch">切换到%1$s</string>
@@ -42,7 +42,7 @@
     <string name="workspace_name_length">%1$d / 40 个字符</string>
     <string name="workspace_close_device_search">关闭设备搜索</string>
     <string name="workspace_send_failed">输入未发送，请检查连接后重试。</string>
-    <string name="workspace_new_transfer">连接设备传文件</string>
+    <string name="workspace_new_transfer">发起传输</string>
     <string name="workspace_uploaded_to">已上传到 %1$s</string>
     <string name="workspace_saved_from">已从 %1$s 保存到本机</string>
     <string name="workspace_fit">适配</string>

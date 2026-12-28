@@ -143,31 +143,67 @@ internal fun ColumnScope.TerminalPanel(
     val keyboard = LocalSoftwareKeyboardController.current
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val search = state.query
+    val query = search.orEmpty()
+    val matches = remember(model.page.text, query) {
+        buildList {
+            if (query.isNotEmpty()) {
+                var i = model.page.text.indexOf(query, ignoreCase = true)
+                while (i >= 0) {
+                    add(i)
+                    i = model.page.text.indexOf(query, i + query.length, ignoreCase = true)
+                }
+            }
+        }
+    }
+    var current by remember(search, model.page.text) { mutableIntStateOf(0) }
+    fun move(step: Int) {
+        if (matches.isNotEmpty()) current = (current + step + matches.size) % matches.size
+    }
     if (search != null && !model.ended) {
         val focus = remember { FocusRequester() }
         BackHandler { state.query = null }
         val title = stringResource(R.string.cloud_find)
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp).heightIn(min = 48.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            BasicTextField(search, { state.query = it.take(256) }, Modifier.weight(1f).focusRequester(focus)
-                .semantics { contentDescription = title }, singleLine = true,
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
-                cursorBrush = SolidColor(colors.primary),
-                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
-                decorationBox = { inner ->
-                    if (search.isEmpty()) Text(title, color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    inner()
-                })
-            IconButton({ state.query = null }, Modifier.size(48.dp)) {
-                Icon(Icons.Default.Close, stringResource(R.string.device_clear_search))
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val showArrows = maxWidth >= 284.dp && matches.size > 1
+            val countFits = maxWidth >= (if (showArrows) 196.dp else 100.dp) + 96.dp * LocalDensity.current.fontScale
+            Row(Modifier.fillMaxWidth().padding(start = 14.dp).heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                BasicTextField(search, { state.query = it.take(256) }, Modifier.weight(1f).focusRequester(focus)
+                    .semantics { contentDescription = title }, singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                    cursorBrush = SolidColor(colors.primary),
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { move(1); keyboard?.hide() }),
+                    decorationBox = { inner ->
+                        if (search.isEmpty()) Text(title, color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        inner()
+                    })
+                if (search.isNotEmpty() && countFits) {
+                    val index = if (matches.isEmpty()) 0 else current + 1
+                    Text("$index / ${matches.size}", Modifier.padding(horizontal = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                        maxLines = 1, style = MaterialTheme.typography.labelMedium,
+                        color = if (matches.isEmpty()) colors.error else colors.onSurfaceVariant)
+                }
+                if (showArrows) {
+                    IconButton({ move(-1) }, Modifier.size(48.dp)) {
+                        Icon(Icons.Default.KeyboardArrowUp, stringResource(R.string.pocket_prev_match))
+                    }
+                    IconButton({ move(1) }, Modifier.size(48.dp)) {
+                        Icon(Icons.Default.KeyboardArrowDown, stringResource(R.string.pocket_next_match))
+                    }
+                }
+                IconButton({ state.query = null }, Modifier.size(48.dp)) {
+                    Icon(Icons.Default.Close, stringResource(R.string.pocket_end_find))
+                }
             }
         }
         LaunchedEffect(focus) { focus.requestFocus() }
     }
-    TerminalOutput(model, compact, typeSize, state, Modifier.weight(1f).fillMaxWidth())
-    if (model.ended) return
+    TerminalOutput(model, compact, typeSize, state, Modifier.weight(1f).fillMaxWidth(), matches, matches.getOrNull(current))
+    // A search never arms shell shortcuts. Closing it restores the in-place draft.
+    if (model.ended || search != null) return
 
     state.review?.let { value ->
         WorkspaceDialog(stringResource(R.string.cloud_paste_title), stringResource(R.string.cloud_paste),
@@ -214,6 +250,7 @@ internal fun ColumnScope.TerminalPanel(
                     Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
                         .clickable(enabled = model.ready, role = Role.Button) { state.key(code) }
                         .padding(horizontal = 2.dp, vertical = 5.dp)
+                        .defaultMinSize(minHeight = 38.dp)
                         .background(if (active) colors.primaryContainer else colors.surface, ControlShape)
                         .border(1.dp, if (active) colors.primary else colors.outlineVariant, ControlShape)
                         .padding(horizontal = 9.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
@@ -269,7 +306,10 @@ internal fun ColumnScope.TerminalPanel(
 }
 
 @Composable
-private fun TerminalOutput(model: MobileToolModel, compact: Boolean, typeSize: Int, state: PromptState, modifier: Modifier) {
+private fun TerminalOutput(
+    model: MobileToolModel, compact: Boolean, typeSize: Int, state: PromptState, modifier: Modifier,
+    matches: List<Int>, activeMatch: Int?,
+) {
     val keyboard = LocalSoftwareKeyboardController.current
     BoxWithConstraints(modifier.testTag("terminal-screen").background(background)
         .padding(horizontal = if (compact) 12.dp else 15.dp, vertical = if (compact) 5.dp else 11.dp)) {
@@ -304,27 +344,33 @@ private fun TerminalOutput(model: MobileToolModel, compact: Boolean, typeSize: I
         val cursorY = caretY + with(density) { cursor?.top?.toDp() ?: 0.dp }
         val cursorX = with(density) { cursor?.left?.toDp() ?: caretX }
         val query = state.query.orEmpty()
-        val output = remember(page.text, query) {
+        val output = remember(page.text, query, activeMatch) {
             buildAnnotatedString {
                 append(page.text)
-                if (query.isNotEmpty()) {
-                    var i = page.text.indexOf(query, ignoreCase = true)
-                    while (i >= 0) {
-                        addStyle(SpanStyle(background = Color(0xFFFFD279), color = background), i, i + query.length)
-                        i = page.text.indexOf(query, i + query.length, ignoreCase = true)
-                    }
+                for (i in matches) {
+                    val highlight = if (i == activeMatch) Color(0xFFFFD279) else Color(0xFFACC8F9)
+                    addStyle(SpanStyle(background = highlight, color = background), i, i + query.length)
                 }
             }
         }
-        LaunchedEffect(cursorY, cursorX, page.cursor, height, width, line, glyph, offset) {
-            if (page.cursor || focused) with(density) {
+        var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+        val hit = activeMatch?.let { index ->
+            layout?.takeIf { it.layoutInput.text.text == page.text }?.getBoundingBox(index)
+        }
+        LaunchedEffect(cursorY, cursorX, page.cursor, height, width, line, glyph, offset, hit, state.query) {
+            with(density) {
                 suspend fun ScrollState.reveal(origin: Dp, size: Dp, viewport: Dp) {
                     if (origin.roundToPx() < value) scrollTo(origin.roundToPx())
                     else if ((origin + size - viewport).roundToPx() > value)
                         scrollTo((origin + size - viewport).roundToPx())
                 }
-                vertical.reveal(cursorY, line, height)
-                horizontal.reveal(cursorX, glyph, width)
+                if (hit != null) {
+                    vertical.reveal(hit.top.toDp(), hit.height.toDp(), height)
+                    horizontal.reveal(hit.left.toDp(), minOf(width, glyph * query.length), width)
+                } else if (state.query == null && (page.cursor || focused)) {
+                    vertical.reveal(cursorY, line, height)
+                    horizontal.reveal(cursorX, glyph, width)
+                }
             }
         }
         // Only this scroll surface moves. The native editor shares the grid metrics,
@@ -332,20 +378,21 @@ private fun TerminalOutput(model: MobileToolModel, compact: Boolean, typeSize: I
         Box(Modifier.fillMaxSize().verticalScroll(vertical).horizontalScroll(horizontal)
             .pointerInput(model.ready) {
                 detectTapGestures {
-                    if (model.ready) {
+                    if (state.query != null) state.query = null
+                    else if (model.ready) {
                         state.focus.requestFocus()
                         keyboard?.show()
                     }
                 }
             }) {
             SelectionContainer {
-                Text(output, style = style, softWrap = false)
+                Text(output, style = style, softWrap = false, onTextLayout = { layout = it })
             }
             if (!model.ended) {
                 val rowWidth = maxOf(width, caretX + glyph)
                 val input = stringResource(if (state.hidden) R.string.mt_hidden else R.string.mt_input)
                 BasicTextField(
-                    value = draft, onValueChange = state::edit, enabled = model.ready,
+                    value = draft, onValueChange = state::edit, enabled = model.ready && state.query == null,
                     modifier = Modifier.padding(top = caretY).width(rowWidth).heightIn(min = line)
                         .focusRequester(state.focus).onFocusChanged { focused = it.isFocused }
                         .onPreviewKeyEvent(state::hardware)

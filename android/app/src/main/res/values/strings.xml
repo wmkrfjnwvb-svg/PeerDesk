@@ -10,7 +10,7 @@
     <string name="connect_password_note">Use a temporary or security password.</string>
     <string name="connect_button">Connect</string>
     <string name="connect_bad_code">The device code has 9 digits.</string>
-    <string name="connect_background_note">PeerDesk disconnects when you leave the app. Come back and connect again.</string>
+    <string name="connect_background_note">Leaving the app disconnects the session.</string>
     <string name="connect_ended_background">Disconnected because the app went to the background. Connect again to continue.</string>
     <string name="connect_no_surface">The display surface is not available. Close the app and open it again.</string>
 
@@ -59,7 +59,7 @@
 
     <!-- 连接页：服务器默认官方的，自己的服务器收在“高级”里；失败提示的按钮和详情 -->
     <string name="connect_server">Server address</string>
-    <string name="connect_server_note">Leave empty to use the official server. Only needed if you run your own PeerDesk server.</string>
+    <string name="connect_server_note">Enter a custom server address or leave blank to use the PeerDesk server.</string>
     <string name="connect_server_official">PeerDesk server</string>
     <string name="connect_server_custom">Custom server · %1$s</string>
     <string name="action_retry">Try again</string>

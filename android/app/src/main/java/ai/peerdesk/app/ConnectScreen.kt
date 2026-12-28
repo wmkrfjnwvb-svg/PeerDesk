@@ -15,6 +15,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material.icons.Icons
@@ -90,8 +97,8 @@ fun ConnectScreen(
                 .widthIn(max = if (paired) 1060.dp else 640.dp)
                 .fillMaxWidth()
                 .verticalScroll(scroll)
-                .padding(horizontal = 16.dp, vertical = if (low) 2.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (low) 2.dp else 12.dp),
+                .padding(horizontal = PhoneGutter, vertical = if (low) 2.dp else 10.dp),
+            verticalArrangement = Arrangement.spacedBy(if (low) 4.dp else 14.dp),
         ) {
             // 失败原因直接写在页面上，不弹窗
             ui.notice?.let { n ->
@@ -112,7 +119,7 @@ fun ConnectScreen(
                     if (host != null) Box { host() }
                 },
             ) { children, bounds ->
-                val gap = (if (paired) 28.dp else if (low) 2.dp else 12.dp).roundToPx()
+                val gap = (if (paired) 28.dp else if (low) 4.dp else 10.dp).roundToPx()
                 val width = bounds.maxWidth
                 val left = if (paired) ((width - gap) * .535f).toInt() else width
                 val right = if (paired) width - left - gap else width
@@ -136,19 +143,31 @@ fun ConnectScreen(
                     vm.chooseRecent(device)
                     scope.launch {
                         if (ui.reduceMotion || context.reducedMotion()) scroll.scrollTo(0) else scroll.animateScrollTo(0)
-
                     }
                 }, vm::removeRecent, onAction = { device, action ->
                     vm.chooseRecent(device)
                     onAction(action)
-                })
+                }, currentServer = ui.server)
+            } else if (!low && onAccount != null) {
+                Column(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    PhoneSection(R.string.recent_devices, Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(28.dp))
+                    EmptyBookArt()
+                    Spacer(Modifier.height(12.dp))
+                    Text(stringResource(R.string.pocket_no_history), style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.pocket_no_history_note),
+                        Modifier.widthIn(max = 275.dp).padding(top = 6.dp, bottom = 18.dp),
+                        style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             if (onAccount == null) ConnectionOptions(ui, vm)
             Text(
                 stringResource(R.string.connect_background_note),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
             )
 
         }
@@ -161,46 +180,41 @@ internal fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outline
 /** Modes must fit the form itself, including when a tablet shows two columns. */
 @Composable
 private fun ConnectionModes(selected: DeviceAction, choose: (DeviceAction) -> Unit) {
-    val modes = connectionModes
     val colors = MaterialTheme.colorScheme
     BoxWithConstraints(Modifier.fillMaxWidth().selectableGroup()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val stacked = maxWidth < 225.dp * scale
-        val above = !stacked && maxWidth < 368.dp * scale
+        val labels = connectionModes.map { stringResource(it.title) }
+        val above = maxWidth < (if (labels.first().length > 6) 360.dp else 286.dp) * scale
+        val stacked = maxWidth < 195.dp * scale
         @Composable fun mode(target: DeviceAction, modifier: Modifier) {
             val active = target == selected
-            val ink = feedbackColor(if (active) colors.onPrimaryContainer else colors.onSurfaceVariant)
+            val ink = feedbackColor(if (active) colors.primary else colors.onSurfaceVariant)
             val label = stringResource(target.title)
-            val hit = modifier.heightIn(min = 48.dp)
-                .background(feedbackColor(if (active) colors.primaryContainer else colors.surfaceContainerLow), ControlShape)
+            val hit = modifier.heightIn(min = 48.dp).clip(ControlShape)
                 .selectable(active, role = Role.Tab) { choose(target) }
-                .padding(horizontal = if (stacked) 12.dp else 4.dp, vertical = 6.dp)
-            @Composable fun symbol() = Icon(painterResource(target.icon), label, Modifier.size(20.dp), tint = ink)
+            @Composable fun symbol() = Icon(painterResource(target.icon), label, Modifier.size(18.dp), tint = ink)
             @Composable fun caption() = Text(label, Modifier.clearAndSetSemantics {}, color = ink,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                textAlign = TextAlign.Center, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                 style = MaterialTheme.typography.labelLarge)
-            if (above) {
-                Column(hit, horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
-                    symbol()
-                    caption()
+            Box(hit, contentAlignment = if (stacked) Alignment.CenterStart else Alignment.Center) {
+                if (above && !stacked) {
+                    Column(Modifier.padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp)) { symbol(); caption() }
+                } else {
+                    Row(Modifier.padding(horizontal = if (stacked) 12.dp else 1.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) { symbol(); caption() }
                 }
-            } else {
-                Row(hit, verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, if (stacked) Alignment.Start else Alignment.CenterHorizontally)) {
-                    symbol()
-                    caption()
-                }
+                val marker = if (stacked) Modifier.align(Alignment.CenterStart).size(3.dp, 25.dp)
+                    else Modifier.align(Alignment.BottomCenter).fillMaxWidth(.74f).height(2.dp)
+                Spacer(marker.background(feedbackColor(if (active) colors.primary else Color.Transparent), ControlShape))
             }
         }
-        if (stacked) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (target in modes) mode(target, Modifier.fillMaxWidth())
-            }
-        } else {
-            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (target in modes) mode(target, Modifier.weight(if (target == DeviceAction.Control) 1.32f else 1f).fillMaxHeight())
+        if (stacked) Column { for (target in connectionModes) mode(target, Modifier.fillMaxWidth()) }
+        else Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+            for (target in connectionModes) {
+                val primaryWeight = if (labels.first().length > 6) 1.6f else 1.26f
+                mode(target, Modifier.weight(if (target == DeviceAction.Control) primaryWeight else 1f).fillMaxHeight())
             }
         }
     }
@@ -218,65 +232,84 @@ private fun CredentialsCard(
         attempted = ui.code.length != 9
         if (!attempted) onAction(action)
     }
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.workspaceCanvas,
-    ) {
-        Column(
-            modifier = Modifier.padding(vertical = if (low) 4.dp else 8.dp),
-            verticalArrangement = Arrangement.spacedBy(if (low) 6.dp else 12.dp),
-        ) {
-            Text(stringResource(R.string.connect_title), Modifier.semantics { heading() },
-                style = if (low) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+    val colors = MaterialTheme.colorScheme
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val intent = when (action) {
+            DeviceAction.Control -> R.string.connect_button
+            DeviceAction.Files -> R.string.workspace_open_files
+            DeviceAction.Terminal -> R.string.workspace_open_terminal
+        }
+        val label = stringResource(intent)
+        val inline = maxWidth >= (if (label.length <= 4) 300.dp else if (label.length <= 8) 340.dp else 405.dp) * scale
+        val arrow = maxWidth >= (if (label.length <= 2) 310.dp else 375.dp) * scale
+        Column(Modifier.fillMaxWidth().padding(top = if (low) 0.dp else 6.dp),
+            verticalArrangement = Arrangement.spacedBy(if (low) 4.dp else 10.dp)) {
+            PhoneTitle(R.string.connect_title)
             ConnectionModes(action, chooseMode)
             var editingCode by remember { mutableStateOf(false) }
             val incomplete = !editingCode && (attempted || ui.code.length in 1..8)
             val clipboard = LocalClipboard.current
             val scope = rememberCoroutineScope()
-            OutlinedTextField(
-                value = ui.code,
-                colors = workspaceFieldColors(),
-                shape = ControlShape,
-                textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
-                onValueChange = vm::setCode,
-                placeholder = {
-                    val hint = if (LocalDensity.current.fontScale > 1.3f) R.string.connect_code else R.string.workspace_hint
-                    Text(stringResource(hint), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                },
-                singleLine = true,
-                visualTransformation = CodeTransformation,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Next),
-                keyboardActions = KeyboardActions(onNext = { ask() }),
-                trailingIcon = {
-                    if (ui.code.isNotEmpty()) IconButton({ vm.setCode("") }) {
-                        Icon(Icons.Default.Close, stringResource(R.string.workspace_clear))
-                    } else IconButton({
-                        scope.launch {
-                            val clip = clipboard.getClipEntry()?.clipData ?: return@launch
-                            if (clip.itemCount > 0) {
-                                val code = clip.getItemAt(0).text?.toString() ?: return@launch
-                                if (code.count { it in '0'..'9' } in 1..9) vm.setCode(code)
-                            }
-                        }
-                    }) {
-                        Icon(painterResource(R.drawable.ic_paste_code), stringResource(R.string.workspace_paste))
-                    }
-                },
-                isError = incomplete,
-                supportingText = if (incomplete) {{ Text(stringResource(R.string.connect_bad_code)) }} else null,
-                modifier = Modifier.fillMaxWidth().testTag("target-code").onFocusChanged { editingCode = it.isFocused },
-            )
-            Button(::ask, shape = ControlShape, colors = actionColors(),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("request-password")) {
-                Icon(painterResource(action.icon), null, Modifier.size(20.dp))
-                val intent = when (action) {
-                    DeviceAction.Control -> R.string.connect_button
-                    DeviceAction.Files -> R.string.workspace_open_files
-                    DeviceAction.Terminal -> R.string.workspace_open_terminal
+            val stroke = feedbackColor(when {
+                incomplete -> colors.error
+                editingCode -> colors.primary
+                else -> colors.outlineVariant
+            })
+            @Composable fun submit(modifier: Modifier) {
+                Button(::ask, shape = RoundedCornerShape(10.dp), colors = actionColors(),
+                    contentPadding = PaddingValues(horizontal = if (inline) 16.dp else 20.dp, vertical = 10.dp),
+                    modifier = modifier.heightIn(min = 48.dp).testTag("request-password")) {
+                    Text(label, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                    if (arrow || !inline) Icon(Icons.AutoMirrored.Filled.ArrowForward, null,
+                        Modifier.padding(start = 6.dp).size(17.dp))
                 }
-                Text(stringResource(intent), Modifier.padding(start = 8.dp))
             }
+            Row(Modifier.fillMaxWidth().clip(PanelCorner).background(colors.surface)
+                .border(if (editingCode) 1.5.dp else 1.dp, stroke, PanelCorner)
+                .padding(top = 2.dp, bottom = 2.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = ui.code,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent,
+                        errorBorderColor = Color.Transparent, focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent, errorContainerColor = Color.Transparent),
+                    shape = ControlShape,
+                    textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace, fontSize = 18.sp, letterSpacing = .6.sp),
+                    onValueChange = vm::setCode,
+                    placeholder = {
+                        val hint = if (LocalDensity.current.fontScale > 1.3f) R.string.connect_code else R.string.workspace_hint
+                        Text(stringResource(hint), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    },
+                    singleLine = true,
+                    visualTransformation = CodeTransformation,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { ask() }),
+                    trailingIcon = {
+                        if (ui.code.isNotEmpty()) IconButton({ vm.setCode("") }) {
+                            Icon(Icons.Default.Close, stringResource(R.string.workspace_clear))
+                        } else IconButton({
+                            scope.launch {
+                                val clip = clipboard.getClipEntry()?.clipData ?: return@launch
+                                if (clip.itemCount > 0) {
+                                    val code = clip.getItemAt(0).text?.toString() ?: return@launch
+                                    if (code.count { it in '0'..'9' } in 1..9) vm.setCode(code)
+                                }
+                            }
+                        }) {
+                            Icon(painterResource(R.drawable.ic_paste_code), stringResource(R.string.workspace_paste))
+                        }
+                    },
+                    isError = incomplete,
+                    modifier = Modifier.weight(1f).testTag("target-code").onFocusChanged { editingCode = it.isFocused },
+                )
+                if (inline) submit(Modifier)
+            }
+            if (incomplete) Text(stringResource(R.string.connect_bad_code),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall, color = colors.error)
+            if (!inline) submit(Modifier.fillMaxWidth())
         }
     }
 }

@@ -267,6 +267,132 @@ class ProductUiTest {
     @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
     fun homeLayoutPadLandscape() = homeLayout("PadLandscape")
 
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h800dp-port-xhdpi")
+    fun phoneRecentSuggestionIsLocalEditableAndRequiresConfirmation() {
+        ready()
+        val server = "203.0.113.8:4433"
+        val mac = RecentDevice(server, "123456789", "工作室 MacBook Pro", PeerOs.MacOs)
+        val desktop = RecentDevice(server, "768542319", "DESKTOP-8GCTKR2", PeerOs.Windows)
+        val other = RecentDevice("", "267391468", "开发服务器", PeerOs.Linux)
+        val book = ViewModelProvider(app.activity)[AccountModel::class.java]
+        val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        app.runOnIdle {
+            view.dispatchApplyWindowInsets(WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 80, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, 40)).build())
+        }
+        fun recents(vararg devices: RecentDevice) = app.runOnIdle {
+            val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            @Suppress("UNCHECKED_CAST")
+            val input = PeerDeskViewModel::class.java.getDeclaredField("_ui").apply {
+                isAccessible = true
+            }.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<UiState>
+            input.value = vm.ui.value.copy(recent = devices.toList(), server = server)
+            vm.setCode(mac.code)
+        }
+        recents(mac, desktop)
+        app.mainClock.advanceTimeBy(320)
+        app.onNodeWithText(desktop.name).assertIsDisplayed()
+        val label = app.activity.getString(R.string.device_terminal) + " · " + desktop.name + " · " + formatCode(desktop.code)
+        val lastAction = app.onNodeWithContentDescription(label).assertHeightIsAtLeast(48.dp).getBoundsInRoot()
+        val destination = SemanticsMatcher.expectValue(
+            androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab)
+        val home = app.onNode(hasText(app.activity.getString(R.string.tab_connect)) and destination)
+        org.junit.Assert.assertTrue("The second tool row must fit above navigation",
+            lastAction.bottom <= home.getBoundsInRoot().top)
+        app.saveUiShot("mobile-home-360")
+        icon(R.string.workspace_search).performClick()
+        text(R.string.workspace_search).performTextInput("MacBook")
+        app.onNodeWithText(desktop.name).assertDoesNotExist()
+        app.saveUiShot("mobile-search")
+        icon(R.string.workspace_close_device_search).performClick()
+        requestPassword()
+        app.saveUiShot("mobile-auth")
+        dismissPassword()
+        recents(mac, desktop, other)
+        text(R.string.tab_devices).performClick()
+        app.onNodeWithTag("add-recent-" + other.code).assertDoesNotExist()
+        app.saveUiShot("mobile-devices-recent")
+        val add = app.onNodeWithTag("add-recent-" + mac.code)
+        add.assertHeightIsAtLeast(48.dp).performClick()
+        app.onNodeWithText(mac.name).assertIsDisplayed()
+        app.saveUiShot("mobile-device-editor")
+        text(R.string.mt_cancel).performClick()
+        app.runOnIdle { assertEquals(emptyList<BookDevice>(), book.local) }
+        add.performClick()
+        text(R.string.book_name).performTextReplacement("设计用机")
+        text(R.string.book_save).performClick()
+        app.runOnIdle { assertEquals(listOf(BookDevice(mac.code, "设计用机", false)), book.local) }
+        add.assertDoesNotExist()
+        app.saveUiShot("mobile-device-saved")
+        text(R.string.workspace_transfers).performClick()
+        text(R.string.workspace_new_transfer).assertIsDisplayed()
+        app.saveUiShot("mobile-transfers")
+        icon(R.string.tab_settings).performClick()
+        app.saveUiShot("mobile-setup-general")
+        text(R.string.mobile_settings_device).performClick()
+        app.saveUiShot("mobile-setup-phone")
+        text(R.string.mobile_settings_network).performClick()
+        app.saveUiShot("mobile-setup-network")
+        text(R.string.mobile_settings_about).performClick()
+        app.saveUiShot("mobile-setup-about")
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w412dp-h915dp-port-xhdpi")
+    fun phoneEmptyStatesAndDarkAppearanceKeepTheCurrentTarget() {
+        ready()
+        val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+        val previous = vm.ui.value.appearance
+        try {
+            app.runOnIdle { vm.theme(Appearance.Light) }
+            text(R.string.tab_devices).performClick()
+            text(R.string.book_add).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            app.saveUiShot("mobile-empty-book")
+            icon(R.string.tab_settings).performClick()
+            text(R.string.mobile_dark).performClick()
+            app.mainClock.advanceTimeBy(360)
+            app.saveUiShot("mobile-dark-settings")
+            text(R.string.workspace_transfers).performClick()
+            text(R.string.workspace_new_transfer).performClick()
+            icon(R.string.device_files).assertIsSelected()
+            val code = app.onNodeWithTag("target-code")
+            code.performTextReplacement("123456789")
+            app.saveUiShot("mobile-dark-connect")
+            icon(R.string.device_terminal).performClick()
+            requestPassword()
+            app.saveUiShot("mobile-dark-auth")
+            dismissPassword()
+            icon(R.string.device_terminal).assertIsSelected()
+            app.runOnIdle { assertEquals("123456789", vm.ui.value.code) }
+        } finally {
+            app.runOnIdle { vm.theme(previous) }
+        }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h800dp-port-xhdpi")
+    fun connectionModesAndCodeStayUsableAbovePortraitKeyboard() {
+        ready()
+        val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        val code = app.onNodeWithTag("target-code")
+        code.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        code.performTextReplacement("987654321")
+        app.runOnIdle {
+            view.dispatchApplyWindowInsets(WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 80, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, 40))
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, 724))
+                .setVisible(WindowInsets.Type.ime(), true).build())
+        }
+        app.mainClock.advanceTimeBy(320)
+        for (label in listOf(R.string.device_files, R.string.device_terminal, R.string.device_control)) {
+            icon(label).performClick().assertIsSelected()
+            val button = app.onNodeWithTag("request-password").assertIsDisplayed().getBoundsInRoot()
+            org.junit.Assert.assertTrue(button.top >= 40.dp && button.bottom <= 438.dp)
+            code.assertIsDisplayed().assertIsFocused()
+        }
+        app.saveUiShot("mobile-home-keyboard")
+    }
+
     private fun homeLayout(size: String) {
         ready()
         val fixture = listOf(
@@ -309,6 +435,15 @@ class ProductUiTest {
         app.saveUiShot("devices-$size")
         text(R.string.workspace_transfers).performClick()
         app.saveUiShot("transfers-$size")
+        if (size == "PhonePortrait") {
+            text(R.string.pocket_uploads).performClick()
+            app.onNodeWithText("产品设计.pdf").assertIsDisplayed()
+            app.onNodeWithText("项目进度.xlsx").assertDoesNotExist()
+            text(R.string.pocket_downloads).performClick()
+            app.onNodeWithText("产品设计.pdf").assertDoesNotExist()
+            app.onNodeWithText("项目进度.xlsx").assertIsDisplayed()
+            app.saveUiShot("mobile-just-downloads")
+        }
         icon(R.string.tab_settings).performClick()
         app.saveUiShot("settings-$size")
     }

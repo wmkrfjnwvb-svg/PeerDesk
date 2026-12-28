@@ -8,7 +8,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
@@ -20,7 +19,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -29,6 +27,7 @@ internal fun RecentDevicesView(
     onSelect: (RecentDevice) -> Unit,
     onRemove: (RecentDevice) -> Unit,
     onAction: (RecentDevice, DeviceAction) -> Unit,
+    currentServer: String = "",
 ) {
     var expanded by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf(false) }
@@ -55,14 +54,14 @@ internal fun RecentDevicesView(
     }
     BackHandler(enabled = search && !menu, onBack = ::closeSearch)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compact = maxWidth < 330.dp * LocalDensity.current.fontScale
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val compact = maxWidth < 470.dp * LocalDensity.current.fontScale
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.recent_devices), Modifier.weight(1f).semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                PhoneSection(R.string.recent_devices, Modifier.weight(1f))
                 IconButton({ if (search) closeSearch() else search = true }, Modifier.size(48.dp)) {
                     Icon(if (search) Icons.Default.Close else Icons.Default.Search,
-                        stringResource(if (search) R.string.workspace_close_device_search else R.string.workspace_search))
+                        stringResource(if (search) R.string.workspace_close_device_search else R.string.workspace_search),
+                        modifier = Modifier.size(21.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Box {
                     val all = stringResource(R.string.workspace_all)
@@ -71,7 +70,7 @@ internal fun RecentDevicesView(
                     if (compact) {
                         IconButton({ menu = true }, Modifier.size(48.dp).semantics { stateDescription = current }) {
                             Icon(painterResource(R.drawable.ic_filter_devices), hint,
-                                tint = if (filter == null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary)
+                                modifier = Modifier.size(21.dp), tint = if (filter == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary)
                         }
                     } else {
                         TextButton({ menu = true }, Modifier.heightIn(min = 48.dp)) {
@@ -118,7 +117,8 @@ internal fun RecentDevicesView(
                     shown.forEachIndexed { i, d ->
                         key(d.server, d.code) {
                             if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            DeviceRow(d, onSelect, onRemove, onAction, devices.count { it.name == d.name } > 1)
+                            DeviceRow(d, onSelect, onRemove, onAction, devices.count { it.name == d.name } > 1,
+                                d.server != currentServer.trim() || devices.count { it.code == d.code } > 1)
                         }
                     }
                     if (matches.size > 3) {
@@ -134,7 +134,7 @@ internal fun RecentDevicesView(
 }
 
 @Composable
-private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (RecentDevice) -> Unit, action: (RecentDevice, DeviceAction) -> Unit, duplicate: Boolean) {
+private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (RecentDevice) -> Unit, action: (RecentDevice, DeviceAction) -> Unit, duplicate: Boolean, showServer: Boolean) {
     var menu by remember { mutableStateOf(false) }
     val code = formatCode(d.code)
     val name = d.name.ifBlank { code }
@@ -144,7 +144,7 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
         .filterNotNull().joinToString("  ·  ")
     val detail = when {
         caption.isEmpty() -> server
-        d.server.isNotEmpty() -> "$caption\n$server"
+        showServer -> "$caption\n$server"
         else -> caption
     }
     val identity = if (duplicate && name != code) "$name · $code" else name
@@ -155,6 +155,9 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                Text(server, Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ActionMenuItems { choice -> menu = false; action(d, choice) }
                 DropdownMenuItem(text = { Text(stringResource(R.string.recent_remove)) },
                     onClick = { menu = false; remove(d) })

@@ -180,7 +180,7 @@ struct FileBrowser: View {
                 }
             }
             .font(.subheadline.weight(active ? .semibold : .regular))
-            .foregroundStyle(active ? Color.peerInk : Color.peerMuted)
+            .foregroundStyle(active ? Color.peerAction : Color.peerMuted)
             .lineLimit(1).minimumScaleFactor(0.78)
             .frame(maxWidth: .infinity, minHeight: 44)
             .background {
@@ -556,12 +556,14 @@ struct FileBrowser: View {
     }
 
     private func fileIcon(_ entry: RemoteEntry) -> (String, Color) {
-        if entry.dir { return ("folder", .peerAction) }
+        if entry.dir { return ("folder.fill", .peerAction) }
         switch (entry.name as NSString).pathExtension.lowercased() {
         case "pdf": return ("doc.text", .peerDanger)
         case "png", "jpg", "jpeg", "heic", "gif": return ("photo", .peerMedia)
         case "mov", "mp4", "webm", "mkv": return ("play.rectangle", .peerMedia)
-        case "zip", "gz", "7z", "tar": return ("doc.zipper", .peerMuted)
+        case "zip", "gz", "7z", "tar", "xz", "rar": return ("doc.zipper", .peerWarning)
+        case "xls", "xlsx", "ods", "csv": return ("tablecells", .peerSuccess)
+        case "doc", "docx", "odt": return ("doc.text", .peerAction)
         default: return ("doc", .peerMuted)
         }
     }
@@ -577,7 +579,15 @@ struct FileBrowser: View {
                         Image(systemName: markedName == entry.name ? "checkmark.square.fill" : "square")
                             .foregroundStyle(markedName == entry.name ? Color.peerAction : Color.peerMuted)
                     }
-                    Image(systemName: icon.0).foregroundStyle(icon.1).frame(width: 20)
+                    if entry.dir {
+                        Image(systemName: icon.0).font(.title2).foregroundStyle(icon.1.gradient)
+                            .frame(width: 30, height: 34).accessibilityHidden(true)
+                    } else {
+                        Image(systemName: icon.0).font(.body).foregroundStyle(icon.1)
+                            .frame(width: 30, height: 34)
+                            .background(icon.1.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+                            .accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 3) {
                         Text(verbatim: entry.name).font(.subheadline).foregroundStyle(Color.peerInk)
                             .lineLimit(2).truncationMode(.middle)
