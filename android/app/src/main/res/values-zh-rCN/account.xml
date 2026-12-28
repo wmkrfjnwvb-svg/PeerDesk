@@ -22,8 +22,8 @@
     <string name="book_note">使用当前服务器连接。设备簿不保存密码。</string>
     <string name="book_unavailable">设备同步失败，请刷新确认结果。</string>
     <string name="book_add">添加设备</string>
-    <string name="book_edit">编辑设备</string>
-    <string name="book_delete">删除设备</string>
+    <string name="book_edit">重命名</string>
+    <string name="book_delete">移除设备</string>
     <string name="book_search">按名称或设备码搜索</string>
     <string name="book_name">设备名称</string>
     <string name="book_duplicate">此设备码已存在。</string>

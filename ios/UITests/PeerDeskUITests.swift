@@ -86,7 +86,7 @@ final class PeerDeskUITests: XCTestCase {
     private func choose(_ label: String, in app: XCUIApplication) {
         tab("Devices", in: app)
         tap(app.buttons["device.more"].firstMatch)
-        XCTAssertTrue(app.buttons["Edit"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Rename"].firstMatch.waitForExistence(timeout: 5))
         // A UIKit menu may carry only the item label. Exclude the three inline
         // buttons by identifier so they cannot make a broken menu test pass.
         let option = NSPredicate(format: "label == %@ AND NOT (identifier BEGINSWITH 'device.inline.')", label)
@@ -601,6 +601,19 @@ final class PeerDeskUITests: XCTestCase {
         }
         tap(app.buttons["device.inline.terminal"].firstMatch)
         XCTAssertTrue(app.textViews["terminal.input"].waitForExistence(timeout: 4))
+    }
+
+    @MainActor
+    func testRecentRowStartsRemoteControlEvenAfterChoosingTerminal() async throws {
+        let app = try launch()
+        tap(app.buttons["home.mode.terminal"])
+        tap(app.buttons["recent.connect.000000001"].firstMatch)
+        XCTAssertTrue(app.staticTexts["Connecting…"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textViews["terminal.input"].exists)
+        tap(app.buttons["Cancel"])
+        tap(app.buttons["recent.connect.000000002"].firstMatch)
+        XCTAssertTrue(app.secureTextFields["home.password"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["home.authenticate"].isEnabled)
     }
 
     @MainActor

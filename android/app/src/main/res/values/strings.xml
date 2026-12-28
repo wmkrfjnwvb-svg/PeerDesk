@@ -111,7 +111,6 @@
     <string name="recent_devices">Recent devices</string>
     <string name="recent_all">Show all</string>
     <string name="recent_collapse">Show less</string>
-    <string name="recent_select">Use this device</string>
     <string name="recent_more">More options for %1$s</string>
     <string name="recent_remove">Remove from recent devices</string>
     <string name="view_only">View only</string>
@@ -130,4 +129,6 @@
     <string name="transfer_remove_note">Only the transfer record will be removed. Files on both devices will stay intact.</string>
     <string name="transfer_unavailable">File unavailable. It may have moved or access has expired.</string>
     <string name="transfer_no_app">No app available for this action.</string>
+    <string name="transfer_open_with">Open with…</string>
+    <string name="transfer_share_error">Could not prepare the file. Check available space and try again.</string>
 </resources>

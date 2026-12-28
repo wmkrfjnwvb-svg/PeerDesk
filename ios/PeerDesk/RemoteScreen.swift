@@ -232,12 +232,16 @@ struct RemoteScreen: View {
             stroke.addQuadCurve(to: CGPoint(x: 36, y: 10), control: CGPoint(x: 32, y: 7))
             stroke.addQuadCurve(to: CGPoint(x: 42, y: 7), control: CGPoint(x: 40, y: 7))
             stroke.addLine(to: CGPoint(x: 56, y: 7))
-            context.stroke(stroke, with: .color(Color(red: 0.886, green: 0.902, blue: 0.929)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            context.stroke(stroke, with: .color(Color(red: 0.17, green: 0.22, blue: 0.29).opacity(0.65)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
         }
         .frame(width: 76, height: 17)
-        .background(Color(red: 0.22, green: 0.24, blue: 0.275).opacity(0.86),
+        .background(Color.white.opacity(0.52),
                     in: UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10))
-        .opacity(tucked ? 0.72 : 1)
+        .overlay {
+            UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10)
+                .strokeBorder(Color.black.opacity(0.18), lineWidth: 1)
+        }
+        .opacity(tucked ? 0.88 : 1)
         .animation((reduceMotion || systemReduceMotion) ? nil : .easeOut(duration: 0.16), value: tucked)
         .rotationEffect(.degrees(rotation))
         .frame(width: edge.side ? 17 : 76, height: edge.side ? 76 : 17)

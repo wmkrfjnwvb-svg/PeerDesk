@@ -166,10 +166,11 @@ internal class MobileToolModel(
                 list(path, stack)
             }
             "uploaded" -> {
+                val sourceName = transfer?.name ?: event.getString("name")
                 transfer = null
                 val source = uploadSource
                 cleanStage()
-                onCompleted?.invoke(event.getString("name"), true, source)
+                onCompleted?.invoke(sourceName, true, source)
                 notice = ToolNotice(message(R.string.mt_uploaded, event.getString("name")))
                 list(path, stack)
             }
@@ -412,7 +413,7 @@ internal class MobileToolModel(
     override fun onCleared() { close() }
 }
 
-private suspend fun copyDocument(input: java.io.InputStream, output: java.io.OutputStream) {
+internal suspend fun copyDocument(input: java.io.InputStream, output: java.io.OutputStream) {
     val buffer = ByteArray(128 * 1024)
     while (true) {
         currentCoroutineContext().ensureActive()

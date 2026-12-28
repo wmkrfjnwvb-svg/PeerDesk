@@ -99,7 +99,7 @@ internal fun DeviceEntry(
             Row(Modifier.fillMaxWidth().heightIn(min = if (stackedActions) 57.dp else 74.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).heightIn(min = 48.dp)
-                    .clickable(onClickLabel = stringResource(R.string.recent_select), onClick = select)
+                    .clickable(onClickLabel = stringResource(R.string.device_control), onClick = select)
                     .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     if (badge) DesktopThumbnail(os, hardwareName)

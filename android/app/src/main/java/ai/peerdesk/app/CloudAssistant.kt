@@ -96,7 +96,7 @@ private fun Signal(ui: UiState, active: Boolean, open: () -> Unit) {
 }
 
 @Composable
-private fun EdgeHandle(ui: UiState, edge: Dock, modifier: Modifier, open: () -> Unit) {
+private fun EdgeHandle(ui: UiState, edge: Dock, dragging: Boolean, modifier: Modifier, open: () -> Unit) {
     val side = edge == Dock.Left || edge == Dock.Right
     val at = when (edge) {
         Dock.Top -> Alignment.TopCenter
@@ -111,11 +111,12 @@ private fun EdgeHandle(ui: UiState, edge: Dock, modifier: Modifier, open: () -> 
         .clickable(role = Role.Button, interactionSource = null, indication = null, onClick = open),
         contentAlignment = at) {
         val shape = RoundedCornerShape(10.dp)
+        val fill = feedbackColor(Color.White.copy(alpha = if (dragging) .76f else .46f))
         Box(Modifier.size(if (side) 17.dp else 76.dp, if (side) 76.dp else 17.dp)
-            .background(Color(0xDA383D46), shape).border(1.dp, Color(0x38FFFFFF), shape),
+            .background(fill, shape).border(1.dp, Color(0x33313B4A), shape),
             contentAlignment = Alignment.Center) {
             Canvas(Modifier.fillMaxSize()) {
-                val color = if (ui.switchFailure == null) Color(0xFFE2E6ED) else Color(0xFFFFB06E)
+                val color = if (ui.switchFailure == null) Color(0xA62C384A) else Color(0xFF9D4008)
                 val cx = center.x
                 val cy = center.y - 1.5.dp.toPx()
                 val stroke = Path().apply {
@@ -301,7 +302,7 @@ internal fun SessionToolbar(
             IntOffset(gapX + (pos.x * freeW).roundToInt(), gapY + (pos.y * freeH).roundToInt())
         }.onSizeChanged { measured = it }
         if (!expanded) {
-            EdgeHandle(ui, edge, place.then(drag), onToggle)
+            EdgeHandle(ui, edge, dragging, place.then(drag), onToggle)
             return@BoxWithConstraints
         }
         val width = minOf(maxWidth - 2 * inset, if (portrait) 374.dp else 490.dp)

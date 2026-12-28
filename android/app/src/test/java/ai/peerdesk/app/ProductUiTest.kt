@@ -34,6 +34,7 @@ class ProductUiTest {
         app.runOnIdle {
             val book = ViewModelProvider(app.activity)[AccountModel::class.java]
             book.local.forEach { book.editLocal(it, delete = true) }
+            book.organize(false, DeviceOrganization())
         }
     }
 
@@ -119,12 +120,14 @@ class ProductUiTest {
         ready()
         addDevice("987-654-321", "Office")
         app.onNodeWithText("Office").performClick()
-        requestPassword()
         text(R.string.connect_password).performTextInput("test-only")
-        dismissPassword()
+        text(R.string.session_cancel).performClick()
+        text(R.string.tab_connect).performClick()
         verifyPassword(true)
-        text(R.string.tab_devices).performClick()
-        app.onNodeWithText("Office").performClick()
+        app.runOnIdle {
+            val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            vm.chooseBookDevice("987654321")
+        }
         verifyPassword(true)
         icon(R.string.tab_settings).performClick()
         text(R.string.mobile_settings_network).performClick()
@@ -314,6 +317,9 @@ class ProductUiTest {
         app.runOnIdle { assertEquals(desktop.code, ViewModelProvider(app.activity)[PeerDeskViewModel::class.java].ui.value.code) }
         text(R.string.session_cancel).performClick()
         app.onNodeWithText(mac.name).performClick()
+        text(R.string.connect_password).assertIsDisplayed()
+        app.onNodeWithText(formatCode(mac.code)).assertIsDisplayed()
+        text(R.string.session_cancel).performClick()
         icon(R.string.workspace_search).performClick()
         text(R.string.workspace_search).performTextInput("MacBook")
         app.onNodeWithText(desktop.name).assertDoesNotExist()
@@ -326,6 +332,9 @@ class ProductUiTest {
         text(R.string.tab_devices).performClick()
         app.onNodeWithTag("add-recent-" + other.code).assertDoesNotExist()
         app.saveUiShot("mobile-devices-recent")
+        app.onNodeWithText(mac.name).performClick()
+        text(R.string.connect_password).assertIsDisplayed()
+        text(R.string.session_cancel).performClick()
         val add = app.onNodeWithTag("add-recent-" + mac.code)
         add.assertHeightIsAtLeast(48.dp).performClick()
         app.onNodeWithText(mac.name).assertIsDisplayed()
@@ -338,6 +347,9 @@ class ProductUiTest {
         app.runOnIdle { assertEquals(listOf(BookDevice(mac.code, "设计用机", false)), book.local) }
         add.assertDoesNotExist()
         app.saveUiShot("mobile-device-saved")
+        app.onNodeWithText("设计用机").performClick()
+        text(R.string.connect_password).assertIsDisplayed()
+        text(R.string.session_cancel).performClick()
         text(R.string.workspace_transfers).performClick()
         text(R.string.workspace_new_transfer).assertIsDisplayed()
         app.saveUiShot("mobile-transfers")
@@ -657,7 +669,7 @@ class ProductUiTest {
         ready()
         val provider = org.robolectric.Robolectric.setupContentProvider(
             TransferTestProvider::class.java, "peerdesk.fixture")
-        val uri = android.net.Uri.parse("content://peerdesk.fixture/document/Selected.txt")
+        val uri = android.net.Uri.parse("content://peerdesk.fixture/document/87123")
         provider.file(uri).writeText("fixture")
         app.runOnIdle {
             val model = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
@@ -665,20 +677,44 @@ class ProductUiTest {
             model.setPassword("fixture")
             model.launchAction(DeviceAction.Files)
             val tool = checkNotNull(model.ui.value.tool)
-            model.completed(tool, "Selected.txt", true, uri)
+            model.completed(tool, "项目报告 (1).txt", false, uri)
             model.closeTool(tool)
         }
         text(R.string.workspace_transfers).performClick()
-        val menu = icon(R.string.transfer_actions, "Selected.txt")
+        val name = "项目报告 (1).txt"
+        val menu = icon(R.string.transfer_actions, name)
+        val host = shadowOf(app.activity)
+        app.onNodeWithText(name).performClick()
+        app.waitUntil(5000) { host.peekNextStartedActivity() != null }
+        val view = host.nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, view.action)
+        assertEquals(uri, view.data)
+        assertEquals("text/plain", view.type)
+        menu.performClick()
+        text(R.string.transfer_open_with).performClick()
+        app.waitUntil(5000) { host.peekNextStartedActivity() != null }
+        val openWith = host.nextStartedActivity
+        assertEquals(Intent.ACTION_CHOOSER, openWith.action)
+        val target = checkNotNull(openWith.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java))
+        assertEquals(Intent.ACTION_VIEW, target.action)
+        assertEquals(uri, target.data)
         menu.performClick()
         text(R.string.transfer_share).performClick()
-        val host = shadowOf(app.activity)
         app.waitUntil(5000) { host.peekNextStartedActivity() != null }
         val chooser = host.nextStartedActivity
         assertEquals(Intent.ACTION_CHOOSER, chooser.action)
         val intent = checkNotNull(chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java))
         assertEquals("text/plain", intent.type)
-        assertEquals(uri, intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java))
+        val shared = checkNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java))
+        assertEquals(name, shared.lastPathSegment)
+        assertEquals(name, intent.getStringExtra(Intent.EXTRA_TITLE))
+        assertEquals(shared, intent.clipData!!.getItemAt(0).uri)
+        val resolver = app.activity.contentResolver
+        checkNotNull(resolver.query(shared, null, null, null, null)).use {
+            check(it.moveToFirst())
+            assertEquals(name, it.getString(it.getColumnIndexOrThrow(android.provider.OpenableColumns.DISPLAY_NAME)))
+        }
+        assertEquals("fixture", resolver.openInputStream(shared)?.bufferedReader()?.use { it.readText() })
         assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, intent.flags)
         menu.performClick()
         text(R.string.transfer_folder).performClick()
@@ -805,5 +841,85 @@ class ProductUiTest {
         icon(R.string.mt_close).performClick()
         app.waitForIdle()
         app.runOnIdle { assertEquals(original, app.activity.requestedOrientation) }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h760dp-port-xhdpi")
+    fun organizeDevicesAndMoveFromMore() {
+        ready()
+        addDevice(name = "工作站")
+        val book = app.runOnIdle {
+            ViewModelProvider(app.activity)[AccountModel::class.java].also {
+                it.editLocal(BookDevice("987654321", "测试机", true), false)
+            }
+        }
+        icon(R.string.recent_more, "工作站").performClick()
+        text(R.string.book_edit).assertIsDisplayed()
+        text(R.string.book_delete).assertIsDisplayed()
+        app.saveUiShot("devices-org-more")
+        text(R.string.org_move).performClick()
+        text(R.string.org_create).performClick()
+        app.onNodeWithTag("group-name").performTextInput("工作室")
+        text(R.string.book_save).performClick()
+        app.runOnIdle { assertEquals("工作室", book.localLayout.fullName(book.localLayout.members["123456789"])) }
+        text(R.string.org_groups).performClick()
+        app.saveUiShot("devices-org-groups")
+        app.onNodeWithText("工作室").performClick()
+        text(R.string.org_apply).performClick()
+        app.onNodeWithText("测试机").assertDoesNotExist()
+        app.onNodeWithText("工作站").assertIsDisplayed()
+        app.saveUiShot("devices-org-selected")
+        icon(R.string.org_sort).performClick()
+        text(R.string.org_code).performClick()
+        text(R.string.org_descending).performScrollTo().performClick()
+        app.saveUiShot("devices-org-sort")
+        text(R.string.org_apply).performClick()
+        app.runOnIdle {
+            assertEquals(BookOrder.Code, book.localLayout.order)
+            assertEquals(true, book.localLayout.descending)
+        }
+        app.onNodeWithText("工作站").performClick()
+        text(R.string.connect_password).assertIsDisplayed()
+        text(R.string.session_cancel).performClick()
+        app.onNodeWithText("测试机").assertDoesNotExist()
+        app.onNodeWithText("工作室").performClick()
+        icon(R.string.org_manage, "工作室").performClick()
+        text(R.string.org_rename).performClick()
+        app.onNodeWithTag("group-name").performTextReplacement("设计部")
+        text(R.string.book_save).performClick()
+        app.onNodeWithText("设计部").performClick()
+        icon(R.string.org_manage, "设计部").performClick()
+        text(R.string.org_remove).performClick()
+        app.onNode(hasText(app.activity.getString(R.string.org_remove)) and hasClickAction()).performClick()
+        app.onNodeWithText("测试机").assertIsDisplayed()
+        app.onNodeWithText("工作站").assertIsDisplayed()
+        app.runOnIdle {
+            assertEquals(emptyList<DeviceGroup>(), book.localLayout.groups)
+            assertEquals(emptyMap<String, String>(), book.localLayout.members)
+        }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w740dp-h320dp-land-xhdpi")
+    fun groupFiltersStayReachableInShortWindows() {
+        ready()
+        val title = "项目资料归档与管理工作站分组"
+        app.runOnIdle {
+            val model = ViewModelProvider(app.activity)[AccountModel::class.java]
+            model.editLocal(BookDevice("123456789", "测试设备", false), false)
+            model.organize(false, DeviceOrganization().create(title, id = "studio").move("123456789", "studio"))
+        }
+        text(R.string.tab_devices).performClick()
+        text(R.string.org_groups).performScrollTo().performClick()
+        app.onNodeWithText(title).performScrollTo().performClick()
+        text(R.string.org_apply).assertIsDisplayed().performClick()
+        app.saveUiShot("devices-org-wide")
+        icon(R.string.org_sort).performScrollTo().performClick()
+        text(R.string.org_windows).performScrollTo().performClick()
+        text(R.string.org_apply).assertIsDisplayed().performClick()
+        app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(app.activity.getString(R.string.org_no_match)))
+        text(R.string.org_no_match).assertExists()
+        app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(app.activity.getString(R.string.pocket_clear_filter)))
+        text(R.string.pocket_clear_filter).performClick()
+        app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("测试设备"))
+        app.onNodeWithText("测试设备").assertIsDisplayed()
     }
 }

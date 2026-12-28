@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import QuickLook
 import UniformTypeIdentifiers
 
 struct TransfersScreen: View {
@@ -13,6 +14,9 @@ struct TransfersScreen: View {
     @State private var clearing = false
     @State private var removing: TransferRecord?
     @State private var presentation: TransferPresentation?
+    @State private var openIn: TransferPresentation?
+    @State private var retryAction = TransferAction.preview
+    @State private var noApplication = false
     @State private var unavailable = false
     @State private var retry: TransferRecord?
     @State private var selecting = false
@@ -48,22 +52,31 @@ struct TransfersScreen: View {
                 }
                 List(records) { record in
                     HStack(spacing: 12) {
-                        let tint = record.upload ? Color.peerAction : Color.peerSuccess
-                        Image(systemName: record.upload ? "arrow.up.to.line" : "arrow.down.to.line")
-                            .foregroundStyle(tint)
-                            .frame(width: 38, height: 38)
-                            .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 11))
-                            .accessibilityLabel(record.upload ? Text("Upload") : Text("Download"))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: record.name).lineLimit(2).truncationMode(.middle)
-                            ViewThatFits(in: .horizontal) {
-                                HStack { details(record) }.fixedSize(horizontal: true, vertical: false)
-                                VStack(alignment: .leading) { details(record) }
+                        Button { present(record, action: .preview) } label: {
+                            HStack(spacing: 12) {
+                                let tint = record.upload ? Color.peerAction : Color.peerSuccess
+                                Image(systemName: record.upload ? "arrow.up.to.line" : "arrow.down.to.line")
+                                    .foregroundStyle(tint)
+                                    .frame(width: 38, height: 38)
+                                    .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 11))
+                                    .accessibilityLabel(record.upload ? Text("Upload") : Text("Download"))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(verbatim: record.name).lineLimit(2).truncationMode(.middle)
+                                    ViewThatFits(in: .horizontal) {
+                                        HStack { details(record) }.fixedSize(horizontal: true, vertical: false)
+                                        VStack(alignment: .leading) { details(record) }
+                                    }
+                                    .font(.caption).foregroundStyle(Color.peerMuted)
+                                }
+                                .accessibilityElement(children: .combine)
+                                Spacer(minLength: 0)
                             }
-                            .font(.caption).foregroundStyle(Color.peerMuted)
+                            .frame(minHeight: 56).contentShape(Rectangle())
                         }
-                        .accessibilityElement(children: .combine)
-                        Spacer(minLength: 0)
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Open file")
+                        .accessibilityIdentifier("transfer.open")
+                        .disabled(record.document == nil)
                         actions(record)
                     }
                     .frame(minHeight: 56)
@@ -85,21 +98,36 @@ struct TransfersScreen: View {
                 removing = nil
             }
         }
+        .background { OpenInAnchor(item: $openIn, noApplication: $noApplication) }
+        .alert("No compatible app installed", isPresented: $noApplication) {
+            Button("Close", role: .cancel) {}
+        }
         .sheet(item: $presentation) { item in
-            TransferSheet(item: item)
+            if item.action == .preview {
+                NavigationStack {
+                    TransferSheet(item: item)
+                        .navigationTitle(item.url.lastPathComponent)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { presentation = nil }
+                            }
+                        }
+                }
+            } else { TransferSheet(item: item) }
         }
         .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in
             guard let record = retry else { return }
             retry = nil
             guard case let .success(url) = result else { return }
             // Some export providers return the destination without a read grant.
-            // The user must re-select that file before opening the share sheet.
+            // Resume the original action only after the user re-selects the same file.
             guard record.matches(url), session.transfers.contains(where: { $0.id == record.id }),
-                  let item = TransferPresentation(url: url, share: true) else {
+                  let item = TransferPresentation(url: url, action: retryAction) else {
                 unavailable = true
                 return
             }
-            presentation = item
+            show(item)
         }
         .fileDialogDefaultDirectory(retry?.document?.deletingLastPathComponent())
         .alert("File unavailable", isPresented: $unavailable) {
@@ -109,7 +137,7 @@ struct TransfersScreen: View {
             Button("Cancel", role: .cancel) { retry = nil }
         } message: {
             if let retry {
-                Text("Select “\(retry.name)” in Files to allow sharing.")
+                Text("Select “\(retry.name)” in Files to allow access.")
             } else {
                 Text("The file may have moved or access has expired.")
             }
@@ -136,10 +164,13 @@ struct TransfersScreen: View {
 
     private func actions(_ record: TransferRecord) -> some View {
         Menu {
-            Button { present(record, share: false) } label: {
+            Button { present(record, action: .openWith) } label: {
+                Label("Open with…", systemImage: "arrow.up.forward.app")
+            }.disabled(record.document == nil)
+            Button { present(record, action: .folder) } label: {
                 Label("Open containing folder", systemImage: "folder")
             }.disabled(record.document == nil)
-            Button { present(record, share: true) } label: {
+            Button { present(record, action: .share) } label: {
                 Label("Share", systemImage: "square.and.arrow.up")
             }.disabled(record.document == nil)
             Divider()
@@ -155,14 +186,23 @@ struct TransfersScreen: View {
         .accessibilityIdentifier("transfer.actions")
     }
 
-    private func present(_ record: TransferRecord, share: Bool) {
+    private func present(_ record: TransferRecord, action: TransferAction) {
         retry = nil
-        guard let url = record.document, let item = TransferPresentation(url: url, share: share) else {
-            if share { retry = record }
+        guard let url = record.document, let item = TransferPresentation(url: url, action: action) else {
+            if action != .folder && record.document != nil { retry = record; retryAction = action }
             unavailable = true
             return
         }
-        presentation = item
+        show(item)
+    }
+
+    private func show(_ item: TransferPresentation) {
+        if item.action == .openWith ||
+            (item.action == .preview && !QLPreviewController.canPreview(item.url as NSURL)) {
+            openIn = item
+        } else {
+            presentation = item
+        }
     }
 
     private func empty(_ action: @escaping () -> Void) -> some View {
@@ -212,17 +252,19 @@ struct TransfersScreen: View {
 
 // Hold the security scope only while the system sheet is using this document.
 // The history never keeps a bookmark, a grant, or a copy of the file.
+private enum TransferAction { case preview, openWith, folder, share }
+
 private final class TransferPresentation: Identifiable {
     let url: URL
-    let share: Bool
+    let action: TransferAction
     private let scoped: Bool
 
-    init?(url: URL, share: Bool) {
+    init?(url: URL, action: TransferAction) {
         guard url.isFileURL, !url.hasDirectoryPath else { return nil }
         self.url = url
-        self.share = share
+        self.action = action
         scoped = url.startAccessingSecurityScopedResource()
-        if share && !FileManager.default.isReadableFile(atPath: url.path) { return nil }
+        if action != .folder && !FileManager.default.isReadableFile(atPath: url.path) { return nil }
     }
 
     deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -231,8 +273,25 @@ private final class TransferPresentation: Identifiable {
 private struct TransferSheet: UIViewControllerRepresentable {
     let item: TransferPresentation
 
+    final class Source: NSObject, QLPreviewControllerDataSource {
+        let item: TransferPresentation
+        init(_ item: TransferPresentation) { self.item = item }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+            item.url as NSURL
+        }
+    }
+    func makeCoordinator() -> Source { Source(item) }
+
     func makeUIViewController(context: Context) -> UIViewController {
-        if item.share { return UIActivityViewController(activityItems: [item.url], applicationActivities: nil) }
+        if item.action == .preview {
+            let preview = QLPreviewController()
+            preview.dataSource = context.coordinator
+            return preview
+        }
+        if item.action == .share {
+            return UIActivityViewController(activityItems: [item.url], applicationActivities: nil)
+        }
         // Files can start in a provider's folder without requesting permission for its contents.
         let browser = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
         browser.directoryURL = item.url.deletingLastPathComponent()
@@ -240,6 +299,46 @@ private struct TransferSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIViewController, context: Context) {}
+}
+
+// Anchor the system Open In menu in this window, including iPad split view.
+// Keep both the controller and the document security scope alive until dismissal.
+private struct OpenInAnchor: UIViewRepresentable {
+    @Binding var item: TransferPresentation?
+    @Binding var noApplication: Bool
+
+    final class Coordinator: NSObject, UIDocumentInteractionControllerDelegate {
+        var controller: UIDocumentInteractionController?
+        var didFinish: (() -> Void)?
+        func documentInteractionControllerDidDismissOpenInMenu(_ controller: UIDocumentInteractionController) {
+            self.controller = nil
+            didFinish?()
+            didFinish = nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> UIView { UIView() }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        let coordinator = context.coordinator
+        guard let current = item, coordinator.controller == nil else { return }
+        let menu = UIDocumentInteractionController(url: current.url)
+        menu.name = current.url.lastPathComponent
+        menu.delegate = coordinator
+        coordinator.controller = menu
+        coordinator.didFinish = { item = nil }
+        DispatchQueue.main.async {
+            let center = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+            guard view.window != nil && menu.presentOpenInMenu(from: center, in: view, animated: true) else {
+                coordinator.controller = nil
+                coordinator.didFinish = nil
+                item = nil
+                noApplication = true
+                return
+            }
+        }
+    }
 }
 
 struct FileEmptyState: View {

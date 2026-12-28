@@ -41,7 +41,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -84,8 +83,6 @@ fun ConnectScreen(
 ) {
     val canConnect = canStartConnection(ui.code, ui.password)
     val scroll = rememberScrollState()
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     BoxWithConstraints(
         modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
         contentAlignment = Alignment.TopCenter,
@@ -141,9 +138,8 @@ fun ConnectScreen(
                 RecentDevicesView(ui.recent, { device ->
                     focus.clearFocus()
                     vm.chooseRecent(device)
-                    scope.launch {
-                        if (ui.reduceMotion || context.reducedMotion()) scroll.scrollTo(0) else scroll.animateScrollTo(0)
-                    }
+                    mode.value = DeviceAction.Control
+                    onAction(DeviceAction.Control)
                 }, vm::removeRecent, onAction = { device, action ->
                     vm.chooseRecent(device)
                     onAction(action)

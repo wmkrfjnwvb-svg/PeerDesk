@@ -6,6 +6,7 @@ import SwiftUI
 final class Account: ObservableObject {
     @Published private(set) var profile: AccountProfile?
     @Published private(set) var book = DeviceBook()
+    @Published private(set) var organization = DeviceOrganization()
     @Published private(set) var busy = false
     @Published private(set) var message: String?
     @Published private(set) var loaded = false
@@ -39,6 +40,7 @@ final class Account: ObservableObject {
 
     private func reset() {
         book = DeviceBook()
+        organization = DeviceOrganization()
         loaded = false
         profile = nil
         access = ""
@@ -117,10 +119,25 @@ final class Account: ObservableObject {
         }
     }
 
+    // Scope presentation preferences to the stable account ID, never to a bearer token.
+    private var organizationKey: String? { profile.map { "book.layout." + $0.id } }
+
+    func organize(_ layout: DeviceOrganization, owner: String) {
+        guard profile?.session == owner, let key = organizationKey else { return }
+        var current = layout
+        current.retain(book)
+        organization = current
+        if let encoded = try? JSONEncoder().encode(current) { UserDefaults.standard.set(encoded, forKey: key) }
+    }
+
     private func fetch() async throws {
         let result: DeviceBook = try await AccountAPI.send("device/book", bearer: access)
         guard result.devices.count <= 200 else { throw AccountError.invalid }
         book = result
+        if let key = organizationKey, let owner = profile?.session {
+            let data = UserDefaults.standard.data(forKey: key) ?? Data()
+            organize((try? JSONDecoder().decode(DeviceOrganization.self, from: data)) ?? DeviceOrganization(), owner: owner)
+        }
         loaded = true
     }
 
@@ -133,7 +150,7 @@ final class Account: ObservableObject {
         }
     }
 
-    func change(_ entry: BookEntry, remove: Bool, owner: String) {
+    func change(_ entry: BookEntry, remove: Bool, owner: String, newGroup: String? = nil) {
         guard profile?.session == owner, loaded else { return }
         perform {
             self.loaded = false
@@ -143,6 +160,11 @@ final class Account: ObservableObject {
                 body: remove ? nil : ["name": entry.name, "favorite": entry.favorite])
             guard response.ok else { throw AccountError.invalid }
             try await self.fetch()
+            if let newGroup, !remove {
+                var layout = self.organization
+                layout.move(entry.code, to: newGroup)
+                self.organize(layout, owner: owner)
+            }
         }
     }
 }

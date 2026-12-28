@@ -286,13 +286,14 @@ struct ConnectScreen: View {
             .filter { !$0.isEmpty }.joined(separator: " · ")
         return HStack(spacing: 6) {
             Button {
-                let selected = session.action
-                session.select(device)
-                session.selectTool(selected)
-                field = .code
-            } label: { deviceLabel(device) }
+                field = nil
+                serverOpen = false
+                session.choose(.desktop, code: device.code, server: device.server)
+                if session.idle && !session.form.ready { requestPassword() }
+            } label: { deviceLabel(device).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .accessibilityHint("Use this device code")
+            .accessibilityHint("Remote control")
+            .accessibilityIdentifier("recent.connect." + device.code)
             .frame(maxWidth: .infinity, alignment: .leading)
             Menu {
                 if !device.server.isEmpty { Text(verbatim: device.server) }

@@ -1,6 +1,7 @@
 package ai.peerdesk.app
 
 import android.app.Application
+import androidx.core.content.edit
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.runtime.*
@@ -40,6 +41,20 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         readBook(JSONObject(prefs.getString(LOCAL, null) ?: """{"devices":[]}"""))
     }.getOrDefault(emptyList()))
         private set
+    var localLayout by mutableStateOf(readLayout(null).retain(local))
+        private set
+    var remoteLayout by mutableStateOf(DeviceOrganization())
+        private set
+
+    private fun layoutKey(user: Profile?) = if (user == null) "layout.local" else "layout.account." + profileKey(user.id)
+    private fun readLayout(user: Profile?) = DeviceOrganization.decode(prefs.getString(layoutKey(user), null))
+
+    fun organize(cloud: Boolean, layout: DeviceOrganization) {
+        val user = if (cloud) owner ?: return else null
+        if (cloud) remoteLayout = layout else localLayout = layout
+        prefs.edit { putString(layoutKey(user), layout.encode()) }
+    }
+
     var remote by mutableStateOf<List<BookDevice>?>(null)
         private set
     var owner by mutableStateOf<Profile?>(null)
@@ -126,26 +141,36 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         if (busy) return
         owner = null
         remote = null
+        remoteLayout = DeviceOrganization()
         runRequest(R.string.account_logout_error) {
             withContext(Dispatchers.IO) { client.logout(current) }
         }
     }
 
-    fun sync(edit: BookDevice? = null, delete: Boolean = false) {
+    fun sync(edit: BookDevice? = null, delete: Boolean = false, newGroup: String? = null) {
         val current = owner ?: return
         runRequest(R.string.book_unavailable) {
             try {
-                remote = withContext(Dispatchers.IO) { client.book(current, edit, delete) }
+                val devices = withContext(Dispatchers.IO) { client.book(current, edit, delete) }
+                if (owner !== current) return@runRequest
+                val layout = readLayout(current)
+                val updated = if (edit != null && layout.group(newGroup) != null) layout.move(edit.code, newGroup) else layout
+                organize(true, updated.retain(devices))
+                remote = devices
             } catch (_: Unauthorized) {
                 owner = null
                 remote = null
+                remoteLayout = DeviceOrganization()
                 issue = R.string.account_expired
             }
         }
     }
 
-    fun editLocal(device: BookDevice, delete: Boolean) {
+    fun editLocal(device: BookDevice, delete: Boolean, newGroup: String? = null) {
         local = local.edited(device, delete)
-        prefs.edit().putString(LOCAL, writeBook(local).toString()).apply()
+        val layout = if (localLayout.group(newGroup) != null) localLayout.move(device.code, newGroup) else localLayout
+        val updated = layout.retain(local)
+        if (updated != localLayout) organize(false, updated)
+        prefs.edit { putString(LOCAL, writeBook(local).toString()) }
     }
 }

@@ -15,6 +15,10 @@ struct DevicesScreen: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var searching: Bool
     @AppStorage("localBook") private var data = Data()
+    @AppStorage("localBook.layout") private var layoutData = Data()
+    @State private var selections: [String: String] = [:]
+    @State private var filtersByBook: [String: DeviceOrganization.Filter] = [:]
+    @State private var organizer: Selection?
     @State private var search = ""
     @State private var favorites = false
     @State private var editor: Selection?
@@ -22,6 +26,16 @@ struct DevicesScreen: View {
 
     private var local: DeviceBook {
         (try? JSONDecoder().decode(DeviceBook.self, from: data)) ?? DeviceBook()
+    }
+
+    private func organization(_ owner: String?) -> DeviceOrganization {
+        if owner != nil { return account.organization }
+        return (try? JSONDecoder().decode(DeviceOrganization.self, from: layoutData)) ?? DeviceOrganization()
+    }
+
+    private func organize(_ layout: DeviceOrganization, owner: String?) {
+        if let owner { account.organize(layout, owner: owner) }
+        else if let encoded = try? JSONEncoder().encode(layout) { layoutData = encoded }
     }
 
     var body: some View {
@@ -76,10 +90,20 @@ struct DevicesScreen: View {
                 } label: { Label("Add device", systemImage: "plus") }
             }
         }
+        .sheet(item: $organizer) { request in
+            let key = request.owner ?? "local"
+            let layout = organization(request.owner)
+            let selection = request.entry.map { layout.members[$0.code] ?? "" } ?? selections[key]
+            GroupChooser(layout: layout, selected: selection, moving: request.entry) { result, selected in
+                organize(result, owner: request.owner)
+                if request.entry == nil { selections[key] = selected }
+            }
+        }
         .sheet(item: $editor) { target in
             let book = target.owner == nil ? local : account.book
             EntryEditor(target: target, book: book) { entry in
-                change(entry, owner: target.owner)
+                change(entry, owner: target.owner, adding: target.entry == nil)
+                filtersByBook[target.owner ?? "local"] = nil
                 search = ""
                 if !entry.favorite { favorites = false }
             }
@@ -131,9 +155,15 @@ struct DevicesScreen: View {
     }
 
     private func group(_ book: DeviceBook, owner: String?, inline: Bool) -> some View {
-        let entries = book.matching(search).filter { !favorites || $0.favorite }
+        let key = owner ?? "local"
+        let layout = organization(owner)
+        let selected = selections[key].flatMap { $0.isEmpty || layout.group($0) != nil ? $0 : nil }
+        let filter = filtersByBook[key] ?? .all
+        let recent = session.history.devices.filter { $0.server == session.form.endpoint }
+        let entries = layout.visible(book.matching(search).filter { !favorites || $0.favorite },
+                                     selected: selected, filter: filter, recent: recent)
         let suspended = owner != nil && (account.busy || !account.loaded)
-        let suggestions = owner == nil && !favorites && search.isEmpty
+        let suggestions = owner == nil && !favorites && search.isEmpty && selected == nil && filter == .all
             ? book.suggestions(in: session.history.devices, endpoint: session.form.endpoint) : []
         return VStack(alignment: .leading, spacing: 8) {
             if owner != nil || !book.devices.isEmpty || account.profile != nil {
@@ -160,6 +190,14 @@ struct DevicesScreen: View {
                     }
                 }.frame(minHeight: 36)
             }
+            if !book.devices.isEmpty || !layout.groups.isEmpty {
+                BookControls(layout: layout, selected: selected, filter: filter,
+                             open: { organizer = Selection(owner: owner, entry: nil) },
+                             apply: { result, chosen in
+                                 organize(result, owner: owner)
+                                 filtersByBook[key] = chosen
+                             }).disabled(suspended)
+            }
             if entries.isEmpty && !suspended && suggestions.isEmpty {
                 VStack(spacing: 12) {
                     if book.devices.isEmpty {
@@ -174,14 +212,19 @@ struct DevicesScreen: View {
                         Image(systemName: "magnifyingglass").font(.title2)
                             .foregroundStyle(Color.peerMuted).accessibilityHidden(true)
                         Text("No matching devices").font(.subheadline).foregroundStyle(Color.peerMuted)
-                        Button("Reset filters") { search = ""; favorites = false }
+                        Button("Reset filters") {
+                            search = ""
+                            favorites = false
+                            selections[key] = nil
+                            filtersByBook[key] = nil
+                        }
                             .buttonStyle(PeerActionStyle(subtle: true))
                     }
                 }.frame(maxWidth: .infinity).padding(.vertical, 24)
             } else {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(entries) { entry in
-                        deviceCard(entry, owner: owner, inline: inline)
+                        deviceCard(entry, owner: owner, inline: inline, group: layout.group(layout.members[entry.code])?.name)
                     }
                 }.disabled(suspended)
             }
@@ -193,39 +236,42 @@ struct DevicesScreen: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Add from recent devices").font(.headline).padding(.top, 8)
             ForEach(suggestions) { peer in
-                Button {
-                    editor = Selection(owner: nil, entry: nil, suggestion: peer)
-                } label: {
-                    HStack(spacing: 12) {
-                        if !typeSize.isAccessibilitySize { DeviceArtwork(peer: peer) }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: peer.name.isEmpty ? peer.formattedCode : peer.name)
-                                .font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
-                                .lineLimit(2).truncationMode(.middle)
-                            let parts = [peer.name.isEmpty ? "" : peer.formattedCode, peer.os].filter { !$0.isEmpty }
-                            if !parts.isEmpty {
-                                Text(verbatim: parts.joined(separator: "  ·  ")).font(.footnote.monospacedDigit())
-                                    .foregroundStyle(Color.peerMuted)
+                HStack(spacing: 8) {
+                    Button { select(peer.code, .desktop) } label: {
+                        HStack(spacing: 12) {
+                            if !typeSize.isAccessibilitySize { DeviceArtwork(peer: peer) }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: peer.name.isEmpty ? peer.formattedCode : peer.name)
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
+                                    .lineLimit(2).truncationMode(.middle)
+                                let parts = [peer.name.isEmpty ? "" : peer.formattedCode, peer.os].filter { !$0.isEmpty }
+                                if !parts.isEmpty {
+                                    Text(verbatim: parts.joined(separator: "  ·  ")).font(.footnote.monospacedDigit())
+                                        .foregroundStyle(Color.peerMuted)
+                                }
                             }
+                            Spacer(minLength: 0)
                         }
-                        Spacer(minLength: 0)
-                        Image(systemName: "plus").font(.body.weight(.medium))
-                            .frame(width: 36, height: 36).background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 11))
+                        .frame(minHeight: 60).contentShape(Rectangle())
                     }
-                    .frame(minHeight: 60).contentShape(Rectangle())
+                    .buttonStyle(.plain).accessibilityHint("Remote control")
+                    .accessibilityIdentifier("device.recent.connect." + peer.code)
+                    Button { editor = Selection(owner: nil, entry: nil, suggestion: peer) } label: {
+                        Image(systemName: "plus").toolGlyph().toolTarget()
+                    }
+                    .accessibilityLabel("Add device")
+                    .accessibilityIdentifier("device.recent." + peer.code)
                 }
-                .accessibilityHint("Add device")
-                .accessibilityIdentifier("device.recent." + peer.code)
                 Divider()
             }
         }
     }
 
-    private func deviceCard(_ entry: BookEntry, owner: String?, inline: Bool) -> some View {
+    private func deviceCard(_ entry: BookEntry, owner: String?, inline: Bool, group: String?) -> some View {
         let recent = session.history.devices.first { $0.code == entry.code && $0.server == session.form.endpoint }
         let code: String = [entry.code.prefix(3), entry.code.dropFirst(3).prefix(3), entry.code.suffix(3)].joined(separator: " ")
         let os = recent?.os ?? ""
-        let detail = os.isEmpty ? code : code + "  ·  " + os
+        let detail = [code, os, group ?? ""].filter { !$0.isEmpty }.joined(separator: "  ·  ")
         return DeviceRow(inline: inline, prefix: "device.inline.", destination: entry.name + " · " + code,
                          choose: { select(entry.code, $0) }) {
             Button { select(entry.code, .desktop) } label: {
@@ -253,7 +299,10 @@ struct DevicesScreen: View {
                     Button { select(entry.code, action) } label: { Label(action.title, systemImage: action.icon) }
                 }
                 Divider()
-                Button { editor = Selection(owner: owner, entry: entry) } label: { Label("Edit", systemImage: "pencil") }
+                Button { organizer = Selection(owner: owner, entry: entry) } label: {
+                    Label("Move to group", systemImage: "folder")
+                }
+                Button { editor = Selection(owner: owner, entry: entry) } label: { Label("Rename", systemImage: "pencil") }
                 Button {
                     var copy = entry
                     copy.favorite.toggle()
@@ -273,13 +322,18 @@ struct DevicesScreen: View {
         .overlay(alignment: .top) { Divider() }
     }
 
-    private func change(_ entry: BookEntry, owner: String?, remove: Bool = false) {
+    private func change(_ entry: BookEntry, owner: String?, remove: Bool = false, adding: Bool = false) {
+        let newGroup = adding ? selections[owner ?? "local"] : nil
         if let owner {
-            account.change(entry, remove: remove, owner: owner)
+            account.change(entry, remove: remove, owner: owner, newGroup: newGroup)
         } else {
             var book = local
             if remove { book.remove(entry) } else { book.save(entry) }
             if let encoded = try? JSONEncoder().encode(book) { data = encoded }
+            var layout = organization(nil)
+            if let newGroup { layout.move(entry.code, to: newGroup) }
+            layout.retain(book)
+            organize(layout, owner: nil)
         }
     }
 }
