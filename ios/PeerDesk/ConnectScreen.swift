@@ -374,7 +374,7 @@ struct PasswordPrompt: View {
     @Binding var askingPassword: Bool
     @Binding var approval: ConnectionSelection?
     @Environment(\.scenePhase) private var scene
-    @Environment(\.dynamicTypeSize) private var typeSize
+    let fullScreen: Bool
     @FocusState private var focused: Bool
     @State private var reveal = false
 
@@ -388,7 +388,7 @@ struct PasswordPrompt: View {
         GeometryReader { proxy in
             // Keep the same submit control and field in the hierarchy while
             // the keyboard and the landscape size class change together.
-            let short = typeSize.isAccessibilitySize || proxy.size.height < 310
+            let short = fullScreen || proxy.size.height < 310
             VStack(spacing: 0) {
                 promptHeader(short: short)
                 Divider()
@@ -398,7 +398,7 @@ struct PasswordPrompt: View {
                             HStack(spacing: 12) { destination }.fixedSize()
                             VStack(alignment: .leading, spacing: 6) { destination }
                         }
-                        if !session.form.endpoint.isEmpty || proxy.size.height >= 310 {
+                        if fullScreen || !session.form.endpoint.isEmpty || proxy.size.height >= 310 {
                             Group {
                                 if session.form.endpoint.isEmpty { Text("PeerDesk server") }
                                 else { Text(verbatim: session.form.endpoint) }
@@ -406,7 +406,7 @@ struct PasswordPrompt: View {
                             .font(.footnote).foregroundStyle(Color.peerMuted)
                             .accessibilityIdentifier("home.endpoint")
                         }
-                        password
+                        if !fullScreen { password }
                         Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
                             .font(.subheadline).frame(minHeight: 44)
                             .disabled(session.form.code.count != 9)
@@ -442,11 +442,6 @@ struct PasswordPrompt: View {
             if phase != .active { reveal = false }
         }
         .modifier(PrivacyCover())
-        // An accessibility-size form needs the full sheet even in portrait.
-        // Avoid switching detents under an active secure text field.
-        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(448), .large])
-        .presentationCompactAdaptation(typeSize.isAccessibilitySize ? .sheet : .automatic)
-        .presentationDragIndicator(.visible)
     }
 
     @ViewBuilder private var destination: some View {
@@ -461,8 +456,14 @@ struct PasswordPrompt: View {
                 Image(systemName: "xmark").toolGlyph().toolTarget()
             }
             .accessibilityLabel("Cancel")
-            Text("Password").font(.headline)
-                .frame(maxWidth: .infinity).accessibilityAddTraits(.isHeader)
+            if fullScreen {
+                // Keep the focused secure input outside the scrolling content.
+                // All three controls fit above a landscape keyboard in one row.
+                password.frame(maxWidth: .infinity)
+            } else {
+                Text("Password").font(.headline)
+                    .frame(maxWidth: .infinity).accessibilityAddTraits(.isHeader)
+            }
             if short {
                 Button(action: submitPassword) {
                     Image(systemName: "arrow.right").toolGlyph(.semibold)

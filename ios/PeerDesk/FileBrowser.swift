@@ -168,7 +168,7 @@ struct FileBrowser: View {
             ExportFile(file: item.file) { destination in
                 tool.finishExport(saved: destination != nil, destination: destination)
             }
-                .ignoresSafeArea()
+            .ignoresSafeArea()
         }
     }
 

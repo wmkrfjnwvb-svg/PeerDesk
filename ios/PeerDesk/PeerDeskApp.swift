@@ -102,8 +102,25 @@ private struct Home: View {
     @State private var approval: ConnectionSelection?
     @ObservedObject var session: Session
     @State private var tab = Area.connect
-    @State private var askingPassword = false
+    @State private var passwordSheet = false
+    @State private var passwordScreen = false
     @State private var showingAccount = false
+
+    // Choose the presentation once, before the secure field takes focus.
+    // Rotating or changing the keyboard must not dismiss and reissue approval.
+    private var askingPassword: Binding<Bool> {
+        Binding(get: { passwordSheet || passwordScreen }, set: { show in
+            if !show { passwordSheet = false; passwordScreen = false }
+            else if typeSize.isAccessibilitySize { passwordScreen = true }
+            else { passwordSheet = true }
+        })
+    }
+
+    private func completeApproval() {
+        defer { approval = nil }
+        guard let approved = approval, approved == session.selectedConnection, scene == .active else { return }
+        session.start()
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -122,12 +139,13 @@ private struct Home: View {
                 }
             }
         }
-        .sheet(isPresented: $askingPassword, onDismiss: {
-            defer { approval = nil }
-            guard let approved = approval, approved == session.selectedConnection, scene == .active else { return }
-            session.start()
-        }) {
-            PasswordPrompt(session: session, askingPassword: $askingPassword, approval: $approval)
+        .sheet(isPresented: $passwordSheet, onDismiss: completeApproval) {
+            PasswordPrompt(session: session, askingPassword: $passwordSheet, approval: $approval, fullScreen: false)
+                .presentationDetents([.height(448), .large])
+                .presentationDragIndicator(.visible)
+        }
+        .fullScreenCover(isPresented: $passwordScreen, onDismiss: completeApproval) {
+            PasswordPrompt(session: session, askingPassword: $passwordScreen, approval: $approval, fullScreen: true)
         }
         .tint(.peerAction)
     }
@@ -136,7 +154,7 @@ private struct Home: View {
         switch area {
         case .connect:
             ConnectScreen(session: session, hasSidebar: hasSidebar,
-                          askingPassword: $askingPassword, showingAccount: $showingAccount)
+                          askingPassword: askingPassword, showingAccount: $showingAccount)
         case .devices:
             DevicesScreen(session: session, newConnection: {
                 showingAccount = false
@@ -147,7 +165,7 @@ private struct Home: View {
                 showingAccount = false
                 session.choose(action, code: code)
                 tab = .connect
-                if session.idle && session.form.code.count == 9 { askingPassword = true }
+                if session.idle && session.form.code.count == 9 { askingPassword.wrappedValue = true }
             }
         case .transfers:
             TransfersScreen(isTab: true, openFiles: {
