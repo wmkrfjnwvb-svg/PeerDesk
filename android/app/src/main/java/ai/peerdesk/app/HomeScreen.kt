@@ -70,7 +70,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     if (tool != null) {
         val model = androidx.lifecycle.viewmodel.compose.viewModel<MobileToolModel>()
         DisposableEffect(model, tool) {
-            model.onCompleted = { name, upload -> vm.completed(tool, name, upload) }
+            model.onCompleted = { name, upload, uri -> vm.completed(tool, name, upload, uri) }
             onDispose { model.onCompleted = null }
         }
         MobileToolsScreen(
@@ -162,7 +162,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
                             onNetwork = { settings = SettingsTab.Network; page = Page.Settings },
                             onAction = ::launch, onPrompt = { prompt = it }, host = { HostCard(ui.server) },
                         )
-                        Page.Transfers -> TransferHistory(ui.transfers) {
+                        Page.Transfers -> TransferHistory(ui.transfers, vm::removeTransfer) {
                             // Prepare the Files form only. The user still chooses a device and authenticates.
                             connectionMode.value = DeviceAction.Files
                             page = Page.Connect
@@ -197,9 +197,12 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
 }
 
 @Composable
-private fun TransferHistory(transfers: List<CompletedTransfer>, openFiles: () -> Unit) {
+private fun TransferHistory(
+    transfers: List<CompletedTransfer>, remove: (CompletedTransfer) -> Unit, openFiles: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     var filter by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(transfers.isEmpty()) { if (transfers.isEmpty()) filter = 0 }
     val visible = transfers.filter { filter == 0 || it.upload == (filter == 1) }
     BoxWithConstraints(Modifier.widthIn(max = 960.dp).fillMaxSize()) {
         val compact = maxHeight < 390.dp || LocalDensity.current.fontScale > 1.35f
@@ -235,7 +238,7 @@ private fun TransferHistory(transfers: List<CompletedTransfer>, openFiles: () ->
                     Text(stringResource(R.string.pocket_no_direction), Modifier.fillMaxWidth().padding(vertical = 32.dp),
                         textAlign = TextAlign.Center, color = colors.onSurfaceVariant)
                 }
-                items(visible) { task ->
+                items(visible, key = { it.id }) { task ->
                     Row(Modifier.fillMaxWidth().heightIn(min = 80.dp).padding(vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         val ink = if (task.upload) colors.primary else colors.connected
@@ -246,12 +249,13 @@ private fun TransferHistory(transfers: List<CompletedTransfer>, openFiles: () ->
                         }
                         Column(Modifier.weight(1f).padding(horizontal = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(task.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                            Text(task.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
                             val dir = if (task.upload) R.string.workspace_uploaded_to else R.string.workspace_saved_from
                             Text(stringResource(dir, formatCode(task.code)), style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant)
                         }
-                        Icon(Icons.Default.Check, null, Modifier.size(18.dp), tint = colors.connected)
+                        TransferActions(task) { remove(task) }
                     }
                     HorizontalDivider(Modifier.padding(start = 52.dp), color = colors.outlineVariant)
                 }

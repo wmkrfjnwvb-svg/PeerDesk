@@ -165,7 +165,9 @@ struct FileBrowser: View {
         }
         .sheet(isPresented: $showFolder) { folderDetails }
         .sheet(item: $tool.export, onDismiss: { tool.finishExport(saved: false) }) { item in
-            ExportFile(file: item.file) { saved in tool.finishExport(saved: saved) }
+            ExportFile(file: item.file) { destination in
+                tool.finishExport(saved: destination != nil, destination: destination)
+            }
                 .ignoresSafeArea()
         }
     }
@@ -637,7 +639,7 @@ struct FileBrowser: View {
 
 private struct ExportFile: UIViewControllerRepresentable {
     let file: URL
-    let complete: (Bool) -> Void
+    let complete: (URL?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(complete) }
 
@@ -650,11 +652,11 @@ private struct ExportFile: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let complete: (Bool) -> Void
-        init(_ complete: @escaping (Bool) -> Void) { self.complete = complete }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { complete(false) }
+        let complete: (URL?) -> Void
+        init(_ complete: @escaping (URL?) -> Void) { self.complete = complete }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { complete(nil) }
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            complete(!urls.isEmpty)
+            complete(urls.first)
         }
     }
 }

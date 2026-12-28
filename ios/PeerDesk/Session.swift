@@ -47,6 +47,11 @@ final class Session: ObservableObject {
     @Published private(set) var tool: ToolSession?
     @Published private(set) var transfers: [TransferRecord] = []
 
+    func recordTransfer(_ record: TransferRecord) {
+        transfers = [record] + transfers.prefix(49)
+    }
+
+    func removeTransfer(_ record: TransferRecord) { transfers.removeAll { $0.id == record.id } }
     func clearTransfers() { transfers.removeAll() }
 
     @Published private(set) var remember = false
@@ -287,10 +292,9 @@ final class Session: ObservableObject {
                 notice = String(localized: "Check the device code and password.")
                 return
             }
-            client.onCompleted = { [weak self] record in
-                guard let self else { return }
-                self.transfers.insert(record, at: 0)
-                self.transfers = Array(self.transfers.prefix(50))
+            client.onCompleted = { [weak self, weak client] record in
+                guard let self, let client, self.tool === client else { return }
+                self.recordTransfer(record)
             }
             client.onReady = { [weak self] in self?.authenticated(name: nil, os: nil) }
             tool = client

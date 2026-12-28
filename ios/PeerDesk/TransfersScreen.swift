@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct TransfersScreen: View {
     var isTab = false
@@ -9,6 +11,11 @@ struct TransfersScreen: View {
     @EnvironmentObject private var session: Session
 
     @State private var clearing = false
+    @State private var removing: TransferRecord?
+    @State private var presentation: TransferPresentation?
+    @State private var unavailable = false
+    @State private var retry: TransferRecord?
+    @State private var selecting = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,12 +62,11 @@ struct TransfersScreen: View {
                             }
                             .font(.caption).foregroundStyle(Color.peerMuted)
                         }
+                        .accessibilityElement(children: .combine)
                         Spacer(minLength: 0)
-                        Image(systemName: "checkmark.circle").foregroundStyle(Color.peerSuccess)
-                            .accessibilityHidden(true)
+                        actions(record)
                     }
                     .frame(minHeight: 56)
-                    .accessibilityElement(children: .combine)
                     .listRowBackground(isTab ? Color.peerPage : Color.peerSurface)
                 }
                 .listStyle(.plain)
@@ -70,6 +76,51 @@ struct TransfersScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(MainPageBackground(enabled: isTab))
         .navigationTitle("Transfers")
+        .onChange(of: session.transfers.isEmpty) { _, empty in
+            if empty {
+                direction = 0
+                presentation = nil
+                selecting = false
+                retry = nil
+                removing = nil
+            }
+        }
+        .sheet(item: $presentation) { item in
+            TransferSheet(item: item)
+        }
+        .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in
+            guard let record = retry else { return }
+            retry = nil
+            guard case let .success(url) = result else { return }
+            // Some export providers return the destination without a read grant.
+            // The user must re-select that file before opening the share sheet.
+            guard record.matches(url), session.transfers.contains(where: { $0.id == record.id }),
+                  let item = TransferPresentation(url: url, share: true) else {
+                unavailable = true
+                return
+            }
+            presentation = item
+        }
+        .fileDialogDefaultDirectory(retry?.document?.deletingLastPathComponent())
+        .alert("File unavailable", isPresented: $unavailable) {
+            if retry != nil {
+                Button("Select original file") { selecting = true }
+            }
+            Button("Cancel", role: .cancel) { retry = nil }
+        } message: {
+            if let retry {
+                Text("Select “\(retry.name)” in Files to allow sharing.")
+            } else {
+                Text("The file may have moved or access has expired.")
+            }
+        }
+        .alert("Remove transfer record?", isPresented: Binding(get: { removing != nil },
+               set: { if !$0 { removing = nil } }), presenting: removing) { record in
+            Button("Remove record", role: .destructive) { session.removeTransfer(record) }
+            Button("Cancel", role: .cancel) {}
+        } message: { record in
+            Text(verbatim: record.name) + Text("\n") + Text("Files on both devices will stay intact.")
+        }
         .toolbar {
             if isTab && !session.transfers.isEmpty {
                 ToolbarItem(placement: .primaryAction) { clear }
@@ -81,6 +132,37 @@ struct TransfersScreen: View {
                 }
             }
         }
+    }
+
+    private func actions(_ record: TransferRecord) -> some View {
+        Menu {
+            Button { present(record, share: false) } label: {
+                Label("Open containing folder", systemImage: "folder")
+            }.disabled(record.document == nil)
+            Button { present(record, share: true) } label: {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }.disabled(record.document == nil)
+            Divider()
+            Button(role: .destructive) { removing = record } label: {
+                Label("Remove record", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis").font(.body.weight(.semibold))
+                .foregroundStyle(Color.peerMuted).frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel("More actions")
+        .accessibilityValue(Text(verbatim: record.name))
+        .accessibilityIdentifier("transfer.actions")
+    }
+
+    private func present(_ record: TransferRecord, share: Bool) {
+        retry = nil
+        guard let url = record.document, let item = TransferPresentation(url: url, share: share) else {
+            if share { retry = record }
+            unavailable = true
+            return
+        }
+        presentation = item
     }
 
     private func empty(_ action: @escaping () -> Void) -> some View {
@@ -126,6 +208,38 @@ struct TransfersScreen: View {
             Button("Cancel", role: .cancel) {}
         } message: { Text("Saved files will stay on your device.") }
     }
+}
+
+// Hold the security scope only while the system sheet is using this document.
+// The history never keeps a bookmark, a grant, or a copy of the file.
+private final class TransferPresentation: Identifiable {
+    let url: URL
+    let share: Bool
+    private let scoped: Bool
+
+    init?(url: URL, share: Bool) {
+        guard url.isFileURL, !url.hasDirectoryPath else { return nil }
+        self.url = url
+        self.share = share
+        scoped = url.startAccessingSecurityScopedResource()
+        if share && !FileManager.default.isReadableFile(atPath: url.path) { return nil }
+    }
+
+    deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
+}
+
+private struct TransferSheet: UIViewControllerRepresentable {
+    let item: TransferPresentation
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        if item.share { return UIActivityViewController(activityItems: [item.url], applicationActivities: nil) }
+        // Files can start in a provider's folder without requesting permission for its contents.
+        let browser = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
+        browser.directoryURL = item.url.deletingLastPathComponent()
+        return browser
+    }
+
+    func updateUIViewController(_ controller: UIViewController, context: Context) {}
 }
 
 struct FileEmptyState: View {

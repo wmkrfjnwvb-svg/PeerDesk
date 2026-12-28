@@ -40,6 +40,12 @@ class MobileToolsUiTest {
         var noLocations = false
         var history = false
         var waitingForShell = false
+        fun output(lines: Int) {
+            val buffer = (1..lines).joinToString("\n") { "line $it   processing" } + "\n$ "
+            events.add(org.json.JSONObject().put("type", "screen").put("text", buffer)
+                .put("historyRows", lines - 7).put("cursorRow", 7).put("cursorCol", 2)
+                .put("cursorVisible", true).toString())
+        }
         fun firstFrame() { events.add("""{"type":"screen","text":"$ ","cursorVisible":true}""") }
         var sessions = 0
         val sizes = mutableListOf<Pair<Int, Int>>()
@@ -79,6 +85,7 @@ class MobileToolsUiTest {
                     val copy = java.io.File(c, b).apply { writeText("test") }
                     events.add("""{"type":"downloaded","path":"${copy.absolutePath}","name":"$b"}""")
                 } else events.add("""{"type":"progress","done":1048576,"total":5242880}""")
+                "upload" -> events.add("""{"type":"uploaded","name":"$c"}""")
                 "mkdir" -> events.add("""{"type":"created","name":"$b"}""")
                 "cancel" -> events.add("""{"type":"error","message":"Transfer cancelled"}""")
             }
@@ -139,6 +146,33 @@ class MobileToolsUiTest {
 
     @Test
     @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
+    fun scrollbackRetainsTheReadingPositionUntilReturningToThePrompt() {
+        show(true)
+        insets()
+        peer.output(90)
+        receive()
+        val viewport = app.onNodeWithTag("terminal-viewport")
+        fun position() = viewport.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        app.onNodeWithTag("terminal-scrollbar").assertIsDisplayed()
+        app.onNodeWithTag("terminal-cursor").assertIsDisplayed()
+        val live = position()
+        viewport.performTouchInput { swipeDown() }
+        button(R.string.mt_follow_output).assertIsDisplayed()
+        val older = position()
+        assertTrue(older < live)
+        peer.output(98)
+        receive()
+        assertEquals(older, position(), 1f)
+        app.saveUiShot("terminal-scrollback")
+        button(R.string.mt_follow_output).performClick()
+        app.onNodeWithTag("terminal-cursor").assertIsDisplayed()
+        assertTrue(position() > live)
+        app.onNodeWithTag("terminal-scrollbar").performTouchInput { swipeUp() }
+        button(R.string.mt_follow_output).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w640dp-h320dp-land-xhdpi")
     fun landscapeImeLeavesThePromptAndDraftVisible() {
         show(true)
         insets()
@@ -150,7 +184,8 @@ class MobileToolsUiTest {
         app.onNodeWithText("studio  ~  %").assertIsDisplayed()
         input.assertIsDisplayed().assertIsFocused().assertTextContains("pwd")
         button(R.string.mt_send).performScrollTo().assertHeightIsAtLeast(48.dp)
-        assertTrue(peer.sizes.last().second in 2 until normal.second)
+        app.onNodeWithTag("terminal-screen").assertHeightIsAtLeast(116.dp)
+        assertTrue(peer.sizes.last().second in 6 until normal.second)
         input.performImeAction()
         assertTrue(peer.actions.contains("input" to "pwd\r"))
         insets()
@@ -161,6 +196,27 @@ class MobileToolsUiTest {
         receive()
         app.onNodeWithText("studio  ~  %").assertIsDisplayed()
         button(R.string.mt_close).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w568dp-h320dp-land-xhdpi")
+    fun smallLandscapeTerminalUsesTheHeightAboveTheKeyboardAndSearchIncludesHistory() {
+        show(true)
+        insets()
+        peer.output(100)
+        receive()
+        app.onNodeWithTag("terminal-screen").assertHeightIsAtLeast(244.dp)
+        button(R.string.mt_terminal_tools).performClick()
+        button(R.string.cloud_find).performClick()
+        app.onNode(isFocused() and hasSetTextAction()).performTextInput("line 14 ")
+        receive()
+        app.onNodeWithTag("terminal-cursor").assertIsNotDisplayed()
+        app.saveUiShot("terminal-find-history")
+        button(R.string.pocket_end_find).performClick()
+        insets(192)
+        app.onNodeWithTag("terminal-screen").assertHeightIsAtLeast(100.dp)
+        app.onNodeWithTag("terminal-cursor").assertIsDisplayed()
+        button(R.string.mt_send).performScrollTo().assertIsDisplayed()
+        assertTrue(peer.actions.none { it.first == "input" })
     }
 
     @Test
@@ -307,6 +363,44 @@ class MobileToolsUiTest {
         button(R.string.mt_up).performClick()
         app.onNodeWithText("Documents").assertIsDisplayed()
         text(R.string.mt_upload).assertDoesNotExist()
+    }
+
+    @Test fun historyTracksPickedDocumentsInsteadOfDeletedStagingFiles() {
+        val provider = org.robolectric.Robolectric.setupContentProvider(
+            TransferTestProvider::class.java, "peerdesk.fixture")
+        val original = android.net.Uri.parse("content://peerdesk.fixture/document/Original.txt")
+        val destination = android.net.Uri.parse("content://peerdesk.fixture/document/Renamed.txt")
+        provider.file(original).writeText("sample")
+        peer.finishDownload = true
+        show(false)
+        val results = mutableListOf<Triple<String, Boolean, android.net.Uri?>>()
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        app.runOnIdle {
+            tools.onCompleted = { name, upload, uri -> results.add(Triple(name, upload, uri)) }
+            tools.upload(original)
+        }
+        app.waitUntil(5000) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(75))
+            results.size == 1 || tools.notice?.error == true
+        }
+        assertEquals(1, results.size)
+        receive()
+        app.onNodeWithText(peer.file).performClick()
+        receive()
+        app.runOnIdle {
+            tools.save(null)
+            assertEquals(1, results.size)
+            tools.save(destination)
+        }
+        app.waitUntil(5000) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(75))
+            results.size == 2 || tools.notice?.error == true
+        }
+        assertEquals(Triple("Original.txt", true, original), results.first())
+        assertEquals(Triple("Renamed.txt", false, destination), results.last())
+        assertEquals("sample", provider.file(original).readText())
+        assertEquals("test", provider.file(destination).readText())
     }
 
     @Test fun refreshingLocationsAndDiscardingADownloadRestoresTheListing() {
@@ -572,21 +666,25 @@ class MobileToolsUiTest {
     @Test @Config(qualifiers = "zh-rCN-w1180dp-h820dp-land-hdpi")
     fun toolShellPadLandscape() = toolShell("PadLandscape")
 
+    @OptIn(ExperimentalTestApi::class)
     private fun toolShell(size: String) {
         peer.history = true
         show(true, dark = false)
         app.saveUiShot("terminal-$size")
+        if (size == "PhoneLandscape") button(R.string.mt_terminal_tools).performClick()
         button(R.string.mt_larger).assertIsDisplayed().performClick()
         receive()
         button(R.string.mt_smaller).assertIsDisplayed().performClick()
         if (size == "PhonePortrait") button(R.string.workspace_menu).performClick()
         app.saveUiShot("terminal-menu-$size")
+        if (size == "PhoneLandscape") app.onNode(isPopup()).performKeyInput { pressKey(androidx.compose.ui.input.key.Key.Escape) }
         app.onNodeWithContentDescription(RuntimeEnvironment.getApplication().getString(
             R.string.workspace_switch, RuntimeEnvironment.getApplication().getString(R.string.device_files)
         )).performClick()
         text(R.string.workspace_warn).assertIsDisplayed()
         text(R.string.mt_cancel).performClick()
         if (size == "PhonePortrait") button(R.string.workspace_back).performClick()
+        if (size == "PhoneLandscape") button(R.string.mt_terminal_tools).performClick()
         button(R.string.mt_larger).assertIsDisplayed()
         assertEquals(1, peer.sessions)
     }
@@ -841,7 +939,8 @@ class MobileToolsUiTest {
         val input = app.onNode(hasSetTextAction())
         input.performTextInput("pwd")
         insets(176)
-        button(R.string.mt_close).performClick()
+        button(R.string.workspace_menu).performClick()
+        button(R.string.workspace_end).performScrollTo().performClick()
         text(R.string.workspace_end_title).assertIsDisplayed()
         app.saveUiShot("terminal-confirm-exit")
         text(R.string.mt_cancel).assertHeightIsAtLeast(48.dp).performClick()
@@ -849,7 +948,7 @@ class MobileToolsUiTest {
         assertEquals(0, closed)
         assertEquals(1, peer.sessions)
         insets()
-        button(R.string.mt_close).performClick()
+        button(R.string.workspace_end).performClick()
         text(R.string.workspace_end).assertHeightIsAtLeast(48.dp).performClick()
         assertEquals(1, closed)
         assertTrue(peer.actions.none { it.first == "input" })

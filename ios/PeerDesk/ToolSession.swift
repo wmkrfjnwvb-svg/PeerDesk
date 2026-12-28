@@ -80,6 +80,12 @@ struct TransferRecord: Identifiable {
     let device: String
     let upload: Bool
     let date = Date()
+    var document: URL? = nil
+
+    func matches(_ url: URL) -> Bool {
+        guard let document, document.isFileURL, url.isFileURL else { return false }
+        return document.standardizedFileURL.path == url.standardizedFileURL.path
+    }
 }
 
 struct ToolTransfer: Identifiable {
@@ -90,6 +96,7 @@ struct ToolTransfer: Identifiable {
     var phase: Phase
     var done: UInt64 = 0
     var total: UInt64 = 0
+    var uploadSource: URL? = nil
 }
 
 struct Download: Identifiable {
@@ -226,7 +233,7 @@ final class ToolSession: ObservableObject {
             transfer?.total = total
         case .uploaded(let name):
             guard let job = transfer, job.phase == .sending || job.phase == .cancelling else { return }
-            onCompleted?(TransferRecord(name: name, device: device, upload: true))
+            onCompleted?(TransferRecord(name: name, device: device, upload: true, document: job.uploadSource))
             cleanTransfer()
             refresh()
             message = String(localized: "Uploaded") + " · " + name
@@ -359,7 +366,7 @@ final class ToolSession: ObservableObject {
             pickerFailed()
             return
         }
-        let job = ToolTransfer(folder: staging, name: name, phase: .preparing)
+        let job = ToolTransfer(folder: staging, name: name, phase: .preparing, uploadSource: selected)
         transfer = job
         message = ""
         Task { [weak self] in
@@ -405,9 +412,12 @@ final class ToolSession: ObservableObject {
         }
     }
 
-    func finishExport(saved: Bool) {
+    func finishExport(saved: Bool, destination: URL? = nil) {
         guard let job = transfer, job.phase == .saving else { return }
-        if saved { onCompleted?(TransferRecord(name: job.name, device: device, upload: false)) }
+        if saved {
+            onCompleted?(TransferRecord(name: destination?.lastPathComponent ?? job.name,
+                                        device: device, upload: false, document: destination))
+        }
         message = saved ? String(localized: "Saved") : String(localized: "Save cancelled.")
         cleanTransfer()
     }

@@ -120,4 +120,14 @@
     <string name="view_only_failed">Couldn’t switch modes. Try again.</string>
     <string name="view_only_resume">Resume control</string>
     <string name="view_only_active">View only · Tap the eye to resume control</string>
+    <string name="mt_follow_output">Return to latest output</string>
+    <string name="mt_terminal_tools">Terminal tools</string>
+    <string name="transfer_actions">More options for %1$s</string>
+    <string name="transfer_folder">Open containing folder</string>
+    <string name="transfer_open">Open file</string>
+    <string name="transfer_share">Share</string>
+    <string name="transfer_remove">Remove record</string>
+    <string name="transfer_remove_note">Only the transfer record will be removed. Files on both devices will stay intact.</string>
+    <string name="transfer_unavailable">File unavailable. It may have moved or access has expired.</string>
+    <string name="transfer_no_app">No app available for this action.</string>
 </resources>

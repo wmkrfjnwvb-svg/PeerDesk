@@ -98,7 +98,8 @@ internal class MobileToolModel(
     var path by mutableStateOf(""); private set
     var loading by mutableStateOf(false); private set
     var truncated by mutableStateOf(false); private set
-    var onCompleted: ((String, Boolean) -> Unit)? = null
+    private var uploadSource: Uri? = null
+    var onCompleted: ((String, Boolean, Uri?) -> Unit)? = null
     var transfer by mutableStateOf<TransferStatus?>(null); private set
     var toSave by mutableStateOf<File?>(null); private set
     var promptSave by mutableStateOf(false); private set
@@ -166,8 +167,9 @@ internal class MobileToolModel(
             }
             "uploaded" -> {
                 transfer = null
+                val source = uploadSource
                 cleanStage()
-                onCompleted?.invoke(event.getString("name"), true)
+                onCompleted?.invoke(event.getString("name"), true, source)
                 notice = ToolNotice(message(R.string.mt_uploaded, event.getString("name")))
                 list(path, stack)
             }
@@ -178,7 +180,7 @@ internal class MobileToolModel(
                 promptSave = true
             }
             "screen" -> {
-                page = TerminalPage(event.getString("text"), event.optInt("cursorRow"),
+                page = TerminalPage(event.getString("text"), event.optInt("cursorRow") + event.optInt("historyRows"),
                     event.optInt("cursorCol"), event.optBoolean("cursorVisible"))
                 ready = true
             }
@@ -252,6 +254,7 @@ internal class MobileToolModel(
         return dir
     }
     private fun cleanStage() {
+        uploadSource = null
         val dir = staging ?: return
         staging = null
         viewModelScope.launch(Dispatchers.IO + NonCancellable) { dir.deleteRecursively() }
@@ -340,6 +343,7 @@ internal class MobileToolModel(
                 }
                 ensureActive()
                 if (session == stamp && send("upload", file.absolutePath, selected, file.name)) {
+                    uploadSource = uri
                     transfer = TransferStatus(file.name, total = file.length())
                 } else if (session == stamp) { transfer = null; cleanStage() }
             } catch (e: CancellationException) {
@@ -372,13 +376,19 @@ internal class MobileToolModel(
         transfer = TransferStatus(source.name)
         localCopy = viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) {
+                val savedName = withContext(Dispatchers.IO) {
                     val output = requireNotNull(application.contentResolver.openOutputStream(uri, "wt"))
                     output.use { out -> source.inputStream().use { input -> copyDocument(input, out) } }
+                    // The system picker may rename a file to avoid a collision.
+                    try {
+                        documentInfo(uri)?.name?.takeIf(::safeMobileName)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) { null } ?: source.name
                 }
                 if (stamp == session) {
-                    onCompleted?.invoke(source.name, false)
-                    notice = ToolNotice(message(R.string.mt_saved, source.name))
+                    onCompleted?.invoke(savedName, false, uri)
+                    notice = ToolNotice(message(R.string.mt_saved, savedName))
                     discard()
                 }
             } catch (e: CancellationException) { throw e }

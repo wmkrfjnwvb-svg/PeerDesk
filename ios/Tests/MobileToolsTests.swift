@@ -169,6 +169,33 @@ final class MobileToolsTests: XCTestCase {
         XCTAssertEqual(StoreRelease.check(Data(), appID: 76, bundle: "app", installed: "1"), .unavailable)
     }
 
+    @MainActor
+    func testTransferRemovalUsesIdentityAndNeverDeletesOrPersistsTheDocument() async throws {
+        let suite = "PeerDeskTest." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = Session(defaults: defaults, passwords: MockDevicePasswords())
+        session.clearTransfers()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let content = Data("sample".utf8)
+        try content.write(to: file)
+        let first = TransferRecord(name: "Report.pdf", device: "123 456 789", upload: false, document: file)
+        let next = TransferRecord(name: first.name, device: first.device, upload: false, document: file)
+        XCTAssertTrue(first.matches(file))
+        XCTAssertFalse(first.matches(file.deletingLastPathComponent().appendingPathComponent("other")
+            .appendingPathComponent(file.lastPathComponent)))
+        session.recordTransfer(first)
+        session.recordTransfer(next)
+        session.removeTransfer(first)
+        XCTAssertEqual(session.transfers.map(\.id), [next.id])
+        XCTAssertEqual(session.transfers.first?.document, file)
+        XCTAssertFalse(defaults.dictionaryRepresentation().values.contains { String(describing: $0).contains(file.path) })
+        session.deviceLocked()
+        XCTAssertTrue(session.transfers.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file), content)
+    }
+
     func testOnlyTheRequestedRegularFileCanLeavePrivateStaging() throws {
         let folder = try ToolFiles.temporaryDirectory()
         let other = try ToolFiles.temporaryDirectory()

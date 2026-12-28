@@ -211,7 +211,8 @@ class ProductUiTest {
                 app.onNodeWithText("studio  ~  %").assertIsDisplayed()
                 app.saveUiShot("tools-menu-terminal")
             }
-            icon(R.string.mt_close).assertIsDisplayed().performClick()
+            val end = if (action == R.string.device_terminal) R.string.workspace_end else R.string.mt_close
+            icon(end).assertIsDisplayed().performClick()
             if (action == R.string.device_terminal) {
                 text(R.string.workspace_end_title).assertIsDisplayed()
                 text(R.string.workspace_end).performClick()
@@ -650,6 +651,98 @@ class ProductUiTest {
         app.onNodeWithText("123 456 789", substring = true).assertIsDisplayed()
         app.onNodeWithText("987 654 321", substring = true).assertIsDisplayed()
         app.saveUiShot("transfers-complete")
+    }
+
+    @Test fun sharingUsesTheSystemChooserAndRejectsMissingDocuments() {
+        ready()
+        val provider = org.robolectric.Robolectric.setupContentProvider(
+            TransferTestProvider::class.java, "peerdesk.fixture")
+        val uri = android.net.Uri.parse("content://peerdesk.fixture/document/Selected.txt")
+        provider.file(uri).writeText("fixture")
+        app.runOnIdle {
+            val model = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            model.setCode("123456789")
+            model.setPassword("fixture")
+            model.launchAction(DeviceAction.Files)
+            val tool = checkNotNull(model.ui.value.tool)
+            model.completed(tool, "Selected.txt", true, uri)
+            model.closeTool(tool)
+        }
+        text(R.string.workspace_transfers).performClick()
+        val menu = icon(R.string.transfer_actions, "Selected.txt")
+        menu.performClick()
+        text(R.string.transfer_share).performClick()
+        val host = shadowOf(app.activity)
+        app.waitUntil(5000) { host.peekNextStartedActivity() != null }
+        val chooser = host.nextStartedActivity
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        val intent = checkNotNull(chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java))
+        assertEquals("text/plain", intent.type)
+        assertEquals(uri, intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java))
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, intent.flags)
+        menu.performClick()
+        text(R.string.transfer_folder).performClick()
+        app.waitUntil(5000) { host.peekNextStartedActivity() != null }
+        val browser = host.nextStartedActivity
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, browser.action)
+        assertEquals(uri, browser.getParcelableExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, android.net.Uri::class.java))
+        provider.file(uri).delete()
+        menu.performClick()
+        text(R.string.transfer_share).performClick()
+        app.waitUntil(5000) {
+            app.onAllNodesWithText(app.activity.getString(R.string.transfer_unavailable)).fetchSemanticsNodes().isNotEmpty()
+        }
+        text(R.string.mt_close).performClick()
+        assertEquals(null, host.nextStartedActivity)
+        menu.assertIsEnabled()
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h800dp-port-xhdpi")
+    fun transferActionsKeepFilesAndRemoveOnlyTheChosenRecord() {
+        ready()
+        val uri = android.provider.DocumentsContract.buildDocumentUri("com.android.externalstorage.documents",
+            "primary:Download/会议记录.pdf")
+        val name = "会议记录.pdf"
+        val vm = app.runOnIdle {
+            val model = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            model.setCode("123456789")
+            model.setPassword("fixture")
+            model.launchAction(DeviceAction.Files)
+            val tool = checkNotNull(model.ui.value.tool)
+            model.completed(tool, name, true, uri)
+            model.completed(tool, name, false, uri)
+            model.completed(tool, name, false, uri)
+            model.closeTool(tool)
+            model
+        }
+        val records = vm.ui.value.transfers
+        text(R.string.workspace_transfers).performClick()
+        text(R.string.pocket_downloads).performClick()
+        fun menu() = app.onAllNodesWithContentDescription(app.activity.getString(R.string.transfer_actions, name))[0]
+        menu().assertHeightIsAtLeast(48.dp).performClick()
+        text(R.string.transfer_folder).assertIsEnabled()
+        text(R.string.transfer_share).assertIsEnabled()
+        app.saveUiShot("transfer-actions")
+        text(R.string.transfer_remove).performClick()
+        text(R.string.transfer_remove_note).assertIsDisplayed()
+        app.saveUiShot("transfer-remove")
+        text(R.string.mt_cancel).performClick()
+        assertEquals(records, vm.ui.value.transfers)
+        menu().performClick()
+        text(R.string.transfer_remove).performClick()
+        text(R.string.transfer_remove).performClick()
+        app.onNodeWithText(name).assertIsDisplayed()
+        assertEquals(records.drop(1), vm.ui.value.transfers)
+        assertEquals(uri, vm.ui.value.transfers.first().document)
+        val share = fileIntent(uri, "application/pdf", true)
+        assertEquals(Intent.ACTION_SEND, share.action)
+        assertEquals("application/pdf", share.type)
+        assertEquals(uri, share.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java))
+        assertEquals(uri, share.clipData!!.getItemAt(0).uri)
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, share.flags)
+        val folder = locateTransfer(uri)
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, folder.action)
+        assertEquals(uri, folder.getParcelableExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, android.net.Uri::class.java))
     }
 
     @Test @Config(qualifiers = "w320dp-h480dp-port-xhdpi")

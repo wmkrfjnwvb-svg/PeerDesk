@@ -131,7 +131,7 @@ struct ToolWorkspaceLayout {
     let contentSize: CGSize
     let splitFiles: Bool
 
-    init(size: CGSize, largeType: Bool) {
+    init(size: CGSize, largeType: Bool, terminal: Bool = false) {
         let rail = SidebarLayout(width: size.width, compactHeight: size.height < 480,
                                  largeType: largeType, labelsFit: size.height >= 360)
         leading = rail.leading
@@ -141,11 +141,11 @@ struct ToolWorkspaceLayout {
         directAlternate = leading && (146..<200).contains(size.height)
         if !leading { navigation = .header }
         else if size.height < 200 { navigation = .menu }
-        else if size.height < 304 { navigation = .compactRail }
+        else if size.height < 304 || (terminal && size.height < 480) { navigation = .compactRail }
         else { navigation = .fullRail }
-        labeled = rail.labeled
+        labeled = rail.labeled && navigation == .fullRail
         captions = navigation == .fullRail && !labeled && !largeType && size.height >= 328
-        barWidth = rail.sidebarWidth
+        barWidth = leading && !labeled ? 60 : rail.sidebarWidth
         contentSize = CGSize(width: max(0, size.width - (leading ? barWidth + 1 : 0)),
                              height: max(0, size.height - (leading ? (navigation == .fullRail ? 49 : 0) : 53)))
         splitFiles = contentSize.width >= 620 && !largeType
@@ -153,16 +153,18 @@ struct ToolWorkspaceLayout {
 }
 
 /// The editor lives at the remote cursor. The only toolbar outside
-/// the terminal is the horizontal key strip, also with the keyboard up.
+/// the terminal moves to the side on short, wide keyboards.
 struct TerminalLayout {
     let inlineNotice: Bool
     let inset: CGFloat
     let stripHeight: CGFloat
+    let sideKeys: Bool
 
     init(size: CGSize, notice: Bool = false) {
         inlineNotice = notice && size.height < 180
-        inset = size.height < 180 ? 4 : size.height < 360 ? 8 : 14
-        stripHeight = size.height < 180 ? 44 : 54
+        sideKeys = size.height < 224 && size.width >= 398
+        inset = size.height < 224 ? 4 : size.height < 480 ? 8 : 14
+        stripHeight = sideKeys ? 0 : size.height < 480 ? 44 : 54
     }
 
     /// Clamp stale coordinates while a new grid propagates after rotation.
@@ -171,7 +173,7 @@ struct TerminalLayout {
         let col = min(max(0, screen.cursorCol ?? 0), max(0, screen.cols))
         let row = min(max(0, screen.cursorRow ?? (screen.rows - 1)), max(0, screen.rows - 1))
         let x = CGFloat(col) * cell.width
-        let y = CGFloat(row) * cell.height
+        let y = CGFloat(row + screen.historyOffset) * cell.height
         return CGPoint(x: x + cell.width > available.width + 0.5 ? 0 : x,
                        y: x + cell.width > available.width + 0.5 ? y + cell.height : y)
     }

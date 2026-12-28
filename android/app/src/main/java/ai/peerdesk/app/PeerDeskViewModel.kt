@@ -2,6 +2,7 @@ package ai.peerdesk.app
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import android.os.SystemClock
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
@@ -31,7 +32,9 @@ sealed interface EndNotice {
     data object NoSurface : EndNotice
 }
 
-data class CompletedTransfer(val name: String, val code: String, val upload: Boolean)
+class CompletedTransfer(val name: String, val code: String, val upload: Boolean, val document: Uri? = null) {
+    val id = java.util.UUID.randomUUID()
+}
 
 data class UiState(
     val phase: Phase = Phase.Connect,
@@ -269,10 +272,15 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         rememberVerified(updated)
     }
 
-    // Keep only completed operations in memory. Never retain a URI, a path or credentials.
-    fun completed(tool: ToolSession, name: String, upload: Boolean) = _ui.update { state ->
-        if (state.tool !== tool) state else state.copy(
-            transfers = (listOf(CompletedTransfer(name, state.code, upload)) + state.transfers).take(40))
+    // Only the user's picked document, never a staging file or a persistent storage grant.
+    fun completed(tool: ToolSession, name: String, upload: Boolean, document: Uri? = null) = _ui.update { state ->
+        if (state.tool !== tool) return@update state
+        val record = CompletedTransfer(name, state.code, upload, document?.takeIf { it.scheme == "content" })
+        state.copy(transfers = (listOf(record) + state.transfers).take(40))
+    }
+
+    fun removeTransfer(record: CompletedTransfer) = _ui.update { state ->
+        state.copy(transfers = state.transfers.filterNot { it.id == record.id })
     }
 
     fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null) else it }

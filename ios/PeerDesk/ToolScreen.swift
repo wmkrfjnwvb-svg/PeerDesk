@@ -27,7 +27,8 @@ struct ToolScreen: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let layout = ToolWorkspaceLayout(size: proxy.size, largeType: typeSize >= .xxLarge)
+            let layout = ToolWorkspaceLayout(size: proxy.size, largeType: typeSize >= .xxLarge,
+                                             terminal: tool.action == .terminal)
             let axis = layout.leading ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             axis {
                 if layout.leading {
@@ -163,7 +164,7 @@ struct ToolScreen: View {
             .accessibilityLabel("Command history").accessibilityIdentifier("terminal.history")
             .disabled(!tool.canType || !canRecall)
             Menu {
-                if !wide || typeSize >= .xxLarge { controls(labeled: true, inMenu: true) }
+                if !wide || typeSize >= .xxLarge { controls(labeled: true) }
                 Button { textSteps = 10 } label: { Label("Reset text size", systemImage: "textformat") }
                 if wide { disconnect(labeled: true) }
             } label: { symbol("ellipsis") }
@@ -336,6 +337,17 @@ struct ToolScreen: View {
             .accessibilityLabel("Larger text")
             .accessibilityValue(Text(verbatim: "\(textSteps * 10)%"))
             .disabled(textSteps >= 18)
+            if inMenu {
+                Button { textSteps = 10 } label: { Label("Reset text size", systemImage: "textformat") }
+                Button { findOutput.toggle() } label: { Label("Find in terminal", systemImage: "magnifyingglass") }
+                    .disabled(!tool.canType)
+                Button { if canRecall { _ = tool.input("\u{1b}[A") } } label: {
+                    Label("Previous command", systemImage: "arrow.up")
+                }.disabled(!tool.canType || !canRecall)
+                Button { if canRecall { _ = tool.input("\u{1b}[B") } } label: {
+                    Label("Next command", systemImage: "arrow.down")
+                }.disabled(!tool.canType || !canRecall)
+            }
         } else {
             let title: LocalizedStringKey = history ? "Back to files" : "Transfers"
             Button { history.toggle() } label: {

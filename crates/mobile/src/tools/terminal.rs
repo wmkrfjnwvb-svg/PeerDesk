@@ -8,6 +8,9 @@ use std::time::Duration;
 
 const COLS: u16 = 80;
 const ROWS: u16 = 24;
+/// History is scoped to this handle. Keep the per-frame JNI/Swift snapshot
+/// bounded even for a long-running command producing continuous output.
+const HISTORY: usize = 512;
 const CELL: CellSize = CellSize {
     width: 8,
     height: 16,
@@ -21,13 +24,13 @@ struct Screen {
 impl Screen {
     fn new() -> Self {
         Self {
-            parser: vt100::Parser::new(ROWS, COLS, 0),
+            parser: vt100::Parser::new(ROWS, COLS, HISTORY),
             expected: None,
         }
     }
     fn snapshot(&mut self, at: u64, bytes: &[u8]) {
         let (rows, cols) = self.parser.screen().size();
-        self.parser = vt100::Parser::new(rows, cols, 0);
+        self.parser = vt100::Parser::new(rows, cols, HISTORY);
         self.parser.process(bytes);
         self.expected = Some(at);
     }
@@ -43,19 +46,53 @@ impl Screen {
         Ok(next)
     }
     fn resize(&mut self, cols: u16, rows: u16) {
-        self.parser.screen_mut().set_size(rows, cols);
+        let screen = self.parser.screen_mut();
+        let (row, _) = screen.cursor_position();
+        if row >= rows && !screen.alternate_screen() {
+            // set_size truncates the bottom. Move the oldest lines into
+            // history first, keeping the active prompt above the keyboard.
+            // A second decoder applies the local scroll without disturbing
+            // a partial UTF-8 character or escape sequence on the wire.
+            let mut local = vt100::Parser::new(1, 1, 0);
+            std::mem::swap(screen, local.screen_mut());
+            local.process(format!("\x1b[{}S", row + 1 - rows).as_bytes());
+            std::mem::swap(screen, local.screen_mut());
+        }
+        screen.set_size(rows, cols);
     }
-    fn draw(&self, events: &Events) {
-        let screen = self.parser.screen();
+
+    fn draw(&mut self, events: &Events) {
+        let screen = self.parser.screen_mut();
         let (rows, cols) = screen.size();
         let (row, col) = screen.cursor_position();
-        let text = screen.rows(0, cols).collect::<Vec<_>>().join("\n");
+        // Screen events can be coalesced. Send a self-contained view, keeping
+        // grid dimensions and the PTY cursor relative to the live page.
+        screen.set_scrollback(HISTORY);
+        let history = screen.scrollback();
+        let mut remaining = history;
+        let mut text = String::new();
+        while remaining > 0 {
+            let count = remaining.min(usize::from(rows));
+            // A row from before rotation can be wider than the current grid.
+            for line in screen.rows(0, u16::MAX).take(count) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            remaining -= count;
+            screen.set_scrollback(remaining);
+        }
+        for (i, line) in screen.rows(0, cols).enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(&line);
+        }
         let text = json_string(&text);
         let visible = !screen.hide_cursor();
         events.send(
             "screen",
             format!(
-                r#","text":{text},"cols":{cols},"rows":{rows},"cursorRow":{row},"cursorCol":{col},"cursorVisible":{visible}"#
+                r#","text":{text},"cols":{cols},"rows":{rows},"historyRows":{history},"cursorRow":{row},"cursorCol":{col},"cursorVisible":{visible}"#
             ),
         );
     }
@@ -146,5 +183,55 @@ mod tests {
         assert!(result.contains("\"cursorCol\":1"));
         assert!(result.contains("\"cols\":48"));
         assert!(!result.contains("\\u001b"));
+    }
+
+    fn frame(screen: &mut Screen) -> String {
+        let events = Events::default();
+        screen.draw(&events);
+        assert_eq!(screen.parser.screen().scrollback(), 0);
+        events.pop().unwrap()
+    }
+
+    #[test]
+    fn history_is_ordered_bounded_and_private_to_the_main_screen() {
+        let mut s = Screen::new();
+        s.resize(22, 3);
+        let lines = (0..HISTORY + 5)
+            .map(|i| format!("line-{i:04}\r\n"))
+            .collect::<String>();
+        let at = s.output(0, lines.as_bytes()).unwrap();
+        let first = frame(&mut s);
+        assert!(first.contains(&format!("\"historyRows\":{HISTORY},")));
+        assert!(first.contains(r#""text":"line-0003\u000aline-0004\u000aline-0005"#));
+        assert!(!first.contains("line-0002"));
+        assert_eq!(first, frame(&mut s));
+        let at = s.output(at, b"\x1b[?1049hfull-screen").unwrap();
+        let alternate = frame(&mut s);
+        assert!(alternate.contains("\"historyRows\":0,"));
+        assert!(!alternate.contains("line-"));
+        s.output(at, b"\x1b[?1049l").unwrap();
+        assert_eq!(first, frame(&mut s));
+        s.snapshot(77, b"fresh");
+        let fresh = frame(&mut s);
+        assert!(fresh.contains("fresh") && !fresh.contains("line-"));
+    }
+
+    #[test]
+    fn a_smaller_keyboard_viewport_preserves_the_prompt_and_pending_utf8() {
+        let mut s = Screen::new();
+        s.resize(24, 4);
+        let at = s
+            .output(0, b"long-first-row\r\nsecond\r\nthird\r\n$ \xe4")
+            .unwrap();
+        s.resize(9, 2);
+        s.output(at, b"\xbd\xa0").unwrap();
+        let view = frame(&mut s);
+        assert!(
+            view.contains(r#"long-first-row\u000asecond\u000athird\u000a$ 你"#),
+            "{view}"
+        );
+        assert!(view.contains("\"historyRows\":2,\"cursorRow\":1,"));
+        s.resize(80, 24);
+        assert!(frame(&mut s).contains(r#"third\u000a$ 你"#));
     }
 }

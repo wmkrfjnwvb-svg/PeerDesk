@@ -314,6 +314,26 @@ final class MobileLayoutTests: XCTestCase {
         }
     }
 
+    func testTranscriptOffsetsAndShortLandscapeKeyStrip() throws {
+        let json = #"{"type":"screen","text":"a\nb\nc\n$ ","cols":80,"rows":8,"historyRows":2,"cursorRow":1,"cursorCol":2,"cursorVisible":true}"#
+        guard case .screen(let screen) = try JSONDecoder().decode(ToolEvent.self, from: Data(json.utf8))
+        else { return XCTFail("Missing terminal frame") }
+        let cell = CGSize(width: 8, height: 18)
+        let size = CGSize(width: 640, height: 120)
+        let tool = ToolWorkspaceLayout(size: size, largeType: false, terminal: true)
+        let layout = TerminalLayout(size: tool.contentSize)
+        XCTAssertTrue(layout.sideKeys)
+        XCTAssertEqual(layout.stripHeight, 0)
+        XCTAssertEqual(screen.cursor(cell: cell)?.origin, CGPoint(x: 16, y: 54))
+        XCTAssertEqual(TerminalLayout.insertion(screen: screen, available: size, cell: cell),
+                       CGPoint(x: 16, y: 54))
+        let wide = CGSize(width: 844, height: 360)
+        let shell = ToolWorkspaceLayout(size: wide, largeType: false, terminal: true)
+        XCTAssertEqual(shell.contentSize.height, wide.height)
+        XCTAssertEqual(TerminalLayout(size: shell.contentSize).stripHeight, 44)
+        XCTAssertFalse(TerminalLayout(size: CGSize(width: 320, height: 210)).sideKeys)
+    }
+
     func testTerminalGridMatchesVisibleSpaceAndWireLimits() {
         let cell = CGSize(width: 8, height: 18)
         XCTAssertEqual(TerminalGrid(available: CGSize(width: 639.9, height: 179.9), cell: cell),

@@ -67,11 +67,13 @@ struct TerminalFrame: Decodable, Equatable {
     let cols, rows: Int
     let cursorRow, cursorCol: Int?
     let cursorVisible: Bool?
+    var historyRows: Int? = nil
+    var historyOffset: Int { min(512, max(0, historyRows ?? 0)) }
 
     func cursor(cell: CGSize) -> CGRect? {
         guard cursorVisible == true, let col = cursorCol, let row = cursorRow,
               col >= 0, col < cols, row >= 0, row < rows else { return nil }
-        return CGRect(x: cell.width * CGFloat(col), y: cell.height * CGFloat(row),
+        return CGRect(x: cell.width * CGFloat(col), y: cell.height * CGFloat(row + historyOffset),
                       width: cell.width, height: cell.height)
     }
 }

@@ -17,7 +17,7 @@ struct TerminalScreen: View {
     @State private var draft = ""
     @State private var proposedPaste: String?
     @State private var hidden = false
-    @State private var followNextFrame = false
+    @State private var reading = false
     @State private var typing = false
     @State private var composing = false
     @State private var caret = CGRect.zero
@@ -52,7 +52,12 @@ struct TerminalScreen: View {
                         Spacer(minLength: 0)
                     }.padding(.horizontal, 16).frame(height: 44).background(Color.peerNav)
                 }
-                display(font: font, cell: cell, inset: layout.inset, matches: matches)
+                HStack(spacing: 0) {
+                    display(font: font, cell: cell, inset: layout.inset, matches: matches)
+                    if layout.sideKeys && !finding && !tool.ended {
+                        sideKeys(layout).disabled(!tool.canType)
+                    }
+                }
                 if tool.ended {
                     HStack(spacing: 4) {
                         ToolNotice(message: status, expanded: $showMessage)
@@ -64,7 +69,7 @@ struct TerminalScreen: View {
                     if !tool.message.isEmpty && !layout.inlineNotice {
                         ToolNotice(message: tool.message, expanded: $showMessage)
                     }
-                    if !finding { shortcuts(layout).disabled(!tool.canType) }
+                    if !finding && !layout.sideKeys { shortcuts(layout).disabled(!tool.canType) }
                 }
             }
         }
@@ -96,7 +101,7 @@ struct TerminalScreen: View {
                 proposedPaste = nil
                 hasDraft = false
                 showMessage = false
-                followNextFrame = false
+                reading = false
             }
         }
         .onDisappear { draft = ""; proposedPaste = nil; hasDraft = false }
@@ -225,10 +230,17 @@ struct TerminalScreen: View {
                     }
                     .frame(minWidth: available.width, minHeight: available.height, alignment: .topLeading)
                     .padding(inset)
+                    .id("terminal.contents")
+                    .background(GeometryReader { box in
+                        Color.clear.preference(key: TerminalBounds.self,
+                            value: box.frame(in: .named("terminal.viewport")))
+                    })
                     .contentShape(Rectangle())
                     .simultaneousGesture(TapGesture().onEnded {
                         if finding { finding = false }
+                        reading = false
                         if !editing { setKeyboard(true) }
+                        scroller.scrollTo("cursor")
                     })
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -247,15 +259,22 @@ struct TerminalScreen: View {
                         .accessibilityIdentifier("terminal.opening")
                     }
                 }
+                .coordinateSpace(name: "terminal.viewport")
+                .scrollIndicators(.hidden, axes: .vertical)
+                .modifier(TerminalScrollBar(scroller: scroller, reading: $reading,
+                                            finding: finding, height: geometry.size.height))
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: target) { _, point in
                     if point != nil { scroller.scrollTo("terminal.match") }
                 }
-                .onChange(of: finding) { _, active in if !active { scroller.scrollTo("cursor") } }
-                .onChange(of: point) { _, _ in if editing && !finding { scroller.scrollTo("cursor") } }
-                .onChange(of: tool.screen) { previous, _ in
-                    if followNextFrame || previous == nil { scroller.scrollTo("cursor") }
-                    followNextFrame = false
+                .onChange(of: finding) { _, active in
+                    if !active { reading = false; scroller.scrollTo("cursor") }
+                }
+                .onChange(of: draft) { _, _ in
+                    if !finding { reading = false; scroller.scrollTo("cursor") }
+                }
+                .onChange(of: point) { _, _ in
+                    if !reading && !finding { scroller.scrollTo("cursor") }
                 }
                 .task(id: tool.canType ? grid : nil) {
                     guard tool.canType else { return }
@@ -263,7 +282,7 @@ struct TerminalScreen: View {
                     try? await Task.sleep(for: .milliseconds(90))
                     guard !Task.isCancelled else { return }
                     tool.resize(grid)
-                    if !finding { scroller.scrollTo("cursor") }
+                    if !finding && !reading { scroller.scrollTo("cursor") }
                 }
             }
         }
@@ -278,29 +297,56 @@ struct TerminalScreen: View {
                 .frame(height: 44)
                 .disabled(composing)
             Divider().frame(height: 22)
-            Button {
-                let restore = editing
-                setKeyboard(false)
-                hidden.toggle()
-                if restore { setKeyboard(true) }
-            } label: {
-                Image(systemName: hidden ? "eye" : "eye.slash")
-                    .toolGlyph().foregroundStyle(hidden ? Color.peerAction : Color.peerMuted).toolTarget()
-            }
-            .accessibilityLabel(hidden ? Text("Show input") : Text("Hide input"))
-            .disabled(composing)
-            Button { setKeyboard(!editing) } label: {
-                Image(systemName: editing ? "keyboard.chevron.compact.down" : "keyboard")
-                    .toolGlyph().toolTarget()
-                    .foregroundStyle(editing ? Color.peerAction : Color.peerMuted)
-                    .background(editing ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-            }
-            .accessibilityLabel(editing ? Text("Hide keyboard") : Text("Keyboard"))
-            .accessibilityIdentifier(editing ? "terminal.hideKeyboard" : "terminal.keyboard")
+            toggleMask
+            toggleKeyboard
         }
         .padding(.horizontal, 8)
         .frame(height: layout.stripHeight)
         .overlay(alignment: .top) { Divider() }
+    }
+
+    private var toggleMask: some View {
+        Button {
+            let restore = editing
+            setKeyboard(false)
+            hidden.toggle()
+            if restore { setKeyboard(true) }
+        } label: {
+            Image(systemName: hidden ? "eye" : "eye.slash")
+                .toolGlyph().foregroundStyle(hidden ? Color.peerAction : Color.peerMuted).toolTarget()
+        }
+        .accessibilityLabel(hidden ? Text("Show input") : Text("Hide input"))
+        .disabled(composing)
+    }
+
+    private var toggleKeyboard: some View {
+        Button { setKeyboard(!editing) } label: {
+            Image(systemName: editing ? "keyboard.chevron.compact.down" : "keyboard")
+                .toolGlyph().toolTarget()
+                .foregroundStyle(editing ? Color.peerAction : Color.peerMuted)
+                .background(editing ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .accessibilityLabel(editing ? Text("Hide keyboard") : Text("Keyboard"))
+        .accessibilityIdentifier(editing ? "terminal.hideKeyboard" : "terminal.keyboard")
+    }
+
+    private func sideKeys(_ layout: TerminalLayout) -> some View {
+        VStack(spacing: 0) {
+            ScrollView(.vertical) {
+                VStack(spacing: 0) {
+                    if layout.inlineNotice {
+                        ToolNotice(message: tool.message, expanded: $showMessage, compact: true)
+                    }
+                    toggleMask
+                    keyButtons
+                }
+                .disabled(composing)
+            }
+            .scrollIndicatorsFlash(onAppear: true)
+            toggleKeyboard
+        }
+        .frame(width: 60)
+        .overlay(alignment: .leading) { Divider() }
     }
 
     @ViewBuilder private var keyButtons: some View {
@@ -321,7 +367,7 @@ struct TerminalScreen: View {
 
     private func key(_ label: String, _ code: String?) -> some View {
         Button { submit(code) } label: {
-            Text(verbatim: label).font(.subheadline.weight(.medium)).lineLimit(1)
+            Text(verbatim: label).font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
                 .foregroundStyle(Color.peerInk)
                 .padding(.horizontal, 9).frame(minWidth: 40, minHeight: 38)
                 .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 8))
@@ -334,7 +380,80 @@ struct TerminalScreen: View {
         guard tool.canType, !composing else { return }
         let input = TerminalInput(draft: draft, hidden: hidden, shortcut: shortcut)
         let sent = tool.input(input.payload)
-        if sent { followNextFrame = true }
+        if sent { reading = false }
         if input.clearsDraft(sent: sent) { draft = "" }
+    }
+}
+
+private struct TerminalBounds: PreferenceKey {
+    static let defaultValue = CGRect.zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
+// Keep measuring scroll offsets local to the indicator. Scrolling should not
+// rebuild the highlighted transcript or replace the editor and its IME state.
+private struct TerminalScrollBar: ViewModifier {
+    let scroller: ScrollViewProxy
+    @Binding var reading: Bool
+    let finding: Bool
+    let height: CGFloat
+    @State private var bounds = CGRect.zero
+    @State private var dragOrigin: CGFloat?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .onPreferenceChange(TerminalBounds.self) { rect in
+                bounds = rect
+                if rect.maxY <= height + 2 && dragOrigin == nil { reading = false }
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 6).onChanged { drag in
+                if drag.translation.height > abs(drag.translation.width) && bounds.height > height {
+                    reading = true
+                }
+            })
+            .overlay(alignment: .trailing) {
+                if height > 0 && bounds.height > height + 2 { handle }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if reading && !finding && bounds.maxY > height + 2 {
+                    Button {
+                        reading = false
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            scroller.scrollTo("terminal.contents", anchor: .bottomLeading)
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down").font(.footnote.bold())
+                            .foregroundStyle(Color.terminalInk).frame(width: 32, height: 32)
+                            .background(Color(white: 0.25), in: Circle()).toolTarget()
+                    }
+                    .padding(.trailing, 14)
+                    .accessibilityLabel("Return to latest output")
+                    .accessibilityIdentifier("terminal.follow")
+                }
+            }
+    }
+
+    private var handle: some View {
+        let fraction = min(1, max(0, -bounds.minY / max(1, bounds.height - height)))
+        let thumb = min(height, max(23, height * height / max(1, bounds.height)))
+        let travel = max(1, height - thumb)
+        return Capsule().fill(Color.terminalInk.opacity(reading ? 0.76 : 0.45))
+            .frame(width: reading ? 4 : 3, height: thumb)
+            .offset(y: travel * fraction)
+            .padding(.trailing, 3)
+            .frame(width: 18, height: height, alignment: .topTrailing)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { drag in
+                    if dragOrigin == nil { dragOrigin = fraction }
+                    let target = min(1, max(0, (dragOrigin ?? fraction) + drag.translation.height / travel))
+                    reading = target < 1
+                    scroller.scrollTo("terminal.contents", anchor: UnitPoint(x: 0, y: target))
+                }.onEnded { _ in
+                    dragOrigin = nil
+                    reading = bounds.maxY > height + 2
+                })
+            .accessibilityHidden(true)
     }
 }

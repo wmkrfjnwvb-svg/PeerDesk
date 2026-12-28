@@ -119,10 +119,15 @@ internal fun MobileToolsScreen(
     BoxWithConstraints(Modifier.fillMaxSize().background(colors.surface).safeDrawingPadding()) {
         val compact = maxHeight < 430.dp
         val scale = LocalDensity.current.fontScale
-        val rail = onSwitch != null && maxHeight >= 96.dp && maxWidth >= 560.dp && (compact || maxWidth >= 600.dp)
+        val smallShell = terminal && maxHeight < 480.dp && maxWidth >= 464.dp
+        val rail = onSwitch != null && maxHeight >= 96.dp &&
+            (smallShell || maxWidth >= 600.dp || compact && maxWidth >= 560.dp)
+        val height = maxHeight
+        val wideTerminal = smallShell && model.ready && rail
         val expandedRail = rail && maxHeight >= 304.dp && maxWidth >= 1100.dp && scale <= 1.25f
         val railWidth = when {
             !rail -> 0.dp
+            wideTerminal -> 48.dp
             expandedRail -> 164.dp
             maxHeight < 304.dp || maxWidth < 724.dp -> 48.dp
             else -> toolCaptionWidth(maxHeight)
@@ -155,10 +160,10 @@ internal fun MobileToolsScreen(
                 VerticalDivider(color = colors.outlineVariant)
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                if (!short) ToolHeader(model, terminal, peerName.ifBlank { formatCode(code) }, compact, ::close, ::end, typeSize, switch, rail, width,
+                if (!short && !wideTerminal) ToolHeader(model, terminal, peerName.ifBlank { formatCode(code) }, compact, ::close, ::end, typeSize, switch, rail, width,
                     menu, { menu = it }, { typeSize = it }, prompt)
                 if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (!(terminal && short && model.ready)) model.notice?.let { notice ->
+                if (!(terminal && short && model.ready && !wideTerminal)) model.notice?.let { notice ->
                     val ending = short && terminal && model.ended
                     ToolBanner(notice, compact,
                         Modifier.padding(horizontal = 16.dp, vertical = if (compact) 0.dp else 8.dp),
@@ -168,9 +173,15 @@ internal fun MobileToolsScreen(
                             else -> model::dismiss
                         })
                 }
-                val inlineClose: (() -> Unit)? = if (short) ::close else null
+                val inlineClose: (() -> Unit)? = if (short && !wideTerminal) ::close else null
                 if (terminal) {
-                    TerminalPanel(model, compact, inlineClose, typeSize, prompt)
+                    TerminalPanel(model, compact || wideTerminal, inlineClose, typeSize, prompt,
+                        sideKeys = wideTerminal && height < 224.dp,
+                        tools = if (wideTerminal) { {
+                            CompactTerminalTools(model, prompt, peerName.ifBlank { formatCode(code) }, typeSize) {
+                                typeSize = it
+                            }
+                        } } else null)
                 } else {
                     FilePanel(model, compact, inlineClose, narrow = width < 340.dp, peerLabel = peerName.ifBlank { formatCode(code) }, allowBack = !menu,
                         paired = width >= 690.dp * scale.coerceIn(1f, 1.35f) && !short && scale <= 1.4f,
@@ -208,6 +219,79 @@ internal fun CloseTool(close: () -> Unit) {
 }
 
 @Composable
+private fun TerminalZoom(typeSize: Int, resize: (Int) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    @Composable fun step(delta: Int) {
+        val description = stringResource(if (delta < 0) R.string.mt_smaller else R.string.mt_larger)
+        TextButton(onClick = { resize(typeSize + delta) }, enabled = typeSize + delta in 11..22,
+            modifier = Modifier.size(48.dp).semantics { contentDescription = description },
+            contentPadding = PaddingValues(0.dp)) {
+            Text(if (delta < 0) "−" else "+", maxLines = 1, fontSize = 20.sp)
+        }
+    }
+    step(-1)
+    val reset = stringResource(R.string.cloud_reset)
+    TextButton({ resize(13) }, Modifier.size(48.dp).semantics { contentDescription = reset },
+        contentPadding = PaddingValues(0.dp)) {
+        Text("$typeSize px", style = MaterialTheme.typography.labelMedium,
+            color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    step(1)
+}
+
+@Composable
+private fun TerminalActions(model: MobileToolModel, prompt: PromptState) {
+    val colors = MaterialTheme.colorScheme
+    if (model.ended) return
+    IconButton({ prompt.query = if (prompt.query == null) "" else null }, Modifier.size(48.dp)) {
+        Icon(Icons.Default.Search, stringResource(R.string.cloud_find), Modifier.size(21.dp),
+            if (prompt.query == null) colors.onSurfaceVariant else colors.primary)
+    }
+    Box {
+        var open by remember { mutableStateOf(false) }
+        IconButton({ open = true }, Modifier.size(48.dp), enabled = model.ready) {
+            Icon(painterResource(R.drawable.ic_shell_history), stringResource(R.string.cloud_history),
+                Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+        }
+        DropdownMenu(open, onDismissRequest = { open = false }, shape = ControlShape) {
+            // Navigate the remote shell's own history. Never record command values locally.
+            for (prev in listOf(true, false)) {
+                DropdownMenuItem(text = { Text(stringResource(if (prev) R.string.cloud_prev else R.string.cloud_next)) },
+                    leadingIcon = { Icon(if (prev) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null) },
+                    enabled = !prompt.hidden && prompt.draft.text.isEmpty(),
+                    onClick = {
+                        open = false
+                        prompt.key(if (prev) "\u001b[A" else "\u001b[B")
+                    })
+            }
+        }
+    }
+}
+
+/** In landscape, put infrequent actions in the key strip instead of an entire header. */
+@Composable
+private fun CompactTerminalTools(
+    model: MobileToolModel, prompt: PromptState, peer: String, typeSize: Int, resize: (Int) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton({ open = true }, Modifier.size(48.dp)) {
+            Icon(painterResource(R.drawable.ic_settings_outline), stringResource(R.string.mt_terminal_tools),
+                Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        DropdownMenu(open, onDismissRequest = { open = false }, shape = ControlShape) {
+            Text(peer, Modifier.widthIn(max = 248.dp).padding(horizontal = 14.dp, vertical = 4.dp),
+                maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TerminalZoom(typeSize, resize)
+                TerminalActions(model, prompt)
+            }
+        }
+    }
+}
+
+@Composable
 private fun ToolHeader(
     model: MobileToolModel, terminal: Boolean, peerLabel: String, compact: Boolean, close: () -> Unit,
     end: () -> Unit, typeSize: Int, onSwitch: ((DeviceAction) -> Unit)?, rail: Boolean, width: Dp, menu: Boolean,
@@ -225,54 +309,10 @@ private fun ToolHeader(
     val small = width < 336.dp * scale.coerceIn(1f, 1.5f)
     val portrait = !rail && !compact
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    @Composable fun zoom() {
-        @Composable fun step(delta: Int) {
-            val description = stringResource(if (delta < 0) R.string.mt_smaller else R.string.mt_larger)
-            TextButton(onClick = { resize(typeSize + delta) }, enabled = typeSize + delta in 11..22,
-                modifier = Modifier.size(48.dp).semantics { contentDescription = description },
-                contentPadding = PaddingValues(0.dp)) {
-                Text(if (delta < 0) "−" else "+", maxLines = 1, fontSize = 20.sp)
-            }
-        }
-        step(-1)
-        val reset = stringResource(R.string.cloud_reset)
-        TextButton({ resize(13) }, Modifier.size(48.dp).semantics { contentDescription = reset },
-            contentPadding = PaddingValues(0.dp)) {
-            Text("$typeSize px", style = MaterialTheme.typography.labelMedium,
-                color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        step(1)
-    }
     @Composable fun identity() {
         Spacer(Modifier.size(7.dp).background(color, androidx.compose.foundation.shape.CircleShape))
         Text(peerLabel, Modifier.padding(start = 8.dp), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
             style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-    }
-    @Composable fun terminalActions() {
-        if (model.ended) return
-        IconButton({ prompt.query = if (prompt.query == null) "" else null }, Modifier.size(48.dp)) {
-            Icon(Icons.Default.Search, stringResource(R.string.cloud_find), Modifier.size(21.dp),
-                if (prompt.query == null) colors.onSurfaceVariant else colors.primary)
-        }
-        Box {
-            var open by remember { mutableStateOf(false) }
-            IconButton({ open = true }, Modifier.size(48.dp), enabled = model.ready) {
-                Icon(painterResource(R.drawable.ic_shell_history), stringResource(R.string.cloud_history),
-                    Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-            }
-            DropdownMenu(open, onDismissRequest = { open = false }, shape = ControlShape) {
-                // Navigate the remote shell's own history. Never record command values locally.
-                for (prev in listOf(true, false)) {
-                    DropdownMenuItem(text = { Text(stringResource(if (prev) R.string.cloud_prev else R.string.cloud_next)) },
-                        leadingIcon = { Icon(if (prev) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null) },
-                        enabled = !prompt.hidden && prompt.draft.text.isEmpty(),
-                        onClick = {
-                            open = false
-                            prompt.key(if (prev) "\u001b[A" else "\u001b[B")
-                        })
-                }
-            }
-        }
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(
         top = if (compact) 0.dp else 2.dp, bottom = if (compact) 0.dp else 2.dp),
@@ -339,8 +379,8 @@ private fun ToolHeader(
         }
         if (rail && width >= 624.dp * scale || !model.ready && !portrait && !small) ConnectionLabel(label, color)
         if (terminal) {
-            if (!portrait && width > 404.dp) zoom()
-            if (!small || portrait) terminalActions()
+            if (!portrait && width > 404.dp) TerminalZoom(typeSize, resize)
+            if (!small || portrait) TerminalActions(model, prompt)
         }
         if (onSwitch != null && !rail) IconButton({ changeMenu(true) }, Modifier.size(48.dp)) {
             Icon(Icons.Default.MoreVert, stringResource(R.string.workspace_menu),
@@ -356,7 +396,7 @@ private fun ToolHeader(
             Row(Modifier.weight(1f).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (model.ready) identity() else ConnectionLabel(label, color)
             }
-            if (model.ready) zoom()
+            if (model.ready) TerminalZoom(typeSize, resize)
         }
     }
     HorizontalDivider(color = colors.outlineVariant)

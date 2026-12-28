@@ -44,7 +44,9 @@ The release client checks for an update only while the connection page is active
 
 The connection form, recent devices and saved-device menus can open remote control, a terminal or remote files. The password sheet identifies the destination and selected action. Closing a tool returns to the matching mode on the connection form. The terminal and file browser each authenticate through their own tool connection. Neither requests video or system-wide input access.
 
-Tap anywhere in the terminal to edit at the host cursor. Return submits the line. The keyboard control and private entry toggle stay outside the horizontally scrolling key strip. Search covers the current screen. Command history sends arrow keys to the remote shell while the draft is empty. No history is stored on the phone.
+Tap anywhere in the terminal to edit at the host cursor. Return submits the line. Swipe down or drag the indicator to read up to 512 lines above the live screen. The down arrow returns to the latest output. Search includes these lines. Command history sends arrow keys to the remote shell while the draft is empty. The scrollback stays in memory for this session only. On short landscape screens the shortcut strip moves beside the terminal, with the keyboard button pinned at the bottom.
+
+Each completed transfer has a **More actions** menu. Open the source folder of an upload or the saved folder of a download in Files, share the local document using the system share sheet, or remove just that record. Folder positioning depends on the document provider. The app keeps document URLs only in memory. Removing a record leaves both copies intact.
 
 Terminal input is limited to 64 KiB of UTF-8 per send, including the submitted key. Oversized input stays editable. When the remote shell exits, the final screen remains readable on the open page with input disabled. Closing the page, locking the device or moving into the background clears it.
 

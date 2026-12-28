@@ -3,6 +3,13 @@ package ai.peerdesk.app
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -138,10 +145,10 @@ internal class PromptState(private val model: MobileToolModel) {
 @Composable
 internal fun ColumnScope.TerminalPanel(
     model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, typeSize: Int, state: PromptState,
+    sideKeys: Boolean = false, tools: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val keyboard = LocalSoftwareKeyboardController.current
-    val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val search = state.query
     val query = search.orEmpty()
     val matches = remember(model.page.text, query) {
@@ -201,9 +208,13 @@ internal fun ColumnScope.TerminalPanel(
         }
         LaunchedEffect(focus) { focus.requestFocus() }
     }
-    TerminalOutput(model, compact, typeSize, state, Modifier.weight(1f).fillMaxWidth(), matches, matches.getOrNull(current))
-    // A search never arms shell shortcuts. Closing it restores the in-place draft.
-    if (model.ended || search != null) return
+    // Keep the same editor and focus as the IME changes the available height.
+    val keysVisible = !model.ended && search == null
+    Row(Modifier.weight(1f).fillMaxWidth()) {
+        TerminalOutput(model, compact, typeSize, state, Modifier.weight(1f).fillMaxHeight(), matches, matches.getOrNull(current))
+        if (keysVisible && sideKeys) TerminalKeys(model, compact, inlineClose, state, tools, vertical = true)
+    }
+    if (!keysVisible) return
 
     state.review?.let { value ->
         WorkspaceDialog(stringResource(R.string.cloud_paste_title), stringResource(R.string.cloud_paste),
@@ -213,15 +224,99 @@ internal fun ColumnScope.TerminalPanel(
         }
     }
 
+    if (!sideKeys) TerminalKeys(model, compact, inlineClose, state, tools, vertical = false)
+}
+
+@Composable
+private fun TerminalKeys(
+    model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, state: PromptState,
+    tools: (@Composable () -> Unit)?, vertical: Boolean,
+) {
+    val colors = MaterialTheme.colorScheme
+    val keyboard = LocalSoftwareKeyboardController.current
+    val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     val reduce = LocalReduceMotion.current
+    @Composable fun shortcuts() {
+        terminalKeys.forEach { (label, code) ->
+            val description = when (label) {
+                "↑" -> stringResource(R.string.session_key_up)
+                "↓" -> stringResource(R.string.session_key_down)
+                "←" -> stringResource(R.string.session_key_left)
+                "→" -> stringResource(R.string.session_key_right)
+                "⌫" -> stringResource(R.string.mt_backspace)
+                "Enter ↵" -> stringResource(R.string.mt_send)
+                else -> null
+            }
+            val active = code == "ctrl" && state.ctrl
+            Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+                .clickable(enabled = model.ready, role = Role.Button) { state.key(code) }
+                .padding(horizontal = 2.dp, vertical = 5.dp)
+                .defaultMinSize(minHeight = 38.dp)
+                .background(if (active) colors.primaryContainer else colors.surface, ControlShape)
+                .border(1.dp, if (active) colors.primary else colors.outlineVariant, ControlShape)
+                .padding(horizontal = if (vertical) 2.dp else 9.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
+                Text(if (vertical && code == "\r") "↵" else label, if (description == null) Modifier else Modifier.clearAndSetSemantics {
+                    contentDescription = description
+                }, fontSize = if (label.length == 1) 18.sp else 13.sp,
+                    lineHeight = 18.sp, maxLines = 1, color = when {
+                        !model.ready -> colors.outline
+                        active -> colors.primary
+                        else -> colors.onSurface
+                    })
+            }
+        }
+        IconButton({ state.hidden = !state.hidden }, enabled = model.ready,
+            modifier = Modifier.size(48.dp)) {
+            Icon(painterResource(if (state.hidden) R.drawable.ic_eye else R.drawable.ic_eye_off),
+                stringResource(if (state.hidden) R.string.mt_unhide else R.string.mt_hide),
+                Modifier.size(21.dp), if (state.hidden) colors.primary else colors.onSurfaceVariant)
+        }
+    }
+    @Composable fun toggleKeyboard() {
+        IconButton({
+            if (ime) keyboard?.hide() else {
+                state.focus.requestFocus()
+                keyboard?.show()
+            }
+        }, Modifier.size(48.dp), enabled = model.ready) {
+            Box {
+                Icon(painterResource(R.drawable.ic_keys),
+                    stringResource(if (ime) R.string.session_hide_keyboard else R.string.toolbar_keyboard),
+                    Modifier.size(21.dp), if (ime || state.hidden) colors.primary else colors.onSurfaceVariant)
+                if (state.hidden) {
+                    Icon(Icons.Default.Lock, null, Modifier.align(Alignment.BottomEnd).offset(5.dp, 3.dp)
+                        .background(colors.surface, ControlShape).size(13.dp), colors.primary)
+                }
+            }
+        }
+    }
+    if (vertical) {
+        BoxWithConstraints(Modifier.width(56.dp).fillMaxHeight()) {
+            // Show a whole number of keys, including on shallow landscape keyboards.
+            val slots = ((maxHeight - 48.dp) / 48.dp).toInt().coerceAtLeast(1)
+            Column(Modifier.align(Alignment.TopCenter).height((slots * 48).dp).verticalScroll(scroll),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                tools?.invoke()
+                shortcuts()
+                if (inlineClose != null) CloseTool(inlineClose)
+            }
+            if (maxHeight >= (slots * 48 + 64).dp && scroll.canScrollForward) {
+                Icon(Icons.Default.KeyboardArrowDown, null, Modifier.align(Alignment.TopCenter)
+                    .offset(y = (slots * 48).dp).size(16.dp), colors.onSurfaceVariant)
+            }
+            Box(Modifier.align(Alignment.BottomCenter)) { toggleKeyboard() }
+        }
+        return
+    }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val available = maxWidth
         val tight = available < 344.dp
         Row(Modifier.fillMaxWidth().padding(horizontal = if (tight) 0.dp else 6.dp,
             vertical = if (compact) 0.dp else 3.dp), verticalAlignment = Alignment.CenterVertically) {
             if (inlineClose != null) CloseTool(inlineClose)
+            tools?.invoke()
             val warning = model.notice?.takeIf { inlineClose != null && model.ready }
             if (warning != null) {
                 if (available >= 468.dp) ToolBanner(warning, true, Modifier.width(185.dp), dismiss = model::dismiss)
@@ -236,40 +331,7 @@ internal fun ColumnScope.TerminalPanel(
                 }
             }
             Row(Modifier.weight(1f).horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
-                terminalKeys.forEach { (label, code) ->
-                    val description = when (label) {
-                        "↑" -> stringResource(R.string.session_key_up)
-                        "↓" -> stringResource(R.string.session_key_down)
-                        "←" -> stringResource(R.string.session_key_left)
-                        "→" -> stringResource(R.string.session_key_right)
-                        "⌫" -> stringResource(R.string.mt_backspace)
-                        "Enter ↵" -> stringResource(R.string.mt_send)
-                        else -> null
-                    }
-                    val active = code == "ctrl" && state.ctrl
-                    Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
-                        .clickable(enabled = model.ready, role = Role.Button) { state.key(code) }
-                        .padding(horizontal = 2.dp, vertical = 5.dp)
-                        .defaultMinSize(minHeight = 38.dp)
-                        .background(if (active) colors.primaryContainer else colors.surface, ControlShape)
-                        .border(1.dp, if (active) colors.primary else colors.outlineVariant, ControlShape)
-                        .padding(horizontal = 9.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
-                        Text(label, if (description == null) Modifier else Modifier.clearAndSetSemantics {
-                            contentDescription = description
-                        }, fontSize = if (label.length == 1) 18.sp else 13.sp,
-                            lineHeight = 18.sp, maxLines = 1, color = when {
-                                !model.ready -> colors.outline
-                                active -> colors.primary
-                                else -> colors.onSurface
-                            })
-                    }
-                }
-                IconButton({ state.hidden = !state.hidden }, enabled = model.ready,
-                    modifier = Modifier.size(48.dp)) {
-                    Icon(painterResource(if (state.hidden) R.drawable.ic_eye else R.drawable.ic_eye_off),
-                        stringResource(if (state.hidden) R.string.mt_unhide else R.string.mt_hide),
-                        Modifier.size(21.dp), if (state.hidden) colors.primary else colors.onSurfaceVariant)
-                }
+                shortcuts()
             }
             if (scroll.maxValue > 0 && available >= 236.dp) {
                 val back = !scroll.canScrollForward
@@ -285,22 +347,7 @@ internal fun ColumnScope.TerminalPanel(
                 }
             }
             VerticalDivider(Modifier.height(20.dp), color = colors.outlineVariant)
-            IconButton({
-                if (ime) keyboard?.hide() else {
-                    state.focus.requestFocus()
-                    keyboard?.show()
-                }
-            }, Modifier.size(48.dp), enabled = model.ready) {
-                Box {
-                    Icon(painterResource(R.drawable.ic_keys),
-                        stringResource(if (ime) R.string.session_hide_keyboard else R.string.toolbar_keyboard),
-                        Modifier.size(21.dp), if (ime || state.hidden) colors.primary else colors.onSurfaceVariant)
-                    if (state.hidden) {
-                        Icon(Icons.Default.Lock, null, Modifier.align(Alignment.BottomEnd).offset(5.dp, 3.dp)
-                            .background(colors.surface, ControlShape).size(13.dp), colors.primary)
-                    }
-                }
-            }
+            toggleKeyboard()
         }
     }
 }
@@ -312,11 +359,11 @@ private fun TerminalOutput(
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     BoxWithConstraints(modifier.testTag("terminal-screen").background(background)
-        .padding(horizontal = if (compact) 12.dp else 15.dp, vertical = if (compact) 5.dp else 11.dp)) {
+        .padding(horizontal = if (compact) 12.dp else 15.dp, vertical = if (compact) 2.dp else 11.dp)) {
         val page = model.page
         val density = LocalDensity.current
         val style = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = typeSize.sp,
-            lineHeight = (typeSize + 6).sp, letterSpacing = 0.sp, color = ink)
+            lineHeight = (typeSize + if (compact) 4 else 6).sp, letterSpacing = 0.sp, color = ink)
         val measurer = rememberTextMeasurer()
         val sample = remember(measurer, style) { measurer.measure("0123456789\n0\n0\n0", style, softWrap = false) }
         val glyph = with(density) { ((sample.getLineRight(0) - sample.getLineLeft(0)) / 10f).toDp() }
@@ -334,6 +381,12 @@ private fun TerminalOutput(
 
         val horizontal = rememberScrollState()
         val vertical = rememberScrollState()
+        val dragged by vertical.interactionSource.collectIsDraggedAsState()
+        var reading by remember(model) { mutableStateOf(false) }
+        val atEnd by remember { derivedStateOf { !vertical.canScrollForward } }
+        LaunchedEffect(dragged, atEnd) {
+            if (dragged) reading = true else if (atEnd) reading = false
+        }
         val caretX = glyph * page.col.coerceAtLeast(0)
         val caretY = line * page.row.coerceAtLeast(0)
         var draftLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
@@ -357,7 +410,9 @@ private fun TerminalOutput(
         val hit = activeMatch?.let { index ->
             layout?.takeIf { it.layoutInput.text.text == page.text }?.getBoundingBox(index)
         }
-        LaunchedEffect(cursorY, cursorX, page.cursor, height, width, line, glyph, offset, hit, state.query) {
+        LaunchedEffect(draft.text) { reading = false }
+        LaunchedEffect(cursorY, cursorX, page.cursor, height, width, line, glyph, offset, hit, state.query,
+            vertical.maxValue, reading) {
             with(density) {
                 suspend fun ScrollState.reveal(origin: Dp, size: Dp, viewport: Dp) {
                     if (origin.roundToPx() < value) scrollTo(origin.roundToPx())
@@ -367,7 +422,7 @@ private fun TerminalOutput(
                 if (hit != null) {
                     vertical.reveal(hit.top.toDp(), hit.height.toDp(), height)
                     horizontal.reveal(hit.left.toDp(), minOf(width, glyph * query.length), width)
-                } else if (state.query == null && (page.cursor || focused)) {
+                } else if (!reading && !dragged && state.query == null && (page.cursor || focused || page.row > 0)) {
                     vertical.reveal(cursorY, line, height)
                     horizontal.reveal(cursorX, glyph, width)
                 }
@@ -375,11 +430,12 @@ private fun TerminalOutput(
         }
         // Only this scroll surface moves. The native editor shares the grid metrics,
         // starts at the live VT cursor and wraps subsequent lines at column zero.
-        Box(Modifier.fillMaxSize().verticalScroll(vertical).horizontalScroll(horizontal)
+        Box(Modifier.fillMaxSize().testTag("terminal-viewport").verticalScroll(vertical).horizontalScroll(horizontal)
             .pointerInput(model.ready) {
                 detectTapGestures {
                     if (state.query != null) state.query = null
                     else if (model.ready) {
+                        reading = false
                         state.focus.requestFocus()
                         keyboard?.show()
                     }
@@ -409,6 +465,45 @@ private fun TerminalOutput(
                 if (!focused && page.cursor && model.ready && draft.selection.collapsed) {
                     Box(Modifier.offset(cursorX, cursorY + 1.dp).testTag("terminal-cursor")
                         .size(glyph, line - 3.dp).background(ink))
+                }
+            }
+        }
+        if (vertical.maxValue in 1 until Int.MAX_VALUE) {
+            val scope = rememberCoroutineScope()
+            val reduce = LocalReduceMotion.current
+            val track = with(density) { height.toPx() }
+            val thumb = (track * track / (track + vertical.maxValue))
+                .coerceAtLeast(with(density) { 23.dp.toPx() }).coerceAtMost(track)
+            val travel = track - thumb
+            // A visible handle with a larger hit area in the outer gutter.
+            Canvas(Modifier.align(Alignment.CenterEnd).offset(x = if (compact) 12.dp else 15.dp)
+                .width(22.dp).fillMaxHeight().testTag("terminal-scrollbar")
+                .draggable(rememberDraggableState { dy ->
+                    if (travel > 0f) {
+                        reading = true
+                        vertical.dispatchRawDelta(dy * vertical.maxValue / travel)
+                    }
+                }, orientation = Orientation.Vertical, onDragStopped = {
+                    reading = vertical.canScrollForward
+                })) {
+                val w = if (reading || dragged) 4.dp.toPx() else 3.dp.toPx()
+                val x = size.width - w - 3.dp.toPx()
+                val y = travel * vertical.value / vertical.maxValue.coerceAtLeast(1)
+                drawRoundRect(ink.copy(alpha = .10f), Offset(x, 0f), Size(w, size.height), CornerRadius(w))
+                drawRoundRect(ink.copy(alpha = if (reading || dragged) .76f else .45f),
+                    Offset(x, y), Size(w, thumb), CornerRadius(w))
+            }
+            if (reading && !atEnd && state.query == null) {
+                IconButton(onClick = {
+                    scope.launch {
+                        if (reduce) vertical.scrollTo(vertical.maxValue)
+                        else vertical.animateScrollTo(vertical.maxValue)
+                        reading = false
+                    }
+                }, modifier = Modifier.align(Alignment.BottomEnd).size(48.dp)) {
+                    Icon(Icons.Default.KeyboardArrowDown, stringResource(R.string.mt_follow_output),
+                        Modifier.size(32.dp).background(Color(0xFF354050), androidx.compose.foundation.shape.CircleShape)
+                            .padding(4.dp), tint = ink)
                 }
             }
         }

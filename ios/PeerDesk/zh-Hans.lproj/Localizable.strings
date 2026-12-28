@@ -293,3 +293,13 @@
 "Devices you connect to will appear here." = "连接成功后，可在这里快速访问。";
 "Previous match" = "上一个匹配项";
 "Next match" = "下一个匹配项";
+"Open containing folder" = "打开所在文件夹";
+"Share" = "分享";
+"Remove record" = "删除记录";
+"Remove transfer record?" = "删除这条传输记录？";
+"Files on both devices will stay intact." = "手机和远端设备上的文件都会保留。";
+"File unavailable" = "文件不可用";
+"The file may have moved or access has expired." = "文件可能已移动或访问权限已失效。";
+"Return to latest output" = "回到最新输出";
+"Select original file" = "重新选择原文件";
+"Select “%@” in Files to allow sharing." = "请在“文件”中重新选择“%@”以允许分享。";
