@@ -8,7 +8,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     var label: LocalizedStringKey {
         switch self {
         case .general: return "General"
-        case .device: return "Device permissions"
+        case .device: return "This device"
         case .network: return "Network"
         case .about: return "About"
         }

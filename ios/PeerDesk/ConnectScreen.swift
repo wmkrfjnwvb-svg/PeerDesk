@@ -374,6 +374,7 @@ struct PasswordPrompt: View {
     @Binding var askingPassword: Bool
     @Binding var approval: ConnectionSelection?
     @Environment(\.scenePhase) private var scene
+    @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var focused: Bool
     @State private var reveal = false
 
@@ -385,7 +386,9 @@ struct PasswordPrompt: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let short = proxy.size.height < 310
+            // Keep the same submit control and field in the hierarchy while
+            // the keyboard and the landscape size class change together.
+            let short = typeSize.isAccessibilitySize || proxy.size.height < 310
             VStack(spacing: 0) {
                 promptHeader(short: short)
                 Divider()
@@ -395,7 +398,7 @@ struct PasswordPrompt: View {
                             HStack(spacing: 12) { destination }.fixedSize()
                             VStack(alignment: .leading, spacing: 6) { destination }
                         }
-                        if !session.form.endpoint.isEmpty || !short {
+                        if !session.form.endpoint.isEmpty || proxy.size.height >= 310 {
                             Group {
                                 if session.form.endpoint.isEmpty { Text("PeerDesk server") }
                                 else { Text(verbatim: session.form.endpoint) }
@@ -439,7 +442,10 @@ struct PasswordPrompt: View {
             if phase != .active { reveal = false }
         }
         .modifier(PrivacyCover())
-        .presentationDetents([.height(448), .large])
+        // An accessibility-size form needs the full sheet even in portrait.
+        // Avoid switching detents under an active secure text field.
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(448), .large])
+        .presentationCompactAdaptation(typeSize.isAccessibilitySize ? .sheet : .automatic)
         .presentationDragIndicator(.visible)
     }
 
