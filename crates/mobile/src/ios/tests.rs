@@ -104,6 +104,7 @@ fn missing_password_cannot_open_an_unauthenticated_session() {
         assert!(!pd_text(h, dir.as_ptr()));
         assert!(!pd_key(h, 0x2a, true));
         assert!(!pd_view_only(h, true));
+        assert!(!pd_switch_route(h, true));
         pd_stop(h);
         pd_free_string(pd_poll(h));
     }
@@ -146,6 +147,7 @@ fn polling_and_input_are_safe_after_failure() {
         pd_free_string(tap);
         assert!(pd_touch(h, 0, ptr::null(), 0, 100).is_null());
         assert!(!pd_view_only(h, true));
+        assert!(!pd_switch_route(h, true));
         assert!(pd_touch(h, 0, &finger, 1, 200).is_null());
         let moved = Finger { x: 120., ..finger };
         let pan = pd_touch(h, 1, &moved, 1, 220);

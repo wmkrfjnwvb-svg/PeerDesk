@@ -92,8 +92,8 @@ enum OfflinePeer {
             case "\u{03}": text = "^C"
             default: text = "$"
             }
-            return .screen(TerminalFrame(text: text, cols: 40, rows: 10, cursorRow: 1,
-                                         cursorCol: 0, cursorVisible: true))
+            return .screen(TerminalFrame(text: text, cols: 40, rows: 10, cursorRow: text == "$" ? 0 : 1,
+                                         cursorCol: text == "$" ? 2 : 0, cursorVisible: true))
         default: return nil
         }
     }

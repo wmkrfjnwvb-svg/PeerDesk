@@ -52,6 +52,15 @@ final class PeerDeskUITests: XCTestCase {
     }
 
     @MainActor
+    private func sendReturn(in app: XCUIApplication) {
+        let editor = app.textViews["terminal.input"]
+        if !app.keyboards.firstMatch.exists { tap(editor) }
+        XCTAssertFalse(app.buttons["terminal.send"].exists)
+        XCTAssertTrue(app.scrollViews["terminal.viewport"].frame.intersects(editor.frame))
+        editor.typeText("\n")
+    }
+
+    @MainActor
     private func tab(_ label: String, in app: XCUIApplication) {
         // Regular-width iPadOS can put the tabs in a navigation toolbar.
         let item = app.tabBars.buttons[label].firstMatch
@@ -139,10 +148,11 @@ final class PeerDeskUITests: XCTestCase {
         choose("Terminal", in: app)
         tap(app.buttons["Esc"])
         XCTAssertFalse(app.buttons["terminal.hideKeyboard"].exists)
-        let command = app.textFields["terminal.input"]
+        let command = app.textViews["terminal.input"]
         tap(command)
         command.typeText("echo mobile")
-        tap(app.buttons["terminal.send"])
+        XCTAssertFalse(app.buttons["terminal.history"].isEnabled)
+        sendReturn(in: app)
         XCTAssertTrue(app.staticTexts["mobile"].waitForExistence(timeout: 5))
         capture(app, "Terminal")
         tap(app.buttons["Hide input"])
@@ -172,8 +182,8 @@ final class PeerDeskUITests: XCTestCase {
         choose("Terminal", in: app)
         let loading = app.descendants(matching: .any)["terminal.opening"]
         XCTAssertTrue(loading.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.textFields["terminal.input"].isEnabled)
-        XCTAssertFalse(app.buttons["terminal.send"].isEnabled)
+        XCTAssertFalse(app.textViews["terminal.input"].exists)
+        XCTAssertFalse(app.buttons["terminal.send"].exists)
         XCTAssertFalse(app.buttons["Esc"].isEnabled)
         capture(app, "Waiting for the remote shell")
         tap(app.buttons["Close"])
@@ -186,15 +196,15 @@ final class PeerDeskUITests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = try launch()
         choose("Terminal", in: app)
-        let input = app.textFields["terminal.input"]
+        let input = app.textViews["terminal.input"]
         tap(input)
         input.typeText("echo mobile")
-        tap(app.buttons["terminal.send"])
+        sendReturn(in: app)
         let output = app.staticTexts["mobile"]
         XCTAssertTrue(output.waitForExistence(timeout: 4))
         tap(input)
         input.typeText("exit")
-        tap(app.buttons["terminal.send"])
+        sendReturn(in: app)
         let done = app.buttons["terminal.done"]
         XCTAssertTrue(done.waitForExistence(timeout: 4))
         try await rotate(.landscapeLeft, in: app)
@@ -265,10 +275,10 @@ final class PeerDeskUITests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = try launch(previews: [.failOnce])
         choose("Terminal", in: app)
-        let field = app.textFields["terminal.input"]
+        let field = app.textViews["terminal.input"]
         tap(field)
         field.typeText("echo mobile")
-        tap(app.buttons["terminal.send"])
+        sendReturn(in: app)
         let notice = app.buttons["tool.message"]
         XCTAssertTrue(notice.waitForExistence(timeout: 4))
         try await rotate(.landscapeRight, in: app)
@@ -278,7 +288,7 @@ final class PeerDeskUITests: XCTestCase {
         tap(app.alerts.firstMatch.buttons["Done"])
         XCTAssertFalse(notice.exists)
         XCTAssertEqual(field.value as? String, "echo mobile")
-        tap(app.buttons["terminal.send"])
+        sendReturn(in: app)
         XCTAssertTrue(app.staticTexts["mobile"].waitForExistence(timeout: 4))
         XCTAssertFalse(notice.exists)
     }
@@ -411,6 +421,13 @@ final class PeerDeskUITests: XCTestCase {
         XCTAssertTrue(confirmation.staticTexts.matching(identity).firstMatch.exists)
         tap(confirmation.buttons["Cancel"])
         XCTAssertTrue(app.buttons["Upload"].waitForExistence(timeout: 4))
+        if app.buttons["files.select"].exists {
+            tap(app.buttons["files.select"])
+            tap(app.buttons["files.download"].firstMatch)
+            tap(app.buttons["files.downloadSelected"])
+            XCTAssertTrue(confirmation.waitForExistence(timeout: 4))
+            tap(confirmation.buttons["Cancel"])
+        }
         tap(app.buttons["Disconnect"])
         XCTAssertTrue(app.buttons["connect"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["home.mode.files"].isSelected)
@@ -583,7 +600,7 @@ final class PeerDeskUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(target.frame.height, 44)
         }
         tap(app.buttons["device.inline.terminal"].firstMatch)
-        XCTAssertTrue(app.textFields["terminal.input"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.textViews["terminal.input"].waitForExistence(timeout: 4))
     }
 
     @MainActor
@@ -646,7 +663,7 @@ final class PeerDeskUITests: XCTestCase {
         tap(resume)
         tap(app.buttons["assistant.terminal"])
         tap(app.alerts["Switch tools and end this session?"].buttons["Terminal"])
-        XCTAssertTrue(app.textFields["terminal.input"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textViews["terminal.input"].waitForExistence(timeout: 5))
     }
 
     @MainActor
@@ -677,13 +694,14 @@ final class PeerDeskUITests: XCTestCase {
         tap(app.buttons["assistant.more"])
         tap(app.buttons["Move to opposite edge"])
         assertReachable(files, in: app)
-        XCTAssertLessThan(files.frame.midY, initial.midY)
+        XCTAssertGreaterThan(files.frame.midY, initial.midY)
         tap(app.buttons["assistant.more"])
         tap(app.buttons["Reset toolbar position"])
         XCTAssertEqual(files.frame.midY, initial.midY, accuracy: 2)
-        tap(app.buttons["assistant.more"])
-        tap(app.buttons["Connection details"])
-        XCTAssertTrue(app.staticTexts["Touch gestures"].waitForExistence(timeout: 4))
+        tap(app.buttons["assistant.signal"])
+        XCTAssertTrue(app.buttons["assistant.route.Direct"].waitForExistence(timeout: 3))
+        tap(app.buttons["assistant.metrics"])
+        XCTAssertTrue(app.staticTexts["Latency"].waitForExistence(timeout: 4))
         capture(app, "Assistant details and touch guide")
         tap(app.buttons["Done"])
         assertReachable(files, in: app)
@@ -706,12 +724,19 @@ final class PeerDeskUITests: XCTestCase {
         XCTAssertTrue(collapse.isHittable)
         capture(app, "Assistant landscape")
         tap(app.buttons["assistant.rotate"])
-        capture(app, "Assistant alternate axis")
+        if app.alerts["Couldn’t rotate the display"].waitForExistence(timeout: 1) {
+            tap(app.alerts.firstMatch.buttons["OK"])
+        }
+        capture(app, "Assistant requested rotation")
         tap(collapse)
         let reveal = app.buttons["assistant.show"]
         XCTAssertTrue(reveal.waitForExistence(timeout: 4))
         XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
         XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
+        let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
+        reveal.press(forDuration: 0.12, thenDragTo: bottom)
+        XCTAssertTrue(reveal.isHittable)
+        XCTAssertFalse(collapse.exists)
         tap(reveal)
         XCTAssertTrue(collapse.waitForExistence(timeout: 4))
     }
@@ -738,7 +763,7 @@ final class PeerDeskUITests: XCTestCase {
         tap(app.buttons["tool.open.terminal"])
         tap(warning.buttons["Terminal"])
 
-        let draft = app.textFields["terminal.input"]
+        let draft = app.textViews["terminal.input"]
         tap(draft)
         draft.typeText("synthetic-unsent")
         try await rotate(.landscapeLeft, in: app)
@@ -770,19 +795,20 @@ final class PeerDeskUITests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = try launch()
         choose("Terminal", in: app)
+        if !app.buttons["Larger text"].exists { tap(app.buttons["terminal.options"]) }
         tap(app.buttons["Larger text"])
         let switcher = app.buttons["tool.switch"]
         if switcher.exists { tap(switcher) }
         assertReachable(app.buttons["tool.open.files"], in: app)
         capture(app, "Terminal inline navigation")
         if switcher.exists { tap(switcher) }
-        let command = app.textFields["terminal.input"]
+        let command = app.textViews["terminal.input"]
         tap(command)
         command.typeText("echo mobile")
         for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
             try await rotate(orientation, in: app)
             XCTAssertEqual(command.value as? String, "echo mobile")
-            XCTAssertTrue(app.buttons["terminal.send"].isHittable)
+            XCTAssertTrue(app.scrollViews["terminal.viewport"].frame.intersects(command.frame))
             capture(app, "Terminal draft - \(orientation.rawValue)")
         }
         tap(app.buttons["Disconnect"])
@@ -808,6 +834,12 @@ final class PeerDeskUITests: XCTestCase {
     private func assertReachable(_ button: XCUIElement, in app: XCUIApplication,
                                  file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(button.waitForExistence(timeout: 5), file: file, line: line)
+        let belt = app.scrollViews["assistant.strip"]
+        if button.identifier.hasPrefix("assistant."), belt.exists, !button.isHittable {
+            let signal = app.buttons["assistant.signal"].frame
+            if button.frame.midX > belt.frame.midX { belt.swipeLeft() } else { belt.swipeRight() }
+            XCTAssertEqual(app.buttons["assistant.signal"].frame, signal)
+        }
         XCTAssertTrue(button.isHittable, file: file, line: line)
         XCTAssertGreaterThanOrEqual(button.frame.width, 44, file: file, line: line)
         XCTAssertGreaterThanOrEqual(button.frame.height, 44, file: file, line: line)
@@ -851,21 +883,20 @@ final class PeerDeskUITests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = try launch(largeText: true)
         choose("Terminal", in: app)
-        let field = app.textFields["terminal.input"]
+        let field = app.textViews["terminal.input"]
         tap(field)
         field.typeText("echo mobile")
         for orientation in [UIDeviceOrientation.landscapeRight, .portrait] {
             try await rotate(orientation, in: app)
-            let send = app.buttons["terminal.send"]
-            assertReachable(send, in: app)
+            XCTAssertFalse(app.buttons["terminal.send"].exists)
             let output = app.scrollViews["terminal.viewport"]
             XCTAssertTrue(output.waitForExistence(timeout: 5))
             XCTAssertGreaterThan(output.frame.height, 24)
-            XCTAssertLessThanOrEqual(output.frame.maxY, field.frame.minY + 1)
+            XCTAssertTrue(output.frame.intersects(field.frame))
             XCTAssertEqual(field.value as? String, "echo mobile")
             capture(app, "Terminal large text - \(orientation.rawValue)")
         }
-        tap(app.buttons["terminal.send"])
+        sendReturn(in: app)
         XCTAssertTrue(app.staticTexts["mobile"].waitForExistence(timeout: 5))
         tap(app.buttons["Disconnect"])
         tap(app.alerts["End terminal session?"].buttons["Disconnect"])

@@ -3,6 +3,18 @@ import XCTest
 @testable import PeerDesk
 
 final class ToolModelTests: XCTestCase {
+    func testCreateFolderUsesOneNewComponentOnly() throws {
+        let entries = [RemoteEntry(name: "existing", dir: true, size: 0)]
+        for name in ["", ".", "..", "a/b", "a\\b", " ", "existing", "a\u{0}", "a\nb"] {
+            XCTAssertFalse(ToolFiles.validFolderName(name, in: entries))
+        }
+        XCTAssertTrue(ToolFiles.validFolderName("发布 01", in: entries))
+        let json = #"{"type":"created","name":"发布 01"}"#
+        let event = try JSONDecoder().decode(ToolEvent.self, from: Data(json.utf8))
+        guard case .created(let name) = event else { return XCTFail("Expected folder result") }
+        XCTAssertEqual(name, "发布 01")
+    }
+
     func testTerminalShortcutsNeverFlushPrivateDrafts() {
         let draft = "synthetic-input"
         for key in ["\t", "\u{1b}[A", "\u{1b}[B", "\u{1b}[C", "\u{1b}[D", "\u{7f}", "\u{04}"] {

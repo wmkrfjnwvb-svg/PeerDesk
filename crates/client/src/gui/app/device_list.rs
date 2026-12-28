@@ -45,7 +45,7 @@ pub(super) fn header(ui: &mut Ui, p: &Palette, s: &Strings) {
         se: 0,
         ..radius::PANEL.into()
     };
-    ui.painter().rect_filled(rect, corners, p.row_hover);
+    ui.painter().rect_filled(rect, corners, p.surface);
     ui.painter().hline(
         rect.x_range(),
         rect.bottom(),
@@ -162,5 +162,64 @@ impl super::App {
                 count.on_hover_text(self.s.devices_status_unknown);
             }
         }
+    }
+}
+
+/// Use the same response for painting, focus, pointer input and keyboard activation.
+pub(super) fn view_switch(ui: &mut Ui, p: &Palette, lang: Lang, cards: &mut bool) {
+    for grid in [true, false] {
+        let caption = match (lang, grid) {
+            (Lang::Zh, true) => "网格视图",
+            (Lang::Zh, false) => "列表视图",
+            (Lang::En, true) => "Grid view",
+            (Lang::En, false) => "List view",
+        };
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(34.), Sense::click());
+        if response.clicked() {
+            *cards = grid;
+        }
+        let selected = grid == *cards;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, caption)
+        });
+        let paint = ui.painter();
+        if selected || response.hovered() {
+            paint.rect_filled(rect, 8., if selected { p.accent.soft } else { p.row_hover });
+        }
+        if response.has_focus() {
+            paint.rect_stroke(
+                rect,
+                8.,
+                egui::Stroke::new(1.5_f32, p.ring),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let center = rect.center();
+        let ink = if selected { p.link() } else { p.muted };
+        if grid {
+            for x in [-4.5, 4.5] {
+                for y in [-4.5, 4.5] {
+                    let r = Rect::from_center_size(center + vec2(x, y), vec2(6., 6.));
+                    paint.rect_stroke(
+                        r,
+                        1,
+                        egui::Stroke::new(1.5_f32, ink),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        } else {
+            for y in [-5., 0., 5.] {
+                paint.circle_filled(center + vec2(-7., y), 1.2, ink);
+                paint.hline(
+                    (center.x - 3.)..=(center.x + 8.),
+                    center.y + y,
+                    egui::Stroke::new(1.5_f32, ink),
+                );
+            }
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(caption);
     }
 }

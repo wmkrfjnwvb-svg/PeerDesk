@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Desktop colors from the project design guide, resolved against the
+/// Cloud White colors, resolved against the
 /// presentation's traits so sheets and the in-app appearance setting agree.
 extension Color {
     private static func peer(light: UInt32, dark: UInt32) -> Color {
@@ -12,23 +12,28 @@ extension Color {
         })
     }
 
-    static let peerPage = peer(light: 0xFFFFFF, dark: 0x10191B)
-    static let peerField = peer(light: 0xFFFFFF, dark: 0x1E2D30)
-    static let peerFieldStroke = peer(light: 0x788D92, dark: 0x6D898F)
-    static let peerBackground = peer(light: 0xFFFFFF, dark: 0x10191B)
-    static let peerSurface = peer(light: 0xFFFFFF, dark: 0x172326)
-    static let peerInset = peer(light: 0xF3F6F6, dark: 0x1E2D30)
-    static let peerMuted = peer(light: 0x526469, dark: 0xAFC4C6)
-    static let peerAction = peer(light: 0x006572, dark: 0x8BE1E4)
-    static let peerSoft = peer(light: 0xDCF2F2, dark: 0x173E43)
-    static let peerPrimary = peer(light: 0x006572, dark: 0x70D9DE)
-    static let peerOnPrimary = peer(light: 0xFFFFFF, dark: 0x10191B)
-    static let peerSuccess = peer(light: 0x047857, dark: 0x34D399)
-    static let peerDanger = peer(light: 0xB62C43, dark: 0xFFA1AC)
-    static let peerWarning = peer(light: 0x854D0E, dark: 0xFACC6B)
-    static let terminalBackground = peer(light: 0x101B1E, dark: 0x0C1619)
-    static let terminalInk = peer(light: 0xEAF4F5, dark: 0xEAF4F5)
-    static let terminalCursor = peer(light: 0x74E2D6, dark: 0x74E2D6)
+    static let peerPage = peer(light: 0xFFFFFF, dark: 0x17191E)
+    static let peerField = peer(light: 0xFFFFFF, dark: 0x242831)
+    static let peerFieldStroke = peer(light: 0x838E9F, dark: 0x758399)
+    static let peerBackground = peer(light: 0xFFFFFF, dark: 0x17191E)
+    static let peerSurface = peer(light: 0xFFFFFF, dark: 0x1E2128)
+    static let peerInset = peer(light: 0xF5F7FA, dark: 0x242831)
+    static let peerMuted = peer(light: 0x5E6A7C, dark: 0xBFC6D5)
+    static let peerAction = peer(light: 0x2559DF, dark: 0x99B4FF)
+    static let peerSoft = peer(light: 0xEAF0FF, dark: 0x27365C)
+    static let peerPrimary = peer(light: 0x2559DF, dark: 0x8CAAFF)
+    static let peerOnPrimary = peer(light: 0xFFFFFF, dark: 0x101D39)
+    static let peerSuccess = peer(light: 0x187241, dark: 0x68CD89)
+    static let peerDanger = peer(light: 0xBB3038, dark: 0xFF9595)
+    static let peerWarning = peer(light: 0x8C550A, dark: 0xF8B752)
+    static let terminalBackground = peer(light: 0x14171E, dark: 0x14171E)
+    static let terminalInk = peer(light: 0xE8EDF6, dark: 0xE8EDF6)
+    static let terminalCursor = peer(light: 0xE8EDF6, dark: 0xE8EDF6)
+    static let peerInk = peer(light: 0x181B23, dark: 0xF6F7FA)
+    static let peerEdge = peer(light: 0xE5E8EE, dark: 0x303540)
+    static let peerLine = peer(light: 0xD8DCE3, dark: 0x404654)
+    static let peerNav = peer(light: 0xF6F7F9, dark: 0x111319)
+    static let peerMedia = peer(light: 0x7747B8, dark: 0xBDA7F7)
 }
 
 /// SwiftUI sheets are presented above the app's root overlay. Apply the
@@ -69,9 +74,9 @@ struct PeerActionStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .padding(.horizontal, 12).padding(.vertical, 6)
-            .frame(minWidth: 44, minHeight: 46)
+            .frame(minWidth: 44, minHeight: 44)
             .foregroundStyle(subtle ? Color.peerAction : Color.peerOnPrimary)
-            .background(subtle ? Color.peerSoft : Color.peerPrimary, in: RoundedRectangle(cornerRadius: 6))
+            .background(subtle ? Color.peerSoft : Color.peerPrimary, in: RoundedRectangle(cornerRadius: 8))
             .opacity(!enabled ? 0.48 : configuration.isPressed ? 0.78 : 1)
             .contentShape(Rectangle())
     }
@@ -87,7 +92,7 @@ struct SelectionOutline: ViewModifier {
     func body(content: Content) -> some View {
         content.overlay {
             if selected && (differentiate || contrast == .increased) {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(Color.peerAction, lineWidth: 2)
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Color.peerAction, lineWidth: 2)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
@@ -100,14 +105,14 @@ extension View {
     }
 
     func inputSurface(focused: Bool, warning: Bool = false, inset: Bool = false) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let edge = warning ? Color.peerWarning : focused ? Color.peerAction : Color.peerFieldStroke
         return background(inset ? Color.peerInset : Color.peerField, in: shape)
             .overlay(shape.strokeBorder(edge, lineWidth: warning || focused ? 2 : 1).allowsHitTesting(false))
     }
 
     func fieldStyle(_ focused: Bool) -> some View {
-        padding(.horizontal, 12).frame(minHeight: 52).inputSurface(focused: focused)
+        padding(.horizontal, 12).frame(minHeight: 48).inputSurface(focused: focused)
     }
 
     func card() -> some View {
@@ -180,9 +185,14 @@ struct ConnectionActions: View {
                         }
                     }
                     .font(.subheadline.weight(emphasized ? .semibold : .medium))
-                    .foregroundStyle(active || selection == nil ? Color.peerAction : Color.peerMuted)
+                    .foregroundStyle(active ? Color.peerInk : selection == nil ? Color.peerAction : Color.peerMuted)
                     .frame(maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
-                    .background(emphasized ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                    .background {
+                        if active {
+                            RoundedRectangle(cornerRadius: 8).fill(Color.peerSurface)
+                                .shadow(color: .black.opacity(0.11), radius: 2, y: 1)
+                        } else if emphasized { RoundedRectangle(cornerRadius: 8).fill(Color.peerSoft) }
+                    }
                     .modifier(SelectionOutline(selected: active))
                     .contentShape(Rectangle())
                 }
@@ -193,7 +203,8 @@ struct ConnectionActions: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .background(selection == nil ? Color.clear : Color.peerInset, in: RoundedRectangle(cornerRadius: 6))
+        .padding(selection == nil ? 0 : 4)
+        .background(selection == nil ? Color.clear : Color.peerInset, in: RoundedRectangle(cornerRadius: 10))
     }
 }
 

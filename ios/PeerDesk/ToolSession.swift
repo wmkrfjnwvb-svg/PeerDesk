@@ -120,6 +120,7 @@ final class ToolSession: ObservableObject {
     // The transport can be ready before the host has opened its shell.
     var canType: Bool { action == .terminal && ready && !ended && screen != nil }
     private var pendingTrail: [String]?
+    private var creatingIn: String?
     private var handle: OpaquePointer?
     private var timer: Timer?
     private let decoder = JSONDecoder()
@@ -176,6 +177,7 @@ final class ToolSession: ObservableObject {
         places = []
         trail = []
         pendingTrail = nil
+        creatingIn = nil
         ready = false
         loading = false
         ended = true
@@ -245,7 +247,15 @@ final class ToolSession: ObservableObject {
             export = Download(file: local)
         case .screen(let frame):
             screen = frame
+        case .created(let name):
+            guard let target = creatingIn else { return }
+            creatingIn = nil
+            loading = false
+            guard target == folder else { return }
+            refresh()
+            if loading { message = String(localized: "Folder created") + " · " + name }
         case .error(let reason):
+            creatingIn = nil
             pendingTrail = nil
             loading = false
             failTransfer(reason.isEmpty ? String(localized: "Couldn’t complete this action.") : reason)
@@ -317,6 +327,15 @@ final class ToolSession: ObservableObject {
     }
 
     func refresh() { browse(trail) }
+
+    func createFolder(_ name: String, in path: String) {
+        guard !AppRuntime.offline, canBrowse, folder == path,
+              ToolFiles.validFolderName(name, in: entries) else { return }
+        if send("mkdir", path, name) {
+            creatingIn = path
+            loading = true
+        }
+    }
 
     private func browse(_ target: [String]) {
         guard canBrowse else { return }

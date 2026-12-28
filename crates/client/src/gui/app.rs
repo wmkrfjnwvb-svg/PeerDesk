@@ -1,5 +1,4 @@
-//! 主窗口（eframe 接线）：左侧导航（首页、设备、传输、设置）和底部状态行；首页是“这台电脑”和
-//! “连接远程电脑”双栏工作区与最近连接。
+//! 主窗口的左栏、连接表单、最近设备和底部本机访问区。
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
 mod appearance;
@@ -37,7 +36,9 @@ use super::home::{
     book_error, connect_line, host_badge, server_badge, unix_now, Editing, HostBadge, KnownDevice,
     LineAction, Tab, TransferStart,
 };
-use super::i18n::{effective_lang, save_lang_choice, saved_lang, strings, LangChoice, Strings};
+use super::i18n::{
+    effective_lang, save_lang_choice, saved_lang, strings, Lang, LangChoice, Strings,
+};
 use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
 use super::open_state::OpenState;
@@ -63,8 +64,7 @@ use crate::{EXIT_FAILED, EXIT_OK};
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 /// 固定窗口里给首页的设备码和操作留足宽度。
 const MAIN_MARGIN: i8 = 20;
-const RAIL_BREAKPOINT: f32 = 1096.;
-const RAIL_WIDTH: f32 = 148.;
+use super::session_nav;
 
 fn workspace_background(p: &Palette) -> egui::Color32 {
     p.surface
@@ -72,8 +72,8 @@ fn workspace_background(p: &Palette) -> egui::Color32 {
 
 const WINDOW_RADIUS: u8 = 12;
 
-/// 标题和安装包共用同一张位图。每个界面只解码一次。
-fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
+/// 侧栏和安装包共用同一张位图。每个界面只解码一次。
+pub(super) fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
     let key = egui::Id::new("peerdesk-install-icon");
     if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         return Some(tex.id());
@@ -97,8 +97,8 @@ fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
 const GROUP_ROW_HEIGHT: f32 = 40.0;
 const MAIN_WINDOW: [f32; 2] = [1120.0, 720.0];
 const PAGE_MAX_WIDTH: f32 = 1152.0;
-/// 内容区至少这么宽，凭据和连接表单才并排。
-const HOME_CARDS_WIDE: f32 = 816.0;
+const HOME_WIDTH: f32 = 812.;
+const SETTINGS_WIDTH: f32 = 912.;
 /// 最近连接搜索框在中英文下共用的最小和首选宽度。
 const SEARCH_MIN_WIDTH: f32 = 90.0;
 const SEARCH_WIDTH: f32 = 220.0;
@@ -275,6 +275,7 @@ struct App {
     watched: Vec<peerdesk_core::signal::DeviceId>,
     /// 设备列表现在看哪一栏。
     tab: Tab,
+    device_grid: bool,
     /// 当前设备或分组的名称草稿。
     editing: Option<book_dialog::Editor>,
     /// 设备列表上一次操作失败的原因（显示在表格上面）。
@@ -374,7 +375,13 @@ impl SettingsGroup {
     const fn label(self, s: &Strings) -> &'static str {
         match self {
             Self::General => s.section_general,
-            Self::ThisPc => s.this_pc,
+            Self::ThisPc => {
+                if matches!(s.lang, Lang::Zh) {
+                    "本机权限"
+                } else {
+                    "Permissions"
+                }
+            }
             Self::Network => s.section_network,
             Self::About => s.section_about,
         }
@@ -507,7 +514,7 @@ impl App {
         }
     }
 
-    /// 宽窗将导航并入标题栏，窄窗另起一行，给系统按钮和拖动区留出空间。
+    /// 显示当前注册状态，右侧保留系统按钮和窗口拖动区。
     fn app_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.horizontal(|ui| {
@@ -521,9 +528,6 @@ impl App {
             let brand = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S8;
-                    if let Some(id) = installed_icon(ui.ctx()) {
-                        let _ = ui.image((id, egui::Vec2::splat(space::S28)));
-                    }
                     ui.label(text("PeerDesk", font::HEADING, Weight::Semibold).color(p.ink));
                 })
                 .response
@@ -541,6 +545,17 @@ impl App {
             if brand.clicked() {
                 open_url(update::WEBSITE);
             }
+            ui.add_space(space::S10);
+            let (rule, _) = ui.allocate_exact_size(egui::vec2(12., 18.), egui::Sense::hover());
+            ui.painter().vline(
+                rule.center().x,
+                rule.y_range(),
+                egui::Stroke::new(1.0_f32, p.line),
+            );
+            ui.add_space(space::S6);
+            let (label, signal) = self.connection_badge();
+            let _ = dot(ui, p, signal);
+            ui.label(text(label, font::SMALL, Weight::Regular).color(p.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(space::S8);
                 super::chrome::controls(ui, p, s);
@@ -561,7 +576,7 @@ impl App {
         });
     }
 
-    fn app_navigation(&mut self, ui: &mut egui::Ui, p: &Palette, compact: bool) {
+    fn app_navigation(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         let active = self.files.active_transfers();
         for (page, glyph, label) in [
@@ -571,11 +586,9 @@ impl App {
             (Page::Settings, icon::GEAR_SIX, s.nav_settings),
         ] {
             if page == Page::Settings {
-                ui.add_space(space::S6);
-                ui.separator();
-                ui.add_space(space::S6);
+                ui.add_space((ui.available_height() - 108.).max(0.));
             }
-            let response = theme::destination(ui, p, glyph, label, self.page == page, compact);
+            let response = theme::destination(ui, p, glyph, label, self.page == page, true);
             if response.clicked() {
                 self.page = page;
             }
@@ -895,119 +908,208 @@ impl App {
         let code = service.unwrap_or(self.device_code);
         let waiting = service.is_some()
             || (self.phase.is_on() && self.server.server(s).is_ok() && !self.register_failed);
-        Self::home_column(ui, true, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(size::CONTROL_SMALL);
-                let _ = dot(ui, p, badge.signal)
-                    .on_hover_text(format!("{}  {}\n{}", badge.label, self.name, badge.hint));
-                ui.label(text(s.this_pc, font::HEADING, Weight::Semibold));
-                if service.is_none() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        toggled = toggle(ui, p, &mut on, s.allow_incoming, enabled)
-                            .on_hover_text(s.allow_incoming)
-                            .changed();
-                        ui.add(
-                            egui::Label::new(
-                                text(s.allow_incoming, font::SMALL, Weight::Medium).color(p.muted),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(s.allow_incoming);
-                    });
-                }
-            });
-            if self.host_view_only && self.phase.is_on() {
-                let _ =
-                    pill(ui, p, s.view_only, Signal::Relay).on_hover_text(s.host_view_only_hint);
-            }
-            ui.add_space(space::S8);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S8;
-                ui.set_min_height(size::CONTROL_LARGE);
-                match code {
-                    Some(code) => {
-                        theme::local_code(ui, p, &format_code(code));
+        let width = ui.available_width();
+        let wide = width >= 830.;
+        let pad_x = if wide { 38. } else { 12. };
+        let divider = |ui: &mut egui::Ui| {
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(if wide { 44. } else { 12. }, 43.),
+                egui::Sense::hover(),
+            );
+            ui.painter().vline(
+                rect.center().x,
+                rect.y_range(),
+                egui::Stroke::new(1.0_f32, p.line_strong),
+            );
+        };
+        egui::Frame::new()
+            .inner_margin(pad(pad_x, if wide { 20. } else { 12. }))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(0., 2.);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(58.);
+                    let state_width = if wide { 166. } else { 136. };
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(state_width, 58.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(state_width);
+                            ui.horizontal(|ui| {
+                                ui.set_height(28.);
+                                ui.label(text(
+                                    if s.lang == Lang::Zh {
+                                        "本机访问"
+                                    } else {
+                                        "Access"
+                                    },
+                                    font::BODY,
+                                    Weight::Semibold,
+                                ));
+                                if service.is_none() {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        toggled = toggle(ui, p, &mut on, s.allow_incoming, enabled)
+                                            .on_hover_text(s.allow_incoming)
+                                            .changed();
+                                    });
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.;
+                                let _ = dot(ui, p, badge.signal);
+                                let status = if self.host_view_only && on {
+                                    s.view_only
+                                } else {
+                                    badge.label
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        text(status, font::SMALL, Weight::Regular).color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{}  {}\n{}",
+                                    badge.label, self.name, badge.hint
+                                ));
+                            });
+                        },
+                    );
+                    divider(ui);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(184., 58.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(184.);
+                            let _ = muted(ui, p, s.device_code);
+                            ui.horizontal(|ui| {
+                                ui.set_height(size::CONTROL);
+                                match code {
+                                    Some(code) => {
+                                        theme::local_code(ui, p, &format_code(code));
+                                        if theme::quiet_icon(ui, p, icon::COPY, s.copy_address)
+                                            .clicked()
+                                        {
+                                            self.copy(ui, &code.to_string());
+                                        }
+                                    }
+                                    None if waiting => {
+                                        ui.add(
+                                            egui::Spinner::new().size(font::ICON).color(p.muted),
+                                        );
+                                        let _ = muted(ui, p, s.code_pending);
+                                    }
+                                    None => {
+                                        ui.label(
+                                            text("—", font::TITLE, Weight::Semibold).color(p.muted),
+                                        );
+                                    }
+                                }
+                            });
+                        },
+                    );
+                    divider(ui);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(254., 58.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(254.);
+                            if let Some(password) = self
+                                .access
+                                .as_ref()
+                                .ok()
+                                .filter(|_| service.is_none())
+                                .and_then(Access::temporary)
+                                .map(str::to_owned)
+                            {
+                                let _ = muted(ui, p, s.temporary);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.;
+                                    ui.set_min_height(size::CONTROL);
+                                    let shown = if self.password_visible_since.is_some() {
+                                        password.clone()
+                                    } else {
+                                        "•".repeat(password.chars().count())
+                                    };
+                                    theme::local_secret(ui, p, &shown);
+                                    let (eye, tip) = if self.password_visible_since.is_some() {
+                                        (icon::EYE_SLASH, s.hide_password)
+                                    } else {
+                                        (icon::EYE, s.show_password)
+                                    };
+                                    // Keep all three targets anchored even if a revealed password
+                                    // has a different measured width from the bullets.
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let renew = format!(
+                                            "{} — {}",
+                                            s.new_password, s.home_password_note
+                                        );
+                                        if theme::quiet_icon(ui, p, icon::ARROWS_CLOCKWISE, &renew)
+                                            .clicked()
+                                        {
+                                            self.renew_password();
+                                        }
+                                        if theme::quiet_icon(ui, p, icon::COPY, s.copy_password)
+                                            .clicked()
+                                        {
+                                            self.copy(ui, &password);
+                                        }
+                                        if theme::quiet_icon(ui, p, eye, tip).clicked() {
+                                            self.password_visible_since = self
+                                                .password_visible_since
+                                                .is_none()
+                                                .then(Instant::now);
+                                        }
+                                    });
+                                });
+                            } else if service.is_none() {
+                                let label = if self.access.is_ok() {
+                                    s.security_only
+                                } else {
+                                    s.access_locked
+                                };
+                                ui.label(
+                                    text(
+                                        format!("{}  {label}", icon::LOCK_SIMPLE),
+                                        font::BODY,
+                                        Weight::Medium,
+                                    )
+                                    .color(p.ink),
+                                );
+                                if link_button(ui, p, s.go_settings).clicked() {
+                                    self.go_to_settings(SettingsGroup::ThisPc);
+                                }
+                            }
+                        },
+                    );
+                    if ui.available_width() >= 104. {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::quiet_icon(ui, p, icon::COPY, s.copy_address).clicked() {
-                                self.copy(ui, &code.to_string());
+                            let caption = if s.lang == Lang::Zh {
+                                "访问设置"
+                            } else {
+                                "Access"
+                            };
+                            if link_button(
+                                ui,
+                                p,
+                                &format!("{}  {caption}", icon::SLIDERS_HORIZONTAL),
+                            )
+                            .clicked()
+                            {
+                                self.go_to_settings(SettingsGroup::ThisPc);
                             }
                         });
                     }
-                    None if waiting => {
-                        ui.add(egui::Spinner::new().size(font::ICON).color(p.muted));
-                        let _ = muted(ui, p, s.code_pending);
-                    }
-                    None => {
-                        ui.label(text("—", font::CODE_COMPACT, Weight::Semibold).color(p.muted));
-                    }
+                });
+                // Diagnostics and an active controller must stay visible without opening settings.
+                if matches!(self.phase, HostPhase::Busy { .. })
+                    || self.server.server(s).is_err()
+                    || self.register_failed
+                    || self.access.is_err()
+                {
+                    self.host_status_detail(ui, p, &badge);
                 }
             });
-            if let Some(password) = self
-                .access
-                .as_ref()
-                .ok()
-                .filter(|_| service.is_none())
-                .and_then(Access::temporary)
-                .map(str::to_owned)
-            {
-                ui.add_space(space::S8);
-                let _ = muted(ui, p, s.temporary);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S4;
-                    ui.set_min_height(size::CONTROL);
-                    let shown = if self.password_visible_since.is_some() {
-                        password.clone()
-                    } else {
-                        "•".repeat(password.chars().count())
-                    };
-                    theme::local_secret(ui, p, &shown);
-                    let (eye, tip) = if self.password_visible_since.is_some() {
-                        (icon::EYE_SLASH, s.hide_password)
-                    } else {
-                        (icon::EYE, s.show_password)
-                    };
-                    // Keep all three targets anchored even if a revealed password
-                    // has a different measured width from the bullets.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let renew = format!("{} — {}", s.new_password, s.home_password_note);
-                        if theme::quiet_icon(ui, p, icon::ARROWS_CLOCKWISE, &renew).clicked() {
-                            self.renew_password();
-                        }
-                        if theme::quiet_icon(ui, p, icon::COPY, s.copy_password).clicked() {
-                            self.copy(ui, &password);
-                        }
-                        if theme::quiet_icon(ui, p, eye, tip).clicked() {
-                            self.password_visible_since =
-                                self.password_visible_since.is_none().then(Instant::now);
-                        }
-                    });
-                });
-            } else if service.is_none() {
-                ui.add_space(space::S12);
-                let label = if self.access.is_ok() {
-                    s.security_only
-                } else {
-                    s.access_locked
-                };
-                ui.label(
-                    text(
-                        format!("{}  {label}", icon::LOCK_SIMPLE),
-                        font::BODY,
-                        Weight::Medium,
-                    )
-                    .color(p.ink),
-                );
-                if link_button(ui, p, s.go_settings).clicked() {
-                    self.go_to_settings(SettingsGroup::ThisPc);
-                }
-            }
-            if !matches!(self.phase, HostPhase::Listening { .. })
-                || self.server.server(s).is_err()
-                || self.register_failed
-            {
-                self.host_status_detail(ui, p, &badge);
-            }
-        });
         if toggled {
             self.set_hosting(on);
         }
@@ -1025,6 +1127,13 @@ impl App {
         if edit.changed() || (clicked && self.paste_or_clear_target()) {
             self.target_changed();
         }
+        if !self.password_prompt
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            theme::select_all(&edit, &self.form.addr);
+        }
+        self.address_matches(&edit, p);
         if edit.lost_focus() {
             if let Some(code) = peerdesk_core::signal::parse_code(self.form.addr.trim()) {
                 self.form.addr = format_code(code);
@@ -1037,6 +1146,82 @@ impl App {
             edit.request_focus();
         }
         (entered, edit.has_focus())
+    }
+
+    /// Selecting a name only fills the address. A duplicate name must never pick a peer implicitly.
+    fn address_matches(&mut self, edit: &egui::Response, p: &Palette) {
+        let id = edit.id.with("address-matches");
+        let typing = edit.changed() || edit.clicked();
+        let query = self.form.addr.trim();
+        if query.is_empty()
+            || self.password_prompt
+            || edit.ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            egui::Popup::close_id(&edit.ctx, id);
+            return;
+        }
+        if !typing && !egui::Popup::is_id_open(&edit.ctx, id) {
+            return;
+        }
+        let matches: Vec<_> = self
+            .book
+            .devices()
+            .iter()
+            .filter(|d| history::matches_query(d, query) && d.code().0 != query && d.addr != query)
+            .collect();
+        if matches.is_empty() {
+            egui::Popup::close_id(&edit.ctx, id);
+            return;
+        }
+        let mut selected = None;
+        let _ = egui::Popup::from_response(edit)
+            .id(id)
+            .open_memory(typing.then_some(true.into()))
+            .width(edit.rect.width())
+            .gap(14.)
+            .show(|ui| {
+                theme::menu_spacing(ui);
+                egui::ScrollArea::vertical()
+                    .max_height(218.)
+                    .show(ui, |ui| {
+                        for device in matches {
+                            let (code, _) = device.code();
+                            let title = device.title();
+                            let width = ui.available_width();
+                            let name = theme::middle_ellipsis(
+                                ui,
+                                &title,
+                                (width * 0.48).max(32.),
+                                theme::font_id(font::BODY, Weight::Medium),
+                            );
+                            let caption = if title == code {
+                                code.clone()
+                            } else {
+                                format!("{name}    {code}")
+                            };
+                            if ui
+                                .add_sized(
+                                    [width, 36.],
+                                    egui::Button::new(
+                                        text(caption, font::BODY, Weight::Medium).color(p.ink),
+                                    )
+                                    .truncate()
+                                    .frame_when_inactive(false),
+                                )
+                                .on_hover_text(format!("{title}\n{code}"))
+                                .clicked()
+                            {
+                                selected = Some(code);
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        if let Some(addr) = selected {
+            self.form.addr = addr;
+            self.target_changed();
+            self.focus_addr = true;
+        }
     }
 
     fn paste_or_clear_target(&mut self) -> bool {
@@ -1097,7 +1282,7 @@ impl App {
         let open = self.open_snapshot().of(&form_title);
         Self::home_column(ui, false, |ui| {
             let width = ui.available_width();
-            ui.label(text(s.home_connect_title, font::SECRET, Weight::Semibold).color(p.ink));
+            ui.label(text(s.home_connect_title, 30., Weight::Semibold).color(p.ink));
             ui.add_space(space::S12);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S4;
@@ -1142,7 +1327,7 @@ impl App {
             };
             let mut focused = false;
             let tall = width >= 380. && ui.ctx().screen_rect().width() > 740.;
-            let height = if tall { 62. } else { 54. };
+            let height = if tall { 70. } else { 54. };
             let stroke = ui.painter().add(egui::Shape::Noop);
             let rect = egui::Frame::new()
                 .fill(p.surface)
@@ -1229,7 +1414,28 @@ impl App {
             // 即便当前选中了文件或终端，下面的最近连接仍可直接启动远程桌面。
             ui.add_space(space::S4);
             ui.horizontal(|ui| {
-                latency_choice(ui, p, s, &mut self.low_latency_test, true);
+                theme::checkbox(ui, p, &mut self.low_latency_test, s.low_latency_test, true)
+                    .on_hover_text(s.low_latency_tip);
+                ui.label(text(icon::INFO, font::BODY, Weight::Regular).color(p.muted))
+                    .on_hover_text(s.low_latency_scope);
+                if ui.available_width() > 165. {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let secure = if s.lang == Lang::Zh {
+                            "连接已加密"
+                        } else {
+                            "Encrypted connection"
+                        };
+                        ui.label(
+                            text(
+                                format!("{}  {secure}", icon::LOCK_SIMPLE),
+                                font::SMALL,
+                                Weight::Regular,
+                            )
+                            .color(p.muted),
+                        )
+                        .on_hover_text("QUIC · TLS 1.3");
+                    });
+                }
             });
             self.connect_feedback(ui, p);
         });
@@ -1407,20 +1613,22 @@ impl App {
         let s = self.s;
         let now = unix_now();
         let all = match devices_tab {
-            None | Some(Tab::Recent | Tab::Groups | Tab::Network) => {
-                let all = self.book.recent(usize::MAX);
-                if devices_tab.is_some() {
-                    self.presence.online_first(all)
-                } else {
-                    all
-                }
+            None => self.book.recent(usize::MAX),
+            Some(Tab::Recent | Tab::Groups | Tab::Network) => {
+                // Clearing home history must not hide a saved device in the address book.
+                let mut all: Vec<_> = self.book.devices().iter().collect();
+                all.sort_by_key(|d| std::cmp::Reverse(d.last_used));
+                self.presence.online_first(all)
             }
             Some(Tab::Favorites) => self.presence.online_first(self.book.favorites()),
         };
         let total = all.len();
-        let kept = history::filter_rows(&all, &self.history_query, self.history_filter, |d| {
-            self.presence.status(d)
-        });
+        let (query, filter) = if devices_tab.is_some() {
+            (self.history_query.as_str(), self.history_filter)
+        } else {
+            ("", history::Filter::All)
+        };
+        let kept = history::filter_rows(&all, query, filter, |d| self.presence.status(d));
         let shown = kept.len();
         let rows: Vec<history::Row> = kept
             .iter()
@@ -1446,7 +1654,7 @@ impl App {
                     self.device_count(ui, p, &rows, total, server_only);
                 } else {
                     ui.label(text(s.recent_title, font::HEADING, Weight::Semibold));
-                    if total > 0 {
+                    if shown < total {
                         let _ = muted(ui, p, &history::count_text(total, shown, s));
                     }
                 }
@@ -1456,12 +1664,21 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S12;
                     if on_devices_page {
-                        let options = history::Filter::ALL.map(|f| (f, f.label(s)));
-                        let _ = segmented(ui, p, &mut self.history_filter, &options);
-                    } else {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        device_list::view_switch(ui, p, s.lang, &mut self.device_grid);
                         self.recent_filter_menu(ui, p, &mut acts);
+                        self.history_search(ui, p);
+                    } else {
+                        let all = if s.lang == Lang::Zh {
+                            "所有设备"
+                        } else {
+                            "All devices"
+                        };
+                        if link_button(ui, p, &format!("{all}  {}", icon::ARROW_RIGHT)).clicked() {
+                            self.page = Page::Devices;
+                            self.tab = Tab::Recent;
+                        }
                     }
-                    self.history_search(ui, p);
                 });
             });
             ui.add_space(space::S6);
@@ -1557,7 +1774,7 @@ impl App {
                     self.history_filter = history::Filter::All;
                 }
             }
-            history::Content::List if !on_devices_page && ui.available_width() < 480. => {
+            history::Content::List if !on_devices_page => {
                 let height = self.panel_height - (ui.cursor().top() - ui.min_rect().top());
                 let snapshot = self.open_snapshot();
                 recent_cards::grid(
@@ -1568,6 +1785,31 @@ impl App {
                     height,
                     |id| self.open_of(&snapshot, id),
                     &mut acts,
+                );
+            }
+            history::Content::List if self.device_grid => {
+                let height = self.panel_height - (ui.cursor().top() - ui.min_rect().top());
+                let snapshot = self.open_snapshot();
+                let groups = self.book.group_list();
+                recent_cards::cards(
+                    ui,
+                    p,
+                    s,
+                    &rows,
+                    height,
+                    |id| self.open_of(&snapshot, id),
+                    &mut acts,
+                    |ui, row, open, acts| {
+                        if let Some(device) = self.book.device(row.id) {
+                            device_menu::DeviceMenu {
+                                device,
+                                groups: &groups,
+                                row,
+                                open,
+                            }
+                            .show(ui, p, s, acts);
+                        }
+                    },
                 );
             }
             history::Content::List => {
@@ -1581,17 +1823,9 @@ impl App {
                     LIST_MIN_HEIGHT,
                 );
                 let snapshot = self.open_snapshot();
-                // 首页不打开分组菜单，避免每帧复制整个分组树。
-                let groups = if on_devices_page {
-                    self.book.group_list()
-                } else {
-                    Vec::new()
-                };
-                let devices: std::collections::HashMap<_, _> = if on_devices_page {
-                    self.book.devices().iter().map(|d| (d.id, d)).collect()
-                } else {
-                    std::collections::HashMap::new()
-                };
+                let groups = self.book.group_list();
+                let devices: std::collections::HashMap<_, _> =
+                    self.book.devices().iter().map(|d| (d.id, d)).collect();
                 Self::list_frame(ui, p, |ui| {
                     if wide {
                         device_list::header(ui, p, s);
@@ -1835,8 +2069,6 @@ impl App {
             peerdesk_platform::check_permissions()
         };
         let book = Book::load(&data_dir, unix_now());
-        // 一条连接记录都没有：光标直接放进设备码输入框
-        let focus_addr = book.recent(1).is_empty();
         Self {
             s,
             book,
@@ -1849,11 +2081,12 @@ impl App {
                 Ok("network") => Tab::Network,
                 Ok(_) | Err(_) => Tab::Recent,
             },
+            device_grid: false,
             editing: None,
             book_error: None,
             menu_open: None,
             removal: None,
-            focus_addr,
+            focus_addr: true,
             connect_mode: Intent::Remote,
             low_latency_test: false,
             focus_password: false,
@@ -3196,42 +3429,10 @@ impl App {
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
         self.update_notice(ui, p);
         self.permission_guide(ui, p);
-        let width = ui.available_width();
-        ui.add_space(space::S8);
-        if width >= HOME_CARDS_WIDE {
-            // Only the two connection tasks share a row. Recent devices get
-            // the full work area so identical names can be resolved by code.
-            let gap = space::S24;
-            let host = 374.;
-            let split = width - host;
-            let tint = ui.painter().add(egui::Shape::Noop);
-            let rect = ui
-                .horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.vertical(|ui| {
-                        ui.set_width(split - gap);
-                        self.connect_card(ui, p);
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(host);
-                        self.this_pc_card(ui, p);
-                    });
-                })
-                .response
-                .rect;
-            ui.painter().set(tint, home_art::workspace(rect, split, p));
-        } else {
-            self.connect_card(ui, p);
-            ui.add_space(space::S16);
-            let tint = ui.painter().add(egui::Shape::Noop);
-            let rect = egui::Frame::new()
-                .show(ui, |ui| self.this_pc_card(ui, p))
-                .response
-                .rect;
-            ui.painter().set(tint, home_art::workspace(rect, 0., p));
-        }
+        ui.add_space(((self.panel_height - 420.) * 0.33).clamp(6., 104.));
+        self.connect_card(ui, p);
         self.terminal_in_use(ui, p);
-        ui.add_space(space::S20);
+        ui.add_space(((self.panel_height - 400.) * 0.23).clamp(12., 58.));
         self.recent_section(ui, p, None);
     }
 
@@ -3266,53 +3467,31 @@ impl App {
         self.settings_group = group;
     }
 
-    /// 宽窗口保留设置目录，窄窗口用顶部标签给表单留足宽度。
+    /// 内页始终使用同一排顶部标签，避免与左侧主导航混淆。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if ui.available_height() > 450. {
-            ui.label(text(self.s.nav_settings, font::SECRET, Weight::Semibold));
+            ui.add_space(space::S12);
+            ui.label(text(self.s.nav_settings, 27., Weight::Semibold));
             ui.add_space(space::S16);
         }
-        if ui.available_width() >= 900. {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(184.);
-                    ui.add_space(space::S12);
-                    for group in SettingsGroup::ALL {
-                        if theme::settings_item(
-                            ui,
-                            p,
-                            group.glyph(),
-                            group.label(self.s),
-                            self.settings_group == group,
-                        )
-                        .clicked()
-                        {
-                            self.settings_group = group;
-                        }
-                    }
-                });
-                ui.add_space(space::S12);
-                ui.vertical(|ui| self.settings_body(ui, p));
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                for group in SettingsGroup::ALL {
-                    if nav_item(
-                        ui,
-                        p,
-                        group.glyph(),
-                        group.label(self.s),
-                        self.settings_group == group,
-                    )
-                    .clicked()
-                    {
-                        self.settings_group = group;
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S12;
+            for group in SettingsGroup::ALL {
+                if theme::settings_item(
+                    ui,
+                    p,
+                    group.glyph(),
+                    group.label(self.s),
+                    self.settings_group == group,
+                )
+                .clicked()
+                {
+                    self.settings_group = group;
                 }
-            });
-            ui.add_space(space::S12);
-            self.settings_body(ui, p);
-        }
+            }
+        });
+        ui.separator();
+        self.settings_body(ui, p);
     }
 
     fn settings_body(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3328,47 +3507,70 @@ impl App {
             });
     }
 
-    /// 设置·通用：开机自启、语言、外观、日志。
+    /// 常规设置。权限单独归入本机权限标签。
     fn settings_general(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
+        let zh = s.lang == Lang::Zh;
+        let row = |ui: &mut egui::Ui,
+                   title: &str,
+                   description: &str,
+                   action: &mut dyn FnMut(&mut egui::Ui)| {
+            theme::settings_section(ui, p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((ui.available_width() - 260.).max(150.), 48.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.;
+                            ui.label(text(title, font::BODY, Weight::Semibold));
+                            let _ = muted(ui, p, description);
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), action);
+                });
+            });
+        };
+        if self.font_fallback_missing {
+            notice(ui, p, Signal::Relay, |ui, colors| {
+                ui.label(RichText::new(s.font_fallback_missing).color(colors.text))
+            });
+        }
+        row(
+            ui,
+            s.language,
+            if zh {
+                "界面显示语言"
+            } else {
+                "App language"
+            },
+            &mut |ui| self.language_menu(ui, p),
+        );
+        row(
+            ui,
+            s.appearance,
+            if zh {
+                "选择应用的配色"
+            } else {
+                "Choose the app color scheme"
+            },
+            &mut |ui| {
+                let chosen = appearance::picker(ui, p, s, self.appearance);
+                self.set_appearance(ui.ctx(), chosen);
+            },
+        );
+        row(
+            ui,
+            s.reduce_motion,
+            if zh {
+                "减少工具栏和页面切换时的动画"
+            } else {
+                "Reduce transitions in the app"
+            },
+            &mut |ui| theme::reduce_motion_option(ui, p, s, &self.data_dir),
+        );
         if let Some(status) = self.bg.settings_card(ui, p, s) {
             self.status = status;
         }
-        self.view_only_settings(ui, p);
-        theme::settings_section(ui, p, |ui| {
-            if self.font_fallback_missing {
-                notice(ui, p, Signal::Relay, |ui, colors| {
-                    ui.add(
-                        egui::Label::new(RichText::new(s.font_fallback_missing).color(colors.text))
-                            .wrap(),
-                    );
-                });
-                ui.add_space(space::S8);
-            }
-            if ui.available_width() >= 510. {
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width() - 364., 56.),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.label(text(s.appearance, font::SUBTITLE, Weight::Semibold));
-                            theme::reduce_motion_option(ui, p, s, &self.data_dir);
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let chosen = appearance::picker(ui, p, s, self.appearance);
-                        self.set_appearance(ui.ctx(), chosen);
-                    });
-                });
-            } else {
-                ui.label(text(s.appearance, font::SUBTITLE, Weight::Semibold));
-                let chosen = appearance::picker(ui, p, s, self.appearance);
-                self.set_appearance(ui.ctx(), chosen);
-                theme::reduce_motion_option(ui, p, s, &self.data_dir);
-            }
-            ui.separator();
-            section_title(ui, s.language, |ui| self.language_menu(ui, p));
-        });
         theme::settings_section(ui, p, |ui| {
             let mut records = self.diag_records;
             section_title(ui, s.diag_records, |ui| {
@@ -3758,7 +3960,7 @@ impl App {
             Os::MacOs { major, .. } => major,
             Os::Windows | Os::LinuxX11 | Os::LinuxWayland | Os::Other => 15,
         };
-        let english = std::ptr::eq(s, strings(super::i18n::Lang::En));
+        let english = std::ptr::eq(s, strings(Lang::En));
         let names = mac_settings_names(major, english);
         ui.label(text(s.perm_title, font::TITLE, Weight::Semibold));
         ui.add_space(space::S4);
@@ -3859,44 +4061,39 @@ impl App {
     }
 
     /// 只显示真实会话的中继字节数，避免误读为账户总余额。
-    fn footer(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn preferences_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        ui.horizontal(|ui| {
-            ui.set_height(40.);
-            ui.spacing_mut().item_spacing.x = space::S8;
-            let (label, signal) = self.connection_badge();
-            let _ = dot(ui, p, signal);
-            ui.label(text(label, font::SMALL, Weight::Regular).color(p.muted));
-            let relay_bytes = self
-                .views
-                .iter()
-                .filter_map(|(v, _)| v.relay_usage_bytes())
-                .fold(0_u64, u64::saturating_add);
-            let (rule, _) =
-                ui.allocate_exact_size(egui::vec2(space::S12, space::S16), egui::Sense::hover());
-            ui.painter().vline(
-                rule.center().x,
-                rule.y_range(),
-                egui::Stroke::new(size::LINE, p.line),
-            );
-            ui.label(
-                text(
-                    format!(
-                        "{}  {}",
-                        icon::CHART_BAR,
-                        s.relay_sidebar_usage
-                            .replace("{size}", &super::files::size_text(relay_bytes))
-                    ),
-                    font::SMALL,
-                    Weight::Regular,
-                )
-                .color(p.muted),
+        ui.spacing_mut().item_spacing.y = space::S8;
+        let relay_bytes = self
+            .views
+            .iter()
+            .filter_map(|(v, _)| v.relay_usage_bytes())
+            .fold(0_u64, u64::saturating_add);
+        let (rule, _) =
+            ui.allocate_exact_size(egui::vec2(space::S12, space::S16), egui::Sense::hover());
+        ui.painter().vline(
+            rule.center().x,
+            rule.y_range(),
+            egui::Stroke::new(size::LINE, p.line),
+        );
+        ui.label(
+            text(
+                format!(
+                    "{}  {}",
+                    icon::CHART_BAR,
+                    s.relay_sidebar_usage
+                        .replace("{size}", &super::files::size_text(relay_bytes))
+                ),
+                font::SMALL,
+                Weight::Regular,
             )
-            .on_hover_text(s.relay_sidebar_usage_hint);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.appearance_switch(ui, p);
-                self.language_menu(ui, p);
-            });
+            .color(p.muted),
+        )
+        .on_hover_text(s.relay_sidebar_usage_hint);
+        ui.separator();
+        ui.horizontal(|ui| {
+            self.language_menu(ui, p);
+            self.appearance_switch(ui, p);
         });
     }
 
@@ -4005,50 +4202,60 @@ impl eframe::App for App {
         self.poll_update(ctx);
 
         let p = Palette::of(ctx);
+        if session_nav::take_settings(ctx) {
+            self.page = Page::Settings;
+        }
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .exact_width(session_nav::RAIL)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.nav)
+                    .corner_radius(egui::CornerRadius {
+                        nw: WINDOW_RADIUS,
+                        sw: WINDOW_RADIUS,
+                        ..Default::default()
+                    })
+                    .inner_margin(pad(11., 20.)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = space::S6;
+                session_nav::logo(ui);
+                self.app_navigation(ui, &p);
+                ui.vertical_centered(|ui| {
+                    let button =
+                        theme::quiet_icon(ui, &p, icon::SLIDERS_HORIZONTAL, self.s.appearance);
+                    egui::Popup::menu(&button)
+                        .width(264.)
+                        .show(|ui| self.preferences_menu(ui, &p));
+                });
+            });
         egui::TopBottomPanel::top("app-header")
             .resizable(false)
-            .show_separator_line(true)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(workspace_background(&p))
                     .corner_radius(egui::CornerRadius {
-                        nw: WINDOW_RADIUS,
                         ne: WINDOW_RADIUS,
                         ..Default::default()
                     }),
             )
             .show(ctx, |ui| self.app_header(ui, &p));
-        egui::TopBottomPanel::bottom("app-footer")
-            .resizable(false)
-            .show_separator_line(true)
-            .frame(
-                egui::Frame::new()
-                    .fill(workspace_background(&p))
-                    .corner_radius(egui::CornerRadius {
-                        sw: WINDOW_RADIUS,
-                        se: WINDOW_RADIUS,
-                        ..Default::default()
-                    })
-                    .inner_margin(pad(space::S24, 0.0)),
-            )
-            .show(ctx, |ui| self.footer(ui, &p));
-        // The same four destinations stay mounted when the window rotates or
-        // the display scale changes. Only the icon and label arrangement changes.
-        let compact = ctx.available_rect().width() < RAIL_BREAKPOINT;
-        let rail = if compact { 88. } else { RAIL_WIDTH };
-        let inset = if compact { space::S6 } else { space::S12 };
-        egui::SidePanel::left("navigation")
-            .resizable(false)
-            .exact_width(rail)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(pad(inset, space::S20)),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = space::S6;
-                self.app_navigation(ui, &p, compact);
-            });
+        if self.page == Page::Home {
+            egui::TopBottomPanel::bottom("local-access")
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(
+                    egui::Frame::new()
+                        .fill(home_art::host_fill(&p))
+                        .corner_radius(egui::CornerRadius {
+                            se: WINDOW_RADIUS,
+                            ..Default::default()
+                        }),
+                )
+                .show(ctx, |ui| self.this_pc_card(ui, &p));
+        }
         let body = ctx.available_rect();
         let gutter = ((body.width() - PAGE_MAX_WIDTH) * 0.5).max(f32::from(MAIN_MARGIN));
         egui::CentralPanel::default()
@@ -4068,10 +4275,15 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 let area = ui.available_rect_before_wrap();
+                let page_width = match self.page {
+                    Page::Home => HOME_WIDTH,
+                    Page::Settings => SETTINGS_WIDTH,
+                    Page::Devices | Page::Transfers | Page::Permissions => PAGE_MAX_WIDTH,
+                };
                 let mut centered = ui.new_child(egui::UiBuilder::new().max_rect(
                     egui::Rect::from_center_size(
                         area.center(),
-                        egui::vec2(area.width().min(PAGE_MAX_WIDTH), area.height()),
+                        egui::vec2(area.width().min(page_width), area.height()),
                     ),
                 ));
                 let ui = &mut centered;
@@ -4401,14 +4613,7 @@ fn history_row(
         egui::pos2(rect.left() + space::S36, mid),
         egui::Vec2::splat(space::S36),
     );
-    let ink = p.ink;
-    ui.painter().text(
-        tile.center(),
-        egui::Align2::CENTER_CENTER,
-        os_icon(row.os),
-        theme::font_id(font::ICON_LARGE, Weight::Regular),
-        ink,
-    );
+    recent_cards::device(ui, row, tile.center(), 50.);
     if !wide {
         let dot_center = tile.right_bottom() - egui::vec2(space::S2, space::S2);
         ui.painter().circle_filled(dot_center, space::S6, p.surface);

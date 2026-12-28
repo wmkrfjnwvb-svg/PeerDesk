@@ -33,7 +33,7 @@
     <string name="back_again_to_disconnect">再按一次返回键断开</string>
     <string name="export_diagnostics">导出诊断记录</string>
     <string name="diag_share_title">PeerDesk 诊断记录</string>
-    <string name="route_direct">直连</string>
+    <string name="route_direct">P2P</string>
     <string name="route_relay">中继</string>
 
     <string name="status_line">%1$d 毫秒 · %2$d 帧/秒 · %3$s · 丢包 %4$s</string>

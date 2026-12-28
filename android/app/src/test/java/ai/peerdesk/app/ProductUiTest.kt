@@ -143,6 +143,8 @@ class ProductUiTest {
         text(R.string.account_login).assertIsDisplayed()
         text(R.string.mobile_dark).performClick()
         text(R.string.mobile_dark).assertIsSelected()
+        text(R.string.cloud_reduce_motion).assertIsOff().performClick().assertIsOn()
+        text(R.string.cloud_reduce_motion).performClick().assertIsOff()
         app.saveUiShot("settings-dark-en")
         text(R.string.mobile_settings_about).performClick()
         text(R.string.mobile_check).assertIsDisplayed()

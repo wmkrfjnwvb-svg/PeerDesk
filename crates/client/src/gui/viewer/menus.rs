@@ -75,6 +75,7 @@ pub(super) fn heading(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, contex
 
 enum Action<'a> {
     Shortcut(&'a str),
+    Command(&'a str),
     Display {
         glyph: &'a str,
         key: &'a str,
@@ -86,6 +87,7 @@ enum Action<'a> {
 /// One hit target for the whole row, including its key cap or check mark.
 fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
     let (glyph, key, checked, danger) = match action {
+        Action::Command(icon) => (Some(icon), "", None, false),
         Action::Shortcut(key) => (None, key, None, false),
         Action::Display {
             glyph,
@@ -134,12 +136,12 @@ fn row(ui: &mut Ui, p: &Palette, label: &str, action: Action<'_>) -> Response {
     let start = left + vec2(if glyph.is_some() { 36. } else { 10. }, 0.);
     let end = rect.right_center();
     let mut right = end.x
-        - if checked.is_some() || matches!(action, Action::Power(_)) {
+        - if checked.is_some() || matches!(action, Action::Power(_) | Action::Command(_)) {
             space::S36
         } else {
             space::S10
         };
-    if selected || matches!(action, Action::Power(_)) {
+    if selected || matches!(action, Action::Power(_) | Action::Command(_)) {
         let mark = if selected {
             icon::CHECK
         } else {
@@ -228,63 +230,135 @@ pub(super) fn shortcuts(
     choice
 }
 
-pub(super) fn power(anchor: &Response, p: &Palette, s: &Strings) -> Option<PowerAction> {
-    let mut choice = None;
-    panel(anchor, p, 272., |ui| {
-        heading(ui, p, icon::PLUG, s.power_menu, "");
-        for (action, label) in [
-            (PowerAction::Restart, s.power_restart),
-            (PowerAction::Shutdown, s.power_shutdown),
-        ] {
-            if row(ui, p, label, Action::Power(action)).clicked() {
-                choice = Some(action);
-                ui.close();
-            }
-        }
-    });
-    choice
+#[derive(Default)]
+pub(super) struct SessionAction {
+    pub power: Option<PowerAction>,
+    pub paste: bool,
 }
 
-pub(super) fn display(
-    ui: &mut Ui,
+#[derive(Clone, Copy, Default)]
+enum Page {
+    #[default]
+    Main,
+    Display,
+    Power,
+}
+
+/// The signal meter is the only navigation entry for connection details.
+pub(super) fn controls(
+    anchor: &Response,
     p: &Palette,
     s: &Strings,
     original: &mut bool,
-    overlay: &mut bool,
-) -> bool {
-    let mut close = false;
-    ui.horizontal(|ui| {
-        close = icon_button(ui, p, icon::CARET_LEFT, s.close, ControlSize::Small).clicked();
-        ui.label(text(s.d_picture, font::BODY, Weight::Semibold));
-    });
-    for (glyph, label, key, value, dismiss) in [
-        (
-            icon::NUMBER_SQUARE_ONE,
-            s.original_size,
-            "1:1",
-            original,
-            false,
-        ),
-        (icon::CHART_BAR, s.details, "F12", overlay, true),
-    ] {
-        if row(
-            ui,
-            p,
-            label,
-            Action::Display {
-                glyph,
-                key,
-                checked: *value,
-            },
-        )
-        .clicked()
-        {
-            *value = !*value;
-            if dismiss {
-                close = true;
-            }
-            ui.ctx().request_repaint();
-        }
+    control: bool,
+    power_ok: bool,
+) -> SessionAction {
+    let mut result = SessionAction::default();
+    let id = anchor.id.with("session-page");
+    if anchor.clicked() {
+        anchor.ctx.data_mut(|d| d.insert_temp(id, Page::Main));
     }
-    close
+    panel(anchor, p, 278., |ui| {
+        let mut page = ui.data(|d| d.get_temp::<Page>(id).unwrap_or_default());
+        let title = match page {
+            Page::Main => {
+                if s.lang == crate::gui::i18n::Lang::Zh {
+                    "会话控制"
+                } else {
+                    "Session controls"
+                }
+            }
+            Page::Display => s.d_picture,
+            Page::Power => s.power_menu,
+        };
+        ui.horizontal(|ui| {
+            if icon_button(ui, p, icon::CARET_LEFT, s.close, ControlSize::Small).clicked() {
+                if matches!(page, Page::Main) {
+                    ui.close();
+                } else {
+                    page = Page::Main;
+                }
+            }
+            ui.label(text(title, font::BODY, Weight::Semibold));
+        });
+        match page {
+            Page::Main => {
+                if row(ui, p, s.d_picture, Action::Command(icon::MONITOR)).clicked() {
+                    page = Page::Display;
+                }
+                if ui
+                    .add_enabled_ui(control, |ui| {
+                        row(ui, p, s.sc_paste, Action::Command(icon::COPY))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    result.paste = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled_ui(power_ok, |ui| {
+                        row(ui, p, s.power_menu, Action::Command(icon::POWER))
+                    })
+                    .inner
+                    .on_disabled_hover_text(s.power_unsupported)
+                    .clicked()
+                {
+                    page = Page::Power;
+                }
+            }
+            Page::Display => {
+                if row(
+                    ui,
+                    p,
+                    s.original_size,
+                    Action::Display {
+                        glyph: icon::NUMBER_SQUARE_ONE,
+                        key: "1:1",
+                        checked: *original,
+                    },
+                )
+                .clicked()
+                {
+                    *original = !*original;
+                }
+                let fit = if s.lang == crate::gui::i18n::Lang::Zh {
+                    "适应窗口"
+                } else {
+                    "Fit to window"
+                };
+                if row(
+                    ui,
+                    p,
+                    fit,
+                    Action::Display {
+                        glyph: icon::CORNERS_IN,
+                        key: "",
+                        checked: !*original,
+                    },
+                )
+                .clicked()
+                {
+                    *original = false;
+                }
+            }
+            Page::Power => {
+                if !power_ok {
+                    ui.close();
+                    return;
+                }
+                for (action, label) in [
+                    (PowerAction::Restart, s.power_restart),
+                    (PowerAction::Shutdown, s.power_shutdown),
+                ] {
+                    if row(ui, p, label, Action::Power(action)).clicked() {
+                        result.power = Some(action);
+                        ui.close();
+                    }
+                }
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(id, page));
+    });
+    result
 }

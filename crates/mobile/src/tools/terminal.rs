@@ -95,7 +95,7 @@ pub(super) async fn run(link: &Link, worker: &mut Worker) -> Result<(), String> 
                     dirty = true;
                 }
                 Command::Upload { .. } | Command::Download { .. } |
-                Command::List(_) | Command::Places | Command::Cancel => {
+                Command::List(_) | Command::CreateDir { .. } | Command::Places | Command::Cancel => {
                     return Err("终端操作无效".into());
                 }
             },

@@ -238,6 +238,15 @@ unsafe extern "C" fn pd_view_only(h: *mut Handle, enabled: bool) -> bool {
     true
 }
 
+#[no_mangle]
+unsafe extern "C" fn pd_switch_route(h: *mut Handle, relay: bool) -> bool {
+    // SAFETY: The UI thread owns the live handle for this call, as for pd_view_only.
+    let Some(h) = (unsafe { h.as_ref() }) else {
+        return false;
+    };
+    h.session.switch_route(relay)
+}
+
 use crate::tools::ToolSession;
 
 // 工具句柄与画面没有共享所有权。Swift 在主线程串行调用并在 stop 后清空指针。

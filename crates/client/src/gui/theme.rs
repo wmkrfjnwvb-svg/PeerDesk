@@ -1,4 +1,4 @@
-//! 桌面工作区。深青色标识可用操作和选中项，绿、琥珀、红表示连接状态。
+//! 桌面工作区。云白采用蓝色标识可用操作和选中项，绿、琥珀、红表示连接状态。
 //! 共享控件、菜单与独立工具窗口使用同一组文字和表面色。
 
 //! 令牌用 Rust 常量，不用数据文件：编译期检查，没有解析失败这条路（业内也有放进 RON/JSON 再热加载的，
@@ -72,9 +72,9 @@ pub mod space {
 /// 圆角。只有两档，外加胶囊。
 pub mod radius {
     /// 控件：按钮、输入框、导航项、菜单项。
-    pub const CONTROL: f32 = 5.0;
+    pub const CONTROL: f32 = 8.0;
     /// 面板：承载内容的白底区域、浮层。
-    pub const PANEL: f32 = 8.0;
+    pub const PANEL: f32 = 14.0;
     /// 胶囊：状态标签、进度条。
     pub const PILL: f32 = 255.0;
     /// 套在一排控件外面的槽（分段选择）：控件圆角加上槽的留边，看起来同心。不算第三档。
@@ -191,7 +191,7 @@ pub fn text(text: impl Into<String>, size: f32, weight: Weight) -> RichText {
 /// 连接状态。界面上只有它有颜色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
-    /// 直连（青绿）：也用于“在线”“就绪”。
+    /// P2P（绿色）：也用于“在线”“就绪”。
     Direct,
     /// 中继（琥珀）：能用，但绕路或者需要留意。
     Relay,
@@ -219,6 +219,8 @@ pub struct Palette {
     pub dark: bool,
     /// 底：窗口背景。
     pub bg: Color32,
+    /// 侧栏与本机凭据区。
+    pub nav: Color32,
     /// 面：侧边栏、面板、输入框、菜单。
     pub surface: Color32,
     /// 墨：正文、标题、主按钮的底。
@@ -269,46 +271,47 @@ impl Palette {
     /// 浅色（设计稿）。
     pub const LIGHT: Self = Self {
         dark: false,
-        bg: Color32::from_rgb(0xF3, 0xF6, 0xF6),
+        bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        nav: Color32::from_rgb(0xF6, 0xF7, 0xF9),
         surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ink: Color32::from_rgb(0x15, 0x26, 0x29),
+        ink: Color32::from_rgb(0x18, 0x1B, 0x23),
         on_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        muted: Color32::from_rgb(0x52, 0x64, 0x69),
-        disabled: Color32::from_rgb(0x69, 0x7A, 0x8E),
-        line: Color32::from_rgb(0xDC, 0xE5, 0xE5),
-        line_strong: Color32::from_rgb(0x84, 0x99, 0x9B),
-        line_soft: Color32::from_rgb(0xE8, 0xEE, 0xEE),
-        hover: Color32::from_rgb(0xE2, 0xED, 0xEE),
-        row_hover: Color32::from_rgb(0xEE, 0xF5, 0xF5),
-        track: Color32::from_rgb(0xDF, 0xEA, 0xEA),
+        muted: Color32::from_rgb(0x61, 0x6D, 0x80),
+        disabled: Color32::from_rgb(0x77, 0x81, 0x93),
+        line: Color32::from_rgb(0xE5, 0xE8, 0xEE),
+        line_strong: Color32::from_rgb(0xD8, 0xDC, 0xE3),
+        line_soft: Color32::from_rgb(0xEE, 0xF0, 0xF5),
+        hover: Color32::from_rgb(0xF2, 0xF6, 0xFF),
+        row_hover: Color32::from_rgb(0xF5, 0xF7, 0xFA),
+        track: Color32::from_rgb(0xF2, 0xF4, 0xF8),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x00, 0x65, 0x72),
-            soft: Color32::from_rgb(0xDC, 0xF2, 0xF2),
-            text: Color32::from_rgb(0x00, 0x57, 0x64),
+            solid: Color32::from_rgb(0x25, 0x59, 0xDF),
+            soft: Color32::from_rgb(0xEA, 0xF0, 0xFF),
+            text: Color32::from_rgb(0x25, 0x59, 0xDF),
         },
         on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ring: Color32::from_rgb(0x00, 0x65, 0x72),
+        ring: Color32::from_rgb(0x25, 0x59, 0xDF),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x08, 0x7A, 0x5A),
-            soft: Color32::from_rgb(0xE0, 0xF6, 0xEF),
-            text: Color32::from_rgb(0x06, 0x65, 0x48),
+            solid: Color32::from_rgb(0x26, 0x96, 0x57),
+            soft: Color32::from_rgb(0xE7, 0xF6, 0xEC),
+            text: Color32::from_rgb(0x17, 0x69, 0x38),
         },
         relay: SignalColors {
-            solid: Color32::from_rgb(0xAC, 0x5E, 0x04),
-            soft: Color32::from_rgb(0xFF, 0xF3, 0xDC),
+            solid: Color32::from_rgb(0xBC, 0x6A, 0x12),
+            soft: Color32::from_rgb(0xFF, 0xF3, 0xDB),
             text: Color32::from_rgb(0x92, 0x51, 0x03),
         },
         problem: SignalColors {
-            solid: Color32::from_rgb(0xBD, 0x31, 0x49),
-            soft: Color32::from_rgb(0xFD, 0xEA, 0xEF),
-            text: Color32::from_rgb(0xB6, 0x2C, 0x43),
+            solid: Color32::from_rgb(0xD3, 0x34, 0x36),
+            soft: Color32::from_rgb(0xFF, 0xF0, 0xF0),
+            text: Color32::from_rgb(0xB6, 0x2E, 0x32),
         },
         idle: SignalColors {
-            solid: Color32::from_rgb(0x78, 0x89, 0x9D),
-            soft: Color32::from_rgb(0xE8, 0xEE, 0xEE),
-            text: Color32::from_rgb(0x52, 0x64, 0x69),
+            solid: Color32::from_rgb(0x77, 0x81, 0x93),
+            soft: Color32::from_rgb(0xEE, 0xF1, 0xF6),
+            text: Color32::from_rgb(0x58, 0x64, 0x77),
         },
-        danger_fill: Color32::from_rgb(0xB6, 0x2C, 0x43),
+        danger_fill: Color32::from_rgb(0xCD, 0x30, 0x33),
         // 设计稿：rgba(21, 24, 29, 0.14)，这里是预乘后的值
         shadow: Color32::from_rgba_premultiplied(3, 3, 4, 36),
     };
@@ -316,44 +319,45 @@ impl Palette {
     /// 深色。保留与浅色相同的层次，按钮底与选中状态的文字使用不同亮度。
     pub const DARK: Self = Self {
         dark: true,
-        bg: Color32::from_rgb(0x10, 0x19, 0x1B),
-        surface: Color32::from_rgb(0x17, 0x23, 0x26),
-        ink: Color32::from_rgb(0xEC, 0xF4, 0xF4),
-        on_ink: Color32::from_rgb(0x15, 0x26, 0x29),
-        muted: Color32::from_rgb(0xAF, 0xC4, 0xC6),
-        disabled: Color32::from_rgb(0x8D, 0xA1, 0xBA),
-        line: Color32::from_rgb(0x30, 0x43, 0x46),
-        line_strong: Color32::from_rgb(0x52, 0x6B, 0x6F),
-        line_soft: Color32::from_rgb(0x25, 0x36, 0x38),
-        hover: Color32::from_rgb(0x25, 0x3D, 0x40),
-        row_hover: Color32::from_rgb(0x20, 0x37, 0x39),
-        track: Color32::from_rgb(0x2A, 0x40, 0x43),
+        bg: Color32::from_rgb(0x17, 0x19, 0x1E),
+        nav: Color32::from_rgb(0x11, 0x13, 0x19),
+        surface: Color32::from_rgb(0x1E, 0x21, 0x28),
+        ink: Color32::from_rgb(0xF6, 0xF7, 0xFA),
+        on_ink: Color32::from_rgb(0x18, 0x1B, 0x23),
+        muted: Color32::from_rgb(0xAB, 0xB2, 0xC0),
+        disabled: Color32::from_rgb(0x89, 0x94, 0xA7),
+        line: Color32::from_rgb(0x30, 0x35, 0x40),
+        line_strong: Color32::from_rgb(0x40, 0x46, 0x54),
+        line_soft: Color32::from_rgb(0x2C, 0x30, 0x39),
+        hover: Color32::from_rgb(0x2D, 0x34, 0x42),
+        row_hover: Color32::from_rgb(0x24, 0x28, 0x31),
+        track: Color32::from_rgb(0x30, 0x35, 0x40),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x70, 0xD9, 0xDE),
-            soft: Color32::from_rgb(0x17, 0x3E, 0x43),
-            text: Color32::from_rgb(0x8B, 0xE1, 0xE4),
+            solid: Color32::from_rgb(0x8C, 0xAA, 0xFF),
+            soft: Color32::from_rgb(0x27, 0x36, 0x5C),
+            text: Color32::from_rgb(0x9B, 0xB6, 0xFF),
         },
-        on_accent: Color32::from_rgb(0x10, 0x19, 0x1B),
-        ring: Color32::from_rgb(0x8B, 0xE1, 0xE4),
+        on_accent: Color32::from_rgb(0x10, 0x1D, 0x39),
+        ring: Color32::from_rgb(0x8C, 0xAA, 0xFF),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x4E, 0xD3, 0xAE),
-            soft: Color32::from_rgb(0x13, 0x3D, 0x37),
-            text: Color32::from_rgb(0x6D, 0xE0, 0xB4),
+            solid: Color32::from_rgb(0x68, 0xCD, 0x89),
+            soft: Color32::from_rgb(0x19, 0x3B, 0x2A),
+            text: Color32::from_rgb(0x8B, 0xE5, 0xA7),
         },
         relay: SignalColors {
-            solid: Color32::from_rgb(0xF0, 0xA4, 0x4B),
+            solid: Color32::from_rgb(0xF8, 0xB7, 0x52),
             soft: Color32::from_rgb(0x42, 0x31, 0x17),
             text: Color32::from_rgb(0xFB, 0xC1, 0x7A),
         },
         problem: SignalColors {
-            solid: Color32::from_rgb(0xFC, 0x7D, 0x90),
+            solid: Color32::from_rgb(0xFF, 0x8D, 0x8A),
             soft: Color32::from_rgb(0x49, 0x23, 0x2F),
             text: Color32::from_rgb(0xFF, 0xA1, 0xAC),
         },
         idle: SignalColors {
             solid: Color32::from_rgb(0x8B, 0x9F, 0xB7),
-            soft: Color32::from_rgb(0x25, 0x35, 0x4B),
-            text: Color32::from_rgb(0xAF, 0xC4, 0xC6),
+            soft: Color32::from_rgb(0x28, 0x30, 0x40),
+            text: Color32::from_rgb(0xAB, 0xB2, 0xC0),
         },
         danger_fill: Color32::from_rgb(0xC0, 0x2F, 0x49),
         shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
@@ -397,7 +401,7 @@ impl Palette {
 
 /// 两行操作靠右对齐，显隐和换密码时图标留在原位。遮住时只排版圆点。
 const PASSWORD_WIDTH: f32 = 144.;
-const LOCAL_CODE_WIDTH: f32 = 272.;
+const LOCAL_CODE_WIDTH: f32 = 145.;
 
 fn credential(ui: &mut Ui, width: f32, job: egui::text::LayoutJob) {
     ui.allocate_ui_with_layout(
@@ -416,7 +420,7 @@ pub(super) fn local_code(ui: &mut Ui, p: &Palette, code: &str) {
         LOCAL_CODE_WIDTH,
         spaced(
             code,
-            font::CODE,
+            font::TITLE,
             Weight::Semibold,
             font::CODE_TRACKING,
             p.ink,
@@ -639,7 +643,7 @@ pub(super) fn reduce_motion_option(
     dir: &std::path::Path,
 ) {
     let mut reduced = ui.ctx().style().animation_time <= 0.0;
-    if checkbox(ui, p, &mut reduced, s.reduce_motion, true).changed() {
+    if toggle(ui, p, &mut reduced, s.reduce_motion, true).changed() {
         set_reduced(ui.ctx(), reduced);
         let mode = if reduced { "reduced" } else { "normal" };
         if let Err(e) = std::fs::write(dir.join(MOTION_FILE), mode) {
@@ -724,7 +728,49 @@ pub fn settings_item(
     title: &str,
     selected: bool,
 ) -> Response {
-    destination(ui, p, glyph, title, selected, false)
+    let galley = ui.painter().layout_no_wrap(
+        title.into(),
+        font_id(
+            font::BODY,
+            if selected {
+                Weight::Semibold
+            } else {
+                Weight::Medium
+            },
+        ),
+        if selected { p.link() } else { p.muted },
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 42., 44.), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, title));
+    let hot = transition(ui, response.id.with("tab"), response.hovered());
+    let active = transition(ui, response.id.with("active"), selected);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::CONTROL, p.row_hover.gamma_multiply(hot));
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            radius::CONTROL,
+            Stroke::new(size::LINE_STRONG, p.ring),
+            StrokeKind::Inside,
+        );
+    }
+    let start = rect.left_center();
+    let ink = lerp(p.muted, p.accent.text, active);
+    painter.text(
+        start + Vec2::new(12., 0.),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(font::ICON),
+        ink,
+    );
+    painter.galley(start + Vec2::new(28., -galley.size().y / 2.), galley, ink);
+    painter.hline(
+        rect.x_range().shrink(4.),
+        rect.bottom() - 1.,
+        Stroke::new(2.0_f32, p.accent.solid.gamma_multiply(active)),
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 宽窗口里图标与名称并排，紧凑侧栏仍显示完整名称。
@@ -736,25 +782,25 @@ pub(super) fn destination(
     selected: bool,
     compact: bool,
 ) -> Response {
-    let height = if compact { 60. } else { space::S44 };
+    let height = if compact { 58. } else { space::S44 };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, title));
     let t = transition(ui, response.id.with("chosen"), selected);
     let h = transition(ui, response.id.with("over"), response.hovered());
-    let color = lerp(p.ink, p.accent.text, t);
+    let color = lerp(p.muted, p.accent.text, t);
     let weight = if selected {
         Weight::Semibold
     } else {
         Weight::Medium
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, radius::CONTROL, p.hover.gamma_multiply(h));
-    painter.rect_filled(rect, radius::CONTROL, p.accent.soft.gamma_multiply(t));
+    painter.rect_filled(rect, 10., p.hover.gamma_multiply(h));
+    painter.rect_filled(rect, 10., p.accent.soft.gamma_multiply(t));
     if response.has_focus() {
         painter.rect_stroke(
             rect,
-            radius::CONTROL,
+            10.,
             Stroke::new(size::LINE_STRONG, p.ring),
             StrokeKind::Inside,
         );
@@ -764,7 +810,7 @@ pub(super) fn destination(
             rect.center() - Vec2::new(0., space::S10),
             rect.center() + Vec2::new(0., space::S12),
             egui::Align2::CENTER_CENTER,
-            font::SMALL,
+            font::CAPTION,
         )
     } else {
         (
@@ -778,7 +824,7 @@ pub(super) fn destination(
         icon_at,
         egui::Align2::CENTER_CENTER,
         glyph,
-        font_id(font::ICON, Weight::Regular),
+        font_id(20., Weight::Regular),
         color,
     );
     painter.text(label_at, anchor, title, font_id(font_size, weight), color);
@@ -1470,6 +1516,9 @@ pub(super) fn target_input(
     let width = ui.available_width();
     let mut margin = pad(11., 10.);
     margin.right = 48;
+    if width > 330. {
+        margin.left = 43;
+    }
     let edit = ui.add(
         egui::TextEdit::singleline(value)
             .frame(false)
@@ -1484,6 +1533,15 @@ pub(super) fn target_input(
             .min_size(Vec2::new(0., 44.))
             .desired_width(f32::INFINITY),
     );
+    if width > 330. {
+        ui.painter().text(
+            edit.rect.left_center() + Vec2::new(21., 0.),
+            egui::Align2::CENTER_CENTER,
+            icon::MAGNIFYING_GLASS,
+            font_id(21., Weight::Regular),
+            p.muted,
+        );
+    }
     let rect = egui::Rect::from_center_size(
         edit.rect.right_center() - Vec2::new(24., 0.),
         Vec2::splat(44.),

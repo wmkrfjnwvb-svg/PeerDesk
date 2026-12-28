@@ -63,7 +63,7 @@ internal fun List<MobileEntry>.orderedBy(order: FolderOrder, locale: Locale): Li
 internal fun FolderNavigation(
     model: MobileToolModel, compact: Boolean, paired: Boolean,
     order: FolderOrder, setOrder: (FolderOrder) -> Unit,
-    query: String?, search: (String?) -> Unit, allowBack: Boolean, upload: () -> Unit,
+    query: String?, search: (String?) -> Unit, allowBack: Boolean, upload: () -> Unit, create: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val path = model.path
@@ -95,7 +95,8 @@ internal fun FolderNavigation(
         LaunchedEffect(request) { request.requestFocus() }
         return
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().background(colors.background)) {
+    val bottom = !paired && !compact
+    BoxWithConstraints(Modifier.fillMaxWidth().background(colors.surface)) {
         val scale = LocalDensity.current.fontScale
         val full = maxWidth >= 388.dp * scale
         val label = full || (!compact && maxWidth >= 300.dp && scale <= 1.3f)
@@ -108,7 +109,7 @@ internal fun FolderNavigation(
                 Icon(Icons.Default.KeyboardArrowUp, stringResource(R.string.mt_up))
             } else Spacer(Modifier.width(8.dp))
             Box(Modifier.weight(1f)) {
-                FolderPath(model, compact, paired, small, order, setOrder)
+                FolderPath(model, compact, paired, small, order, setOrder, create)
             }
             if (directoryOnly) return@Row
             if (path.isNotEmpty()) IconButton({ search("") }, Modifier.size(48.dp), enabled = model.idle) {
@@ -117,7 +118,7 @@ internal fun FolderNavigation(
             IconButton(model::refresh, Modifier.size(48.dp), enabled = model.idle) {
                 Icon(Icons.Default.Refresh, stringResource(R.string.mt_refresh))
             }
-            if (path.isNotEmpty() && !busy) {
+            if (path.isNotEmpty() && !busy && !bottom) {
                 if (label) {
                     Button(upload, Modifier.heightIn(min = 48.dp), enabled = model.idle,
                         colors = actionColors(), shape = ControlShape,
@@ -139,7 +140,7 @@ internal fun FolderNavigation(
 @Composable
 private fun FolderPath(
     model: MobileToolModel, compact: Boolean, paired: Boolean, small: Boolean,
-    order: FolderOrder, setOrder: (FolderOrder) -> Unit,
+    order: FolderOrder, setOrder: (FolderOrder) -> Unit, create: () -> Unit,
 ) {
     val path = model.path
     val leaf = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
@@ -149,10 +150,12 @@ private fun FolderPath(
     val hit = if (path.isEmpty()) Modifier else Modifier.semantics { stateDescription = sort }
         .clickable(enabled = model.canGoBack, role = Role.Button) { open = true }
     Row(hit.sizeIn(minWidth = 48.dp, minHeight = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!small && !compact) Icon(painterResource(R.drawable.ic_folder_outline), null,
+            Modifier.padding(end = 8.dp).size(19.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Column(Modifier.weight(1f, fill = false)) {
             Text(if (paired) stringResource(R.string.workspace_remote) + "  ·  " + name else name,
                 Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleMedium)
+                fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
             if (!compact && leaf.isNotEmpty() && path.trim('/', '\\') != leaf) {
                 Text(path, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -170,6 +173,11 @@ private fun FolderPath(
             SelectionContainer { Text(path, style = MaterialTheme.typography.bodyMedium) }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (compact || paired) DropdownMenuItem(
+            text = { Text(stringResource(R.string.cloud_folder)) },
+            leadingIcon = { Icon(painterResource(R.drawable.ic_new_folder), null) },
+            onClick = { open = false; create() }, enabled = model.idle,
+        )
         if (small) DropdownMenuItem(
             text = { Text(stringResource(R.string.mt_up)) },
             leadingIcon = { Icon(Icons.Default.KeyboardArrowUp, null) },

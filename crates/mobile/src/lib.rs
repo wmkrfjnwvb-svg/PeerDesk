@@ -40,7 +40,7 @@ use peerdesk_net::clipsync::ClipboardHandle;
 use peerdesk_net::controller::{LinkHook, LinkQuality};
 use peerdesk_net::reason::{Failure, Reason};
 use peerdesk_net::recorder::{RecordSetup, Retention};
-use peerdesk_net::rendezvous::{Lookup, PathPolicy, Server, OFFICIAL_SERVER};
+use peerdesk_net::rendezvous::{Lookup, Path as Route, PathPolicy, Server, OFFICIAL_SERVER};
 use peerdesk_net::viewer::{self, ViewEnv, ViewTarget};
 use peerdesk_net::{Identity, NetError, Node};
 use tokio::sync::watch;
@@ -84,6 +84,12 @@ pub enum Event {
         /// 原因的原文（界面放进详情）。
         why: String,
         /// 为什么在重连（界面按它说人话）。
+        reason: Reason,
+    },
+    /// 切换未成功，原连接仍在工作。
+    SwitchFailed {
+        to: Route,
+        why: String,
         reason: Reason,
     },
     /// 服务器的通知（例如免费额度用完），访问随之结束。
@@ -160,6 +166,11 @@ impl Event {
                 json_string(why),
                 json_string(reason.code())
             ),
+            Self::SwitchFailed { to, why, reason } => format!(
+                r#"{{"type":"switch_failed","to":"{to:?}","why":{},"reason":{}}}"#,
+                json_string(why),
+                json_string(reason.code())
+            ),
             Self::Notice { text, reason } => format!(
                 "{{\"type\":\"notice\",\"text\":{},\"reason\":{}}}",
                 json_string(text),
@@ -176,8 +187,7 @@ impl Event {
 
 impl Event {
     /// 访问驱动的事件换成给界面的事件。剪贴板事件没有对应的（手机端第一版不同步剪贴板，
-    /// `ViewEnv::clipboard` 给的是 `None`，不会有这个事件），为 `None`；换路径没换成也是（手机端还没有
-    /// 换路径的按钮，不会发出要求）。
+    /// `ViewEnv::clipboard` 给的是 `None`，不会有这个事件），为 None。
     #[must_use]
     pub fn from_view(event: viewer::ViewEvent) -> Option<Self> {
         Some(match event {
@@ -203,8 +213,9 @@ impl Event {
                 reason: Reason::of_text(&text),
                 text,
             },
-            viewer::ViewEvent::Clipboard(_) | viewer::ViewEvent::SwitchFailed { .. } => {
-                return None
+            viewer::ViewEvent::Clipboard(_) => return None,
+            viewer::ViewEvent::SwitchFailed { to, why, reason } => {
+                Self::SwitchFailed { to, why, reason }
             }
         })
     }
@@ -403,6 +414,7 @@ pub struct Session {
     input: tokio::sync::mpsc::Sender<InputEvent>,
     stop: watch::Sender<bool>,
     view: watch::Sender<(u16, u16)>,
+    switch: std::sync::Weak<viewer::PathSwitch>,
 }
 
 /// 手机端日志文件的大小上限（轮换一份，最多占两份）。比桌面端小：手机空间紧，导出时也要打进压缩包。
@@ -470,13 +482,15 @@ impl Session {
             view: view_rx,
             data_dir,
         };
+        let options = viewer::VisitOptions::default();
+        let switch = Arc::downgrade(&options.switch);
         let spawned = std::thread::Builder::new()
             .name("peerdesk-session".to_owned())
             .spawn(move || {
                 let event = match resolve() {
                     Ok(target) => {
                         peerdesk_net::note!(info, "手机端会话开始：{}", describe_target(&target));
-                        ended(run(target, auth, env, input_rx, stop_rx))
+                        ended(run(target, auth, env, input_rx, stop_rx, options))
                     }
                     Err(text) => Event::failed(text),
                 };
@@ -499,6 +513,7 @@ impl Session {
             input,
             stop,
             view,
+            switch,
         }
     }
 
@@ -518,6 +533,7 @@ impl Session {
             input,
             stop,
             view,
+            switch: std::sync::Weak::new(),
         }
     }
 
@@ -540,6 +556,19 @@ impl Session {
     #[must_use]
     pub fn set_view_only(&self, enabled: bool) -> bool {
         !*self.stop.borrow() && self.permission.lock().set(&self.input, enabled)
+    }
+
+    /// 后台建立新线路。返回 true 只表示要求已提交，最终结果由 Connected 或 SwitchFailed 告知。
+    #[must_use]
+    pub fn switch_route(&self, relay: bool) -> bool {
+        let Some(switch) = self.switch.upgrade() else {
+            return false;
+        };
+        if *self.stop.borrow() {
+            return false;
+        }
+        switch.request(if relay { Route::Relay } else { Route::Direct });
+        true
     }
 
     /// 显示画面的区域变了（像素）：被控端按这个大小编码，手机屏幕小就不用传大画面。0×0 表示不限。
@@ -631,6 +660,7 @@ fn run(
     env: MobileEnv,
     input: tokio::sync::mpsc::Receiver<InputEvent>,
     mut stop: watch::Receiver<bool>,
+    options: viewer::VisitOptions,
 ) -> Result<Summary, NetError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -652,7 +682,7 @@ fn run(
                 elapsed: started.elapsed(),
                 ..Summary::default()
             }),
-            r = viewer::drive(&node, &identity, &policy, target, auth, env, input) => r,
+            r = viewer::drive_with(&node, &identity, &policy, target, auth, env, input, options) => r,
         };
         node.close();
         let _ = tokio::time::timeout(Duration::from_millis(500), node.wait_idle()).await;

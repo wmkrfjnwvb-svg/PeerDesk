@@ -46,7 +46,7 @@ fn list_starts_with_whole_rows_even_with_a_warning_visible() {
 /// 设备列表上面的切换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
-    /// 最近连过的。
+    /// 设备簿的全部设备，优先显示在线和最近使用的设备。
     Recent,
     /// 收藏的。
     Favorites,

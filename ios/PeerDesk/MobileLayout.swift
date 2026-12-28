@@ -1,49 +1,67 @@
 import Foundation
 
-/// Sizes are in points inside the safe area. Buttons keep their full hit region
-/// even while the visual handle tucks against the side of the remote picture.
+/// Called only with the safe-area canvas. A 48-point hit region remains
+/// available even when the grabber has faded into the edge.
 struct AssistantLayout {
     enum Control: Hashable {
-        case drag, access, keyboard, files, terminal, rotate, more, collapse, disconnect
+        case access, keyboard, files, terminal, rotate, session, disconnect
+    }
+    enum Edge: CaseIterable {
+        case top, right, bottom, left
+        var side: Bool { self == .left || self == .right }
+
+        static func nearest(to point: CGPoint, in area: CGSize) -> Self {
+            let horizontal = min(point.x, area.width - point.x)
+            let vertical = min(point.y, area.height - point.y)
+            if vertical <= horizontal { return point.y < area.height / 2 ? .top : .bottom }
+            return point.x < area.width / 2 ? .left : .right
+        }
     }
 
     let canvas: CGSize
-    let video: CGSize
     let vertical: Bool
     let collapsed: Bool
     let controls: [Control]
     let size: CGSize
+    let labeled: Bool
+    private let expandedDetails: Bool
+    let cell: CGFloat
+    var canRotateBar: Bool { min(canvas.width, canvas.height) >= 344 }
+    var canScroll: Bool { CGFloat(controls.count) * cell > (vertical ? size.height : size.width) - 142 + 1 }
 
-    init(canvas: CGSize, video: CGSize = .zero, preferredVertical: Bool?, collapsed: Bool) {
+    init(canvas: CGSize, preferredVertical: Bool? = nil, collapsed: Bool, largeType: Bool = false) {
         self.canvas = canvas
-        self.video = video
         self.collapsed = collapsed
-        let gaps = AssistantPlacement.margins(canvas: canvas, video: video)
-        let known = video.width > 0 && video.height > 0 && max(gaps.width, gaps.height) >= 8
-        let wantsVertical = preferredVertical ?? (known ? gaps.width > gaps.height : canvas.width > canvas.height)
-        // Six keys plus a three-point inset on either end. A keyboard may
-        // reduce the usable height to less than one row of desktop icons.
-        vertical = canvas.height >= 270 && (wantsVertical || canvas.width < 270)
-        if collapsed {
-            controls = []
-            size = CGSize(width: 44, height: min(76, canvas.height))
-            return
-        }
+        vertical = preferredVertical == true && min(canvas.width, canvas.height) >= 344
         let span = vertical ? canvas.height : canvas.width
-        var items: [Control] = []
-        if span >= 270 { items.append(.drag) }
-        if span >= 402 { items.append(.access) }
-        items += [.keyboard, .files, .terminal]
-        if span >= 314 && min(canvas.width, canvas.height) >= 270 { items.append(.rotate) }
-        items += [.more, .collapse]
-        if span >= 358 { items.append(.disconnect) }
-        controls = items
-        let extent = CGFloat(items.count) * 44 + 6
-        size = vertical ? CGSize(width: 50, height: extent) : CGSize(width: extent, height: 50)
+        expandedDetails = largeType && canvas.height >= 375
+        labeled = !largeType && min(canvas.width, canvas.height) >= 290
+        controls = [.access, .keyboard, .rotate, .files, .terminal, .session] +
+            (canvas.width > canvas.height ? [.disconnect] : [])
+        let port = canvas.height > canvas.width || vertical
+        let compact = port || span < 645
+        let extent: CGFloat
+        if compact {
+            extent = max(0, min(port ? 374 : 474, span - (port ? 18 : 36)))
+            let space = extent - 142
+            let slots: CGFloat = port ? (space >= 202 ? 4.5 : 3.5) : 6.5
+            cell = max(44, space / slots)
+        } else {
+            cell = 47
+            extent = CGFloat(controls.count) * cell + 142
+        }
+        let cross = min(labeled ? 60.0 : 52.0, vertical ? canvas.width : canvas.height)
+        size = vertical ? CGSize(width: cross, height: extent) : CGSize(width: extent, height: cross)
+    }
+
+    func edge(anchor: CGPoint?) -> Edge {
+        guard let anchor else { return .top }
+        return Edge.nearest(to: CGPoint(x: anchor.x * canvas.width, y: anchor.y * canvas.height), in: canvas)
     }
 
     func oppositeAnchor(from frame: CGRect) -> CGPoint {
-        if vertical || collapsed {
+        let side = collapsed ? frame.height > frame.width : vertical
+        if side {
             return CGPoint(x: frame.midX <= canvas.width / 2 ? 1 : 0,
                            y: frame.midY / max(1, canvas.height))
         }
@@ -52,10 +70,47 @@ struct AssistantLayout {
     }
 
     func frame(anchor: CGPoint?) -> CGRect {
-        let center = AssistantPlacement.center(canvas: canvas, video: video, toolbar: size,
-                                               vertical: vertical, collapsed: collapsed, anchor: anchor)
-        return CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
+        let x = (anchor?.x ?? 0.5) * canvas.width
+        let y = (anchor?.y ?? 0) * canvas.height
+        if collapsed {
+            let edge = edge(anchor: anchor)
+            let width = min(edge.side ? 48 : 100, canvas.width)
+            let height = min(edge.side ? 100 : 48, canvas.height)
+            let left = min(max(0, x - width / 2), canvas.width - width)
+            let top = min(max(0, y - height / 2), canvas.height - height)
+            return CGRect(x: edge.side ? (edge == .left ? 0 : canvas.width - width) : left,
+                          y: edge.side ? top : (edge == .top ? 0 : canvas.height - height),
+                          width: width, height: height)
+        }
+        let dx = min(8, max(0, (canvas.width - size.width) / 2))
+        let dy = min(8, max(0, (canvas.height - size.height) / 2))
+        return CGRect(x: min(canvas.width - size.width - dx, max(dx, x - size.width / 2)),
+                      y: min(canvas.height - size.height - dy, max(dy, y - size.height / 2)),
                       width: size.width, height: size.height)
+    }
+
+    /// Stay next to the meter even in landscape. Only the panel contents
+    /// scroll when the available side is shorter than the preferred height.
+    func meterX(in toolbar: CGRect) -> CGFloat {
+        vertical ? toolbar.midX : toolbar.minX + 5 + 44 + 22
+    }
+
+    func detailFrame(anchor: CGPoint?) -> CGRect {
+        let toolbar = frame(anchor: anchor)
+        let upper = toolbar.minY - 16
+        let lower = canvas.height - toolbar.maxY - 16
+        let portrait = canvas.height > canvas.width
+        let width = max(0, min(portrait ? 338 : 302, canvas.width - (portrait ? 22 : 16)))
+        let preferred: CGFloat = expandedDetails ? 275 : 198
+        let above = lower < preferred && upper > lower
+        let height = min(preferred, max(upper, lower))
+        let x = min(max(8, meterX(in: toolbar) - width / 2), canvas.width - width - 8)
+        if height < 120 || vertical {
+            let h = max(0, min(preferred, canvas.height - 16))
+            return CGRect(x: x, y: (canvas.height - h) / 2, width: width, height: h)
+        }
+        let y = above ? toolbar.minY - 8 - height : toolbar.maxY + 8
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 }
 
@@ -89,30 +144,33 @@ struct ToolWorkspaceLayout {
         captions = navigation == .fullRail && !labeled && !largeType && size.height >= 328
         barWidth = rail.sidebarWidth
         contentSize = CGSize(width: max(0, size.width - (leading ? barWidth + 1 : 0)),
-                             height: max(0, size.height - (leading ? 0 : 53)))
+                             height: max(0, size.height - (leading ? (navigation == .fullRail ? 49 : 0) : 53)))
         splitFiles = contentSize.width >= 620 && !largeType
     }
 }
 
-/// Keep room for the active command, lock, send and keyboard dismissal.
-/// Long windows can share a row. Small keyboards get a shortcut menu.
+/// The editor lives at the remote cursor. The only toolbar outside
+/// the terminal is the horizontal key strip, also with the keyboard up.
 struct TerminalLayout {
-    let separateKeys: Bool
-    let inlineKeys: CGFloat?
     let inlineNotice: Bool
     let inset: CGFloat
+    let stripHeight: CGFloat
 
-    init(size: CGSize, lineHeight: CGFloat, largeType: Bool = false, notice: Bool = false) {
+    init(size: CGSize, notice: Bool = false) {
         inlineNotice = notice && size.height < 180
-        if size.width >= 580 && (size.height < 500 || size.width >= 920) && !largeType {
-            let reserve: CGFloat = size.height < 180 ? 388 : 344
-            inlineKeys = min(580, size.width * 0.57, size.width - reserve)
-        } else {
-            inlineKeys = nil
-        }
-        let usableHeight = size.height - (notice && !inlineNotice ? 44 : 0)
-        separateKeys = inlineKeys == nil && usableHeight >= max(240, 104 + 4 * lineHeight + 20)
-        inset = size.height < 160 ? 4 : 10
+        inset = size.height < 180 ? 4 : size.height < 360 ? 8 : 14
+        stripHeight = size.height < 180 ? 44 : 54
+    }
+
+    /// Clamp stale coordinates while a new grid propagates after rotation.
+    /// If the host hides its cursor we still accept input at the last line.
+    static func insertion(screen: TerminalFrame, available: CGSize, cell: CGSize) -> CGPoint {
+        let col = min(max(0, screen.cursorCol ?? 0), max(0, screen.cols))
+        let row = min(max(0, screen.cursorRow ?? (screen.rows - 1)), max(0, screen.rows - 1))
+        let x = CGFloat(col) * cell.width
+        let y = CGFloat(row) * cell.height
+        return CGPoint(x: x + cell.width > available.width + 0.5 ? 0 : x,
+                       y: x + cell.width > available.width + 0.5 ? y + cell.height : y)
     }
 }
 
@@ -154,9 +212,10 @@ struct HomeRailLayout {
 
     init(height: CGFloat, labeled: Bool, largeType: Bool) {
         inset = labeled ? 18 : 8
-        let room = height - 2 * inset - 3 * 6
+        let room = height - 2 * inset - 18
         captions = !labeled && !largeType && room >= 4 * 52
-        brand = room >= 4 * (captions ? 52 : 44) + 6 + 44
+        let buttonHeight: CGFloat = captions ? 52 : 44
+        brand = room >= 4 * buttonHeight + 6 + 44
     }
 }
 

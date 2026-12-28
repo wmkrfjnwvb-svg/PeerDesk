@@ -135,6 +135,12 @@ async fn authenticated_quiet_files_round_trip_and_no_overwrite() {
     next(&tool, "uploaded").await;
     assert_eq!(std::fs::read(remote.join(file)).unwrap(), data);
     assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 2);
+    assert!(tool.send("mkdir", folder, "图稿", ""));
+    assert!(next(&tool, "created").await.contains("图稿"));
+    assert!(remote.join("图稿").is_dir());
+    assert!(tool.send("mkdir", folder, file, ""));
+    next(&tool, "error").await;
+    assert_eq!(std::fs::read(remote.join(file)).unwrap(), data);
     drop(tool);
     assert_eq!(
         tokio::time::timeout(WAIT, host).await.unwrap().unwrap(),
@@ -156,6 +162,9 @@ async fn authentication_and_tool_permissions_are_separate() {
     let (tool, host) = pair(&blocked, "test-password", false, false).await;
     next(&tool, "ready").await;
     next(&tool, "error").await;
+    assert!(tool.send("mkdir", blocked.0.to_str().unwrap(), "should-not-exist", ""));
+    next(&tool, "error").await;
+    assert!(!blocked.0.join("should-not-exist").exists());
     drop(tool);
     assert_eq!(
         tokio::time::timeout(WAIT, host).await.unwrap().unwrap(),
@@ -203,6 +212,7 @@ fn tool_parameters_cannot_cross_modes_or_escape_the_picker() {
     assert!(Command::parse(false, "upload", escape, "/remote", "outside").is_none());
     for bad in ["", ".", "..", "x/y", "x\\y", "\n"] {
         assert!(Command::parse(false, "download", "/remote", bad, "/out").is_none());
+        assert!(Command::parse(false, "mkdir", "/remote", bad, "").is_none());
     }
     assert!(Command::parse(false, "upload", "/tmp/a", "/remote", "b").is_none());
     assert!(Command::parse(false, "list", "", "", "").is_none());

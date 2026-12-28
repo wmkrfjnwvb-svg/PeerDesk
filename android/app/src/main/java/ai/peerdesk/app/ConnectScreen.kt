@@ -135,7 +135,7 @@ fun ConnectScreen(
                     focus.clearFocus()
                     vm.chooseRecent(device)
                     scope.launch {
-                        if (context.reducedMotion()) scroll.scrollTo(0) else scroll.animateScrollTo(0)
+                        if (ui.reduceMotion || context.reducedMotion()) scroll.scrollTo(0) else scroll.animateScrollTo(0)
 
                     }
                 }, vm::removeRecent, onAction = { device, action ->

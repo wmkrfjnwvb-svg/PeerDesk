@@ -48,6 +48,32 @@ import org.robolectric.annotation.GraphicsMode
 class RemoteControlsUiTest {
     @get:Rule val app = createComposeRule()
 
+    @Test fun hardwareKeyboardPreservesSystemKeysAndUnhandledInput() {
+        val local = mutableListOf<Int>()
+        val forwarded = mutableListOf<Triple<Int, Boolean, Long>>()
+        val activity = object : android.app.Activity() {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                local += event.keyCode
+                return true
+            }
+        }
+        val callback = RemoteKeyCallback(activity) { key, down, start ->
+            forwarded += Triple(key, down, start)
+            key == KeyEvent.KEYCODE_A
+        }
+        fun key(code: Int, action: Int = KeyEvent.ACTION_DOWN) {
+            assertTrue(callback.dispatchKeyEvent(KeyEvent(123L, 150L, action, code, 0)))
+        }
+        key(KeyEvent.KEYCODE_A)
+        key(KeyEvent.KEYCODE_A, KeyEvent.ACTION_UP)
+        key(KeyEvent.KEYCODE_BACK)
+        key(KeyEvent.KEYCODE_VOLUME_UP)
+        key(KeyEvent.KEYCODE_UNKNOWN)
+        assertEquals(listOf(KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_UNKNOWN), local)
+        assertEquals(listOf(Triple(KeyEvent.KEYCODE_A, true, 123L), Triple(KeyEvent.KEYCODE_A, false, 123L),
+            Triple(KeyEvent.KEYCODE_UNKNOWN, true, 123L)), forwarded)
+    }
+
     private fun label(id: Int) = RuntimeEnvironment.getApplication().getString(id)
     private fun text(id: Int) = app.onNodeWithText(label(id))
     private fun icon(id: Int) = app.onNodeWithContentDescription(label(id))
@@ -80,6 +106,58 @@ class RemoteControlsUiTest {
             ridge(.81f, .95f, .66f, Color(0xFF245672))
             ridge(.98f, .72f, .93f, Color(0xFF163C5D))
         }) { controls() }
+    }
+
+    @Test fun handleChoosesNearestPhysicalEdgeOnEveryAspectRatio() {
+        val cases = listOf(Offset(.3f, 0f) to Dock.Top, Offset(.9f, .4f) to Dock.Right,
+            Offset(.65f, 1f) to Dock.Bottom, Offset(.1f, .7f) to Dock.Left)
+        for ((point, edge) in cases) {
+            assertEquals(edge, nearestDock(point, 375, 812))
+            assertEquals(edge, nearestDock(point, 812, 375))
+            assertEquals(edge, nearestDock(edge.snap(point), 320, 320))
+        }
+        assertEquals(0, signalBars(null))
+        assertEquals(4, signalBars(quality))
+        assertEquals(2, signalBars(quality.copy(rttMs = 180)))
+        assertEquals(1, signalBars(quality.copy(lossPermille = 80)))
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-xhdpi")
+    fun collapsedGripDragsWithoutOpeningAndSwitchWaitsForConfirmation() {
+        var current by mutableStateOf(session().copy(quality = quality))
+        var requested: Route? = null
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                SampleDesktop {
+                    SessionToolbar(current, false, onBottom = {}, onKeyboard = {}, onViewOnly = { false },
+                        onToggle = { current = current.copy(toolbarVisible = !current.toolbarVisible) },
+                        onDisconnect = {}, onTool = {}, onMouse = {}, onRoute = { path ->
+                            requested = path
+                            current = current.copy(switchingRoute = path)
+                        })
+                }
+            }
+        }
+        app.saveUiShot("assistant-real-actions")
+        icon(R.string.toolbar_hide).performClick()
+        val grip = icon(R.string.toolbar_show)
+        grip.performTouchInput { swipe(center, center + Offset(455f, 706f)) }
+        grip.assertIsDisplayed()
+        assertTrue(grip.getBoundsInRoot().left > 310.dp)
+        app.saveUiShot("assistant-grip-right")
+        grip.performClick()
+        icon(R.string.toolbar_info).performClick()
+        text(R.string.route_relay).performClick()
+        assertEquals(Route.Relay, requested)
+        text(R.string.route_direct).assertIsSelected()
+        text(R.string.route_relay).assertIsNotSelected().assertIsNotEnabled()
+        app.runOnIdle { current = current.copy(switchingRoute = null, switchFailure = Reason.NoRoute) }
+        text(R.string.route_direct).assertIsSelected()
+        app.saveUiShot("assistant-switch-failed")
+        text(R.string.route_relay).performClick()
+        app.runOnIdle { current = current.routeReady(Route.Relay).acceptPeer(current.peer!!) }
+        text(R.string.route_relay).assertIsSelected()
+        app.saveUiShot("assistant-switched")
     }
 
     @Test fun sharingRequiresConsentAndNeverRetainsControlAfterCancel() {
@@ -151,12 +229,12 @@ class RemoteControlsUiTest {
         icon(R.string.toolbar_keyboard).assertDoesNotExist()
         icon(R.string.view_only_resume).assertDoesNotExist()
         icon(R.string.toolbar_hide).performClick()
-        text(R.string.view_only_host).assertIsDisplayed()
+        icon(R.string.toolbar_show).assertIsDisplayed()
         icon(R.string.toolbar_show).performClick()
         text(R.string.view_only_host).assertIsDisplayed()
         app.onNodeWithText(label(R.string.route_direct), substring = true).assertIsDisplayed()
         app.saveUiShot("session-watch-zh")
-        text(R.string.toolbar_disconnect).performClick()
+        icon(R.string.toolbar_disconnect).performScrollTo().performClick()
         app.runOnIdle { assertTrue(ended) }
     }
 
@@ -184,16 +262,16 @@ class RemoteControlsUiTest {
             }
         }
         icon(R.string.toolbar_hide).assertIsDisplayed()
-        icon(R.string.toolbar_disconnect).assertWidthIsAtLeast(48.dp)
+        icon(R.string.toolbar_disconnect).performScrollTo().assertWidthIsAtLeast(48.dp)
         app.saveUiShot("session-narrow")
         val hide = icon(R.string.toolbar_hide).getBoundsInRoot()
         assertTrue("Hide must have a 48 dp target, got $hide", hide.right - hide.left >= 48.dp)
-        icon(R.string.toolbar_keyboard).assertIsOff().performClick().assertIsOn()
-        icon(R.string.view_only).performClick()
+        icon(R.string.toolbar_keyboard).performScrollTo().assertIsOff().performClick().assertIsOn()
+        icon(R.string.view_only).performScrollTo().performClick()
         icon(R.string.toolbar_keyboard).assertDoesNotExist()
         text(R.string.view_only_active).assertIsDisplayed()
         app.saveUiShot("session-local-watch")
-        icon(R.string.view_only_resume).performClick()
+        icon(R.string.view_only_resume).performScrollTo().performClick()
         icon(R.string.toolbar_hide).performClick()
         icon(R.string.toolbar_show).assertIsDisplayed()
         app.saveUiShot("session-collapsed")
@@ -339,25 +417,33 @@ class RemoteControlsUiTest {
                     SessionToolbar(
                         state, false, onBottom = { assertEquals(0f, it) }, onKeyboard = {},
                         onToggle = { state = state.copy(toolbarVisible = !state.toolbarVisible) },
-                        onViewOnly = { false }, onDisconnect = {}, onTool = {},
+                        onViewOnly = { false }, onDisconnect = {}, onTool = {}, onMouse = {}, onRoute = {},
                     )
                 }
             }
         }
         icon(R.string.toolbar_keyboard).assertIsDisplayed()
+        val start = icon(R.string.cloud_touch).assertIsDisplayed().getBoundsInRoot()
         app.saveUiShot("assistant-$size")
-        if (size == "PhoneLandscape") {
-            assertTrue("The assistant should occupy the left letterbox",
-                icon(R.string.toolbar_hide).getBoundsInRoot().right <= 90.dp)
+        if (size == "PhonePortrait") {
+            icon(R.string.cloud_swipe).performClick()
+            icon(R.string.device_terminal).assertIsDisplayed()
         }
-        icon(R.string.toolbar_axis).performClick()
-        app.saveUiShot("assistant-alt-$size")
-        icon(R.string.toolbar_axis).performClick()
-        icon(R.string.workspace_more).performClick()
-        icon(R.string.toolbar_info).assertIsDisplayed()
+        val handle = icon(R.string.cloud_move)
+        assertTrue("Toolbar should open at the top", handle.getBoundsInRoot().top < 28.dp)
+        icon(R.string.workspace_rotate).performScrollTo().assertIsDisplayed()
+        icon(R.string.workspace_more).performScrollTo().performClick()
+        icon(R.string.toolbar_info).assertDoesNotExist()
         app.saveUiShot("assistant-more-$size")
-        icon(R.string.toolbar_info).performClick()
+        icon(R.string.workspace_back).performClick()
+        assertEquals(start, icon(R.string.cloud_touch).assertIsDisplayed().getBoundsInRoot())
+        icon(R.string.toolbar_info).assertIsDisplayed().performClick()
+        text(R.string.route_direct).assertIsSelected()
+        text(R.string.route_relay).assertIsNotSelected()
         app.saveUiShot("assistant-detail-$size")
+        text(R.string.cloud_stats).performClick()
+        text(R.string.cloud_paths).assertIsDisplayed().performClick()
+        text(R.string.route_relay).assertIsDisplayed()
         icon(R.string.workspace_back).performClick()
         icon(R.string.toolbar_hide).performClick()
         app.waitForIdle()
@@ -366,7 +452,7 @@ class RemoteControlsUiTest {
         icon(R.string.toolbar_show).assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
         app.saveUiShot("assistant-edge-$size")
         icon(R.string.toolbar_show).performClick()
-        icon(R.string.toolbar_keyboard).assertIsDisplayed()
+        icon(R.string.toolbar_keyboard).performScrollTo().assertIsDisplayed()
     }
 
     @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-port-xhdpi")
@@ -377,20 +463,19 @@ class RemoteControlsUiTest {
                 SampleDesktop {
                     SessionToolbar(
                         session().copy(quality = quality), false, onBottom = {}, onKeyboard = {},
-                        onToggle = {}, onViewOnly = { false }, onDisconnect = {}, onTool = { actions += it },
+                        onToggle = {}, onViewOnly = { false }, onDisconnect = {}, onTool = { actions += it }, onMouse = {},
                     )
                 }
             }
         }
         app.saveUiShot("assistant-320")
         for (label in listOf(R.string.device_files, R.string.device_terminal)) {
-            icon(label).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+            icon(label).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
         }
         assertEquals(listOf(DeviceAction.Files, DeviceAction.Terminal), actions)
-        icon(R.string.workspace_more).performClick()
-        icon(R.string.toolbar_axis).assertIsDisplayed().performClick()
-        icon(R.string.device_terminal).assertIsDisplayed()
-        icon(R.string.toolbar_disconnect).assertIsDisplayed()
+        icon(R.string.workspace_rotate).performScrollTo().assertIsDisplayed()
+        icon(R.string.workspace_more).performScrollTo().performClick()
+        icon(R.string.toolbar_disconnect).performScrollTo().assertIsDisplayed()
         app.saveUiShot("assistant-320-vertical")
     }
 
@@ -462,7 +547,7 @@ class RemoteControlsUiTest {
         text(R.string.key_tab).assertIsDisplayed()
         app.saveUiShot("assistant-compact-ime")
         icon(R.string.workspace_more).performClick()
-        val handle = icon(R.string.toolbar_hide)
+        val handle = icon(R.string.cloud_move)
         val before = handle.getBoundsInRoot()
         handle.performTouchInput { swipe(center, center + Offset(-130f, -6f)) }
         val after = handle.getBoundsInRoot()
@@ -472,7 +557,7 @@ class RemoteControlsUiTest {
         icon(R.string.device_terminal).assertIsDisplayed().performClick()
         app.runOnIdle { assertEquals(DeviceAction.Terminal, chosen) }
         app.saveUiShot("assistant-expanded-ime")
-        handle.performClick()
+        icon(R.string.toolbar_hide).performClick()
         handle.assertDoesNotExist()
         icon(R.string.device_files).assertIsDisplayed()
         icon(R.string.workspace_more).performClick()
@@ -509,7 +594,7 @@ class RemoteControlsUiTest {
     }
 
     @Test @Config(qualifiers = "w208dp-h384dp-port-xhdpi")
-    fun splitAssistantStacksInsteadOfClippingTheActionMenu() {
+    fun splitAssistantScrollsInsteadOfClippingTheActionMenu() {
         app.setContent {
             MaterialTheme(colorScheme = PeerDeskDarkColors) {
                 SampleDesktop {
@@ -519,11 +604,14 @@ class RemoteControlsUiTest {
             }
         }
         app.saveUiShot("assistant-split")
-        for (label in listOf(R.string.toolbar_hide, R.string.toolbar_keyboard, R.string.device_files,
-            R.string.device_terminal, R.string.workspace_more, R.string.toolbar_disconnect)) {
-            icon(label).assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        icon(R.string.toolbar_hide).assertIsDisplayed()
+        for (label in listOf(R.string.toolbar_keyboard, R.string.device_files,
+            R.string.device_terminal, R.string.workspace_more)) {
+            icon(label).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
         }
         icon(R.string.workspace_more).performClick()
+        icon(R.string.toolbar_disconnect).performScrollTo().assertIsDisplayed()
+        icon(R.string.workspace_back).performClick()
         icon(R.string.toolbar_info).assertIsDisplayed().performClick()
         app.onNodeWithText("Studio MacBook Pro").assertIsDisplayed()
     }
@@ -596,14 +684,14 @@ class RemoteControlsUiTest {
                 }
             }
         }
-        icon(R.string.workspace_more).performClick()
+        icon(R.string.workspace_more).performScrollTo().performClick()
         app.saveUiShot("assistant-zoom-menu")
         icon(R.string.toolbar_disconnect).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
         icon(R.string.workspace_fit_desktop).assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
         assertEquals(1, fits)
         assertEquals(grant, current.input)
         icon(R.string.device_files).assertIsDisplayed()
-        icon(R.string.workspace_more).performClick()
+        icon(R.string.workspace_more).performScrollTo().performClick()
         icon(R.string.workspace_fit_desktop).assertDoesNotExist()
         icon(R.string.workspace_back).performClick()
         app.runOnIdle { current = current.hostRestriction(true, 2L).copy(view = ViewState(2f, 22f, 0f)) }
@@ -651,7 +739,7 @@ class RemoteControlsUiTest {
                 }
             }
         }
-        icon(R.string.workspace_more).performClick()
+        icon(R.string.workspace_more).performScrollTo().performClick()
         icon(R.string.workspace_zoom_desktop).assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
         icon(R.string.workspace_zoom_out).assertIsNotEnabled()
         repeat(2) { icon(R.string.workspace_zoom_in).assertHeightIsAtLeast(48.dp).performClick() }

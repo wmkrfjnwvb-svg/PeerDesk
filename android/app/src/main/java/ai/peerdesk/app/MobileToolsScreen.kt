@@ -14,17 +14,19 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
@@ -32,7 +34,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -41,8 +42,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.password
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,7 +60,7 @@ import java.util.Date
 internal fun MobileToolsScreen(
     server: String, code: String, password: String, terminal: Boolean,
     onAuthenticated: () -> Unit = {}, model: MobileToolModel = viewModel(),
-    onSwitch: ((DeviceAction) -> Unit)? = null, onClose: () -> Unit,
+    onSwitch: ((DeviceAction) -> Unit)? = null, peerName: String = "", onClose: () -> Unit,
 ) {
     val activity = LocalActivity.current
     val auth by rememberUpdatedState(onAuthenticated)
@@ -132,7 +131,8 @@ internal fun MobileToolsScreen(
         val width = if (rail) maxWidth - railWidth - 1.dp else maxWidth
         val fileRail = compact && width >= 432.dp * LocalDensity.current.fontScale.coerceAtMost(1.2f)
         val short = maxHeight < if (!terminal && !fileRail) 292.dp else 220.dp
-        var typeSize by remember { mutableIntStateOf(14) }
+        var typeSize by remember { mutableIntStateOf(13) }
+        val prompt = remember(model, model.ended) { PromptState(model) }
         var menu by remember(model, short, terminal, rail) { mutableStateOf(false) }
         var switching by remember(model, terminal) { mutableStateOf<DeviceAction?>(null) }
         val switch: ((DeviceAction) -> Unit)? = if (onSwitch == null) null else ({ switching = it })
@@ -155,8 +155,8 @@ internal fun MobileToolsScreen(
                 VerticalDivider(color = colors.outlineVariant)
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                if (!short) ToolHeader(model, terminal, code, compact, ::close, ::end, typeSize, switch, rail, width,
-                    menu, { menu = it }, { typeSize = it })
+                if (!short) ToolHeader(model, terminal, peerName.ifBlank { formatCode(code) }, compact, ::close, ::end, typeSize, switch, rail, width,
+                    menu, { menu = it }, { typeSize = it }, prompt)
                 if ((!model.ready && !model.ended) || model.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (!(terminal && short && model.ready)) model.notice?.let { notice ->
                     val ending = short && terminal && model.ended
@@ -170,16 +170,9 @@ internal fun MobileToolsScreen(
                 }
                 val inlineClose: (() -> Unit)? = if (short) ::close else null
                 if (terminal) {
-                    // Leave space for the editor and send button. Only the shortcuts scroll.
-                    val keyWidth = when {
-                        short && width < 425.dp -> 48.dp
-                        short -> width - 348.dp
-                        compact && width >= 480.dp -> width - 300.dp
-                        else -> null
-                    }
-                    TerminalPanel(model, compact, inlineClose, keyWidth, typeSize, combinedMenu = short && width < 276.dp)
+                    TerminalPanel(model, compact, inlineClose, typeSize, prompt)
                 } else {
-                    FilePanel(model, compact, inlineClose, allowBack = !menu,
+                    FilePanel(model, compact, inlineClose, peerLabel = peerName.ifBlank { formatCode(code) }, allowBack = !menu,
                         paired = width >= 690.dp * scale.coerceIn(1f, 1.35f) && !short && scale <= 1.4f,
                         sideRail = fileRail)
                 }
@@ -189,7 +182,7 @@ internal fun MobileToolsScreen(
 }
 
 @Composable
-private fun ToolBanner(
+internal fun ToolBanner(
     notice: ToolNotice, compact: Boolean, modifier: Modifier = Modifier,
     close: Boolean = false, dismiss: (() -> Unit)?,
 ) {
@@ -208,17 +201,17 @@ private fun ToolBanner(
 }
 
 @Composable
-private fun CloseTool(close: () -> Unit) {
+internal fun CloseTool(close: () -> Unit) {
     IconButton(onClick = close, modifier = Modifier.size(48.dp)) {
-        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.mt_close))
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, stringResource(R.string.mt_close), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
 private fun ToolHeader(
-    model: MobileToolModel, terminal: Boolean, code: String, compact: Boolean, close: () -> Unit,
+    model: MobileToolModel, terminal: Boolean, peerLabel: String, compact: Boolean, close: () -> Unit,
     end: () -> Unit, typeSize: Int, onSwitch: ((DeviceAction) -> Unit)?, rail: Boolean, width: Dp, menu: Boolean,
-    changeMenu: (Boolean) -> Unit, resize: (Int) -> Unit,
+    changeMenu: (Boolean) -> Unit, resize: (Int) -> Unit, prompt: PromptState,
 ) {
     val colors = MaterialTheme.colorScheme
     val label = stringResource(when { model.ended -> R.string.mt_ended; model.ready -> R.string.mt_ready; else -> R.string.mt_wait })
@@ -228,18 +221,61 @@ private fun ToolHeader(
         else -> colors.tertiary
     }
     val scale = LocalDensity.current.fontScale
-    val narrow = width < (if (terminal) 492.dp else 380.dp) * scale
-    val foldZoom = terminal && width < 304.dp * scale
-    val available = width - 104.dp - (if (!terminal) 0.dp else if (foldZoom) 48.dp else 96.dp)
-    val stacked = narrow && (!compact || available < 210.dp * scale)
-    val title = stringResource(when {
-        narrow && terminal -> R.string.device_terminal
-        narrow -> R.string.device_files
-        terminal -> R.string.mt_terminal
-        else -> R.string.mt_files
-    })
+    val title = stringResource(if (terminal) R.string.mt_terminal else R.string.mt_files)
+    val small = width < 336.dp * scale.coerceIn(1f, 1.5f)
+    val portrait = !rail && !compact
+    val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    @Composable fun zoom() {
+        @Composable fun step(delta: Int) {
+            val description = stringResource(if (delta < 0) R.string.mt_smaller else R.string.mt_larger)
+            TextButton(onClick = { resize(typeSize + delta) }, enabled = typeSize + delta in 11..22,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = description },
+                contentPadding = PaddingValues(0.dp)) {
+                Text(if (delta < 0) "−" else "+", maxLines = 1, fontSize = 20.sp)
+            }
+        }
+        step(-1)
+        val reset = stringResource(R.string.cloud_reset)
+        TextButton({ resize(13) }, Modifier.size(48.dp).semantics { contentDescription = reset },
+            contentPadding = PaddingValues(0.dp)) {
+            Text("$typeSize px", style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        step(1)
+    }
+    @Composable fun identity() {
+        Spacer(Modifier.size(7.dp).background(color, androidx.compose.foundation.shape.CircleShape))
+        Text(peerLabel, Modifier.padding(start = 8.dp), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+            style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+    }
+    @Composable fun terminalActions() {
+        if (model.ended) return
+        IconButton({ prompt.query = if (prompt.query == null) "" else null }, Modifier.size(48.dp)) {
+            Icon(Icons.Default.Search, stringResource(R.string.cloud_find), Modifier.size(21.dp),
+                if (prompt.query == null) colors.onSurfaceVariant else colors.primary)
+        }
+        Box {
+            var open by remember { mutableStateOf(false) }
+            IconButton({ open = true }, Modifier.size(48.dp), enabled = model.ready) {
+                Icon(painterResource(R.drawable.ic_shell_history), stringResource(R.string.cloud_history),
+                    Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+            }
+            DropdownMenu(open, onDismissRequest = { open = false }, shape = ControlShape) {
+                // Navigate the remote shell's own history. Never record command values locally.
+                for (prev in listOf(true, false)) {
+                    DropdownMenuItem(text = { Text(stringResource(if (prev) R.string.cloud_prev else R.string.cloud_next)) },
+                        leadingIcon = { Icon(if (prev) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null) },
+                        enabled = !prompt.hidden && prompt.draft.text.isEmpty(),
+                        onClick = {
+                            open = false
+                            prompt.key(if (prev) "\u001b[A" else "\u001b[B")
+                        })
+                }
+            }
+        }
+    }
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(
-        top = if (compact) 0.dp else 6.dp, bottom = if (compact) 0.dp else 8.dp),
+        top = if (compact) 0.dp else 2.dp, bottom = if (compact) 0.dp else 2.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (rail) Spacer(Modifier.width(8.dp))
         else if (onSwitch != null) {
@@ -275,51 +311,35 @@ private fun ToolHeader(
                     Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.workspace_end))
                     if (wide) Text(stringResource(R.string.workspace_end), Modifier.padding(start = 8.dp).clearAndSetSemantics {})
                 }
-            } else IconButton({ changeMenu(true) }, Modifier.size(48.dp)) {
-                Icon(painterResource(R.drawable.ic_workspace_tools), stringResource(R.string.workspace_menu))
             }
             if (menu) return@Row
+            CloseTool(close)
         } else CloseTool(close)
-        if (compact && !narrow) {
-            Text("$title   ${formatCode(code)}", Modifier.weight(1f).semantics { heading() },
-                style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-        } else {
-            Column(Modifier.weight(1f).padding(start = 4.dp)) {
-                if (!compact || !narrow) {
-                    Text(title, Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                }
-                Text(formatCode(code), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace)
-                if (stacked) ConnectionLabel(label, color)
-            }
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            if (rail) identity()
+            else Text(title, Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         }
-        if (!stacked) ConnectionLabel(label, color)
+        if (rail && width >= 624.dp * scale || !model.ready && !portrait && !small) ConnectionLabel(label, color)
         if (terminal) {
-            @Composable fun zoom() {
-                for (delta in listOf(-1, 1)) {
-                    val description = stringResource(if (delta < 0) R.string.mt_smaller else R.string.mt_larger)
-                    TextButton(onClick = { resize(typeSize + delta) }, enabled = typeSize + delta in 11..22,
-                        modifier = Modifier.size(48.dp).semantics { contentDescription = description },
-                        contentPadding = PaddingValues(0.dp)) {
-                        Text(if (delta < 0) "A−" else "A+", maxLines = 1, fontSize = 14.sp)
-                    }
-                }
-            }
-            if (foldZoom) Box {
-                var open by remember { mutableStateOf(false) }
-                val size = stringResource(R.string.workspace_font_size)
-                TextButton({ open = true }, Modifier.size(48.dp).semantics { contentDescription = size },
-                    contentPadding = PaddingValues(0.dp)) { Text("Aa", maxLines = 1) }
-                DropdownMenu(open, onDismissRequest = { open = false }) {
-                    Text(size, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelLarge)
-                    Row { zoom() }
-                }
-            } else zoom()
+            if (!portrait && width > 404.dp) zoom()
+            if (!small || portrait) terminalActions()
         }
-        if (onSwitch != null) IconButton(close, Modifier.size(48.dp)) {
-            Icon(Icons.Default.Close, stringResource(R.string.mt_close))
+        if (onSwitch != null && !rail) IconButton({ changeMenu(true) }, Modifier.size(48.dp)) {
+            Icon(Icons.Default.MoreVert, stringResource(R.string.workspace_menu),
+                Modifier.size(20.dp).rotate(90f), colors.onSurfaceVariant)
+        }
+        if (rail) IconButton(close, Modifier.size(48.dp)) {
+            Icon(Icons.Default.Close, stringResource(R.string.mt_close), Modifier.size(20.dp), colors.onSurfaceVariant)
+        }
+    }
+    if (portrait && !typing && !menu && terminal) {
+        Row(Modifier.fillMaxWidth().background(colors.surfaceContainerLow).padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (model.ready) identity() else ConnectionLabel(label, color)
+            }
+            if (model.ready) zoom()
         }
     }
     HorizontalDivider(color = colors.outlineVariant)
@@ -328,7 +348,7 @@ private fun ToolHeader(
 @Composable
 private fun ColumnScope.FilePanel(
     model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?,
-    allowBack: Boolean, paired: Boolean, sideRail: Boolean,
+    allowBack: Boolean, paired: Boolean, sideRail: Boolean, peerLabel: String,
 ) {
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), model::upload)
@@ -374,8 +394,36 @@ private fun ColumnScope.FilePanel(
     val size = { bytes: Long -> Formatter.formatShortFileSize(context, bytes) }
     val dates = remember(locale) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale) }
     val idle = model.idle
+    var creating by remember(model, path) { mutableStateOf(false) }
+    if (creating) {
+        var name by remember { mutableStateOf("") }
+        val request = remember { FocusRequester() }
+        val valid = safeMobileName(name)
+        val exists = model.entries.any { it.name == name }
+        val allowed = valid && !exists && model.idle && path.isNotEmpty()
+        fun create() {
+            if (allowed) {
+                creating = false
+                model.createFolder(path, name)
+            }
+        }
+        WorkspaceDialog(stringResource(R.string.cloud_folder), stringResource(R.string.cloud_create),
+            onDismiss = { creating = false }, onConfirm = ::create, confirmEnabled = allowed) {
+            Text(path, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth().focusRequester(request),
+                isError = name.isNotEmpty() && (!valid || exists), shape = ControlShape, singleLine = true,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { create() }),
+                label = { Text(stringResource(R.string.cloud_directory_name)) })
+            if (name.isNotEmpty() && (!valid || exists)) Text(
+                stringResource(if (exists) R.string.cloud_exists else R.string.mt_name),
+                color = colors.error, style = MaterialTheme.typography.bodySmall)
+            LaunchedEffect(request) { request.requestFocus() }
+        }
+    }
     @Composable fun ColumnScope.folderList() {
-        FolderNavigation(model, compact, paired, order, { order = it }, query, { query = it }, allowBack, upload)
+        FolderNavigation(model, compact, paired, order, { order = it }, query, { query = it }, allowBack, upload, { creating = true })
+        HorizontalDivider(color = colors.outlineVariant)
         val listing = if (query == null) remoteScroll else searchScroll
         // The save footer replaces part of a short listing. Keep its source in view.
         LaunchedEffect(staged, compact) {
@@ -415,6 +463,29 @@ private fun ColumnScope.FilePanel(
                         }
                     }
                     if (model.truncated) item { Text(stringResource(R.string.mt_truncated), Modifier.padding(16.dp)) }
+                }
+            }
+        }
+        if (!compact && !paired && path.isNotEmpty() && query == null && model.transfer == null && staged == null) {
+            HorizontalDivider(color = colors.outlineVariant)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                val large = LocalDensity.current.fontScale > 1.3f
+                if (large) OutlinedButton({ creating = true }, enabled = idle, shape = ControlShape,
+                    modifier = Modifier.size(48.dp), contentPadding = PaddingValues(0.dp)) {
+                    Icon(painterResource(R.drawable.ic_new_folder), stringResource(R.string.cloud_folder))
+                } else OutlinedButton({ creating = true }, enabled = idle, shape = ControlShape,
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 10.dp),
+                    border = thinBorder(), colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.onSurface)) {
+                    Icon(painterResource(R.drawable.ic_new_folder), null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text(stringResource(R.string.cloud_folder), style = MaterialTheme.typography.labelLarge)
+                }
+                Button(upload, enabled = idle, shape = ControlShape, colors = actionColors(),
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 13.dp)) {
+                    Icon(painterResource(R.drawable.ic_tool_upload), null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text(stringResource(R.string.mt_upload), style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
@@ -551,16 +622,25 @@ private fun ColumnScope.FilePanel(
     @Composable fun Side(isLocal: Boolean, modifier: Modifier) {
         val active = isLocal == local
         val title = stringResource(if (isLocal) R.string.workspace_local else R.string.workspace_remote)
-        val tint = if (active) colors.primary else colors.onSurfaceVariant
-        Column(modifier.selectable(selected = active, onClick = { focus.clearFocus(); local = isLocal }, role = Role.Tab)
-            .background(if (active) colors.primaryContainer else Color.Transparent)
+        val tint = if (active) colors.onSurface else colors.onSurfaceVariant
+        val plate = if (active) colors.surface else Color.Transparent
+        Column(modifier.clip(ControlShape)
+            .selectable(selected = active, onClick = { focus.clearFocus(); local = isLocal }, role = Role.Tab)
+            .background(feedbackColor(plate), ControlShape)
+            .border(1.dp, if (active) colors.outlineVariant else Color.Transparent, ControlShape)
             .heightIn(min = 48.dp).padding(4.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             if (sideRail) Icon(painterResource(if (isLocal) R.drawable.ic_devices_outline else R.drawable.ic_desktop),
                 null, Modifier.size(20.dp), tint = tint)
-            Text(title, color = tint, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                style = MaterialTheme.typography.labelLarge, maxLines = if (sideRail) 2 else 1,
-                overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                Text(title, color = tint, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    style = MaterialTheme.typography.labelLarge, maxLines = if (sideRail) 2 else 1,
+                    overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                if (!isLocal && !sideRail && !compact && peerLabel.isNotBlank() && LocalDensity.current.fontScale < 1.4f) {
+                    Text(" · $peerLabel", color = tint, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                }
+            }
         }
     }
     @Composable fun ColumnScope.browser() {
@@ -594,12 +674,14 @@ private fun ColumnScope.FilePanel(
             // With a tall keyboard, a second navigation row would leave no
             // visible result. Search Back restores both tabs without losing the folder.
             if (inlineClose == null || local || query == null) {
-                Row(Modifier.fillMaxWidth().selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 2.dp else 14.dp,
+                    vertical = if (compact) 0.dp else 4.dp)
+                    .background(colors.surfaceContainerLow, RoundedCornerShape(10.dp))
+                    .padding(if (compact) 0.dp else 3.dp).selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
                     if (inlineClose != null) CloseTool(inlineClose)
                     Side(true, Modifier.weight(1f))
                     Side(false, Modifier.weight(1f))
                 }
-                HorizontalDivider(color = colors.outlineVariant)
             }
             browser()
         }
@@ -624,211 +706,56 @@ private fun FileRow(name: String, sub: String, folder: Boolean, enabled: Boolean
     val colors = MaterialTheme.colorScheme
     val large = compact && LocalDensity.current.fontScale > 1.35f
     val download = stringResource(if (local) R.string.workspace_upload else R.string.mt_download)
+    val context = LocalContext.current
+    var menu by remember(name) { mutableStateOf(false) }
+    val ext = name.substringAfterLast('.', "").lowercase()
+    val icon = when {
+        folder -> R.drawable.ic_folder_outline
+        ext in listOf("png", "jpg", "gif", "webp", "jpeg", "avif", "heic") -> R.drawable.ic_image_file
+        ext in listOf("mov", "mp4", "avi", "mkv") -> R.drawable.ic_video_file
+        ext in listOf("zip", "tar", "gz", "7z", "rar", "xz") -> R.drawable.ic_archive_file
+        else -> R.drawable.ic_tool_document
+    }
+    val tint = when {
+        folder -> colors.primary
+        icon == R.drawable.ic_image_file || icon == R.drawable.ic_video_file -> Color(0xFF8658D9)
+        ext == "pdf" -> colors.error
+        else -> colors.onSurfaceVariant
+    }
     Row(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button,
         onClickLabel = if (folder) null else download, onClick = choose)
-        .heightIn(min = if (compact) 48.dp else 66.dp).padding(horizontal = if (large) 12.dp else 20.dp, vertical = if (compact) 4.dp else 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (!large) Icon(painterResource(if (folder) R.drawable.ic_folder_outline else R.drawable.ic_tool_document), null,
-            Modifier.size(28.dp), tint = if (folder) colors.primary else colors.onSurfaceVariant)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = if (large) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium)
+        .heightIn(min = if (compact) 48.dp else 60.dp)
+        .padding(start = if (compact) 12.dp else 16.dp, end = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!large) Icon(painterResource(icon), null, Modifier.size(21.dp), tint = tint)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                style = MaterialTheme.typography.bodyMedium, letterSpacing = 0.sp)
             if (sub.isNotBlank()) Text(sub, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                color = colors.onSurfaceVariant, style = if (large) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
+                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, letterSpacing = 0.sp)
         }
-        val action = Modifier.size(22.dp).alpha(if (enabled) 1f else .48f)
-        if (folder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, action, tint = colors.onSurfaceVariant)
-        else Icon(painterResource(if (local) R.drawable.ic_tool_upload else R.drawable.ic_tool_download), download, action, tint = colors.primary)
-    }
-    HorizontalDivider(Modifier.padding(start = if (large) 12.dp else 62.dp, end = 20.dp), color = colors.outlineVariant)
-}
-
-private val terminalKeys = listOf("Ctrl+C" to "\u0003", "Tab" to "\t", "Esc" to "\u001b",
-    "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C",
-    "Ctrl+D" to "\u0004", "⌫" to "\u007f")
-
-@Composable
-private fun ColumnScope.TerminalPanel(
-    model: MobileToolModel, compact: Boolean, inlineClose: (() -> Unit)?, keyWidth: Dp?, typeSize: Int,
-    combinedMenu: Boolean,
-) {
-    // Keep the final remote frame read-only. Never leave a private draft in the ended editor.
-    var command by remember(model, model.ended) { mutableStateOf("") }
-    var hidden by remember(model, model.ended) { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
-    fun submit() {
-        if (model.send("input", command + "\r")) command = ""
-    }
-    fun shortcut(key: String) {
-        // Interrupt and cursor keys never transmit the local draft. Tab completion
-        // is the only shortcut that needs a visible prefix.
-        when {
-            key == "\u007f" && command.isNotEmpty() ->
-                command = command.substring(0, command.offsetByCodePoints(command.length, -1))
-            key == "\t" && !hidden -> { if (model.send("input", command + key)) command = "" }
-            key == "\u0003" -> { if (model.send("input", key)) command = "" }
-            else -> model.send("input", key)
-        }
-    }
-    @Composable fun keys(modifier: Modifier, after: (() -> Unit)? = null) {
-        Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            terminalKeys.forEach { (label, key) ->
-                val description = when (label) {
-                    "↑" -> stringResource(R.string.session_key_up)
-                    "↓" -> stringResource(R.string.session_key_down)
-                    "←" -> stringResource(R.string.session_key_left)
-                    "→" -> stringResource(R.string.session_key_right)
-                    "⌫" -> stringResource(R.string.mt_backspace)
-                    else -> null
-                }
-                Button(onClick = { shortcut(key); after?.invoke() }, enabled = model.ready,
-                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 4.dp),
-                    border = thinBorder(),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.surface, contentColor = colors.onSurface),
-                    shape = ControlShape, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
-                    if (description != null) {
-                        Text(label, Modifier.clearAndSetSemantics { contentDescription = description },
-                            style = MaterialTheme.typography.titleLarge, maxLines = 1)
-                    } else {
-                        Text(label, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, maxLines = 1)
-                    }
-                }
-            }
-        }
-    }
-    @Composable fun commandMenu(close: (() -> Unit)? = null) {
         Box {
-            var open by remember { mutableStateOf(false) }
-            IconButton(onClick = { open = true }, enabled = close != null || model.ready, modifier = Modifier.size(48.dp)) {
-                if (close != null) Icon(painterResource(R.drawable.ic_workspace_tools), stringResource(R.string.workspace_menu))
-                else Icon(painterResource(R.drawable.ic_keys), stringResource(R.string.workspace_shortcuts))
+            IconButton({ menu = true }, Modifier.size(48.dp)) {
+                Icon(Icons.Default.MoreVert, stringResource(R.string.cloud_more_file, name),
+                    Modifier.size(19.dp).rotate(90f), tint = colors.onSurfaceVariant)
             }
-            DropdownMenu(open, onDismissRequest = { open = false }) {
-                Row(Modifier.width(244.dp)) {
-                    if (close != null) CloseTool { open = false; close() }
-                    keys(Modifier.weight(1f).padding(horizontal = 6.dp)) { open = false }
-                }
-            }
-        }
-    }
-    // In a shallow IME viewport an extra error row can hide the prompt.
-    // Borrow the shortcut slot until retry or dismissal without resizing the PTY.
-    val warning = model.notice?.takeIf { inlineClose != null && model.ready }
-    @Composable fun warningButton(notice: ToolNotice) {
-        Box {
-            var open by remember(notice) { mutableStateOf(false) }
-            FilledIconButton({ open = true }, Modifier.size(48.dp)
-                .semantics { liveRegion = LiveRegionMode.Polite }, shape = ControlShape,
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = colors.errorContainer)) {
-                Icon(Icons.Default.Info, notice.text, tint = colors.onErrorContainer)
-            }
-            DropdownMenu(open, onDismissRequest = { open = false }, shape = ControlShape) {
-                ToolBanner(notice, compact = false, Modifier.width(272.dp), dismiss = model::dismiss)
+            DropdownMenu(menu, onDismissRequest = { menu = false }, shape = ControlShape, containerColor = colors.surface) {
+                DropdownMenuItem(text = { Text(if (folder) stringResource(R.string.cloud_open) else download) },
+                    leadingIcon = { Icon(painterResource(when {
+                        folder -> R.drawable.ic_folder_outline
+                        local -> R.drawable.ic_tool_upload
+                        else -> R.drawable.ic_tool_download
+                    }), null, Modifier.size(19.dp)) },
+                    enabled = enabled, onClick = { menu = false; choose() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.cloud_copy_name)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_copy_outline), null, Modifier.size(19.dp)) },
+                    onClick = {
+                        menu = false
+                        context.getSystemService(android.content.ClipboardManager::class.java)
+                            ?.setPrimaryClip(android.content.ClipData.newPlainText("PeerDesk", name))
+                    })
             }
         }
     }
-    // In very narrow split windows, a session menu beside the output leaves the
-    // entire bottom row to the editor and the send action.
-    Row(Modifier.fillMaxWidth().weight(1f)) {
-        if (combinedMenu && !model.ended) {
-            if (warning != null) warningButton(warning) else commandMenu(inlineClose)
-        }
-        TerminalOutput(model, compact, typeSize, Modifier.weight(1f).fillMaxHeight())
-    }
-    // The final frame should remain visible while Android dismisses the keyboard.
-    if (model.ended) return
-    val narrow = keyWidth == 48.dp
-    if (keyWidth == null) keys(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp))
-    Row(Modifier.fillMaxWidth().padding(start = if (narrow) 0.dp else if (compact) 4.dp else 12.dp,
-        end = if (narrow) 0.dp else 8.dp, top = if (keyWidth != null) 4.dp else 0.dp,
-        bottom = if (compact) 4.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (!combinedMenu) {
-            if (inlineClose != null) CloseTool(inlineClose)
-            if (warning != null && keyWidth != null) {
-                if (keyWidth >= 192.dp) {
-                    ToolBanner(warning, compact = true, Modifier.width(keyWidth), dismiss = model::dismiss)
-                    Spacer(Modifier.width(8.dp))
-                } else warningButton(warning)
-            } else if (narrow) commandMenu()
-            else if (keyWidth != null) {
-                keys(Modifier.widthIn(max = keyWidth))
-                Spacer(Modifier.width(8.dp))
-            }
-        }
-        OutlinedTextField(value = command, onValueChange = { command = it }, enabled = model.ready,
-            modifier = Modifier.weight(1f).semantics { if (hidden) password() }, singleLine = true, shape = ControlShape,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
-            colors = OutlinedTextFieldDefaults.colors(focusedContainerColor = colors.background,
-                unfocusedContainerColor = colors.background, unfocusedBorderColor = colors.outline),
-            placeholder = { Text(stringResource(if (hidden) R.string.mt_hidden else R.string.mt_input), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if (hidden) KeyboardType.Password else KeyboardType.Text,
-                imeAction = ImeAction.Send), keyboardActions = KeyboardActions(onSend = { submit() }),
-            visualTransformation = if (hidden) PasswordVisualTransformation() else VisualTransformation.None,
-            trailingIcon = { IconButton(onClick = { hidden = !hidden }, enabled = model.ready, modifier = Modifier.size(48.dp)) {
-                Icon(painterResource(if (hidden) R.drawable.ic_eye else R.drawable.ic_eye_off),
-                    stringResource(if (hidden) R.string.mt_unhide else R.string.mt_hide),
-                    tint = feedbackColor(if (hidden) colors.primary else colors.onSurfaceVariant))
-            } })
-        Spacer(Modifier.width(if (narrow) 4.dp else 8.dp))
-        FilledIconButton(onClick = { submit() }, enabled = model.ready, modifier = Modifier.size(if (narrow) 48.dp else 56.dp),
-            colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary),
-            shape = ControlShape) {
-            Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.mt_send))
-        }
-    }
-}
-
-@Composable
-private fun TerminalOutput(model: MobileToolModel, compact: Boolean, typeSize: Int, modifier: Modifier) {
-    BoxWithConstraints(modifier.background(Color(0xFF101B1E))
-        .padding(horizontal = if (compact) 8.dp else 16.dp, vertical = if (compact) 4.dp else 16.dp)) {
-        val page = model.page
-        // Use the same font metrics for the PTY grid, glyphs and cursor. Font scaling
-        // can be nonlinear, so multiplying sp by fontScale fails on large-text phones.
-        val density = LocalDensity.current
-        val style = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = typeSize.sp,
-            lineHeight = (typeSize + 6).sp, letterSpacing = 0.sp)
-        val measurer = rememberTextMeasurer()
-        // Compose trims line-height padding at the paragraph edges. Sample two
-        // interior lines so each successive cursor row advances by the true pitch.
-        val sample = remember(measurer, style) { measurer.measure("0123456789\n0\n0\n0", style, softWrap = false) }
-        val glyph = with(density) { ((sample.getLineRight(0) - sample.getLineLeft(0)) / 10f).toDp() }
-        val line = with(density) { (sample.getLineTop(2) - sample.getLineTop(1)).toDp() }
-        val cols = (maxWidth / glyph).toInt().coerceIn(8, 256)
-        val rows = (maxHeight / line).toInt().coerceIn(2, 128)
-        LaunchedEffect(cols, rows, model.ready) {
-            if (model.ready) {
-                // Don't shrink the remote shell repeatedly during the IME animation.
-                kotlinx.coroutines.delay(80)
-                model.send("resize", cols.toString(), rows.toString())
-            }
-        }
-        // A previous or final frame may be larger than the newly measured grid.
-        val horizontal = rememberScrollState()
-        val vertical = rememberScrollState()
-        val width = maxWidth
-        val height = maxHeight
-        val caretX = glyph * page.col.coerceAtLeast(0)
-        val caretY = line * page.row.coerceAtLeast(0)
-        LaunchedEffect(caretY, caretX, page.cursor, height, width, line, glyph) {
-            if (page.cursor) with(density) {
-                suspend fun ScrollState.reveal(origin: Dp, size: Dp, viewport: Dp) {
-                    if (origin.roundToPx() < value) scrollTo(origin.roundToPx())
-                    else if ((origin + size - viewport).roundToPx() > value)
-                        scrollTo((origin + size - viewport).roundToPx())
-                }
-                vertical.reveal(caretY, line, height)
-                horizontal.reveal(caretX, glyph, width)
-            }
-        }
-        Box(Modifier.fillMaxSize().verticalScroll(vertical).horizontalScroll(horizontal)) {
-            SelectionContainer {
-                Text(page.text, style = style, color = Color(0xFFEAF4F5), softWrap = false)
-            }
-            if (page.cursor && model.ready && page.col in 0 until cols && page.row in 0 until rows) {
-                Box(Modifier.offset(caretX, caretY + line - 3.dp).testTag("terminal-cursor")
-                    .size(glyph, 2.dp).background(Color(0xFF74E2D6)))
-            }
-        }
-    }
+    HorizontalDivider(Modifier.padding(start = if (large) 12.dp else 48.dp, end = 16.dp), color = colors.outlineVariant)
 }

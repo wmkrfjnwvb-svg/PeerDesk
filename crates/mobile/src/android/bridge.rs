@@ -414,3 +414,14 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_viewOnly<'local>(
     let _ = gestures.reset();
     JNI_TRUE
 }
+
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_switchRoute<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    relay: jboolean,
+) -> jboolean {
+    let Some(h) = handle(h) else { return 0 };
+    u8::from(h.session.switch_route(relay == JNI_TRUE))
+}

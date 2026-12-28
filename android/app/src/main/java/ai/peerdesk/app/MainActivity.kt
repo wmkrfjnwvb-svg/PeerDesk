@@ -10,7 +10,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.fillMaxSize
@@ -61,9 +61,11 @@ class MainActivity : ComponentActivity() {
                         }
                         onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                     }
-                    when (ui.phase) {
-                        Phase.Connect -> HomeScreen(ui, vm, account)
-                        Phase.Session -> SessionScreen(ui, vm)
+                    CompositionLocalProvider(LocalReduceMotion provides ui.reduceMotion) {
+                        when (ui.phase) {
+                            Phase.Connect -> HomeScreen(ui, vm, account)
+                            Phase.Session -> SessionScreen(ui, vm)
+                        }
                     }
                     if (covered) {
                         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -99,53 +101,35 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) vm.onBackground()
         super.onStop()
     }
-
-    /** 外接键盘：直接转给核心；系统键（返回、音量等）和核心不认识的键走系统默认。 */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (vm.sessionActive && event.keyCode !in SYSTEM_KEYS &&
-            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
-        ) {
-            if (vm.hardwareKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.downTime)) return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private companion object {
-        val SYSTEM_KEYS = setOf(
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
-            KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_HOME,
-            KeyEvent.KEYCODE_APP_SWITCH, KeyEvent.KEYCODE_SLEEP, KeyEvent.KEYCODE_WAKEUP,
-        )
-    }
 }
 
 // Material 色彩角色在设备、远控和文件工具中共用。
 internal val PeerDeskLightColors = lightColorScheme(
-    primary = Color(0xFF006572), onPrimary = Color.White,
-    primaryContainer = Color(0xFFDCF2F2), onPrimaryContainer = Color(0xFF005764),
-    secondary = Color(0xFF526469), onSecondary = Color.White,
-    secondaryContainer = Color(0xFFDCF2F2), onSecondaryContainer = Color(0xFF005764),
+    primary = Color(0xFF2559DF), onPrimary = Color.White,
+    primaryContainer = Color(0xFFEAF0FF), onPrimaryContainer = Color(0xFF2559DF),
+    secondary = Color(0xFF606C7F), onSecondary = Color.White,
+    secondaryContainer = Color(0xFFEAF0FF), onSecondaryContainer = Color(0xFF2559DF),
     tertiary = Color(0xFF925103),
-    background = Color.White, onBackground = Color(0xFF152629),
-    surface = Color.White, onSurface = Color(0xFF152629),
-    surfaceContainerLow = Color(0xFFF3F6F6), surfaceContainer = Color(0xFFF3F6F6),
-    surfaceContainerHigh = Color.White, surfaceContainerHighest = Color(0xFFE8EEEE),
-    surfaceVariant = Color(0xFFE8EEEE), onSurfaceVariant = Color(0xFF526469),
-    outline = Color(0xFF77889D), outlineVariant = Color(0xFFDCE5E5),
-    error = Color(0xFFB62C43), errorContainer = Color(0xFFFFE8EC), onErrorContainer = Color(0xFF862238),
+    background = Color.White, onBackground = Color(0xFF181B23),
+    surface = Color.White, onSurface = Color(0xFF181B23),
+    surfaceContainerLow = Color(0xFFF6F7F9), surfaceContainer = Color(0xFFF6F7F9),
+    surfaceContainerHigh = Color.White, surfaceContainerHighest = Color(0xFFF2F4F8),
+    surfaceVariant = Color(0xFFF2F4F8), onSurfaceVariant = Color(0xFF606C7F),
+    outline = Color(0xFF79859A), outlineVariant = Color(0xFFE5E8EE),
+    error = Color(0xFFC33238), errorContainer = Color(0xFFFFE8EC), onErrorContainer = Color(0xFF862238),
 )
 
 internal val PeerDeskDarkColors = darkColorScheme(
-    primary = Color(0xFF70D9DE), onPrimary = Color(0xFF10191B),
-    primaryContainer = Color(0xFF173E43), onPrimaryContainer = Color(0xFF8BE1E4),
-    secondary = Color(0xFFAFC4C6), onSecondary = Color(0xFF10191B),
-    secondaryContainer = Color(0xFF173E43), onSecondaryContainer = Color(0xFF8BE1E4),
-    tertiary = Color(0xFFFBC17A),
-    background = Color(0xFF10191B), onBackground = Color(0xFFECF4F4),
-    surface = Color(0xFF172326), onSurface = Color(0xFFECF4F4),
-    surfaceContainerLow = Color(0xFF1B292B), surfaceContainer = Color(0xFF1E2D30),
-    surfaceContainerHigh = Color(0xFF1E2D30), surfaceContainerHighest = Color(0xFF2A4043),
-    surfaceVariant = Color(0xFF2A4043), onSurfaceVariant = Color(0xFFAFC4C6),
-    outline = Color(0xFF8399B4), outlineVariant = Color(0xFF304346),
-    error = Color(0xFFFFA1AC), errorContainer = Color(0xFF48202D), onErrorContainer = Color(0xFFFFCCD3),
+    primary = Color(0xFF8CAAFF), onPrimary = Color(0xFF17191E),
+    primaryContainer = Color(0xFF27365C), onPrimaryContainer = Color(0xFFB3C9FF),
+    secondary = Color(0xFFABB2C0), onSecondary = Color(0xFF17191E),
+    secondaryContainer = Color(0xFF27365C), onSecondaryContainer = Color(0xFFB3C9FF),
+    tertiary = Color(0xFFF8B752),
+    background = Color(0xFF17191E), onBackground = Color(0xFFF6F7FA),
+    surface = Color(0xFF1E2128), onSurface = Color(0xFFF6F7FA),
+    surfaceContainerLow = Color(0xFF111319), surfaceContainer = Color(0xFF242831),
+    surfaceContainerHigh = Color(0xFF242831), surfaceContainerHighest = Color(0xFF292E38),
+    surfaceVariant = Color(0xFF292E38), onSurfaceVariant = Color(0xFFABB2C0),
+    outline = Color(0xFF8399B4), outlineVariant = Color(0xFF404654),
+    error = Color(0xFFFF9996), errorContainer = Color(0xFF48202D), onErrorContainer = Color(0xFFFFCCD3),
 )

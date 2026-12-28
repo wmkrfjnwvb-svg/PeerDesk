@@ -1,136 +1,91 @@
-//! 设置页的主题预览。缩略图只取界面配色和布局，不读取本机画面或凭据。
-use super::{
-    egui, font, icon, radius, size, space, theme, Align, Appearance, Layout, Palette, Strings,
-    Weight,
-};
-use egui::{vec2, Align2, Painter, Rect, Stroke, StrokeKind, Ui};
-
-const WIDTH: f32 = 108.;
-const HEIGHT: f32 = 80.;
+//! 设置页的浅色、深色、跟随系统选项。固定三个选项的点击范围，切换时不改变布局。
+use super::{egui, font, radius, size, theme, Align, Appearance, Layout, Palette, Strings, Weight};
+use egui::{vec2, Align2, Stroke, StrokeKind, Ui};
 
 pub(super) fn picker(ui: &mut Ui, p: &Palette, s: &Strings, current: Appearance) -> Appearance {
-    let strip = vec2(3. * WIDTH + 2. * space::S12, HEIGHT);
     let mut chosen = current;
-    ui.allocate_ui_with_layout(strip, Layout::left_to_right(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = space::S12;
-        for (mode, label) in [
-            (Appearance::System, s.appearance_system),
-            (Appearance::Light, s.appearance_light),
-            (Appearance::Dark, s.appearance_dark),
-        ] {
-            if option(ui, p, mode, label, mode == current).clicked() {
-                chosen = mode;
-            }
-        }
-    });
+    ui.allocate_ui_with_layout(
+        vec2(244., 38.),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            egui::Frame::new()
+                .fill(p.nav)
+                .corner_radius(radius::TRACK)
+                .inner_margin(3)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    for (mode, label, width) in [
+                        (Appearance::Light, s.appearance_light, 71.),
+                        (Appearance::Dark, s.appearance_dark, 71.),
+                        (Appearance::System, s.appearance_system, 92.),
+                    ] {
+                        let selected = mode == current;
+                        let (area, response) =
+                            ui.allocate_exact_size(vec2(width, 32.), egui::Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::RadioButton,
+                                true,
+                                selected,
+                                label,
+                            )
+                        });
+                        let hot =
+                            theme::transition(ui, response.id.with("mode"), response.hovered());
+                        let fill = if selected {
+                            p.surface
+                        } else {
+                            theme::lerp(p.nav, p.hover, hot)
+                        };
+                        let stroke = if selected {
+                            Stroke::new(size::LINE, p.line)
+                        } else {
+                            Stroke::NONE
+                        };
+                        ui.painter()
+                            .rect(area, radius::CONTROL, fill, stroke, StrokeKind::Inside);
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(
+                                area.expand(2.),
+                                radius::CONTROL,
+                                Stroke::new(size::LINE, p.ring),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        let (weight, ink) = if selected {
+                            (Weight::Semibold, p.ink)
+                        } else {
+                            (Weight::Regular, p.muted)
+                        };
+                        ui.painter().text(
+                            area.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            theme::font_id(font::SMALL, weight),
+                            ink,
+                        );
+                        if response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            chosen = mode;
+                        }
+                    }
+                });
+        },
+    );
     chosen
-}
-
-fn option(
-    ui: &mut Ui,
-    p: &Palette,
-    mode: Appearance,
-    label: &str,
-    selected: bool,
-) -> egui::Response {
-    let (area, response) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
-    });
-    let preview = Rect::from_min_size(area.min, vec2(WIDTH, HEIGHT - space::S24));
-    let painter = ui.painter();
-    let hot = theme::transition(
-        ui,
-        response.id.with("preview"),
-        response.hovered() || response.has_focus(),
-    );
-    let stroke = if selected {
-        Stroke::new(size::LINE_STRONG, p.ring)
-    } else {
-        Stroke::new(size::LINE, theme::lerp(p.line_strong, p.ring, hot))
-    };
-    mini_window(painter, preview.shrink(space::S4), mode);
-    painter.rect_stroke(preview, radius::CONTROL, stroke, StrokeKind::Inside);
-    if response.has_focus() {
-        painter.rect_stroke(
-            area.expand(space::S2),
-            radius::CONTROL,
-            Stroke::new(size::LINE, p.ring),
-            StrokeKind::Outside,
-        );
-    }
-    let (ink, weight) = if selected {
-        (p.link(), Weight::Semibold)
-    } else {
-        (p.ink, Weight::Regular)
-    };
-    let center = area.center_bottom() - vec2(0., space::S10);
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        label,
-        theme::font_id(font::SMALL, weight),
-        ink,
-    );
-    if selected {
-        let check = preview.right_top() + vec2(-space::S12, space::S12);
-        painter.circle_filled(check, space::S8, p.accent.solid);
-        painter.text(
-            check,
-            Align2::CENTER_CENTER,
-            icon::CHECK,
-            theme::font_id(font::CAPTION, Weight::Semibold),
-            p.on_accent,
-        );
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn mini_window(painter: &Painter, rect: Rect, mode: Appearance) {
-    let left = if mode == Appearance::Dark {
-        Palette::DARK
-    } else {
-        Palette::LIGHT
-    };
-    let right = if mode == Appearance::Light {
-        Palette::LIGHT
-    } else {
-        Palette::DARK
-    };
-    let block = |x, y, w, h| Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h));
-    for (x, p) in [(0., left), (50., right)] {
-        painter.rect_filled(block(x, 0., 50., 48.), space::S2, p.row_hover);
-        painter.rect_filled(block(x, 0., 50., 9.), space::S2, p.track);
-    }
-    painter.circle_filled(rect.min + vec2(6., 4.5), space::S2, left.accent.solid);
-    painter.rect_filled(block(11., 3., 14., 3.), space::S2, left.muted);
-    // 预览与当前导航、连接区和本机栏的位置保持一致。
-    painter.rect_filled(block(0., 9., 16., 39.), space::S2, left.bg);
-    painter.rect_filled(block(2., 13., 12., 5.), space::S2, left.accent.soft);
-    for y in [21., 28., 37.] {
-        painter.rect_filled(block(4., y, 8., 2.), space::S2, left.muted);
-    }
-    painter.rect_filled(block(19., 13., 42., 8.), space::S2, left.surface);
-    painter.rect_filled(block(48., 14., 12., 6.), space::S2, left.accent.solid);
-    for y in [27., 34., 41.] {
-        painter.rect_filled(block(20., y, 39., 2.), space::S2, left.track);
-    }
-    painter.rect_filled(
-        block(64., 13., 32., 31.),
-        space::S2,
-        super::home_art::host_fill(&right),
-    );
-    painter.rect_filled(block(68., 18., 24., 4.), space::S2, right.ink);
-    painter.rect_filled(block(68., 26., 16., 3.), space::S2, right.muted);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::theme::{icon, space};
     use crate::gui::{
         i18n::{EN, ZH},
         theme,
     };
+    use egui::Rect;
 
     fn click(s: &Strings, pos: egui::Pos2) -> Appearance {
         let ctx = egui::Context::default();
@@ -168,14 +123,14 @@ mod tests {
     }
 
     #[test]
-    fn preview_and_label_choose_the_same_theme_in_a_right_aligned_row() {
+    fn each_segment_selects_the_correct_theme_in_a_right_aligned_row() {
         for s in [&ZH, &EN] {
             for (x, mode) in [
-                (340., Appearance::System),
-                (460., Appearance::Light),
-                (580., Appearance::Dark),
+                (588., Appearance::System),
+                (430., Appearance::Light),
+                (510., Appearance::Dark),
             ] {
-                for y in [20., 70.] {
+                for y in [10., 29.] {
                     assert_eq!(click(s, egui::pos2(x, y)), mode);
                 }
             }
@@ -253,6 +208,6 @@ mod tests {
             current = next;
             changed
         });
-        assert_eq!(current, Appearance::System);
+        assert_eq!(current, Appearance::Light);
     }
 }

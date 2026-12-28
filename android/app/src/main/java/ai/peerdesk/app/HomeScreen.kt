@@ -68,6 +68,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         }
         MobileToolsScreen(
             ui.server.trim(), ui.code, ui.password, tool.action == DeviceAction.Terminal,
+            peerName = ui.recent.firstOrNull { it.matches(ui.server, ui.code) }?.name.orEmpty(),
             onSwitch = { action ->
                 vm.closeTool(tool)
                 pending = action

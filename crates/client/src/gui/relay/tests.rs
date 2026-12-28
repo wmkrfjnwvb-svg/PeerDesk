@@ -271,7 +271,7 @@ fn counts(route: Option<Route>, direct_us: Option<u64>, relay_us: Option<u64>) -
 fn the_badge_and_the_relayed_bytes() {
     assert_eq!(
         badge(Route::Direct, Some(Duration::from_micros(58_400)), &ZH),
-        "直连 · 58 ms"
+        "P2P · 58 ms"
     );
     assert_eq!(
         badge(Route::Relay, Some(Duration::from_micros(21_500)), &EN),
@@ -367,7 +367,7 @@ fn suggestions_follow_the_measured_round_trips() {
 #[test]
 fn switch_buttons_say_what_happens() {
     assert_eq!(switch_label(Route::Relay, &ZH), "改用中继");
-    assert_eq!(switch_label(Route::Direct, &ZH), "改回直连");
+    assert_eq!(switch_label(Route::Direct, &ZH), "改用 P2P");
     assert_eq!(
         switch_note(Route::Relay, ServerKind::Official, &ZH),
         "用中继额度，切换时画面停约 1 秒"
@@ -416,7 +416,7 @@ fn the_mover_has_an_exit_from_every_state() {
     assert_eq!(
         line,
         format!(
-            "没能改回直连，继续用中继。{}",
+            "P2P 暂不可用，继续使用中继。{}",
             reason_text(Reason::NoRoute, ZH.lang).cause
         )
     );

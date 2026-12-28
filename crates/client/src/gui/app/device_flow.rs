@@ -383,8 +383,8 @@ fn launch_navigation(s: &'static Strings) {
             && (point.y - eye.y).abs() < 3.));
         if w >= 960. {
             assert!(
-                eye.x > w * 0.6 && eye.y < 300.,
-                "credentials should sit beside the connection form at {w}x{h}"
+                eye.x > 460. && eye.y > h - 150.,
+                "credentials should sit in the bottom access bar at {w}x{h}"
             );
         }
         shell.choose(s.nav_devices);
@@ -441,8 +441,8 @@ fn launch_navigation(s: &'static Strings) {
     }
     let home = shell.labels();
     assert!(
-        home.iter().any(|(label, _)| label == s.col_last),
-        "full-width recent connections should show the last connection"
+        home.iter().any(|(label, _)| label == s.recent_title),
+        "home should show the recent device strip"
     );
     for code in ["987 654 321", "987 654 322"] {
         assert!(
@@ -450,6 +450,18 @@ fn launch_navigation(s: &'static Strings) {
             "home must distinguish same-name computers: {code}"
         );
     }
+    shell.app.focus_addr = true;
+    shell.draw(vec![]);
+    shell.draw(vec![Event::Text("studio".into())]);
+    let matches = shell.labels();
+    let choice = matches
+        .iter()
+        .find(|(label, _)| label.contains("Studio") && label.contains("987 654 322"))
+        .unwrap_or_else(|| panic!("missing matching name and code: {matches:?}"));
+    shell.draw(click(choice.1, PointerButton::Primary));
+    assert_eq!(shell.app.form.addr, "987 654 322");
+    assert!(!shell.app.password_prompt);
+    assert!(shell.app.views.is_empty());
     shell.choose(s.nav_transfers);
     shell.choose(s.xfer_pick);
     assert_eq!(shell.app.page, super::Page::Devices);
@@ -517,8 +529,8 @@ fn launch_navigation(s: &'static Strings) {
         .unwrap()
         .1;
     assert!(
-        (general.y - network.y).abs() > 25.,
-        "Default window should have a left settings list"
+        (general.y - network.y).abs() < 3. && network.x > general.x,
+        "Settings tabs must share a single top row"
     );
     shell.size = egui::vec2(720., 600.);
     shell.choose(SettingsGroup::ThisPc.label(s));

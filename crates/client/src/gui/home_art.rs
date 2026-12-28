@@ -1,16 +1,10 @@
-//! 首页的双栏工作区、列表反馈和传输方向示意。只绘制，不接收输入。
+//! 首页的本机访问区、列表反馈和传输方向示意。只绘制，不接收输入。
 use super::theme::{self, lerp, radius, size, space, Palette};
 use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 
 /// 只给本机信息铺一层底色。连接目标的表单保留普通输入框的背景和焦点颜色。
 pub(super) fn host_fill(p: &Palette) -> Color32 {
-    p.bg
-}
-
-/// 右侧只为本机凭据着色，跟随连接表单实际高度。
-pub(super) fn workspace(rect: Rect, split: f32, p: &Palette) -> Shape {
-    let host = Rect::from_min_max(rect.left_top() + vec2(split, 0.), rect.right_bottom());
-    Shape::rect_filled(host, radius::CONTROL, host_fill(p))
+    p.nav
 }
 
 /// 悬停只调整背景，不改动设备行高度、图标位置和右键菜单热区。
@@ -75,16 +69,6 @@ mod tests {
             for fg in [palette.ink, palette.muted, palette.link()] {
                 assert!(theme::contrast(fg, host_fill(&palette)) >= 4.5);
             }
-        }
-    }
-
-    #[test]
-    fn taller_form_immediately_extends_the_whole_workspace() {
-        for h in [320., 378., 320.] {
-            let rect = Rect::from_min_size(egui::pos2(14., 25.), vec2(764., h));
-            let shape = workspace(rect, 374., &Palette::LIGHT);
-            assert!(matches!(shape, Shape::Rect(host)
-                if host.rect.height()==h && host.rect.width()==390. && host.rect.right_bottom()==rect.right_bottom()));
         }
     }
 

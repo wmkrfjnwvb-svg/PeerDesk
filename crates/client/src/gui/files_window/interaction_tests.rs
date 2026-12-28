@@ -76,6 +76,10 @@ impl Page {
     fn click(&mut self, label: &str, button: PointerButton) -> FullOutput {
         let view = self.render();
         let pos = hit(&view, label).unwrap_or_else(|| panic!("missing {label}"));
+        self.click_at(pos, button)
+    }
+
+    fn click_at(&mut self, pos: Pos2, button: PointerButton) -> FullOutput {
         let event = |pressed| Event::PointerButton {
             pos,
             button,
@@ -402,7 +406,11 @@ fn narrow_transfers_display_the_next_task_and_expand_inline() {
 fn select_all_from_header_keeps_the_other_pane_untouched() {
     for s in [&EN, &ZH] {
         let mut page = Page::new("header-selection", s, false);
-        page.click(s.sc_select_all, PointerButton::Primary);
+        page.render();
+        let id = egui::Id::new(("files-select-all", s.fm_local));
+        let check = page.ctx.read_response(id).expect("header checkbox");
+        assert!(check.rect.center().x < 150.);
+        page.click_at(check.rect.center(), PointerButton::Primary);
         assert_eq!(page.window.local.picked().len(), 2);
         assert!(page.window.remote.picked().is_empty());
         page.size = egui::vec2(740., 920.);
@@ -473,7 +481,7 @@ fn opening_transfer_history_leaves_a_usable_file_row() {
         let mut page = Page::new("history-viewport", s, false);
         page.size = egui::vec2(640., 420.);
         page.add("alpha.txt");
-        page.window.history = Some(true);
+        page.window.history_open = true;
         page.render();
         let visible = page.window.pane_ui_state(Side::Local).view_h;
         assert!(visible >= ROW_H, "history reduced the list to {visible}");
@@ -546,7 +554,7 @@ fn connected_session_does_not_reserve_an_empty_notice() {
         },
     };
     page.window.open_for(&session.title);
-    let baseline = hit(&page.render(), ZH.sc_select_all).unwrap().y;
+    let baseline = hit(&page.render(), ZH.fm_title_peer).unwrap().y;
     for _ in 0..2 {
         let frame = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, page.size)),
@@ -555,7 +563,7 @@ fn connected_session_does_not_reserve_an_empty_notice() {
         let output = page.ctx.run(frame, |ctx| {
             page.window.ui(ctx, std::slice::from_ref(&session), None);
         });
-        let position = hit(&output, ZH.sc_select_all).unwrap().y;
+        let position = hit(&output, ZH.fm_title_peer).unwrap().y;
         assert!(
             (baseline - position).abs() <= 1.,
             "toolbar moved {baseline} -> {position}"
@@ -622,4 +630,62 @@ fn shortened_address_returns_the_complete_directory_on_focus_and_copy() {
         .any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if *t ==full)));
     page.key(Key::Escape);
     assert_eq!(page.window.local.addr_text(), full);
+}
+
+#[test]
+fn search_limits_selection_and_history_restores_each_folder() {
+    let mut page = Page::new("filter-history", &EN, false);
+    let folder = page.dir.join("files").join("Alpha resources");
+    std::fs::create_dir(&folder).unwrap();
+    page.render();
+    page.key(Key::F5);
+    page.render();
+    page.click("bravo.txt", PointerButton::Primary);
+    page.window.search_files(Side::Local);
+    page.render();
+    page.frame(vec![Event::Text("alpha".into())]);
+    let view = page.render();
+    assert!(hit(&view, "bravo.txt").is_none());
+    assert!(page.window.local.picked().is_empty());
+    assert!(hit(&view, "alpha.txt").is_some());
+    page.click("Alpha resources", PointerButton::Primary);
+    page.key(Key::Enter);
+    page.render();
+    assert_eq!(PathBuf::from(&page.window.local.path), folder);
+    assert!(page.window.local_ui.location.filter.is_none());
+    page.window.jump(Side::Local, true, None);
+    let view = page.render();
+    assert_eq!(
+        page.window.local_ui.location.filter.as_deref(),
+        Some("alpha")
+    );
+    assert!(hit(&view, "bravo.txt").is_none());
+    assert!(hit(&view, "alpha.txt").is_some());
+    page.window.jump(Side::Local, false, None);
+    page.render();
+    assert_eq!(PathBuf::from(&page.window.local.path), folder);
+    let previous = page.window.local_ui.previous.len();
+    page.window.go(
+        Side::Local,
+        page.dir.join("missing").display().to_string(),
+        None,
+    );
+    page.render();
+    assert_eq!(page.window.local_ui.previous.len(), previous);
+    assert_eq!(PathBuf::from(&page.window.local.path), folder);
+}
+
+#[test]
+fn history_modal_blocks_file_commands_and_escape_preserves_the_selection() {
+    let mut page = Page::new("history-modal", &EN, false);
+    page.click("alpha.txt", PointerButton::Primary);
+    page.add("alpha.txt");
+    page.window.history_open = true;
+    let view = page.render();
+    assert!(hit(&view, EN.transfer_history).is_some());
+    page.key(Key::Delete);
+    assert!(page.window.delete.is_none());
+    page.key(Key::Escape);
+    assert!(!page.window.history_open);
+    assert_eq!(page.window.local.picked().len(), 1);
 }

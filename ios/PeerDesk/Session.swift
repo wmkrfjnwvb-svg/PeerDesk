@@ -72,7 +72,16 @@ final class Session: ObservableObject {
     @Published private(set) var history = DeviceHistory()
     private var handle: OpaquePointer?
     private var timer: Timer?
-    private var route = ""
+    @Published private(set) var currentPath: DesktopPath?
+    @Published private(set) var pendingPath: DesktopPath?
+    @Published private(set) var sample: LinkSample?
+    private var route: String {
+        switch currentPath {
+        case .direct: return "P2P"
+        case .relay: return String(localized: "Relay")
+        case nil: return "PeerDesk"
+        }
+    }
     private let decoder = JSONDecoder()
 
     init(defaults: UserDefaults = .standard, passwords: any DevicePasswords = LocalPasswords()) {
@@ -252,7 +261,9 @@ final class Session: ObservableObject {
                     controls.receive(.peer("Studio", "Windows"))
                     let restricted = OfflinePeer.preview("RESTRICTED")
                     controls.receive(.viewOnly(restricted))
-                    metrics = "Direct · 24 ms · 60 fps"
+                    currentPath = .direct
+                    sample = LinkSample(rtt_ms: 24, fps: 60, loss_permille: 0, width: nil, height: nil)
+                    metrics = "P2P · 24 ms · 60 fps"
                 }
                 video = PDVideo()
             } else {
@@ -293,7 +304,7 @@ final class Session: ObservableObject {
         }
         handle = h
         notice = ""
-        route = ""
+        currentPath = nil
         name = RecentDevice(form: form, name: nil, os: nil).formattedCode
         metrics = String(localized: "Connecting…")
         video = output
@@ -316,6 +327,9 @@ final class Session: ObservableObject {
         handle = nil
         timer?.invalidate()
         timer = nil
+        currentPath = nil
+        pendingPath = nil
+        sample = nil
         controls = SessionControls()
         video = nil
         notice = message
@@ -334,18 +348,26 @@ final class Session: ObservableObject {
             controls.receive(event)
             switch event {
             case .connected(let path):
-                switch path {
-                case "Direct": route = String(localized: "Direct")
-                case "Relay": route = String(localized: "Relay")
-                default: route = "PeerDesk"
-                }
+                currentPath = path.flatMap { DesktopPath(rawValue: $0) }
+                pendingPath = nil
+                sample = nil
                 metrics = String(localized: "Verifying access…")
                 notice = ""
             case .peer(let name, let os):
                 authenticated(name: name, os: os)
-            case .quality(let rtt, let fps):
-                if connected { metrics = "\(route)  ·  \(rtt) ms  ·  \(fps) fps" }
+            case .quality(let reading):
+                if connected {
+                    sample = reading
+                    let rtt = reading.rtt_ms.map { "\($0) ms" }
+                    let frameRate = reading.fps.map { "\($0) fps" }
+                    metrics = [route, rtt, frameRate].compactMap { $0 }.joined(separator: "  ·  ")
+                }
+            case .switchFailed(let reason):
+                pendingPath = nil
+                notice = reason.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Could not change connection path.")
             case .reconnecting(let attempt):
+                pendingPath = nil
+                sample = nil
                 metrics = String(localized: "Reconnecting…") + " \(attempt)"
             case .notice(let text):
                 notice = text
@@ -355,6 +377,17 @@ final class Session: ObservableObject {
             case .viewOnly, .unknown: break
             }
         }
+    }
+
+    func requestPath(_ next: DesktopPath) {
+        guard let handle, connected, currentPath != next, pendingPath == nil else { return }
+        guard pd_switch_route(handle, next == .relay) else {
+            notice = String(localized: "Could not change connection path.")
+            return
+        }
+        // Never indicate success until Rust reports a connected event.
+        pendingPath = next
+        notice = ""
     }
 
     func setViewOnly(_ enabled: Bool) -> Bool {

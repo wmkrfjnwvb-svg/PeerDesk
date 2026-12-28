@@ -5,6 +5,7 @@ import UIKit
 struct PeerDeskApp: App {
     @StateObject private var session = AppRuntime.makeSession()
     @StateObject private var account = Account()
+    @AppStorage("reduceMotion", store: AppRuntime.defaults) private var reduceMotion = false
     @AppStorage("appearance", store: AppRuntime.defaults) private var appearance = "system"
     @Environment(\.scenePhase) private var scene
 
@@ -26,6 +27,9 @@ struct PeerDeskApp: App {
                 }
             }
             .modifier(PrivacyCover())
+            .transaction { phase in
+                if reduceMotion { phase.animation = nil; phase.disablesAnimations = true }
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
                 session.deviceLocked()
             }
@@ -184,7 +188,7 @@ private struct Home: View {
                         }
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(active ? Color.peerAction : Color.peerMuted)
-                        .background(active ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                        .background(active ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                         .modifier(SelectionOutline(selected: active))
                         .contentShape(Rectangle())
                     }
@@ -196,7 +200,7 @@ private struct Home: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(width: layout.sidebarWidth)
-        .background(Color.peerInset)
+        .background(Color.peerNav)
         .overlay(alignment: .trailing) { Divider() }
     }
 }

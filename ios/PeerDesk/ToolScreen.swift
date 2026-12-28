@@ -13,6 +13,9 @@ struct ToolScreen: View {
     @State private var confirm = false
     @State private var switching = false
     @State private var history = false
+    @State private var findOutput = false
+    @State private var canRecall = false
+    @State private var selecting = false
     @State private var importing = false
 
     private var exitTitle: LocalizedStringKey {
@@ -33,9 +36,15 @@ struct ToolScreen: View {
                 } else {
                     bar.frame(height: 52)
                 }
-                Rectangle().fill(Color(uiColor: .separator))
+                Rectangle().fill(Color.peerEdge)
                     .frame(width: layout.leading ? 1 : nil, height: layout.leading ? nil : 1)
-                content(layout).frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    if layout.navigation == .fullRail && tool.ready {
+                        wideHeader.frame(height: 48)
+                        Divider()
+                    }
+                    content(layout).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             .onChange(of: layout.navigation) { _, _ in switching = false }
         }
@@ -68,7 +77,9 @@ struct ToolScreen: View {
     @ViewBuilder
     private func content(_ layout: ToolWorkspaceLayout) -> some View {
         if tool.action == .terminal && (tool.ready || (tool.ended && tool.screen != nil)) {
-            TerminalScreen(tool: tool, textScale: CGFloat(textSteps) / 10, hasDraft: $hasDraft, done: done)
+            TerminalScreen(tool: tool, textScale: CGFloat(textSteps) / 10, hasDraft: $hasDraft,
+                           finding: $findOutput, canRecall: $canRecall,
+                           showIdentity: !layout.leading && layout.contentSize.height >= 420, done: done)
         } else if tool.ended || !tool.ready {
             ScrollView {
                 VStack(spacing: 16) {
@@ -87,25 +98,85 @@ struct ToolScreen: View {
                 .frame(maxWidth: .infinity, minHeight: layout.contentSize.height)
             }.scrollBounceBehavior(.basedOnSize)
         } else {
-            FileBrowser(tool: tool, split: layout.splitFiles, importing: $importing, history: $history)
+            FileBrowser(tool: tool, split: layout.splitFiles, importing: $importing, history: $history,
+                        selecting: $selecting)
         }
     }
 
     private var bar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
+            disconnect(labeled: false)
             if tool.ready {
                 selector(labeled: !switching && typeSize < .xxLarge)
                 Spacer(minLength: 0)
                 if switching { tools(labeled: false, captions: typeSize <= .large) }
-                else { controls(labeled: false) }
+                else { headerControls(wide: false) }
             } else {
-                Label(tool.action.title, systemImage: tool.action.icon)
-                    .font(.headline).lineLimit(1).truncationMode(.middle)
+                Text(tool.action.title).font(.headline).lineLimit(1)
                 Spacer(minLength: 0)
             }
-            disconnect(labeled: false)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
+    }
+
+    private var wideHeader: some View {
+        HStack(spacing: 10) {
+            if tool.action == .files {
+                Text("File manager").font(.headline).lineLimit(1)
+                Divider().frame(height: 18)
+            }
+            Circle().fill(Color.peerSuccess).frame(width: 7, height: 7)
+            Text(verbatim: tool.device).font(.subheadline.weight(.medium))
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            headerControls(wide: true)
+        }
+        .padding(.leading, 16).padding(.trailing, 8)
+    }
+
+    @ViewBuilder
+    private func headerControls(wide: Bool) -> some View {
+        if tool.action == .terminal {
+            if wide && typeSize < .xxLarge {
+                Button { textSteps -= 1 } label: { symbol("minus") }
+                    .accessibilityLabel("Smaller text").disabled(textSteps <= 8)
+                Button { textSteps = 10 } label: {
+                    Text(verbatim: "\(Int((CGFloat(textSteps) * 1.3).rounded())) pt")
+                        .font(.subheadline.monospacedDigit()).frame(minWidth: 44, minHeight: 44)
+                }.accessibilityLabel("Reset text size")
+                Button { textSteps += 1 } label: { symbol("plus") }
+                    .accessibilityLabel("Larger text").disabled(textSteps >= 18)
+            }
+            Button { findOutput.toggle() } label: { symbol("magnifyingglass") }
+                .accessibilityLabel("Find in terminal").accessibilityIdentifier("terminal.find")
+                .disabled(!tool.canType)
+            // Let the authenticated shell own history. No command strings
+            // are retained locally and menu commands never send a draft.
+            Menu {
+                Button { if canRecall { _ = tool.input("\u{1b}[A") } } label: {
+                    Label("Previous command", systemImage: "arrow.up")
+                }
+                Button { if canRecall { _ = tool.input("\u{1b}[B") } } label: {
+                    Label("Next command", systemImage: "arrow.down")
+                }
+            } label: { symbol("clock.arrow.circlepath") }
+            .accessibilityLabel("Command history").accessibilityIdentifier("terminal.history")
+            .disabled(!tool.canType || !canRecall)
+            Menu {
+                if !wide || typeSize >= .xxLarge { controls(labeled: true, inMenu: true) }
+                Button { textSteps = 10 } label: { Label("Reset text size", systemImage: "textformat") }
+                if wide { disconnect(labeled: true) }
+            } label: { symbol("ellipsis") }
+            .accessibilityLabel("More actions").accessibilityIdentifier("terminal.options")
+        } else {
+            controls(labeled: false)
+            if tool.folder != nil && !history {
+                Button { selecting.toggle() } label: {
+                    Text(selecting ? LocalizedStringKey("Done") : "Select").font(.subheadline.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                }.accessibilityIdentifier("files.select").disabled(!tool.canBrowse)
+            }
+        }
     }
 
     /// Landscape with the keyboard open can leave fewer than 180 points.
@@ -148,13 +219,7 @@ struct ToolScreen: View {
                         }
                     }
                 case .fullRail:
-                    if layout.labeled {
-                        Text(verbatim: tool.device).font(.subheadline.monospacedDigit())
-                            .foregroundStyle(Color.peerMuted).frame(minHeight: 44)
-                    }
                     tools(labeled: layout.labeled, includeActive: true, captions: layout.captions)
-                    Divider().padding(.vertical, 4)
-                    controls(labeled: layout.labeled)
                 case .header:
                     EmptyView()
                 }
@@ -164,29 +229,21 @@ struct ToolScreen: View {
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
         .frame(maxHeight: .infinity)
-        .background(Color.peerInset)
+        .background(Color.peerNav)
     }
 
     private func selector(labeled: Bool) -> some View {
         Button { switching.toggle() } label: {
-            ViewThatFits(in: .horizontal) {
+            HStack(spacing: 5) {
                 if labeled {
-                    HStack(spacing: 6) {
-                        Image(systemName: tool.action.icon)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(tool.action.title).font(.subheadline.weight(.semibold))
-                            Text(verbatim: tool.device).font(.caption.monospacedDigit())
-                                .foregroundStyle(Color.peerMuted)
-                        }
-                        Image(systemName: "chevron.down").font(.caption)
-                    }
-                    .fixedSize()
-                    .padding(.horizontal, 6).frame(minHeight: 44)
-                }
-                if switching { symbol("chevron.backward") }
-                else { selectorIcon }
+                    Text(tool.action == .terminal ? LocalizedStringKey("Remote terminal") : "File manager")
+                        .font(.headline).lineLimit(1).minimumScaleFactor(0.8)
+                    Image(systemName: "chevron.down").font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.peerMuted)
+                } else { selectorIcon }
             }
-            .background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 6))
+            .foregroundStyle(Color.peerInk)
+            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("Switch tools")
@@ -286,16 +343,9 @@ struct ToolScreen: View {
             }
             .accessibilityLabel(Text(title))
             .accessibilityIdentifier("files.history")
-            if tool.folder != nil && !history {
+            if tool.folder != nil && !history && inMenu {
                 Button { importing = true } label: {
-                    if inMenu {
-                        Label("Upload", systemImage: "arrow.up.to.line")
-                    } else {
-                        item("Upload", "arrow.up.to.line", labeled: labeled)
-                            .foregroundStyle(Color.peerOnPrimary)
-                            .background(Color.peerPrimary, in: RoundedRectangle(cornerRadius: 6))
-                            .opacity(tool.canBrowse ? 1 : 0.5)
-                    }
+                    Label("Upload", systemImage: "arrow.up.to.line")
                 }
                 .accessibilityLabel("Upload")
                 .accessibilityHint("Choose a file")
@@ -312,8 +362,8 @@ struct ToolScreen: View {
             if active && (tool.transfer != nil || tool.action == .terminal) { confirm = true }
             else { done() }
         } label: {
-            item(title, active ? "power" : "xmark", labeled: labeled)
-                .foregroundStyle(active ? Color.peerDanger : Color.peerAction)
+            item(title, labeled ? "power" : "chevron.backward", labeled: labeled)
+                .foregroundStyle(labeled ? Color.peerDanger : Color.peerMuted)
         }
         .accessibilityLabel(Text(title))
     }

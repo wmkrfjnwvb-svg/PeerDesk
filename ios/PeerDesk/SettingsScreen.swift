@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private enum SettingsPage: String, CaseIterable, Identifiable {
     case general, device, network, about
@@ -7,7 +8,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     var label: LocalizedStringKey {
         switch self {
         case .general: return "General"
-        case .device: return "This device"
+        case .device: return "Device permissions"
         case .network: return "Network"
         case .about: return "About"
         }
@@ -20,6 +21,7 @@ struct SettingsScreen: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var heightClass
     @FocusState private var editingAddress: Bool
+    @AppStorage("reduceMotion") private var reduceMotion = false
     @AppStorage("appearance") private var appearance = "system"
     @State private var page = SettingsPage.general
     @State private var confirmRecent = false
@@ -44,13 +46,13 @@ struct SettingsScreen: View {
                     case .network: network
                     case .about: about
                     }
-                }.frame(maxWidth: 720).padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity)
+                }.frame(maxWidth: 720).padding(.horizontal, 16).padding(.vertical, 12).frame(maxWidth: .infinity)
             }.id(page).scrollDismissesKeyboard(.interactively)
         }
         .modifier(MainPageBackground())
         .background(Color.peerBackground)
         .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(heightClass == .compact ? .inline : .automatic)
+        .navigationBarTitleDisplayMode(.inline)
         .onChange(of: session.form.endpoint, initial: true) { _, value in
             // A tab change may rerun the initial callback. Only a different
             // active server should replace unsaved network settings.
@@ -72,7 +74,7 @@ struct SettingsScreen: View {
                     GridRow { tab(.general); tab(.device) }
                     GridRow { tab(.network); tab(.about) }
                 }
-            }.frame(maxWidth: 760).padding(.horizontal, 12).padding(.vertical, 4)
+            }.frame(maxWidth: 760).padding(.horizontal, 16)
             Divider()
         }.background(Color.peerSurface)
     }
@@ -88,7 +90,7 @@ struct SettingsScreen: View {
                 .padding(.horizontal, 6).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .overlay(alignment: .bottom) {
-                    if item == page { Capsule().fill(Color.peerAction).frame(width: 28, height: 3) }
+                    if item == page { Rectangle().fill(Color.peerAction).frame(height: 2) }
                 }
                 .contentShape(Rectangle())
         }
@@ -100,20 +102,62 @@ struct SettingsScreen: View {
         return Button {
             appearance = id
         } label: {
-            HStack(spacing: 4) {
-                if selected { Image(systemName: "checkmark").font(.footnote.bold()).accessibilityHidden(true) }
-                Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
-            }
-            .padding(.horizontal, 4)
+            Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
+                .padding(.horizontal, 4)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .foregroundStyle(selected ? Color.peerAction : Color.peerMuted)
-            .background(selected ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .foregroundStyle(selected ? Color.peerInk : Color.peerMuted)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 7).fill(Color.peerSurface)
+                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                }
+            }
+            .modifier(SelectionOutline(selected: selected))
             .contentShape(Rectangle())
         }.accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var general: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if let link = URL(string: UIApplication.openSettingsURLString) {
+                Link(destination: link) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Language").font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
+                            Text("Interface language").font(.caption).foregroundStyle(Color.peerMuted)
+                        }
+                        Spacer(minLength: 0)
+                        HStack(spacing: 6) {
+                            Text(verbatim: Locale.current.localizedString(forIdentifier: Bundle.main.preferredLocalizations.first ?? "en") ?? "—")
+                                .font(.subheadline).lineLimit(1)
+                            Image(systemName: "arrow.up.right").font(.caption)
+                        }
+                        .foregroundStyle(Color.peerInk).padding(.horizontal, 10).frame(minHeight: 44)
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.peerLine))
+                    }
+                }.disabled(AppRuntime.offline).padding(.vertical, 4)
+            }
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Appearance").font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
+                    Text("Choose the app color scheme").font(.caption).foregroundStyle(Color.peerMuted)
+                }
+                let layout = typeSize >= .xxLarge
+                    ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+                layout {
+                    theme("Light", id: "light")
+                    theme("Dark", id: "dark")
+                    theme("System", id: "system")
+                }
+                .padding(4)
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 10))
+            }.card()
+            Toggle(isOn: $reduceMotion) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Reduce motion").font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
+                    Text("Limit toolbar and transition animations.").font(.caption).foregroundStyle(Color.peerMuted)
+                }
+            }.card()
             NavigationLink { AccountScreen() } label: {
                 HStack(spacing: 14) {
                     Image(systemName: "person.crop.circle").font(.title2).frame(width: 24)
@@ -130,18 +174,6 @@ struct SettingsScreen: View {
                     Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).card()
-            VStack(alignment: .leading, spacing: 14) {
-                caption("Appearance", "circle.lefthalf.filled")
-                let layout = typeSize >= .xxLarge
-                    ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
-                layout {
-                    theme("System", id: "system")
-                    theme("Light", id: "light")
-                    theme("Dark", id: "dark")
-                }
-                .padding(4)
-                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 10))
-            }.card()
             VStack(alignment: .leading, spacing: 10) {
                 caption("Touch gestures", "hand.tap")
                 TouchGuide()

@@ -37,6 +37,7 @@ data class UiState(
     val phase: Phase = Phase.Connect,
     val profile: String = profileKey(null),
     val appearance: Appearance = Appearance.System,
+    val reduceMotion: Boolean = false,
     val tool: ToolSession? = null,
     val nextTool: DeviceAction? = null,
     val saveFailed: Boolean = false,
@@ -57,6 +58,8 @@ data class UiState(
     val authenticated: Boolean = false,
     val input: InputGrant? = null,
     val route: Route = Route.Unknown,
+    val switchingRoute: Route? = null,
+    val switchFailure: Reason? = null,
     val peer: CoreEvent.Peer? = null,
     val quality: CoreEvent.Quality? = null,
     val reconnecting: CoreEvent.Reconnecting? = null,
@@ -92,9 +95,9 @@ data class UiState(
 ) {
     // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
     val connected: Boolean get() = peer != null
-    internal fun routeReady(path: Route) = copy(route = path, authenticated = false, hostViewOnly = null).resetInput(0)
+    internal fun routeReady(path: Route) = copy(route = path, switchingRoute = null, switchFailure = null, authenticated = false, hostViewOnly = null).resetInput(0)
     internal fun retrying(event: CoreEvent.Reconnecting) =
-        copy(reconnecting = event, authenticated = false, hostViewOnly = null).resetInput(0)
+        copy(reconnecting = event, switchingRoute = null, switchFailure = null, authenticated = false, hostViewOnly = null).resetInput(0)
 
     internal fun acceptPeer(verified: CoreEvent.Peer, now: Long = 0L) = copy(
         authenticated = true,
@@ -153,6 +156,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(
         UiState(profile = "",
             appearance = Appearance.entries.find { it.name == prefs.getString(KEY_THEME, null) } ?: Appearance.System,
+            reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false),
             mouseExpanded = prefs.getBoolean(KEY_MOUSE_EXPANDED, false),
             mouseFx = prefs.getFloat(KEY_MOUSE_FX, MOUSE_DEFAULT_FX),
             mouseFy = prefs.getFloat(KEY_MOUSE_FY, MOUSE_DEFAULT_FY),
@@ -200,6 +204,11 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             code = if (configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
             recent = RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
         ))
+    }
+
+    fun setReduceMotion(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REDUCE_MOTION, enabled).apply()
+        _ui.update { it.copy(reduceMotion = enabled) }
     }
 
     fun theme(mode: Appearance) {
@@ -312,6 +321,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown, toolbarVisible = true, nextTool = null,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
+                switchingRoute = null, switchFailure = null,
                 view = ViewState(),
             ).endInput()
         }
@@ -380,6 +390,12 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun handleEvent(ev: CoreEvent) {
         when (ev) {
+            is CoreEvent.SwitchFailed -> synchronized(this) {
+                _ui.update {
+                    if (it.switchingRoute == ev.to) it.copy(switchingRoute = null, switchFailure = ev.reason)
+                    else it
+                }
+            }
             is CoreEvent.Connected ->
                 inputBoundary { it.routeReady(ev.route) }
             is CoreEvent.ViewOnly -> inputBoundary { it.hostRestriction(ev.restricted, SystemClock.uptimeMillis()) }
@@ -407,6 +423,21 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private fun inputBoundary(change: (UiState) -> UiState) {
         _ui.update(change)
         pushView()
+    }
+
+    /** Only the driver confirms a new route. The old transport carries input during dialing. */
+    @Synchronized
+    internal fun requestRoute(path: Route) {
+        val ns = session ?: return
+        val s = _ui.value
+        if (!s.verified || path == Route.Unknown || s.route == Route.Unknown || path == s.route ||
+            s.switchingRoute != null || stopRequestedAt != 0L) return
+        val queued = ns.switchRoute(path == Route.Relay)
+        _ui.update {
+            if (session !== ns) it
+            else if (queued) it.copy(switchingRoute = path, switchFailure = null)
+            else it.copy(switchFailure = Reason.Other)
+        }
     }
 
     @Synchronized
@@ -788,8 +819,6 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         return session?.key(keycode, down) ?: false
     }
 
-    val sessionActive: Boolean get() = session != null
-
     companion object {
         private const val KEY_CONFIGURED_SERVER = "configured-server"
         private const val KEY_SERVER = "server" // 和 KEY_CODE 同属上一次通过认证的目标
@@ -801,6 +830,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_CODE = "code"
         private const val KEY_RECENT = "recent-devices"
         private const val KEY_THEME = "appearance"
+        private const val KEY_REDUCE_MOTION = "reduce_motion"
         private const val STOP_GRACE_MS = 3000L
         /** 编码尺寸提示在最后一次变化后等这么久才更新。 */
         const val HINT_DELAY_MS = 300L

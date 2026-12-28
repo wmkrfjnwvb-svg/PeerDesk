@@ -183,9 +183,9 @@ fn cells_are_whole_pixels() {
     let m = Metrics::measure(&ctx);
     assert!((m.cell_w * m.ppp).fract().abs() < 1e-4);
     assert!((m.cell_h * m.ppp).fract().abs() < 1e-4);
-    // JetBrains Mono 13 号：约 7.8 × 17
-    assert!((7.0..=9.0).contains(&m.cell_w), "{m:?}");
-    assert!((15.0..=19.0).contains(&m.cell_h), "{m:?}");
+    // JetBrains Mono 15 号：约 9 × 20
+    assert!((8.0..=10.0).contains(&m.cell_w), "{m:?}");
+    assert!((18.0..=22.0).contains(&m.cell_h), "{m:?}");
     assert!(m.baseline > 0.0 && m.baseline < m.cell_h);
     let px = m.cell_px();
     assert_eq!(f32::from(px.width), (m.cell_w * m.ppp).round());

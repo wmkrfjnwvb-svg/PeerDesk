@@ -6,40 +6,142 @@ use crate::gui::{
 };
 use egui::{Align, Layout, Ui};
 
-/// Choose the largest unobstructed space next to the actual toolbar. This
-/// also handles user positioning, stacked rows and a change of orientation.
+/// Keep the panel attached to the meter, even after dragging the strip.
 fn panel_bounds(screen: Rect, bar: Rect) -> Rect {
-    let room = screen.shrink(10.);
-    let bar = bar.expand(8.);
-    let candidates = [
-        room.with_min_y(bar.bottom().max(room.top())),
-        room.with_max_y(bar.top().min(room.bottom())),
-        room.with_min_x(bar.right().max(room.left())),
-        room.with_max_x(bar.left().min(room.right())),
-    ];
-    let score = |r: Rect| {
-        let width = r.width().clamp(0., 366.);
-        let height = r.height().clamp(0., 480.);
-        // Always preserve the heading and a usable scroll viewport.
-        if width >= 202. && height >= 100. {
-            width * height
-        } else {
-            0.
-        }
-    };
-    let mut best = candidates[0];
-    for r in &candidates[1..] {
-        if score(*r) > score(best) {
-            best = *r;
-        }
-    }
-    if score(best) == 0. {
-        room
+    let room = screen.shrink(8.);
+    let below = room.with_min_y(bar.bottom() + 8.);
+    let above = room.with_max_y(bar.top() - 8.);
+    if below.height() >= above.height() {
+        below
     } else {
-        best
+        above
     }
 }
 
+pub(super) fn option(
+    ui: &mut Ui,
+    p: &Palette,
+    s: &Strings,
+    path: Route,
+    chosen: bool,
+    pending: bool,
+    enabled: bool,
+) -> egui::Response {
+    let zh = s.lang == crate::gui::i18n::Lang::Zh;
+    let (glyph, title, desc) = match path {
+        Route::Direct => (
+            icon::ARROWS_LEFT_RIGHT,
+            "P2P",
+            if zh {
+                "两台设备直接传输，通常延迟更低"
+            } else {
+                "Direct connection, usually faster"
+            },
+        ),
+        Route::Relay => (
+            icon::DESKTOP_TOWER,
+            s.badge_relay,
+            if zh {
+                "经服务器转发，适合 P2P 不稳定时"
+            } else {
+                "Via server when P2P is unstable"
+            },
+        ),
+    };
+    let (r, resp) = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.allocate_exact_size(vec2(ui.available_width(), 56.), egui::Sense::click())
+        })
+        .inner;
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, chosen, title)
+    });
+    let ink = if chosen {
+        p.link()
+    } else if enabled {
+        p.ink
+    } else {
+        p.muted
+    };
+    let bg = if chosen {
+        p.accent.soft
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        p.surface
+    };
+    let outline = if chosen || resp.has_focus() {
+        p.link()
+    } else {
+        p.line
+    };
+    let paint = ui.painter();
+    paint.rect(
+        r,
+        9.,
+        bg,
+        egui::Stroke::new(1.0_f32, outline),
+        egui::StrokeKind::Inside,
+    );
+    paint.text(
+        r.left_center() + vec2(20., 0.),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(19.),
+        ink,
+    );
+    let head = paint.text(
+        r.min + vec2(39., 7.),
+        Align2::LEFT_TOP,
+        title,
+        font_id(font::BODY, Weight::Semibold),
+        ink,
+    );
+    if path == Route::Direct {
+        paint.text(
+            head.right_center() + vec2(8., 0.),
+            Align2::LEFT_CENTER,
+            if zh { "默认" } else { "Default" },
+            FontId::proportional(12.),
+            p.muted,
+        );
+    }
+    let font = FontId::proportional(12.);
+    let line =
+        crate::gui::theme::middle_ellipsis(ui, desc, (r.width() - 74.).max(40.), font.clone());
+    paint.text(
+        r.min + vec2(39., 29.),
+        Align2::LEFT_TOP,
+        line,
+        font,
+        p.muted,
+    );
+    let end = r.right_center() - vec2(19., 0.);
+    if pending {
+        egui::Spinner::new()
+            .color(p.link())
+            .paint_at(ui, Rect::from_center_size(end, vec2(16., 16.)));
+    } else if chosen {
+        paint.circle_filled(end, 8., p.accent.solid);
+        paint.text(
+            end,
+            Align2::CENTER_CENTER,
+            icon::CHECK,
+            FontId::proportional(12.),
+            p.on_accent,
+        );
+    } else {
+        paint.circle_stroke(end, 7., egui::Stroke::new(1.3_f32, p.line_strong));
+    }
+    if enabled {
+        resp.on_hover_text(relay::switch_label(path, s))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ctx: &egui::Context,
     id: ViewportId,
@@ -48,16 +150,33 @@ pub(super) fn show(
     path: &str,
     rows: Option<&DetailRows>,
     bar: Rect,
+    routes: impl FnOnce(&mut Ui),
 ) -> bool {
     let screen = ctx.screen_rect();
     let bounds = panel_bounds(screen, bar);
-    let width = (bounds.width() - 30.).clamp(160., 336.);
-    let height = (bounds.height() - 66.).max(36.);
-    let short = height < 120.;
+    let width = (bounds.width() - 30.).clamp(160., 318.);
+    let height = (bounds.height() - 70.).clamp(36., 394.);
+    let expanded_id = egui::Id::new(("connection-parameters", id));
     let mut open = true;
-    egui::Area::new(egui::Id::new(("connection-details", id)))
+    let x = (bar.left() + 28.).clamp(
+        bounds.left(),
+        (bounds.right() - width - 30.).max(bounds.left()),
+    );
+    let above = bounds.bottom() < bar.top();
+    let anchor = if above {
+        pos2(x, bounds.bottom())
+    } else {
+        pos2(x, bounds.top())
+    };
+    let panel = egui::Area::new(egui::Id::new(("connection-details", id)))
         .order(egui::Order::Middle)
-        .anchor(Align2::RIGHT_TOP, bounds.right_top() - screen.right_top())
+        .pivot(if above {
+            Align2::LEFT_BOTTOM
+        } else {
+            Align2::LEFT_TOP
+        })
+        .current_pos(anchor)
+        .movable(false)
         .default_size(vec2(width + 30., height + 64.))
         .show(ctx, |ui| {
             menus::frame(ctx, p)
@@ -84,33 +203,14 @@ pub(super) fn show(
                         });
                     });
                     ui.spacing_mut().scroll = crate::gui::theme::menu_scroll();
+                    ui.spacing_mut().scroll.foreground_color = false;
                     egui::ScrollArea::vertical()
                         .max_height(height)
                         .min_scrolled_height(36.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = space::S4;
-                            if !short || rows.is_none() {
-                                ui.horizontal(|ui| {
-                                    if let Some(data) = rows.filter(|_| width < 292.) {
-                                        let signal = status_color(data.level);
-                                        let _ =
-                                            pill(ui, p, data.status, signal).on_hover_text(s.d_net);
-                                    }
-                                    ui.label(
-                                        RichText::new(icon::WIFI_HIGH)
-                                            .size(font::ICON)
-                                            .color(p.muted),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            text(path, font::SMALL, Weight::Medium).color(p.muted),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!("{} · {path}", s.d_path));
-                                });
-                            }
+                            ui.spacing_mut().item_spacing.y = space::S6;
+                            routes(ui);
                             let Some(data) = rows else {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Spinner::new().size(font::BODY));
@@ -127,28 +227,60 @@ pub(super) fn show(
                                         .color(p.signal(status_color(data.level)).text),
                                 );
                             }
-                            if !short {
-                                ui.add_space(space::S4);
-                            }
                             metrics(ui, p, &data.metrics);
-                            if short {
+                            let mut expanded =
+                                ctx.data(|d| d.get_temp::<bool>(expanded_id).unwrap_or(false));
+                            ui.horizontal(|ui| {
                                 if width < 292. {
                                     let signal = status_color(data.level);
                                     let _ = pill(ui, p, data.status, signal).on_hover_text(s.d_net);
                                 }
-                                ui.add(
-                                    egui::Label::new(
-                                        text(
-                                            format!("{}  {path}", s.d_path),
-                                            font::SMALL,
-                                            Weight::Medium,
-                                        )
-                                        .color(p.muted),
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if quiet_icon(ui, p, icon::COPY, s.copy_details).clicked() {
+                                        let mut report = vec![path.to_owned()];
+                                        for (label, value) in data
+                                            .metrics
+                                            .iter()
+                                            .chain(&data.local)
+                                            .chain(data.remote.iter().flatten())
+                                        {
+                                            report.push(format!("{label}  {value}"));
+                                        }
+                                        ui.ctx().copy_text(report.join("\n"));
+                                    }
+                                    let chevron = if expanded {
+                                        icon::CARET_UP
+                                    } else {
+                                        icon::CARET_DOWN
+                                    };
+                                    if crate::gui::theme::link_button(
+                                        ui,
+                                        p,
+                                        &format!("{}  {chevron}", s.d_parameters),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(path);
+                                    .clicked()
+                                    {
+                                        expanded = !expanded;
+                                        ctx.data_mut(|d| d.insert_temp(expanded_id, expanded));
+                                    }
+                                });
+                            });
+                            if !expanded {
+                                return;
                             }
+                            ui.separator();
+                            ui.add(
+                                egui::Label::new(
+                                    text(
+                                        format!("{}  {path}", s.d_path),
+                                        font::SMALL,
+                                        Weight::Medium,
+                                    )
+                                    .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(path);
                             section(ui, p, icon::MONITOR, s.d_local, &data.local);
                             ui.add_space(space::S4);
                             ui.separator();
@@ -171,7 +303,16 @@ pub(super) fn show(
                         });
                 });
         });
-    open
+    let outside = ctx.input(|i| {
+        i.pointer.primary_clicked()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|pos| !bar.contains(pos) && !panel.response.rect.contains(pos))
+    });
+    if !open || outside {
+        ctx.data_mut(|d| d.remove::<bool>(expanded_id));
+    }
+    open && !outside
 }
 
 fn status_color(level: NetLevel) -> Signal {

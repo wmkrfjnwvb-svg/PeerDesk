@@ -514,6 +514,14 @@ fn events_become_one_line_of_json() {
             r#"{"type":"connected","route":"Direct","detail":"局域网 \"快\"\u000a"}"#,
         ),
         (
+            Event::SwitchFailed {
+                to: peerdesk_net::rendezvous::Path::Relay,
+                why: "等待超时\n".into(),
+                reason: Reason::NoRoute,
+            },
+            r#"{"type":"switch_failed","to":"Relay","why":"等待超时\u000a","reason":"no_route"}"#,
+        ),
+        (
             Event::Peer {
                 os: "MacOs".into(),
                 name: "a\\b".into(),
@@ -600,7 +608,11 @@ fn view_events_become_ui_events() {
             why: "打不通".into(),
             reason: Reason::NoRoute,
         }),
-        None
+        Some(Event::SwitchFailed {
+            to: peerdesk_net::rendezvous::Path::Direct,
+            why: "打不通".into(),
+            reason: Reason::NoRoute,
+        })
     );
     assert_eq!(
         Event::from_view(ViewEvent::Reconnecting {

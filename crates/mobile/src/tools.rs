@@ -24,6 +24,10 @@ use crate::{json_string, ScreenSink};
 enum Command {
     Places,
     List(String),
+    CreateDir {
+        dir: String,
+        name: String,
+    },
     Upload {
         local: PathBuf,
         remote: String,
@@ -63,6 +67,12 @@ impl Command {
         match op {
             "places" => Some(Self::Places),
             "list" if path(a) => Some(Self::List(a.to_owned())),
+            "mkdir" if path(a) && !b.trim().is_empty() && check_name(b).is_ok() => {
+                Some(Self::CreateDir {
+                    dir: a.to_owned(),
+                    name: b.to_owned(),
+                })
+            }
             "upload"
                 if local(a)
                     && path(b)

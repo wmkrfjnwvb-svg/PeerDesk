@@ -113,7 +113,7 @@ struct ConnectScreen: View {
                 TextField("Device code", text: Binding(get: { session.form.code }, set: { session.edit(code: $0) }),
                           prompt: Text("9 digits"))
                     .keyboardType(.numberPad).textContentType(.none)
-                    .font(.body.monospacedDigit()).tracking(0.6)
+                    .font(.title3.monospacedDigit().weight(.medium)).tracking(1.1)
                     .focused($field, equals: .code).onSubmit { requestPassword() }
                     .accessibilityIdentifier("home.code")
                 if !session.form.code.isEmpty {
@@ -144,7 +144,7 @@ struct ConnectScreen: View {
                     .font(.footnote).foregroundStyle(Color.peerWarning)
             }
             Button(action: requestPassword) {
-                Label(session.action.primaryTitle, systemImage: session.action.icon)
+                Label(session.action.primaryTitle, systemImage: "arrow.right")
                     .font(.body.weight(.semibold))
                     .frame(maxWidth: .infinity)
             }

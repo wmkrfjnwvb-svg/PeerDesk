@@ -1,6 +1,6 @@
 import Foundation
 
-/// Private drafts are submitted only by Return or the explicit Send button.
+/// Private drafts are submitted only by Return or its on-screen equivalent.
 /// Editing shortcuts must never carry a draft into a different remote prompt.
 struct TerminalInput {
     let payload: String
@@ -103,7 +103,7 @@ struct RemoteEntry: Decodable, Identifiable {
 }
 
 enum ToolEvent: Decodable {
-    case ready, places([RemotePlace]), listing(String, [RemoteEntry], Bool)
+    case ready, places([RemotePlace]), listing(String, [RemoteEntry], Bool), created(String)
     case progress(UInt64, UInt64), uploaded(String), downloaded(String, String)
     case screen(TerminalFrame), error(String), ended(String), unknown
 
@@ -115,6 +115,7 @@ enum ToolEvent: Decodable {
         let c = try decoder.container(keyedBy: Key.self)
         switch try c.decode(String.self, forKey: .type) {
         case "ready": self = .ready
+        case "created": self = .created(try c.decode(String.self, forKey: .name))
         case "places": self = .places(try c.decode([RemotePlace].self, forKey: .items))
         case "list":
             self = .listing(try c.decode(String.self, forKey: .path),
@@ -140,6 +141,11 @@ enum ToolFiles {
         if directory.hasSuffix("/") || directory.hasSuffix("\\") { return directory + name }
         let windows = directory.hasPrefix("\\\\") || directory.dropFirst().first == ":"
         return directory + (windows ? "\\" : "/") + name
+    }
+
+    static func validFolderName(_ name: String, in entries: [RemoteEntry]) -> Bool {
+        valid(name) && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !entries.contains { $0.name == name } && !name.contains(where: \.isNewline)
     }
 
     static func valid(_ name: String) -> Bool {

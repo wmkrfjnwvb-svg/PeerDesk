@@ -142,13 +142,21 @@ private fun CompactToolMenu(
 }
 
 @Composable
-internal fun RotateTool(expanded: Boolean = false) {
+internal fun RotateTool(expanded: Boolean = false, assistant: Boolean = false) {
     val activity = LocalActivity.current
     val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
-    ToolUtility(R.drawable.ic_rotate_device, R.string.workspace_rotate, expanded, {
+    val enabled = activity != null && !activity.isInMultiWindowMode
+    fun rotate() {
         activity?.requestedOrientation = if (portrait) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-    }, enabled = activity != null && !activity.isInMultiWindowMode)
+    }
+    if (assistant) {
+        AssistantAction(R.drawable.ic_rotate_device, R.string.workspace_rotate,
+            if (portrait) R.string.cloud_landscape else R.string.cloud_portrait, enabled = enabled,
+            action = ::rotate)
+    } else {
+        ToolUtility(R.drawable.ic_rotate_device, R.string.workspace_rotate, expanded, ::rotate, enabled = enabled)
+    }
 }
 
 @Composable

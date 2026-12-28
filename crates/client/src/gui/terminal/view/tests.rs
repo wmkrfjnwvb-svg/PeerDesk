@@ -659,3 +659,21 @@ fn acks_follow_what_was_parsed_not_what_was_received() {
     assert_eq!(r.view.emu().cols(), 60);
     assert_eq!(r.view.acked(), Some(950_000));
 }
+
+#[test]
+fn output_search_handles_literal_text_in_scrollback_without_remote_input() {
+    let mut rig = Rig::live();
+    rig.output("早期 [log].1\r\n".as_bytes());
+    rig.output("test\r\n".repeat(30).as_bytes());
+    rig.output("本次 [log].1\r\n".as_bytes());
+    assert!(rig.view.find_output("[log].1", true, false));
+    assert_eq!(rig.view.selection_text().as_deref(), Some("[log].1"));
+    assert_eq!(rig.view.scroll_position().0, 0);
+    assert!(rig.view.find_output("[log].1", true, true));
+    assert!(rig.view.scroll_position().0 > 0);
+    assert!(rig.view.find_output("早期", false, false));
+    assert_eq!(rig.view.selection_text().as_deref(), Some("早期"));
+    assert!(!rig.view.find_output("nothing", true, false));
+    assert!(rig.view.selection_text().is_none());
+    assert!(rig.rec.input().is_empty());
+}

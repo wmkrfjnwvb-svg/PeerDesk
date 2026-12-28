@@ -41,32 +41,6 @@ extension String {
     }
 }
 
-enum AssistantPlacement {
-    static func margins(canvas: CGSize, video: CGSize) -> CGSize {
-        let aspect = video.width > 0 && video.height > 0 ? video.width / video.height : 16.0 / 9.0
-        return CGSize(width: max(0, canvas.width - canvas.height * aspect) / 2,
-                      height: max(0, canvas.height - canvas.width / aspect) / 2)
-    }
-
-    // Aim for the lower or leading letterbox. Give up outer padding before
-    // taking space from the picture. The video and its input mapping stay fixed.
-    static func center(canvas: CGSize, video: CGSize, toolbar: CGSize, vertical: Bool,
-                       collapsed: Bool, anchor: CGPoint?) -> CGPoint {
-        let gap = margins(canvas: canvas, video: video)
-        let defaultX = toolbar.width / 2 + min(7, max(0, gap.width - toolbar.width) / 2)
-        let bottomSpace = max(0, gap.height - toolbar.height)
-        let defaultY = canvas.height - toolbar.height / 2 - bottomSpace + min(8, bottomSpace / 2)
-        let initial = vertical ? CGPoint(x: defaultX, y: canvas.height / 2)
-                               : CGPoint(x: canvas.width / 2, y: defaultY)
-        let point = anchor.map { CGPoint(x: $0.x * canvas.width, y: $0.y * canvas.height) } ?? initial
-        let halfWidth = min(canvas.width, max(44, toolbar.width)) / 2
-        let halfHeight = min(canvas.height, max(44, toolbar.height)) / 2
-        let edge = point.x <= canvas.width / 2 ? halfWidth : canvas.width - halfWidth
-        return CGPoint(x: collapsed ? edge : min(canvas.width - halfWidth, max(halfWidth, point.x)),
-                       y: min(canvas.height - halfHeight, max(halfHeight, point.y)))
-    }
-}
-
 struct DesktopGeometry {
     enum ZoomRange { case minimum, adjustable, maximum }
     enum ZoomChange { case smaller, larger, fit }

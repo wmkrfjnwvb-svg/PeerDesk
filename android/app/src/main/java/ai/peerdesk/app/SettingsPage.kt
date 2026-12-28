@@ -2,14 +2,10 @@ package ai.peerdesk.app
 
 import android.content.Intent
 import androidx.core.net.toUri
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
@@ -18,6 +14,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -59,7 +56,7 @@ internal fun SectionTabs(items: List<Int>, selected: Int, select: (Int) -> Unit)
                         textAlign = TextAlign.Center, style = MaterialTheme.typography.titleSmall,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant)
-                    Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth(.65f).height(3.dp)
+                    Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth(.8f).height(2.dp)
                         .background(feedbackColor(if (active) colors.primary else androidx.compose.ui.graphics.Color.Transparent),
                             RoundedCornerShape(2.dp)))
                 }
@@ -77,8 +74,8 @@ internal fun SettingsPage(
     val scroll = key(tab) { rememberScrollState() }
     Column(Modifier.safeDrawingPadding().imePadding().widthIn(max = 1060.dp).fillMaxSize()
         .verticalScroll(scroll).padding(horizontal = 16.dp)) {
-        Text(stringResource(R.string.tab_settings), Modifier.padding(top = 16.dp, bottom = 10.dp),
-            style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Text(stringResource(R.string.tab_settings), Modifier.padding(top = 12.dp, bottom = 6.dp),
+            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         SectionTabs(SettingsTab.entries.map { it.label }, tab.ordinal) { select(SettingsTab.entries[it]) }
         key(tab) {
             Column(Modifier.fillMaxWidth().padding(vertical = 16.dp),
@@ -88,6 +85,16 @@ internal fun SettingsPage(
                         AccountCard(account)
                         PreferenceCard(R.string.mobile_appearance) {
                             AppearanceSelector(ui.appearance, vm::theme)
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .toggleable(ui.reduceMotion, role = Role.Switch, onValueChange = vm::setReduceMotion),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text(stringResource(R.string.cloud_reduce_motion), style = MaterialTheme.typography.titleSmall)
+                                Hint(stringResource(R.string.cloud_motion_note))
+                            }
+                            Switch(ui.reduceMotion, onCheckedChange = null)
                         }
                         PreferenceLink(R.drawable.ic_privacy_lock, R.string.mobile_credentials,
                             pluralStringResource(R.plurals.mobile_credential_count, vm.savedCount(), vm.savedCount())) {
@@ -129,44 +136,20 @@ internal fun SettingsPage(
 private fun AppearanceSelector(current: Appearance, change: (Appearance) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val large = LocalDensity.current.fontScale > 1.3f
-    val labels = listOf(R.string.mobile_auto, R.string.mobile_light, R.string.mobile_dark)
-    FlowRow(Modifier.fillMaxWidth().selectableGroup(), maxItemsInEachRow = if (large) 1 else 3,
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Appearance.entries.forEachIndexed { index, mode ->
+    val choices = listOf(Appearance.Light to R.string.mobile_light,
+        Appearance.Dark to R.string.mobile_dark, Appearance.System to R.string.mobile_auto)
+    FlowRow(Modifier.fillMaxWidth().selectableGroup().background(colors.surfaceContainerLow, RoundedCornerShape(10.dp))
+        .padding(3.dp), maxItemsInEachRow = if (large) 1 else 3, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        for ((mode, label) in choices) {
             val active = mode == current
-            val shape = RoundedCornerShape(8.dp)
-            Column(Modifier.weight(1f).clip(shape)
-                .background(feedbackColor(if (active) colors.primaryContainer else colors.surface))
-                .border(if (active) 2.dp else 1.dp, if (active) colors.primary else colors.outlineVariant, shape)
+            Box(Modifier.weight(1f).clip(ControlShape)
+                .background(feedbackColor(if (active) colors.surface else androidx.compose.ui.graphics.Color.Transparent))
+                .border(1.dp, if (active) colors.outlineVariant else androidx.compose.ui.graphics.Color.Transparent, ControlShape)
                 .selectable(active, role = Role.RadioButton) { change(mode) }
-                .heightIn(min = 48.dp).padding(8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                if (!large) {
-                    AppearancePreview(mode)
-                    Spacer(Modifier.height(8.dp))
-                }
-                Text(stringResource(labels[index]), style = MaterialTheme.typography.labelLarge,
-                    color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                .heightIn(min = 48.dp).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                Text(stringResource(label), style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center,
+                    color = if (active) colors.onSurface else colors.onSurfaceVariant,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
-            }
-        }
-    }
-}
-
-/** 预览沿用真实主题色。跟随系统同时展示明暗两种模式。 */
-@Composable
-private fun AppearancePreview(mode: Appearance) {
-    Canvas(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(4.dp))) {
-        val w = size.width
-        val h = size.height
-        val split = when (mode) { Appearance.System -> w / 2; Appearance.Light -> w; Appearance.Dark -> 0f }
-        for ((i, palette) in listOf(PeerDeskLightColors, PeerDeskDarkColors).withIndex()) {
-            clipRect(if (i == 0) 0f else split, 0f, if (i == 0) split else w, h) {
-                drawRect(palette.background)
-                drawRect(palette.surface, size = Size(w, h * .25f))
-                drawRect(palette.primary, Offset(w * .1f, h * .24f), Size(w * .35f, h * .06f))
-                drawRect(palette.onSurfaceVariant, Offset(w * .1f, h * .48f), Size(w * .8f, h * .06f))
-                drawRect(palette.outline, Offset(w * .1f, h * .68f), Size(w * .54f, h * .06f))
             }
         }
     }
@@ -180,7 +163,7 @@ private fun PreferenceLink(icon: Int, title: Int, note: String, onClick: () -> U
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Icon(painterResource(icon), null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
         Column(Modifier.weight(1f)) {
-            Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(stringResource(title), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Hint(note)
         }
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant)
@@ -200,14 +183,14 @@ private fun PreferenceCard(title: Int, body: @Composable ColumnScope.() -> Unit)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Icon(painterResource(icon), null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
-            Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(stringResource(title), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         }
         body()
     }
 }
 
 @Composable
-private fun Hint(text: String) = Text(text, style = MaterialTheme.typography.bodyMedium,
+private fun Hint(text: String) = Text(text, style = MaterialTheme.typography.bodySmall,
     color = MaterialTheme.colorScheme.onSurfaceVariant)
 
 @Composable

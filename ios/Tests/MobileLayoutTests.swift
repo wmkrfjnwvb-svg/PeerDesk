@@ -64,24 +64,21 @@ final class MobileLayoutTests: XCTestCase {
         }
     }
 
-    func testAssistantNeverScrollsPrimaryActionsOffscreen() {
+    func testAssistantKeepsSignalGripAndCollapseOutsideTheScrollableStrip() {
         for canvas in viewports {
             for requested in [nil, true, false] as [Bool?] {
                 let strip = AssistantLayout(canvas: canvas, preferredVertical: requested, collapsed: false)
                 let controls = strip.controls
                 XCTAssertEqual(controls.count, Set(controls).count)
-                for action: AssistantLayout.Control in [.files, .terminal, .more, .collapse, .keyboard] {
+                for action: AssistantLayout.Control in [.files, .terminal, .access, .rotate, .keyboard, .session] {
                     XCTAssertTrue(controls.contains(action), "\(action) on \(canvas)")
                 }
-                XCTAssertEqual(strip.size.width, strip.vertical ? 50 : CGFloat(controls.count) * 44 + 6)
-                XCTAssertEqual(strip.size.height, strip.vertical ? CGFloat(controls.count) * 44 + 6 : 50)
+                let extent = strip.vertical ? strip.size.height : strip.size.width
+                XCTAssertGreaterThanOrEqual(extent - 3 * 44 - 10, 3 * 44)
                 XCTAssertLessThanOrEqual(strip.size.width, canvas.width)
                 XCTAssertLessThanOrEqual(strip.size.height, canvas.height)
-                if canvas.height >= 314 {
-                    XCTAssertTrue(controls.contains(.rotate))
-                    XCTAssertEqual(strip.vertical, requested ?? (canvas.width > canvas.height))
-                }
-                if canvas.height < 270 { XCTAssertFalse(strip.vertical) }
+                XCTAssertEqual(strip.vertical, requested == true && strip.canRotateBar)
+                if canvas.width == 320 { XCTAssertTrue(strip.canScroll) }
             }
         }
     }
@@ -153,21 +150,41 @@ final class MobileLayoutTests: XCTestCase {
         XCTAssertEqual(view.rect, CGRect(x: 0, y: 156, width: 384, height: 288))
     }
 
-    func testDefaultAssistantOccupiesTheAvailableLetterbox() {
-        let picture = CGSize(width: 1920, height: 1080)
-        for area in [CGSize(width: 830, height: 405), CGSize(width: 390, height: 325),
-                     CGSize(width: 1180, height: 776), CGSize(width: 390, height: 760),
-                     CGSize(width: 1300, height: 512)] {
-            var geometry = DesktopGeometry()
-            geometry.resize(canvas: area, video: picture)
-            let strip = AssistantLayout(canvas: area, video: picture, preferredVertical: nil, collapsed: false)
-            let frame = strip.frame(anchor: nil)
-            XCTAssertTrue(geometry.rect.intersection(frame).isEmpty, "Desktop \(geometry.rect), toolbar \(frame)")
-            if strip.vertical {
-                XCTAssertLessThanOrEqual(frame.maxX, geometry.rect.minX)
-            } else {
-                XCTAssertGreaterThanOrEqual(frame.minY, geometry.rect.maxY)
+    func testDetailsStayInTheCanvasNearToolbarAndFollowItsDrag() {
+        for area in viewports {
+            let layout = AssistantLayout(canvas: area, collapsed: false)
+            let before = layout.frame(anchor: nil)
+            XCTAssertEqual(before.minY, 8)
+            XCTAssertEqual(before.midX, area.width / 2)
+            for x: CGFloat in [0, 0.25, 0.5, 0.75, 1] {
+                for y: CGFloat in [0, 0.5, 1] {
+                    let anchor = CGPoint(x: x, y: y)
+                    let panel = layout.detailFrame(anchor: anchor)
+                    let toolbar = layout.frame(anchor: anchor)
+                    XCTAssertTrue(CGRect(origin: .zero, size: area).contains(panel))
+                    XCTAssertTrue((panel.minX + 12 ... panel.maxX - 12).contains(layout.meterX(in: toolbar)))
+                    XCTAssertLessThanOrEqual(panel.height, 198)
+                    if area.height >= 300 && y == 0 {
+                        XCTAssertEqual(panel.minY, toolbar.maxY + 8)
+                    }
+                    if area.height >= 300 && y == 1 {
+                        XCTAssertEqual(panel.maxY, toolbar.minY - 8)
+                    }
+                }
             }
+        }
+    }
+
+    func testNarrowAssistantShowsAnExtraHalfControlAndKeepsSignalFixed() {
+        for width: CGFloat in [320, 360, 375, 390, 430] {
+            let area = CGSize(width: width, height: 700)
+            let toolbar = AssistantLayout(canvas: area, collapsed: false)
+            let strip = toolbar.size.width - 142
+            XCTAssertEqual(strip / toolbar.cell, strip >= 202 ? 4.5 : 3.5, accuracy: 0.001)
+            XCTAssertGreaterThanOrEqual(toolbar.cell, 44)
+            let frame = toolbar.frame(anchor: nil)
+            XCTAssertEqual(toolbar.meterX(in: frame), frame.minX + 71)
+            XCTAssertEqual(toolbar.detailFrame(anchor: nil).height, 198)
         }
     }
 
@@ -175,20 +192,23 @@ final class MobileLayoutTests: XCTestCase {
         let size = CGSize(width: 760, height: 240)
         let strip = AssistantLayout(canvas: size, preferredVertical: true, collapsed: false)
         XCTAssertFalse(strip.vertical)
-        XCTAssertFalse(strip.controls.contains(.rotate))
+        XCTAssertFalse(strip.canRotateBar)
+        XCTAssertTrue(strip.controls.contains(.rotate))
     }
 
     func testAssistantAndHandleStayInsideCanvasAfterDragOrRotation() {
-        let picture = CGSize(width: 1920, height: 1080)
         for area in viewports {
             for collapsed in [true, false] {
-                let strip = AssistantLayout(canvas: area, video: picture, preferredVertical: nil, collapsed: collapsed)
+                let strip = AssistantLayout(canvas: area, collapsed: collapsed)
                 for anchor in [nil, .zero, CGPoint(x: -1, y: 2), CGPoint(x: 1, y: 1)] as [CGPoint?] {
                     let frame = strip.frame(anchor: anchor)
                     XCTAssertTrue(CGRect(origin: .zero, size: area).contains(frame), "\(area) \(frame)")
                     XCTAssertGreaterThanOrEqual(frame.width, 44)
                     XCTAssertGreaterThanOrEqual(frame.height, 44)
-                    if collapsed { XCTAssertTrue(frame.minX == 0 || frame.maxX == area.width) }
+                    if collapsed {
+                        XCTAssertTrue(frame.minX == 0 || frame.maxX == area.width
+                                      || frame.minY == 0 || frame.maxY == area.height)
+                    }
                 }
             }
         }
@@ -202,7 +222,7 @@ final class MobileLayoutTests: XCTestCase {
                 let anchor = strip.oppositeAnchor(from: before)
                 let after = strip.frame(anchor: anchor)
                 XCTAssertTrue(CGRect(origin: .zero, size: area).contains(after))
-                if strip.vertical || collapsed {
+                if strip.vertical {
                     XCTAssertEqual(after.midY, before.midY, accuracy: 0.001)
                     XCTAssertNotEqual(after.midX < area.width / 2, before.midX < area.width / 2)
                 } else {
@@ -222,18 +242,14 @@ final class MobileLayoutTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(content.height, min(180, canvas.height))
                 if canvas.height < 230 {
                     XCTAssertTrue(layout.leading)
-                    XCTAssertFalse(TerminalLayout(size: content, lineHeight: 19).separateKeys)
+                    XCTAssertLessThanOrEqual(TerminalLayout(size: content).stripHeight, 54)
                 }
                 if layout.splitFiles {
                     XCTAssertFalse(large)
                     XCTAssertGreaterThanOrEqual(content.width, 620)
                 }
-                for lineHeight in [CGFloat(17), 24, 48] {
-                    let display = TerminalLayout(size: content, lineHeight: lineHeight)
-                    if display.separateKeys {
-                        XCTAssertGreaterThanOrEqual(content.height - 52 - 52, 4 * lineHeight)
-                    }
-                }
+                let display = TerminalLayout(size: content)
+                XCTAssertGreaterThanOrEqual(content.height - display.stripHeight - 2 * display.inset, 36)
             }
         }
     }
@@ -276,21 +292,22 @@ final class MobileLayoutTests: XCTestCase {
         }
     }
 
-    func testTerminalCombinesRowsOnlyWithSpaceForTheCommand() {
-        for width in stride(from: CGFloat(320), through: 1280, by: 12) {
-            for height: CGFloat in [88, 180, 318, 410, 740] {
-                let size = CGSize(width: width, height: height)
-                let layout = TerminalLayout(size: size, lineHeight: 17)
-                if let shortcuts = layout.inlineKeys {
-                    XCTAssertFalse(layout.separateKeys)
-                    XCTAssertGreaterThanOrEqual(shortcuts, 190)
-                    XCTAssertGreaterThanOrEqual(width - shortcuts, height < 180 ? 388 : 344)
-                }
-                if width >= 600 && height < 420 { XCTAssertNotNil(layout.inlineKeys) }
-                if width < 500 { XCTAssertNil(layout.inlineKeys) }
-                let large = TerminalLayout(size: size, lineHeight: 43, largeType: true)
-                XCTAssertNil(large.inlineKeys)
-            }
+    func testTerminalStartsAtHostCursorAndWrapsAtTheRightEdge() {
+        let screen = TerminalFrame(text: "$ ", cols: 80, rows: 10, cursorRow: 2, cursorCol: 12, cursorVisible: true)
+        let cell = CGSize(width: 8, height: 18)
+        let wide = CGSize(width: 240, height: 120)
+        XCTAssertEqual(TerminalLayout.insertion(screen: screen, available: wide, cell: cell),
+                       CGPoint(x: 96, y: 36))
+        let narrow = CGSize(width: 96, height: 120)
+        XCTAssertEqual(TerminalLayout.insertion(screen: screen, available: narrow, cell: cell),
+                       CGPoint(x: 0, y: 54))
+        let hidden = TerminalFrame(text: "", cols: 80, rows: 10, cursorRow: 1, cursorCol: 3, cursorVisible: false)
+        XCTAssertEqual(TerminalLayout.insertion(screen: hidden, available: wide, cell: cell),
+                       CGPoint(x: 24, y: 18))
+        for size in viewports {
+            let layout = TerminalLayout(size: size, notice: true)
+            let room = size.height - layout.stripHeight - (layout.inlineNotice ? 0 : 44)
+            XCTAssertGreaterThanOrEqual(room, 44)
         }
     }
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RemoteScreen: View {
     @ObservedObject var session: Session
@@ -20,16 +21,19 @@ struct RemoteScreen: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var confirm = false
     @State private var failedSwitch = false
+    @State private var rotateFailed = false
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @AppStorage("reduceMotion") private var reduceMotion = false
 
     private var canForwardInput: Bool {
-        scene == .active && session.connected && !information && destination == nil && !confirm && !failedSwitch
+        scene == .active && session.connected && !information && destination == nil && !confirm && !failedSwitch && !rotateFailed
     }
 
     var body: some View {
         VStack(spacing: 0) {
             GeometryReader { proxy in
-                let strip = AssistantLayout(canvas: proxy.size, video: pictureSize,
-                                            preferredVertical: verticalOverride, collapsed: collapsed)
+                let strip = AssistantLayout(canvas: proxy.size, preferredVertical: verticalOverride,
+                                            collapsed: collapsed, largeType: typeSize >= .xxLarge)
                 let frame = strip.frame(anchor: anchor)
                 let visible = session.connected && !session.controls.typing
                 DesktopCanvas(session: session, video: video, overlay: visible ? frame : .zero,
@@ -39,7 +43,28 @@ struct RemoteScreen: View {
                 }
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .overlay {
-                        if visible { assistant(strip, frame: frame) }
+                        if visible {
+                            assistant(strip, frame: frame)
+                                .accessibilityHidden(information)
+                            if information {
+                                let panel = strip.detailFrame(anchor: anchor)
+                                Color.black.opacity(0.06).contentShape(Rectangle())
+                                    .onTapGesture { information = false }.accessibilityHidden(true)
+                                ConnectionDetails(session: session, close: { information = false },
+                                                  collapse: { information = false; collapsed = true })
+                                    .frame(width: panel.width, height: panel.height)
+                                    .overlay(alignment: .topLeading) {
+                                        if !panel.intersects(frame) && !strip.vertical {
+                                            Rectangle().fill(Color.peerSurface).frame(width: 10, height: 10)
+                                                .rotationEffect(.degrees(45))
+                                                .offset(x: strip.meterX(in: frame) - panel.minX - 5,
+                                                        y: panel.minY > frame.maxY ? -5 : panel.height - 5)
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
+                                    .position(x: panel.midX, y: panel.midY)
+                            }
+                        }
                     }
                     .coordinateSpace(name: "remoteCanvas")
             }
@@ -77,15 +102,17 @@ struct RemoteScreen: View {
             if session.connected && session.controls.access == .restricted { information = true }
         }
         .onChange(of: moving) { _, active in if !active { dragOrigin = nil } }
-        .sheet(isPresented: $information) { connectionDetails }
+        .alert("Couldn’t rotate the display", isPresented: $rotateFailed) {
+            Button("OK") {}
+        }
         .alert("Switch tools and end this session?", isPresented: Binding(
             get: { destination != nil }, set: { if !$0 { destination = nil } }
         ), presenting: destination) { action in
             Button(action.title) { session.switchTool(to: action) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in Text(verbatim: session.name) }
-        .background(Color.black.ignoresSafeArea())
-        .foregroundStyle(Color.primary)
+        .background(Color(red: 0.067, green: 0.075, blue: 0.094).ignoresSafeArea())
+        .foregroundStyle(Color.peerInk)
         .statusBarHidden()
         .alert("Couldn’t change session settings", isPresented: $failedSwitch) {
             Button("OK") {}
@@ -132,46 +159,102 @@ struct RemoteScreen: View {
         information = false
     }
 
-    // Draw the strip and exclude it from UIKit gesture forwarding with the
-    // same rect, even on the very first layout pass after a rotation.
+    // Use the same safe-area frame to render and to exclude touches from
+    // the remote canvas. Only the grip moves the expanded toolbar.
     private func assistant(_ strip: AssistantLayout, frame: CGRect) -> some View {
-        let left = frame.midX < strip.canvas.width / 2
         let axis = strip.vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         return Group {
             if collapsed {
-                Button { if !moving && dragOrigin == nil { reveal() } } label: {
-                    Image(systemName: session.controls.access != .control ? "eye.fill" :
-                            (left ? "chevron.right" : "chevron.left"))
-                        .toolGlyph(.semibold)
-                        .frame(width: tucked ? 26 : 40, height: min(frame.height, tucked ? 54 : 64))
-                        .background(Color.peerSurface.opacity(tucked ? 0.86 : 1),
-                                    in: RoundedRectangle(cornerRadius: 8))
-                        .frame(width: frame.width, height: frame.height, alignment: left ? .leading : .trailing)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Show toolbar")
-                .accessibilityIdentifier("assistant.show")
-                .accessibilityAction(named: Text("Move to opposite edge")) {
-                    anchor = strip.oppositeAnchor(from: frame)
-                    tucked = false
-                }
-                .simultaneousGesture(drag(in: strip.canvas, from: frame))
+                handle(strip, frame: frame)
             } else {
                 axis {
-                    ForEach(strip.controls, id: \.self) { item in
-                        assistantControl(item, strip: strip, frame: frame)
+                    VStack(spacing: 2) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            HStack(spacing: 2) {
+                                Circle().frame(width: 3, height: 3)
+                                Circle().frame(width: 3, height: 3)
+                            }
+                        }
                     }
+                    .foregroundStyle(Color.peerMuted)
+                    .toolTarget()
+                    .gesture(drag(in: strip.canvas, from: frame))
+                    .onTapGesture(count: 2) { resetPosition() }
+                    .accessibilityHidden(true)
+                    Button { information = true } label: {
+                        LinkMeter(bars: session.sample?.bars ?? 0).toolTarget()
+                            .background(information ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .accessibilityLabel("Connection details")
+                    .accessibilityIdentifier("assistant.signal")
+                    .accessibilityValue(Text(verbatim: session.metrics))
+                    ControlStrip(vertical: strip.vertical, belt: true) {
+                        ForEach(strip.controls, id: \.self) { item in
+                            assistantControl(item, strip: strip)
+                        }
+                    }
+                    Button {
+                        collapsed = true
+                        information = false
+                    } label: {
+                        symbol("chevron.up")
+                    }
+                    .accessibilityLabel("Hide toolbar")
+                    .accessibilityIdentifier("assistant.hide")
                 }
-                .padding(3)
-                .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.peerMuted.opacity(0.38)).allowsHitTesting(false))
+                .padding(.horizontal, strip.vertical ? 4 : 5)
+                .padding(.vertical, strip.vertical ? 5 : 4)
+                .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.peerEdge).allowsHitTesting(false))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 3)
             }
         }
         .frame(width: frame.width, height: frame.height)
         .buttonStyle(.plain)
-        .foregroundStyle(Color.primary)
+        .foregroundStyle(Color.peerInk)
         .tint(Color.peerPrimary)
         .position(x: frame.midX, y: frame.midY)
+    }
+
+    private func resetPosition() {
+        anchor = nil
+        verticalOverride = nil
+    }
+
+    private func handle(_ strip: AssistantLayout, frame: CGRect) -> some View {
+        let edge = strip.edge(anchor: anchor)
+        let rotation: Double = edge == .left ? -90 : edge == .right ? 90 : edge == .bottom ? 180 : 0
+        let alignment: Alignment = edge == .left ? .leading : edge == .right ? .trailing : edge == .bottom ? .bottom : .top
+        return Canvas { context, _ in
+            var stroke = Path()
+            stroke.move(to: CGPoint(x: 16, y: 7))
+            stroke.addLine(to: CGPoint(x: 30, y: 7))
+            stroke.addQuadCurve(to: CGPoint(x: 36, y: 10), control: CGPoint(x: 32, y: 7))
+            stroke.addQuadCurve(to: CGPoint(x: 42, y: 7), control: CGPoint(x: 40, y: 7))
+            stroke.addLine(to: CGPoint(x: 56, y: 7))
+            context.stroke(stroke, with: .color(Color(red: 0.886, green: 0.902, blue: 0.929)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+        }
+        .frame(width: 76, height: 17)
+        .background(Color(red: 0.22, green: 0.24, blue: 0.275).opacity(0.86),
+                    in: UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10))
+        .opacity(tucked ? 0.72 : 1)
+        .animation((reduceMotion || systemReduceMotion) ? nil : .easeOut(duration: 0.16), value: tucked)
+        .rotationEffect(.degrees(rotation))
+        .frame(width: edge.side ? 17 : 76, height: edge.side ? 76 : 17)
+        .frame(width: frame.width, height: frame.height, alignment: alignment)
+        .contentShape(Rectangle())
+        // Once a drag wins it cannot also fire the reveal action.
+        .gesture(drag(in: strip.canvas, from: frame).exclusively(before: TapGesture().onEnded { reveal() }))
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("Show toolbar")
+        .accessibilityIdentifier("assistant.show")
+        .accessibilityAction { reveal() }
+        .accessibilityAction(named: Text("Move to opposite edge")) {
+            anchor = strip.oppositeAnchor(from: frame)
+            tucked = false
+        }
+        .accessibilityAction(named: Text("Reset toolbar position")) { resetPosition() }
     }
 
     private func drag(in area: CGSize, from frame: CGRect) -> some Gesture {
@@ -190,96 +273,103 @@ struct RemoteScreen: View {
         Image(systemName: name)
             .toolGlyph()
             .frame(width: 44, height: 44)
-            .background(active ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            .background(active ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
             .modifier(SelectionOutline(selected: active))
             .contentShape(Rectangle())
     }
 
+    private func toolbarItem(_ name: String, _ title: LocalizedStringKey, _ strip: AssistantLayout) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: name).font(.system(size: 18, weight: .regular))
+            if strip.labeled {
+                Text(title).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.77)
+            }
+        }
+        .frame(width: strip.vertical ? 46 : strip.cell, height: strip.vertical ? strip.cell : 46)
+        .contentShape(Rectangle())
+    }
+
+    private func rotateScreen() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) })
+        else { rotateFailed = true; return }
+        let requested: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscape
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: requested)) { _ in
+            Task { @MainActor in rotateFailed = true }
+        }
+    }
+
     @ViewBuilder
-    private func assistantControl(_ item: AssistantLayout.Control, strip: AssistantLayout, frame: CGRect) -> some View {
+    private func assistantControl(_ item: AssistantLayout.Control, strip: AssistantLayout) -> some View {
         let access = session.controls.access
         switch item {
-        case .drag:
-            symbol("circle.grid.2x2.fill")
-                .foregroundStyle(Color.peerMuted)
-                .gesture(drag(in: strip.canvas, from: frame))
-                .accessibilityHidden(true)
         case .access:
             if access == .control {
-                Button { failedSwitch = !session.setViewOnly(true) } label: { symbol("eye") }
-                    .accessibilityLabel("View only")
+                Button { failedSwitch = !session.setViewOnly(true) } label: {
+                    toolbarItem("hand.tap", "Touch", strip)
+                        .foregroundStyle(Color.peerAction)
+                }.accessibilityLabel("View only")
+            } else if access == .viewOnly {
+                Button { failedSwitch = !session.setViewOnly(false) } label: {
+                    toolbarItem("eye.fill", "View only", strip).foregroundStyle(Color.peerAction)
+                }.accessibilityLabel("Resume control")
             } else {
-                Button { information = true } label: { symbol("info.circle") }
-                    .accessibilityLabel("Connection details")
+                Button { information = true } label: {
+                    toolbarItem(access == .pending ? "hourglass" : "lock.fill", "View only", strip)
+                        .foregroundStyle(Color.peerWarning)
+                }.accessibilityLabel(access == .pending ? Text("Checking access…") : Text("View only · host"))
             }
         case .keyboard:
             if access == .control {
                 let inputID = session.controls.inputID
-                Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
-                    symbol("keyboard", active: session.controls.typing)
+                Button { session.setTyping(true, from: inputID) } label: {
+                    toolbarItem("keyboard", "Keyboard", strip)
                 }
                 .accessibilityLabel("Keyboard")
                 .accessibilityIdentifier("assistant.keyboard")
-                .accessibilityAddTraits(session.controls.typing ? .isSelected : [])
-            } else if access == .viewOnly {
-                Button { failedSwitch = !session.setViewOnly(false) } label: {
-                    symbol("eye.fill", active: true).foregroundStyle(Color.peerPrimary)
-                }.accessibilityLabel("Resume control")
-            } else {
-                Button { information = true } label: {
-                    symbol(access == .pending ? "hourglass" : "lock.fill").foregroundStyle(Color.peerWarning)
-                }.accessibilityLabel(access == .pending ? Text("Checking access…") : Text("View only · host"))
             }
-        case .files: toolButton(.files)
-        case .terminal: toolButton(.terminal)
+        case .files: toolButton(.files, strip: strip)
+        case .terminal: toolButton(.terminal, strip: strip)
         case .rotate:
-            Button { verticalOverride = !strip.vertical } label: { symbol("arrow.triangle.2.circlepath") }
-                .accessibilityLabel("Rotate toolbar")
-                .accessibilityIdentifier("assistant.rotate")
-        case .more: assistantMenu(strip)
-        case .collapse:
-            Button { collapsed = true; information = false } label: {
-                symbol(strip.vertical ? (frame.midX < strip.canvas.width / 2 ? "chevron.left" : "chevron.right")
-                                      : "chevron.down")
+            let landscape = strip.canvas.width > strip.canvas.height
+            Button(action: rotateScreen) {
+                toolbarItem("rectangle.portrait.rotate", landscape ? "Portrait" : "Landscape", strip)
             }
-            .accessibilityLabel("Hide toolbar")
-            .accessibilityIdentifier("assistant.hide")
+            .accessibilityLabel(landscape ? Text("Portrait") : Text("Landscape"))
+            .accessibilityIdentifier("assistant.rotate")
+        case .session: assistantMenu(strip)
         case .disconnect:
-            Button { confirm = true } label: { symbol("power").foregroundStyle(Color.peerDanger) }
-                .accessibilityLabel("Disconnect")
+            Button { confirm = true } label: {
+                toolbarItem("power", "Disconnect", strip).foregroundStyle(Color.peerDanger)
+            }.accessibilityLabel("Disconnect")
         }
     }
 
-    private func toolButton(_ action: DeviceAction) -> some View {
-        Button { destination = action } label: { symbol(action.icon) }
-            .accessibilityLabel(Text(action.title))
-            .accessibilityIdentifier("assistant." + action.rawValue)
-            .disabled(session.controls.access != .control)
+    private func toolButton(_ action: DeviceAction, strip: AssistantLayout? = nil) -> some View {
+        Button { destination = action } label: {
+            if let strip { toolbarItem(action.icon, action.title, strip) }
+            else { symbol(action.icon) }
+        }
+        .accessibilityLabel(Text(action.title))
+        .accessibilityIdentifier("assistant." + action.rawValue)
+        .disabled(session.controls.access != .control)
     }
 
     private func assistantMenu(_ strip: AssistantLayout?) -> some View {
         Menu {
-            Button { information = true } label: {
-                Label("Connection details", systemImage: session.notice.isEmpty ? "info.circle" : "exclamationmark.circle")
-            }
             if pictureSize != .zero { zoomControls }
-            if strip?.controls.contains(.access) != true && session.controls.access == .control {
-                Button { failedSwitch = !session.setViewOnly(true) } label: {
-                    Label("View only", systemImage: "eye")
-                }
-            }
-            if let strip, !strip.controls.contains(.rotate) && min(strip.canvas.width, strip.canvas.height) >= 270 {
-                Button { verticalOverride = !strip.vertical } label: {
-                    Label("Rotate toolbar", systemImage: "arrow.triangle.2.circlepath")
-                }
-            }
             if let strip {
+                if strip.canRotateBar {
+                    Button { verticalOverride = !strip.vertical } label: {
+                        Label("Rotate toolbar", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
                 Button { anchor = strip.oppositeAnchor(from: strip.frame(anchor: anchor)) } label: {
                     Label("Move to opposite edge", systemImage: strip.vertical ? "arrow.left.and.right" : "arrow.up.and.down")
                 }
             }
             if anchor != nil || verticalOverride != nil {
-                Button { anchor = nil; verticalOverride = nil } label: {
+                Button(action: resetPosition) {
                     Label("Reset toolbar position", systemImage: "arrow.counterclockwise")
                 }
             }
@@ -290,8 +380,11 @@ struct RemoteScreen: View {
                 }
             }
         } label: {
-            symbol(session.notice.isEmpty ? "ellipsis.circle" : "exclamationmark.circle")
-                .foregroundStyle(session.notice.isEmpty ? Color.primary : Color.peerWarning)
+            let glyph = session.notice.isEmpty ? "slider.horizontal.3" : "exclamationmark.circle"
+            if let strip {
+                toolbarItem(glyph, "Session", strip)
+                    .foregroundStyle(session.notice.isEmpty ? Color.peerInk : Color.peerWarning)
+            } else { symbol(glyph) }
         }
         .accessibilityLabel("More actions")
         .accessibilityValue(Text(verbatim: session.notice))
@@ -316,85 +409,31 @@ struct RemoteScreen: View {
         }
     }
 
-    private var connectionDetails: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    let code = RecentDevice(form: session.form, name: nil, os: nil).formattedCode
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: session.name).font(.headline).textSelection(.enabled)
-                        if session.name != code {
-                            Text(verbatim: code).font(.subheadline.monospacedDigit())
-                                .foregroundStyle(Color.peerMuted).textSelection(.enabled)
-                        }
-                    }
-                    connectionStatus
-                    if !session.notice.isEmpty {
-                        Label(session.notice, systemImage: "exclamationmark.triangle")
-                            .font(.callout).foregroundStyle(Color.peerWarning)
-                    }
-                    Divider()
-                    Label("Touch gestures", systemImage: "hand.tap").font(.headline)
-                    TouchGuide()
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
-            }
-            .navigationTitle("Connection details")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { information = false }
-                }
-            }
-        }
-        .modifier(PrivacyCover())
-        .presentationDetents([.medium, .large])
-    }
-
-    private var connectionStatus: some View {
-        let route = HStack {
-            Circle().fill(Color.peerSuccess).frame(width: 7, height: 7)
-            Text(verbatim: session.metrics).font(.caption.monospacedDigit())
-        }
-        let status = AccessLabel(access: session.controls.access).font(.caption.bold())
-        return ViewThatFits(in: .horizontal) {
-            HStack {
-                route.fixedSize()
-                Spacer(minLength: 4)
-                status.fixedSize()
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                status
-                route
-            }
-        }
-    }
-
     private var shortcuts: some View {
         let inputID = session.controls.inputID
         return HStack(spacing: 4) {
             toolButton(.files)
             toolButton(.terminal)
             Divider().frame(height: 24)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(RemoteShortcut.allCases, id: \.self) { action in
-                        Button { session.shortcut(action, from: inputID) } label: {
-                            keyLabel(action.label(mac: session.mac))
-                        }
-                        .accessibilityLabel(action == .copy ? Text("Copy on remote computer") : Text("Paste on remote computer"))
+            ControlStrip(spacing: 6) {
+                ForEach(RemoteShortcut.allCases, id: \.self) { action in
+                    Button { session.shortcut(action, from: inputID) } label: {
+                        keyLabel(action.label(mac: session.mac))
                     }
-                    ForEach(Array(["Esc", "Tab", "←", "↑", "↓", "→", "⌫"].enumerated()), id: \.offset) { index, title in
-                        Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index], from: inputID) } label: {
-                            keyLabel(title)
-                        }.accessibilityLabel(shortcutName(title))
-                    }
+                    .accessibilityLabel(action == .copy ? Text("Copy on remote computer") : Text("Paste on remote computer"))
                 }
+                ForEach(Array(["Esc", "Tab", "←", "↑", "↓", "→", "⌫"].enumerated()), id: \.offset) { index, title in
+                    Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index], from: inputID) } label: {
+                        keyLabel(title)
+                    }.accessibilityLabel(shortcutName(title))
+                }
+                assistantMenu(nil)
+            }.frame(height: 44)
+            Button(action: rotateScreen) {
+                Image(systemName: "rectangle.portrait.rotate").toolGlyph().toolTarget()
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            assistantMenu(nil)
+            .accessibilityLabel("Rotate screen")
+            .accessibilityIdentifier("assistant.rotate")
             Button { session.setTyping(false, from: inputID) } label: {
                 Image(systemName: "keyboard.chevron.compact.down").toolGlyph().toolTarget()
             }
@@ -408,11 +447,12 @@ struct RemoteScreen: View {
     private func keyLabel(_ title: String) -> some View {
         Text(verbatim: title).font(.subheadline.weight(.medium)).lineLimit(1)
             .padding(.horizontal, 10).frame(minWidth: 44, minHeight: 44)
-            .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 6))
+            .foregroundStyle(Color.peerInk)
+            .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
-private struct AccessLabel: View {
+struct AccessLabel: View {
     let access: RemoteAccess
 
     var body: some View {

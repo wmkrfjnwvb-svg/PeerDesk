@@ -159,6 +159,11 @@ internal class MobileToolModel(
                 loading = false
             }
             "progress" -> transfer = transfer?.copy(done = event.optLong("done"), total = event.optLong("total"))
+            "created" -> {
+                loading = false
+                notice = ToolNotice(message(R.string.cloud_created, event.getString("name")))
+                list(path, stack)
+            }
             "uploaded" -> {
                 transfer = null
                 cleanStage()
@@ -215,6 +220,11 @@ internal class MobileToolModel(
         if (!idle) return
         notice = null
         if (path.isEmpty()) loading = send("places") else list(path, stack)
+    }
+    fun createFolder(parent: String, name: String) {
+        if (!idle || path.isEmpty() || path != parent || !safeMobileName(name) || entries.any { it.name == name }) return
+        notice = null
+        loading = send("mkdir", path, name)
     }
     fun back() {
         if (stack.isNotEmpty()) backTo(stack.lastIndex) else locations()

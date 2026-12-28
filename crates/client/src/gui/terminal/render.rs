@@ -39,7 +39,7 @@ use super::mouse;
 use super::view::{Damage, TermView};
 
 /// 终端的字号（逻辑点）。
-pub const FONT_SIZE: f32 = 13.0;
+pub const FONT_SIZE: f32 = 15.0;
 /// 终端四周的留白。
 pub const PAD: f32 = 8.0;
 /// 终端字体族（字体在 `gui/fonts.rs` 里装）。

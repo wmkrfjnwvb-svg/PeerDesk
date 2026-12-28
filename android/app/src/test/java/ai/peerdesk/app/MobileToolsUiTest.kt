@@ -79,6 +79,7 @@ class MobileToolsUiTest {
                     val copy = java.io.File(c, b).apply { writeText("test") }
                     events.add("""{"type":"downloaded","path":"${copy.absolutePath}","name":"$b"}""")
                 } else events.add("""{"type":"progress","done":1048576,"total":5242880}""")
+                "mkdir" -> events.add("""{"type":"created","name":"$b"}""")
                 "cancel" -> events.add("""{"type":"error","message":"Transfer cancelled"}""")
             }
             return true
@@ -148,7 +149,7 @@ class MobileToolsUiTest {
         app.saveUiShot("tools-terminal-ime")
         app.onNodeWithText("studio  ~  %").assertIsDisplayed()
         input.assertIsDisplayed().assertIsFocused().assertTextContains("pwd")
-        button(R.string.mt_send).assertHeightIsAtLeast(48.dp)
+        button(R.string.mt_send).performScrollTo().assertHeightIsAtLeast(48.dp)
         assertTrue(peer.sizes.last().second in 2 until normal.second)
         input.performImeAction()
         assertTrue(peer.actions.contains("input" to "pwd\r"))
@@ -195,7 +196,7 @@ class MobileToolsUiTest {
         viewport.value = portrait
         show(true)
         val initial = peer.sizes.last()
-        button(R.string.mt_hide).performClick()
+        button(R.string.mt_hide).performScrollTo().performClick()
         val input = app.onNode(hasSetTextAction())
         input.performTextInput("unsent")
         app.runOnIdle { viewport.value = DpSize(640.dp, 320.dp) }
@@ -203,11 +204,11 @@ class MobileToolsUiTest {
         val landscape = peer.sizes.last()
         assertTrue(landscape.first > initial.first && landscape.second < initial.second)
         input.assertIsFocused()
-        button(R.string.mt_unhide).assertIsDisplayed()
-        app.onNodeWithText("Tab").performClick()
+        button(R.string.mt_unhide).performScrollTo().assertIsDisplayed()
+        app.onNodeWithText("Tab").performScrollTo().performClick()
         app.runOnIdle { viewport.value = portrait }
         receive()
-        button(R.string.mt_send).performClick()
+        app.onNode(hasSetTextAction()).performImeAction()
         assertEquals(initial, peer.sizes.last())
         assertEquals(listOf("\t", "unsent\r"), peer.actions.filter { it.first == "input" }.map { it.second })
         assertEquals(1, peer.sessions)
@@ -256,6 +257,29 @@ class MobileToolsUiTest {
         } finally {
             RuntimeEnvironment.setFontScale(1f)
         }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-xhdpi")
+    fun createFolderRequiresConfirmationAndRefreshesOnlyTheCurrentListing() {
+        show(false)
+        app.onNodeWithText("Documents").performClick()
+        receive()
+        text(R.string.cloud_folder).assertHeightIsAtLeast(48.dp).performClick()
+        val input = app.onNode(hasSetTextAction())
+        input.performTextInput("../illegal")
+        text(R.string.cloud_create).assertIsNotEnabled()
+        input.performTextReplacement("Assets")
+        text(R.string.cloud_create).assertIsNotEnabled()
+        input.performTextReplacement("资料")
+        text(R.string.cloud_create).assertIsEnabled()
+        app.saveUiShot("files-new-folder")
+        assertTrue(peer.actions.none { it.first == "mkdir" })
+        text(R.string.cloud_create).performClick()
+        receive()
+        assertEquals(listOf("mkdir" to "/Documents", "list" to "/Documents"), peer.actions.takeLast(2))
+        app.onNodeWithText("已新建 资料").assertIsDisplayed()
+        app.runOnIdle { tools.createFolder("/Other", "wrong") }
+        assertEquals(1, peer.actions.count { it.first == "mkdir" })
     }
 
     @Test fun fileBrowserCancelReturnsToTheSameListing() {
@@ -349,7 +373,7 @@ class MobileToolsUiTest {
         app.saveUiShot("terminal-awaiting-host")
         peer.firstFrame()
         receive()
-        text(R.string.mt_ready).assertIsDisplayed()
+        app.onNodeWithText("123 456 789").assertIsDisplayed()
         button(R.string.mt_send).assertIsEnabled()
         assertTrue(peer.sizes.isNotEmpty())
     }
@@ -359,7 +383,7 @@ class MobileToolsUiTest {
     fun terminatedShellDisablesInputButKeepsTheLastPage() {
         show(true)
         app.saveUiShot("tools-keys-landscape")
-        button(R.string.mt_send).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        button(R.string.mt_send).performScrollTo().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
         app.onNodeWithText("Esc").performScrollTo().performClick()
         for (arrow in listOf(R.string.session_key_up, R.string.session_key_down,
             R.string.session_key_left, R.string.session_key_right)) {
@@ -371,7 +395,7 @@ class MobileToolsUiTest {
             listOf("\u001b", "\u001b[A", "\u001b[B", "\u001b[D", "\u001b[C", "\u0004", "\u007f"),
             peer.actions.filter { it.first == "input" }.map { it.second },
         )
-        button(R.string.mt_hide).performClick()
+        button(R.string.mt_hide).performScrollTo().performClick()
         app.onNode(hasSetTextAction()).performTextInput("discard pending private draft")
         peer.end()
         receive()
@@ -397,6 +421,27 @@ class MobileToolsUiTest {
         assertTrue(peer.actions.contains("input" to "ls\r"))
     }
 
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-port-xhdpi")
+    fun inlineCommandWrapsBehindPromptAndRequiresReturnAfterMultilinePaste() {
+        peer.history = true
+        show(true, dark = false)
+        val editor = app.onNode(hasSetTextAction())
+        editor.assert(hasAnyAncestor(hasTestTag("terminal-screen")))
+        val command = "echo " + "中文".repeat(28)
+        editor.performTextInput(command)
+        editor.assertHeightIsAtLeast(36.dp)
+        val bottom = app.onNodeWithTag("terminal-screen").getBoundsInRoot().bottom
+        assertTrue(editor.getBoundsInRoot().bottom <= bottom)
+        app.saveUiShot("terminal-inline-wrap")
+        editor.performTextInput("\n\u0003pwd")
+        text(R.string.cloud_paste_title).assertIsDisplayed()
+        text(R.string.cloud_paste).performClick()
+        assertTrue(peer.actions.none { it.first == "input" })
+        editor.assertTextContains("$command pwd")
+        editor.performImeAction()
+        assertEquals(listOf("$command pwd\r"), peer.actions.filter { it.first == "input" }.map { it.second })
+    }
+
     @Test fun darkListingExposesFullNamesAndDownload() {
         show(false, dark = true)
         app.onNodeWithText("Documents").performClick()
@@ -415,20 +460,20 @@ class MobileToolsUiTest {
         val input = app.onNode(hasSetTextAction())
         input.performTextInput("cd Documents")
         app.saveUiShot("tools-terminal")
-        button(R.string.mt_send).performClick()
+        app.onNode(hasSetTextAction()).performImeAction()
         assertTrue(peer.actions.contains("input" to "cd Documents\r"))
-        button(R.string.mt_hide).performClick()
-        text(R.string.mt_hidden).assertIsDisplayed()
+        button(R.string.mt_hide).performScrollTo().performClick()
+        app.onNode(hasSetTextAction()).assertContentDescriptionEquals(RuntimeEnvironment.getApplication().getString(R.string.mt_hidden))
         app.saveUiShot("tools-hidden")
         input.performTextInput("unsent-draft")
         app.saveUiShot("tools-masked")
-        app.onNodeWithText("Tab").performClick()
-        app.onNodeWithText("Ctrl+C").performClick()
+        app.onNodeWithText("Tab").performScrollTo().performClick()
+        app.onNodeWithText("Ctrl+C").performScrollTo().performClick()
         assertEquals(listOf("cd Documents\r", "\t", "\u0003"), peer.actions.filter { it.first == "input" }.map { it.second })
-        app.onNodeWithText("Tab").assertWidthIsAtLeast(48.dp)
-        button(R.string.mt_unhide).performClick()
+        app.onNodeWithText("Tab").performScrollTo().assertWidthIsAtLeast(48.dp)
+        button(R.string.mt_unhide).performScrollTo().performClick()
         input.performTextInput("dir")
-        app.onNodeWithText("Tab").performClick()
+        app.onNodeWithText("Tab").performScrollTo().performClick()
         assertEquals("dir\t", peer.actions.last { it.first == "input" }.second)
     }
 
@@ -553,16 +598,15 @@ class MobileToolsUiTest {
         app.saveUiShot("compact-editor")
         app.onNodeWithText("studio  ~  %").assertIsDisplayed()
         input.assertIsDisplayed().assertIsFocused().assertWidthIsAtLeast(132.dp)
-        button(R.string.mt_hide).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
-        button(R.string.mt_send).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.mt_hide).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.mt_send).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
         button(R.string.mt_close).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
         assertTrue(peer.actions.none { it.first == "input" })
-        button(R.string.mt_hide).performClick()
-        button(R.string.workspace_shortcuts).assertIsDisplayed().performClick()
-        app.onNodeWithText("Tab").assertIsDisplayed().performClick()
+        button(R.string.mt_hide).performScrollTo().performClick()
+        app.onNodeWithText("Tab").performScrollTo().assertIsDisplayed().performClick()
         assertEquals(listOf("\t"), peer.actions.filter { it.first == "input" }.map { it.second })
         insets()
-        button(R.string.mt_unhide).performClick()
+        button(R.string.mt_unhide).performScrollTo().performClick()
         input.assertTextContains("draft-command")
     }
 
@@ -631,8 +675,8 @@ class MobileToolsUiTest {
             app.saveUiShot("terminal-large-compact-ime")
             app.onNodeWithText("studio  ~  %").assertIsDisplayed().assertHeightIsAtLeast(32.dp)
             input.assertIsDisplayed().assertIsFocused().assertWidthIsAtLeast(132.dp)
-            button(R.string.mt_hide).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
-            button(R.string.mt_send).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+            button(R.string.mt_hide).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+            button(R.string.mt_send).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
             insets(0)
             input.assertIsFocused().assertTextContains("pwd")
             assertTrue(peer.actions.none { it.first == "input" })
@@ -650,9 +694,8 @@ class MobileToolsUiTest {
         app.saveUiShot("terminal-smallest-split")
         app.onNodeWithText("studio  ~  %").assertIsDisplayed()
         input.assertIsDisplayed().assertIsFocused().assertWidthIsAtLeast(120.dp)
-        button(R.string.mt_hide).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
-        button(R.string.mt_send).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
-        button(R.string.workspace_menu).performClick()
+        button(R.string.mt_hide).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        button(R.string.mt_send).performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp)
         button(R.string.mt_close).assertIsDisplayed()
         app.onNodeWithText("Esc").performScrollTo().performClick()
         input.performImeAction()
@@ -728,7 +771,7 @@ class MobileToolsUiTest {
     @Test @Config(qualifiers = "w640dp-h320dp-land-xhdpi")
     fun retryingAMaskedCommandRetainsTheDraftAndClearsOnlyTheLocalSendFailure() {
         show(true)
-        button(R.string.mt_hide).performClick()
+        button(R.string.mt_hide).performScrollTo().performClick()
         val input = app.onNode(hasSetTextAction())
         input.performTextInput("hidden fixture")
         insets(176)
@@ -736,17 +779,17 @@ class MobileToolsUiTest {
         input.performImeAction()
         app.saveUiShot("terminal-failed-ime")
         input.assertIsFocused().assertIsDisplayed()
-        button(R.string.mt_unhide).assertIsDisplayed()
+        button(R.string.mt_unhide).performScrollTo().assertIsDisplayed()
         input.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
         val display = input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
         assertEquals("•".repeat("hidden fixture".length), display)
         text(R.string.workspace_send_failed).assertIsDisplayed()
         assertTrue(peer.actions.none { it.first == "input" })
         app.onNodeWithText("studio  ~  %").assertIsDisplayed().assertHeightIsAtLeast(16.dp)
-        button(R.string.mt_send).performClick()
+        app.onNode(hasSetTextAction()).performImeAction()
         assertEquals(listOf("hidden fixture\r"), peer.actions.filter { it.first == "input" }.map { it.second })
         text(R.string.workspace_send_failed).assertDoesNotExist()
-        text(R.string.mt_hidden).assertIsDisplayed()
+        app.onNode(hasSetTextAction()).assertContentDescriptionEquals(RuntimeEnvironment.getApplication().getString(R.string.mt_hidden))
     }
 
     @Test @Config(qualifiers = "w248dp-h384dp-port-xhdpi")
@@ -961,7 +1004,7 @@ class MobileToolsUiTest {
         editor.assertTextContains("pending")
         assertTrue(peer.actions.none { it.first == "input" })
         app.saveUiShot("terminal-input-limit")
-        button(R.string.mt_send).performClick()
+        app.onNode(hasSetTextAction()).performImeAction()
         text(R.string.workspace_input_limit).assertDoesNotExist()
         assertEquals(listOf("pending\r"), peer.actions.filter { it.first == "input" }.map { it.second })
     }

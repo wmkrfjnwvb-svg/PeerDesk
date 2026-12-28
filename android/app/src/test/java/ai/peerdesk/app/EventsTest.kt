@@ -12,6 +12,18 @@ class EventsTest {
         assertEquals(CoreEvent.Connected(Route.Relay, "x"), e)
     }
 
+    @Test fun switchFailureIsDistinctFromAnEndedSession() {
+        val failure = parseEvent("""{"type":"switch_failed","to":"Direct","reason":"no_route"}""")
+        assertEquals(CoreEvent.SwitchFailed(Route.Direct, Reason.NoRoute), failure)
+        assertNull(parseEvent("""{"type":"switch_failed","to":"unknown"}"""))
+        val waiting = UiState(route = Route.Relay, switchingRoute = Route.Direct)
+        val activated = waiting.routeReady(Route.Direct)
+        assertEquals(Route.Direct, activated.route)
+        assertNull(activated.switchingRoute)
+        assertNull(activated.input)
+        assertNull(waiting.retrying(CoreEvent.Reconnecting(1, "")).switchingRoute)
+    }
+
     @Test fun peerMac() {
         val e = parseEvent("""{"type":"peer","os":"MacOs","name":"mini"}""")
         assertEquals(CoreEvent.Peer(PeerOs.MacOs, "mini"), e)

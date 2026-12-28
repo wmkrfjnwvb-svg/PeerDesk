@@ -43,6 +43,10 @@ struct FileBrowser: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var importing: Bool
     @Binding var history: Bool
+    @Binding var selecting: Bool
+    @State private var markedName: String?
+    @State private var creatingIn: String?
+    @State private var folderName = ""
     @State private var local = false
     @State private var authorized: URL?
     @State private var choice: TransferChoice?
@@ -80,18 +84,22 @@ struct FileBrowser: View {
                             side("This device", onDevice: true)
                             side("Remote files", onDevice: false)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        Divider()
+                        .padding(3)
+                        .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 9))
+                        .padding(.horizontal, 14).padding(.vertical, 4)
                     }
                     // Keep each visible pane in the same subtree while rotating
                     // or resizing. An active search keeps its cursor and scroll.
                     HStack(spacing: 0) {
                         if split || (local && !filtering) {
-                            localPane.frame(width: split ? min(352, proxy.size.width * 0.38) : nil)
+                            localPane.frame(width: split ? floor((proxy.size.width - 1) / 2) : nil)
                         }
                         if split { Divider() }
                         if split || !local || filtering { remotePane }
+                    }
+                    if tool.folder != nil && (split || !local) && !filtering &&
+                        tool.transfer == nil && proxy.size.height >= 228 {
+                        fileActions
                     }
                 }
             }
@@ -102,7 +110,15 @@ struct FileBrowser: View {
             showFolder = false
             stopFiltering()
             local = false
+            selecting = false
         }
+        .onChange(of: selecting) { _, active in
+            if active { local = false; stopFiltering() }
+            else { markedName = nil }
+        }
+        .onChange(of: tool.loading) { _, loading in if loading { selecting = false } }
+        .onChange(of: tool.transfer?.id) { _, active in if active != nil { selecting = false } }
+        .onChange(of: local) { _, showLocal in if showLocal { selecting = false } }
         .onChange(of: history) { _, _ in editing = false }
         .onChange(of: filtering) { _, active in editing = active }
         .onChange(of: importing) { _, requested in
@@ -135,6 +151,18 @@ struct FileBrowser: View {
         .alert(Text(verbatim: tool.message), isPresented: $showMessage) {
             Button("Done", role: .cancel) { tool.dismissNotice() }
         }
+        .alert("New folder", isPresented: Binding(
+            get: { creatingIn != nil }, set: { if !$0 { creatingIn = nil } }
+        ), presenting: creatingIn) { path in
+            TextField("Folder name", text: $folderName)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Create") { tool.createFolder(folderName, in: path) }
+                .disabled(!tool.canBrowse || path != tool.folder ||
+                          !ToolFiles.validFolderName(folderName, in: tool.entries))
+            Button("Cancel", role: .cancel) {}
+        } message: { path in
+            Text(verbatim: path)
+        }
         .sheet(isPresented: $showFolder) { folderDetails }
         .sheet(item: $tool.export, onDismiss: { tool.finishExport(saved: false) }) { item in
             ExportFile(file: item.file) { saved in tool.finishExport(saved: saved) }
@@ -145,17 +173,68 @@ struct FileBrowser: View {
     private func side(_ title: LocalizedStringKey, onDevice: Bool) -> some View {
         let active = local == onDevice
         return Button { local = onDevice } label: {
-            Text(title)
-                .font(.subheadline.weight(active ? .semibold : .regular))
-                .foregroundStyle(active ? Color.peerAction : Color.peerMuted)
-                .lineLimit(2).minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(active ? Color.peerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                .modifier(SelectionOutline(selected: active))
-                .contentShape(Rectangle())
+            HStack(spacing: 3) {
+                Text(title)
+                if !onDevice && typeSize < .xxLarge {
+                    Text(verbatim: "· " + tool.device).truncationMode(.middle)
+                }
+            }
+            .font(.subheadline.weight(active ? .semibold : .regular))
+            .foregroundStyle(active ? Color.peerInk : Color.peerMuted)
+            .lineLimit(1).minimumScaleFactor(0.78)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: 7).fill(Color.peerSurface)
+                        .shadow(color: .black.opacity(0.11), radius: 2, y: 1)
+                }
+            }
+            .modifier(SelectionOutline(selected: active))
+            .contentShape(Rectangle())
         }
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier(onDevice ? "files.local" : "files.remote")
+    }
+
+    private var fileActions: some View {
+        HStack(spacing: 10) {
+            if selecting {
+                let marked = tool.entries.first { $0.name == markedName && !$0.dir }
+                Text(verbatim: marked?.name ?? String(localized: "Select a file"))
+                    .font(.footnote).foregroundStyle(Color.peerMuted)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Button {
+                    if let marked { choice = .download(marked) }
+                } label: { Label("Download", systemImage: "arrow.down") }
+                .buttonStyle(PeerActionStyle())
+                .disabled(marked == nil || !tool.canBrowse)
+                .accessibilityIdentifier("files.downloadSelected")
+            } else {
+                Button {
+                    folderName = ""
+                    creatingIn = tool.folder
+                } label: {
+                    Label("New folder", systemImage: "folder.badge.plus")
+                        .font(.subheadline.weight(.medium)).lineLimit(1)
+                        .foregroundStyle(Color.peerInk)
+                        .padding(.horizontal, 9).frame(minHeight: 44)
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.peerLine))
+                }
+                .disabled(!tool.canBrowse || AppRuntime.offline)
+                .accessibilityLabel("New folder")
+                .accessibilityIdentifier("files.create")
+                Spacer(minLength: 0)
+                Button { importing = true } label: {
+                    Label("Upload", systemImage: "arrow.up").font(.subheadline.weight(.semibold)).lineLimit(1)
+                }
+                .accessibilityLabel("Upload")
+                .buttonStyle(PeerActionStyle())
+                .disabled(!tool.canBrowse)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .overlay(alignment: .top) { Divider() }
     }
 
     private var localPane: some View {
@@ -221,6 +300,15 @@ struct FileBrowser: View {
 
     private var remotePane: some View {
         VStack(spacing: 0) {
+            if split && !filtering {
+                HStack(spacing: 8) {
+                    Image(systemName: "desktopcomputer")
+                    Text(verbatim: tool.device).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+                .font(.headline).padding(.horizontal, 14).frame(height: 44)
+                .overlay(alignment: .top) { Color.peerAction.frame(height: 2) }
+            }
             if filtering { filterBar } else { pathBar }
             Divider()
             if tool.loading {
@@ -238,21 +326,20 @@ struct FileBrowser: View {
         HStack(spacing: 0) {
             if let path = tool.folder {
                 Button(action: tool.back) {
-                    Image(systemName: "chevron.backward").toolGlyph().toolTarget()
+                    Image(systemName: "arrow.up").toolGlyph().toolTarget()
                 }.accessibilityLabel("Back").disabled(!tool.canBrowse)
-                Text(verbatim: path).lineLimit(1).truncationMode(.middle)
-                    .font(.footnote.monospaced()).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button { showFolder = true } label: {
-                    Image(systemName: "chevron.down.circle").toolGlyph().toolTarget()
+                    Image(systemName: "folder").toolGlyph().toolTarget()
                 }
                 .accessibilityLabel("Folder details")
                 .accessibilityValue(Text(tool.order.title))
                 .accessibilityHint("Sort items or return to a parent folder")
                 .accessibilityIdentifier("files.details")
+                breadcrumbs(path)
                 if !tool.entries.isEmpty {
                     Button {
                         local = false
+                        selecting = false
                         filtering = true
                     } label: {
                         Image(systemName: "magnifyingglass").toolGlyph().toolTarget()
@@ -272,7 +359,36 @@ struct FileBrowser: View {
             }.accessibilityLabel("Refresh").disabled(!tool.canBrowse)
         }
         .padding(.horizontal, 4)
+        .foregroundStyle(Color.peerMuted)
         .background(Color.peerSurface)
+    }
+
+    /// Display only visited ancestors. A label never becomes a path used
+    /// for navigation, even for a remote filesystem with different separators.
+    private func breadcrumbs(_ path: String) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(tool.trail.indices, id: \.self) { index in
+                    let location = tool.trail[index]
+                    let segments = location.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                    let name = index == 0 ? location : segments.last.map(String.init) ?? location
+                    if index > 0 {
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.peerMuted)
+                    }
+                    if index + 1 == tool.trail.count {
+                        Text(verbatim: name).fontWeight(.semibold).foregroundStyle(Color.peerInk)
+                    } else {
+                        Button { tool.returnTo(depth: index + 1) } label: {
+                            Text(verbatim: name).frame(minWidth: 36, minHeight: 44)
+                        }.disabled(!tool.canBrowse)
+                    }
+                }
+            }.font(.footnote).frame(minHeight: 44)
+        }
+        .id(path)
+        .defaultScrollAnchor(.trailing)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Keep the current order visible without displacing the breadcrumb list.
@@ -419,43 +535,86 @@ struct FileBrowser: View {
                     }
                 }
                 ForEach(entries) { entry in
-                    let info = metadata(entry)
-                    Button {
-                        editing = false
-                        if entry.dir, let path = ToolFiles.child(entry.name, in: folder) {
-                            tool.enter(path)
-                        } else if !entry.dir {
-                            choice = .download(entry)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: entry.dir ? "folder.fill" : "doc")
-                                .foregroundStyle(entry.dir ? Color.peerAction : Color.peerMuted)
-                                .frame(width: 26)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(verbatim: entry.name).lineLimit(2).truncationMode(.middle)
-                                if !info.isEmpty {
-                                    Text(verbatim: info).font(.caption.monospacedDigit())
-                                        .foregroundStyle(Color.peerMuted)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: entry.dir ? "chevron.right" : "arrow.down.circle")
-                                .foregroundStyle(entry.dir ? Color.peerMuted : Color.peerAction)
-                        }.frame(minHeight: 44).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).disabled(!tool.canBrowse || !ToolFiles.valid(entry.name))
-                    .accessibilityLabel(Text(verbatim: entry.name))
-                    .accessibilityValue(Text(verbatim: info))
-                    .accessibilityIdentifier(entry.dir ? "files.folder" : "files.download")
-                    .accessibilityHint(entry.dir ? Text("Open folder") : Text("Download"))
-                    .listRowBackground(Color.peerSurface)
+                    entryRow(entry, folder: folder)
+                        .listRowBackground(selecting && markedName == entry.name ? Color.peerSoft : Color.peerSurface)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 8))
                 }
             }
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .id(folder).id(tool.order)
         }
+    }
+
+    private func activate(_ entry: RemoteEntry, folder: String) {
+        editing = false
+        if entry.dir {
+            if let path = ToolFiles.child(entry.name, in: folder) { tool.enter(path) }
+        } else if selecting {
+            markedName = markedName == entry.name ? nil : entry.name
+        } else { choice = .download(entry) }
+    }
+
+    private func fileIcon(_ entry: RemoteEntry) -> (String, Color) {
+        if entry.dir { return ("folder", .peerAction) }
+        switch (entry.name as NSString).pathExtension.lowercased() {
+        case "pdf": return ("doc.text", .peerDanger)
+        case "png", "jpg", "jpeg", "heic", "gif": return ("photo", .peerMedia)
+        case "mov", "mp4", "webm", "mkv": return ("play.rectangle", .peerMedia)
+        case "zip", "gz", "7z", "tar": return ("doc.zipper", .peerMuted)
+        default: return ("doc", .peerMuted)
+        }
+    }
+
+    private func entryRow(_ entry: RemoteEntry, folder: String) -> some View {
+        let info = metadata(entry)
+        let icon = fileIcon(entry)
+        let valid = tool.canBrowse && ToolFiles.valid(entry.name)
+        return HStack(spacing: 4) {
+            Button { activate(entry, folder: folder) } label: {
+                HStack(spacing: 12) {
+                    if selecting && !entry.dir {
+                        Image(systemName: markedName == entry.name ? "checkmark.square.fill" : "square")
+                            .foregroundStyle(markedName == entry.name ? Color.peerAction : Color.peerMuted)
+                    }
+                    Image(systemName: icon.0).foregroundStyle(icon.1).frame(width: 20)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: entry.name).font(.subheadline).foregroundStyle(Color.peerInk)
+                            .lineLimit(2).truncationMode(.middle)
+                        if !info.isEmpty {
+                            Text(verbatim: info).font(.caption.monospacedDigit())
+                                .foregroundStyle(Color.peerMuted)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }.frame(minHeight: 54).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: entry.name))
+            .accessibilityValue(Text(verbatim: info))
+            .accessibilityIdentifier(entry.dir ? "files.folder" : "files.download")
+            .accessibilityAddTraits(selecting && markedName == entry.name ? .isSelected : [])
+            .accessibilityHint(entry.dir ? Text("Open folder") : selecting ? Text("Select") : Text("Download"))
+            if !selecting {
+                Menu {
+                    if entry.dir {
+                        Button { activate(entry, folder: folder) } label: {
+                            Label("Open folder", systemImage: "folder")
+                        }
+                    } else {
+                        Button { choice = .download(entry) } label: { Label("Download", systemImage: "arrow.down") }
+                        Button { selecting = true; markedName = entry.name } label: {
+                            Label("Select", systemImage: "checkmark.square")
+                        }
+                    }
+                    Button { showFolder = true } label: { Label("Folder details", systemImage: "info.circle") }
+                } label: {
+                    Image(systemName: "ellipsis").toolGlyph().foregroundStyle(Color.peerMuted).toolTarget()
+                }
+                .accessibilityLabel("More actions")
+                .accessibilityValue(Text(verbatim: entry.name))
+            }
+        }.disabled(!valid)
     }
 
     private func metadata(_ entry: RemoteEntry) -> String {
