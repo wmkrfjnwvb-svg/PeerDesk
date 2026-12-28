@@ -56,10 +56,6 @@ final class MobileLayoutTests: XCTestCase {
                     XCTAssertGreaterThanOrEqual(page.columnWidth, 450)
                     XCTAssertLessThanOrEqual(page.pageWidth, width - 2 * page.margin)
                 }
-                if page.inlineDeviceActions {
-                    XCTAssertFalse(large)
-                    XCTAssertGreaterThanOrEqual(page.columnWidth, 600)
-                }
             }
         }
     }

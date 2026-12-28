@@ -149,7 +149,7 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
         else -> caption
     }
     val identity = if (duplicate && name != code) "$name · $code" else name
-    DeviceEntry(name, code, detail, d.os, select = { select(d) }) {
+    DeviceEntry(name, detail, d.os, select = { select(d) }) {
         Box {
             IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Default.MoreVert, stringResource(R.string.recent_more, identity),

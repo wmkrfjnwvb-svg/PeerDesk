@@ -87,10 +87,7 @@ final class PeerDeskUITests: XCTestCase {
         tab("Devices", in: app)
         tap(app.buttons["device.more"].firstMatch)
         XCTAssertTrue(app.buttons["Rename"].firstMatch.waitForExistence(timeout: 5))
-        // A UIKit menu may carry only the item label. Exclude the three inline
-        // buttons by identifier so they cannot make a broken menu test pass.
-        let option = NSPredicate(format: "label == %@ AND NOT (identifier BEGINSWITH 'device.inline.')", label)
-        tap(app.buttons.matching(option).firstMatch)
+        tap(app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch)
     }
 
     @MainActor
@@ -129,9 +126,9 @@ final class PeerDeskUITests: XCTestCase {
         let search = app.textFields["device.search"]
         tap(search)
         search.typeText("000 000 002")
-        XCTAssertTrue(app.buttons["device.inline.desktop"].firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["device.connect.000000002"].firstMatch.waitForExistence(timeout: 4))
         XCTAssertEqual(app.buttons.matching(identifier: "device.more").count, 1)
-        tap(app.buttons["device.inline.desktop"].firstMatch)
+        tap(app.buttons["device.connect.000000002"].firstMatch)
         XCTAssertTrue(app.secureTextFields["home.password"].waitForExistence(timeout: 4))
         XCTAssertFalse(app.buttons["home.authenticate"].isEnabled)
         tap(app.buttons["Show password"])
@@ -592,14 +589,15 @@ final class PeerDeskUITests: XCTestCase {
         XCTAssertTrue(app.buttons["home.mode.terminal"].isSelected)
         tap(app.buttons["workspace.devices"])
         try await rotate(.portrait, in: app)
-        let desktop = app.buttons["device.inline.desktop"].firstMatch
+        let desktop = app.buttons["device.connect.000000001"].firstMatch
+        XCTAssertTrue(desktop.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(desktop.frame.height, 44)
         for action in ["desktop", "files", "terminal"] {
-            let target = app.buttons["device.inline." + action].firstMatch
-            XCTAssertTrue(target.waitForExistence(timeout: 4))
-            XCTAssertEqual(target.frame.midY, desktop.frame.midY, accuracy: 2)
-            XCTAssertGreaterThanOrEqual(target.frame.height, 44)
+            XCTAssertFalse(app.buttons["device.inline." + action].firstMatch.exists)
         }
-        tap(app.buttons["device.inline.terminal"].firstMatch)
+        tap(app.buttons["device.more"].firstMatch)
+        XCTAssertTrue(app.buttons["Files"].firstMatch.waitForExistence(timeout: 4))
+        tap(app.buttons["Terminal"].firstMatch)
         XCTAssertTrue(app.textViews["terminal.input"].waitForExistence(timeout: 4))
     }
 

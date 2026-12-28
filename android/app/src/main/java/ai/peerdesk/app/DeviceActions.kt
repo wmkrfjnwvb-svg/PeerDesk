@@ -6,7 +6,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.password
@@ -53,68 +52,32 @@ internal val DeviceAction.icon: Int get() = when (this) {
     DeviceAction.Files -> R.drawable.ic_folder_outline
 }
 
-/** Recent peers keep actions in More. Saved devices also expose explicit shortcuts. */
+/** Tapping the identity always starts remote control. File and terminal actions live in More. */
 @Composable
 internal fun DeviceEntry(
-    name: String, code: String, detail: String, os: PeerOs, select: () -> Unit,
-    open: ((DeviceAction) -> Unit)? = null, hardwareName: String = name, trailing: @Composable RowScope.() -> Unit,
+    name: String, detail: String, os: PeerOs, select: () -> Unit,
+    hardwareName: String = name, trailing: @Composable RowScope.() -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val identity = if (name == code) code else "$name · $code"
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val stacked = maxWidth < 460.dp * scale
-        val showLabels = maxWidth >= (if (stacked) 246.dp else 660.dp) * scale
-        val withIcons = !showLabels || !stacked || maxWidth >= 300.dp * scale
         val badge = maxWidth >= 236.dp * scale
-        @Composable fun RowScope.actions() {
-            if (open == null) return
-            for (action in connectionModes) {
-                if (stacked && action != DeviceAction.Control) {
-                    VerticalDivider(Modifier.height(15.dp), color = colors.outlineVariant)
-                }
-                val primary = action == DeviceAction.Control
-                val description = stringResource(action.title) + " · " + identity
-                val width = if (stacked) Modifier.weight(1f) else Modifier.widthIn(min = 48.dp)
-                TextButton(
-                    onClick = { open(action) }, shape = ControlShape,
-                    modifier = width.heightIn(min = 48.dp).semantics { contentDescription = description },
-                    contentPadding = PaddingValues(horizontal = if (stacked) 4.dp else 10.dp, vertical = 8.dp),
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = if (primary) colors.primary else colors.onSurface,
-                        containerColor = Color.Transparent,
-                    ),
-                ) {
-                    if (withIcons) Icon(painterResource(action.icon), null, Modifier.size(17.dp))
-                    if (showLabels) {
-                        Text(stringResource(if (primary) R.string.connect_button else action.title),
-                            Modifier.padding(start = if (withIcons) 6.dp else 0.dp).clearAndSetSemantics {},
-                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp))
-                    }
+        val narrow = maxWidth < 460.dp * scale
+        Row(Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).heightIn(min = 74.dp)
+                .clickable(role = Role.Button, onClickLabel = stringResource(R.string.device_control), onClick = select)
+                .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (badge) DesktopThumbnail(os, hardwareName)
+                Column(Modifier.weight(1f).padding(start = if (badge) 12.dp else 0.dp, end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp), fontWeight = FontWeight.SemiBold)
+                    Text(detail, maxLines = if (narrow) 3 else 2, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-        }
-        val stackedActions = stacked && open != null
-        Column(Modifier.fillMaxWidth().padding(top = if (stackedActions) 7.dp else 0.dp, bottom = if (stackedActions) 10.dp else 0.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = if (stackedActions) 57.dp else 74.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).heightIn(min = 48.dp)
-                    .clickable(onClickLabel = stringResource(R.string.device_control), onClick = select)
-                    .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (badge) DesktopThumbnail(os, hardwareName)
-                    Column(Modifier.weight(1f).padding(start = if (badge) 12.dp else 0.dp, end = 8.dp)) {
-                        Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp), fontWeight = FontWeight.SemiBold)
-                        Text(detail, maxLines = if (stacked) 3 else 2, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp), color = colors.onSurfaceVariant)
-                    }
-                }
-                if (!stacked) actions()
-                trailing()
-            }
-            if (stackedActions) Row(Modifier.fillMaxWidth().padding(top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically) { actions() }
+            trailing()
         }
     }
 }

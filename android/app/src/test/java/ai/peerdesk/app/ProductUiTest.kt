@@ -583,14 +583,21 @@ class ProductUiTest {
     }
 
     @Test @Config(qualifiers = "w320dp-h640dp-port-xhdpi")
-    fun compactDeviceRowExposesEachToolWithoutOpeningAMenu() {
+    fun compactDeviceRowStartsRemoteControlAndKeepsToolsInMore() {
         ready()
         addDevice(name = "Studio")
+        val identity = app.onNodeWithText("Studio")
+        identity.assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        app.saveUiShot("devices-320")
+        identity.performClick()
+        text(R.string.connect_password).assertIsDisplayed()
+        app.onNodeWithText("123 456 789").assertIsDisplayed()
+        text(R.string.session_cancel).performClick()
         for (label in listOf(R.string.device_files, R.string.device_terminal, R.string.device_control)) {
-            val action = app.onNodeWithContentDescription(app.activity.getString(label) + " · Studio · 123 456 789")
-            action.performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
-            app.saveUiShot("devices-320")
-            action.performClick()
+            app.onNodeWithContentDescription(app.activity.getString(label) + " · Studio · 123 456 789").assertDoesNotExist()
+            text(label).assertDoesNotExist()
+            icon(R.string.recent_more, "Studio").assertHeightIsAtLeast(48.dp).performClick()
+            text(label).assertIsDisplayed().performClick()
             text(R.string.connect_password).assertIsDisplayed()
             text(R.string.connect_button).assertIsNotEnabled()
             text(R.string.session_cancel).performClick()

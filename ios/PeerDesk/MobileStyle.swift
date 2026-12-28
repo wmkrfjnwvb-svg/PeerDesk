@@ -250,32 +250,6 @@ struct ConnectionActions: View {
     }
 }
 
-/// On compact screens the identity and menu stay together above the actions.
-struct DeviceRow<Identity: View, Options: View>: View {
-    let inline: Bool
-    let prefix: String
-    let destination: String
-    let choose: (DeviceAction) -> Void
-    @ViewBuilder let identity: () -> Identity
-    @ViewBuilder let options: () -> Options
-
-    var body: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 6) {
-                identity().frame(maxWidth: .infinity, alignment: .leading)
-                if inline { actions.frame(width: 296) }
-                options().accessibilityValue(Text(verbatim: destination))
-            }
-            if !inline { actions }
-        }
-        .padding(.vertical, inline ? 14 : 8)
-    }
-
-    private var actions: some View {
-        ConnectionActions(prefix: prefix, destination: destination, choose: choose)
-    }
-}
-
 func shortcutName(_ key: String) -> Text {
     switch key {
     case "↑": return Text("Up arrow")

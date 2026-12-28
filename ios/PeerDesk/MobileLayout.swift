@@ -233,7 +233,6 @@ struct DevicePageLayout {
     let margin: CGFloat
     let twoColumns: Bool
     let columnWidth: CGFloat
-    let inlineDeviceActions: Bool
     let inlineFilters: Bool
 
     init(width: CGFloat, largeType: Bool, hasOptions: Bool = true) {
@@ -242,7 +241,6 @@ struct DevicePageLayout {
         twoColumns = hasOptions && available >= 780 && !largeType
         let maximum: CGFloat = twoColumns ? 792 : hasOptions ? 680 : 960
         columnWidth = min(maximum, max(0, available - (twoColumns ? Self.optionsWidth + Self.gap : 0)))
-        inlineDeviceActions = columnWidth >= 600 && !largeType
         inlineFilters = columnWidth >= 490 && !largeType
     }
 }

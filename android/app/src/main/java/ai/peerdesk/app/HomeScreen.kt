@@ -525,8 +525,8 @@ private fun Devices(
             val caption = listOf(formatCode(device.code), os.caption, layout.group(layout.members[device.code])?.name.orEmpty()).filter(String::isNotBlank).joinToString("  ·  ")
             val identity = if (devices.count { it.name == device.name } > 1)
                 device.name + " · " + formatCode(device.code) else device.name
-            DeviceEntry(device.name, formatCode(device.code), caption, os, select = { launch(device.code, DeviceAction.Control) },
-                open = { launch(device.code, it) }, hardwareName = known?.name ?: device.name) {
+            DeviceEntry(device.name, caption, os, select = { launch(device.code, DeviceAction.Control) },
+                hardwareName = known?.name ?: device.name) {
                 IconButton({ change(device.copy(favorite = !device.favorite), false) }, enabled = ready, modifier = Modifier.size(48.dp)) {
                     if (device.favorite) Icon(Icons.Default.Star, stringResource(R.string.book_unfavorite, identity),
                         tint = MaterialTheme.colorScheme.primary)

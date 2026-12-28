@@ -51,9 +51,9 @@ struct DevicesScreen: View {
                             filters.frame(maxWidth: page.inlineFilters ? 330 : .infinity)
                         }
                     }
-                    group(local, owner: nil, inline: page.inlineDeviceActions)
+                    group(local, owner: nil)
                     if let user = account.profile {
-                        group(account.book, owner: user.session, inline: page.inlineDeviceActions)
+                        group(account.book, owner: user.session)
                     } else {
                         NavigationLink { AccountScreen() } label: {
                             HStack(spacing: 12) {
@@ -154,7 +154,7 @@ struct DevicesScreen: View {
         }
     }
 
-    private func group(_ book: DeviceBook, owner: String?, inline: Bool) -> some View {
+    private func group(_ book: DeviceBook, owner: String?) -> some View {
         let key = owner ?? "local"
         let layout = organization(owner)
         let selected = selections[key].flatMap { $0.isEmpty || layout.group($0) != nil ? $0 : nil }
@@ -224,7 +224,7 @@ struct DevicesScreen: View {
             } else {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(entries) { entry in
-                        deviceCard(entry, owner: owner, inline: inline, group: layout.group(layout.members[entry.code])?.name)
+                        deviceCard(entry, owner: owner, group: layout.group(layout.members[entry.code])?.name)
                     }
                 }.disabled(suspended)
             }
@@ -267,33 +267,42 @@ struct DevicesScreen: View {
         }
     }
 
-    private func deviceCard(_ entry: BookEntry, owner: String?, inline: Bool, group: String?) -> some View {
+    private func deviceCard(_ entry: BookEntry, owner: String?, group: String?) -> some View {
         let recent = session.history.devices.first { $0.code == entry.code && $0.server == session.form.endpoint }
         let code: String = [entry.code.prefix(3), entry.code.dropFirst(3).prefix(3), entry.code.suffix(3)].joined(separator: " ")
         let os = recent?.os ?? ""
         let detail = [code, os, group ?? ""].filter { !$0.isEmpty }.joined(separator: "  ·  ")
-        return DeviceRow(inline: inline, prefix: "device.inline.", destination: entry.name + " · " + code,
-                         choose: { select(entry.code, $0) }) {
+        return HStack(spacing: 6) {
             Button { select(entry.code, .desktop) } label: {
                 HStack(spacing: 12) {
                     if !typeSize.isAccessibilitySize {
                         DeviceArtwork(peer: recent)
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(verbatim: entry.name).font(.headline).lineLimit(2).truncationMode(.middle)
-                            if entry.favorite {
-                                Image(systemName: "star.fill").font(.caption).foregroundStyle(Color.peerWarning)
-                                    .accessibilityLabel("Favorite")
-                            }
-                        }
+                        Text(verbatim: entry.name).font(.headline).lineLimit(2).truncationMode(.middle)
                         Text(verbatim: detail).font(.footnote.monospacedDigit()).foregroundStyle(Color.peerMuted)
                             .lineLimit(typeSize.isAccessibilitySize ? 3 : 2).minimumScaleFactor(0.9)
                     }
                     Spacer(minLength: 0)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityHint("Remote control")
-        } options: {
+                }
+                .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+                .padding(.vertical, 5).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Remote control")
+            .accessibilityIdentifier("device.connect." + entry.code)
+            Button {
+                var copy = entry
+                copy.favorite.toggle()
+                change(copy, owner: owner)
+            } label: {
+                Image(systemName: entry.favorite ? "star.fill" : "star")
+                    .font(.body).foregroundStyle(entry.favorite ? Color.peerAction : Color.peerMuted)
+                    .toolTarget()
+            }
+            .accessibilityLabel(entry.favorite ? Text("Unfavorite") : Text("Favorite"))
+            .accessibilityValue(Text(verbatim: entry.name + " · " + code))
+            .accessibilityIdentifier("device.favorite." + entry.code)
             Menu {
                 ForEach(DeviceAction.allCases) { action in
                     Button { select(entry.code, action) } label: { Label(action.title, systemImage: action.icon) }
@@ -303,20 +312,13 @@ struct DevicesScreen: View {
                     Label("Move to group", systemImage: "folder")
                 }
                 Button { editor = Selection(owner: owner, entry: entry) } label: { Label("Rename", systemImage: "pencil") }
-                Button {
-                    var copy = entry
-                    copy.favorite.toggle()
-                    change(copy, owner: owner)
-                } label: {
-                    if entry.favorite { Label("Unfavorite", systemImage: "star.slash") }
-                    else { Label("Favorite", systemImage: "star") }
-                }
                 Button(role: .destructive) { deletion = Selection(owner: owner, entry: entry) } label: {
                     Label("Remove", systemImage: "trash")
                 }
             } label: {
                 Image(systemName: "ellipsis").toolGlyph().foregroundStyle(Color.peerMuted).toolTarget()
             }.accessibilityLabel("More actions")
+                .accessibilityValue(Text(verbatim: entry.name + " · " + code))
                 .accessibilityIdentifier("device.more")
         }
         .overlay(alignment: .top) { Divider() }
