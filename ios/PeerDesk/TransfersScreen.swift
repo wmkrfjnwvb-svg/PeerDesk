@@ -2,6 +2,10 @@ import SwiftUI
 
 struct TransfersScreen: View {
     var isTab = false
+    var openFiles: (() -> Void)? = nil
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var direction = 0
     @EnvironmentObject private var session: Session
 
     @State private var clearing = false
@@ -19,12 +23,29 @@ struct TransfersScreen: View {
                 Divider()
             }
             if session.transfers.isEmpty {
-                FileEmptyState(title: "No completed transfers", icon: "arrow.up.arrow.down")
+                if let openFiles { empty(openFiles) }
+                else { FileEmptyState(title: "No completed transfers", icon: "arrow.up.arrow.down") }
             } else {
-                List(session.transfers) { record in
+                if isTab {
+                    Picker("Transfers", selection: $direction) {
+                        Text("All").tag(0)
+                        Text("Uploads").tag(1)
+                        Text("Downloads").tag(2)
+                    }
+                    .pickerStyle(.segmented).padding(.horizontal, 18).padding(.vertical, 10)
+                }
+                let records = session.transfers.filter { direction == 0 || $0.upload == (direction == 1) }
+                if records.isEmpty {
+                    Text("No transfers in this direction.").font(.subheadline)
+                        .foregroundStyle(Color.peerMuted).padding(.vertical, 28)
+                }
+                List(records) { record in
                     HStack(spacing: 12) {
+                        let tint = record.upload ? Color.peerAction : Color.peerSuccess
                         Image(systemName: record.upload ? "arrow.up.to.line" : "arrow.down.to.line")
-                            .foregroundStyle(Color.peerAction)
+                            .foregroundStyle(tint)
+                            .frame(width: 38, height: 38)
+                            .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 11))
                             .accessibilityLabel(record.upload ? Text("Upload") : Text("Download"))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(verbatim: record.name).lineLimit(2).truncationMode(.middle)
@@ -52,7 +73,42 @@ struct TransfersScreen: View {
         .toolbar {
             if isTab && !session.transfers.isEmpty {
                 ToolbarItem(placement: .primaryAction) { clear }
+                if let openFiles {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(action: openFiles) { Image(systemName: "plus").toolTarget() }
+                            .accessibilityLabel("New transfer")
+                    }
+                }
             }
+        }
+    }
+
+    private func empty(_ action: @escaping () -> Void) -> some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 12) {
+                    if heightClass != .compact && typeSize < .xxLarge && proxy.size.height > 320 {
+                        ZStack(alignment: .bottomTrailing) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 80)).foregroundStyle(Color.peerPrimary.gradient)
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.headline.weight(.semibold)).foregroundStyle(.white)
+                                .frame(width: 38, height: 38)
+                                .background(Color.blue, in: Circle())
+                                .overlay(Circle().stroke(Color.peerPage, lineWidth: 3))
+                                .offset(x: 8, y: -6)
+                        }.accessibilityHidden(true).padding(.bottom, 8)
+                    }
+                    Text("No completed transfers").font(.headline)
+                    Text("Connect to a device to send or receive files.")
+                        .font(.subheadline).foregroundStyle(Color.peerMuted)
+                    Button(action: action) { Label("New transfer", systemImage: "folder") }
+                        .buttonStyle(PeerActionStyle()).padding(.top, 6)
+                        .accessibilityIdentifier("transfers.openFiles")
+                }
+                .multilineTextAlignment(.center).padding(.horizontal, 26).padding(.vertical, 16)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height * 0.82)
+            }.scrollBounceBehavior(.basedOnSize)
         }
     }
 

@@ -49,6 +49,14 @@ struct DeviceBook: Codable {
         }
     }
 
+    // A book entry has no server field. Suggest only peers that would resolve
+    // to the same endpoint when the user later opens this book.
+    func suggestions(in history: [RecentDevice], endpoint: String) -> [RecentDevice] {
+        guard devices.count < 200 else { return [] }
+        let saved = Set(devices.map(\.code))
+        return history.filter { $0.server == endpoint && !saved.contains($0.code) }
+    }
+
     mutating func save(_ entry: BookEntry) {
         remove(entry)
         devices.append(entry)

@@ -3,6 +3,21 @@ import XCTest
 @testable import PeerDesk
 
 final class ModelTests: XCTestCase {
+    func testBookSuggestionsFollowActiveServerAndNeverSaveAutomatically() throws {
+        var form = ConnectionForm()
+        form.code = "123456789"
+        let peer = RecentDevice(form: form, name: "Office", os: "Windows")
+        form.server = "studio.invalid"
+        let alternate = RecentDevice(form: form, name: "Home", os: "macOS")
+        var book = DeviceBook()
+        let items = [peer, alternate]
+        XCTAssertEqual(book.suggestions(in: items, endpoint: ""), [peer])
+        XCTAssertEqual(book.suggestions(in: items, endpoint: form.endpoint), [alternate])
+        XCTAssertTrue(book.devices.isEmpty)
+        book.save(try XCTUnwrap(BookEntry(code: peer.code, name: "My desk", favorite: false)))
+        XCTAssertTrue(book.suggestions(in: items, endpoint: form.endpoint).isEmpty)
+    }
+
     func testIdentityIsScopedToServerAndCode() {
         var form = ConnectionForm()
         form.code = "123-456 789"

@@ -5,6 +5,7 @@ struct ConnectScreen: View {
     let hasSidebar: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.locale) private var locale
     @State private var serverOpen = false
     @Binding var askingPassword: Bool
     @Binding var showingAccount: Bool
@@ -28,6 +29,7 @@ struct ConnectScreen: View {
                     content(page)
                     Text("Leaving PeerDesk ends the session.")
                         .font(.footnote).foregroundStyle(Color.peerMuted)
+                        .frame(maxWidth: .infinity).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: page.pageWidth, alignment: .leading)
                 .padding(.horizontal, page.margin)
@@ -87,7 +89,7 @@ struct ConnectScreen: View {
                                    : AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
         return axis {
             VStack(alignment: .leading, spacing: 24) {
-                credentials
+                credentials(page)
                 recent(page)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -105,8 +107,11 @@ struct ConnectScreen: View {
         askingPassword = true
     }
 
-    private var credentials: some View {
-        VStack(alignment: .leading, spacing: heightClass == .compact ? 6 : 14) {
+    private func credentials(_ page: DevicePageLayout) -> some View {
+        let chinese = locale.language.languageCode?.identifier == "zh"
+        let required: CGFloat = session.action == .desktop || chinese ? 306 : 358
+        let inline = typeSize <= .large && page.columnWidth >= required
+        return VStack(alignment: .leading, spacing: heightClass == .compact ? 6 : 12) {
             if !hasSidebar { heading }
             ConnectionActions(prefix: "home.mode.", selection: session.action, choose: session.selectTool)
             HStack(spacing: 4) {
@@ -136,21 +141,38 @@ struct ConnectScreen: View {
                     }
                     .labelStyle(.iconOnly).buttonBorderShape(.roundedRectangle).frame(minWidth: 44, minHeight: 44)
                 }
+                if inline { connectButton(inline: true) }
             }
             .padding(.leading, 14).padding(.trailing, 5).padding(.vertical, 5)
-            .inputSurface(focused: field == .code, warning: showCodeError)
+            .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 15))
+            .overlay {
+                RoundedRectangle(cornerRadius: 15)
+                    .strokeBorder(showCodeError ? Color.peerDanger : field == .code ? Color.peerAction : Color.peerLine,
+                                  lineWidth: field == .code ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
             if showCodeError {
                 Label("Enter a 9-digit device code.", systemImage: "exclamationmark.circle")
                     .font(.footnote).foregroundStyle(Color.peerWarning)
             }
-            Button(action: requestPassword) {
-                Label(session.action.primaryTitle, systemImage: "arrow.right")
-                    .font(.body.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(PeerActionStyle())
-            .accessibilityIdentifier("connect")
+            if !inline { connectButton(inline: false) }
         }
+    }
+
+    private func connectButton(inline: Bool) -> some View {
+        Button(action: requestPassword) {
+            HStack(spacing: 6) {
+                Text(session.action.primaryTitle)
+                if session.action == .desktop || !inline {
+                    Image(systemName: "arrow.right").font(.footnote.weight(.semibold))
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .fixedSize(horizontal: inline, vertical: true)
+            .frame(maxWidth: inline ? nil : .infinity)
+        }
+        .buttonStyle(PeerActionStyle())
+        .accessibilityIdentifier("connect")
     }
 
     private func connect(_ device: RecentDevice, action: DeviceAction) {
@@ -170,7 +192,7 @@ struct ConnectScreen: View {
         }
         let platforms = Set(session.history.devices.map(\.os).filter { !$0.isEmpty }).sorted()
         return VStack(alignment: .leading, spacing: 0) {
-            let heading = page.inlineFilters ? AnyLayout(HStackLayout(spacing: 8))
+            let heading = (page.inlineFilters || (page.columnWidth >= 340 && typeSize <= .large)) ? AnyLayout(HStackLayout(spacing: 8))
                                              : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             heading {
                 VStack(alignment: .leading, spacing: 2) {
@@ -180,49 +202,24 @@ struct ConnectScreen: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                        TextField("Search", text: $search).textInputAutocapitalization(.never)
-                            .autocorrectionDisabled().accessibilityIdentifier("home.search")
-                            .focused($field, equals: .search).submitLabel(.search)
-                            .onSubmit { field = nil }
-                        if !search.isEmpty {
-                            Button { search = "" } label: {
-                                Image(systemName: "xmark.circle.fill").toolGlyph().toolTarget()
-                            }.accessibilityLabel("Clear search")
-                        }
-                    }
-                    .font(.subheadline).padding(.leading, 10).padding(.trailing, search.isEmpty ? 10 : 0)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .inputSurface(focused: field == .search, inset: true)
-                    Menu {
-                        Button("All devices") { platform = "" }
-                        ForEach(platforms, id: \.self) { option in
-                            Button { platform = option } label: {
-                                if platform == option { Label(option, systemImage: "checkmark") }
-                                else { Text(verbatim: option) }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: platform.isEmpty ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
-                            .toolGlyph().toolTarget()
-                    }
-                    .accessibilityLabel("Filter devices")
-                    .accessibilityValue(platform.isEmpty ? Text("All devices") : Text(verbatim: platform))
-                    .disabled(platforms.isEmpty)
+                if !session.history.devices.isEmpty {
+                    recentSearch(platforms: platforms)
+                        .frame(maxWidth: page.inlineFilters ? 290 : (page.columnWidth >= 340 && typeSize <= .large) ? 186 : .infinity)
                 }
-                .frame(maxWidth: page.inlineFilters ? 290 : .infinity)
             }
             .padding(.bottom, 10)
             .onChange(of: platforms) { _, current in
                 if !current.contains(platform) { platform = "" }
             }
-            Divider()
+            if !session.history.devices.isEmpty { Divider() }
             if devices.isEmpty {
                 if session.history.devices.isEmpty {
-                    Text("No recent devices").font(.subheadline).foregroundStyle(Color.peerMuted)
-                        .padding(.vertical, 18)
+                    VStack(spacing: 9) {
+                        if heightClass != .compact && typeSize < .xxLarge { EmptyDevicesArtwork().padding(.bottom, 8) }
+                        Text("No recent devices").font(.subheadline.weight(.semibold))
+                        Text("Devices you connect to will appear here.").font(.footnote).foregroundStyle(Color.peerMuted)
+                    }
+                    .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 20)
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("No matching devices").font(.subheadline).foregroundStyle(Color.peerMuted)
@@ -249,6 +246,41 @@ struct ConnectScreen: View {
         }
     }
 
+    private func recentSearch(platforms: [String]) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                TextField("Search", text: $search).textInputAutocapitalization(.never)
+                    .autocorrectionDisabled().accessibilityIdentifier("home.search")
+                    .focused($field, equals: .search).submitLabel(.search)
+                    .onSubmit { field = nil }
+                if !search.isEmpty {
+                    Button { search = "" } label: {
+                        Image(systemName: "xmark.circle.fill").toolGlyph().toolTarget()
+                    }.accessibilityLabel("Clear search")
+                }
+            }
+            .font(.subheadline).padding(.leading, 10).padding(.trailing, search.isEmpty ? 10 : 0)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .inputSurface(focused: field == .search, inset: true)
+            Menu {
+                Button("All devices") { platform = "" }
+                ForEach(platforms, id: \.self) { option in
+                    Button { platform = option } label: {
+                        if platform == option { Label(option, systemImage: "checkmark") }
+                        else { Text(verbatim: option) }
+                    }
+                }
+            } label: {
+                Image(systemName: platform.isEmpty ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+                    .toolGlyph().toolTarget()
+            }
+            .accessibilityLabel("Filter devices")
+            .accessibilityValue(platform.isEmpty ? Text("All devices") : Text(verbatim: platform))
+            .disabled(platforms.isEmpty)
+        }
+    }
+
     private func recentRow(_ device: RecentDevice, inline: Bool) -> some View {
         let destination = [device.name, device.formattedCode, device.server]
             .filter { !$0.isEmpty }.joined(separator: " · ")
@@ -264,6 +296,7 @@ struct ConnectScreen: View {
             .accessibilityHint("Use this device code")
         } options: {
             Menu {
+                if !device.server.isEmpty { Text(verbatim: device.server) }
                 ForEach(DeviceAction.allCases) { action in
                     Button { connect(device, action: action) } label: {
                         Label(action.title, systemImage: action.icon)
@@ -280,8 +313,7 @@ struct ConnectScreen: View {
     private func deviceLabel(_ device: RecentDevice) -> some View {
         HStack(spacing: 12) {
             if !typeSize.isAccessibilitySize {
-                Image(systemName: device.os == "macOS" ? "laptopcomputer" : "desktopcomputer")
-                    .font(.title2).frame(width: 32).accessibilityHidden(true)
+                DeviceArtwork(peer: device)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: device.name.isEmpty ? device.formattedCode : device.name)
@@ -289,9 +321,14 @@ struct ConnectScreen: View {
                 let details = [device.name.isEmpty ? "" : device.formattedCode, device.os]
                     .filter { !$0.isEmpty }.joined(separator: "  ·  ")
                 if !details.isEmpty { Text(verbatim: details).font(.caption.monospacedDigit()).foregroundStyle(Color.peerMuted) }
-                if !device.server.isEmpty {
-                    Text(verbatim: device.server).lineLimit(1).truncationMode(.middle)
-                        .font(.caption).foregroundStyle(Color.peerMuted)
+                if device.server != session.form.endpoint || session.history.devices.contains(where: {
+                    $0.code == device.code && $0.server != device.server
+                }) {
+                    Group {
+                        if device.server.isEmpty { Text("PeerDesk server") }
+                        else { Text(verbatim: device.server) }
+                    }
+                    .lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(Color.peerMuted)
                 }
             }
             Spacer(minLength: 0)

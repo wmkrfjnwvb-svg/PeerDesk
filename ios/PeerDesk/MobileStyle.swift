@@ -76,7 +76,7 @@ struct PeerActionStyle: ButtonStyle {
             .padding(.horizontal, 12).padding(.vertical, 6)
             .frame(minWidth: 44, minHeight: 44)
             .foregroundStyle(subtle ? Color.peerAction : Color.peerOnPrimary)
-            .background(subtle ? Color.peerSoft : Color.peerPrimary, in: RoundedRectangle(cornerRadius: 8))
+            .background(subtle ? Color.peerSoft : Color.peerPrimary, in: RoundedRectangle(cornerRadius: 11))
             .opacity(!enabled ? 0.48 : configuration.isPressed ? 0.78 : 1)
             .contentShape(Rectangle())
     }
@@ -105,8 +105,8 @@ extension View {
     }
 
     func inputSurface(focused: Bool, warning: Bool = false, inset: Bool = false) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let edge = warning ? Color.peerWarning : focused ? Color.peerAction : Color.peerFieldStroke
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let edge = warning ? Color.peerWarning : focused ? Color.peerAction : inset ? Color.peerEdge : Color.peerLine
         return background(inset ? Color.peerInset : Color.peerField, in: shape)
             .overlay(shape.strokeBorder(edge, lineWidth: warning || focused ? 2 : 1).allowsHitTesting(false))
     }
@@ -146,6 +146,45 @@ struct RailCaption: View {
     }
 }
 
+/// The images are application assets, never previews of a user's remote screen.
+struct DeviceArtwork: View {
+    let peer: RecentDevice?
+
+    private var asset: String? {
+        guard let peer else { return nil }
+        switch peer.os {
+        case "macOS": return peer.name.localizedCaseInsensitiveContains("book") ? "DeskLaptop" : "DeskStudio"
+        case "Windows": return "DeskMonitor"
+        case "Linux": return "DeskServer"
+        default: return nil
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let asset {
+                Image(asset).resizable().scaledToFit()
+            } else {
+                Image(systemName: peer?.os == "Android" ? "smartphone" : "desktopcomputer")
+                    .font(.title2).foregroundStyle(Color.peerMuted)
+            }
+        }
+        .frame(width: 50, height: 42)
+        .accessibilityHidden(true)
+    }
+}
+
+struct EmptyDevicesArtwork: View {
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Image("DeskMonitor").resizable().scaledToFit()
+                .frame(width: 106, height: 85).padding(.trailing, 32).padding(.bottom, 6)
+            Image("DeskLaptop").resizable().scaledToFit().frame(width: 82, height: 66)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 /// Keep the same three actions in the same order on the connection form,
 /// recent devices and the address book. No hidden horizontal scrolling.
 struct ConnectionActions: View {
@@ -170,28 +209,30 @@ struct ConnectionActions: View {
                             Label(action.title, systemImage: action.icon)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 10)
-                        } else if selection != nil && heightClass != .compact {
-                            VStack(spacing: 4) {
-                                Image(systemName: action.icon).toolGlyph()
-                                Text(action.title).multilineTextAlignment(.center)
-                                    .lineLimit(2).minimumScaleFactor(0.9)
-                            }
-                            .padding(.vertical, 8)
                         } else {
                             HStack(spacing: 5) {
                                 if typeSize <= .large { Image(systemName: action.icon).font(.footnote) }
-                                Text(short).multilineTextAlignment(.center).lineLimit(2)
+                                Text(short).multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.86)
                             }
                         }
                     }
                     .font(.subheadline.weight(emphasized ? .semibold : .medium))
-                    .foregroundStyle(active ? Color.peerInk : selection == nil ? Color.peerAction : Color.peerMuted)
+                    .foregroundStyle(emphasized ? Color.peerAction : selection == nil ? Color.peerInk : Color.peerMuted)
                     .frame(maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
                     .background {
-                        if active {
-                            RoundedRectangle(cornerRadius: 8).fill(Color.peerSurface)
-                                .shadow(color: .black.opacity(0.11), radius: 2, y: 1)
-                        } else if emphasized { RoundedRectangle(cornerRadius: 8).fill(Color.peerSoft) }
+                        if stacked && active {
+                            RoundedRectangle(cornerRadius: 10).fill(Color.peerSoft)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if active && !stacked {
+                            Capsule().fill(Color.peerAction).frame(height: 3).padding(.horizontal, 10)
+                        }
+                    }
+                    .overlay(alignment: .leading) {
+                        if !stacked && selection == nil && action != .desktop {
+                            Rectangle().fill(Color.peerEdge).frame(width: 1, height: 16)
+                        }
                     }
                     .modifier(SelectionOutline(selected: active))
                     .contentShape(Rectangle())
@@ -203,8 +244,7 @@ struct ConnectionActions: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .padding(selection == nil ? 0 : 4)
-        .background(selection == nil ? Color.clear : Color.peerInset, in: RoundedRectangle(cornerRadius: 10))
+        .background(selection == nil ? Color.peerInset : Color.clear, in: RoundedRectangle(cornerRadius: 11))
     }
 }
 

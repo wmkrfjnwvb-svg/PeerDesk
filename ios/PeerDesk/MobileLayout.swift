@@ -104,7 +104,10 @@ struct AssistantLayout {
         let preferred: CGFloat = expandedDetails ? 275 : 198
         let above = lower < preferred && upper > lower
         let height = min(preferred, max(upper, lower))
-        let x = min(max(8, meterX(in: toolbar) - width / 2), canvas.width - width - 8)
+        // Match the strip's leading edge. Centering the entire sheet on the
+        // signal pushes it noticeably to the left on a landscape phone.
+        let leading = vertical ? meterX(in: toolbar) - width / 2 : toolbar.minX
+        let x = max(0, min(max(8, leading), canvas.width - width - 8))
         if height < 120 || vertical {
             let h = max(0, min(preferred, canvas.height - 16))
             return CGRect(x: x, y: (canvas.height - h) / 2, width: width, height: h)

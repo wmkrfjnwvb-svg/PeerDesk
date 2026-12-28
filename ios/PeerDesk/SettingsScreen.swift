@@ -47,7 +47,7 @@ struct SettingsScreen: View {
                     case .about: about
                     }
                 }.frame(maxWidth: 720).padding(.horizontal, 16).padding(.vertical, 12).frame(maxWidth: .infinity)
-            }.id(page).scrollDismissesKeyboard(.interactively)
+            }.id(page).scrollDismissesKeyboard(.interactively).background(Color.peerNav)
         }
         .modifier(MainPageBackground())
         .background(Color.peerBackground)
@@ -90,7 +90,7 @@ struct SettingsScreen: View {
                 .padding(.horizontal, 6).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .overlay(alignment: .bottom) {
-                    if item == page { Rectangle().fill(Color.peerAction).frame(height: 2) }
+                    if item == page { Capsule().fill(Color.peerAction).frame(width: 30, height: 3) }
                 }
                 .contentShape(Rectangle())
         }
@@ -99,26 +99,54 @@ struct SettingsScreen: View {
 
     private func theme(_ title: LocalizedStringKey, id: String) -> some View {
         let selected = appearance == id
+        let large = typeSize >= .xxLarge
         return Button {
             appearance = id
         } label: {
-            Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
-                .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .foregroundStyle(selected ? Color.peerInk : Color.peerMuted)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 7).fill(Color.peerSurface)
-                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+            VStack(spacing: 7) {
+                if !large {
+                    ThemeSample(mode: id)
+                        .padding(5)
+                        .background(selected ? Color.peerSoft : Color.peerInset, in: RoundedRectangle(cornerRadius: 11))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11)
+                                .strokeBorder(selected ? Color.peerAction : Color.peerEdge, lineWidth: selected ? 2 : 1)
+                        }
+                        .accessibilityHidden(true)
+                }
+                HStack {
+                    Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
+                    if large {
+                        Spacer(minLength: 0)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle").accessibilityHidden(true)
+                    }
                 }
             }
-            .modifier(SelectionOutline(selected: selected))
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .foregroundStyle(selected ? Color.peerAction : Color.peerMuted)
             .contentShape(Rectangle())
         }.accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var general: some View {
         VStack(alignment: .leading, spacing: 16) {
+            NavigationLink { AccountScreen() } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "person.fill").font(.body).foregroundStyle(Color.peerAction)
+                        .frame(width: 38, height: 38).background(Color.peerSoft, in: Circle())
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let user = account.profile {
+                            Text(verbatim: user.name).font(.headline).foregroundStyle(.primary)
+                            Text("Account devices").font(.footnote).foregroundStyle(Color.peerMuted)
+                        } else {
+                            Text("Sign in").font(.headline).foregroundStyle(.primary)
+                            Text("Sign in to sync your devices.").font(.footnote).foregroundStyle(Color.peerMuted)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).settingGroup()
             if let link = URL(string: UIApplication.openSettingsURLString) {
                 Link(destination: link) {
                     HStack(spacing: 12) {
@@ -135,50 +163,30 @@ struct SettingsScreen: View {
                         .foregroundStyle(Color.peerInk).padding(.horizontal, 10).frame(minHeight: 44)
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.peerLine))
                     }
-                }.disabled(AppRuntime.offline).padding(.vertical, 4)
+                }.disabled(AppRuntime.offline).settingGroup()
             }
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Appearance").font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
-                    Text("Choose the app color scheme").font(.caption).foregroundStyle(Color.peerMuted)
-                }
+                Text("Appearance").font(.headline).foregroundStyle(Color.peerInk)
                 let layout = typeSize >= .xxLarge
-                    ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+                    ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 10))
                 layout {
                     theme("Light", id: "light")
                     theme("Dark", id: "dark")
                     theme("System", id: "system")
                 }
-                .padding(4)
-                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 10))
-            }.card()
-            Toggle(isOn: $reduceMotion) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Reduce motion").font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
-                    Text("Limit toolbar and transition animations.").font(.caption).foregroundStyle(Color.peerMuted)
-                }
-            }.card()
-            NavigationLink { AccountScreen() } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "person.crop.circle").font(.title2).frame(width: 24)
+                Divider()
+                Toggle(isOn: $reduceMotion) {
                     VStack(alignment: .leading, spacing: 4) {
-                        if let user = account.profile {
-                            Text(verbatim: user.name).font(.headline).foregroundStyle(.primary)
-                            Text("Account devices").font(.footnote).foregroundStyle(Color.peerMuted)
-                        } else {
-                            Text("Sign in").font(.headline).foregroundStyle(.primary)
-                            Text("Sign in to sync your devices.").font(.footnote).foregroundStyle(Color.peerMuted)
-                        }
+                        Text("Reduce motion").font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
+                        Text("Limit toolbar and transition animations.").font(.caption).foregroundStyle(Color.peerMuted)
                     }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).card()
+                }.frame(minHeight: 44)
+            }.settingGroup()
             VStack(alignment: .leading, spacing: 10) {
                 caption("Touch gestures", "hand.tap")
                 TouchGuide()
                     .frame(maxWidth: .infinity, alignment: .leading)
-            }.card()
+            }.settingGroup()
         }
     }
 
@@ -191,7 +199,7 @@ struct SettingsScreen: View {
                 Divider()
                 Text("iOS does not allow remote control of other apps on this device.")
                     .font(.footnote).foregroundStyle(Color.peerMuted)
-            }.frame(maxWidth: .infinity, alignment: .leading).card()
+            }.frame(maxWidth: .infinity, alignment: .leading).settingGroup()
             VStack(alignment: .leading, spacing: 10) {
                 caption("Privacy", "lock.shield")
                 Text("Remembered passwords stay in this device’s Keychain and are not synced with your account.")
@@ -223,7 +231,7 @@ struct SettingsScreen: View {
                     Spacer()
                     Text(verbatim: "\(session.history.devices.count)").foregroundStyle(Color.peerMuted)
                 }.frame(minHeight: 44)
-            }.card()
+            }.settingGroup()
         }
     }
 
@@ -293,7 +301,7 @@ struct SettingsScreen: View {
                 }
             }
             if saved { Label("Saved", systemImage: "checkmark.circle.fill").font(.footnote).foregroundStyle(Color.peerSuccess) }
-        }.card()
+        }.settingGroup()
     }
 
     private var about: some View {
@@ -344,7 +352,7 @@ struct SettingsScreen: View {
                     }.frame(minHeight: 44)
                 }.accessibilityIdentifier("about.website")
             }
-        }.card()
+        }.settingGroup()
     }
 
     private func caption(_ title: LocalizedStringKey, _ icon: String) -> some View {
@@ -352,5 +360,55 @@ struct SettingsScreen: View {
             Image(systemName: icon).frame(width: 24).accessibilityHidden(true)
             Text(title).font(.body.weight(.medium))
         }.accessibilityAddTraits(.isHeader)
+    }
+}
+
+private extension View {
+    func settingGroup() -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16).padding(.vertical, 14)
+            .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+private struct ThemeSample: View {
+    let mode: String
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .trailing) {
+                preview(dark: mode == "dark")
+                if mode == "system" {
+                    preview(dark: true).mask(alignment: .trailing) {
+                        Rectangle().frame(width: proxy.size.width * 0.5)
+                    }
+                }
+            }
+        }
+        .aspectRatio(1.6, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func preview(dark: Bool) -> some View {
+        let paper = dark ? Color(white: 0.15) : Color.white
+        let rail = dark ? Color(white: 0.28) : Color(white: 0.93)
+        let ink = dark ? Color(white: 0.70) : Color(white: 0.76)
+        let accent = dark ? Color(red: 0.56, green: 0.71, blue: 1) : Color.blue
+        return GeometryReader { proxy in
+            let w = proxy.size.width
+            let h = proxy.size.height
+            ZStack(alignment: .topLeading) {
+                paper
+                RoundedRectangle(cornerRadius: 3).fill(rail)
+                    .frame(width: w * 0.17, height: h * 0.84).offset(x: w * 0.04, y: h * 0.08)
+                Capsule().fill(accent).frame(width: w * 0.12, height: h * 0.1).offset(x: w * 0.065, y: h * 0.19)
+                Capsule().fill(ink).frame(width: w * 0.35, height: h * 0.07).offset(x: w * 0.29, y: h * 0.18)
+                RoundedRectangle(cornerRadius: 3).fill(rail)
+                    .frame(width: w * 0.63, height: h * 0.22).offset(x: w * 0.29, y: h * 0.39)
+                RoundedRectangle(cornerRadius: 2).fill(accent)
+                    .frame(width: w * 0.17, height: h * 0.16).offset(x: w * 0.73, y: h * 0.42)
+                Capsule().fill(ink).frame(width: w * 0.44, height: h * 0.06).offset(x: w * 0.29, y: h * 0.75)
+            }
+        }
     }
 }

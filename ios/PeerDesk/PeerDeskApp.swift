@@ -150,7 +150,11 @@ private struct Home: View {
                 if session.idle && session.form.code.count == 9 { askingPassword = true }
             }
         case .transfers:
-            TransfersScreen(isTab: true)
+            TransfersScreen(isTab: true, openFiles: {
+                showingAccount = false
+                session.selectTool(.files)
+                tab = .connect
+            })
         case .settings:
             SettingsScreen(session: session)
         }

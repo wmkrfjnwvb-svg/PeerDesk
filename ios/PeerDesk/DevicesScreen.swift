@@ -4,6 +4,7 @@ private struct Selection: Identifiable {
     let id = UUID()
     let owner: String?
     let entry: BookEntry?
+    var suggestion: RecentDevice? = nil
 }
 
 struct DevicesScreen: View {
@@ -30,10 +31,11 @@ struct DevicesScreen: View {
                                           : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    axis {
-                        newButton
-                        if page.inlineFilters { Spacer(minLength: 0) }
-                        filters.frame(maxWidth: page.inlineFilters ? 330 : .infinity)
+                    if !local.devices.isEmpty || account.profile != nil || !search.isEmpty || favorites {
+                        axis {
+                            if page.inlineFilters { newButton; Spacer(minLength: 0) }
+                            filters.frame(maxWidth: page.inlineFilters ? 330 : .infinity)
+                        }
                     }
                     group(local, owner: nil, inline: page.inlineDeviceActions)
                     if let user = account.profile {
@@ -50,6 +52,9 @@ struct DevicesScreen: View {
                                 Image(systemName: "chevron.right").font(.footnote)
                             }.frame(minHeight: 44)
                         }.card()
+                    }
+                    if !page.inlineFilters || (local.devices.isEmpty && account.profile == nil) {
+                        newButton.frame(maxWidth: .infinity)
                     }
                     if let message = account.message {
                         Label(message, systemImage: "info.circle").font(.footnote).foregroundStyle(Color.peerMuted)
@@ -86,14 +91,14 @@ struct DevicesScreen: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { target in
-            Text(verbatim: target.entry?.name ?? "")
+            Text(verbatim: target.entry?.name ?? target.suggestion?.name ?? "")
             if target.owner != nil { Text("This removes it from the account on all devices.") }
         }
     }
 
     private var newButton: some View {
-        Button(action: newConnection) { Label("New connection", systemImage: "plus") }
-            .buttonStyle(PeerActionStyle())
+        Button(action: newConnection) { Label("New connection", systemImage: "desktopcomputer") }
+            .buttonStyle(PeerActionStyle(subtle: true))
     }
 
     private var filters: some View {
@@ -128,46 +133,51 @@ struct DevicesScreen: View {
     private func group(_ book: DeviceBook, owner: String?, inline: Bool) -> some View {
         let entries = book.matching(search).filter { !favorites || $0.favorite }
         let suspended = owner != nil && (account.busy || !account.loaded)
+        let suggestions = owner == nil && !favorites && search.isEmpty
+            ? book.suggestions(in: session.history.devices, endpoint: session.form.endpoint) : []
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                if owner == nil {
-                    if account.profile == nil { Text("All devices").font(.headline) }
-                    else { Text("On this device").font(.headline) }
-                }
-                else { Text("Account devices").font(.headline) }
-                Text(verbatim: "\(entries.count)").font(.subheadline.monospacedDigit()).foregroundStyle(Color.peerMuted)
-                Spacer(minLength: 0)
-                if owner != nil {
-                    if account.busy { ProgressView().frame(width: 44, height: 44) }
-                    else {
-                        Button { account.reload() } label: {
-                            Image(systemName: "arrow.clockwise").toolGlyph().toolTarget()
-                        }.accessibilityLabel("Reload account devices")
+            if owner != nil || !book.devices.isEmpty || account.profile != nil {
+                HStack(spacing: 8) {
+                    if owner == nil {
+                        if account.profile == nil { Text("All devices").font(.headline) }
+                        else { Text("On this device").font(.headline) }
                     }
-                    if book.devices.count < 200 {
-                        Button { editor = Selection(owner: owner, entry: nil) } label: {
-                            Image(systemName: "plus").toolGlyph().toolTarget()
-                        }.disabled(suspended).accessibilityLabel("Add account device")
+                    else { Text("Account devices").font(.headline) }
+                    Text(verbatim: "\(entries.count)").font(.subheadline.monospacedDigit()).foregroundStyle(Color.peerMuted)
+                    Spacer(minLength: 0)
+                    if owner != nil {
+                        if account.busy { ProgressView().frame(width: 44, height: 44) }
+                        else {
+                            Button { account.reload() } label: {
+                                Image(systemName: "arrow.clockwise").toolGlyph().toolTarget()
+                            }.accessibilityLabel("Reload account devices")
+                        }
+                        if book.devices.count < 200 {
+                            Button { editor = Selection(owner: owner, entry: nil) } label: {
+                                Image(systemName: "plus").toolGlyph().toolTarget()
+                            }.disabled(suspended).accessibilityLabel("Add account device")
+                        }
                     }
-                }
-            }.frame(minHeight: 36)
-            if entries.isEmpty && !suspended {
+                }.frame(minHeight: 36)
+            }
+            if entries.isEmpty && !suspended && suggestions.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: book.devices.isEmpty ? "desktopcomputer" : "magnifyingglass")
-                        .font(.title2).foregroundStyle(Color.peerMuted).accessibilityHidden(true)
                     if book.devices.isEmpty {
+                        if !typeSize.isAccessibilitySize { EmptyDevicesArtwork() }
                         Text("No devices yet").font(.subheadline).foregroundStyle(Color.peerMuted)
                         Text("Add the code shown on the computer you want to control.")
                             .font(.footnote).foregroundStyle(Color.peerMuted).multilineTextAlignment(.center)
                         Button { editor = Selection(owner: owner, entry: nil) } label: {
                             Label("Add device", systemImage: "plus")
-                        }.buttonStyle(PeerActionStyle(subtle: true))
+                        }.buttonStyle(PeerActionStyle())
                     } else {
+                        Image(systemName: "magnifyingglass").font(.title2)
+                            .foregroundStyle(Color.peerMuted).accessibilityHidden(true)
                         Text("No matching devices").font(.subheadline).foregroundStyle(Color.peerMuted)
                         Button("Reset filters") { search = ""; favorites = false }
                             .buttonStyle(PeerActionStyle(subtle: true))
                     }
-                }.frame(maxWidth: .infinity).padding(.vertical, 8).card()
+                }.frame(maxWidth: .infinity).padding(.vertical, 24)
             } else {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(entries) { entry in
@@ -175,29 +185,53 @@ struct DevicesScreen: View {
                     }
                 }.disabled(suspended)
             }
+            if !suggestions.isEmpty { suggestionsList(suggestions) }
+        }
+    }
+
+    private func suggestionsList(_ suggestions: [RecentDevice]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Add from recent devices").font(.headline).padding(.top, 8)
+            ForEach(suggestions) { peer in
+                Button {
+                    editor = Selection(owner: nil, entry: nil, suggestion: peer)
+                } label: {
+                    HStack(spacing: 12) {
+                        if !typeSize.isAccessibilitySize { DeviceArtwork(peer: peer) }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: peer.name.isEmpty ? peer.formattedCode : peer.name)
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(Color.peerInk)
+                                .lineLimit(2).truncationMode(.middle)
+                            let parts = [peer.name.isEmpty ? "" : peer.formattedCode, peer.os].filter { !$0.isEmpty }
+                            if !parts.isEmpty {
+                                Text(verbatim: parts.joined(separator: "  ·  ")).font(.footnote.monospacedDigit())
+                                    .foregroundStyle(Color.peerMuted)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "plus").font(.body.weight(.medium))
+                            .frame(width: 36, height: 36).background(Color.peerSoft, in: RoundedRectangle(cornerRadius: 11))
+                    }
+                    .frame(minHeight: 60).contentShape(Rectangle())
+                }
+                .accessibilityHint("Add device")
+                .accessibilityIdentifier("device.recent." + peer.code)
+                Divider()
+            }
         }
     }
 
     private func deviceCard(_ entry: BookEntry, owner: String?, inline: Bool) -> some View {
         let recent = session.history.devices.first { $0.code == entry.code && $0.server == session.form.endpoint }
         let code: String = [entry.code.prefix(3), entry.code.dropFirst(3).prefix(3), entry.code.suffix(3)].joined(separator: " ")
-        let icon: String
-        switch recent?.os {
-        case "macOS": icon = "laptopcomputer"
-        case "Android": icon = "smartphone"
-        case "Linux": icon = "server.rack"
-        default: icon = "desktopcomputer"
-        }
         let os = recent?.os ?? ""
-        let detail = os.isEmpty ? code : os + "   " + code
+        let detail = os.isEmpty ? code : code + "  ·  " + os
         return DeviceRow(inline: inline, prefix: "device.inline.", destination: entry.name + " · " + code,
                          choose: { select(entry.code, $0) }) {
             Button { select(entry.code, .desktop) } label: {
                 HStack(spacing: 12) {
                     if !typeSize.isAccessibilitySize {
-                        Image(systemName: icon).font(.title2)
-                            .frame(width: 32, height: 44)
-                            .accessibilityHidden(true)
+                        DeviceArtwork(peer: recent)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
@@ -265,8 +299,8 @@ private struct EntryEditor: View {
         self.target = target
         self.book = book
         self.save = save
-        _name = State(initialValue: target.entry?.name ?? "")
-        _code = State(initialValue: target.entry?.code ?? "")
+        _name = State(initialValue: target.entry?.name ?? target.suggestion?.name ?? "")
+        _code = State(initialValue: target.entry?.code ?? target.suggestion?.code ?? "")
         _favorite = State(initialValue: target.entry?.favorite ?? false)
     }
 

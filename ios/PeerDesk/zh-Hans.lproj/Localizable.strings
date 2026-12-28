@@ -184,9 +184,9 @@
 "Search" = "搜索设备";
 "Filter devices" = "筛选设备";
 "All devices" = "全部设备";
-"No recent devices" = "暂无最近连接";
+"No recent devices" = "还没有连接记录";
 "Transfers" = "传输";
-"No completed transfers" = "暂无已完成的传输";
+"No completed transfers" = "暂无传输记录";
 "Clear" = "清空";
 "Choose a file" = "选择文件";
 "Choose a remote folder before uploading." = "请先选择远端文件夹。";
@@ -283,3 +283,11 @@
 "Copy diagnostics" = "复制诊断";
 "Using" = "当前使用";
 "Rotate screen" = "旋转屏幕";
+"New transfer" = "发起传输";
+"Add from recent devices" = "从最近连接添加";
+"All" = "全部";
+"Uploads" = "上传";
+"Downloads" = "下载";
+"No transfers in this direction." = "这个方向还没有传输记录。";
+"Connect to a device to send or receive files." = "连接设备，在手机和电脑间收发文件。";
+"Devices you connect to will appear here." = "连接成功后，可在这里快速访问。";

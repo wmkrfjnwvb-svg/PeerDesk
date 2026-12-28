@@ -164,6 +164,9 @@ final class MobileLayoutTests: XCTestCase {
                     XCTAssertTrue(CGRect(origin: .zero, size: area).contains(panel))
                     XCTAssertTrue((panel.minX + 12 ... panel.maxX - 12).contains(layout.meterX(in: toolbar)))
                     XCTAssertLessThanOrEqual(panel.height, 198)
+                    if !layout.vertical && toolbar.width >= panel.width {
+                        XCTAssertEqual(panel.minX, toolbar.minX, accuracy: 1)
+                    }
                     if area.height >= 300 && y == 0 {
                         XCTAssertEqual(panel.minY, toolbar.maxY + 8)
                     }
