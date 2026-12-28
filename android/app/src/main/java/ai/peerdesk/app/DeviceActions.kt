@@ -53,11 +53,11 @@ internal val DeviceAction.icon: Int get() = when (this) {
     DeviceAction.Files -> R.drawable.ic_folder_outline
 }
 
-/** The title selects a target. Each labelled action launches its own tool. */
+/** Recent peers keep actions in More. Saved devices also expose explicit shortcuts. */
 @Composable
 internal fun DeviceEntry(
     name: String, code: String, detail: String, os: PeerOs, select: () -> Unit,
-    open: (DeviceAction) -> Unit, hardwareName: String = name, trailing: @Composable RowScope.() -> Unit,
+    open: ((DeviceAction) -> Unit)? = null, hardwareName: String = name, trailing: @Composable RowScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val identity = if (name == code) code else "$name · $code"
@@ -68,6 +68,7 @@ internal fun DeviceEntry(
         val withIcons = !showLabels || !stacked || maxWidth >= 300.dp * scale
         val badge = maxWidth >= 236.dp * scale
         @Composable fun RowScope.actions() {
+            if (open == null) return
             for (action in connectionModes) {
                 if (stacked && action != DeviceAction.Control) {
                     VerticalDivider(Modifier.height(15.dp), color = colors.outlineVariant)
@@ -93,8 +94,9 @@ internal fun DeviceEntry(
                 }
             }
         }
-        Column(Modifier.fillMaxWidth().padding(top = if (stacked) 7.dp else 0.dp, bottom = if (stacked) 10.dp else 0.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = if (stacked) 57.dp else 76.dp),
+        val stackedActions = stacked && open != null
+        Column(Modifier.fillMaxWidth().padding(top = if (stackedActions) 7.dp else 0.dp, bottom = if (stackedActions) 10.dp else 0.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = if (stackedActions) 57.dp else 74.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).heightIn(min = 48.dp)
                     .clickable(onClickLabel = stringResource(R.string.recent_select), onClick = select)
@@ -111,8 +113,7 @@ internal fun DeviceEntry(
                 if (!stacked) actions()
                 trailing()
             }
-            if (stacked) Row(Modifier.fillMaxWidth().padding(top = 4.dp)
-                .clip(RoundedCornerShape(11.dp)).background(colors.surfaceContainerLow),
+            if (stackedActions) Row(Modifier.fillMaxWidth().padding(top = 2.dp),
                 verticalAlignment = Alignment.CenterVertically) { actions() }
         }
     }
@@ -233,10 +234,7 @@ internal fun DeviceAuthorization(
                     } else TextButton(dismiss) { Text(stringResource(R.string.session_cancel)) }
                 }
                 @Composable fun submitButton(modifier: Modifier) {
-                    Button(onClick = { if (valid) submit() }, enabled = valid,
-                        modifier = modifier.heightIn(min = 50.dp),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        shape = RoundedCornerShape(11.dp), colors = actionColors()) {
+                    PhoneButton({ if (valid) submit() }, modifier, enabled = valid, fullWidth = !inline) {
                         Text(if (overlay) name else stringResource(R.string.connect_button), fontWeight = FontWeight.SemiBold)
                     }
                 }

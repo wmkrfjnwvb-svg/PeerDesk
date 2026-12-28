@@ -127,8 +127,8 @@ pub mod size {
     pub const TRACK_INSET: f32 = 3.0;
     /// 导航项的高度。
     pub const NAV_ITEM: f32 = 38.0;
-    /// 窗口顶栏高度，含四个页签和系统按钮。
-    pub const TITLE_BAR: f32 = 56.0;
+    /// 窗口顶栏高度，含拖动区和窗口操作。
+    pub const TITLE_BAR: f32 = 48.0;
     /// 状态圆点的直径。
     pub const DOT: f32 = 8.0;
     /// 细线、边框。

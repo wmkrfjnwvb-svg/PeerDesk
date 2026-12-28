@@ -29,13 +29,6 @@ internal val LocalReduceMotion = androidx.compose.runtime.compositionLocalOf { f
 
 internal val ControlShape = RoundedCornerShape(8.dp)
 
-@Composable
-internal fun actionColors() = ButtonDefaults.buttonColors(
-    containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
-    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-)
-
 internal fun Context.reducedMotion() = !ValueAnimator.areAnimatorsEnabled() ||
     getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
 

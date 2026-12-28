@@ -617,9 +617,13 @@ final class PeerDeskUITests: XCTestCase {
         tap(app.buttons["Reset filters"])
         XCTAssertEqual(filter.value as? String, "All devices")
         XCTAssertEqual(app.textFields["home.code"].value as? String, "000000001")
-        let shortcut = app.buttons["recent.inline.files"].firstMatch
-        XCTAssertTrue(shortcut.waitForExistence(timeout: 5))
-        XCTAssertTrue((shortcut.value as? String)?.contains("Studio") == true)
+        XCTAssertFalse(app.buttons["recent.inline.files"].firstMatch.exists)
+        let more = app.buttons["recent.more"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        XCTAssertTrue((more.value as? String)?.contains("Studio") == true)
+        tap(more)
+        XCTAssertTrue(app.buttons["Files"].firstMatch.waitForExistence(timeout: 4))
+        capture(app, "Recent device actions")
     }
 
     @MainActor

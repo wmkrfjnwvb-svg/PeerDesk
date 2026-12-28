@@ -58,11 +58,8 @@ internal fun WorkspaceDialog(
                         TextButton(onSecondary, Modifier.heightIn(min = 48.dp), shape = ControlShape) {
                             Text(dismissLabel)
                         }
-                        Button(onConfirm, Modifier.heightIn(min = 48.dp), enabled = confirmEnabled,
-                            shape = ControlShape, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            colors = if (destructive) ButtonDefaults.buttonColors(
-                                containerColor = colors.error, contentColor = colors.onError,
-                            ) else actionColors()) {
+                        PhoneButton(onConfirm, enabled = confirmEnabled,
+                            tone = if (destructive) PhoneButtonTone.Danger else PhoneButtonTone.Primary) {
                             Text(confirmLabel)
                         }
                     }

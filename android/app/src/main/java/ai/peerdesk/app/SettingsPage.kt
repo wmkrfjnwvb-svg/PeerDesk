@@ -358,7 +358,7 @@ private fun AboutApp(vm: PeerDeskViewModel) {
                     val known = status as? UpdateResult.Newer
                     Hint(if (known == null) stringResource(R.string.mobile_release_unknown)
                         else stringResource(R.string.mobile_release_available, known.version))
-                    Button({ open(STABLE_RELEASE_PAGE) }, shape = RoundedCornerShape(8.dp)) {
+                    PhoneButton({ open(STABLE_RELEASE_PAGE) }) {
                         Text(stringResource(if (known == null) R.string.mobile_release_view else R.string.mobile_release_get))
                     }
                 }

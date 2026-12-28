@@ -1,11 +1,17 @@
 package ai.peerdesk.app
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -117,14 +123,46 @@ internal fun EmptyWorkspace(title: Int, note: Int, compact: Boolean,
     }
 }
 
+internal enum class PhoneButtonTone { Primary, Soft, Outline, Danger }
+
+/** Keep a 48 dp hit target around a lighter 38 dp control. Text may grow with the system font. */
 @Composable
-internal fun PhoneAction(title: Int, icon: Int, enabled: Boolean = true, onClick: () -> Unit) {
-    Button(onClick, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp),
-        colors = actionColors(), shape = RoundedCornerShape(12.dp),
-        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp)) {
-        Icon(painterResource(icon), null, Modifier.size(19.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(stringResource(title), textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold)
+internal fun PhoneButton(
+    onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, fullWidth: Boolean = false,
+    tone: PhoneButtonTone = PhoneButtonTone.Primary, content: @Composable RowScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val (fill, ink) = if (!enabled) colors.surfaceVariant to colors.onSurfaceVariant else when (tone) {
+        PhoneButtonTone.Primary -> colors.primary to colors.onPrimary
+        PhoneButtonTone.Soft -> colors.primaryContainer to colors.onPrimaryContainer
+        PhoneButtonTone.Outline -> colors.surface to colors.onSurface
+        PhoneButtonTone.Danger -> colors.error to colors.onError
+    }
+    val outlined = tone == PhoneButtonTone.Outline
+    val shape = RoundedCornerShape(9.dp)
+    val width = if (fullWidth) Modifier.fillMaxWidth() else Modifier
+    Box(modifier.then(width).sizeIn(minHeight = 48.dp, minWidth = 48.dp)
+        .clip(shape).clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center) {
+        Row(width.heightIn(min = 38.dp).background(feedbackColor(fill), shape)
+            .then(if (outlined) Modifier.border(1.dp, colors.outlineVariant, shape) else Modifier)
+            .padding(horizontal = if (outlined) 11.dp else 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+            CompositionLocalProvider(LocalContentColor provides ink) {
+                ProvideTextStyle(MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, letterSpacing = 0.sp)) {
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PhoneAction(title: Int, icon: Int, onClick: () -> Unit) {
+    PhoneButton(onClick) {
+        Icon(painterResource(icon), null, Modifier.size(17.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(stringResource(title), textAlign = TextAlign.Center, fontWeight = FontWeight.Medium)
     }
 }
 

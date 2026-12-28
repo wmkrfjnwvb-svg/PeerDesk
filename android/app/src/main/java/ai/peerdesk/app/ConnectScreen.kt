@@ -257,17 +257,15 @@ private fun CredentialsCard(
                 else -> colors.outlineVariant
             })
             @Composable fun submit(modifier: Modifier) {
-                Button(::ask, shape = RoundedCornerShape(10.dp), colors = actionColors(),
-                    contentPadding = PaddingValues(horizontal = if (inline) 16.dp else 20.dp, vertical = 10.dp),
-                    modifier = modifier.heightIn(min = 48.dp).testTag("request-password")) {
+                PhoneButton(::ask, modifier.testTag("request-password"), fullWidth = !inline) {
                     Text(label, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
                     if (arrow || !inline) Icon(Icons.AutoMirrored.Filled.ArrowForward, null,
-                        Modifier.padding(start = 6.dp).size(17.dp))
+                        Modifier.padding(start = 4.dp).size(15.dp))
                 }
             }
             Row(Modifier.fillMaxWidth().clip(PanelCorner).background(colors.surface)
                 .border(if (editingCode) 1.5.dp else 1.dp, stroke, PanelCorner)
-                .padding(top = 2.dp, bottom = 2.dp, end = 6.dp),
+                .padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = ui.code,
@@ -444,8 +442,7 @@ internal fun ConnectionNotice(
                 }
                 val label = stringResource(labelRes)
                 // 第一个是主要的
-                if (i == 0) OutlinedButton(onClick = click, modifier = Modifier.heightIn(min = 48.dp),
-                    shape = ControlShape) { Text(label) }
+                if (i == 0) PhoneButton(onClick = click, tone = PhoneButtonTone.Outline) { Text(label) }
                 else TextButton(onClick = click, modifier = Modifier.heightIn(min = 48.dp)) { Text(label) }
             }
             if (details.isNotBlank()) {

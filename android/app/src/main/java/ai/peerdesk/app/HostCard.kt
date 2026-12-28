@@ -228,9 +228,7 @@ internal fun HostPanel(
     inSettings: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    val shape = ControlShape
     val backdrop = if (inSettings) colors.surface else colors.surfaceContainerLow
-    val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
     val message = when (state.phase) {
         HostPhase.Idle -> failure ?: state.notice ?: R.string.share_intro
         HostPhase.Starting -> R.string.share_starting
@@ -291,18 +289,20 @@ internal fun HostPanel(
                     )
                 }
                 if (state.phase == HostPhase.Waiting) {
-                    OutlinedButton(showCode, action, shape = shape) { Text(stringResource(R.string.share_credentials)) }
+                    PhoneButton(showCode, fullWidth = true, tone = PhoneButtonTone.Outline) {
+                        Text(stringResource(R.string.share_credentials))
+                    }
                 }
-                Button(
-                    stop, action, shape = shape,
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
-                ) { Text(stringResource(R.string.share_stop)) }
+                PhoneButton(stop, fullWidth = true, tone = PhoneButtonTone.Danger) {
+                    Text(stringResource(R.string.share_stop))
+                }
             } else {
                 if (failure == R.string.share_notify_needed) {
                     TextButton(onNotifications, Modifier.fillMaxWidth()) { Text(stringResource(R.string.share_notify_settings)) }
                 }
-                OutlinedButton(start, Modifier.heightIn(min = 48.dp), enabled = !pending, shape = shape,
-                    colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.surface)) { Text(stringResource(R.string.share_start)) }
+                PhoneButton(start, enabled = !pending, tone = PhoneButtonTone.Outline) {
+                    Text(stringResource(R.string.share_start))
+                }
             }
         }
     }

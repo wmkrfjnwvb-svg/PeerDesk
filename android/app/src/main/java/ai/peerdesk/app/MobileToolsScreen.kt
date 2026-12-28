@@ -485,21 +485,18 @@ private fun ColumnScope.FilePanel(
         }
         if (!compact && !paired && path.isNotEmpty() && query == null && model.transfer == null && staged == null) {
             HorizontalDivider(color = colors.outlineVariant)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 3.dp),
                 horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 val large = LocalDensity.current.fontScale > 1.3f || narrow
-                if (large) OutlinedButton({ creating = true }, enabled = idle, shape = ControlShape,
-                    modifier = Modifier.size(48.dp), contentPadding = PaddingValues(0.dp)) {
+                if (large) PhoneButton({ creating = true }, Modifier.size(48.dp), enabled = idle,
+                    tone = PhoneButtonTone.Outline) {
                     Icon(painterResource(R.drawable.ic_new_folder), stringResource(R.string.cloud_folder))
-                } else OutlinedButton({ creating = true }, enabled = idle, shape = ControlShape,
-                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 10.dp),
-                    border = thinBorder(), colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.onSurface)) {
+                } else PhoneButton({ creating = true }, enabled = idle, tone = PhoneButtonTone.Outline) {
                     Icon(painterResource(R.drawable.ic_new_folder), null, Modifier.size(18.dp))
                     Spacer(Modifier.width(7.dp))
                     Text(stringResource(R.string.cloud_folder), style = MaterialTheme.typography.labelLarge)
                 }
-                Button(upload, enabled = idle, shape = ControlShape, colors = actionColors(),
-                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 13.dp)) {
+                PhoneButton(upload, enabled = idle) {
                     Icon(painterResource(R.drawable.ic_tool_upload), null, Modifier.size(18.dp))
                     Spacer(Modifier.width(7.dp))
                     Text(stringResource(R.string.mt_upload), style = MaterialTheme.typography.labelLarge)
@@ -549,9 +546,7 @@ private fun ColumnScope.FilePanel(
                     TextButton(onClick = model::discard, modifier = Modifier.heightIn(min = 48.dp)) {
                         Text(stringResource(R.string.mt_discard))
                     }
-                    Button(onClick = { export.launch(staged.name) }, shape = ControlShape, colors = actionColors(),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+                    PhoneButton(onClick = { export.launch(staged.name) }) {
                         Text(stringResource(R.string.mt_save))
                     }
                 }
@@ -566,7 +561,7 @@ private fun ColumnScope.FilePanel(
                             IconButton(model::discard, Modifier.size(48.dp)) {
                                 Icon(Icons.Default.Delete, stringResource(R.string.mt_discard), tint = colors.error)
                             }
-                            FilledIconButton({ export.launch(staged.name) }, Modifier.size(48.dp), shape = ControlShape) {
+                            PhoneButton({ export.launch(staged.name) }, Modifier.size(48.dp)) {
                                 Icon(painterResource(R.drawable.ic_tool_download), stringResource(R.string.mt_save))
                             }
                         } else actions()
@@ -586,9 +581,8 @@ private fun ColumnScope.FilePanel(
         val busy = model.transfer != null || staged != null
         val documents = model.documents
         @Composable fun choose() {
-            OutlinedButton({ chooseDocuments.launch(arrayOf("*/*")) }, enabled = idle && !model.readingSelection,
-                modifier = Modifier.heightIn(min = 48.dp), shape = ControlShape,
-                contentPadding = PaddingValues(horizontal = 12.dp)) {
+            PhoneButton({ chooseDocuments.launch(arrayOf("*/*")) }, enabled = idle && !model.readingSelection,
+                tone = PhoneButtonTone.Outline) {
                 Text(stringResource(R.string.workspace_choose))
             }
         }
@@ -712,7 +706,7 @@ private fun FileEmpty(message: Int, compact: Boolean, retry: (() -> Unit)? = nul
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (!compact) FileGlyph(true, R.drawable.ic_folder_outline, colors.primary, false)
         Text(stringResource(message), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
-        if (retry != null) FilledTonalButton(onClick = retry, shape = ControlShape) {
+        if (retry != null) PhoneButton(onClick = retry, tone = PhoneButtonTone.Soft) {
             Text(stringResource(R.string.mt_refresh))
         }
     }

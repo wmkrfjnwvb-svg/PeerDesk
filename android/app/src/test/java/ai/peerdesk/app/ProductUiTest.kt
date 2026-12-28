@@ -294,13 +294,25 @@ class ProductUiTest {
         app.mainClock.advanceTimeBy(320)
         app.onNodeWithText(desktop.name).assertIsDisplayed()
         val label = app.activity.getString(R.string.device_terminal) + " · " + desktop.name + " · " + formatCode(desktop.code)
-        val lastAction = app.onNodeWithContentDescription(label).assertHeightIsAtLeast(48.dp).getBoundsInRoot()
+        app.onNodeWithContentDescription(label).assertDoesNotExist()
+        val more = icon(R.string.recent_more, desktop.name).assertHeightIsAtLeast(48.dp)
+        val lastAction = more.getBoundsInRoot()
         val destination = SemanticsMatcher.expectValue(
             androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab)
         val home = app.onNode(hasText(app.activity.getString(R.string.tab_connect)) and destination)
-        org.junit.Assert.assertTrue("The second tool row must fit above navigation",
+        org.junit.Assert.assertTrue("The second device must fit above navigation",
             lastAction.bottom <= home.getBoundsInRoot().top)
         app.saveUiShot("mobile-home-360")
+        more.performClick()
+        text(R.string.device_control).assertIsDisplayed()
+        text(R.string.device_terminal).assertIsDisplayed()
+        text(R.string.device_files).assertIsDisplayed()
+        app.saveUiShot("mobile-recent-more")
+        text(R.string.device_files).performClick()
+        text(R.string.connect_password).assertIsDisplayed()
+        app.runOnIdle { assertEquals(desktop.code, ViewModelProvider(app.activity)[PeerDeskViewModel::class.java].ui.value.code) }
+        text(R.string.session_cancel).performClick()
+        app.onNodeWithText(mac.name).performClick()
         icon(R.string.workspace_search).performClick()
         text(R.string.workspace_search).performTextInput("MacBook")
         app.onNodeWithText(desktop.name).assertDoesNotExist()

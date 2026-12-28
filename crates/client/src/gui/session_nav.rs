@@ -7,13 +7,13 @@ use eframe::egui::{self, Context, Ui};
 
 pub(super) const RAIL: f32 = 80.;
 
-pub(super) fn logo(ui: &mut Ui) {
+pub(super) fn logo(ui: &mut Ui) -> Option<egui::Response> {
     ui.vertical_centered(|ui| {
         ui.set_height(53.);
-        if let Some(texture) = super::app::installed_icon(ui.ctx()) {
-            ui.image((texture, egui::Vec2::splat(29.)));
-        }
-    });
+        let texture = super::app::installed_icon(ui.ctx())?;
+        Some(ui.image((texture, egui::Vec2::splat(29.))))
+    })
+    .inner
 }
 
 pub(super) fn take_settings(ctx: &Context) -> bool {
@@ -58,7 +58,7 @@ pub(super) fn rail(
         .frame(egui::Frame::new().fill(p.nav).inner_margin(pad(11., 20.)))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = space::S6;
-            logo(ui);
+            let _ = logo(ui);
             for (target, tool, glyph, label) in destinations(s) {
                 let active = tool == Some(current);
                 let caption = if tool.is_none() {

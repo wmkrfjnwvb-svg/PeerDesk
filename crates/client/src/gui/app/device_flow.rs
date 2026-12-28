@@ -371,6 +371,18 @@ fn launch_navigation(s: &'static Strings) {
                 .unwrap_or_else(|| panic!("missing credential control {glyph} at {w}x{h}"))
                 .1
         };
+        // Keep the title bar free for dragging. The server indicator stays
+        // below Settings and opens Network without altering the current draft.
+        assert!(!labels
+            .iter()
+            .any(|(label, _)| label == "PeerDesk" || label == s.server_online));
+        let status = control(if s.lang == Lang::Zh {
+            s.connected
+        } else {
+            s.presence_online
+        });
+        assert!(status.x < session_nav::RAIL && status.y > h - 60. && status.y < h);
+        assert!(status.y > control(s.nav_settings).y);
         let eye = control(icon::EYE);
         let renew = control(icon::ARROWS_CLOCKWISE);
         assert!(
@@ -387,6 +399,10 @@ fn launch_navigation(s: &'static Strings) {
                 "credentials should sit in the bottom access bar at {w}x{h}"
             );
         }
+        shell.app.settings_group = SettingsGroup::General;
+        shell.draw(click(status, PointerButton::Primary));
+        assert_eq!(shell.app.page, super::Page::Settings);
+        assert_eq!(shell.app.settings_group, SettingsGroup::Network);
         shell.choose(s.nav_devices);
         assert_eq!(shell.app.page, super::Page::Devices);
         shell.choose(s.nav_transfers);
@@ -515,6 +531,14 @@ fn launch_navigation(s: &'static Strings) {
         !labels.iter().any(|(label, _)| label == s.server_online),
         "Network settings disagree with the footer: {labels:?}"
     );
+    let offline = if s.lang == Lang::Zh {
+        "未连接"
+    } else {
+        s.presence_offline
+    };
+    assert!(labels
+        .iter()
+        .any(|(label, pos)| label == offline && pos.x < session_nav::RAIL));
     shell.app.register_failed = false;
     shell.size = egui::vec2(1120., 720.);
     let tabs = shell.labels();

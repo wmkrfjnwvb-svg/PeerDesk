@@ -588,10 +588,16 @@ class RemoteControlsUiTest {
         app.saveUiShot("recent-same-name")
         app.onNodeWithText("123 456 789", substring = true).performClick()
         assertEquals("123456789", selected)
-        app.onNodeWithContentDescription("Files · Studio · 987 654 321").performScrollTo()
-            .assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
-        app.onNodeWithContentDescription("Terminal · Studio · 123 456 789").performScrollTo()
-            .assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        fun more(code: String) {
+            val description = RuntimeEnvironment.getApplication().getString(R.string.recent_more, "Studio · $code")
+            app.onNodeWithContentDescription(description).performScrollTo()
+                .assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        }
+        app.onNodeWithContentDescription("Files · Studio · 987 654 321").assertDoesNotExist()
+        more("987 654 321")
+        text(R.string.device_files).assertIsDisplayed().performClick()
+        more("123 456 789")
+        text(R.string.device_terminal).assertIsDisplayed().performClick()
         app.runOnIdle {
             assertEquals(listOf("987654321" to DeviceAction.Files, "123456789" to DeviceAction.Terminal), calls)
         }

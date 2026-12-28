@@ -70,8 +70,6 @@ fn workspace_background(p: &Palette) -> egui::Color32 {
     p.surface
 }
 
-const WINDOW_RADIUS: u8 = 12;
-
 /// 侧栏和安装包共用同一张位图。每个界面只解码一次。
 pub(super) fn installed_icon(ctx: &egui::Context) -> Option<egui::TextureId> {
     let key = egui::Id::new("peerdesk-install-icon");
@@ -514,50 +512,56 @@ impl App {
         }
     }
 
-    /// 显示当前注册状态，右侧保留系统按钮和窗口拖动区。
+    fn app_chrome(&mut self, ctx: &egui::Context, p: &Palette) {
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .exact_width(session_nav::RAIL)
+            .frame(egui::Frame::new().fill(p.nav).inner_margin(pad(11., 20.)))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = space::S6;
+                self.app_logo(ui);
+                self.app_navigation(ui, p);
+            });
+        egui::TopBottomPanel::top("app-header")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(workspace_background(p)))
+            .show(ctx, |ui| self.app_header(ui, p));
+    }
+
+    /// macOS 左上角的三个原生窗口按钮覆盖在导航栏上方。
+    fn app_logo(&self, ui: &mut egui::Ui) {
+        if cfg!(target_os = "macos") {
+            ui.add_space(space::S16);
+        }
+        if let Some(logo) = session_nav::logo(ui) {
+            let tip = format!(
+                "{} (v{} · {})",
+                self.s.open_website_tip,
+                env!("CARGO_PKG_VERSION"),
+                env!("PEERDESK_COMMIT")
+            );
+            let link = logo
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            link.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Link, true, self.s.open_website_tip)
+            });
+            if link.clicked() {
+                open_url(update::WEBSITE);
+            }
+        }
+    }
+
+    /// 空白标题栏可拖动，右侧保留“更多”和窗口控制。
     fn app_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.horizontal(|ui| {
             ui.set_height(size::TITLE_BAR);
             ui.spacing_mut().item_spacing.x = space::S4;
-            ui.add_space(if cfg!(target_os = "macos") {
-                82.0
-            } else {
-                space::S20
-            });
-            let brand = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S8;
-                    ui.label(text("PeerDesk", font::HEADING, Weight::Semibold).color(p.ink));
-                })
-                .response
-                .interact(egui::Sense::click());
-            let tip = format!(
-                "{} (v{} · {})",
-                s.open_website_tip,
-                env!("CARGO_PKG_VERSION"),
-                env!("PEERDESK_COMMIT")
-            );
-            let brand = brand.on_hover_text(tip);
-            brand.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Link, true, s.open_website_tip)
-            });
-            if brand.clicked() {
-                open_url(update::WEBSITE);
-            }
-            ui.add_space(space::S10);
-            let (rule, _) = ui.allocate_exact_size(egui::vec2(12., 18.), egui::Sense::hover());
-            ui.painter().vline(
-                rule.center().x,
-                rule.y_range(),
-                egui::Stroke::new(1.0_f32, p.line),
-            );
-            ui.add_space(space::S6);
-            let (label, signal) = self.connection_badge();
-            let _ = dot(ui, p, signal);
-            ui.label(text(label, font::SMALL, Weight::Regular).color(p.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(space::S8);
+                ui.add_space(space::S12);
                 super::chrome::controls(ui, p, s);
                 if !cfg!(target_os = "macos") {
                     let (line, _) = ui.allocate_exact_size(
@@ -583,11 +587,7 @@ impl App {
             (Page::Home, icon::MONITOR, s.nav_start),
             (Page::Devices, icon::DESKTOP_TOWER, s.nav_devices),
             (Page::Transfers, icon::DOWNLOAD_SIMPLE, s.nav_transfers),
-            (Page::Settings, icon::GEAR_SIX, s.nav_settings),
         ] {
-            if page == Page::Settings {
-                ui.add_space((ui.available_height() - 108.).max(0.));
-            }
             let response = theme::destination(ui, p, glyph, label, self.page == page, true);
             if response.clicked() {
                 self.page = page;
@@ -601,6 +601,78 @@ impl App {
                 let _ =
                     response.on_hover_text(s.transfers_count.replace("{n}", &active.to_string()));
             }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            self.server_status(ui, p);
+            let button = theme::quiet_icon(ui, p, icon::SLIDERS_HORIZONTAL, s.appearance);
+            egui::Popup::menu(&button)
+                .width(264.)
+                .show(|ui| self.preferences_menu(ui, p));
+            if theme::destination(
+                ui,
+                p,
+                icon::GEAR_SIX,
+                s.nav_settings,
+                self.page == Page::Settings,
+                true,
+            )
+            .clicked()
+            {
+                self.page = Page::Settings;
+            }
+        });
+    }
+
+    /// 窄侧栏只显示短状态，悬停或读屏可获得完整说明，点击进入网络设置。
+    fn server_status(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (state, signal) = self.connection_badge();
+        let label = match (signal, self.s.lang) {
+            (Signal::Direct, Lang::Zh) => self.s.connected,
+            (Signal::Direct, Lang::En) => self.s.presence_online,
+            (Signal::Relay, Lang::Zh) => "未连接",
+            (Signal::Relay, Lang::En) => self.s.presence_offline,
+            (_, Lang::Zh) => "需设置",
+            (_, Lang::En) => "Invalid",
+        };
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), size::CONTROL_SMALL),
+            egui::Sense::click(),
+        );
+        let hint = format!(
+            "{state}\n{} › {}",
+            self.s.nav_settings, self.s.section_network
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &hint));
+        let hover = theme::transition(ui, response.id.with("over"), response.hovered());
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius::CONTROL, p.hover.gamma_multiply(hover));
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                radius::CONTROL,
+                egui::Stroke::new(size::LINE_STRONG, p.ring),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let title = painter.layout_no_wrap(
+            label.to_owned(),
+            theme::font_id(font::CAPTION, Weight::Medium),
+            p.muted,
+        );
+        let gap = size::DOT + space::S4;
+        let start = rect.center() - egui::vec2((title.size().x + gap) * 0.5, 0.);
+        theme::paint_dot(painter, start + egui::vec2(size::DOT * 0.5, 0.), p, signal);
+        painter.galley(
+            start + egui::vec2(gap, -title.size().y * 0.5),
+            title,
+            p.muted,
+        );
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            self.go_to_settings(SettingsGroup::Network);
         }
     }
 
@@ -4150,8 +4222,10 @@ pub(super) fn open_folder(dir: &std::path::Path) -> Result<(), String> {
 }
 
 impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // Glow may render to an opaque swapchain. Paint every pixel even when
+        // the system compositor does not support a per-pixel alpha channel.
+        visuals.panel_fill.to_opaque().to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -4205,55 +4279,12 @@ impl eframe::App for App {
         if session_nav::take_settings(ctx) {
             self.page = Page::Settings;
         }
-        egui::SidePanel::left("navigation")
-            .resizable(false)
-            .exact_width(session_nav::RAIL)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.nav)
-                    .corner_radius(egui::CornerRadius {
-                        nw: WINDOW_RADIUS,
-                        sw: WINDOW_RADIUS,
-                        ..Default::default()
-                    })
-                    .inner_margin(pad(11., 20.)),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = space::S6;
-                session_nav::logo(ui);
-                self.app_navigation(ui, &p);
-                ui.vertical_centered(|ui| {
-                    let button =
-                        theme::quiet_icon(ui, &p, icon::SLIDERS_HORIZONTAL, self.s.appearance);
-                    egui::Popup::menu(&button)
-                        .width(264.)
-                        .show(|ui| self.preferences_menu(ui, &p));
-                });
-            });
-        egui::TopBottomPanel::top("app-header")
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(workspace_background(&p))
-                    .corner_radius(egui::CornerRadius {
-                        ne: WINDOW_RADIUS,
-                        ..Default::default()
-                    }),
-            )
-            .show(ctx, |ui| self.app_header(ui, &p));
+        self.app_chrome(ctx, &p);
         if self.page == Page::Home {
             egui::TopBottomPanel::bottom("local-access")
                 .resizable(false)
                 .show_separator_line(true)
-                .frame(
-                    egui::Frame::new()
-                        .fill(home_art::host_fill(&p))
-                        .corner_radius(egui::CornerRadius {
-                            se: WINDOW_RADIUS,
-                            ..Default::default()
-                        }),
-                )
+                .frame(egui::Frame::new().fill(home_art::host_fill(&p)))
                 .show(ctx, |ui| self.this_pc_card(ui, &p));
         }
         let body = ctx.available_rect();
@@ -4313,7 +4344,7 @@ impl eframe::App for App {
             ))
             .rect_stroke(
                 ctx.screen_rect(),
-                WINDOW_RADIUS,
+                egui::CornerRadius::ZERO,
                 egui::Stroke::new(size::LINE, p.line_strong),
                 egui::StrokeKind::Inside,
             );

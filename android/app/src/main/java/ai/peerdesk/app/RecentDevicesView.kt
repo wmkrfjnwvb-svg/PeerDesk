@@ -116,7 +116,8 @@ internal fun RecentDevicesView(
                     val shown = if (expanded) matches else matches.take(3)
                     shown.forEachIndexed { i, d ->
                         key(d.server, d.code) {
-                            if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            if (i > 0) HorizontalDivider(Modifier.padding(start = if (compact) 64.dp else 0.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant)
                             DeviceRow(d, onSelect, onRemove, onAction, devices.count { it.name == d.name } > 1,
                                 d.server != currentServer.trim() || devices.count { it.code == d.code } > 1)
                         }
@@ -148,18 +149,22 @@ private fun DeviceRow(d: RecentDevice, select: (RecentDevice) -> Unit, remove: (
         else -> caption
     }
     val identity = if (duplicate && name != code) "$name · $code" else name
-    DeviceEntry(name, code, detail, d.os, select = { select(d) }, open = { action(d, it) }) {
+    DeviceEntry(name, code, detail, d.os, select = { select(d) }) {
         Box {
             IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Default.MoreVert, stringResource(R.string.recent_more, identity),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false },
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+                containerColor = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.widthIn(min = 194.dp, max = 272.dp)) {
                 Text(server, Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ActionMenuItems { choice -> menu = false; action(d, choice) }
-                DropdownMenuItem(text = { Text(stringResource(R.string.recent_remove)) },
+                DropdownMenuItem(text = { Text(stringResource(R.string.recent_remove), color = MaterialTheme.colorScheme.error) },
+                    leadingIcon = { Icon(Icons.Default.Delete, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.error) },
                     onClick = { menu = false; remove(d) })
             }
         }

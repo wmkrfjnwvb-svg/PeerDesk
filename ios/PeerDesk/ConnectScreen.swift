@@ -143,7 +143,7 @@ struct ConnectScreen: View {
                 }
                 if inline { connectButton(inline: true) }
             }
-            .padding(.leading, 14).padding(.trailing, 5).padding(.vertical, 5)
+            .padding(.leading, 14).padding(.trailing, 7).padding(.vertical, 4)
             .background(Color.peerSurface, in: RoundedRectangle(cornerRadius: 15))
             .overlay {
                 RoundedRectangle(cornerRadius: 15)
@@ -233,7 +233,7 @@ struct ConnectScreen: View {
                 }
             }
             ForEach(devices.prefix(expanded ? devices.count : 3)) { device in
-                recentRow(device, inline: page.inlineDeviceActions)
+                recentRow(device)
                 Divider()
             }
             if devices.count > 3 {
@@ -281,11 +281,10 @@ struct ConnectScreen: View {
         }
     }
 
-    private func recentRow(_ device: RecentDevice, inline: Bool) -> some View {
+    private func recentRow(_ device: RecentDevice) -> some View {
         let destination = [device.name, device.formattedCode, device.server]
             .filter { !$0.isEmpty }.joined(separator: " · ")
-        return DeviceRow(inline: inline, prefix: "recent.inline.", destination: destination,
-                         choose: { connect(device, action: $0) }) {
+        return HStack(spacing: 6) {
             Button {
                 let selected = session.action
                 session.select(device)
@@ -294,7 +293,7 @@ struct ConnectScreen: View {
             } label: { deviceLabel(device) }
             .buttonStyle(.plain)
             .accessibilityHint("Use this device code")
-        } options: {
+            .frame(maxWidth: .infinity, alignment: .leading)
             Menu {
                 if !device.server.isEmpty { Text(verbatim: device.server) }
                 ForEach(DeviceAction.allCases) { action in
@@ -306,8 +305,12 @@ struct ConnectScreen: View {
                 Button("Remove from recent devices", role: .destructive) { session.remove(device) }
             } label: {
                 Image(systemName: "ellipsis").toolGlyph().toolTarget()
-            }.accessibilityLabel("More actions")
+            }
+            .accessibilityLabel("More actions")
+            .accessibilityIdentifier("recent.more")
+            .accessibilityValue(Text(verbatim: destination))
         }
+        .padding(.vertical, 10)
     }
 
     private func deviceLabel(_ device: RecentDevice) -> some View {

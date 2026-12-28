@@ -73,10 +73,12 @@ struct PeerActionStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .frame(minWidth: 44, minHeight: 44)
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .frame(minWidth: 40, minHeight: 36)
             .foregroundStyle(subtle ? Color.peerAction : Color.peerOnPrimary)
-            .background(subtle ? Color.peerSoft : Color.peerPrimary, in: RoundedRectangle(cornerRadius: 11))
+            .background(subtle ? Color.peerSoft : Color.peerPrimary, in: RoundedRectangle(cornerRadius: 9))
+            .frame(minWidth: 44, minHeight: 44)
             .opacity(!enabled ? 0.48 : configuration.isPressed ? 0.78 : 1)
             .contentShape(Rectangle())
     }

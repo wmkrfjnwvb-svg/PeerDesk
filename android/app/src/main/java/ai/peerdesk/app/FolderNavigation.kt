@@ -120,16 +120,14 @@ internal fun FolderNavigation(
             }
             if (path.isNotEmpty() && !busy && !bottom) {
                 if (label) {
-                    Button(upload, Modifier.heightIn(min = 48.dp), enabled = model.idle,
-                        colors = actionColors(), shape = ControlShape,
-                        contentPadding = PaddingValues(horizontal = if (full) 14.dp else 8.dp)) {
+                    PhoneButton(upload, enabled = model.idle) {
                         if (full) {
                             Icon(painterResource(R.drawable.ic_tool_upload), null, Modifier.size(20.dp))
                             Spacer(Modifier.width(6.dp))
                         }
                         Text(stringResource(R.string.mt_upload))
                     }
-                } else FilledIconButton(upload, enabled = model.idle, shape = ControlShape, modifier = Modifier.size(48.dp)) {
+                } else PhoneButton(upload, Modifier.size(48.dp), enabled = model.idle) {
                     Icon(painterResource(R.drawable.ic_tool_upload), stringResource(R.string.mt_upload))
                 }
             }

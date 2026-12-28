@@ -52,8 +52,7 @@ internal fun AccountPanel(
     val signedOut = name == null && prefix == null
     val discoverable = signedOut && methods == null
     @Composable fun discoverButton(modifier: Modifier = Modifier) {
-        FilledTonalButton(discover, enabled = !busy, shape = ControlShape, modifier = modifier.then(action),
-            contentPadding = PaddingValues(horizontal = 17.dp, vertical = 8.dp)) {
+        PhoneButton(discover, modifier, enabled = !busy, tone = PhoneButtonTone.Soft) {
             Text(stringResource(if (issue == null) R.string.account_login else R.string.action_retry))
         }
     }
@@ -83,7 +82,7 @@ internal fun AccountPanel(
             if (prefix == null) errorMessage()
             if (discoverable && compact) discoverButton(Modifier.fillMaxWidth())
             when {
-                name != null -> OutlinedButton(logout, action, enabled = !busy, shape = ControlShape) {
+                name != null -> PhoneButton(logout, enabled = !busy, tone = PhoneButtonTone.Outline) {
                     Text(stringResource(R.string.account_logout))
                 }
                 prefix != null -> {
@@ -111,7 +110,7 @@ internal fun AccountPanel(
                         visualTransformation = PasswordVisualTransformation())
                     errorMessage()
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(::confirm, action, enabled = valid, shape = ControlShape, colors = actionColors()) {
+                        PhoneButton(::confirm, enabled = valid) {
                             Text(stringResource(R.string.account_login))
                         }
                         TextButton(cancel, action, enabled = !busy) { Text(stringResource(R.string.mt_cancel)) }
@@ -125,8 +124,7 @@ internal fun AccountPanel(
                         else -> null
                     }
                     if (label == null) Text(stringResource(R.string.account_disabled))
-                    else Button(start, Modifier.fillMaxWidth().then(action), enabled = !busy,
-                        shape = ControlShape, colors = actionColors()) { Text(stringResource(label)) }
+                    else PhoneButton(start, enabled = !busy, fullWidth = true) { Text(stringResource(label)) }
                     TextButton(discover, action, enabled = !busy) { Text(stringResource(R.string.account_refresh)) }
                 }
             }

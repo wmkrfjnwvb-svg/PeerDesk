@@ -568,8 +568,7 @@ private fun DeviceEditor(
                     label = { Text(stringResource(R.string.book_name)) })
                 Text(stringResource(if (cloud) R.string.book_cloud_note else R.string.book_note),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Button({ valid?.let(save) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(12.dp), enabled = !duplicate && valid != null, colors = actionColors()) {
+                PhoneButton({ valid?.let(save) }, enabled = !duplicate && valid != null, fullWidth = true) {
                     Text(stringResource(R.string.book_save))
                 }
             }
