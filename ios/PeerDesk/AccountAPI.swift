@@ -112,6 +112,18 @@ struct AccountPeers: Decodable {
         let last_seen: Int64
     }
     let devices: [Peer]
+    let book_version: String
+    let book: [BookEntry]?
+
+    // 没有 book 表示版本未变，空数组才表示删除了最后一项。
+    func updatedBook(since previous: String?) throws -> DeviceBook? {
+        guard book_version.utf8.count == 64,
+              book_version.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw AccountError.invalid }
+        if previous == book_version { return nil }
+        guard let book, book.count <= 200 else { throw AccountError.invalid }
+        return try DeviceBook(entries: book)
+    }
 }
 
 struct AccountProfile: Decodable, Equatable {

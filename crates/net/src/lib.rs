@@ -82,6 +82,8 @@ pub mod term;
 pub mod term_client;
 mod tls;
 pub use tls::third_party_provider;
+/// 账号接口单次响应正文的字节上限。修改时同步更新 iOS 的 PD_ACCOUNT_CAPACITY。
+pub const MAX_ACCOUNT_RESPONSE_BYTES: usize = 256 * 1024;
 #[cfg(feature = "account-https")]
 pub mod https;
 mod tls_verifier;

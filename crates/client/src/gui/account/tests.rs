@@ -225,9 +225,8 @@ fn account_book_and_passwords_use_current_scope_and_refresh_401_once() -> Result
         Ok(tokens(1)),
         Ok(me()),
         Ok(
-            json!({"devices":[{"name":"Desk","code":"123456789","last_seen":990,"platform":"windows"}]}),
+            json!({"devices":[{"name":"Desk","code":"123456789","last_seen":990,"platform":"windows"}],"book":[],"book_version":"c".repeat(64)}),
         ),
-        Ok(json!({"devices":[]})),
         Err(Failure::Unauthorized),
         Ok(tokens(2)),
         Ok(json!({"password":password,"fingerprint":fingerprint})),
@@ -246,23 +245,23 @@ fn account_book_and_passwords_use_current_scope_and_refresh_401_once() -> Result
         a.api.calls[2].2,
         Some(json!({"name":"Desktop","code":"123456781"}))
     );
-    assert_eq!(a.api.calls[3].0, format!("{API}/device/book"));
+    assert_eq!(a.api.calls.len(), 3);
     let secret = a
         .read_password(&scope, "123456789", 1001)?
         .ok_or(Failure::Invalid)?;
     assert_eq!(secret.fingerprint, [0xca; 32]);
-    assert_eq!(a.api.calls[6].1.as_deref(), Some("jwt2"));
+    assert_eq!(a.api.calls[5].1.as_deref(), Some("jwt2"));
     assert_eq!(
-        a.api.calls[6].0,
+        a.api.calls[5].0,
         format!("{API}/device/passwords/123456789")
     );
     a.write_password(&scope, "123456789", Some((password, &fingerprint)), 1002)?;
     assert_eq!(
-        a.api.calls[7].2,
+        a.api.calls[6].2,
         Some(json!({"password":password,"fingerprint":fingerprint}))
     );
     a.write_password(&scope, "123456789", None, 1003)?;
-    assert_eq!(a.api.methods[8], Method::DELETE);
+    assert_eq!(a.api.methods[7], Method::DELETE);
     assert!(a
         .write_password(&scope, "123456789", Some(("abcd2345", &fingerprint)), 1001)
         .is_err());
@@ -272,7 +271,7 @@ fn account_book_and_passwords_use_current_scope_and_refresh_401_once() -> Result
     assert!(a.read_password(&scope, "127.0.0.1", 1001).is_err());
     a.clear()?;
     assert!(a.read_password(&scope, "123456789", 1003).is_err());
-    assert_eq!(a.api.calls.len(), 9);
+    assert_eq!(a.api.calls.len(), 8);
     Ok(())
 }
 
@@ -688,8 +687,10 @@ fn same_account_uses_a_short_lived_pin_bound_ticket_and_never_the_vault() -> Res
     let mut a = worker([
         Ok(tokens(1)),
         Ok(me()),
-        Ok(json!({"devices":[],"host":{"tickets":[grant,next],"remaining":59}})),
-        Ok(json!({"devices":[]})),
+        Ok(
+            json!({"devices":[],"book":[],"book_version":"d".repeat(64),"host":{"tickets":[grant,next],"remaining":59}}),
+        ),
+        Ok(json!({"devices":[],"book_version":"d".repeat(64)})),
         Ok(json!({"ticket":grant,"fingerprint":pin})),
         Err(Failure::Missing),
         Ok(json!({"ticket":"password","fingerprint":pin})),
@@ -698,6 +699,8 @@ fn same_account_uses_a_short_lived_pin_bound_ticket_and_never_the_vault() -> Res
     a.restore(1000)?;
     a.host_pin = Some("12".repeat(32));
     a.directory("Desktop", "123456781", 1000)?;
+    assert!(a.state.directory.hosting.is_some());
+    assert!(!a.poll_peers(1001)?);
     assert!(a.state.directory.hosting.is_some());
     let scope = a
         .state
@@ -731,13 +734,20 @@ fn custom_poll_is_read_only_and_signout_removes_both_lists() -> Result<(), Failu
         pin: None,
     };
     let token = format!("s1.{}", "a".repeat(64));
+    let peers = json!([{"name":"desk","code":"123456789","platform":"macOS","last_seen":102}]);
+    let v1 = "a".repeat(64);
+    let v2 = "b".repeat(64);
     let mut a = worker([
         Ok(json!({"token":token,"expires_in":86400})),
-        Ok(json!({"devices":[]})),
-        Ok(json!({"devices":[{"name":"office","code":"123456789","favorite":true}]})),
         Ok(
-            json!({"devices":[{"name":"desk","code":"123456789","platform":"macOS","last_seen":102}]}),
+            json!({"devices":peers,"book_version":v1,"book":[{"name":"office","code":"123456789","favorite":true}]}),
         ),
+        Ok(
+            json!({"devices":peers,"book_version":v2,"book":[{"name":"Home","code":"123456789","favorite":false}]}),
+        ),
+        Ok(json!({"devices":peers,"book_version":v2})),
+        Ok(json!({"devices":[],"book_version":v1})),
+        Ok(json!({"devices":peers,"book":[],"book_version":"e".repeat(64)})),
         Err(Failure::Offline),
         Ok(json!({"ok":true})),
     ]);
@@ -758,14 +768,21 @@ fn custom_poll_is_read_only_and_signout_removes_both_lists() -> Result<(), Failu
     a.poll_directory(100)?;
     assert_eq!(cloud::PEER_INTERVAL, Duration::from_secs(2));
     assert!(a.poll_peers(102)?);
-    assert_eq!(
-        a.api.methods,
-        [Method::POST, Method::PUT, Method::GET, Method::GET]
-    );
-    assert!(a.poll_peers(104).is_err());
+    assert_eq!(a.api.methods, [Method::POST, Method::PUT, Method::GET]);
+    assert!(a.api.calls[2]
+        .0
+        .ends_with(&format!("/device/peers?book_version={v1}")));
+    assert_eq!(a.state.directory.contacts[0].name, "Home");
+    assert!(!a.state.directory.contacts[0].favorite);
+    assert!(!a.poll_peers(104)?);
+    assert!(a.poll_peers(106).is_err());
     assert_eq!(a.state.directory.contacts.len(), 1);
     assert_eq!(a.state.directory.peers.len(), 1);
-    a.apply(Command::ClearCustom, 105)?;
+    assert!(a.poll_peers(108)?);
+    assert!(a.state.directory.contacts.is_empty());
+    assert!(a.poll_peers(110).is_err());
+    assert_eq!(a.state.directory.peers.len(), 1);
+    a.apply(Command::ClearCustom, 111)?;
     assert!(a.state.directory.contacts.is_empty() && a.state.directory.peers.is_empty());
     assert!(a
         .api

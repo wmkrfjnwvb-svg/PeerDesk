@@ -33,7 +33,10 @@ struct DeviceBook: Codable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        let entries = try values.decode([BookEntry].self, forKey: .devices)
+        try self.init(entries: values.decode([BookEntry].self, forKey: .devices))
+    }
+
+    init(entries: [BookEntry]) throws {
         guard Set(entries.map(\.code)).count == entries.count else { throw CocoaError(.coderReadCorrupt) }
         devices = entries
     }

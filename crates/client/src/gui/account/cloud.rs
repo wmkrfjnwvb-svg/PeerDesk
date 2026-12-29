@@ -28,6 +28,7 @@ pub(in crate::gui) struct Directory {
     pub hosting: Option<(String, peerdesk_net::host::PeerLease)>,
     pub peers: Vec<Peer>,
     pub contacts: Vec<Contact>,
+    book_version: Option<String>,
 }
 
 pub(in crate::gui) struct RemoteSecret {
@@ -136,22 +137,57 @@ impl<A: Transport, V: Store> Worker<A, V> {
         }
         response
     }
-    fn parse_peers(peers: &Value, code: &str) -> Result<Vec<Peer>, Failure> {
-        let mut peers: Vec<Peer> =
-            serde_json::from_value(peers.get("devices").cloned().ok_or(Failure::Protocol)?)
-                .map_err(|_| Failure::Protocol)?;
-        peers.retain(|p| p.code.is_empty() || (valid_code9(&p.code) && p.code != code));
-        Ok(peers)
+    fn peers_path(&self) -> String {
+        self.state.directory.book_version.as_ref().map_or_else(
+            || "/device/peers".to_owned(),
+            |version| format!("/device/peers?book_version={version}"),
+        )
     }
-    pub(super) fn poll_peers(&mut self, now: u64) -> Result<bool, Failure> {
-        let result = self.device_api("/device/peers", Method::GET, None, now)?;
-        let peers = Self::parse_peers(&result, self.code.as_deref().unwrap_or_default())?;
-        if self.state.directory.peers == peers {
+
+    fn apply_snapshot(&mut self, value: Value, code: &str) -> Result<bool, Failure> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            devices: Vec<Peer>,
+            book_version: String,
+            book: Option<Vec<Contact>>,
+        }
+        let mut next: Snapshot = serde_json::from_value(value).map_err(|_| Failure::Protocol)?;
+        next.devices
+            .retain(|p| p.code.is_empty() || (valid_code9(&p.code) && p.code != code));
+        let current = &self.state.directory;
+        let changed = current.book_version.as_ref() != Some(&next.book_version);
+        if !changed && next.devices == current.peers {
             return Ok(false);
         }
-        std::sync::Arc::make_mut(&mut self.state.directory).peers = peers;
+        // 先验证完整响应，再同时更新两份列表。无 book 字段只代表版本未变。
+        if changed {
+            let contacts = next.book.ok_or(Failure::Protocol)?;
+            let mut codes = std::collections::HashSet::new();
+            if next.book_version.len() != 64
+                || !next
+                    .book_version
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || contacts.len() > 200
+                || contacts
+                    .iter()
+                    .any(|c| !valid_code9(&c.code) || !codes.insert(&c.code))
+            {
+                return Err(Failure::Protocol);
+            }
+            let directory = std::sync::Arc::make_mut(&mut self.state.directory);
+            directory.book_version = Some(next.book_version);
+            directory.contacts = contacts;
+        }
+        std::sync::Arc::make_mut(&mut self.state.directory).peers = next.devices;
         Ok(true)
     }
+
+    pub(super) fn poll_peers(&mut self, now: u64) -> Result<bool, Failure> {
+        let result = self.device_api(&self.peers_path(), Method::GET, None, now)?;
+        self.apply_snapshot(result, &self.code.clone().unwrap_or_default())
+    }
+
     pub(super) fn directory(&mut self, name: &str, code: &str, now: u64) -> Result<(), Failure> {
         if !code.is_empty() && !valid_code9(code) {
             return Err(Failure::Invalid);
@@ -177,7 +213,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
             report.insert("platform".into(), json!(std::env::consts::OS));
         }
         let peers = self.device_api(
-            "/device/peers",
+            &self.peers_path(),
             Method::PUT,
             Some(Value::Object(report)),
             now,
@@ -192,17 +228,8 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 )?,
             ))
         });
-        let peers = Self::parse_peers(&peers, code)?;
-        let book = self.device_api("/device/book", Method::GET, None, now)?;
-        let mut contacts: Vec<Contact> =
-            serde_json::from_value(book.get("devices").cloned().ok_or(Failure::Protocol)?)
-                .map_err(|_| Failure::Protocol)?;
-        contacts.retain(|p| valid_code9(&p.code));
-        self.state.directory = std::sync::Arc::new(Directory {
-            peers,
-            contacts,
-            hosting,
-        });
+        self.apply_snapshot(peers, code)?;
+        std::sync::Arc::make_mut(&mut self.state.directory).hosting = hosting;
         Ok(())
     }
 
@@ -377,6 +404,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
                     (Method::DELETE, None)
                 };
                 self.device_api(&format!("/device/book/{code}"), method, body, now)?;
+                return self.poll_peers(now).map(|_| ());
             }
         }
         self.poll_directory(now)

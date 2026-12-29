@@ -20,6 +20,10 @@ final class Account: ObservableObject {
     @Published private(set) var loaded = false
     private(set) var custom: SelfHosted?
     private var server = ""
+    private var bookVersion: String?
+    private var directoryPath: String {
+        "device/peers" + (bookVersion.map { "?book_version=\($0)" } ?? "")
+    }
     private var access = ""
     private var deadline = Date.distantPast
 
@@ -57,6 +61,7 @@ final class Account: ObservableObject {
     private func reset() {
         peers = []
         book = DeviceBook()
+        bookVersion = nil
         organization = DeviceOrganization()
         loaded = false
         profile = nil
@@ -77,7 +82,6 @@ final class Account: ObservableObject {
             defer { self.restoring = false }
             guard let refresh = try RefreshKey.read() else { return }
             try await self.rotate(refresh)
-            try await self.fetch()
         }
     }
 
@@ -116,7 +120,6 @@ final class Account: ObservableObject {
             let tokens: Credentials = try await AccountAPI.send("auth/device/exchange", "POST",
                 body: ["verifier": request.verifier, "code": code])
             try await self.accept(tokens, previous: nil)
-            try await self.fetch()
         }
     }
 
@@ -138,7 +141,6 @@ final class Account: ObservableObject {
                 self.message = String(localized: "Check the SMS code or request a new one.")
                 return
             }
-            try await self.fetch()
         }
     }
 
@@ -213,23 +215,23 @@ final class Account: ObservableObject {
                             self.profile = updated
                         } else { data["platform"] = "iOS" }
                         // iOS can control another device but cannot host a session.
-                        let result: AccountPeers = try await self.authorized("device/peers", "PUT", body: data)
-                        self.peers = result.devices
-                        try await self.fetch()
+                        let result: AccountPeers = try await self.authorized(self.directoryPath, "PUT", body: data)
+                        try self.applySnapshot(result)
                     }
                 } else if nextPeers <= Date() {
                     // A read never rotates tokens or disables the form. Ignore late results
                     // after switching accounts, a manual update or a background transition.
                     let token = access
+                    let version = bookVersion
                     do {
                         let result: AccountPeers
                         if let custom {
-                            result = try await AccountAPI.customDevice(custom, "device/peers", "GET", body: nil)
+                            result = try await AccountAPI.customDevice(custom, directoryPath, "GET", body: nil)
                         } else {
-                            result = try await AccountAPI.send("device/peers", bearer: token)
+                            result = try await AccountAPI.send(directoryPath, bearer: token)
                         }
-                        if !Task.isCancelled, !busy, profile?.session == session, token == access, peers != result.devices {
-                            peers = result.devices
+                        if !Task.isCancelled, !busy, profile?.session == session, token == access, version == bookVersion {
+                            try applySnapshot(result)
                         }
                     } catch AccountError.unauthorized {
                         if !Task.isCancelled, !busy, profile?.session == session, token == access {
@@ -308,26 +310,28 @@ final class Account: ObservableObject {
         if let encoded = try? JSONEncoder().encode(current) { UserDefaults.standard.set(encoded, forKey: key) }
     }
 
-    private func fetch() async throws {
-        let result: DeviceBook = try await authorized("device/book")
-        guard result.devices.count <= 200 else { throw AccountError.invalid }
-        book = result
-        if let key = organizationKey, let owner = profile?.session {
-            let data = UserDefaults.standard.data(forKey: key) ?? Data()
-            organize((try? JSONDecoder().decode(DeviceOrganization.self, from: data)) ?? DeviceOrganization(), owner: owner)
+    private func applySnapshot(_ snapshot: AccountPeers) throws {
+        let replacement = try snapshot.updatedBook(since: bookVersion)
+        if peers != snapshot.devices { peers = snapshot.devices }
+        if let replacement {
+            book = replacement
+            bookVersion = snapshot.book_version
+            if let key = organizationKey, let owner = profile?.session {
+                let data = UserDefaults.standard.data(forKey: key) ?? Data()
+                organize((try? JSONDecoder().decode(DeviceOrganization.self, from: data)) ?? DeviceOrganization(), owner: owner)
+            }
         }
-        loaded = true
+        if !loaded { loaded = true }
+    }
+
+    private func fetch() async throws {
+        let result: AccountPeers = try await authorized(directoryPath)
+        try applySnapshot(result)
     }
 
     func reload() {
         guard profile != nil else { return }
-        perform {
-            self.loaded = false
-            try await self.ensureAccess()
-            try await self.fetch()
-            let result: AccountPeers = try await self.authorized("device/peers")
-            self.peers = result.devices
-        }
+        perform { try await self.fetch() }
     }
 
     func change(_ entry: BookEntry, remove: Bool, owner: String, newGroup: String? = nil) {

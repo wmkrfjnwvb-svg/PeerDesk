@@ -122,9 +122,17 @@ final class AccountTests: XCTestCase {
     }
 
     func testAccountPeers() throws {
-        let json = #"{"devices":[{"name":"Mac","platform":"macos","code":"000000002","last_seen":100},{"name":"Phone","platform":"ios","code":"","last_seen":200}]}"#
+        let json = #"{"book_version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","book":[{"code":"000123456","name":"Studio","favorite":true}],"devices":[{"name":"Mac","platform":"macos","code":"000000002","last_seen":100},{"name":"Phone","platform":"ios","code":"","last_seen":200}]}"#
         let peers = try JSONDecoder().decode(AccountPeers.self, from: Data(json.utf8))
         XCTAssertEqual(peers.devices.map(\.code), ["000000002", ""])
+        XCTAssertEqual(try peers.updatedBook(since: nil)?.devices.first?.name, "Studio")
+        let same = AccountPeers(devices: [], book_version: peers.book_version, book: nil)
+        XCTAssertNil(try same.updatedBook(since: peers.book_version))
+        XCTAssertThrowsError(try same.updatedBook(since: nil))
+        let empty = AccountPeers(devices: [], book_version: String(repeating: "b", count: 64), book: [])
+        XCTAssertEqual(try empty.updatedBook(since: peers.book_version)?.devices.count, 0)
+        let malformed = AccountPeers(devices: [], book_version: "invalid", book: [])
+        XCTAssertThrowsError(try malformed.updatedBook(since: nil))
     }
 
     func testRememberedPasswordsRequireVerifiedDeviceAndPermanentPassword() throws {

@@ -115,7 +115,7 @@ fn exercise(hybrid: bool, trusted: bool, bytes: usize) -> Option<(u16, Vec<u8>)>
 fn https_checks_group_trust_status_and_size() {
     assert_eq!(exercise(true, true, 2), Some((401, b"xx".to_vec())));
     assert_eq!(
-        exercise(true, true, usize::try_from(MAX_RESPONSE).unwrap() + 1),
+        exercise(true, true, crate::MAX_ACCOUNT_RESPONSE_BYTES + 1),
         None
     );
     assert_eq!(exercise(false, true, 2), None);

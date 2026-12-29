@@ -7,17 +7,20 @@ import java.io.IOException
 
 class AccountTest {
     @Test fun customAccountReportsOnceThenPollsOnlyItsOwnDirectoryAndLogsOut() {
+        val tokenV1 = "d".repeat(64)
         val routes = mutableListOf<String>()
         val auth = "s1." + "a".repeat(64)
-        val transport = AccountTransport { custom, method, url, bearer, _ ->
+        val transport = AccountTransport { custom, method, url, bearer, body ->
             assertTrue(custom)
             assertTrue(url.startsWith("https://local.example/api/"))
             val path = url.substringAfter("/api/")
             routes.add("$method $path")
+            if (method == "PUT") assertEquals("Android", JSONObject(body).getString("platform"))
             if (path != "login") assertEquals(auth, bearer)
             val response = when (path) {
                 "login" -> """{"token":"$auth","expires_in":3600}"""
-                "device/peers" -> """{"devices":[{"name":"Laptop","platform":"Linux","code":"123456789","last_seen":100}]}"""
+                "device/peers" -> """{"devices":[],"book_version":"$tokenV1","book":[{"code":"000123456","name":"Office","favorite":true}]}"""
+                "device/peers?book_version=$tokenV1" -> """{"devices":[{"name":"Laptop","platform":"Linux","code":"123456789","last_seen":100}],"book_version":"$tokenV1"}"""
                 "logout" -> """{"ok":true}"""
                 else -> error(path)
             }
@@ -29,12 +32,17 @@ class AccountTest {
         assertSame(owner, client.restore())
         assertTrue(owner.signalCredential().isEmpty())
         client.reloadProfile(owner)
-        client.peers(owner, "Pixel")
-        assertEquals("Laptop", client.peers(owner).single().name)
+        val reported = client.peers(owner, "Pixel")
+        assertEquals(BookDevice("000123456", "Office", true), reported.book?.single())
+        val result = client.peers(owner, version = reported.version)
+        assertNull(result.book)
+        assertEquals("Laptop", result.peers.single().name)
+        client.peers(owner, "Pixel", version = result.version)
         client.logout(owner)
         assertNull(client.currentProfile())
         assertThrows(Unauthorized::class.java) { client.peers(owner) }
-        assertEquals(listOf("POST login", "PUT device/peers", "GET device/peers", "POST logout"), routes)
+        assertEquals(listOf("POST login", "PUT device/peers", "GET device/peers?book_version=$tokenV1",
+            "PUT device/peers?book_version=$tokenV1", "POST logout"), routes)
     }
 
     @Test fun onlyDistinctValidSelfHostedEndpointsCanBeSaved() {
@@ -233,14 +241,14 @@ class AccountTest {
                         "membership":{"vip":${rotations == 0},"expires_at":0,"unlimited":false,
                         "monthly_bytes":5368709120,"remaining_bytes":3000000000}}""")
                 }
-                "/device/book" -> {
+                "/device/peers" -> {
                     assertEquals(jwt, bearer)
                     reads++
                     if (denied) {
                         denied = false
                         throw Unauthorized()
                     }
-                    writeBook(emptyList())
+                    JSONObject("""{"devices":[],"book":[],"book_version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}""")
                 }
                 "/auth/device/logout" -> JSONObject("""{"ok":true}""")
                 else -> error(path)
@@ -256,7 +264,7 @@ class AccountTest {
         assertEquals("r1." + "0".repeat(43), client.relayToken())
         assertEquals(client.relayToken() + "@" + "ba".repeat(32), owner.signalCredential())
         assertEquals("abc.0.tag", stored)
-        client.book(owner)
+        client.peers(owner)
         assertEquals(1, rotations)
         assertEquals(2, reads)
         assertEquals("r1." + "1".repeat(43), client.relayToken())
@@ -280,12 +288,12 @@ class AccountTest {
                     JSONObject("""{"access":"h.p.s","refresh":"abc.$count.tag","session":"abc","expires_in":600}""")
                 }
                 "/device/me" -> JSONObject("""{"id":"a","name":"A","session":"abc","signal_pin":"${"ba".repeat(32)}","relay_token":"r1.$token"}""")
-                "/device/book" -> throw Unauthorized()
+                "/device/peers" -> throw Unauthorized()
                 else -> error(path)
             }
         }
         val owner = checkNotNull(client.restore())
-        assertThrows(Unauthorized::class.java) { client.book(owner) }
+        assertThrows(Unauthorized::class.java) { client.peers(owner) }
         assertEquals(2, count)
         assertNull(stored)
         assertTrue(client.relayToken().isEmpty())
@@ -321,7 +329,7 @@ class AccountTest {
                 "/device/peers" -> {
                     assertEquals("PUT", method)
                     assertEquals(pin, body?.get("fingerprint"))
-                    JSONObject("""{"devices":[],"host":{"tickets":["$grant","$other"],"remaining":30}}""")
+                    JSONObject("""{"devices":[],"book":[],"book_version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","host":{"tickets":["$grant","$other"],"remaining":30}}""")
                 }
                 "/device/peers/access" -> {
                     assertEquals("POST", method)
@@ -333,8 +341,7 @@ class AccountTest {
             }
         }
         val owner = checkNotNull(client.restore())
-        var issued: PeerLease? = null
-        client.peers(owner, "Phone", "123456781", pin) { issued = it }
+        val issued = client.peers(owner, "Phone", "123456781", pin).lease
         assertEquals(grant, issued?.current)
         val access = client.peerAccess(owner, "123456789")
         val state = UiState(code = access.code, peerAccess = access)
@@ -363,7 +370,7 @@ class AccountTest {
                     assertEquals(2, body?.length())
                     assertEquals("Phone", body?.get("name"))
                     assertEquals("123456789", body?.get("code"))
-                    JSONObject("""{"devices":[{"name":"Mac","platform":"macos","code":"000000002","last_seen":100},
+                    JSONObject("""{"book_version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","book":[],"devices":[{"name":"Mac","platform":"macos","code":"000000002","last_seen":100},
                         {"name":"iPhone","platform":"ios","code":"","last_seen":101}]}""")
                 }
                 else -> error(path)
@@ -371,7 +378,7 @@ class AccountTest {
         }
         val owner = checkNotNull(client.restore())
         val peers = client.peers(owner, "Phone", "123456789")
-        assertEquals(listOf("000000002", ""), peers.map { it.code })
+        assertEquals(listOf("000000002", ""), peers.peers.map { it.code })
     }
 
     @Test fun passwordVaultUsesVerifiedFingerprintsAndRejectsTemporaryPasswords() {
@@ -474,10 +481,12 @@ class AccountTest {
                     assertEquals("h.p.$token", bearer)
                     JSONObject("""{"id":"A","session":"abc","name":"Ada","signal_pin":"${"ba".repeat(32)}","relay_token":"r1.$token"}""")
                 }
-                "/device/book" -> {
+                "/device/peers" -> {
                     assertEquals("h.p.$token", bearer)
                     reads++
-                    writeBook(if (reads == 1) listOf(item) else emptyList())
+                    assertEquals("GET", method)
+                    val entries = if (reads == 1) listOf(item) else emptyList()
+                    JSONObject("""{"devices":[],"book_version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}""").put("book", writeBook(entries).getJSONArray("devices"))
                 }
                 "/device/book/001234567" -> {
                     assertEquals("h.p.$token", bearer)
@@ -500,13 +509,15 @@ class AccountTest {
         }
         val client = AccountClient(api, { stored }, { stored = it }, { clock })
         val owner = client.login(Approval(), "00123456")
-        assertEquals(listOf(item), client.book(owner, item))
+        client.updateBook(owner, item)
+        assertEquals(listOf(item), client.peers(owner).book)
         clock = 599000L
-        assertTrue(client.book(owner, item, delete = true).isEmpty())
+        client.updateBook(owner, item, delete = true)
+        assertEquals(emptyList<BookDevice>(), client.peers(owner).book)
         assertEquals("abc.2.$token", stored)
         client.logout(owner)
         assertNull(stored)
-        assertThrows(Unauthorized::class.java) { client.book(owner) }
+        assertThrows(Unauthorized::class.java) { client.peers(owner) }
         assertEquals(2, reads)
     }
 }

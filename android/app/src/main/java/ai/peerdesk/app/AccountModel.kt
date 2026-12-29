@@ -57,6 +57,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         prefs.edit { putString(layoutKey(user, cloud), layout.encode()) }
     }
 
+    private var bookVersion: String? = null
     var peers by mutableStateOf<List<AccountPeer>>(emptyList())
         private set
     var remote by mutableStateOf<List<BookDevice>?>(null)
@@ -68,6 +69,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             if (value?.session != activeProfile?.session) {
                 peers = emptyList()
                 remote = null
+                bookVersion = null
                 remoteLayout = DeviceOrganization()
                 local = value?.let { user ->
                     val saved = prefs.getString(localKey(user), null) ?: return@let null
@@ -174,24 +176,17 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             if (report) updateAt = SystemClock.elapsedRealtime() + 60000
             try {
                 if (report || client.nextRefresh() <= 0) withContext(Dispatchers.IO) { client.restore() }
-                if (report) {
-                    var lease: PeerLease? = null
-                    val others = withContext(Dispatchers.IO) {
-                        client.reloadProfile(current)
-                        client.peers(current, android.os.Build.MODEL, code, if (sharing) host.fingerprint else "") { lease = it }
+                if (report || now >= peersAt) {
+                    val version = bookVersion
+                    val snapshot = withContext(Dispatchers.IO) {
+                        if (report) client.reloadProfile(current)
+                        client.peers(current, if (report) android.os.Build.MODEL else null,
+                            if (report) code else "", if (report && sharing) host.fingerprint else "", version)
                     }
                     if (owner?.session != current.session) return
-                    if (sharing) ShareService.lease(host, lease)
-                    peers = others
-                    val devices = withContext(Dispatchers.IO) { client.book(current) }
-                    if (!busy && owner?.session == current.session) {
-                        remote = devices
-                        remoteLayout = readLayout(current).retain(devices)
-                    }
-                } else if (now >= peersAt) {
-                    val others = withContext(Dispatchers.IO) { client.peers(current) }
-                    if (owner?.session != current.session) return
-                    peers = others
+                    if (report && sharing) ShareService.lease(host, snapshot.lease)
+                    // 编辑已推进版本时，不得用在途的旧轮询覆盖它。
+                    if (!busy && bookVersion == version) applySnapshot(current, snapshot)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -303,17 +298,29 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun applySnapshot(current: Profile, snapshot: AccountSnapshot) {
+        if (peers != snapshot.peers) peers = snapshot.peers
+        snapshot.book?.let { devices ->
+            remoteLayout = readLayout(current).retain(devices)
+            remote = devices
+            bookVersion = snapshot.version
+        }
+    }
+
     fun sync(edit: BookDevice? = null, delete: Boolean = false, newGroup: String? = null) {
         val current = owner ?: return
         runRequest(R.string.book_unavailable) {
             try {
-                val devices = withContext(Dispatchers.IO) { client.book(current, edit, delete) }
-                if (owner !== current) return@runRequest
-                val layout = readLayout(current)
-                val updated = if (edit != null && layout.group(newGroup) != null) layout.move(edit.code, newGroup) else layout
-                organize(true, updated.retain(devices))
-                remote = devices
-                if (edit == null) peers = withContext(Dispatchers.IO) { client.peers(current) }
+                val version = bookVersion
+                val snapshot = withContext(Dispatchers.IO) {
+                    if (edit != null) client.updateBook(current, edit, delete)
+                    client.peers(current, version = version)
+                }
+                if (owner?.session != current.session) return@runRequest
+                applySnapshot(current, snapshot)
+                if (edit != null && !delete && remoteLayout.group(newGroup) != null) {
+                    organize(true, remoteLayout.move(edit.code, newGroup))
+                }
                 owner = client.currentProfile()
             } catch (_: Unauthorized) {
                 forgetSession()

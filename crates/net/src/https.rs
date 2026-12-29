@@ -7,7 +7,14 @@ use std::{
     time::Duration,
 };
 
-const MAX_RESPONSE: u64 = 256 * 1024;
+/// 读取账号响应。超过上限时只多读取一个字节，返回 None，避免解析被截断的列表。
+pub fn read_account_body(response: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    response
+        .take(crate::MAX_ACCOUNT_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    Ok((data.len() <= crate::MAX_ACCOUNT_RESPONSE_BYTES).then_some(data))
+}
 
 fn config(roots: rustls::RootCertStore) -> Option<rustls::ClientConfig> {
     let mut tls =
@@ -41,13 +48,26 @@ fn client_with_roots(roots: rustls::RootCertStore) -> Option<Client> {
         .ok()
 }
 
+// 仅设备列表允许携带通讯录版本，其他账号接口继续禁止查询参数。
+fn valid_query(method: &str, target: &Url) -> bool {
+    target.query().is_none_or(|query| {
+        matches!(method, "GET" | "PUT")
+            && matches!(target.path(), "/api/v1/device/peers" | "/api/device/peers")
+            && query.strip_prefix("book_version=").is_some_and(|v| {
+                v.len() == 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+    })
+}
+
 fn official(method: &str, url: &str) -> Option<(Method, Url)> {
     if !url.starts_with("https://api.peerdesk.cn/api/v1/") {
         return None;
     }
     let target = Url::parse(url).ok()?;
     let path = target.path().strip_prefix("/api/v1/")?;
-    if target.as_str() != url || target.query().is_some() || target.fragment().is_some() {
+    if target.as_str() != url || !valid_query(method, &target) || target.fragment().is_some() {
         return None;
     }
     let allowed = match (method, path) {
@@ -107,7 +127,7 @@ fn custom(method: &str, url: &str, bearer: Option<&str>) -> Option<(Method, Url)
         || host.ends_with(".peerdesk.cn")
         || !target.username().is_empty()
         || target.password().is_some()
-        || target.query().is_some()
+        || !valid_query(method, &target)
         || target.fragment().is_some()
     {
         return None;
@@ -162,17 +182,24 @@ fn send_with(
     }
     let response = request.send().ok()?;
     let status = response.status().as_u16();
-    let mut data = Vec::new();
-    response
-        .take(MAX_RESPONSE + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    (data.len() as u64 <= MAX_RESPONSE).then_some((status, data))
+    Some((status, read_account_body(response).ok()??))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_body_accepts_the_boundary_and_stops_after_one_extra_byte() {
+        let limit = crate::MAX_ACCOUNT_RESPONSE_BYTES;
+        assert!(matches!(
+            read_account_body(std::io::repeat(0).take(limit as u64)),
+            Ok(Some(data)) if data.len() == limit
+        ));
+        let mut oversized = std::io::Cursor::new(vec![0; limit + 1024]);
+        assert!(matches!(read_account_body(&mut oversized), Ok(None)));
+        assert_eq!(oversized.position(), limit as u64 + 1);
+    }
+
     #[test]
     fn native_credentials_never_leave_the_account_origin() {
         let base = "https://api.peerdesk.cn/api/v1/";
@@ -186,6 +213,27 @@ mod tests {
             ("DELETE", "device/book/012345678"),
         ] {
             assert!(official(method, &format!("{base}{path}")).is_some());
+        }
+        let session = format!("s1.{}", "a".repeat(64));
+        for method in ["GET", "PUT"] {
+            for (value, valid) in [
+                ("f".repeat(64), true),
+                ("x".repeat(64), false),
+                ("a".repeat(63), false),
+                (format!("{}&foo=1", "a".repeat(64)), false),
+            ] {
+                let path = format!("device/peers?book_version={value}");
+                assert_eq!(official(method, &format!("{base}{path}")).is_some(), valid);
+                assert_eq!(
+                    custom(
+                        method,
+                        &format!("https://local.example/api/{path}"),
+                        Some(&session)
+                    )
+                    .is_some(),
+                    valid
+                );
+            }
         }
         for url in [
             "http://api.peerdesk.cn/api/v1/device/me",

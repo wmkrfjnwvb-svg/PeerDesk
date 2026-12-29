@@ -143,7 +143,7 @@ private fun offlineAccountClient(): AccountClient {
             url.endsWith("/logout") -> """{"ok":true}"""
             else -> {
                 check(bearer.startsWith("s1."))
-                """{"devices":[]}"""
+                """{"devices":[],"book_version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","book":[]}"""
             }
         }
         byteArrayOf(0, 200.toByte()) + response.toByteArray()

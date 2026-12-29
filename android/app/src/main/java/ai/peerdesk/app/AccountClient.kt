@@ -39,8 +39,8 @@ internal data class BookDevice(val code: String, val name: String, val favorite:
     fun body(): JSONObject = JSONObject().put("name", name).put("favorite", favorite)
 }
 
-internal fun readBook(json: JSONObject): List<BookDevice> {
-    val array = json.getJSONArray("devices")
+internal fun readBook(json: JSONObject, field: String = "devices"): List<BookDevice> {
+    val array = json.getJSONArray(field)
     require(array.length() <= 200)
     val devices = List(array.length()) {
         val d = array.getJSONObject(it)
@@ -199,7 +199,7 @@ internal class SelfHosted(val server: String, private val token: String, val exp
 
     fun request(now: Long, method: String, path: String, body: JSONObject?): JSONObject {
         if (now >= expires || origin == null) throw Unauthorized()
-        if (path == "/device/peers" && method == "PUT") body?.put("platform", "Android")
+        if (method == "PUT" && path.substringBefore('?') == "/device/peers") body?.put("platform", "Android")
         return transport.customDevice(origin, token, method, path, body)
     }
 
@@ -237,6 +237,9 @@ internal class SelfHosted(val server: String, private val token: String, val exp
 }
 
 internal val phonePattern = Regex("1[3-9][0-9]{9}")
+internal data class AccountSnapshot(
+    val peers: List<AccountPeer>, val version: String, val book: List<BookDevice>?, val lease: PeerLease?,
+)
 internal data class AccountPeer(val name: String, val platform: String, val code: String, val lastSeen: Long)
 internal class Membership(json: JSONObject) {
     val vip = json.get("vip") as Boolean
@@ -389,14 +392,11 @@ internal class AccountClient(
         }
     }
 
-    @Synchronized fun book(owner: Profile, edit: BookDevice? = null, delete: Boolean = false): List<BookDevice> {
+    @Synchronized fun updateBook(owner: Profile, edit: BookDevice, delete: Boolean = false) {
         if (profile?.session != owner.session || profile?.id != owner.id) throw Unauthorized()
-        if (edit != null) {
-            val result = authorized(if (delete) "DELETE" else "PUT", "/device/book/${edit.code}",
-                if (delete) null else edit.body())
-            check(result.get("ok") == true)
-        }
-        return readBook(authorized("GET", "/device/book"))
+        val result = authorized(if (delete) "DELETE" else "PUT", "/device/book/${edit.code}",
+            if (delete) null else edit.body())
+        check(result.get("ok") == true)
     }
 
     fun vault(owner: Profile) = PasswordVault { method, code, body ->
@@ -416,8 +416,8 @@ internal class AccountClient(
 
     @Synchronized fun peers(
         owner: Profile, name: String? = null, code: String = "", fingerprint: String = "",
-        receive: (PeerLease) -> Unit = {},
-    ): List<AccountPeer> {
+        version: String? = null,
+    ): AccountSnapshot {
         if (profile?.session != owner.session || profile?.id != owner.id) throw Unauthorized()
         require(code.isEmpty() || code.matches(Regex("[0-9]{9}")))
         val body = name?.let { JSONObject().put("name", it.trim().take(40).ifBlank { "Android" }).put("code", code) }
@@ -425,18 +425,23 @@ internal class AccountClient(
             require(body != null && code.isNotEmpty() && validPin(fingerprint))
             body.put("fingerprint", fingerprint)
         }
-        val response = authorized(if (body == null) "GET" else "PUT", "/device/peers", body)
-        if (fingerprint.isNotEmpty()) response.optJSONObject("host")?.let {
+        val path = "/device/peers" + (version?.let { "?book_version=$it" } ?: "")
+        val response = authorized(if (body == null) "GET" else "PUT", path, body)
+        val next = response.get("book_version") as String
+        require(next.matches(Regex("[0-9a-f]{64}")))
+        val book = if (next == version) null else readBook(response, "book")
+        val lease = if (fingerprint.isEmpty()) null else response.optJSONObject("host")?.let {
             val tickets = it.getJSONArray("tickets")
-            receive(PeerLease(tickets.get(0) as String, tickets.get(1) as String, it.getInt("remaining")))
+            PeerLease(tickets.get(0) as String, tickets.get(1) as String, it.getInt("remaining"))
         }
         val result = response.getJSONArray("devices")
-        return List(result.length()) {
+        val peers = List(result.length()) {
             val d = result.getJSONObject(it)
             val peerCode = d.get("code") as String
             require(peerCode.isEmpty() || peerCode.matches(Regex("[0-9]{9}")))
             AccountPeer(d.get("name") as String, d.get("platform") as String, peerCode, d.getLong("last_seen"))
         }
+        return AccountSnapshot(peers, next, book, lease)
     }
 
     @Synchronized fun logout(owner: Profile) {

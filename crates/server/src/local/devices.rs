@@ -35,6 +35,18 @@ fn ticket(token: &str, code: &str, pin: &str, slot: u64) -> String {
     );
     format!("p{}.{}", slot % 2, hex::encode(tag.as_ref()))
 }
+impl State {
+    fn contacts(&self, user: &str) -> Vec<&Value> {
+        self.users
+            .get(user)
+            .and_then(|u| u.get("book"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .collect()
+    }
+}
+
 impl Local {
     pub(crate) fn devices(&self, req: &Request) -> Reply {
         let token = req.token.as_deref().ok_or_else(unauthorized)?;
@@ -139,19 +151,19 @@ impl Local {
                     json!({"name":p.name,"platform":p.platform,"code":p.code,"last_seen":p.last_seen})
                 }).collect();
                 result.insert("devices".into(), json!(devices));
+                // 账号通讯录按设备码排序。心跳、主机指纹和控制授权不影响版本。
+                let book = state.contacts(&user);
+                let version = hex::encode(ring::digest::digest(
+                    &ring::digest::SHA256,
+                    json!([user, book]).to_string().as_bytes(),
+                ));
+                if crate::http::query_param(&req.query, "book_version") != Some(&version) {
+                    result.insert("book".into(), json!(book));
+                }
+                result.insert("book_version".into(), Value::String(version));
                 Ok(Value::Object(result).to_string())
             }
-            ("GET", "/api/device/book") => {
-                let devices: Vec<_> = state
-                    .users
-                    .get(&user)
-                    .and_then(|u| u.get("book"))
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flat_map(|m| m.values())
-                    .collect();
-                Ok(json!({"devices":devices}).to_string())
-            }
+            ("GET", "/api/device/book") => Ok(json!({"devices":state.contacts(&user)}).to_string()),
             ("PUT" | "DELETE", path) if path.starts_with("/api/device/book/") => {
                 let code = path.strip_prefix("/api/device/book/").ok_or_else(invalid)?;
                 if !code_ok(code) {
@@ -198,6 +210,60 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     #[test]
+    fn full_directory_fits_one_account_response() {
+        let dir = std::env::temp_dir().join(hex::encode(random::<16>().unwrap()));
+        let db = Local::load(dir.to_str().unwrap()).unwrap();
+        let name = "😀".repeat(40);
+        let mut state = db.state();
+        let mut book = json!({});
+        for i in 0..200 {
+            let code = format!("{i:09}");
+            book[&code] = json!({"code":code,"name":name,"favorite":false});
+        }
+        state.users = json!({"alex":{"book":book}});
+        let now = Instant::now();
+        // 请求方之外多放一台，验证输出仍限制为最新的 128 条。
+        for i in 0..130 {
+            state.sessions.insert(
+                i.to_string(),
+                Login {
+                    name: "alex".to_owned(),
+                    expiry: now + Duration::from_secs(30),
+                    membership: String::new(),
+                },
+            );
+            state.presence.insert(
+                i.to_string(),
+                Presence {
+                    name: name.clone(),
+                    platform: name.clone(),
+                    code: format!("{i:09}"),
+                    fingerprint: None,
+                    last_seen: u64::MAX,
+                    reported: now,
+                },
+            );
+        }
+        drop(state);
+        let response = db
+            .devices(&Request {
+                token: Some("0".into()),
+                method: "PUT".into(),
+                path: "/api/device/peers".into(),
+                query: String::new(),
+                body: json!({"name":name,"code":"000000000","fingerprint":"ad".repeat(32)})
+                    .to_string(),
+            })
+            .unwrap();
+        let snapshot: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(snapshot["devices"].as_array().unwrap().len(), 128);
+        assert_eq!(snapshot["book"].as_array().unwrap().len(), 200);
+        assert!(snapshot.get("host").is_some());
+        eprintln!("full directory bytes: {}", response.len());
+        assert!(response.len() < peerdesk_net::MAX_ACCOUNT_RESPONSE_BYTES);
+    }
+
+    #[test]
     fn same_account_only_and_signout_is_scoped_to_one_session() {
         let dir = std::env::temp_dir().join(hex::encode(random::<16>().unwrap()));
         fs::create_dir_all(&dir).unwrap();
@@ -229,11 +295,12 @@ mod tests {
             },
         );
         let request = |t: &str, m: &str, path: &str, value: Value| {
+            let (path, query) = path.split_once('?').unwrap_or((path, ""));
             db.devices(&Request {
                 token: Some(t.into()),
                 method: m.into(),
                 path: format!("/api/{path}"),
-                query: String::new(),
+                query: query.to_owned(),
                 body: value.to_string(),
             })
             .map(|s| serde_json::from_str::<Value>(&s).unwrap())
@@ -277,6 +344,40 @@ mod tests {
             request("other", "GET", "device/book", Value::Null).unwrap()["devices"],
             json!([])
         );
+        let snapshot = request(&phone, "GET", "device/peers", Value::Null).unwrap();
+        assert_eq!(snapshot["book"][0]["name"], "My desk");
+        assert_eq!(
+            request("other", "GET", "device/peers", Value::Null).unwrap()["book"],
+            json!([])
+        );
+        let version = snapshot["book_version"].as_str().unwrap();
+        assert_eq!(version.len(), 64);
+        let cached = format!("device/peers?book_version={version}");
+        let unchanged = request(&phone, "GET", &cached, Value::Null).unwrap();
+        assert_eq!(unchanged["devices"], snapshot["devices"]);
+        assert!(unchanged.get("book").is_none());
+        let reported = request(
+            &pc,
+            "PUT",
+            &cached,
+            json!({"name":"Desk","code":"123456789","fingerprint":pin}),
+        )
+        .unwrap();
+        assert_eq!(reported["book_version"], version);
+        assert!(reported.get("book").is_none() && reported.get("host").is_some());
+        request(&pc, "DELETE", "device/book/123456789", Value::Null).unwrap();
+        let cleared = request(&phone, "GET", &cached, Value::Null).unwrap();
+        assert_ne!(cleared["book_version"], version);
+        assert_eq!(cleared["book"], json!([]));
+        request(
+            &pc,
+            "PUT",
+            "device/book/123456789",
+            json!({"name":"My desk","favorite":false}),
+        )
+        .unwrap();
+        let changed = request(&phone, "GET", &cached, Value::Null).unwrap();
+        assert_eq!(changed["book"][0]["favorite"], false);
         request(&pc, "POST", "logout", json!({})).unwrap();
         assert_eq!(list(&pc).unwrap_err().0, 401);
         assert_eq!(list(&phone).unwrap(), json!([]));

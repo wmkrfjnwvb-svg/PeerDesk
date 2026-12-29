@@ -1,7 +1,6 @@
 //! 密码、验证码、令牌只走校验证书的 HTTPS。禁用重定向和自动代理，网络错误不回显内容。
 use super::*;
 use reqwest::blocking::Client;
-use std::io::Read;
 
 #[derive(Default)]
 pub(super) struct Https(Option<Client>);
@@ -34,13 +33,9 @@ impl Transport for Https {
             400..=499 => return Err(Failure::Invalid),
             _ => return Err(Failure::Offline),
         }
-        let mut bytes = Vec::new();
-        res.take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Failure::Offline)?;
-        if bytes.len() > 65536 {
-            return Err(Failure::Protocol);
-        }
+        let bytes = peerdesk_net::https::read_account_body(res)
+            .map_err(|_| Failure::Offline)?
+            .ok_or(Failure::Protocol)?;
         if bytes.is_empty() {
             return Ok(Value::Null);
         }
