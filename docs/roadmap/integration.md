@@ -2,6 +2,16 @@
 
 2026-12-16 · [当前分支与用途](../BRANCHES.md) · [按功能查实验与工作记录](README.md) · [接手说明](../HANDOFF.md)
 
+## 官方与自建登录切换 · 2026-12-30
+
+全新安装默认官方。用户点击自建时就保存选择，地址还没填、登录失败或退出账号都留在自建页。自建只接受服务器地址、HTTPS 账号服务地址和账号密码。用户显式切回官方后才恢复短信登录。桌面 `server.txt` 缺失表示官方，空地址表示待填写自建，移动端 `login-server` 区分未设置和空值。登录页选择不取自最近连接、旧会员令牌或历史服务器别名。切换清理会话和验证码，旧自建服务不可达也不阻止切回官方。
+
+本地回归复现了旧自建命令可以覆盖已选官方的问题，现由账号线程拒绝。未取得 Mac 首次发送失败时的客户端网络阶段，原有网关记录不能证明短信去了自建服务器。新包在日志中按 `official_sms` 记录请求次数、阶段或状态和耗时，无手机号、验证码和票据。只在确认 HTTP 未发出且故障可恢复时重连一次。回环 TLS 测试中首次握手中断后共两次建连、一次 POST。证书拒绝、响应丢失、429、503 均未重发。
+
+- `cargo test --offline --locked -p peerdesk -p peerdesk-net -p peerdesk-server --features peerdesk-net/account-https --lib --no-fail-fast -- --test-threads=3` 通过，桌面 719、网络 353、自建服务 20，5 项按原设置忽略。四个相关包的 `cargo clippy --all-targets -- -D warnings` 通过。
+- `cargo test --offline --locked -p peerdesk-mobile --test session` 17 项通过。`cargo test --offline --locked -p peerdesk-server --tests` 通过，1 项忽略。构建自建服务后执行 `python3 scripts/test-host-access.py` 通过，含 6 个种子、144 次变更、双会话、重启和密钥缺失及恢复。
+- Android `gradle --offline :app:testDebugUnitTest` 307 项通过。随后新增连接历史与登录选择相反的重建用例，单独重跑 `PrivacyUiTest` 4 项通过。iOS 全部 Swift 源码和测试做语法解析，Linux 合成测试覆盖登录选择、会话、通讯录上限和退出清空。未运行 Xcode、真机、真实短信或完整行覆盖率。发布前用 Mac 和手机复测首次发送、点自建后立即重启、退出后重启、手动切回官方。
+
 ## 登录限频与账号设备列表 · 2026-12-29
 
 登录会话不代表设备。按服务器和账号隔离，按九位设备码合并同账号上报和通讯录。名称相同的设备可以共存。没有设备码的会话仍可发起控制。设备状态按最新上报展示，授权继续核对会话和指纹。客户端默认展示合并列表，账号设备的别名、收藏和分组路径经现有设备接口保存。新上报不会生成本机连接历史。空组和仅本机列表不上传。需先升级官方 PeerDeskWeb 或自建端，再更新客户端。
