@@ -912,6 +912,11 @@ async fn dial_on(
             relay,
             note,
         } => (device, addr, locals, you, punch, relay, note),
+        SignalMsg::LoginRequired => {
+            return Err(NetError::Connect(
+                "请先登录当前服务器，或重新登录已过期的账号".into(),
+            ))
+        }
         SignalMsg::NotFound => {
             return Err(NetError::Connect(match lookup {
                 Lookup::Device(_) => "设备不在线".into(),

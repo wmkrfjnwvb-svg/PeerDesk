@@ -21,6 +21,7 @@ function watchLayout(listener) {
 }
 
 function initialTab() {
+  if (window.location.pathname === "/admin") return "admin";
   try {
     const saved = sessionStorage.getItem("peerdesk.tab");
     if (TABS.some(([key]) => key === saved)) return saved;

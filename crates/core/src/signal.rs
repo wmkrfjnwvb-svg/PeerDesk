@@ -102,6 +102,8 @@ pub enum SignalMsg {
     },
     /// 服务器 → 控制端：目标设备不在线。
     NotFound,
+    /// 控制端需要登录服务器。
+    LoginRequired,
     /// 设备 → 服务器：集群里有哪些节点（用于故障切换）。
     Nodes,
     /// 服务器 → 设备：集群里存活的节点：（信令地址，证书指纹，是否付费节点）。
@@ -490,6 +492,7 @@ impl SignalMsg {
             | SignalMsg::Probe { .. }
             | SignalMsg::Connect { .. }
             | SignalMsg::ConnectCode { .. }
+            | SignalMsg::LoginRequired
             | SignalMsg::NotFound
             | SignalMsg::Check
             | SignalMsg::Nodes
@@ -511,6 +514,7 @@ impl SignalMsg {
             SignalMsg::Peer { .. } => "Peer",
             SignalMsg::Incoming { .. } => "Incoming",
             SignalMsg::Probe { .. } => "Probe",
+            SignalMsg::LoginRequired => "LoginRequired",
             SignalMsg::NotFound => "NotFound",
             SignalMsg::Check => "Check",
             SignalMsg::Nodes => "Nodes",
@@ -594,6 +598,9 @@ impl SignalMsg {
                 put_addrs(&mut w, locals);
                 punch.put(&mut w);
                 put_grant(&mut w, relay.as_ref());
+            }
+            SignalMsg::LoginRequired => {
+                w.u8(15);
             }
             SignalMsg::NotFound => {
                 w.u8(6);
@@ -692,6 +699,7 @@ impl SignalMsg {
                 relay: get_grant(&mut r)?,
             },
             6 => SignalMsg::NotFound,
+            15 => SignalMsg::LoginRequired,
             9 => SignalMsg::Check,
             10 => SignalMsg::Checked {
                 observed: get_addr(&mut r)?,

@@ -1,0 +1,356 @@
+//! Standalone installations. Login credentials never grant administration.
+//! The encrypted vault, private seed and installation config must be backed up together.
+use crate::{http::Request, vault};
+use peerdesk_core::{config::ServerConfig, Error};
+use ring::{
+    pbkdf2,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+type Reply = Result<String, (u16, String)>;
+fn unavailable() -> (u16, String) {
+    (503, "账号存储不可用".into())
+}
+fn invalid() -> (u16, String) {
+    (400, "请检查账号、密码或设备信息".into())
+}
+fn unauthorized() -> (u16, String) {
+    (401, "请登录自建服务器".into())
+}
+fn random<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut value = [0; N];
+    SystemRandom::new()
+        .fill(&mut value)
+        .map_err(|_| std::io::Error::other("系统随机数不可用"))?;
+    Ok(value)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", hex::encode(random::<8>()?)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Only standalone CLI startup provisions the persistent installation token.
+pub(crate) fn install(path: &str) -> Result<(ServerConfig, bool), Error> {
+    let io = |e| Error::Config(format!("读取或写入安装配置失败：{e}"));
+    let path = fs::canonicalize(path).map_err(io)?;
+    let lock = fs::File::open(&path).map_err(io)?;
+    lock.lock_shared().map_err(io)?;
+    let text = fs::read_to_string(&path).map_err(io)?;
+    let cfg = ServerConfig::from_toml(&text)?;
+    if cfg.admin_token.is_some() {
+        return Ok((cfg, false));
+    }
+    drop(lock);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(io)?;
+    file.lock().map_err(io)?;
+    let text = fs::read_to_string(&path).map_err(io)?;
+    let cfg = ServerConfig::from_toml(&text)?;
+    if cfg.admin_token.is_some() {
+        return Ok((cfg, false));
+    }
+    let token = hex::encode(random::<16>().map_err(io)?);
+    let text = format!("admin_token = \"{token}\"\n{text}");
+    let cfg = ServerConfig::from_toml(&text)?;
+    write_private(&path, text.as_bytes()).map_err(io)?;
+    Ok((cfg, true))
+}
+
+struct State {
+    users: Value,
+    sessions: BTreeMap<String, (String, Instant)>,
+    limit: (Instant, u32),
+}
+impl State {
+    fn user(&self, token: &str) -> Option<&str> {
+        self.sessions
+            .get(token)
+            .filter(|(_, expires)| *expires > Instant::now())
+            .map(|(name, _)| name.as_str())
+    }
+}
+pub(crate) struct Local {
+    file: PathBuf,
+    state: Mutex<State>,
+}
+impl std::fmt::Debug for Local {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Local")
+    }
+}
+fn password_hash(password: &str, salt: &[u8]) -> Option<[u8; 32]> {
+    let mut hash = [0; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(600_000)?,
+        salt,
+        password.as_bytes(),
+        &mut hash,
+    );
+    Some(hash)
+}
+fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str, (u16, String)> {
+    v[k].as_str().ok_or_else(invalid)
+}
+fn credentials(input: &Value) -> Result<(&str, &str), (u16, String)> {
+    let name = field(input, "username")?;
+    let pass = field(input, "password")?;
+    if !(1..=40).contains(&name.chars().count())
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+        || pass.len() > 256
+    {
+        return Err(invalid());
+    }
+    Ok((name, pass))
+}
+impl Local {
+    pub(crate) fn load(dir: &str) -> Result<Self, Error> {
+        let file = Path::new(dir).join("local-users.json");
+        let users = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| Error::Config("自建账号文件损坏".into()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            Err(e) => return Err(Error::Config(format!("启动信令服务失败，读取自建账号失败：{e}"))),
+        };
+        Ok(Self {
+            file,
+            state: Mutex::new(State {
+                users,
+                sessions: BTreeMap::new(),
+                limit: (Instant::now(), 0),
+            }),
+        })
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub(crate) fn allowed(&self, token: &str) -> bool {
+        let state = self.state();
+        state.users.is_null() || state.user(token).is_some()
+    }
+    fn save(&self, next: &Value) -> Result<(), (u16, String)> {
+        write_private(&self.file, next.to_string().as_bytes()).map_err(|_| unavailable())
+    }
+    pub(crate) fn manage(&self, body: &str) -> Reply {
+        let input: Value = serde_json::from_str(body).map_err(|_| invalid())?;
+        let (name, pass) = credentials(&input)?;
+        let action = field(&input, "action")?;
+        let value = if action == "remove" {
+            None
+        } else {
+            if pass.chars().count() < 10 || !matches!(action, "add" | "reset") {
+                return Err(invalid());
+            }
+            let salt = random::<32>().map_err(|_| unavailable())?;
+            let hash = password_hash(pass, &salt).ok_or_else(unavailable)?;
+            Some(json!({"hash":hex::encode(hash),"salt":hex::encode(salt),"vault":{}}))
+        };
+        let mut state = self.state();
+        let mut next = state.users.clone();
+        if (next.get(name).is_some()) == (action == "add") {
+            return Err((409, "账号已存在或尚未创建".into()));
+        }
+        if let Some(mut value) = value {
+            if action == "reset" {
+                value["vault"] = next[name]["vault"].clone();
+            }
+            next[name] = value;
+        } else {
+            next.as_object_mut().ok_or_else(invalid)?.remove(name);
+        }
+        self.save(&next)?;
+        state.users = next;
+        state.sessions.retain(|_, (n, _)| n != name);
+        Ok(json!({"ok":true}).to_string())
+    }
+    pub(crate) fn login(&self, body: &str) -> Reply {
+        let input: Value = serde_json::from_str(body).map_err(|_| invalid())?;
+        let (name, pass) = credentials(&input)?;
+        let saved = {
+            let mut s = self.state();
+            if s.limit.0.elapsed() >= Duration::from_secs(60) {
+                s.limit = (Instant::now(), 0);
+            }
+            if s.limit.1 >= 30 {
+                return Err((429, "登录频繁，请稍后再试".into()));
+            }
+            s.limit.1 += 1;
+            (s.users[name]["salt"].clone(), s.users[name]["hash"].clone())
+        };
+        let decode = |v: &Value| hex::decode(v.as_str().unwrap_or_default()).unwrap_or_default();
+        let hash = decode(&saved.1);
+        let check = pbkdf2::verify(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(600_000).ok_or_else(unavailable)?,
+            &decode(&saved.0),
+            pass.as_bytes(),
+            if hash.is_empty() { &[0; 32] } else { &hash },
+        );
+        let mut s = self.state();
+        if check.is_err() || hash.len() != 32 || s.users[name]["hash"] != saved.1 {
+            return Err(unauthorized());
+        }
+        let token = format!(
+            "s1.{}",
+            hex::encode(random::<32>().map_err(|_| unavailable())?)
+        );
+        let now = Instant::now();
+        s.sessions.retain(|_, (_, expiry)| *expiry > now);
+        s.sessions.insert(
+            token.clone(),
+            (name.to_owned(), now + Duration::from_secs(86400)),
+        );
+        Ok(json!({"token":token,"expires_in":86400}).to_string())
+    }
+    fn seed(&self, state: &State) -> Result<[u8; 64], (u16, String)> {
+        let path = self.file.with_file_name("vault.seed");
+        if !path.try_exists().map_err(|_| unavailable())? {
+            if state.users.as_object().is_some_and(|o| {
+                o.values()
+                    .any(|u| u["vault"].as_object().is_some_and(|v| !v.is_empty()))
+            }) {
+                return Err(unavailable());
+            }
+            write_private(&path, &random::<64>().map_err(|_| unavailable())?)
+                .map_err(|_| unavailable())?;
+        }
+        fs::read(path)
+            .map_err(|_| unavailable())?
+            .try_into()
+            .map_err(|_| unavailable())
+    }
+    pub(crate) fn password(&self, req: &Request, code: &str) -> Reply {
+        if code.len() != 9 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let mut s = self.state();
+        let name = s
+            .user(req.token.as_deref().unwrap_or_default())
+            .ok_or_else(unauthorized)?
+            .to_owned();
+        let context = |pin: &str| json!(["self-hosted", name, code, pin]).to_string();
+        let mut next = s.users.clone();
+        match req.method.as_str() {
+            "PUT" => {
+                let data: Value = serde_json::from_str(&req.body).map_err(|_| invalid())?;
+                let pin = field(&data, "fingerprint")?;
+                let pass = field(&data, "password")?;
+                if pin.len() != 64
+                    || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+                    || pin.bytes().all(|b| b == b'0')
+                    || !(1..=1024).contains(&pass.len())
+                {
+                    return Err(invalid());
+                }
+                let c = vault::seal(&self.seed(&s)?, context(pin).as_bytes(), pass.as_bytes())
+                    .ok_or_else(unavailable)?;
+                next[&name]["vault"][code] = json!({"pin":pin,"box":hex::encode(c)});
+            }
+            "GET" => {
+                let saved = next[&name]["vault"]
+                    .get(code)
+                    .ok_or_else(|| (404, "没有已保存密码".into()))?;
+                let pin = field(saved, "pin")?;
+                let c = hex::decode(field(saved, "box")?).map_err(|_| unavailable())?;
+                let pass = vault::open(&self.seed(&s)?, context(pin).as_bytes(), &c)
+                    .ok_or_else(unavailable)?;
+                return Ok(json!({"fingerprint":pin,"password":String::from_utf8(pass).map_err(|_|unavailable())?}).to_string());
+            }
+            "DELETE" => {
+                next[&name]["vault"]
+                    .as_object_mut()
+                    .ok_or_else(invalid)?
+                    .remove(code);
+            }
+            _ => return Err((405, "不支持的操作".into())),
+        }
+        self.save(&next)?;
+        s.users = next;
+        Ok(json!({"ok":true}).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn install_once_and_persist_only_sealed_records() {
+        let path = std::env::temp_dir().join(hex::encode(random::<16>().unwrap()));
+        fs::create_dir_all(&path).unwrap();
+        let cfg = path.join("node.toml");
+        fs::write(&cfg,"node_id=1\nregion='test'\nhttp_listen='127.0.0.1:0'\ncluster_listen='127.0.0.1:1'\nadvertise='127.0.0.1:1'\npeers=[]\n").unwrap();
+        let (a, created) = install(cfg.to_str().unwrap()).unwrap();
+        let (b, again) = install(cfg.to_str().unwrap()).unwrap();
+        assert!(created && !again);
+        assert_eq!(a.admin_token, b.admin_token);
+        let db = Local::load(path.to_str().unwrap()).unwrap();
+        assert!(db.allowed(""));
+        let mut user = json!({"username":"test","password":"not a real pass","action":"add"});
+        db.manage(&user.to_string()).unwrap();
+        assert!(!db.allowed(""));
+        let login = || {
+            serde_json::from_str::<Value>(&db.login(&user.to_string()).unwrap()).unwrap()["token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let mut req = Request {
+            method: "PUT".into(),
+            path: String::new(),
+            query: String::new(),
+            token: Some(login()),
+            body: json!({"password":"synthetic-remote","fingerprint":"af".repeat(32)}).to_string(),
+        };
+        let other = login();
+        assert!(db.allowed(req.token.as_ref().unwrap()) && db.allowed(&other));
+        db.password(&req, "123456789").unwrap();
+        assert!(!fs::read_to_string(&db.file)
+            .unwrap()
+            .contains("synthetic-remote"));
+        req.method = "GET".into();
+        req.token = Some(other.clone());
+        assert!(db
+            .password(&req, "123456789")
+            .unwrap()
+            .contains("synthetic-remote"));
+        user["action"] = json!("remove");
+        db.manage(&user.to_string()).unwrap();
+        assert!(!db.allowed(&other));
+        assert!(!Local::load(path.to_str().unwrap()).unwrap().allowed(""));
+        fs::remove_dir_all(path).unwrap();
+    }
+}

@@ -200,6 +200,10 @@ pub trait Api {
     fn usage(&self, _month: Option<u32>) -> String {
         "{\"accounts\":[]}".into()
     }
+    /// 自建用户会话和密码库。托管服务不使用此入口。
+    fn account(&self, _req: &Request, _code: Option<&str>) -> Result<String, (u16, String)> {
+        Err((403, "未启用自建账号".into()))
+    }
     /// 管理操作。令牌不对返回 `Err((401, …))`；参数不对返回 `Err((400, …))`。
     fn admin(&self, _token: Option<&str>, _action: Admin) -> Result<String, (u16, String)> {
         Err((403, "这个节点不能做管理操作".into()))
@@ -213,6 +217,8 @@ pub enum Admin {
     AddPeer(String),
     /// 签发一个会员令牌，每月中继额度（GB，0 表示不限）。
     IssueAccount(u64),
+    /// 自建账号管理。
+    User(String),
 }
 
 fn error_json(message: &str) -> String {
@@ -236,8 +242,16 @@ pub fn respond(
     api: &dyn Api,
     assets: &'static [(&'static str, &'static [u8])],
 ) -> Response {
+    let code = request.path.strip_prefix("/api/passwords/");
+    if code.is_some() || (request.method == "POST" && request.path == "/api/login") {
+        return match api.account(request, code) {
+            Ok(json) => Response::json(200, json),
+            Err((status, why)) => Response::json(status, error_json(&why)),
+        };
+    }
     if request.method == "POST" {
         return match request.path.as_str() {
+            "/api/users" => admin(api, request, Ok(Admin::User(request.body.clone()))),
             "/api/peers" => {
                 let addr = json_field(&request.body, "addr").filter(|a| !a.is_empty());
                 admin(

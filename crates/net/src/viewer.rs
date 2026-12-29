@@ -63,7 +63,7 @@ const RELAY_FIRST_UPGRADE: Duration = Duration::from_secs(1);
 pub const NODES_FILE: &str = "cluster-nodes.txt";
 
 /// 连谁。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ViewTarget {
     /// 直接连这个地址；给了指纹就核对。
     Addr {
@@ -83,6 +83,29 @@ pub enum ViewTarget {
         /// 会员令牌（空表示免费用户）。
         account: String,
     },
+}
+
+impl std::fmt::Debug for ViewTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Addr { addr, pin } => f
+                .debug_struct("Addr")
+                .field("addr", addr)
+                .field("pin", pin)
+                .finish(),
+            Self::Device {
+                server,
+                device,
+                policy,
+                ..
+            } => f
+                .debug_struct("Device")
+                .field("server", server)
+                .field("device", device)
+                .field("policy", policy)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// 一次访问的结果。
@@ -751,7 +774,12 @@ async fn one_session(
             policy,
             account,
         } => {
-            let servers = server_order(*server, load_nodes(data_dir));
+            // 历史缓存可能来自另一家自建服务器。带会话的连接只使用本次配置的种子。
+            let servers = if account.is_empty() {
+                server_order(*server, load_nodes(data_dir))
+            } else {
+                vec![*server]
+            };
             let dialed = match upgraded {
                 Some(dialed) => *dialed,
                 None => {

@@ -8,6 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 log = "0.4"
+# 官方账号 API。仅使用固定 HTTPS 地址，不依赖系统 OpenSSL。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", default-features = false }
 peerdesk-core.workspace = true
 peerdesk-net = { workspace = true, features = ["media", "soft", "portmap", "terminal", "trash"] }
 # 远程终端：控制端的仿真器（和被控端同一个 alacritty_terminal）、协议里的配色和格子大小。

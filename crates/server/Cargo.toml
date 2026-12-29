@@ -11,6 +11,9 @@ build = "build.rs"
 log = "0.4"
 peerdesk-core.workspace = true
 ring = "0.17"
+serde_json = "1"
+hex = "0.4"
+ml-kem = { version = "0.3.8", features = ["getrandom","zeroize"] }
 peerdesk-net.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }
 

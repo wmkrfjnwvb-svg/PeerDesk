@@ -48,6 +48,33 @@ pub struct RelayService {
     task: JoinHandle<()>,
 }
 
+/// 通过票据校验、已知转发目标的数据包。保活和 NAT 探测不会进入队列。
+pub type ForwardQueue = mpsc::Receiver<(Vec<u8>, SocketAddr)>;
+/// 异步策略回调。
+pub type Pending<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+/// 由服务端解析控制端凭据，客户端无法指定账号和等级。
+#[derive(Debug, Clone, Copy)]
+pub struct Grant {
+    /// 不透明计费账号。
+    pub id: AccountId,
+    /// 当前订阅有效。
+    pub vip: bool,
+    /// 额度用完仍可直连。
+    pub relay: bool,
+}
+/// 托管账号与中继策略。不同会话独立结算，慢数据库不会阻塞 UDP 主循环。
+pub trait RelayPolicy: Send + Sync + std::fmt::Debug {
+    /// 登录失败拒绝牵线，授权本身不计费。
+    fn authorize<'a>(&'a self, token: &'a str, session: SessionId) -> Pending<'a, Option<Grant>>;
+    /// 每个有实际转发数据的会话一个有界队列，结束时关闭。
+    fn forward(
+        self: Arc<Self>,
+        session: SessionId,
+        socket: Arc<UdpSocket>,
+        packets: ForwardQueue,
+    ) -> Pending<'static, ()>;
+}
+
 /// 中继的设置。
 #[derive(Debug, Clone)]
 pub struct RelayOptions {
@@ -57,6 +84,8 @@ pub struct RelayOptions {
     pub free: FreePolicy,
     /// 记账间隔。
     pub bill_every: Duration,
+    /// 托管计费。自建节点使用内置策略。
+    pub policy: Option<Arc<dyn RelayPolicy>>,
 }
 
 impl RelayOptions {
@@ -73,6 +102,7 @@ impl RelayOptions {
             key,
             free: FreePolicy::UNLIMITED,
             bill_every: BILL_EVERY,
+            policy: None,
         }
     }
 }
@@ -167,7 +197,7 @@ impl RelayService {
         options: RelayOptions,
     ) -> Result<Self, NetError> {
         let io = |e: std::io::Error| NetError::Io(format!("启动中继失败：{e}"));
-        let socket = UdpSocket::bind(bind).await.map_err(io)?;
+        let socket = Arc::new(UdpSocket::bind(bind).await.map_err(io)?);
         let addr = advertise.unwrap_or(socket.local_addr().map_err(io)?);
         let relay = Arc::new(Mutex::new(
             Relay::new(RELAY_IDLE_US, RELAY_MAX_SESSIONS).with_free_policy(options.free),
@@ -185,11 +215,13 @@ impl RelayService {
             let now = || Time(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
             let mut sweep = tokio::time::interval(Duration::from_secs(1));
             let mut bill = tokio::time::interval(options.bill_every);
+            let mut workers = BTreeMap::new();
             let mut buf = vec![0u8; 2048];
             loop {
                 tokio::select! {
                     _ = sweep.tick() => {
                         let ended = lock(&relay2).expire(now());
+                        for end in &ended { workers.remove(&end.session); }
                         lock(&records2).extend(ended);
                     }
                     _ = bill.tick() => {
@@ -211,7 +243,18 @@ impl RelayService {
                             (handle(&mut relay, &key, now(), from, packet), relay.take_notices())
                         };
                         if let Some(to) = to {
-                            let _ = socket.send_to(packet, to).await;
+                            if let Some(policy) = &options.policy {
+                                if let Some((id,_,_))=unwrap(packet) {
+                                    let sender=workers.entry(id).or_insert_with(||{
+                                        let (tx,rx)=mpsc::channel(128);
+                                        tokio::spawn(Arc::clone(policy).forward(id,Arc::clone(&socket),rx));
+                                        tx
+                                    });
+                                    let _=sender.try_send((packet.to_vec(),to));
+                                }
+                            } else {
+                                let _ = socket.send_to(packet, to).await;
+                            }
                         }
                         for (to, notice) in notices {
                             let _ = socket.send_to(&notice, to).await;
@@ -537,6 +580,14 @@ pub struct RelayPlan {
 pub trait Directory: Send + Sync {
     /// 为发起连接的 `caller`（带着会员令牌 `account`，空表示免费用户）安排中继。
     fn plan_relay(&self, caller: &DeviceId, account: &str) -> RelayPlan;
+    /// 登录后再安排中继。未配置身份策略的目录保持原有行为。
+    fn connect<'a>(
+        &'a self,
+        caller: &'a DeviceId,
+        account: &'a str,
+    ) -> Pending<'a, Option<RelayPlan>> {
+        Box::pin(async move { Some(self.plan_relay(caller, account)) })
+    }
     /// 集群里存活的节点：（信令地址，证书指纹，是否付费节点）。
     fn nodes(&self) -> Vec<(SocketAddr, DeviceId, bool)>;
 }
@@ -549,7 +600,24 @@ pub fn sign_ticket(
     account: AccountId,
     vip: bool,
 ) -> (SessionId, [u8; TICKET_LEN]) {
-    let session = new_session_id().unwrap_or_default();
+    sign_session(
+        key,
+        caller,
+        account,
+        vip,
+        new_session_id().unwrap_or_default(),
+    )
+}
+
+/// 为已授权的会话签票，数据库的授权与票据共用会话号。
+#[must_use]
+pub fn sign_session(
+    key: &[u8],
+    caller: &DeviceId,
+    account: AccountId,
+    vip: bool,
+    session: SessionId,
+) -> (SessionId, [u8; TICKET_LEN]) {
     let mut subject = [0u8; 8];
     for (d, s) in subject.iter_mut().zip(caller.iter()) {
         *d = *s;
@@ -669,7 +737,9 @@ impl std::fmt::Debug for SignalService {
     }
 }
 
-fn new_session_id() -> Option<SessionId> {
+/// 安全随机生成中继会话号。
+#[must_use]
+pub fn new_session_id() -> Option<SessionId> {
     use ring::rand::SecureRandom;
     let mut id = [0u8; 16];
     ring::rand::SystemRandom::new().fill(&mut id).ok()?;
@@ -715,7 +785,9 @@ async fn introduce(
     let nonce = new_session_id().unwrap_or_default();
     let probe_of = |d: &DeviceId| state.relay.as_ref().and_then(|r| r.observed(d));
     // 中继记在发起连接一端的账户上（会员令牌），没有令牌时是免费通道。
-    let plan = state.directory.plan_relay(&me, &account);
+    let Some(plan) = state.directory.connect(&me, &account).await else {
+        return write_signal(send, &SignalMsg::LoginRequired).await;
+    };
     let relay = plan.relay;
     let caller = Caller {
         device: me,
@@ -966,6 +1038,7 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                     | SignalMsg::Peer { .. }
                     | SignalMsg::Incoming { .. }
                     | SignalMsg::Presence { .. }
+                    | SignalMsg::LoginRequired
                     | SignalMsg::NotFound,
                 ) => break Err(NetError::Protocol("设备不该发这种信令")),
             },

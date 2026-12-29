@@ -202,9 +202,61 @@ pub struct ClusterDirectory {
     pub key: Vec<u8>,
     /// 付费节点负载超过这个值就算满。
     pub paid_limit: u16,
+    /// 托管模式仅信任实时授权结果。
+    pub(crate) local: Option<Arc<crate::local::Local>>,
+    /// 可选的托管服务。
+    pub hosted: Option<Arc<dyn crate::RelayPolicy>>,
 }
 
 impl Directory for ClusterDirectory {
+    fn connect<'a>(
+        &'a self,
+        caller: &'a [u8; 32],
+        token: &'a str,
+    ) -> crate::Pending<'a, Option<RelayPlan>> {
+        Box::pin(async move {
+            let Some(policy) = &self.hosted else {
+                if self
+                    .local
+                    .as_ref()
+                    .is_some_and(|local| !local.allowed(token))
+                {
+                    return None;
+                }
+                return Some(
+                    self.plan_relay(caller, if token.starts_with("s1.") { "" } else { token }),
+                );
+            };
+            let session = peerdesk_net::service::new_session_id()?;
+            let access = policy.authorize(token, session).await?;
+            if !access.relay {
+                return Some(RelayPlan {
+                    relay: None,
+                    note: "本月中继流量已用完，仍可 P2P 直连".into(),
+                });
+            }
+            let cluster = lock(&self.cluster);
+            let Some((node, paid)) = cluster.pick_relay(access.vip, self.paid_limit) else {
+                return Some(RelayPlan {
+                    relay: None,
+                    note: "中继暂不可用，尝试 P2P 直连".into(),
+                });
+            };
+            let addr = node.relay.parse().ok()?;
+            let (_, ticket) = peerdesk_net::service::sign_session(
+                &self.key, caller, access.id, access.vip, session,
+            );
+            let note = match (access.vip, paid) {
+                (true, true) => "VIP 中继",
+                (true, false) => "VIP 中继 · 共享节点",
+                _ => "免费中继",
+            };
+            Some(RelayPlan {
+                relay: Some((addr, session, ticket)),
+                note: note.into(),
+            })
+        })
+    }
     fn plan_relay(&self, caller: &[u8; 32], account: &str) -> RelayPlan {
         let now = wall_ms();
         let (found, why) = member(Some(&self.key), account);
@@ -376,6 +428,8 @@ mod tests {
             accounting: Arc::new(Accounting::open(1, None, NOW)),
             key: KEY.to_vec(),
             paid_limit: 900,
+            hosted: None,
+            local: None,
         }
     }
 

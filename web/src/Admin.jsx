@@ -125,6 +125,7 @@ export default function Admin({ busy, setBusy }) {
           {MOCK ? "演示时请使用任意测试值，请勿输入真实令牌。" : "使用此节点配置的 admin_token。仅在当前标签页保存，可随时清除。"}
         </p>
       </section>
+      <Users token={token} busy={busy} setBusy={setBusy} />
       <div className="pair">
         <section className="panel">
           <h3>加入节点</h3>
@@ -160,4 +161,48 @@ export default function Admin({ busy, setBusy }) {
       </div>
     </>
   );
+}
+
+function Users({ token, busy, setBusy }) {
+  const [action, setAction] = useState("add");
+  const [name, setName] = useState("");
+  const [pass, setPass] = useState("");
+  const [result, setResult] = useState("");
+  const labels = { add: "创建账号", reset: "重置密码", remove: "删除账号" };
+  async function submit(event) {
+    event.preventDefault();
+    if (!token.trim()) return setResult("请先填写管理令牌。");
+    if (action === "remove" && !window.confirm("将删除该账号和它保存的远控密码，无法撤销。继续吗？")) return;
+    setBusy("user");
+    setResult("");
+    try {
+      await postAdmin("/api/users", token.trim(), { action, username: name.trim(), password: action === "remove" ? "" : pass });
+      setResult(labels[action] + "成功");
+      setName("");
+      setPass("");
+    } catch (e) {
+      setResult(problem(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+  return <section className="panel">
+    <h3>自建客户端账号</h3>
+    <p className="hint">创建首个账号后，发起连接需要登录此节点。客户端使用普通账号，管理令牌仅用于此页面。删除最后一个账号后仍需登录。</p>
+    <form onSubmit={submit}>
+      <div className="row">
+        <select aria-label="账号操作" value={action} disabled={!!busy}
+          onChange={e => { setAction(e.target.value); setPass(""); setResult(""); }}>
+          {Object.entries(labels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+        <input aria-label="自建用户名" placeholder="用户名" autoComplete="off" value={name}
+          onChange={e => setName(e.target.value)} maxLength={40} required disabled={!!busy}/>
+        {action !== "remove" && <input type="password" autoComplete="new-password" aria-label="自建登录密码"
+          placeholder="至少 10 个字符" value={pass} onChange={e => setPass(e.target.value)}
+          minLength={10} maxLength={128} disabled={!!busy} required/>}
+        <button className="primary" disabled={!!busy}>{labels[action]}</button>
+      </div>
+      {result && <p role="status" className="feedback">{result}</p>}
+    </form>
+  </section>;
 }
