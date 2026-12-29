@@ -16,6 +16,8 @@
   顺序分配端口的运营商 NAT 做端口预测；V3 第 2 步。
 
 ## Windows 系统服务 / 无人值守（2026-11-24，设计见 research/G 第 1.2–1.4、6.2 节）
+> 2026-12-29 更新。下文记录旧版实现。现版本停用登录前无人值守服务和本地密码文件，详见[启动登录与被控密码](roadmap/integration.md#启动登录与被控密码--2026-12-29)。
+
 已完成：
 - `crates/client/src/unattended.rs`：`peerdesk service install|uninstall|status|password|run`、`peerdesk agent`。
   - 服务（SYSTEM，Session 0）每 200 ms 看活动控制台会话，用 `spawn_in_session` 拉起代理；会话变了结束重拉，

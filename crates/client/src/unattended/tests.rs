@@ -374,7 +374,6 @@ fn install_tolerates_only_expected_failures() {
     assert_eq!(ran.len(), 8);
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("✗ sc stop PeerDesk"), "{text}");
-    assert!(text.contains("还没有设置无人值守密码"), "{text}");
     // 改注册表失败（没有管理员身份）：停下并说明
     let mut out = Vec::new();
     let mut runner = |c: &Command| {
@@ -411,9 +410,8 @@ fn service_subcommands() {
     let (r, text) = run(&["status"]);
     assert!(r.is_ok() && text.contains("没有安装"), "{text}");
     assert!(run(&["password"]).0.is_err());
-    assert!(run(&["password", "short"]).0.unwrap_err().contains("至少"));
-    assert!(run(&["password", "long-enough-1"]).0.is_ok());
-    assert_eq!(load_password(&agent_dir(&base)).unwrap(), "long-enough-1");
+    assert!(run(&["password", "long-enough-1"]).0.is_err());
+    assert!(!agent_dir(&base).join("unattended-password.txt").exists());
     write_status(
         &base,
         &Status {
@@ -494,8 +492,14 @@ fn an_agent_restart_never_changes_a_custom_server_to_the_public_one() {
     assert!(agent_server(&agent).is_err(), "错误指纹不能触发切换服务器");
     std::fs::write(agent.join(crate::gui::settings::FILE), [0xff]).unwrap();
     let expected = agent_server(&agent).expect_err("无法读取不等于没有配置");
-    save_password(&agent, "first-password").unwrap();
-    let err = run_agent(&base, &agent, 0, &AtomicBool::new(true)).unwrap_err();
+    let err = run_agent(
+        &base,
+        &agent,
+        0,
+        &AtomicBool::new(true),
+        Some("test-only-memory"),
+    )
+    .unwrap_err();
     assert_eq!(err, expected);
     let status = read_status(&base).unwrap();
     assert!(!status.running);
@@ -514,16 +518,22 @@ fn startup_capture_failure_preserves_the_permission_error() {
 fn agent_refuses_without_a_password() {
     let base = temp("nopass");
     let stop = AtomicBool::new(false);
-    let err = run_agent(&base, &agent_dir(&base), 0, &stop).unwrap_err();
+    let err = run_agent(&base, &agent_dir(&base), 0, &stop, None).unwrap_err();
     assert!(err.contains("无人值守密码"), "{err}");
     assert!(read_status(&base).unwrap().detail.contains("无人值守密码"));
 }
 
 #[test]
-fn agent_hosts_with_the_unattended_password() {
+fn agent_accepts_only_memory_authorization_and_ignores_old_local_passwords() {
     let base = temp("agent");
     let agent = agent_dir(&base);
-    save_password(&agent, "first-password").unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("unattended-password.txt"),
+        "ignored-old-password",
+    )
+    .unwrap();
+    assert!(run_agent(&base, &agent, 0, &AtomicBool::new(true), None).is_err());
     // 不连真服务器：服务器设置指向本机一个没人的端口，登记失败不影响被控
     ServerSettings {
         addr: "127.0.0.1:9".into(),
@@ -534,20 +544,20 @@ fn agent_hosts_with_the_unattended_password() {
     let stop = Arc::new(AtomicBool::new(false));
     let thread = {
         let (base, agent, stop) = (base.clone(), agent.clone(), Arc::clone(&stop));
-        std::thread::spawn(move || run_agent(&base, &agent, 0, &stop))
+        std::thread::spawn(move || run_agent(&base, &agent, 0, &stop, Some("test-only-memory")))
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     while !read_status(&base).is_some_and(|s| s.running) {
         assert!(Instant::now() < deadline, "代理没有开始监听");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // 改密码：代理几秒内换上
-    save_password(&agent, "second-password").unwrap();
-    std::thread::sleep(Duration::from_secs(6));
     stop.store(true, Ordering::Relaxed);
     thread.join().unwrap().unwrap();
     assert!(!read_status(&base).unwrap().running);
-    assert!(save_password(&agent, "short").is_err());
+    assert_eq!(
+        std::fs::read_to_string(agent.join("unattended-password.txt")).unwrap(),
+        "ignored-old-password"
+    );
 }
 
 #[test]
@@ -598,7 +608,6 @@ fn agent_command() {
 #[test]
 fn agent_says_why_it_stopped() {
     let base = temp("portbusy");
-    save_password(&agent_dir(&base), "long-enough-pw").unwrap();
     ServerSettings {
         addr: "127.0.0.1:9".into(),
         ..ServerSettings::default()
@@ -620,7 +629,13 @@ fn agent_says_why_it_stopped() {
             stop.store(true, Ordering::Relaxed);
         })
     };
-    let result = run_agent(&base, &agent_dir(&base), port, &stop);
+    let result = run_agent(
+        &base,
+        &agent_dir(&base),
+        port,
+        &stop,
+        Some("test-only-memory"),
+    );
     stop.store(true, Ordering::Relaxed);
     timer.join().unwrap();
     // Linux：端口冲突，被控起不来，代理说明原因（Windows、macOS 允许重复绑定，只要求能停下）
@@ -632,7 +647,7 @@ fn agent_says_why_it_stopped() {
     // 状态目录写不了：只记日志，照样说明原因
     let file = base.join("not-a-dir");
     std::fs::write(&file, b"").unwrap();
-    assert!(run_agent(&file, &agent_dir(&file), 0, &AtomicBool::new(false)).is_err());
+    assert!(run_agent(&file, &agent_dir(&file), 0, &AtomicBool::new(false), None).is_err());
 }
 
 #[test]
