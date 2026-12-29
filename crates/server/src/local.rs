@@ -68,11 +68,25 @@ pub(crate) fn install(path: &str) -> Result<(ServerConfig, bool), Error> {
         return Ok((cfg, false));
     }
     drop(lock);
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(io)?;
+    let file = match fs::OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return volume_config(cfg, &text)
+        }
+        Err(e) => return Err(io(e)),
+    };
+    if cfg
+        .data_dir
+        .as_ref()
+        .is_some_and(|d| Path::new(d).join("admin.toml").is_file())
+    {
+        return volume_config(cfg, &text);
+    }
     file.lock().map_err(io)?;
     let text = fs::read_to_string(&path).map_err(io)?;
     let cfg = ServerConfig::from_toml(&text)?;
@@ -84,6 +98,40 @@ pub(crate) fn install(path: &str) -> Result<(ServerConfig, bool), Error> {
     let cfg = ServerConfig::from_toml(&text)?;
     write_private(&path, text.as_bytes()).map_err(io)?;
     Ok((cfg, true))
+}
+
+// A container image may mount /etc read-only. Use its persistent state
+// volume instead and never bake a shared secret into the image.
+fn volume_config(cfg: ServerConfig, text: &str) -> Result<(ServerConfig, bool), Error> {
+    let dir = cfg
+        .data_dir
+        .as_deref()
+        .ok_or_else(|| Error::Config("只读配置需预先设置 admin_token 或指定 data_dir".into()))?;
+    let io = |e| Error::Config(format!("读写管理员配置失败：{e}"));
+    fs::create_dir_all(dir).map_err(io)?;
+    let path = Path::new(dir).join("admin.toml");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(io)?;
+    lock.lock().map_err(io)?;
+    let first = !path.try_exists().map_err(io)?;
+    if first {
+        let token = hex::encode(random::<16>().map_err(io)?);
+        write_private(&path, format!("admin_token = \"{token}\"\n").as_bytes()).map_err(io)?;
+    }
+    let line = fs::read_to_string(&path).map_err(io)?;
+    let key = line
+        .trim()
+        .strip_prefix("admin_token = \"")
+        .and_then(|v| v.strip_suffix('"'))
+        .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| Error::Config("admin.toml 无效，请恢复备份".into()))?;
+    let mut cfg = ServerConfig::from_toml(text)?;
+    cfg.admin_token = Some(key.to_owned());
+    Ok((cfg, first))
 }
 
 struct State {
@@ -143,7 +191,11 @@ impl Local {
                 .filter(Value::is_object)
                 .ok_or_else(|| Error::Config("自建账号文件损坏".into()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
-            Err(e) => return Err(Error::Config(format!("启动信令服务失败，读取自建账号失败：{e}"))),
+            Err(e) => {
+                return Err(Error::Config(format!(
+                    "启动信令服务失败，读取自建账号失败：{e}"
+                )))
+            }
         };
         Ok(Self {
             file,
@@ -317,6 +369,13 @@ mod tests {
         let (b, again) = install(cfg.to_str().unwrap()).unwrap();
         assert!(created && !again);
         assert_eq!(a.admin_token, b.admin_token);
+        let source = fs::read_to_string(&cfg).unwrap();
+        let mut installed = a.clone();
+        installed.data_dir = Some(path.display().to_string());
+        let (first, created) = volume_config(installed.clone(), &source).unwrap();
+        let (second, again) = volume_config(installed, &source).unwrap();
+        assert!(created && !again);
+        assert_eq!(first.admin_token, second.admin_token);
         let db = Local::load(path.to_str().unwrap()).unwrap();
         assert!(db.allowed(""));
         let mut user = json!({"username":"test","password":"not a real pass","action":"add"});

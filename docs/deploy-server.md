@@ -194,3 +194,32 @@ journalctl -u peerdesk-server --since today
 
 **服务启动失败**——`journalctl -u peerdesk-server -n 50` 里有原因，常见的是配置文件语法错误
 （未知字段会报错）、端口被占用，或配置里还留着 `__PUBLIC_IP__`（用 `install.sh --public-ip` 重装或手工改）。
+
+## 自建登录与记住密码
+
+### 管理员访问码
+
+Linux 安装程序首次创建随机 admin_token，写到 /etc/peerdesk/server.toml，权限 0640。管理员从安装终端或配置文件读取，重启和升级沿用。不用安装程序时，首次启动会将访问码写到可写的 node 配置。只读容器镜像没有预设访问码时，改存持久卷的 data_dir/admin.toml。Compose 沿用 .env 中的 PEERDESK_ADMIN_TOKEN。不要把实际访问码贴进工单、命令历史或客户端。
+
+用 SSH 端口转发到服务器的 127.0.0.1:8080，在本机打开 http://127.0.0.1:8080/admin，输入管理访问码，进入「自建客户端账号」。创建普通用户名和至少 10 字符的密码。创建首个账号前可不登录使用自建节点，创建后控制端需登录。删除最后一个账号也保持登录要求。重置密码会撤销该用户的自建登录会话，删除账号会同时删除该用户的远控密码，请提前确认。
+
+### 客户端和 HTTPS
+
+账号服务与信令可以是同一台机器。使用自己的 HTTPS 域名反代自建服务器，公网只放行以下客户端接口。管理页面和其他 /api/ 路由仅允许通过可信内网或 SSH 访问。示例放在配置了证书的独立 Nginx server 块。
+
+~~~nginx
+location ~ "^/api/(login|passwords/[0-9]{9})$" {
+    access_log off;
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Cookie "";
+    proxy_cache off;
+    proxy_next_upstream off;
+    add_header Cache-Control "no-store" always;
+}
+location / { return 404; }
+~~~
+
+在客户端切到自建服务器，填入信令地址和安装时显示的证书指纹，再用独立 HTTPS 地址与普通账号登录。自建会话保留在内存里，最长一天，可同时登录多台设备，服务进程重启后需重新登录。自建服务器之间不会同步账号。不会向 PeerDeskWeb 发送自建密码。
+
+登录密码经过带随机盐的 PBKDF2-HMAC-SHA256 单向处理。选择记住的远控长期密码会在自建服务端按条目使用 ML-KEM-768 和 AES-256-GCM 进行加密，和用户、设备码、被控机证书指纹关联。需要信任运行服务的机器及 HTTPS 终止点。将 data_dir/local-users.json、data_dir/vault.seed、服务器证书及安装配置纳入受限备份，密钥与密文分开保管。丢失密码库密钥不能恢复已有密文。
