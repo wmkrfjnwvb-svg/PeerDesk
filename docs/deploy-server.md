@@ -180,8 +180,10 @@ journalctl -u peerdesk-server --since today
    （安全组、运营商、公司网络禁止 UDP 出站）。公司网络常常只放行 TCP，换个网络试一下可以快速判断。
 
 **只能走中继，直连始终不成功**——不一定是故障：任意一端在对称 NAT（部分公司网络、运营商级 NAT）后面时，
-打洞本来就失败。确认中继地址正确：`/etc/peerdesk/server.toml` 里 `relay_advertise` 必须是服务器的公网
-IP 和 3478，不是内网地址；改完 `sudo systemctl restart peerdesk-server`。直连率低会增加服务器流量成本，
+打洞本来就失败。检查 `/etc/peerdesk/server.toml` 中的 `relay_advertise`。可填写公网 IP 和端口或中继域名。
+例如 `relay.example.org` 默认沿用 `relay_listen` 的端口，外部端口不同可填 `relay.example.org:5349`。
+节点启动时解析域名，随后每分钟重新查询。查询失败时保留上次可用地址。变更配置文件后执行 `sudo systemctl restart peerdesk-server`。
+直连率低会增加服务器流量成本，
 但连接仍然可用。
 
 **中继也不通，信令正常**——几乎都是 UDP 3478 没放行，或 `relay_advertise` 写错。

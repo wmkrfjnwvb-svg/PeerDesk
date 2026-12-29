@@ -37,7 +37,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 中继服务：一个 UDP 端口，转发并计量。
 #[derive(Debug)]
 pub struct RelayService {
-    addr: SocketAddr,
+    addr: Mutex<SocketAddr>,
     relay: Arc<Mutex<Relay>>,
     records: Arc<Mutex<Vec<Record>>>,
     /// NAT 探测的记录。
@@ -221,7 +221,7 @@ impl RelayService {
             }
         });
         Ok(Self {
-            addr,
+            addr: Mutex::new(addr),
             relay,
             records,
             probes,
@@ -277,8 +277,13 @@ impl RelayService {
 
     /// 客户端应当使用的中继地址。
     #[must_use]
-    pub const fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn addr(&self) -> SocketAddr {
+        *lock(&self.addr)
+    }
+
+    /// DNS 更新后只改变新会话和 NAT 探测的公告地址，保持原来的 UDP 监听和会话。
+    pub fn set_advertised_addr(&self, addr: SocketAddr) {
+        *lock(&self.addr) = addr;
     }
 
     /// 某个进行中的会话的用量。
@@ -651,7 +656,7 @@ fn save_codes(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// 信令服务：接受设备的连接，登记在线设备，为控制端和被控端牵线。
 pub struct SignalService {
     state: Arc<SignalState>,
-    task: JoinHandle<()>,
+    listeners: Vec<JoinHandle<()>>,
     /// 更新目录的定时重新扫描。
     rescan: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1036,19 +1041,25 @@ impl SignalService {
             log_seen: Mutex::new(BTreeMap::new()),
             quality_seen: Mutex::new(BTreeMap::new()),
         });
-        let accept_state = Arc::clone(&state);
-        let task = tokio::spawn(async move {
+        let mut service = Self {
+            state,
+            listeners: Vec::new(),
+            rescan: Mutex::new(None),
+        };
+        service.listen_on(node);
+        service
+    }
+
+    /// 兼容旧端口，所有监听共用登记表、设备码簿、中继和更新目录。
+    pub fn listen_on(&mut self, node: Arc<Node>) {
+        let accept_state = Arc::clone(&self.state);
+        self.listeners.push(tokio::spawn(async move {
             while let Some(incoming) = node.accept().await {
                 if let Ok(link) = incoming {
                     tokio::spawn(serve_device(Arc::clone(&accept_state), link));
                 }
             }
-        });
-        Self {
-            state,
-            task,
-            rescan: Mutex::new(None),
-        }
+        }));
     }
 
     /// 开始提供应用内更新：`dir` 是更新目录（不存在就创建），之后每分钟重新扫一次。
@@ -1083,7 +1094,9 @@ impl SignalService {
 
 impl Drop for SignalService {
     fn drop(&mut self) {
-        self.task.abort();
+        for listener in &self.listeners {
+            listener.abort();
+        }
         if let Some(rescan) = lock(&self.rescan).take() {
             rescan.abort();
         }

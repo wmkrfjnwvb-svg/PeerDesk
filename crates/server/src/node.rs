@@ -3,6 +3,8 @@
 //! 这里是服务端唯一做 IO 的地方。决策全部来自核心库的 [`Cluster`]，
 //! 这一层只负责收发字节和计时。
 
+mod relay_dns;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -80,25 +82,28 @@ impl Services {
         let identity = Identity::load_or_create(&cfg.data_dir).map_err(fail)?;
         let (signal, relay, addr) = runtime
             .block_on(async {
-                let relay = match cfg.relay {
-                    Some(r) => Some(Arc::new(
-                        RelayService::start_with(r.listen, r.advertise, options.clone()).await?,
-                    )),
+                let relay = match &cfg.relay {
+                    Some(config) => Some(
+                        relay_dns::start(config, options, Arc::clone(&directory.cluster)).await?,
+                    ),
                     None => None,
                 };
-                let node = Arc::new(peerdesk_net::Node::bind(cfg.listen, &identity, policy)?);
+                let bind =
+                    |listen| peerdesk_net::Node::bind(listen, &identity, policy).map(Arc::new);
+                let node = bind(cfg.listen)?;
+                let compat = cfg.compat_listen.map(bind).transpose()?;
                 let addr = node.local_addr()?;
                 let directory: Arc<dyn Directory> = Arc::new(directory);
-                Ok::<_, NetError>((
-                    SignalService::start_with_directory(
-                        node,
-                        relay.clone(),
-                        directory,
-                        Some(cfg.data_dir.join("device-codes.txt")),
-                    ),
-                    relay,
-                    addr,
-                ))
+                let mut signal = SignalService::start_with_directory(
+                    node,
+                    relay.clone(),
+                    directory,
+                    Some(cfg.data_dir.join("device-codes.txt")),
+                );
+                if let Some(compat) = compat {
+                    signal.listen_on(compat);
+                }
+                Ok::<_, NetError>((signal, relay, addr))
             })
             .map_err(fail)?;
         {
@@ -575,7 +580,10 @@ impl Node {
     /// 信令服务的地址和指纹；没有开启信令时是 `None`。
     #[must_use]
     pub fn signal(&self) -> Option<SignalInfo> {
-        self.shared.services.as_ref().map(|s| s.info)
+        self.shared.services.as_ref().map(|s| SignalInfo {
+            relay: s.relay.as_ref().map(|r| r.addr()),
+            ..s.info
+        })
     }
 
     /// 信令和中继的运行数据。

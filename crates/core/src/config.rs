@@ -155,6 +155,9 @@ pub struct ServerConfig {
     /// 信令的监听地址（UDP，QUIC）。不写时不提供信令。
     #[serde(default)]
     pub signal_listen: Option<String>,
+    /// 迁移时保留的旧信令端口，与主端口共享身份和登记表。
+    #[serde(default)]
+    pub signal_compat_listen: Option<String>,
     /// 中继的监听地址（UDP）。需要同时开启信令。
     #[serde(default)]
     pub relay_listen: Option<String>,
@@ -230,6 +233,8 @@ const fn default_paid_load_limit() -> u16 {
 pub struct SignalConfig {
     /// 信令的监听地址。
     pub listen: SocketAddr,
+    /// 可选的第二个信令监听地址，用来接入旧客户端。
+    pub compat_listen: Option<SocketAddr>,
     /// 保存服务器身份的目录。
     pub data_dir: PathBuf,
     /// 更新目录：配置的 `update_dir`，没写时是 `data_dir/updates`。
@@ -238,13 +243,59 @@ pub struct SignalConfig {
     pub relay: Option<RelayConfig>,
 }
 
+/// 只校验语法，不在读取配置时发起网络请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayEndpoint {
+    Socket(SocketAddr),
+    Dns { host: String, port: u16 },
+}
+
+impl RelayEndpoint {
+    fn parse(value: &str, default_port: u16) -> Result<Self, Error> {
+        if let Ok(addr) = value.parse::<SocketAddr>() {
+            return Ok(Self::Socket(addr));
+        }
+        let invalid = || Error::Config("relay_advertise 需要有效域名或 IP:端口".into());
+        let (host, port) = match value.rsplit_once(':') {
+            Some((name, digits)) if digits.bytes().all(|b| b.is_ascii_digit()) => {
+                (name, digits.parse::<u16>().map_err(|_| invalid())?)
+            }
+            Some(_) => return Err(invalid()),
+            None => (value, default_port),
+        };
+        let label_ok = |label: &str| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if port == 0
+            || host.len() > 253
+            || (!host.contains('.') && !host.eq_ignore_ascii_case("localhost"))
+            || !host.split('.').all(label_ok)
+            || !host
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(invalid());
+        }
+        Ok(Self::Dns {
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
+
 /// 解析好的中继配置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayConfig {
     /// 监听地址。
     pub listen: SocketAddr,
     /// 告诉客户端的地址；`None` 表示用实际监听地址。
-    pub advertise: Option<SocketAddr>,
+    pub advertise: Option<RelayEndpoint>,
 }
 
 impl ServerConfig {
@@ -255,15 +306,26 @@ impl ServerConfig {
         };
         let relay = match (
             addr("relay_listen", &self.relay_listen)?,
-            addr("relay_advertise", &self.relay_advertise)?,
+            self.relay_advertise.as_deref(),
         ) {
-            (Some(listen), advertise) => Some(RelayConfig { listen, advertise }),
+            (Some(listen), advertise) => Some(RelayConfig {
+                listen,
+                advertise: advertise
+                    .map(|value| RelayEndpoint::parse(value, listen.port()))
+                    .transpose()?,
+            }),
             (None, Some(_)) => {
                 return Err(Error::Config("relay_advertise 需要 relay_listen".into()))
             }
             (None, None) => None,
         };
+        let compat_listen = addr("signal_compat_listen", &self.signal_compat_listen)?;
         let Some(listen) = addr("signal_listen", &self.signal_listen)? else {
+            if compat_listen.is_some() {
+                return Err(Error::Config(
+                    "signal_compat_listen 需要 signal_listen".into(),
+                ));
+            }
             return match relay {
                 Some(_) => Err(Error::Config("relay_listen 需要 signal_listen".into())),
                 None => Ok(None),
@@ -274,8 +336,14 @@ impl ServerConfig {
             .as_ref()
             .ok_or_else(|| Error::Config("开启信令时必须设置 data_dir（保存服务器身份）".into()))?;
         let data_dir = PathBuf::from(data_dir);
+        if compat_listen.is_some_and(|extra| extra == listen || extra.port() == 0) {
+            return Err(Error::Config(
+                "signal_compat_listen 应指定不同的有效监听地址".into(),
+            ));
+        }
         Ok(Some(SignalConfig {
             listen,
+            compat_listen,
             update_dir: self
                 .update_dir
                 .as_ref()
@@ -410,6 +478,59 @@ preset = "fips"
     }
 
     #[test]
+    fn domain_entry_config_accepts_hostnames_but_rejects_bad_routes() {
+        let node = format!("signal_listen = \"0.0.0.0:443\"\ndata_dir = \"/tmp/test\"\nrelay_listen = \"0.0.0.0:3478\"\n{SERVER}");
+        for advertised in ["relay.peerdesk.cn", "east.relay.example:5349"] {
+            let text = format!("relay_advertise = \"{advertised}\"\n{node}");
+            let signal = ServerConfig::from_toml(&text)
+                .unwrap()
+                .signal()
+                .unwrap()
+                .unwrap();
+            let (host, port) = if advertised == "relay.peerdesk.cn" {
+                ("relay.peerdesk.cn", 3478)
+            } else {
+                ("east.relay.example", 5349)
+            };
+            assert_eq!(
+                signal.relay.unwrap().advertise,
+                Some(RelayEndpoint::Dns {
+                    host: host.into(),
+                    port
+                })
+            );
+        }
+        for invalid in [
+            "x",
+            "relay..cn",
+            "-a.cn",
+            "a-.cn",
+            "a.cn:0",
+            "a.cn:65536",
+            "https://a.cn",
+            "a.cn/path",
+            "a.cn:",
+            "a.cn:+443",
+            "127.0.0.999",
+        ] {
+            assert!(
+                server_err(&format!("relay_advertise = \"{invalid}\"\n{node}"))
+                    .contains("relay_advertise")
+            );
+        }
+        for invalid in ["0.0.0.0:443", "bad"] {
+            assert!(
+                server_err(&format!("signal_compat_listen = \"{invalid}\"\n{node}"))
+                    .contains("signal_compat_listen")
+            );
+        }
+        assert!(server_err(&format!(
+            "signal_compat_listen = \"0.0.0.0:4433\"\n{SERVER}"
+        ))
+        .contains("signal_compat_listen"));
+    }
+
+    #[test]
     fn server_config_parses() {
         let cfg = ServerConfig::from_toml(SERVER).unwrap();
         assert_eq!(cfg.node_id, 1);
@@ -541,7 +662,7 @@ preset = "fips"
             relay,
             Some(RelayConfig {
                 listen: "0.0.0.0:3478".parse().unwrap(),
-                advertise: Some("203.0.113.5:3478".parse().unwrap()),
+                advertise: Some(RelayEndpoint::Socket("203.0.113.5:3478".parse().unwrap())),
             })
         );
         // 错误
