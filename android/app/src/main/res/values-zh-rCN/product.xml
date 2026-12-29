@@ -49,7 +49,7 @@
     <string name="mobile_server_title">连接服务器</string>
     <string name="mobile_official_reset">恢复官方服务器</string>
     <string name="server_address_invalid">请输入自建服务器的域名或 IP 地址，可附端口。</string>
-    <string name="server_custom_note">下一步填写 HTTPS 账号服务地址，使用安装时创建的账号登录。</string>
+    <string name="server_custom_note">使用安装自建服务时创建的账号登录。</string>
     <string name="peer_verifying">正在验证同账号设备…</string>
     <string name="peer_unavailable">暂时无法验证这台设备</string>
     <string name="peer_check_host">请确认对方已登录同一账号，并已开启远控或屏幕共享。</string>

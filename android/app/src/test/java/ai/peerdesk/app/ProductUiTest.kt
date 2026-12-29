@@ -94,8 +94,14 @@ class ProductUiTest {
         app.runOnIdle { check(model.local == listOf(saved)) }
     }
 
-    private fun addDevice(code: String = "123 456 789", name: String = "Studio") {
+    // 登录默认显示服务器设备。使用 editLocal 和本机历史的用例显式切换到本机列表。
+    private fun openLocalBook() {
         text(R.string.tab_devices).performClick()
+        text(R.string.device_local_list).performScrollTo().performClick()
+    }
+
+    private fun addDevice(code: String = "123 456 789", name: String = "Studio") {
+        openLocalBook()
         text(R.string.book_add).performClick()
         text(R.string.connect_code).performTextInput(code)
         text(R.string.book_name).performTextInput(name)
@@ -244,7 +250,7 @@ class ProductUiTest {
             ViewModelProvider(app.activity)[AccountModel::class.java]
                 .editLocal(BookDevice("123456789", "Studio", true), delete = false)
         }
-        text(R.string.tab_devices).performClick()
+        openLocalBook()
         for (action in listOf(R.string.device_files, R.string.device_terminal)) {
             icon(R.string.recent_more, "Studio").performScrollTo().performClick()
             app.onNode(hasText(app.activity.getString(action)) and hasAnyAncestor(isPopup()))
@@ -374,7 +380,7 @@ class ProductUiTest {
         app.saveUiShot("mobile-auth")
         dismissPassword()
         recents(mac, desktop, other)
-        text(R.string.tab_devices).performClick()
+        openLocalBook()
         app.onNodeWithTag("add-recent-" + other.code).assertDoesNotExist()
         app.saveUiShot("mobile-devices-recent")
         app.onNodeWithText(mac.name).performClick()
@@ -654,7 +660,7 @@ class ProductUiTest {
         ready()
         RuntimeEnvironment.setFontScale(2f)
         try {
-            text(R.string.tab_devices).performClick()
+            openLocalBook()
             app.saveUiShot("devices-empty-large-en")
             val heading = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
             text(R.string.workspace_my_devices)
@@ -836,7 +842,7 @@ class ProductUiTest {
     @Test @Config(qualifiers = "w320dp-h480dp-port-xhdpi")
     fun compactDeviceEditorMovesFocusAndKeepsSaveAboveTheKeyboard() {
         ready()
-        text(R.string.tab_devices).performClick()
+        openLocalBook()
         text(R.string.book_add).performClick()
         val view = (app.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
         fun keyboard(height: Int) {
@@ -959,7 +965,7 @@ class ProductUiTest {
             model.editLocal(BookDevice("123456789", "测试设备", false), false)
             model.organize(false, DeviceOrganization().create(title, id = "studio").move("123456789", "studio"))
         }
-        text(R.string.tab_devices).performClick()
+        openLocalBook()
         text(R.string.org_groups).performScrollTo().performClick()
         app.onNodeWithText(title).performScrollTo().performClick()
         text(R.string.org_apply).assertIsDisplayed().performClick()

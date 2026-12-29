@@ -161,7 +161,7 @@ internal fun AccountPanel(
                     }
                 }
             }
-            if (signedOut) TextButton(selfHosted, if (smsOpen) action.align(Alignment.CenterHorizontally) else action, enabled = !busy || discoverable) {
+            if (signedOut) TextButton(selfHosted, if (smsOpen) action.align(Alignment.CenterHorizontally) else action, enabled = !busy) {
                 Text(stringResource(R.string.account_self_hosted))
             }
         }
@@ -169,9 +169,12 @@ internal fun AccountPanel(
 }
 
 @Composable
-internal fun CustomSignIn(server: String, model: AccountModel) {
-    var address by remember(server) { mutableStateOf("") }
-    var user by remember(server) { mutableStateOf("") }
+internal fun CustomSignIn(server: String, model: AccountModel, editServer: Boolean = false) {
+    var draft by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(server) }
+    val endpoint = if (editServer) cleanServerInput(draft).trim() else server
+    val valid = !invalidCustomAddress(endpoint)
+    var address by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf("") }
     var password by remember(server) { mutableStateOf("") }
     val error = model.issue
     val busy = model.busy
@@ -183,6 +186,7 @@ internal fun CustomSignIn(server: String, model: AccountModel) {
                 Text(stringResource(R.string.account_logout))
             }
         } else {
+            if (editServer) ServerAddress(draft, { draft = it }, !busy, valid, true)
             OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
                 shape = ControlShape, colors = workspaceFieldColors(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -199,9 +203,9 @@ internal fun CustomSignIn(server: String, model: AccountModel) {
             error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall) }
             PhoneButton({
-                model.loginCustom(server, address, user, password)
+                model.loginCustom(endpoint, address, user, password)
                 password = ""
-            }, enabled = !busy && address.isNotBlank() && user.isNotBlank() && password.isNotEmpty()) {
+            }, enabled = !busy && valid && address.isNotBlank() && user.isNotBlank() && password.isNotEmpty()) {
                 Text(stringResource(R.string.account_login))
             }
         }

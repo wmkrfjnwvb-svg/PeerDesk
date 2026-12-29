@@ -114,8 +114,15 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private val settings = app.getSharedPreferences("peerdesk", Context.MODE_PRIVATE)
-    var server by mutableStateOf(settings.getString("configured-server", settings.getString("server", "")).orEmpty().trim())
-        private set
+    // null 为官方，空串为选择了自建但还没有提交地址。历史连接不能决定登录方式。
+    private var loginServer by mutableStateOf(settings.getString("login-server", null))
+    val server: String get() = loginServer.orEmpty()
+    val selfHosted: Boolean get() = loginServer != null
+
+    private fun rememberServer(value: String?) {
+        loginServer = value
+        settings.edit { putString("login-server", value) }
+    }
 
     init {
         val current = client.currentProfile()
@@ -129,7 +136,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             try {
                 owner = withContext(Dispatchers.IO) {
                     val live = client.currentProfile()?.custom
-                    if (live?.server == server || (live == null && officialServer(server))) client.restore()
+                    if (live?.server == server || (live == null && !selfHosted)) client.restore()
                     else { client.deactivate(); null }
                 }
             } finally {
@@ -138,16 +145,22 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun beginSelfHosted() = switchTo("")
+
     fun selectServer(address: String) {
         val next = cleanServerInput(address).trim()
-        if (busy || server == next || (!officialServer(next) && invalidCustomAddress(next))) return
+        if (officialServer(next)) switchTo(null)
+        else if (!invalidCustomAddress(next)) switchTo(next)
+    }
+
+    private fun switchTo(next: String?) {
+        if (busy || loginServer == next) return
         val old = owner
         forgetSession()
         methods = null
         pending = null
         sms = null
-        server = next
-        settings.edit { putString("configured-server", next) }
+        rememberServer(next)
         runRequest(R.string.account_logout_error) {
             withContext(Dispatchers.IO) {
                 if (old != null) client.logout(old) else client.deactivate()
@@ -156,7 +169,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loginCustom(endpoint: String, address: String, username: String, password: String) {
-        if (server != endpoint || officialServer(server) || owner != null) return
+        if (!selfHosted || busy || owner != null || invalidCustomAddress(endpoint)) return
+        rememberServer(endpoint)
         runRequest(R.string.account_custom_failed) {
             owner = withContext(Dispatchers.IO) {
                 client.loginCustom(endpoint, address, username, password)
@@ -231,7 +245,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun sendSms(request: SmsRequest) {
-        if (!officialServer(server) || owner != null || methods?.sms != true || pending != null) return
+        if (selfHosted || owner != null || methods?.sms != true || pending != null) return
         val current = sms
         if (current != null && request.phone != current.phone) return
         if (current is SmsChallenge && current.remaining(SystemClock.elapsedRealtime()) > 0) return
@@ -241,6 +255,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun verifySms(code: String) {
+        if (selfHosted) return
         val current = sms as? SmsChallenge ?: return
         runRequest(R.string.account_sms_denied) {
             owner = withContext(Dispatchers.IO) { client.loginSms(current, code) }
@@ -274,7 +289,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun discover() {
-        if (!officialServer(server) || owner != null || pending != null || busy || sms != null) return
+        if (selfHosted || owner != null || pending != null || busy || sms != null) return
         methods = null
         runRequest(R.string.account_unavailable) {
             methods = withContext(Dispatchers.IO) { client.methods() }
@@ -282,6 +297,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun start(open: (String) -> Unit) {
+        if (selfHosted) return
         val available = methods ?: return
         if (busy || owner != null || pending != null || !(available.sms || available.wechat)) return
         issue = null
@@ -303,6 +319,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun login(code: String) {
+        if (selfHosted) return
         val approval = pending ?: return
         runRequest(R.string.account_denied) {
             owner = withContext(Dispatchers.IO) { client.login(approval, code) }

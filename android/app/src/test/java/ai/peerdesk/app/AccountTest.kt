@@ -71,6 +71,8 @@ class AccountTest {
     }
 
     @Test fun onlyDistinctValidSelfHostedEndpointsCanBeSaved() {
+        assertFalse(officialServer("api.peerdesk.cn:4433"))
+        assertTrue(invalidCustomAddress("signal.peerdesk.cn:4433"))
         for (address in listOf("", "signal.peerdesk.cn", "SIGNAL.PEERDESK.CN:443", "api.peerdesk.cn:4433",
             "signal。peerdesk.cn：４４３", "https://wrong.example", "bad port", "host:0", "host:65536")) {
             assertTrue(address, invalidCustomAddress(address))
@@ -337,7 +339,8 @@ class AccountTest {
         assertEquals("", host.credential("other.example", 1000))
         assertEquals("", host.credential("node.example", 5000))
         assertTrue(officialServer("signal.peerdesk.cn:443"))
-        assertTrue(officialServer("API.PEERDESK.CN"))
+        assertFalse(officialServer("API.PEERDESK.CN"))
+        assertTrue(invalidCustomAddress("API.PEERDESK.CN"))
         assertFalse(officialServer("signal.peerdesk.cn.example"))
     }
 

@@ -201,8 +201,7 @@ internal fun officialServer(server: String): Boolean {
     if (raw.isEmpty()) return true
     val host = raw.substringBefore(':').trimEnd().removeSuffix(".")
     val port = if (':' in raw) raw.substringAfter(':').trim().toIntOrNull() ?: return false else null
-    return (host == "signal.peerdesk.cn" && (port == null || port == 443)) ||
-        (host == "api.peerdesk.cn" && (port == null || port == 4433))
+    return host == "signal.peerdesk.cn" && (port == null || port == 443)
 }
 
 internal fun invalidCustomAddress(server: String): Boolean {
@@ -211,7 +210,8 @@ internal fun invalidCustomAddress(server: String): Boolean {
     val bareV6 = raw.count { it == ':' } > 1 && !raw.startsWith('[')
     val authority = if (bareV6) "[$raw]" else raw
     val uri = try { java.net.URI("tcp://$authority") } catch (_: java.net.URISyntaxException) { return true }
-    return uri.host == null || uri.rawUserInfo != null || !uri.rawPath.isNullOrEmpty() ||
+    val host = uri.host?.lowercase()?.trimEnd('.') ?: return true
+    return host == "peerdesk.cn" || host.endsWith(".peerdesk.cn") || uri.rawUserInfo != null || !uri.rawPath.isNullOrEmpty() ||
         uri.rawQuery != null || uri.rawFragment != null || authority.endsWith(':') ||
         (uri.port != -1 && uri.port !in 1..65535)
 }
@@ -252,7 +252,7 @@ internal class SelfHosted(val server: String, private val token: String, val exp
 
         fun login(server: String, origin: String, username: String, password: String, now: Long,
                   transport: AccountTransport = PeerDeskSite.transport): SelfHosted {
-            require(!officialServer(server) && username.isNotBlank() && password.isNotEmpty())
+            require(!invalidCustomAddress(server) && username.isNotBlank() && password.isNotEmpty())
             val reply = transport.loginCustom(endpoint(origin), username.trim(), password)
             val seconds = reply.get("expires_in") as Int
             require(seconds in 1..86400)

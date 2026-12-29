@@ -45,7 +45,45 @@ class PrivacyUiTest {
         app.onNodeWithText("Use a self-hosted server").performScrollTo().performClick()
         app.onNodeWithText("Server address").performTextInput("localhost")
         app.onNodeWithTag("target-code").assertDoesNotExist()
-        app.onNodeWithText("Save").performScrollTo().performClick()
+        app.onNodeWithText("Username").assertExists()
+        app.onNodeWithText("Password").assertExists()
+        app.onNodeWithContentDescription("Mobile number").assertDoesNotExist()
+    }
+
+    @Test fun freshAccountModelUsesTheLastLoginPageEvenWhenConnectionHistoryDisagrees() {
+        app.onNodeWithText("Agree and continue").performClick()
+        awaitAccount()
+        val current = androidx.lifecycle.ViewModelProvider(app.activity)[AccountModel::class.java]
+        val context = current.getApplication<android.app.Application>()
+        fun afterRestart(endpoint: String?) {
+            val label = if (endpoint == null) "Use a self-hosted server" else "Username"
+            app.waitUntil(10_000) {
+                app.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() && !current.busy
+            }
+            app.runOnIdle {
+                // Recreate the model itself. Activity recreation alone retains its ViewModel.
+                val history = if (endpoint == null) "old.invalid" else "signal.peerdesk.cn"
+                context.getSharedPreferences("peerdesk", 0).edit()
+                    .putString("server", history).putString("configured-server", history).commit()
+                val restored = AccountModel(context)
+                check(restored.selfHosted == (endpoint != null))
+                check(restored.server == endpoint.orEmpty() && restored.owner == null)
+                if (endpoint != null) {
+                    restored.discover()
+                    check(!restored.busy && restored.methods == null)
+                }
+            }
+        }
+        afterRestart(null)
+        selectOwnServer()
+        afterRestart("")
+        signInLocally()
+        app.waitUntil(10_000) { !current.busy }
+        app.runOnIdle { current.logout() }
+        afterRestart("localhost")
+        app.onNodeWithText(app.activity.getString(R.string.mobile_official_reset)).performScrollTo().performClick()
+        awaitAccount()
+        afterRestart(null)
     }
 
     @Test fun canReadAndDeclineBeforeOpeningTheWorkspace() {
@@ -66,8 +104,11 @@ class PrivacyUiTest {
         app.onNodeWithText("Agree and continue").assertDoesNotExist()
         app.onNodeWithText("Use a self-hosted server").performClick()
         app.onNodeWithText("Server address").performTextInput("signal.peerdesk.cn:443")
-        app.onNodeWithText("Save").assertIsNotEnabled()
-        app.onNodeWithText("Cancel").performClick()
+        app.onNodeWithText(app.activity.getString(R.string.account_login)).assertIsNotEnabled()
+        app.activityRule.scenario.recreate()
+        app.onNodeWithText("Username").assertExists()
+        app.onNodeWithContentDescription("Mobile number").assertDoesNotExist()
+        app.onNodeWithText(app.activity.getString(R.string.mobile_official_reset)).performScrollTo().performClick()
         selectOwnServer()
         app.onNodeWithTag("target-code").assertDoesNotExist()
         app.activityRule.scenario.recreate()
@@ -120,7 +161,7 @@ class LoginFixture(private val signedIn: Boolean) : org.junit.rules.ExternalReso
             .create(ApplicationProbe::class.java).getApplication<android.app.Application>()
         for (app in setOf(context, modelContext)) {
             check(app.getSharedPreferences("peerdesk", 0).edit().clear()
-                .putString("configured-server", if (signedIn) "localhost" else "").commit())
+                .putString("login-server", if (signedIn) "localhost" else null).commit())
             check(app.getSharedPreferences("peerdesk-devices", 0).edit().clear().commit())
         }
         val client = offlineAccountClient()
