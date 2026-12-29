@@ -31,7 +31,7 @@ fn fake_server(reply: impl Fn(usize) -> SignalMsg + Send + Sync + 'static) -> Se
     let id = Identity::generate().unwrap();
     let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let reply = Arc::new(reply);

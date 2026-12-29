@@ -338,7 +338,7 @@ pub(crate) fn start_server(
             .unwrap(),
         );
         let server = Server {
-            addr: node.local_addr().unwrap(),
+            addr: node.local_addr().unwrap().into(),
             pin: Some(id.fingerprint()),
         };
         let signal = peerdesk_net::service::SignalService::start_with_codes(
@@ -428,7 +428,7 @@ fn background_upload_runs_and_old_servers_are_remembered() {
         }));
         (
             Server {
-                addr: node.local_addr().unwrap(),
+                addr: node.local_addr().unwrap().into(),
                 pin: Some(id.fingerprint()),
             },
             node,

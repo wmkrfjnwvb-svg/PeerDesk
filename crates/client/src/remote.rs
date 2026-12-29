@@ -23,7 +23,7 @@ use peerdesk_net::identity::{parse_hex, to_hex};
 use peerdesk_net::netcheck::prepare_host;
 use peerdesk_net::rendezvous::{
     answer, dial_with, fetch_nodes, register_with, Incoming, Lookup, Path as PathKind, PathPolicy,
-    Registration, RelayConsent, Server,
+    Registration, RelayConsent, Server, ServerAddr,
 };
 use peerdesk_net::{bench, Fingerprint, Identity, NetError, Node};
 use peerdesk_platform::CaptureOptions;
@@ -117,7 +117,7 @@ fn parse_fingerprint(flag: &str, value: Option<&String>) -> Result<Fingerprint, 
 }
 
 /// `--server` 与 `--server-pin` 组合成服务器。只给了指纹时报错。
-fn server_of(addr: Option<SocketAddr>, pin: Option<Fingerprint>) -> Result<Option<Server>, String> {
+fn server_of(addr: Option<ServerAddr>, pin: Option<Fingerprint>) -> Result<Option<Server>, String> {
     match (addr, pin) {
         (None, Some(_)) => Err("--server-pin 只能和 --server 一起用".into()),
         (addr, pin) => Ok(addr.map(|addr| Server { addr, pin })),
@@ -474,8 +474,8 @@ async fn host_async(args: HostArgs, out: &mut dyn Write) -> Result<u8, NetError>
 }
 
 /// 连 `addr` 时本机绑定的地址：同一地址族的任意地址、任意端口。
-pub(crate) fn any_for(addr: SocketAddr) -> SocketAddr {
-    if addr.is_ipv6() {
+pub(crate) fn any_for(addr: ServerAddr) -> SocketAddr {
+    if addr.prefers_ipv6() {
         ([0u16; 8], 0).into()
     } else {
         ([0, 0, 0, 0], 0).into()
@@ -1522,6 +1522,12 @@ mod tests {
         let server = host.server.unwrap();
         assert_eq!(server.addr, "127.0.0.1:7".parse().unwrap());
         assert_eq!(server.pin, Some(parse_hex(&fp).unwrap()));
+        let official =
+            parse_host(&strings(&["--open", "--server", "api.peerdesk.cn:4433"])).unwrap();
+        assert_eq!(
+            official.server,
+            Some(peerdesk_net::rendezvous::OFFICIAL_SERVER)
+        );
         assert!(parse_host(&strings(&["--open"])).unwrap().server.is_none());
         for (flag, expected) in [
             (None, PathPolicy::Auto),
@@ -1706,7 +1712,7 @@ mod tests {
             (node, signal)
         });
         let seed = Server {
-            addr: a_node.local_addr().unwrap(),
+            addr: a_node.local_addr().unwrap().into(),
             pin: Some(a_id.fingerprint()),
         };
 

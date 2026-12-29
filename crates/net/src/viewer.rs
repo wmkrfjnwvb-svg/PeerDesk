@@ -312,7 +312,7 @@ pub fn load_nodes(dir: &Path) -> Vec<Server> {
         .filter_map(|line| {
             let (addr, pin) = line.split_once(' ')?;
             Some(Server {
-                addr: addr.parse().ok()?,
+                addr: addr.parse::<SocketAddr>().ok()?.into(),
                 pin: Some(crate::identity::parse_hex(pin.trim()).ok()?),
             })
         })
@@ -326,7 +326,13 @@ pub fn load_nodes(dir: &Path) -> Vec<Server> {
 pub fn save_nodes(dir: &Path, nodes: &[Server]) -> std::io::Result<()> {
     let text: String = nodes
         .iter()
-        .filter_map(|n| Some(format!("{} {}\n", n.addr, to_hex(n.pin.as_ref()?))))
+        .filter_map(|n| {
+            Some(format!(
+                "{} {}\n",
+                n.addr.socket()?,
+                to_hex(n.pin.as_ref()?)
+            ))
+        })
         .collect();
     std::fs::write(dir.join(NODES_FILE), text)
 }
@@ -1055,7 +1061,7 @@ mod tests {
         let server_id = Identity::generate().unwrap();
         let server_node = Arc::new(Node::bind(any, &server_id, &policy).unwrap());
         let server = Server {
-            addr: server_node.local_addr().unwrap(),
+            addr: server_node.local_addr().unwrap().into(),
             pin: Some(server_id.fingerprint()),
         };
         let _signal = crate::service::SignalService::start(server_node, None);
@@ -1090,7 +1096,7 @@ mod tests {
         );
         assert!(free_limit_text(61).contains("约 2 分钟"));
         let s = |port: u16| Server {
-            addr: SocketAddr::from(([1, 2, 3, 4], port)),
+            addr: SocketAddr::from(([1, 2, 3, 4], port)).into(),
             pin: None,
         };
         let order = server_order(s(1), vec![s(2), s(1), s(3), s(2)]);
@@ -1103,7 +1109,7 @@ mod tests {
         };
         assert!(bind_for(&device).is_ipv6());
         let v4 = ViewTarget::Addr {
-            addr: s(1).addr,
+            addr: s(1).addr.socket().unwrap(),
             pin: None,
         };
         let v6 = ViewTarget::Addr {

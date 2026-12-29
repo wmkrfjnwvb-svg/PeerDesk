@@ -125,7 +125,7 @@ fn checked(reply: SignalMsg) -> Result<Checked, NetError> {
 
 /// 问服务器两次（中间探测一次），得到公网地址、NAT 类型和往返时间。
 async fn ask_server(node: &Node, server: &Server) -> Result<(SocketAddr, Nat, Duration), NetError> {
-    let link = node.connect(server.addr, server.pin.as_ref()).await?;
+    let link = server.connect(node).await?;
     let (mut send, mut recv) = link.open_stream().await?;
     write_kind(&mut send, StreamKind::Signal).await?;
     write_signal(&mut send, &SignalMsg::Check).await?;

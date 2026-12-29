@@ -214,7 +214,7 @@ async fn run(devices: usize, sessions: usize, seconds: u64) -> Summary {
         .map(|n| {
             let info = n.signal().unwrap();
             Server {
-                addr: info.addr,
+                addr: info.addr.into(),
                 pin: Some(info.fingerprint),
             }
         })

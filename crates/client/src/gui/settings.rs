@@ -75,7 +75,11 @@ impl ServerSettings {
             return Ok(OFFICIAL_SERVER);
         }
         Ok(Server {
-            addr: parse_addr(&self.addr, s.err_bad_server)?,
+            addr: self
+                .addr
+                .trim()
+                .parse()
+                .or_else(|_| parse_addr(&self.addr, s.err_bad_server).map(Into::into))?,
             pin: parse_pin(&self.pin, s)?,
         })
     }
@@ -228,6 +232,18 @@ mod tests {
         std::fs::write(path(&dir), "invalid\n\n\n").unwrap();
         assert!(ServerSettings::try_load(&dir).unwrap().server(&ZH).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_official_hostname_keeps_manual_pin() {
+        let settings = ServerSettings {
+            addr: " api.peerdesk.cn:4433 ".into(),
+            pin: "07".repeat(32),
+            ..ServerSettings::default()
+        };
+        let server = settings.server(&ZH).unwrap();
+        assert_eq!(server.addr, OFFICIAL_SERVER.addr);
+        assert_eq!(server.pin, Some([7; 32]));
     }
 
     #[test]

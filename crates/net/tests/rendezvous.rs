@@ -46,7 +46,7 @@ async fn world_on(with_relay: bool, server_bind: SocketAddr, host_bind: SocketAd
         None
     };
     let server = Server {
-        addr: server_node.local_addr().unwrap(),
+        addr: server_node.local_addr().unwrap().into(),
         pin: Some(server_id.fingerprint()),
     };
     let signal = SignalService::start(server_node, relay.clone());
@@ -264,7 +264,7 @@ async fn a_server_that_does_not_answer_is_called_unreachable() {
     // 一个占着端口但从不回答的 UDP 套接字：像服务器停了、包被防火墙吞了
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let dead = Server {
-        addr: silent.local_addr().unwrap(),
+        addr: silent.local_addr().unwrap().into(),
         pin: None,
     };
     let e = dial(&w.ctrl, &dead, &Lookup::Code(123_456_789), PathPolicy::Auto)
@@ -345,7 +345,7 @@ async fn signal_server_drops_misbehaving_devices() {
     // 在信令端口上打开一条不是信令的流
     let link = w
         .ctrl
-        .connect(w.server.addr, w.server.pin.as_ref())
+        .connect(w.server.addr.socket().unwrap(), w.server.pin.as_ref())
         .await
         .unwrap();
     let (mut send, _recv) = link.open_stream().await.unwrap();
@@ -354,7 +354,7 @@ async fn signal_server_drops_misbehaving_devices() {
     // 发一条只有服务器才该发的消息
     let link = w
         .ctrl
-        .connect(w.server.addr, w.server.pin.as_ref())
+        .connect(w.server.addr.socket().unwrap(), w.server.pin.as_ref())
         .await
         .unwrap();
     let (mut send, mut recv) = link.open_stream().await.unwrap();
@@ -377,7 +377,7 @@ fn fake_server(reply: impl Fn(SignalMsg) -> SignalMsg + Send + Sync + 'static) -
     let id = Identity::generate().unwrap();
     let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let reply = Arc::new(reply);
@@ -596,7 +596,7 @@ async fn device_codes_persist_across_server_restarts() {
         let server_id = Identity::generate().unwrap();
         let node = Arc::new(Node::bind(any(), &server_id, &policy).unwrap());
         let server = Server {
-            addr: node.local_addr().unwrap(),
+            addr: node.local_addr().unwrap().into(),
             pin: Some(server_id.fingerprint()),
         };
         let signal = SignalService::start_with_codes(node, None, Some(path.clone()));
@@ -610,7 +610,7 @@ async fn device_codes_persist_across_server_restarts() {
     // 码簿是个目录（写不进去）时服务照常，只是不存盘
     let node = Arc::new(Node::bind(any(), &Identity::generate().unwrap(), &policy).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: None,
     };
     let _signal = SignalService::start_with_codes(node, None, Some(dir.clone()));

@@ -75,7 +75,7 @@ fn signal_and_relay_serve_devices_and_report_status() {
         let me =
             NetNode::bind(([127, 0, 0, 1], 0).into(), &device, &Policy::recommended()).unwrap();
         let server = Server {
-            addr: info.addr,
+            addr: info.addr.into(),
             pin: Some(info.fingerprint),
         };
         (register(&me, &server).await.unwrap(), me)
@@ -203,7 +203,7 @@ fn update_directory_defaults_to_data_dir_and_serves_what_the_operator_copies() {
     .unwrap();
     let info = node.signal().unwrap();
     let server = Server {
-        addr: info.addr,
+        addr: info.addr.into(),
         pin: Some(info.fingerprint),
     };
     let rt = tokio::runtime::Runtime::new().unwrap();

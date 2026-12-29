@@ -447,6 +447,16 @@ fn device_targets_are_parsed_with_reasons() {
             account: String::new(),
         })
     );
+    for host in [
+        "api.peerdesk.cn",
+        "API.PEERDESK.CN:4433",
+        "api。peerdesk。cn：４４３３",
+    ] {
+        assert_eq!(
+            device_target(host, "123456789"),
+            device_target("", "123456789")
+        );
+    }
     // 填了自己的服务器：用自己的
     let ViewTarget::Device { server, .. } =
         device_target("198.51.100.7:5000", "123456789").unwrap()
@@ -479,7 +489,7 @@ fn pasted_custom_servers_keep_the_address_and_port() {
         let ViewTarget::Device { server, .. } = device_target(input, "123456789").unwrap() else {
             panic!("不是按设备码");
         };
-        assert!(server.addr.ip().is_loopback());
+        assert!(server.addr.socket().unwrap().ip().is_loopback());
         assert_eq!(server.addr.port(), port);
     }
 }

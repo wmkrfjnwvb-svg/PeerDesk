@@ -49,7 +49,7 @@ pub use peerdesk_net::controller::{DecoderFactory, ScreenSink};
 pub use peerdesk_net::viewer::Summary;
 
 /// 服务器地址没写端口时用的端口（和桌面端一样）。
-pub const DEFAULT_PORT: u16 = 4433;
+pub use peerdesk_net::rendezvous::DEFAULT_PORT;
 /// 输入事件队列的长度：满了就丢（界面那边按键不会快到这个程度）。
 const INPUT_QUEUE: usize = 1024;
 
@@ -293,6 +293,9 @@ fn resolve_server(server: &str) -> Result<Server, String> {
         }
         _ => (text, DEFAULT_PORT),
     };
+    if peerdesk_net::rendezvous::ServerAddr::is_official_host(host, port) {
+        return Ok(OFFICIAL_SERVER);
+    }
     let addr = if let Ok(ip) = host.parse::<IpAddr>() {
         SocketAddr::new(ip, port)
     } else if host.starts_with('[') {
@@ -312,7 +315,10 @@ fn resolve_server(server: &str) -> Result<Server, String> {
             .next()
             .ok_or_else(|| format!("找不到服务器 {text}"))?
     };
-    Ok(Server { addr, pin: None })
+    Ok(Server {
+        addr: addr.into(),
+        pin: None,
+    })
 }
 
 /// 手机端给访问驱动的东西。

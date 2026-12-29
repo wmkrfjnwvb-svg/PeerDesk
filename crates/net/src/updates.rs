@@ -447,7 +447,7 @@ pub enum Found {
 /// 连不上服务器、等回答超时、回答看不懂。服务器关掉流不回答时（旧版服务器不认识这种流）返回 [`Found::Unsupported`]。
 pub async fn check(node: &Node, server: &Server, request: &Request) -> Result<Found, NetError> {
     let work = async {
-        let link = node.connect(server.addr, server.pin.as_ref()).await?;
+        let link = server.connect(node).await?;
         let exchange = ask(&link, request).await;
         link.close("done");
         Ok::<_, NetError>(exchange)
@@ -563,7 +563,7 @@ async fn download_inner(
     dest: &Path,
     progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<(), DownloadError> {
-    let link = node.connect(server.addr, server.pin.as_ref()).await?;
+    let link = server.connect(node).await?;
     let (mut send, mut recv) = link.open_stream().await?;
     write_kind(&mut send, StreamKind::Update).await?;
     let request = Request::Download {

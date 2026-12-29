@@ -197,7 +197,7 @@ async fn watch_main(
     ev: Emitter<peerdesk_net::watch::WatchEvent>,
 ) -> Result<(), NetError> {
     let identity = Identity::load_or_create(&data_dir)?;
-    let bind = if server.addr.is_ipv6() {
+    let bind = if server.addr.prefers_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -478,7 +478,7 @@ async fn host_main(
         // 与服务器同一地址族的端点优先（Windows 上 IPv6 套接字不收 IPv4）。
         let same_family = nodes.iter().find(|n| {
             n.local_addr()
-                .is_ok_and(|a| a.is_ipv4() == server.addr.is_ipv4())
+                .is_ok_and(|a| a.is_ipv6() == server.addr.prefers_ipv6())
         });
         if let Some(node) = same_family.or(nodes.first()) {
             // 先体检、请路由器映射端口（映射出来的地址也报告给服务器），结果给界面显示。

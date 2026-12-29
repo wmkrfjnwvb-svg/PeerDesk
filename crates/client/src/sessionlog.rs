@@ -8,7 +8,6 @@
 //! - 逻辑都在这里（取窗口、压缩、凑上传），连服务器那一步在 `peerdesk_net::rendezvous::upload_session_log`。
 
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use peerdesk_core::sessionlog::{Part, PartKind, Role, Upload, MAX_PARTS, MAX_UPLOAD};
-use peerdesk_net::rendezvous::{LogUpload, Server};
+use peerdesk_net::rendezvous::{LogUpload, Server, ServerAddr};
 
 use crate::redact::Redactor;
 
@@ -333,9 +332,9 @@ pub enum Outcome {
 }
 
 /// 已经确认不支持上传日志的服务器（本次运行内不再试）。
-static UNSUPPORTED: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+static UNSUPPORTED: Mutex<Vec<ServerAddr>> = Mutex::new(Vec::new());
 
-fn unsupported_servers() -> std::sync::MutexGuard<'static, Vec<SocketAddr>> {
+fn unsupported_servers() -> std::sync::MutexGuard<'static, Vec<ServerAddr>> {
     UNSUPPORTED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

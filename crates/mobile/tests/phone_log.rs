@@ -115,7 +115,10 @@ fn a_session_leaves_a_log_with_stages_and_stats_but_no_secrets() {
 
     // 设备码只留后 3 位
     let target = ViewTarget::Device {
-        server: Server { addr, pin: None },
+        server: Server {
+            addr: addr.into(),
+            pin: None,
+        },
         device: Lookup::Code(123_456_789),
         policy: PathPolicy::Auto,
         account: String::new(),
@@ -124,7 +127,10 @@ fn a_session_leaves_a_log_with_stages_and_stats_but_no_secrets() {
     assert!(described.contains("***789"), "{described}");
     assert!(!described.contains("123456"), "{described}");
     let by_fp = ViewTarget::Device {
-        server: Server { addr, pin: None },
+        server: Server {
+            addr: addr.into(),
+            pin: None,
+        },
         device: Lookup::Device(id.fingerprint()),
         policy: PathPolicy::Auto,
         account: String::new(),

@@ -221,7 +221,7 @@ async fn paid_and_free_relays_billing_and_failover() {
     let server = |n: &ServerNode| {
         let info = n.signal().unwrap();
         Server {
-            addr: info.addr,
+            addr: info.addr.into(),
             pin: Some(info.fingerprint),
         }
     };

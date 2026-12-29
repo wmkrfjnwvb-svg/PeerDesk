@@ -477,7 +477,7 @@ impl TestServer {
 
     fn server(&self, pin: Option<Fingerprint>) -> Server {
         Server {
-            addr: self.node.local_addr().unwrap(),
+            addr: self.node.local_addr().unwrap().into(),
             pin,
         }
     }
@@ -589,7 +589,7 @@ fn host_retries_an_initial_server_registration_after_the_server_returns() {
     let server_addr = reserved.local_addr().unwrap();
     drop(reserved);
     let server = Server {
-        addr: server_addr,
+        addr: server_addr.into(),
         pin: Some(server_identity.fingerprint()),
     };
 
@@ -1584,7 +1584,7 @@ fn reconnect_helpers() {
     assert!(free_limit_text(0).contains("约 1 分钟"));
     assert!(free_limit_text(61).contains("约 2 分钟"));
     let server = |port: u16| Server {
-        addr: (Ipv4Addr::LOCALHOST, port).into(),
+        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into(),
         pin: None,
     };
     let order = server_order(server(1), vec![server(2), server(1), server(3), server(2)]);
