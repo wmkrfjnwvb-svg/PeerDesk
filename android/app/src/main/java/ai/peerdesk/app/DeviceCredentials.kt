@@ -25,43 +25,10 @@ internal fun passwordSlot(server: String, code: String, profile: String = profil
 
 private const val PASSWORD_PREFIX = "device-password-v2-"
 private const val LEGACY = "password-sealed"
-private const val UNBOUND = "legacy:"
 
-/** 选中当前设备保留正在输入的密码。切换到别的目标时只读取该目标已验证的凭据。 */
-internal fun UiState.selectTarget(
-    code: String = this.code,
-    server: String = this.server,
-    load: (String) -> String?,
-): UiState {
-    val next = editTarget(code, server)
-    if (next.code == this.code && next.server.trim() == this.server.trim()) return next
-    val saved = passwordSlot(next.server, next.code, next.profile)?.let(load).orEmpty()
-    return next.copy(password = saved, rememberPassword = saved.isNotEmpty())
-}
 
-internal class DeviceCredentials(val prefs: SharedPreferences, private val profile: String) {
-    fun restore(state: UiState): UiState {
-        val slot = passwordSlot(state.server, state.code, profile) ?: return state
-        // 旧版只有最近一次成功认证的槽。先把原密文归到原设备，即使系统暂时锁定也不改绑。
-        prefs.getString(LEGACY, null)?.let { previous ->
-            val edit = prefs.edit().remove(LEGACY)
-            if (!prefs.contains(slot)) edit.putString(slot, UNBOUND + previous)
-            edit.apply()
-        }
-        val password = read(slot).orEmpty()
-        return state.copy(password = password, rememberPassword = password.isNotEmpty())
-    }
-
-    fun read(slot: String): String? {
-        val blob = prefs.getString(slot, null) ?: return null
-        return if (blob.startsWith(UNBOUND)) SecretStore.decrypt(blob.removePrefix(UNBOUND))
-            else SecretStore.decrypt(blob, slot)
-    }
-
-    fun forget(server: String, code: String) {
-        passwordSlot(server, code, profile)?.let { prefs.edit().remove(it).apply() }
-    }
-
+/** 仅供用户主动清理旧版数据。切换设备和账号时不读取或迁移旧密码。 */
+internal class DeviceCredentials(val prefs: SharedPreferences) {
     fun clear() {
         val edit = prefs.edit().remove(LEGACY)
         prefs.all.keys.filter { it.startsWith(PASSWORD_PREFIX) }.forEach { edit.remove(it) }

@@ -166,7 +166,7 @@ data class UiState(
  */
 class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("peerdesk", Context.MODE_PRIVATE)
-    private var credentials = DeviceCredentials(prefs, profileKey(null))
+    private var credentials = DeviceCredentials(prefs)
     internal fun credential(server: String): String {
         val endpoint = server.trim()
         val owner = AccountService.get(getApplication()).currentProfile() ?: return ""
@@ -261,19 +261,19 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         browserReturn = null
         val store = if (profile == profileKey(null)) prefs else getApplication<Application>()
             .getSharedPreferences("peerdesk-profile-$profile", Context.MODE_PRIVATE)
-        credentials = DeviceCredentials(store, profile)
+        credentials = DeviceCredentials(store)
         // 兼容旧版的已验证目标。手填服务器可能尚未连通过，不能给它配上旧设备码和凭据。
         val signedOut = endpoint != null && profile == profileKey(null)
         val verifiedServer = store.getString(KEY_SERVER, "").orEmpty()
         val configured = endpoint ?: store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
-        _ui.value = credentials.restore(current.copy(
+        _ui.value = current.copy(
             profile = profile, transfers = emptyList(), peerAccess = null, readFailed = false, password = "", rememberPassword = false,
             passwordPin = "", saveToCloud = false,
             saveFailed = false, notice = null, advancedOpen = false,
             server = configured,
             code = if (!signedOut && configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
             recent = if (signedOut) emptyList() else RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
-        ))
+        )
     }
 
     fun setReduceMotion(enabled: Boolean) {
@@ -290,11 +290,11 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         // 两个输入框和“恢复官方”都在这里保存。显式保存空串，避免重启后回到旧的自建服务器。
         val server = cleanServerInput(v)
         credentials.prefs.edit().putString(KEY_CONFIGURED_SERVER, server.trim()).apply()
-        _ui.update { it.selectTarget(server = server, load = credentials::read).copy(saveFailed = false) }
+        _ui.update { it.editTarget(server = server).copy(saveFailed = false) }
     }
     fun toggleAdvanced() = _ui.update { it.copy(advancedOpen = !it.advancedOpen) }
     fun openAdvanced() = _ui.update { it.copy(advancedOpen = true) }
-    fun setCode(v: String) = _ui.update { it.selectTarget(code = v, load = credentials::read).copy(saveFailed = false) }
+    fun setCode(v: String) = _ui.update { it.editTarget(code = v).copy(saveFailed = false) }
     fun rememberPassword(enabled: Boolean) {
         val current = _ui.value
         if (enabled && vault(current) == null) {
@@ -302,7 +302,6 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (!enabled) {
-            credentials.forget(current.server, current.code)
             if (vault(current) != null) updatePassword(current, null)
         }
         _ui.update {
@@ -313,12 +312,12 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseBookDevice(code: String) = _ui.update {
-        it.selectTarget(code = code, load = credentials::read).copy(notice = null, saveFailed = false)
+        it.editTarget(code = code).copy(notice = null, saveFailed = false)
     }
 
     fun chooseRecent(device: RecentDevice) {
         if (_ui.value.server.trim() != device.server.trim() && AccountService.get(getApplication()).currentProfile() != null) return
-        _ui.update { it.selectTarget(device.code, device.server, credentials::read)
+        _ui.update { it.editTarget(device.code, device.server)
             .copy(notice = null, advancedOpen = false, saveFailed = false) }
     }
 
@@ -376,7 +375,6 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null, peerAccess = null) else it }
 
     fun removeRecent(device: RecentDevice) {
-        credentials.forget(device.server, device.code)
         val store = credentials.prefs
         val editor = store.edit()
         if (device.matches(store.getString(KEY_SERVER, "").orEmpty(), store.getString(KEY_CODE, "").orEmpty())) {

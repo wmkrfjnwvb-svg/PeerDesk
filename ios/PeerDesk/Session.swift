@@ -232,13 +232,6 @@ final class Session: ObservableObject {
         remember = false
         passwordNotice = ""
         guard let target, !sameAccount(target.code) else { return }
-        do {
-            if let saved = try passwords.read(target) {
-                form.password = saved
-                remember = true
-                return
-            }
-        } catch { keychainFailed(); return }
         guard let vault, !AppRuntime.offline else { return }
         let request = generation
         Task {
@@ -276,8 +269,6 @@ final class Session: ObservableObject {
         generation = UUID()
         passwordNotice = ""
         if !enabled, let target {
-            do { try passwords.deleteLegacy(target) }
-            catch { keychainFailed(); return }
             if vault != nil { updateCloud(nil, target: target) }
         }
         if !enabled && cloud != nil {
@@ -338,7 +329,8 @@ final class Session: ObservableObject {
         history.remove(device)
         defaults.set(history.data, forKey: scoped("recent"))
         if form.code == device.code && form.endpoint == device.server { edit(code: "") }
-        if defaults.string(forKey: scoped("code")) == device.code && defaults.string(forKey: "server") == device.server {
+        let savedServer = (defaults.string(forKey: "server") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if defaults.string(forKey: scoped("code")) == device.code && savedServer == device.server {
             defaults.removeObject(forKey: scoped("code"))
         }
     }
