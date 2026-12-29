@@ -86,6 +86,48 @@ class AccountTest {
         assertEquals(1, requests)
     }
 
+    @Test fun imageChallengeIsNotAnSmsAndRefreshNeverSubmitsTheLastAnswer() {
+        val phone = "13800138000"
+        val png = "iVBORw0KGgoAAAANSUhEUgAAAL4AAABACAAAAACBh5IoAAAAWklEQVR4nO3OQQ0AMAgAMfybnQVE7NGQXBV03mmjA3/qS/Wl+lJ9qb5UX6ov1ZfqS/Wl+lJ9qb5UX6ov1ZfqS/Wl+lJ9qb5UX6ov1ZfqS/Wl+lJ9qb5UX6ovLSyxWxVgyMh+AAAAAElFTkSuQmCC"
+        fun image() = JSONObject().put("captcha_required", true).put("captcha_id", "opaque-id")
+            .put("captcha_png", png).put("expires_in", 120).put("captcha_error", true)
+        val initial = SmsRequest.send(phone)
+        assertEquals(setOf("phone"), initial.body().keys().asSequence().toSet())
+        val prompt = initial.decode(image(), 5) as ImageChallenge
+        assertEquals(phone, prompt.phone)
+        assertTrue(prompt.incorrect)
+        assertEquals(120, prompt.remaining(999))
+        assertEquals(0, prompt.remaining(120005))
+        val refresh = SmsRequest.refresh(prompt)
+        assertEquals(setOf("phone", "captcha_refresh"), refresh.body().keys().asSequence().toSet())
+        assertTrue(refresh.body().getBoolean("captcha_refresh"))
+        val submitted = SmsRequest.answer(prompt, "a3B8Z")
+        val body = submitted.body()
+        assertEquals("opaque-id", body.getString("captcha_id"))
+        assertEquals("a3B8Z", body.getString("captcha_answer"))
+        assertEquals(phone, body.getString("phone"))
+        val sent = submitted.decode(JSONObject().put("challenge", "login"), 100) as SmsChallenge
+        assertEquals("login", sent.challenge)
+        assertEquals(60, sent.remaining(101))
+        assertEquals(1, sent.remaining(60099))
+        assertEquals(0, sent.remaining(60100))
+        assertThrows(Exception::class.java) { refresh.decode(JSONObject().put("challenge", "unexpected"), 0) }
+        for (bad in listOf("1234", "abc!?", "Ａ1234", " abcde", "123456")) {
+            assertThrows(IllegalArgumentException::class.java) { SmsRequest.answer(prompt, bad) }
+        }
+        for (invalid in listOf(image().put("captcha_png", "***"), image().put("captcha_id", ""),
+            image().put("challenge", "unexpected"), image().put("expires_in", -1))) {
+            assertThrows(Exception::class.java) { initial.decode(invalid, 0) }
+        }
+        assertEquals(phone, normalizedPhone("+86 138-0013-8000"))
+        assertNull(normalizedPhone("12345a67890"))
+    }
+
+    @Test fun tooManyRequestsIsNotTreatedAsInvalidCredentials() {
+        val api = AccountTransport { _, _, _, _, _ -> byteArrayOf(1, 173.toByte()) }
+        assertThrows(TooManyRequests::class.java) { api.call("POST", "/auth/sms/send", null, null) }
+    }
+
     @Test fun availableMethodsAreStrict() {
         assertEquals(Methods(true, false), Methods.parse(JSONObject("""{"sms":true,"wechat":false}""")))
         for (json in listOf("""{"sms":"true","wechat":true}""", """{"sms":true}""")) {
@@ -164,8 +206,8 @@ class AccountTest {
             }
         }
         val client = AccountClient(api, { stored }, { stored = it }, { clock })
-        assertThrows(IllegalArgumentException::class.java) { client.sendSms("123") }
-        val sms = client.sendSms("13800138000")
+        assertThrows(IllegalArgumentException::class.java) { client.sendSms(SmsRequest.send("123")) }
+        val sms = client.sendSms(SmsRequest.send("13800138000")) as SmsChallenge
         assertThrows(IllegalArgumentException::class.java) { client.loginSms(sms, "00123４") }
         val owner = client.loginSms(sms, "000014")
         assertEquals(true, owner.membership?.vip)

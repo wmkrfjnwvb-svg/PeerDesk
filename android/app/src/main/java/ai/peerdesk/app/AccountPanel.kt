@@ -42,7 +42,7 @@ internal fun AccountCard(model: AccountModel, selfHosted: () -> Unit) {
             prefix = model.pending?.prefix, methods = model.methods, busy = model.busy, issue = model.issue,
             discover = model::discover, cancel = model::cancel, login = model::login, logout = model::logout,
             signalUnavailable = model.owner?.signalCredential()?.isEmpty() == true,
-            membership = model.owner?.membership, smsSent = model.sms != null,
+            membership = model.owner?.membership, prompt = model.sms,
             sendSms = model::sendSms, verifySms = model::verifySms, selfHosted = selfHosted,
             start = { model.start { context.startActivity(Intent(Intent.ACTION_VIEW, it.toUri())) } },
         )
@@ -53,13 +53,14 @@ internal fun AccountCard(model: AccountModel, selfHosted: () -> Unit) {
 internal fun AccountPanel(
     name: String?, prefix: String?, methods: Methods?, busy: Boolean, issue: Int?,
     discover: () -> Unit, start: () -> Unit, cancel: () -> Unit, login: (String) -> Unit, logout: () -> Unit,
-    membership: Membership? = null, signalUnavailable: Boolean = false, smsSent: Boolean = false,
-    sendSms: (String) -> Unit = {}, verifySms: (String) -> Unit = {}, selfHosted: () -> Unit = {},
+    membership: Membership? = null, signalUnavailable: Boolean = false, prompt: SmsPrompt? = null,
+    sendSms: (SmsRequest) -> Unit = {}, verifySms: (String) -> Unit = {}, selfHosted: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val action = Modifier.heightIn(min = 48.dp)
     val signedOut = name == null && prefix == null
     val discoverable = signedOut && methods == null
+    val smsOpen = signedOut && methods?.sms == true
     @Composable fun discoverButton(modifier: Modifier = Modifier) {
         PhoneButton(discover, modifier, enabled = !busy, tone = PhoneButtonTone.Soft) {
             Text(stringResource(if (issue == null) R.string.account_login else R.string.action_retry))
@@ -77,18 +78,23 @@ internal fun AccountPanel(
                     Icon(Icons.Default.Person, null, Modifier.size(22.dp), tint = colors.onPrimaryContainer)
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.account), Modifier.semantics { heading() },
+                    val headingResource = when {
+                        !smsOpen -> R.string.account
+                        prompt is SmsChallenge -> R.string.account_sms_sent
+                        else -> R.string.account_sms
+                    }
+                    Text(stringResource(headingResource), Modifier.semantics { heading() },
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     if (name != null) Text(name, style = MaterialTheme.typography.bodyMedium)
-                    if (signedOut && !compact) Text(stringResource(R.string.account_note),
+                    if (discoverable && !compact) Text(stringResource(R.string.account_note),
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
                 if (discoverable && !compact) discoverButton()
             }
-            if (signedOut && compact) Text(stringResource(R.string.account_note),
+            if (discoverable && compact) Text(stringResource(R.string.account_note),
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (prefix == null) errorMessage()
+            if (prefix == null && !smsOpen) errorMessage()
             if (discoverable && compact) discoverButton(Modifier.fillMaxWidth())
             when {
                 name != null -> {
@@ -142,43 +148,18 @@ internal fun AccountPanel(
                     }
                 }
                 methods != null -> {
-                    if (methods.sms) {
-                        var phone by remember { mutableStateOf("") }
-                        var code by remember(smsSent) { mutableStateOf("") }
-                        val valid = !busy && code.length == 6
-                        val focus = LocalFocusManager.current
-                        if (smsSent) {
-                            OutlinedTextField(code, { raw ->
-                                val next = raw.filterNot(Char::isWhitespace)
-                                if (next.length <= 6 && next.all { it in '0'..'9' }) code = next
-                            }, Modifier.fillMaxWidth().semantics { password() }, enabled = !busy, singleLine = true,
-                                shape = ControlShape, colors = workspaceFieldColors(), isError = issue != null,
-                                label = { Text(stringResource(R.string.account_sms_code)) },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(onDone = { if (valid) { focus.clearFocus(); verifySms(code) } }),
-                                visualTransformation = PasswordVisualTransformation())
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PhoneButton({ focus.clearFocus(); verifySms(code) }, enabled = valid) {
-                                    Text(stringResource(R.string.account_login))
-                                }
-                                TextButton(cancel, action, enabled = !busy) { Text(stringResource(R.string.account_sms_again)) }
+                    if (methods.sms) SmsPanel(prompt, busy, issue, cancel, sendSms, verifySms)
+                    if (!methods.sms && !methods.wechat) Text(stringResource(R.string.account_disabled))
+                    if (prompt == null && (methods.wechat || !methods.sms)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (methods.wechat) TextButton(start, action, enabled = !busy) {
+                                Text(stringResource(R.string.account_wechat))
                             }
-                        } else {
-                            OutlinedTextField(phone, { raw ->
-                                val next = raw.filterNot(Char::isWhitespace)
-                                if (next.length <= 11 && next.all { it in '0'..'9' }) phone = next
-                            }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true, shape = ControlShape,
-                                colors = workspaceFieldColors(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                                label = { Text(stringResource(R.string.account_phone)) })
-                            PhoneButton({ focus.clearFocus(); sendSms(phone) }, enabled = !busy && phone.matches(phonePattern),
-                                fullWidth = true) { Text(stringResource(R.string.account_send_sms)) }
+                            if (!methods.sms) TextButton(discover, action, enabled = !busy) {
+                                Text(stringResource(R.string.account_refresh))
+                            }
                         }
                     }
-                    if (methods.wechat && !smsSent) TextButton(start, action, enabled = !busy) {
-                        Text(stringResource(R.string.account_wechat))
-                    }
-                    if (!methods.sms && !methods.wechat) Text(stringResource(R.string.account_disabled))
-                    if (!smsSent) TextButton(discover, action, enabled = !busy) { Text(stringResource(R.string.account_refresh)) }
                 }
             }
             if (signedOut) TextButton(selfHosted, action, enabled = !busy) {

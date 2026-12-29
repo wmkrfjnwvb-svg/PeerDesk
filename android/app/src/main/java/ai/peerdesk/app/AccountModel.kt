@@ -65,7 +65,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         private set
     var pending by mutableStateOf<Approval?>(null)
         private set
-    var sms by mutableStateOf<SmsChallenge?>(null)
+    var sms by mutableStateOf<SmsPrompt?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
@@ -138,15 +138,18 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         issue = R.string.account_expired
     }
 
-    fun sendSms(phone: String) {
-        if (owner != null || methods?.sms != true || !phone.matches(phonePattern)) return
-        runRequest(R.string.account_sms_failed) {
-            sms = withContext(Dispatchers.IO) { client.sendSms(phone) }
+    fun sendSms(request: SmsRequest) {
+        if (owner != null || methods?.sms != true || pending != null) return
+        val current = sms
+        if (current != null && request.phone != current.phone) return
+        if (current is SmsChallenge && current.remaining(SystemClock.elapsedRealtime()) > 0) return
+        runRequest(if (request.refreshOnly) R.string.account_captcha_load_failed else R.string.account_sms_failed) {
+            sms = withContext(Dispatchers.IO) { client.sendSms(request) }
         }
     }
 
     fun verifySms(code: String) {
-        val current = sms ?: return
+        val current = sms as? SmsChallenge ?: return
         runRequest(R.string.account_sms_denied) {
             owner = withContext(Dispatchers.IO) { client.loginSms(current, code) }
             methods = null
@@ -164,6 +167,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
                 action()
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: TooManyRequests) {
+                issue = R.string.account_rate_limited
             } catch (_: SecureConnectionFailed) {
                 issue = if (error == R.string.account_logout_error) error else R.string.account_secure_failed
             } catch (_: Exception) {
@@ -175,7 +180,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun discover() {
-        if (owner != null || pending != null || busy) return
+        if (owner != null || pending != null || busy || sms != null) return
         methods = null
         runRequest(R.string.account_unavailable) {
             methods = withContext(Dispatchers.IO) { client.methods() }

@@ -43,19 +43,66 @@ class ProductStatesUiTest {
 
     @Test fun smsSignInRequiresPhoneAndSixDigits() {
         val submissions = mutableListOf<String>()
-        var sent by mutableStateOf(false)
+        var prompt by mutableStateOf<SmsPrompt?>(null)
         render {
             AccountPanel(null, null, Methods(true, false), false, null,
                 discover = {}, start = {}, cancel = {}, login = {}, logout = {},
-                smsSent = sent, sendSms = { sent = it == "13800138000" }, verifySms = { submissions += it })
+                prompt = prompt, sendSms = {
+                    assertEquals("13800138000", it.phone)
+                    prompt = SmsChallenge(it.phone, "test", android.os.SystemClock.elapsedRealtime() + 60000)
+                }, verifySms = { submissions += it })
         }
         text(R.string.account_phone).performTextInput("13800138000")
         text(R.string.account_send_sms).performClick()
+        text(R.string.account_resend).assertDoesNotExist()
+        app.saveUiShot("account-sms")
         text(R.string.account_sms_code).performTextInput("12345")
         text(R.string.account_login).assertIsNotEnabled()
         text(R.string.account_sms_code).performTextInput("6")
         text(R.string.account_login).performClick()
         app.runOnIdle { assertEquals(listOf("123456"), submissions) }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w568dp-h280dp-land-xhdpi")
+    fun imageChallengeCanRefreshContinueAndChangeNumberInLandscape() {
+        val phone = "13800138000"
+        val picture = android.graphics.Bitmap.createBitmap(190, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(picture).apply {
+            drawColor(android.graphics.Color.WHITE)
+            drawText("a B 1 2 4", 18f, 46f, android.graphics.Paint().apply {
+                textSize = 38f
+                color = android.graphics.Color.rgb(23, 67, 146)
+            })
+        }
+        val png = java.io.ByteArrayOutputStream().apply {
+            picture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, this)
+        }.toByteArray()
+        fun image(bad: Boolean) = ImageChallenge(phone, "example", png, bad, android.os.SystemClock.elapsedRealtime() + 120000)
+        var prompt by mutableStateOf<SmsPrompt?>(image(false))
+        render(dark = true) {
+            AccountPanel(null, null, Methods(true, true), false, null, discover = {}, start = {},
+                cancel = { prompt = null }, login = {}, logout = {}, prompt = prompt, sendSms = {
+                    if (it.body().optBoolean("captcha_refresh")) prompt = image(false)
+                    else {
+                        assertEquals("aB124", it.body().getString("captcha_answer"))
+                        prompt = image(true)
+                    }
+                })
+        }
+        text(R.string.account_sms_code).assertDoesNotExist()
+        text(R.string.account_captcha_submit).assertIsNotEnabled()
+        text(R.string.account_captcha_code).performScrollTo().performTextInput("aB124")
+        text(R.string.account_captcha_submit).assertIsDisplayed()
+        app.saveUiShot("account-captcha-landscape")
+        text(R.string.account_captcha_submit).performScrollTo().performClick()
+        text(R.string.account_captcha_invalid).performScrollTo().assertIsDisplayed()
+        text(R.string.account_captcha_refresh).performScrollTo().performClick()
+        text(R.string.account_captcha_invalid).assertDoesNotExist()
+        text(R.string.account_captcha_submit).assertIsNotEnabled()
+        text(R.string.account_change_number).performScrollTo().performClick()
+        text(R.string.account_phone).performScrollTo().assertIsDisplayed()
+        text(R.string.account_send_sms).assertIsNotEnabled()
+        text(R.string.account_captcha_code).assertDoesNotExist()
     }
 
     @Test fun approvalCanBeCancelledAndNeverSubmitsAPartialCode() {

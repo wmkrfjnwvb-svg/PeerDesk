@@ -92,6 +92,7 @@ internal fun interface AccountApi {
 }
 
 internal class SecureConnectionFailed : IOException()
+internal class TooManyRequests : IOException()
 
 // Exactly one transport attempt. Only AccountClient can retry a rejected
 // authenticated operation, and it must rotate the access token first.
@@ -117,6 +118,7 @@ internal class AccountTransport(
         when (status) {
             401 -> throw Unauthorized()
             404 -> throw MissingPassword()
+            429 -> throw TooManyRequests()
             !in 200..299 -> throw IOException()
         }
         return JSONObject(String(bytes, 2, bytes.size - 2, Charsets.UTF_8))
@@ -177,7 +179,6 @@ internal class SelfHosted(private val server: String, private val token: String,
 
 internal val phonePattern = Regex("1[3-9][0-9]{9}")
 internal class AccountPeer(val name: String, val platform: String, val code: String, val lastSeen: Long)
-internal class SmsChallenge(val challenge: String)
 internal class Membership(json: JSONObject) {
     val vip = json.get("vip") as Boolean
     val unlimited = json.get("unlimited") as Boolean
@@ -211,13 +212,10 @@ internal class AccountClient(
 
     fun methods() = Methods.parse(api.call("GET", "/auth/methods", null, null))
 
-    @Synchronized fun sendSms(phone: String): SmsChallenge {
+    @Synchronized fun sendSms(request: SmsRequest): SmsPrompt {
         check(profile == null)
-        require(phone.matches(phonePattern))
-        val result = api.call("POST", "/auth/sms/send", JSONObject().put("phone", phone), null)
-        val challenge = result.get("challenge") as String
-        require(challenge.isNotBlank())
-        return SmsChallenge(challenge)
+        val response = api.call("POST", "/auth/sms/send", request.body(), null)
+        return request.decode(response, now())
     }
 
     @Synchronized fun loginSms(sms: SmsChallenge, code: String): Profile {
