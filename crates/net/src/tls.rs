@@ -262,3 +262,6 @@ mod measure;
 
 #[cfg(test)]
 mod negotiation;
+
+#[cfg(test)]
+mod office;

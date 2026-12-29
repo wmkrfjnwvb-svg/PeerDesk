@@ -12,13 +12,20 @@ struct Samples {
     stream: Vec<u128>,
 }
 
-async fn run(identity: &Identity, hybrid: bool, samples: &mut Samples) {
+pub(super) fn benchmark_pair(
+    identity: &Identity,
+    hybrid: bool,
+) -> (quinn::ServerConfig, quinn::ClientConfig) {
     let mut provider = provider_for(&Policy::recommended()).unwrap();
     if !hybrid {
         Arc::make_mut(&mut provider).kx_groups = rustls::crypto::ring::default_provider().kx_groups;
     }
     // Fresh configs and endpoints mean no session tickets or connection reuse.
-    let (sc, cc) = quic_pair(identity, provider).unwrap();
+    quic_pair(identity, provider).unwrap()
+}
+
+async fn run(identity: &Identity, hybrid: bool, samples: &mut Samples) {
+    let (sc, cc) = benchmark_pair(identity, hybrid);
     let bind = "127.0.0.1:0".parse().unwrap();
     let server = Endpoint::server(sc, bind).unwrap();
     let mut client = Endpoint::client(bind).unwrap();
