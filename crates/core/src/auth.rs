@@ -17,6 +17,44 @@ pub const PROOF_LEN: usize = 32;
 /// SPAKE2 消息的最大长度。
 pub const MAX_PAKE_MSG: usize = 64;
 
+/// The two adjacent time slots overlap during rollover. The selector is public,
+/// but the ticket itself is only used as the secret for the existing PAKE.
+pub fn peer_slot(ticket: &str) -> Option<bool> {
+    let (tag, secret) = ticket.split_once('.')?;
+    if secret.len() != 64
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || secret.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    match tag {
+        "p0" => Some(false),
+        "p1" => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PeerTickets([Option<String>; 2]);
+impl PeerTickets {
+    pub(crate) const EMPTY: Self = Self([None, None]);
+    pub fn insert(&mut self, ticket: String) {
+        if let Some(slot) = peer_slot(&ticket) {
+            self.0[usize::from(slot)] = Some(ticket);
+        }
+    }
+    pub(crate) fn select(&self, odd: bool) -> Option<&str> {
+        self.0[usize::from(odd)].as_deref()
+    }
+}
+impl std::fmt::Debug for PeerTickets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerTickets([redacted])")
+    }
+}
+
 /// 本端的授权配置。
 #[derive(Clone, PartialEq, Eq)]
 pub enum Auth {

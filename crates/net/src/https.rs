@@ -53,6 +53,7 @@ fn official(method: &str, url: &str) -> Option<(Method, Url)> {
     let allowed = match (method, path) {
         ("GET", "auth/methods" | "device/me" | "device/book" | "device/peers")
         | ("PUT", "device/peers")
+        | ("POST", "device/peers/access")
         | (
             "POST",
             "auth/sms/send"
@@ -170,6 +171,7 @@ mod tests {
             ("POST", "auth/device/sms"),
             ("POST", "auth/device/refresh"),
             ("PUT", "device/peers"),
+            ("POST", "device/peers/access"),
             ("GET", "device/passwords/012345678"),
             ("DELETE", "device/book/012345678"),
         ] {

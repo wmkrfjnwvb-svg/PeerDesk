@@ -356,6 +356,9 @@ impl Caps {
     /// 其他分支上 27 是音画同步、28 是模式、29 是挪过位置的 `PROBE_TRAIN`、30 是剪贴板按需取。
     pub const PROBE_ID: Caps = Caps(1 << 31);
 
+    /// Hello only. Select an account ticket rather than a password. Never part of ALL.
+    pub const ACCOUNT_TICKET: Caps = Caps(1 << 27);
+
     /// 桌面低延迟对照。使用预留给模式的第 28 位，只由接入开关的两端显式声明。
     /// 不放进 ALL，工具、旧版和未接入的实现都不自动请求或确认。
     pub const LATENCY_TRIAL: Caps = Caps(1 << 28);

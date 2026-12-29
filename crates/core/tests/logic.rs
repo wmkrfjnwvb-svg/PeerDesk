@@ -713,3 +713,30 @@ fn one_password_hosts_ignore_the_selector_in_both_directions() {
         assert!(h.suite().is_some() && c.suite().is_some());
     }
 }
+
+#[test]
+fn peer_proof_is_scoped_and_does_not_replace_manual_access() {
+    let (even, odd, other) = (
+        format!("p0.{}", "a".repeat(64)),
+        format!("p1.{}", "b".repeat(64)),
+        format!("p0.{}", "c".repeat(64)),
+    );
+    let mut tickets = peerdesk_core::auth::PeerTickets::default();
+    tickets.insert(even.clone());
+    tickets.insert(odd.clone());
+    for (secret, valid) in [
+        (even.as_str(), true),
+        (odd.as_str(), true),
+        (&other, false),
+        ("manual", true),
+    ] {
+        let (mut c, mut h, mut t) = auth_pair(pw(secret), pw("manual"));
+        h.set_peer_tickets(tickets.clone());
+        drive(&mut c, &mut h, &mut t);
+        assert_eq!(h.suite().is_some(), valid);
+        assert_eq!(c.suite().is_some(), valid);
+    }
+    let (mut c, mut h, mut t) = auth_pair(pw(&even), pw("manual"));
+    drive(&mut c, &mut h, &mut t);
+    assert!(c.suite().is_none() && h.suite().is_none());
+}

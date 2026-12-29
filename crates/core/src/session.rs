@@ -111,6 +111,7 @@ pub struct Session {
     auth_start: Option<Vec<u8>>,
     /// 控制端是否已经核对过被控端的确认码。
     host_verified: bool,
+    peer_tickets: crate::auth::PeerTickets,
     /// 本机电脑名：被控端放在 Accept 里发给控制端。
     name: String,
     /// 对方的电脑名（控制端从 Accept 里读到；老版本对方为空）。
@@ -133,6 +134,7 @@ impl Session {
             pending: None,
             auth_start: None,
             host_verified: false,
+            peer_tickets: crate::auth::PeerTickets::EMPTY,
             name: String::new(),
             peer_name: String::new(),
             purpose: Purpose::PICTURE,
@@ -150,6 +152,17 @@ impl Session {
     #[must_use]
     pub const fn peer_purpose(&self) -> Purpose {
         self.peer_purpose
+    }
+
+    pub fn set_peer_tickets(&mut self, tickets: crate::auth::PeerTickets) {
+        self.peer_tickets = tickets;
+    }
+    fn account_slot(&self) -> Option<bool> {
+        if let Auth::Password(s) = &self.cfg.auth {
+            crate::auth::peer_slot(s)
+        } else {
+            None
+        }
     }
 
     /// 设置本机电脑名（被控端在 Accept 里发给控制端）。
@@ -222,8 +235,14 @@ impl Session {
                 self.state = State::HelloSent;
                 tracer.record(now, self.trace, Stage::HelloSent, 0);
                 // 单密码被控端总是用原密码。双密码被控端按提示选择一个，不做第二次猜测。
-                let mut caps = Caps(self.cfg.caps.0 & !Caps::SECURITY_PASSWORD.0);
-                if matches!(&self.cfg.auth, Auth::Password(p) if p.len() > crate::auth::TEMPORARY_LEN)
+                let mut caps =
+                    Caps(self.cfg.caps.0 & !(Caps::SECURITY_PASSWORD.0 | Caps::ACCOUNT_TICKET.0));
+                if let Some(odd) = self.account_slot() {
+                    caps = caps.with(Caps::ACCOUNT_TICKET);
+                    if odd {
+                        caps = caps.with(Caps::SECURITY_PASSWORD);
+                    }
+                } else if matches!(&self.cfg.auth, Auth::Password(p) if p.len() > crate::auth::TEMPORARY_LEN)
                 {
                     caps = caps.with(Caps::SECURITY_PASSWORD);
                 }
@@ -403,8 +422,12 @@ impl Session {
             purpose,
         };
         self.peer_purpose = purpose;
-        let password = match &self.cfg.auth {
+        let password: &str = match &self.cfg.auth {
             Auth::Open => return Ok(vec![self.establish(now, pending, tracer)]),
+            _ if caps.has(Caps::ACCOUNT_TICKET) => self
+                .peer_tickets
+                .select(caps.has(Caps::SECURITY_PASSWORD))
+                .unwrap_or_default(),
             Auth::Password(password) => password,
             Auth::Either {
                 temporary,
@@ -550,7 +573,7 @@ impl Session {
             (Role::Controller, State::HelloSent | State::AwaitAuth) => {
                 // 做过密码交换的话，必须先核对过被控端的确认码才接受 Accept。
                 let in_auth = matches!(self.state, State::AwaitAuth);
-                if in_auth && !self.host_verified {
+                if (in_auth || self.account_slot().is_some()) && !self.host_verified {
                     tracer.record(now, self.trace, Stage::AuthFailed, 0);
                     self.reject(now, RejectReason::Unauthorized, tracer);
                     return Err(self.unexpected(msg));

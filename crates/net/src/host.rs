@@ -280,9 +280,13 @@ impl std::fmt::Debug for PictureHook {
     }
 }
 
+mod lease;
+pub use lease::PeerLease;
+
 /// 被控端会话的参数。
 #[derive(Debug, Clone)]
 pub struct HostOptions {
+    pub peer_lease: Option<PeerLease>,
     /// 本机强制仅观看。优先于所有分项授权，普通控制端也只能接收画面。
     pub view_only: bool,
     /// 握手配置。其中的 `auth` 是要求的密码；`binding` 会被替换成这条连接的通道绑定。
@@ -327,6 +331,7 @@ impl HostOptions {
         Self {
             view_only: false,
             session,
+            peer_lease: None,
             trusted: Vec::new(),
             permissions: Permissions::default(),
             limiter: Arc::new(Mutex::new(Limiter::default())),
@@ -804,6 +809,9 @@ where
     }
     let mut session = Session::host(config, trace);
     session.set_name(&opts.name);
+    if let Some(lease) = &opts.peer_lease {
+        session.set_peer_tickets(lease.live());
+    }
 
     // 应用层握手：对端先打开控制流并发 Hello。
     let (mut ctrl_send, mut ctrl_recv) = tokio::time::timeout(HELLO_TIMEOUT, link.accept_stream())
