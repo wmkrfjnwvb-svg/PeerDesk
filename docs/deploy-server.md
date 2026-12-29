@@ -205,9 +205,20 @@ Linux 安装程序首次创建随机 admin_token，写到 /etc/peerdesk/server.t
 
 ### 客户端和 HTTPS
 
+**升级时请将信令、控制端和被控端一起更新**。它们只接受 TLS 1.3 的 X25519MLKEM768 混合密钥交换。任一端仍在使用旧版时，直连和中继均会握手失败。自建账号的 HTTPS 入口也必须支持该组和 WebPKI 公共根信任的域名证书。Android、iOS 和桌面客户端不读取设备私装的根证书。当前的身份验证方式和运维要求见[传输说明](post-quantum.md)。
+
 账号服务与信令可以是同一台机器。使用自己的 HTTPS 域名反代自建服务器，公网只放行以下客户端接口。管理页面和其他 /api/ 路由仅允许通过可信内网或 SSH 访问。示例放在配置了证书的独立 Nginx server 块。
 
+带 OpenSSL 3.5+ 的 Nginx 可使用下列设置。还要在同一监听地址的默认站点使用相同 TLS 策略，如有冲突需为该域名单独分配监听地址。替换现有同名指令，保留证书路径和 HTTPS 监听。先检查 nginx -t，再重载。手工验证时用 openssl s_client 分别带 -tls1_3 -groups X25519MLKEM768 和 -tls1_3 -groups X25519，前者应成功并通过证书、主机名验证，后者应收到 TLS 拒绝。
+
 ~~~nginx
+ssl_protocols TLSv1.3;
+ssl_ecdh_curve X25519MLKEM768;
+ssl_session_cache off;
+ssl_session_tickets off;
+ssl_conf_command NumTickets 0;
+ssl_early_data off;
+
 location ~ "^/api/(login|passwords/[0-9]{9})$" {
     access_log off;
     proxy_pass http://127.0.0.1:8080;
