@@ -5,6 +5,7 @@ struct AccountScreen: View {
     @AppStorage(PrivacyChoice.key) private var consent = ""
     @EnvironmentObject private var account: Account
     @EnvironmentObject private var session: Session
+    @State private var endpoint = ""
     @State private var address = ""
     @State private var username = ""
     @State private var password = ""
@@ -26,7 +27,7 @@ struct AccountScreen: View {
             VStack(alignment: .leading, spacing: 20) {
                 if let user = account.profile {
                     profile(user)
-                } else if !officialServer(session.form.endpoint) {
+                } else if account.destination != .official {
                     serverSignIn
                 } else if let request {
                     approval(request)
@@ -38,13 +39,22 @@ struct AccountScreen: View {
                     Label(message, systemImage: "info.circle")
                         .font(.callout).foregroundStyle(Color.peerMuted)
                 }
-                NavigationLink {
-                    if atLaunch { StartSelfHosted() }
-                    else { SettingsScreen(session: session, network: true) }
-                } label: {
-                    Label("Use a self-hosted server", systemImage: "server.rack").frame(minHeight: 44)
+                if atLaunch {
+                    if account.destination == .official {
+                        Button {
+                            cancel()
+                            session.chooseLogin(.selfHosted(""))
+                        } label: {
+                            Label("Use a self-hosted server", systemImage: "server.rack").frame(minHeight: 44)
+                        }
+                        .accessibilityIdentifier("account.selfHosted")
+                    }
+                } else {
+                    NavigationLink { SettingsScreen(session: session, network: true) } label: {
+                        Label("Use a self-hosted server", systemImage: "server.rack").frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("account.selfHosted")
                 }
-                .accessibilityIdentifier("account.selfHosted")
                 if atLaunch {
                     NavigationLink {
                         PrivacyDetails(withdraw: { consent = PrivacyChoice.declined.rawValue },
@@ -74,7 +84,10 @@ struct AccountScreen: View {
             }
         }
         .task(id: account.profile?.session) {
-            guard officialServer(session.form.endpoint) else { return }
+            guard account.destination == .official else {
+                endpoint = account.destination.address
+                return
+            }
             if account.profile != nil {
                 cancel()
                 methods = nil
@@ -98,19 +111,29 @@ struct AccountScreen: View {
     private var serverSignIn: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Sign in to your server").font(.title2.bold())
-            Text(verbatim: session.form.endpoint).foregroundStyle(Color.peerMuted)
+            TextField("Server address", text: $endpoint)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .fieldStyle(false).accessibilityIdentifier("network.server")
+            if !endpoint.isEmpty && invalidCustomAddress(endpoint) {
+                Text("Enter the hostname or IP address of your own server.")
+                    .font(.footnote).foregroundStyle(Color.peerWarning)
+            } else {
+                Text(verbatim: "server.example.com:4433").font(.footnote).foregroundStyle(Color.peerMuted)
+            }
             TextField("HTTPS account URL", text: $address).keyboardType(.URL)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle(false)
             TextField("Username", text: $username).textInputAutocapitalization(.never).accessibilityIdentifier("custom.username")
                 .autocorrectionDisabled().fieldStyle(false)
             SecureField("Password", text: $password).privacySensitive().fieldStyle(false)
             Button("Sign in") {
-                guard !AppRuntime.offline else { return }
+                let server = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !AppRuntime.offline, !invalidCustomAddress(server),
+                      session.chooseLogin(.selfHosted(server)) else { return }
                 account.loginCustom(address: address, username: username, password: password)
                 password = ""
             }.buttonStyle(PeerActionStyle())
-                .disabled(account.busy || username.isEmpty || password.isEmpty || address.isEmpty)
-            Button("Use default") { session.saveServer("") }.frame(minHeight: 44).accessibilityIdentifier("custom.official")
+                .disabled(account.busy || invalidCustomAddress(endpoint) || username.isEmpty || password.isEmpty || address.isEmpty)
+            Button("Use the PeerDesk server") { password = ""; session.chooseLogin(.official) }.frame(minHeight: 44).accessibilityIdentifier("custom.official")
         }
     }
 
@@ -244,7 +267,7 @@ struct AccountScreen: View {
     }
 
     private func load() async {
-        guard !loading else { return }
+        guard account.destination == .official, !Task.isCancelled, !loading else { return }
         loading = true
         defer { loading = false; loaded = true }
         failed = false
@@ -257,14 +280,18 @@ struct AccountScreen: View {
         guard !AppRuntime.offline else { return }
         methods = nil
         signInError = nil
-        do { methods = try await AccountAPI.send("auth/methods") }
+        do {
+            let reply: LoginMethods = try await AccountAPI.send("auth/methods")
+            guard account.destination == .official, !Task.isCancelled else { return }
+            methods = reply
+        }
         catch AccountError.secureConnection { signInError = AccountError.secureConnectionMessage }
         catch { signInError = String(localized: "Sign-in unavailable.") }
     }
 
     private func start() {
         failed = false
-        guard !AppRuntime.offline, let new = try? LoginRequest.make() else { failed = true; return }
+        guard account.destination == .official, !AppRuntime.offline, let new = try? LoginRequest.make() else { failed = true; return }
         request = new
         openURL(new.url) { opened in
             if !opened, request?.url == new.url {
@@ -280,36 +307,5 @@ struct AccountScreen: View {
         request = nil
         verifying = false
         signInError = nil
-    }
-}
-
-private struct StartSelfHosted: View {
-    @EnvironmentObject private var session: Session
-    @State private var address = ""
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                TextField("Server address", text: $address)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    .focused($focused).fieldStyle(focused).accessibilityIdentifier("network.server")
-                if !address.isEmpty && invalidCustomAddress(address) {
-                    Text("Enter the hostname or IP address of your own server.")
-                        .font(.footnote).foregroundStyle(Color.peerWarning)
-                } else {
-                    Text(verbatim: "server.example.com:4433").font(.footnote).foregroundStyle(Color.peerMuted)
-                }
-                Text("Next, enter the HTTPS account URL and sign in with the account created during installation.")
-                    .font(.callout).foregroundStyle(Color.peerMuted)
-                Button { session.saveServer(address) } label: { Label("Save", systemImage: "checkmark") }
-                    .buttonStyle(PeerActionStyle()).accessibilityIdentifier("network.save")
-                    .disabled(invalidCustomAddress(address))
-            }
-            .frame(maxWidth: 480, alignment: .leading).padding(20).frame(maxWidth: .infinity)
-        }
-        .background(Color.peerBackground)
-        .navigationTitle("Use a self-hosted server")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -81,7 +81,7 @@ struct SelfHosted {
     }
 
     init(server: String, token: String, expires: TimeInterval, origin: URL? = nil) throws {
-        guard !officialServer(server), Self.validToken(token) else {
+        guard !invalidCustomAddress(server), Self.validToken(token) else {
             throw AccountError.invalid
         }
         self.server = server
@@ -258,7 +258,7 @@ enum AccountAPI {
 
     static func loginCustom(server: String, address: String, username: String, password: String) async throws -> SelfHosted {
         struct Reply: Decodable { let token: String; let expires_in: Int }
-        guard !officialServer(server), !username.isEmpty, !password.isEmpty else { throw AccountError.invalid }
+        guard !invalidCustomAddress(server), !username.isEmpty, !password.isEmpty else { throw AccountError.invalid }
         let reply: Reply = try await AccountTransport.native.sendCustom(SelfHosted.endpoint(address), "POST", bearer: nil,
             body: ["username": username, "password": password])
         guard (1...86400).contains(reply.expires_in) else { throw AccountError.invalid }

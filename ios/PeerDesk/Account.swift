@@ -19,7 +19,8 @@ final class Account: ObservableObject {
     @Published private(set) var message: String?
     @Published private(set) var loaded = false
     private(set) var custom: SelfHosted?
-    private var server = ""
+    @Published private(set) var destination = LoginDestination.official
+    private var server: String { destination.address }
     private var bookVersion: String?
     private var directoryPath: String {
         "device/peers" + (bookVersion.map { "?book_version=\($0)" } ?? "")
@@ -73,11 +74,10 @@ final class Account: ObservableObject {
         deadline = .distantPast
     }
 
-    func restore(server: String = "") {
-        self.server = server
-        if !officialServer(server) {
+    func restore(_ selected: LoginDestination) {
+        destination = selected
+        guard selected == .official else {
             restoring = false
-            try? RefreshKey.clear()
             return
         }
         guard profile == nil else { restoring = false; return }
@@ -88,18 +88,18 @@ final class Account: ObservableObject {
         }
     }
 
-    func selectServer(_ next: String) -> Bool {
+    func selectServer(_ next: LoginDestination) -> Bool {
         guard !busy else { return false }
-        if next != server {
+        if next != destination {
             if profile != nil { logout() }
-            server = next
+            destination = next
             message = nil
         }
         return true
     }
 
     func loginCustom(address: String, username: String, password: String) {
-        guard !officialServer(server), profile == nil else { return }
+        guard !invalidCustomAddress(server), profile == nil else { return }
         let endpoint = server
         perform {
             do {
@@ -118,7 +118,7 @@ final class Account: ObservableObject {
     }
 
     func login(_ request: LoginRequest, code: String) {
-        guard officialServer(server), profile == nil, LoginRequest.valid(code) else { return }
+        guard destination == .official, profile == nil, LoginRequest.valid(code) else { return }
         perform {
             let tokens: Credentials = try await AccountAPI.send("auth/device/exchange", "POST",
                 body: ["verifier": request.verifier, "code": code])
@@ -127,7 +127,7 @@ final class Account: ObservableObject {
     }
 
     func login(_ sms: SMSChallenge, code: String) {
-        guard officialServer(server), profile == nil, SMSChallenge.validCode(code), !sms.challenge.isEmpty else { return }
+        guard destination == .official, profile == nil, SMSChallenge.validCode(code), !sms.challenge.isEmpty else { return }
         perform {
             do {
                 let tokens: Credentials = try await AccountAPI.send("auth/device/sms", "POST",
@@ -177,7 +177,7 @@ final class Account: ObservableObject {
             guard !custom.credential(for: server).isEmpty else { throw AccountError.unauthorized }
             return
         }
-        guard officialServer(server) else { throw AccountError.unauthorized }
+        guard destination == .official else { throw AccountError.unauthorized }
         if !force && deadline > Date() { return }
         guard let refresh = try RefreshKey.read(), let profile,
               refresh.hasPrefix(profile.session + ".") else { throw AccountError.unauthorized }

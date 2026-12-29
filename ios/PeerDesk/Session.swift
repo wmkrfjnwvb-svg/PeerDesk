@@ -119,7 +119,7 @@ final class Session: ObservableObject {
         }
         #endif
         history = DeviceHistory(data: defaults.data(forKey: scoped("recent")))
-        form.server = defaults.string(forKey: "server") ?? ""
+        form.server = LoginDestination(defaults).address
         form.code = defaults.string(forKey: scoped("code")) ?? ""
         restorePassword()
     }
@@ -156,12 +156,20 @@ final class Session: ObservableObject {
         }
     }
 
+    var loginDestination: LoginDestination { LoginDestination(defaults) }
+
+    @discardableResult
+    func chooseLogin(_ next: LoginDestination) -> Bool {
+        guard idle, account?.selectServer(next) != false else { return false }
+        edit(server: next.address)
+        next.save(to: defaults)
+        return true
+    }
+
     func saveServer(_ server: String) {
-        guard idle else { return }
         let next = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard account?.selectServer(next) != false else { return }
-        edit(server: next)
-        defaults.set(form.endpoint, forKey: "server")
+        if officialServer(next) { chooseLogin(.official) }
+        else if !invalidCustomAddress(next) { chooseLogin(.selfHosted(next)) }
     }
 
     func select(_ device: RecentDevice) {
@@ -329,7 +337,7 @@ final class Session: ObservableObject {
         history.remove(device)
         defaults.set(history.data, forKey: scoped("recent"))
         if form.code == device.code && form.endpoint == device.server { edit(code: "") }
-        let savedServer = (defaults.string(forKey: "server") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedServer = loginDestination.address
         if defaults.string(forKey: scoped("code")) == device.code && savedServer == device.server {
             defaults.removeObject(forKey: scoped("code"))
         }
@@ -344,7 +352,6 @@ final class Session: ObservableObject {
         name = target.name.isEmpty ? target.formattedCode : target.name
         history.record(target)
         defaults.set(history.data, forKey: scoped("recent"))
-        defaults.set(target.server, forKey: "server")
         defaults.set(target.code, forKey: scoped("code"))
     }
 

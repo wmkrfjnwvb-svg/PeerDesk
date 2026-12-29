@@ -83,7 +83,7 @@ final class MobileToolsTests: XCTestCase {
         XCTAssertTrue(session.form.password.isEmpty)
         session.foreground()
         XCTAssertTrue(session.form.password.isEmpty)
-        defaults.set("office", forKey: "server")
+        defaults.set("office", forKey: "login-server")
         defaults.set("987654321", forKey: "code")
         let reopened = Session(defaults: defaults, passwords: passwords)
         XCTAssertTrue(reopened.form.password.isEmpty)
@@ -179,7 +179,7 @@ final class MobileToolsTests: XCTestCase {
                 let device = RecentDevice(form: form, name: "Studio", os: "Mac")
                 var history = DeviceHistory()
                 history.record(device)
-                if let stored { defaults.set(stored, forKey: "server") }
+                if let stored { defaults.set(stored, forKey: "login-server") }
                 for owner in ["one", "two"] {
                     defaults.set(history.data, forKey: "recent." + owner)
                     defaults.set(form.code, forKey: "code." + owner)

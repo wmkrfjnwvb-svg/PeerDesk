@@ -48,7 +48,7 @@ private struct PeerDeskWorkspace: View {
             } else if !AppRuntime.offline && account.restoring {
                 ProgressView()
             } else if !AppRuntime.previewHome && account.profile == nil {
-                NavigationStack { AccountScreen(atLaunch: true) }.id(session.form.endpoint)
+                NavigationStack { AccountScreen(atLaunch: true) }.id(account.destination == .official)
             } else {
                 Home(session: session)
             }
@@ -64,7 +64,7 @@ private struct PeerDeskWorkspace: View {
         .environmentObject(session)
         .task {
             session.account = account
-            if !AppRuntime.offline { account.restore(server: session.form.endpoint) }
+            if !AppRuntime.offline { account.restore(session.loginDestination) }
         }
         .task(id: Maintenance(session: account.profile?.session, server: session.form.endpoint, active: scene == .active)) {
             guard !AppRuntime.offline, scene == .active else { return }

@@ -464,7 +464,7 @@ final class PeerDeskUITests: XCTestCase {
         tap(server)
         server.typeText("studio.invalid")
         XCTAssertFalse(app.textFields["home.code"].exists)
-        tap(app.buttons["network.save"])
+        XCTAssertFalse(app.buttons["network.save"].exists)
         XCTAssertTrue(app.textFields["custom.username"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.textFields["home.code"].exists)
         XCTAssertFalse(app.textFields["account.phone"].exists)

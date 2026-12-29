@@ -1,6 +1,6 @@
 import Foundation
 
-// Match pasted address separators and the two official aliases accepted by the core.
+// Normalize pasted separators before validating the signal endpoint.
 private func normalizedServer(_ input: String) -> String {
     let cleaned = input.filter { !"\u{200b}\u{200e}\u{200f}\u{2060}\u{feff}".contains($0) }
     return cleaned.folding(options: .widthInsensitive, locale: nil)
@@ -16,8 +16,7 @@ func officialServer(_ server: String) -> Bool {
     var host = parts[0].trimmingCharacters(in: .whitespaces)
     if host.hasSuffix(".") { host.removeLast() }
     let port = parts.count == 2 ? Int(parts[1].trimmingCharacters(in: .whitespaces)) : nil
-    return (host == "signal.peerdesk.cn" && (parts.count == 1 || port == 443))
-        || (host == "api.peerdesk.cn" && (parts.count == 1 || port == 4433))
+    return host == "signal.peerdesk.cn" && (parts.count == 1 || port == 443)
 }
 
 func invalidCustomAddress(_ server: String) -> Bool {
@@ -28,6 +27,7 @@ func invalidCustomAddress(_ server: String) -> Bool {
     let authority = bareV6 ? "[\(raw)]" : raw
     guard !authority.hasSuffix(":"), let url = URLComponents(string: "tcp://\(authority)"),
           let host = url.host, !host.isEmpty, (1...65535).contains(url.port ?? 4433) else { return true }
+    if host == "peerdesk.cn" || host.hasSuffix(".peerdesk.cn") { return true }
     if host.contains(":") {
         var address = in6_addr()
         return inet_pton(AF_INET6, host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), &address) != 1
@@ -39,6 +39,27 @@ func invalidCustomAddress(_ server: String) -> Bool {
     return host.split(separator: ".", omittingEmptySubsequences: false).contains { label in
         label.isEmpty || label.first == "-" || label.last == "-" ||
             !label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+    }
+}
+
+// A missing choice means official. An empty custom endpoint is a saved choice
+// of the password form, never permission to use phone sign-in.
+enum LoginDestination: Equatable {
+    case official
+    case selfHosted(String)
+
+    var address: String {
+        if case .selfHosted(let endpoint) = self { return endpoint }
+        return ""
+    }
+    init(_ defaults: UserDefaults) {
+        self = defaults.string(forKey: "login-server").map(Self.selfHosted) ?? .official
+    }
+    func save(to defaults: UserDefaults) {
+        switch self {
+        case .official: defaults.removeObject(forKey: "login-server")
+        case .selfHosted(let endpoint): defaults.set(endpoint, forKey: "login-server")
+        }
     }
 }
 

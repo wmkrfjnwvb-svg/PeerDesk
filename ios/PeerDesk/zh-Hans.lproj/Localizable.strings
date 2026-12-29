@@ -423,3 +423,4 @@
 
 "Signed out locally. The server could not be reached." = "本机已退出，暂时无法连接服务器。";
 "You can save up to 5,000 devices. Remove a device to add another." = "最多可添加 5000 台设备，请先移除一台再添加。";
+"Use the PeerDesk server" = "使用官方服务器";

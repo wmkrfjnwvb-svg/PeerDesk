@@ -2,6 +2,20 @@ import XCTest
 @testable import PeerDesk
 
 final class SignInFlowTests: XCTestCase {
+    func testLoginChoiceSurvivesRelaunchIndependentlyOfRecentConnections() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("old.example", forKey: "server")
+        XCTAssertEqual(LoginDestination(defaults), .official)
+        for mode in [LoginDestination.selfHosted(""), .selfHosted("node.example"), .official] {
+            mode.save(to: defaults)
+            XCTAssertEqual(LoginDestination(defaults), mode)
+        }
+        XCTAssertFalse(officialServer("api.peerdesk.cn:4433"))
+        XCTAssertTrue(invalidCustomAddress("signal.peerdesk.cn:4433"))
+    }
+
     func testCustomAddressValidationDoesNotSelectAuthentication() {
         for endpoint in ["", "signal.peerdesk.cn", "SIGNAL.PEERDESK.CN:443", "api.peerdesk.cn:4433",
                          "signal。peerdesk.cn：４４３", "bad port", "https://example.com", "host:0", "host:65536"] {

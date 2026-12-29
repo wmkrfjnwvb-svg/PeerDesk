@@ -242,7 +242,7 @@ struct SMSSignIn: View {
     }
 
     private func send(_ request: SMSRequest) {
-        guard !waiting, !account.busy else { return }
+        guard account.destination == .official, !waiting, !account.busy else { return }
         waiting = true
         active = true
         error = nil
@@ -250,6 +250,7 @@ struct SMSSignIn: View {
         account.clearSignInMessage()
         Task { @MainActor in
             defer { waiting = false; active = prompt != nil }
+            guard account.destination == .official, !Task.isCancelled else { return }
             do {
                 let reply: SMSReply
                 if AppRuntime.offline {
@@ -261,6 +262,7 @@ struct SMSSignIn: View {
                 } else {
                     reply = try await AccountAPI.send("auth/sms/send", "POST", body: request.body)
                 }
+                guard account.destination == .official, !Task.isCancelled else { return }
                 let now = Date.timeIntervalSinceReferenceDate
                 let next = try request.receive(reply, now: now)
                 code = ""
