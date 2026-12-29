@@ -78,3 +78,11 @@
 "The 6-digit code is valid for 5 minutes." = "The 6-digit code is valid for 5 minutes.";
 "No PeerDesk account required. You can sign in to your server under Settings → Network." = "No PeerDesk account required. You can sign in to your server under Settings → Network.";
 "Enter the hostname or IP address of your own server." = "Enter the hostname or IP address of your own server.";
+
+"Could not read the saved password. Enter the remote password to continue." = "Could not read the saved password. Enter the remote password to continue.";
+
+"Unable to verify this device" = "Unable to verify this device";
+
+"Check that the other device is signed in and sharing its screen." = "Check that the other device is signed in and sharing its screen.";
+"Verifying your device…" = "Verifying your device…";
+"Enter password" = "Enter password";

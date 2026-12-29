@@ -64,6 +64,7 @@ final class Session: ObservableObject {
         didSet {
             guard idle, !officialServer(form.endpoint) else { return }
             form.password = ""
+            endRequest()
             pausedDraft = nil
             restorePassword()
         }
@@ -151,6 +152,7 @@ final class Session: ObservableObject {
         notice = ""
         if previous != target {
             // Changing credentials never changes the operation the user picked.
+            endRequest()
             pausedDraft = nil
             restorePassword()
         }
@@ -171,11 +173,55 @@ final class Session: ObservableObject {
         guard idle else { return }
         edit(code: code, server: server)
         action = mode
-        if form.ready { start() }
+        if form.ready && !sameAccount(form.code) { start() }
     }
 
     private func keychainFailed() {
         passwordNotice = String(localized: "Keychain unavailable. Unlock this device and retry.")
+    }
+
+    @Published private(set) var peerRequest: UUID?
+
+    func requestPeer() -> Bool {
+        guard idle, sameAccount(form.code), account?.profile != nil else { return false }
+        peerRequest = UUID()
+        return true
+    }
+
+    func endRequest() { peerRequest = nil }
+
+    func verifyPeer(_ request: UUID) async throws {
+        guard request == peerRequest else { throw CancellationError() }
+        do {
+            try await connectPeer(code: form.code, action: action)
+            endRequest()
+        } catch {
+            guard peerRequest == request, !Task.isCancelled else { throw CancellationError() }
+            throw error
+        }
+    }
+
+    func sameAccount(_ code: String) -> Bool {
+        officialServer(form.endpoint) && code.count == 9 && account?.peers.contains(where: { $0.code == code }) == true
+    }
+
+    private func connectPeer(code: String, action mode: DeviceAction) async throws {
+        guard idle, sameAccount(code), let account, let session = account.profile?.session else { throw AccountError.invalid }
+        edit(code: code)
+        generation = UUID()
+        let attempt = generation
+        cloud = nil
+        form.password = ""
+        pausedDraft = nil
+        remember = false
+        saving = false
+        passwordNotice = ""
+        let access = try await account.peerAccess(owner: session, code: code)
+        try Task.checkCancellation()
+        guard generation == attempt, peerRequest != nil, form.code == code, action == mode, idle, form.password.isEmpty, sameAccount(code),
+              session == account.profile?.session else { throw CancellationError() }
+        action = mode
+        start(peer: access)
     }
 
     private func restorePassword() {
@@ -184,7 +230,7 @@ final class Session: ObservableObject {
         cloud = nil
         remember = false
         passwordNotice = ""
-        guard let target else { return }
+        guard let target, !sameAccount(target.code) else { return }
         do {
             if let saved = try passwords.read(target) {
                 form.password = saved
@@ -203,7 +249,9 @@ final class Session: ObservableObject {
                 form.password = saved.password
                 remember = true
             } catch {
-                if generation == request { passwordFailure() }
+                if generation == request && idle && form.password.isEmpty {
+                    passwordNotice = String(localized: "Could not read the saved password. Enter the remote password to continue.")
+                }
             }
         }
     }
@@ -324,8 +372,15 @@ final class Session: ObservableObject {
         if form.ready { start() }
     }
 
-    func start() {
-        guard form.ready, idle else { return }
+    func start() { start(peer: nil) }
+
+    private func start(peer: PeerAccess?) {
+        var connection = self.form
+        if let peer {
+            guard peer.valid, officialServer(connection.endpoint) else { return }
+            connection.password = peer.ticket
+        }
+        guard connection.ready, idle else { return }
         #if DEBUG && targetEnvironment(simulator)
         if AppRuntime.offline {
             notice = ""
@@ -350,7 +405,7 @@ final class Session: ObservableObject {
         }
         #endif
         authenticatedPin = ""
-        let pin = cloud?.fingerprint ?? ""
+        let pin = peer?.fingerprint ?? cloud?.fingerprint ?? ""
         let credential: String
         if officialServer(form.endpoint) {
             guard let profile = account?.profile, profile.id == owner else {
@@ -374,7 +429,7 @@ final class Session: ObservableObject {
             return
         }
         if action != .desktop {
-            guard let client = ToolSession(storage: storage, form: form, action: action, relay: credential, pin: pin) else {
+            guard let client = ToolSession(storage: storage, form: connection, action: action, relay: credential, pin: pin) else {
                 notice = String(localized: "Check the device code and password.")
                 return
             }
@@ -391,7 +446,7 @@ final class Session: ObservableObject {
             return
         }
         let output = PDVideo()
-        guard let h = PDConnect(output, storage.path, form.endpoint, form.code, form.password, credential, pin) else {
+        guard let h = PDConnect(output, storage.path, form.endpoint, form.code, connection.password, credential, pin) else {
             notice = String(localized: "Check the device code and password.")
             return
         }

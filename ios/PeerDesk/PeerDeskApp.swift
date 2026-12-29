@@ -136,6 +136,7 @@ private struct Home: View {
     @ObservedObject var session: Session
     @State private var tab = Area.connect
     @State private var passwordSheet = false
+    @State private var peerError = false
     @State private var passwordScreen = false
     @State private var showingAccount = false
 
@@ -172,6 +173,37 @@ private struct Home: View {
                 }
             }
         }
+        .overlay {
+            if session.peerRequest != nil {
+                ZStack {
+                    Color.black.opacity(0.12).ignoresSafeArea()
+                    HStack(spacing: 14) {
+                        ProgressView()
+                        Text("Verifying your device…")
+                        Button("Cancel") { session.endRequest() }
+                    }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+        }
+        .task(id: session.peerRequest) {
+            guard let request = session.peerRequest else { return }
+            do { try await session.verifyPeer(request) }
+            catch is CancellationError { if request == session.peerRequest { session.endRequest() } }
+            catch {
+                guard !Task.isCancelled, session.idle, scene == .active else { return }
+                session.endRequest()
+                peerError = true
+            }
+        }
+        .onChange(of: scene) { _, phase in
+            if phase != .active { session.endRequest() }
+        }
+        .alert("Unable to verify this device", isPresented: $peerError) {
+            Button("Enter password") { askingPassword.wrappedValue = true }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Check that the other device is signed in and sharing its screen.")
+        }
         .onChange(of: session.needsLogin) { _, needed in
             if needed {
                 tab = .connect
@@ -205,7 +237,7 @@ private struct Home: View {
                 showingAccount = false
                 session.choose(action, code: code)
                 tab = .connect
-                if session.idle && session.form.code.count == 9 { askingPassword.wrappedValue = true }
+                if session.idle && session.form.code.count == 9 && !session.requestPeer() { askingPassword.wrappedValue = true }
             }
         case .transfers:
             TransfersScreen(isTab: true, openFiles: {

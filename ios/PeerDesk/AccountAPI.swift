@@ -44,10 +44,23 @@ struct LoginRequest {
 
 enum AccountError: Error { case storage, unauthorized, invalid, missing, secureConnection, tooManyRequests }
 
+struct PeerAccess: Decodable {
+    let ticket, fingerprint: String
+    static func isTicket(_ text: String) -> Bool {
+        (text.hasPrefix("p0.") || text.hasPrefix("p1.")) && text.utf8.count == 67
+            && text.dropFirst(3).allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
+    }
+    var valid: Bool {
+        Self.isTicket(ticket) && ticket.dropFirst(3).contains { $0 != "0" }
+            && fingerprint.utf8.count == 64 && fingerprint.contains { $0 != "0" }
+            && fingerprint.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+}
+
 struct CloudPassword: Decodable {
     let password, fingerprint: String
     var valid: Bool {
-        guard (1...1024).contains(password.utf8.count), !password.utf8.contains(0), fingerprint.utf8.count == 64,
+        guard !PeerAccess.isTicket(password), (1...1024).contains(password.utf8.count), !password.utf8.contains(0), fingerprint.utf8.count == 64,
               fingerprint.contains(where: { $0 != "0" }),
               fingerprint.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return false }
         if password.count == 8 && password.allSatisfy({ "abcdefghjkmnpqrstuvwxyz23456789".contains($0) }) { return false }

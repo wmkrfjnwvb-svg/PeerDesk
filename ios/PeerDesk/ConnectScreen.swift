@@ -109,7 +109,7 @@ struct ConnectScreen: View {
             return
         }
         field = nil
-        askingPassword = true
+        if !session.requestPeer() { askingPassword = true }
     }
 
     private func credentials(_ page: DevicePageLayout) -> some View {
@@ -294,7 +294,7 @@ struct ConnectScreen: View {
                 field = nil
                 serverOpen = false
                 session.choose(.desktop, code: device.code, server: device.server)
-                if session.idle && !session.form.ready { requestPassword() }
+                if session.idle { requestPassword() }
             } label: { deviceLabel(device).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()) }
             .buttonStyle(.plain)
             .accessibilityHint("Remote control")

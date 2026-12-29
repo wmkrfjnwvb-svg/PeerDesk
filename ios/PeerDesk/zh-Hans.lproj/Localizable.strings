@@ -405,3 +405,11 @@
 "The 6-digit code is valid for 5 minutes." = "已发送 6 位短信验证码，5 分钟内有效。";
 "No PeerDesk account required. You can sign in to your server under Settings → Network." = "无需登录官方账号。自建账号可在「设置 → 网络」中登录。";
 "Enter the hostname or IP address of your own server." = "请输入自建服务器的域名或 IP 地址。";
+
+"Could not read the saved password. Enter the remote password to continue." = "未能读取已保存的密码，可手动输入远控密码。";
+
+"Unable to verify this device" = "暂时无法验证这台设备";
+
+"Check that the other device is signed in and sharing its screen." = "请确认对方已登录同一账号，并已开启远控或屏幕共享。";
+"Verifying your device…" = "正在验证同账号设备…";
+"Enter password" = "输入远控密码";

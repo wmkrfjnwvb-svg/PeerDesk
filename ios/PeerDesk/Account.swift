@@ -177,6 +177,18 @@ final class Account: ObservableObject {
     }
 
     // Serialize vault requests with token rotation, including foreground sync.
+    func peerAccess(owner: String, code: String) async throws -> PeerAccess {
+        while busy { try await Task.sleep(for: .milliseconds(100)) }
+        try Task.checkCancellation()
+        guard profile?.session == owner, code.utf8.count == 9, code.allSatisfy({ $0.isASCII && $0.isNumber }),
+              peers.contains(where: { $0.code == code }) else { throw AccountError.invalid }
+        busy = true
+        defer { busy = false }
+        let access: PeerAccess = try await authorized("device/peers/access", "POST", body: ["code": code])
+        guard profile?.session == owner, access.valid else { throw AccountError.invalid }
+        return access
+    }
+
     func password<T: Decodable>(owner: String, code: String, method: String, body: [String: Any]?) async throws -> T {
         while busy { try await Task.sleep(for: .milliseconds(100)) }
         guard profile?.session == owner else { throw AccountError.unauthorized }
