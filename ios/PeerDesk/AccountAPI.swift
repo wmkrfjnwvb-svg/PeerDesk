@@ -25,7 +25,9 @@ struct LoginRequest {
     let verifier: String
     private var challenge: String { Data(SHA256.hash(data: Data(verifier.utf8))).base64URL }
     var prefix: String { String(challenge.prefix(6)) }
-    var url: URL { URL(string: "https://peerdesk.cn/#account/ios/\(challenge)")! }
+    var url: URL {
+        URL(string: "/#account/ios/\(challenge)", relativeTo: AccountEndpoints.website)!.absoluteURL
+    }
 
     static func make() throws -> Self {
         var random = [UInt8](repeating: 0, count: 32)
@@ -98,6 +100,8 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 enum AccountEndpoints {
+    static let website = URL(string: "https://peerdesk.cn")!
+
     static func api(_ path: String) -> URL? {
         URL(string: "https://api.peerdesk.cn/api/v1/" + path)
     }

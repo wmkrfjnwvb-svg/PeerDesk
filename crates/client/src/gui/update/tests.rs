@@ -54,7 +54,11 @@ fn version_caption_has_version_and_commit() {
     let c = version_caption();
     assert!(c.starts_with('v') && c.contains(env!("PEERDESK_COMMIT")));
     assert_eq!(offer_caption(&manifest("abc1234", 5)), "v0.1.0 · abc1234");
-    assert_eq!(WEBSITE, "https://peerdesk.ai");
+}
+
+#[test]
+fn website_opens_the_official_homepage() {
+    assert_eq!(WEBSITE, "https://peerdesk.cn");
 }
 
 #[test]

@@ -232,10 +232,11 @@ class ProductUiTest {
         dismissPassword()
         icon(R.string.tab_settings).performClick()
         text(R.string.mobile_settings_about).performClick()
+        app.onNodeWithText("peerdesk.cn").assertExists()
         text(R.string.mobile_website).performClick()
         val intent = shadowOf(app.activity).nextStartedActivity
         assertEquals(Intent.ACTION_VIEW, intent.action)
-        assertEquals(PRODUCT_SITE, intent.dataString)
+        assertEquals("https://peerdesk.cn", intent.dataString)
         val scenario = app.activityRule.scenario
         scenario.moveToState(Lifecycle.State.CREATED)
         scenario.moveToState(Lifecycle.State.RESUMED)

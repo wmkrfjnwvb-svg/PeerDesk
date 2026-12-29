@@ -9,7 +9,6 @@ import java.security.SecureRandom
 import java.util.Base64
 import javax.net.ssl.HttpsURLConnection
 
-private const val SITE = "https://peerdesk.cn"
 private val base64 = Base64.getUrlEncoder().withoutPadding()
 internal fun challenge(secret: String): String =
     base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(secret.toByteArray(Charsets.US_ASCII)))
@@ -18,7 +17,7 @@ internal class Approval {
     private val verifier = base64.encodeToString(ByteArray(32).also(SecureRandom()::nextBytes))
     private val hash = challenge(verifier)
     val prefix = hash.take(6)
-    val url = "$SITE/#account/android/$hash"
+    val url = "${PeerDeskSite.WEBSITE}/#account/android/$hash"
     fun body(code: String): JSONObject {
         require(code.matches(Regex("[0-9]{8}")))
         return JSONObject().put("verifier", verifier).put("code", code)
@@ -68,6 +67,9 @@ internal fun interface AccountApi {
 }
 
 internal object PeerDeskSite : AccountApi {
+    const val WEBSITE_HOST = "peerdesk.cn"
+    const val WEBSITE = "https://$WEBSITE_HOST"
+
     fun endpoint(path: String) = URL("https://api.peerdesk.cn/api/v1$path")
 
     override fun call(method: String, path: String, body: JSONObject?, bearer: String?): JSONObject {

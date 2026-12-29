@@ -2,6 +2,11 @@ import XCTest
 @testable import PeerDesk
 
 final class AccountTests: XCTestCase {
+    func testWebsiteAndApprovalUseTheSameOrigin() {
+        XCTAssertEqual(AccountEndpoints.website.absoluteString, "https://peerdesk.cn")
+        XCTAssertEqual(LoginRequest(verifier: "test").url.host, AccountEndpoints.website.host)
+    }
+
     func testNativeRequestsUseTheApiDomain() {
         for path in ["auth/methods", "auth/device/exchange", "auth/device/refresh", "auth/device/logout",
                      "device/me", "device/book", "device/book/123456789"] {

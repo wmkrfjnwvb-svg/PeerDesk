@@ -342,16 +342,16 @@ struct SettingsScreen: View {
                         .font(.footnote).foregroundStyle(Color.peerMuted)
                 }
             }
-            if let url = URL(string: "https://peerdesk.ai") {
-                Link(destination: url) {
-                    HStack {
-                        Label("Website", systemImage: "globe")
-                        Spacer()
-                        if !typeSize.isAccessibilitySize { Text(verbatim: "peerdesk.ai").font(.subheadline) }
-                        Image(systemName: "arrow.up.right").accessibilityHidden(true)
-                    }.frame(minHeight: 44)
-                }.accessibilityIdentifier("about.website")
-            }
+            Link(destination: AccountEndpoints.website) {
+                HStack {
+                    Label("Website", systemImage: "globe")
+                    Spacer()
+                    if !typeSize.isAccessibilitySize, let host = AccountEndpoints.website.host {
+                        Text(verbatim: host).font(.subheadline)
+                    }
+                    Image(systemName: "arrow.up.right").accessibilityHidden(true)
+                }.frame(minHeight: 44)
+            }.accessibilityIdentifier("about.website")
         }.settingGroup()
     }
 

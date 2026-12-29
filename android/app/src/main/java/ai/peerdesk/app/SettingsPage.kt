@@ -329,7 +329,9 @@ private fun AboutApp(vm: PeerDeskViewModel) {
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
-            LinkRow(R.drawable.ic_visit, R.string.mobile_website, "peerdesk.ai") { open(PRODUCT_SITE) }
+            LinkRow(R.drawable.ic_visit, R.string.mobile_website, PeerDeskSite.WEBSITE_HOST) {
+                open(PeerDeskSite.WEBSITE)
+            }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
             LinkRow(R.drawable.ic_upgrade, if (checking) R.string.mobile_checking else R.string.mobile_check,
                 enabled = !checking) {

@@ -32,9 +32,8 @@ fn caption(version: &str, commit: &str) -> String {
     format!("v{version} · {commit}")
 }
 
-/// 官网（产品负责人 12-06 定）。侧栏左下角的 logo 和“更多 → 官网”都打开它；地址只放在这一个常量里，
-/// 以后要换（例如由官网下发的配置覆盖）只改这里。
-pub const WEBSITE: &str = "https://peerdesk.ai";
+/// 侧栏、更多菜单和关于页共用的官网入口。
+pub const WEBSITE: &str = "https://peerdesk.cn";
 
 /// 自动检查的间隔。
 pub const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
