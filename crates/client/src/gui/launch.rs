@@ -113,6 +113,8 @@ pub struct Origin {
     pub target: Target,
     /// 密码。
     pub password: String,
+    /// 从云端取回的密码仅限原账户与原设备指纹。
+    pub(super) binding: Option<super::account::Binding>,
 }
 
 impl std::fmt::Debug for Origin {
@@ -346,6 +348,7 @@ mod tests {
                 pin: None,
             },
             password: "secret".into(),
+            binding: None,
         };
         assert!(!format!("{origin:?}").contains("secret"));
     }

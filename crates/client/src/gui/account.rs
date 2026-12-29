@@ -1,0 +1,679 @@
+//! 每个桌面进程只有一个账户线程。验证码、JWT 和轮换用的凭证不进入窗口、日志或服务器配置。
+//! 登录和重连只读取当前票据，直连/中继策略仍由原来的连接流程决定。
+mod cloud;
+mod http;
+pub(super) use cloud::{persistent_password, valid_code9, Binding, Job, RemoteSecret, Scope};
+use reqwest::Method;
+#[cfg(test)]
+mod tests;
+
+use super::{form::Target, home::unix_now, session::Repaint};
+use peerdesk_net::rendezvous::{Server, OFFICIAL_SERVER};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{sync::mpsc, time::Duration};
+
+const API: &str = "https://api.peerdesk.cn/api/v1";
+
+pub(super) fn valid_phone(value: &str) -> bool {
+    value.len() == 11
+        && value.starts_with('1')
+        && value.bytes().nth(1).is_some_and(|n| n >= b'3')
+        && value.bytes().all(|n| n.is_ascii_digit())
+}
+pub(super) fn valid_code(value: &str) -> bool {
+    value.len() == 6 && value.bytes().all(|n| n.is_ascii_digit())
+}
+
+fn console_url(input: &str) -> Result<String, Failure> {
+    let mut url = reqwest::Url::parse(input.trim()).map_err(|_| Failure::Console)?;
+    let host = url
+        .host_str()
+        .ok_or(Failure::Console)?
+        .trim_end_matches('.');
+    if url.scheme() != "https"
+        || host.is_empty()
+        || host == "peerdesk.cn"
+        || host.ends_with(".peerdesk.cn")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(Failure::Console);
+    }
+    url.set_path("/api/login");
+    Ok(url.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    Unauthorized,
+    Invalid,
+    Offline,
+    Protocol,
+    Limited,
+    Missing,
+    Vault,
+    Console,
+    Custom,
+}
+
+pub(super) enum Command {
+    Sms(String),
+    Login(String),
+    Reload,
+    Logout,
+    Custom {
+        server: Server,
+        url: String,
+        user: String,
+        password: String,
+    },
+    ClearCustom,
+    Data(Job),
+}
+
+#[derive(Clone, Deserialize)]
+pub(super) struct Membership {
+    pub vip: bool,
+    pub unlimited: bool,
+    pub expires_at: u64,
+    pub remaining_bytes: u64,
+    pub monthly_bytes: u64,
+}
+
+#[derive(Clone, Deserialize)]
+pub(super) struct Profile {
+    pub name: String,
+    pub membership: Membership,
+    session: String,
+    relay_token: String,
+    #[serde(default, deserialize_with = "signal_pin")]
+    signal_pin: Option<[u8; 32]>,
+}
+
+// 兼容尚未发布指纹的官方服务。字段一旦出现，空值、格式错误及全零一律拒绝。
+fn signal_pin<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Option<[u8; 32]>, D::Error> {
+    let value = String::deserialize(data)?;
+    if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(serde::de::Error::custom("invalid signal pin"));
+    }
+    cloud::parse_pin(&value)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid signal pin"))
+}
+
+#[derive(Clone)]
+struct CustomSession {
+    id: u64,
+    base: String,
+    server: Server,
+    user: String,
+    token: String,
+    until: u64,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct State {
+    pub profile: Option<Profile>,
+    pub directory: std::sync::Arc<cloud::Directory>,
+    pub directory_failed: bool,
+    pub signed_in: bool,
+    pub persisted: bool,
+    pub sent_at: Option<u64>,
+    pub error: Option<Failure>,
+    valid_to: u64,
+    custom: Option<CustomSession>,
+}
+
+impl State {
+    pub fn ready(&self, now: u64) -> bool {
+        self.profile.is_some() && now < self.valid_to
+    }
+    pub fn custom_user(&self, server: Server, now: u64) -> Option<&str> {
+        self.custom
+            .as_ref()
+            .filter(|s| s.server == server && now < s.until)
+            .map(|s| s.user.as_str())
+    }
+    fn attach(&self, target: &mut Target, now: u64) -> bool {
+        let Target::Device {
+            server, account, ..
+        } = target
+        else {
+            return true;
+        };
+        if server.addr == OFFICIAL_SERVER.addr {
+            account.clear();
+            if let Some(profile) = &self.profile {
+                if self.ready(now) {
+                    let Some(pin) = profile.signal_pin else {
+                        return false;
+                    };
+                    if server.pin.is_some_and(|manual| manual != pin) {
+                        return false;
+                    }
+                    server.pin = Some(pin);
+                    account.clone_from(&profile.relay_token);
+                    return true;
+                }
+            }
+            return false;
+        }
+        // 仅手填的自建令牌沿用旧设置。会话令牌绝不沿用，防止重连切服泄漏。
+        if account.starts_with("r1.") || account.starts_with("s1.") {
+            account.clear();
+        }
+        if let Some(session) = &self.custom {
+            if session.server == *server && now < session.until {
+                account.clone_from(&session.token);
+            }
+        }
+        true
+    }
+}
+
+trait Store {
+    fn read(&self) -> Result<Option<String>, Failure>;
+    fn replace(&mut self, value: Option<&str>) -> Result<(), Failure>;
+}
+struct Keychain;
+impl Store for Keychain {
+    fn read(&self) -> Result<Option<String>, Failure> {
+        crate::keychain::account_refresh().map_err(|()| Failure::Vault)
+    }
+    fn replace(&mut self, value: Option<&str>) -> Result<(), Failure> {
+        crate::keychain::set_account_refresh(value).map_err(|()| Failure::Vault)
+    }
+}
+trait Transport {
+    fn send(
+        &mut self,
+        method: Method,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Value, Failure>;
+    fn request(
+        &mut self,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Value, Failure> {
+        self.send(
+            if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            },
+            url,
+            bearer,
+            body,
+        )
+    }
+}
+#[derive(Deserialize)]
+struct Grant {
+    access: String,
+    refresh: String,
+    session: String,
+    expires_in: u64,
+}
+
+struct Worker<A, V> {
+    api: A,
+    store: V,
+    state: State,
+    challenge: Option<String>,
+    refresh: Option<String>,
+    grant: Option<Grant>,
+    expires: u64,
+    generation: u64,
+    code: Option<String>,
+}
+
+impl<A: Transport, V: Store> Worker<A, V> {
+    fn new(api: A, store: V) -> Self {
+        Self {
+            api,
+            store,
+            state: State::default(),
+            challenge: None,
+            refresh: None,
+            grant: None,
+            expires: 0,
+            generation: 0,
+            code: None,
+        }
+    }
+    fn restore(&mut self, now: u64) -> Result<(), Failure> {
+        self.refresh = self.store.read()?;
+        self.state.signed_in = self.refresh.is_some();
+        self.state.persisted = self.state.signed_in;
+        if self.state.signed_in {
+            self.sync(now)?;
+        }
+        Ok(())
+    }
+    fn install(&mut self, body: Value, now: u64) -> Result<(), Failure> {
+        let mut grant: Grant = serde_json::from_value(body).map_err(|_| Failure::Protocol)?;
+        if grant.session.is_empty()
+            || grant.access.is_empty()
+            || grant.refresh.is_empty()
+            || !(61..=86400).contains(&grant.expires_in)
+            || self
+                .grant
+                .as_ref()
+                .is_some_and(|g| g.session != grant.session)
+        {
+            return Err(Failure::Protocol);
+        }
+        self.expires = now.saturating_add(grant.expires_in);
+        self.state.signed_in = true;
+        self.state.persisted = self.store.replace(Some(&grant.refresh)).is_ok();
+        self.refresh = Some(std::mem::take(&mut grant.refresh));
+        self.grant = Some(grant);
+        Ok(())
+    }
+    fn rotate(&mut self, now: u64) -> Result<(), Failure> {
+        let refresh = self.refresh.as_ref().ok_or(Failure::Unauthorized)?;
+        let body = self.api.request(
+            &format!("{API}/auth/device/refresh"),
+            None,
+            Some(json!({"refresh":refresh})),
+        )?;
+        self.install(body, now)
+    }
+    fn authorized(
+        &mut self,
+        path: &str,
+        method: Method,
+        body: Option<Value>,
+        now: u64,
+    ) -> Result<Value, Failure> {
+        let rotated = self.grant.is_none() || now.saturating_add(60) >= self.expires;
+        if rotated {
+            self.ensure_rotated(now)?;
+        }
+        let call = |this: &mut Self| {
+            let grant = this.grant.as_ref().ok_or(Failure::Unauthorized)?;
+            this.api.send(
+                method.clone(),
+                &format!("{API}{path}"),
+                Some(&grant.access),
+                body.clone(),
+            )
+        };
+        let result = match call(self) {
+            Err(Failure::Unauthorized) if !rotated => {
+                self.ensure_rotated(now)?;
+                call(self)
+            }
+            result => result,
+        };
+        if matches!(result, Err(Failure::Unauthorized)) {
+            self.clear()?;
+        }
+        result
+    }
+    fn ensure_rotated(&mut self, now: u64) -> Result<(), Failure> {
+        match self.rotate(now) {
+            Err(Failure::Unauthorized | Failure::Invalid) => {
+                self.clear()?;
+                Err(Failure::Unauthorized)
+            }
+            result => result,
+        }
+    }
+    fn sync(&mut self, now: u64) -> Result<(), Failure> {
+        let data = self.authorized("/device/me", Method::GET, None, now)?;
+        // 收到畸形响应时不能退回上一次可能未绑定信令指纹的会话。
+        self.state.profile = None;
+        self.state.valid_to = 0;
+        let profile: Profile = serde_json::from_value(data).map_err(|_| Failure::Protocol)?;
+        let Some(token) = profile.relay_token.strip_prefix("r1.") else {
+            return Err(Failure::Protocol);
+        };
+        if token.len() != 43
+            || !token
+                .bytes()
+                .all(|n| n.is_ascii_alphanumeric() || n == b'-' || n == b'_')
+            || self
+                .grant
+                .as_ref()
+                .is_none_or(|g| g.session != profile.session)
+        {
+            return Err(Failure::Protocol);
+        }
+        self.state.valid_to = self.expires;
+        self.state.profile = Some(profile);
+        Ok(())
+    }
+    fn clear(&mut self) -> Result<(), Failure> {
+        self.grant = None;
+        self.refresh = None;
+        self.state.profile = None;
+        self.state.directory = Default::default();
+        self.state.directory_failed = false;
+        self.state.signed_in = false;
+        self.state.persisted = false;
+        self.state.valid_to = 0;
+        self.store.replace(None)
+    }
+    fn apply(&mut self, command: Command, now: u64) -> Result<(), Failure> {
+        match command {
+            Command::Sms(phone) => {
+                if self.state.signed_in || !valid_phone(&phone) {
+                    return Err(Failure::Invalid);
+                }
+                self.challenge = None;
+                self.state.sent_at = None;
+                let data = self.api.request(
+                    &format!("{API}/auth/sms/send"),
+                    None,
+                    Some(json!({"phone":phone})),
+                )?;
+                let challenge = data
+                    .get("challenge")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .ok_or(Failure::Protocol)?;
+                self.challenge = Some(challenge.to_owned());
+                self.state.sent_at = Some(now);
+                Ok(())
+            }
+            Command::Login(code) => {
+                let challenge = self.challenge.as_ref().ok_or(Failure::Invalid)?;
+                if self.state.signed_in || !valid_code(&code) {
+                    return Err(Failure::Invalid);
+                }
+                let payload =
+                    json!({"challenge":challenge,"code":code,"platform":std::env::consts::OS});
+                let body = self
+                    .api
+                    .request(&format!("{API}/auth/device/sms"), None, Some(payload))
+                    .map_err(|e| {
+                        if e == Failure::Unauthorized {
+                            Failure::Invalid
+                        } else {
+                            e
+                        }
+                    })?;
+                self.install(body, now)?;
+                self.challenge = None;
+                self.state.sent_at = None;
+                self.sync(now)
+            }
+            Command::Reload => self.sync(now),
+            Command::Logout => {
+                let grant = self.grant.take();
+                let refresh = self.refresh.take();
+                let removed = self.clear();
+                let call = |api: &mut A, access: &str| {
+                    api.request(
+                        &format!("{API}/auth/device/logout"),
+                        Some(access),
+                        Some(json!({})),
+                    )
+                };
+                let mut result = match grant.as_ref() {
+                    Some(g) => call(&mut self.api, &g.access),
+                    None => Err(Failure::Unauthorized),
+                };
+                if matches!(result, Err(Failure::Unauthorized)) {
+                    if let Some(refresh) = refresh {
+                        let rotated = self.api.request(
+                            &format!("{API}/auth/device/refresh"),
+                            None,
+                            Some(json!({"refresh":refresh})),
+                        );
+                        if let Ok(data) = rotated {
+                            let token: Grant =
+                                serde_json::from_value(data).map_err(|_| Failure::Protocol)?;
+                            result = call(&mut self.api, &token.access);
+                        } else {
+                            result = rotated;
+                        }
+                    }
+                }
+                removed?;
+                match result {
+                    Ok(_) | Err(Failure::Unauthorized) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+            Command::Custom {
+                server,
+                url,
+                user,
+                password,
+            } => {
+                if server.addr == OFFICIAL_SERVER.addr
+                    || user.trim().is_empty()
+                    || password.is_empty()
+                {
+                    return Err(Failure::Console);
+                }
+                let endpoint = console_url(&url)?;
+                let base = endpoint
+                    .strip_suffix("/login")
+                    .ok_or(Failure::Console)?
+                    .to_owned();
+                let data = self
+                    .api
+                    .request(
+                        &endpoint,
+                        None,
+                        Some(json!({"username":user.trim(),"password":password})),
+                    )
+                    .map_err(|_| Failure::Custom)?;
+                let token = data
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .ok_or(Failure::Custom)?;
+                let hex = token.strip_prefix("s1.").ok_or(Failure::Custom)?;
+                if hex.len() != 64
+                    || !hex
+                        .bytes()
+                        .all(|n| n.is_ascii_digit() || (b'a'..=b'f').contains(&n))
+                {
+                    return Err(Failure::Custom);
+                }
+                let ttl = data
+                    .get("expires_in")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    .ok_or(Failure::Custom)?;
+                self.generation = self.generation.saturating_add(1);
+                self.state.custom = Some(CustomSession {
+                    id: self.generation,
+                    base,
+                    user,
+                    token: token.to_owned(),
+                    server,
+                    until: now.saturating_add(ttl.min(86400)),
+                });
+                Ok(())
+            }
+            Command::Data(job) => self.run_job(job, now),
+            Command::ClearCustom => {
+                self.state.custom = None;
+                Ok(())
+            }
+        }
+    }
+}
+
+// 新连接和已有窗口重试拿的是同一份只读快照，窗口不持有旧票据。
+#[derive(Clone, Default)]
+pub(super) struct Tickets(std::sync::Arc<std::sync::Mutex<Published>>);
+#[derive(Clone, Default)]
+struct Published {
+    state: State,
+    busy: bool,
+}
+
+impl Tickets {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Published> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn untrusted_signal(&self, target: &Target) -> bool {
+        let Target::Device { server, .. } = target else {
+            return false;
+        };
+        if server.addr != OFFICIAL_SERVER.addr {
+            return false;
+        }
+        let current = self.lock();
+        current.state.ready(unix_now())
+            && current
+                .state
+                .profile
+                .as_ref()
+                .and_then(|p| p.signal_pin)
+                .is_none_or(|pin| server.pin.is_some_and(|manual| manual != pin))
+    }
+    fn publish(&self, state: &State, completed: bool) {
+        let mut out = self.lock();
+        if completed || !out.busy {
+            out.state = state.clone();
+            out.busy = false;
+        }
+    }
+}
+
+pub(super) struct Account {
+    tx: mpsc::Sender<Command>,
+    pub tickets: Tickets,
+    code: Option<String>,
+    pub failures: mpsc::Receiver<bool>,
+}
+
+impl Account {
+    pub fn new(repaint: Repaint, disabled: bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (feedback, failures) = mpsc::channel();
+        let tickets = Tickets::default();
+        if !disabled && !cfg!(test) {
+            tickets.lock().busy = true;
+            let writer = tickets.clone();
+            if std::thread::Builder::new()
+                .name("peerdesk-account".into())
+                .spawn(move || {
+                    Worker::new(http::Https::default(), Keychain)
+                        .run(rx, &writer, repaint, feedback);
+                })
+                .is_err()
+            {
+                tickets.lock().busy = false;
+            }
+        }
+        Self {
+            tx,
+            tickets,
+            code: None,
+            failures,
+        }
+    }
+    pub fn snapshot(&self) -> (State, bool) {
+        let snapshot = self.tickets.lock();
+        (snapshot.state.clone(), snapshot.busy)
+    }
+    pub fn submit(&self, cmd: Command) {
+        let mut out = self.tickets.lock();
+        if out.busy && !matches!(cmd, Command::ClearCustom) {
+            return;
+        }
+        if matches!(cmd, Command::Logout) {
+            out.state.profile = None;
+        }
+        if matches!(cmd, Command::ClearCustom) {
+            out.state.custom = None;
+        }
+        out.state.error = None;
+        out.busy = self.tx.send(cmd).is_ok();
+        if !out.busy {
+            out.state.error = Some(Failure::Offline);
+        }
+    }
+}
+
+impl<A: Transport, V: Store> Worker<A, V> {
+    fn next_check(&self, now: u64) -> u64 {
+        if !self.state.signed_in {
+            return now.saturating_add(3600);
+        }
+        if self.state.error.is_some() {
+            return now.saturating_add(30);
+        }
+        let mut due = now.saturating_add(60).min(self.expires.saturating_sub(60));
+        if let Some(profile) = &self.state.profile {
+            let expiry = profile.membership.expires_at;
+            if expiry > now {
+                due = due.min(expiry);
+            }
+        }
+        due.max(now.saturating_add(1))
+    }
+    fn run(
+        mut self,
+        rx: mpsc::Receiver<Command>,
+        writer: &Tickets,
+        repaint: Repaint,
+        feedback: mpsc::Sender<bool>,
+    ) {
+        self.state.error = self.restore(unix_now()).err();
+        writer.publish(&self.state, true);
+        let mut next = self.next_check(unix_now());
+        repaint();
+        loop {
+            let now = unix_now();
+            // 同步密码、读取设备等操作不延后续签。到点时优先检查 JWT 与套餐。
+            let delay = next.saturating_sub(now).min(3600);
+            let (cmd, completed) = if delay == 0 && self.state.signed_in {
+                (Command::Reload, false)
+            } else {
+                match rx.recv_timeout(Duration::from_secs(delay.max(1))) {
+                    Ok(cmd) => (cmd, true),
+                    Err(mpsc::RecvTimeoutError::Timeout) if self.state.signed_in => {
+                        (Command::Reload, false)
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        next = self.next_check(unix_now());
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            };
+            if let Command::Data(job) = cmd {
+                let password = matches!(job, Job::Write { .. });
+                let context = matches!(job, Job::Context(_));
+                let failed = self.run_job(job, unix_now()).is_err();
+                if !self.state.signed_in {
+                    next = self.next_check(unix_now());
+                }
+                if context {
+                    self.state.directory_failed = failed;
+                } else if failed {
+                    let _ = feedback.send(password);
+                }
+                writer.publish(&self.state, false);
+            } else {
+                let update = matches!(cmd, Command::Login(_) | Command::Reload);
+                self.state.error = self.apply(cmd, unix_now()).err();
+                if update || !self.state.signed_in {
+                    next = self.next_check(unix_now());
+                }
+                writer.publish(&self.state, completed);
+                repaint();
+                if update && self.state.error.is_none() {
+                    self.state.directory_failed = self.poll_directory(unix_now()).is_err();
+                    writer.publish(&self.state, false);
+                }
+            }
+            repaint();
+        }
+    }
+}

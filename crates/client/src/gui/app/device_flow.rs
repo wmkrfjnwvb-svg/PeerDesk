@@ -434,6 +434,20 @@ fn launch_navigation(s: &'static Strings) {
     shell.draw(vec![]);
     assert!(shell.app.password_prompt);
     assert!(shell.app.views.is_empty());
+    let sms_labels = shell.labels();
+    for action in [
+        s.own_server,
+        if s.lang == Lang::Zh {
+            "获取验证码"
+        } else {
+            "Send code"
+        },
+    ] {
+        assert!(
+            sms_labels.iter().any(|(label, _)| label == action),
+            "Missing login action {action}: {sms_labels:?}"
+        );
+    }
     shell.app.form_password = "unsaved-test".to_owned();
     shell.draw(vec![press(Key::Escape)]);
     assert!(!shell.app.password_prompt);

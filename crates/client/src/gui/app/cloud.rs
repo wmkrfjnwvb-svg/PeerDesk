@@ -1,0 +1,453 @@
+//! 可同步的数据只由当前所选服务器和登录会话决定。本地密码库不参与云端同步。
+use super::*;
+use crate::gui::account::{self, Binding, Failure, Job, RemoteSecret, Scope};
+use peerdesk_net::rendezvous::OFFICIAL_SERVER;
+use std::sync::mpsc;
+
+#[derive(Default)]
+pub(super) struct Controller {
+    pub(super) lookup: Option<Lookup>,
+    pub(super) host_official: bool,
+}
+pub(super) struct Lookup {
+    scope: Scope,
+    code: String,
+    pending: Option<mpsc::Receiver<Result<Option<RemoteSecret>, Failure>>>,
+}
+
+fn matches_known(secret: &RemoteSecret, saved: Option<&Device>) -> bool {
+    saved
+        .and_then(Device::presence_id)
+        .is_none_or(|id| secret.fingerprint == id)
+}
+
+impl App {
+    pub(super) fn queue_cloud(&mut self, job: Job) {
+        let password = matches!(job, Job::Write { .. });
+        if !self.account.queue(job) {
+            self.cloud_error(password);
+        }
+    }
+
+    fn cloud_error(&mut self, password: bool) {
+        let msg = match (password, self.s.lang == Lang::Zh) {
+            (true, true) => "远控密码同步失败，请检查连接与登录状态后重试。",
+            (true, false) => "Password sync failed. Check your connection and sign-in, then retry.",
+            (false, true) => "设备列表同步失败，请检查网络后重试。",
+            (false, false) => "Device sync failed. Check your network and retry.",
+        };
+        self.status = Status::error(msg);
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub(super) fn poll_cloud(&mut self) {
+        let official = self
+            .server
+            .server(self.s)
+            .is_ok_and(|s| s.addr == OFFICIAL_SERVER.addr);
+        let code = official.then(|| {
+            self.device_code
+                .filter(|_| self.cloud.host_official && !self.register_failed)
+                .map(|n| format!("{n:09}"))
+                .unwrap_or_default()
+        });
+        self.account.context(code);
+        while let Ok(password) = self.account.failures.try_recv() {
+            self.cloud_error(password);
+        }
+    }
+
+    fn form_scope(&self) -> Option<Scope> {
+        let server = self.server.server(self.s).ok()?;
+        let code = self.form.remembered();
+        if !account::valid_code9(&code) {
+            return None;
+        }
+        self.account.scope(server)
+    }
+
+    /// 等待凭据时仍可取消或直接输入。用户键入后，迟到的响应不能覆盖本次选择。
+    pub(super) fn poll_password(&mut self) -> bool {
+        if !self.form_password.is_empty() {
+            return false;
+        }
+        let Some(scope) = self.form_scope() else {
+            self.cloud.lookup = None;
+            return false;
+        };
+        let code = self.form.remembered();
+        if self
+            .cloud
+            .lookup
+            .as_ref()
+            .is_none_or(|v| v.code != code || v.scope != scope)
+        {
+            let (reply, rx) = mpsc::channel();
+            self.account.queue(Job::Read {
+                scope: scope.clone(),
+                code: code.clone(),
+                reply,
+            });
+            self.cloud.lookup = Some(Lookup {
+                scope,
+                code,
+                pending: Some(rx),
+            });
+            return false;
+        }
+        let Some(request) = &mut self.cloud.lookup else {
+            return false;
+        };
+        let Some(rx) = &request.pending else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Offline),
+        };
+        request.pending = None;
+        let zh = self.s.lang == Lang::Zh;
+        let secret = match result {
+            Ok(None) => return false,
+            Err(_) => {
+                self.password_error = Some(
+                    if zh {
+                        "无法读取云端密码，请手动输入。"
+                    } else {
+                        "Unable to load your saved password. Enter it manually."
+                    }
+                    .into(),
+                );
+                return false;
+            }
+            Ok(Some(secret)) => secret,
+        };
+        if !matches_known(&secret, self.book.device_at(&code)) {
+            self.password_error = Some(
+                if zh {
+                    "设备指纹已变化，未使用云端密码。"
+                } else {
+                    "Device fingerprint changed. Saved password was not used."
+                }
+                .into(),
+            );
+            return false;
+        }
+        let Ok(target) = self.form.target(self.s, self.server.server(self.s)) else {
+            return false;
+        };
+        self.cloud.lookup = None;
+        self.password_prompt = false;
+        self.focus_password = false;
+        let binding = Some(Binding {
+            scope,
+            fingerprint: secret.fingerprint,
+        });
+        self.connect(
+            Origin {
+                target,
+                password: secret.password,
+                binding,
+            },
+            Some(Remember {
+                addr: code,
+                pin: String::new(),
+                change: None,
+            }),
+        );
+        true
+    }
+
+    pub(super) fn cloud_change(&self, target: &Target, password: &str) -> Option<(Scope, String)> {
+        let Target::Device { server, .. } = target else {
+            return None;
+        };
+        let scope = self.account.scope(*server)?;
+        if !self.remember_password || !account::persistent_password(password) {
+            return None;
+        }
+        Some((scope, password.to_owned()))
+    }
+
+    pub(super) fn cloud_remember(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let zh = self.s.lang == Lang::Zh;
+        if !account::valid_code9(&self.form.remembered()) {
+            return;
+        }
+        if self.form_scope().is_none() {
+            let _ = muted(
+                ui,
+                p,
+                if zh {
+                    "登录自建账号后才可记住密码。"
+                } else {
+                    "Sign in to your server to remember the password."
+                },
+            );
+            return;
+        }
+        if self
+            .cloud
+            .lookup
+            .as_ref()
+            .is_some_and(|v| v.pending.is_some())
+            && self.form_password.is_empty()
+        {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let _ = muted(
+                    ui,
+                    p,
+                    if zh {
+                        "正在读取云端密码…"
+                    } else {
+                        "Loading saved password…"
+                    },
+                );
+            });
+        }
+        let temporary =
+            !self.form_password.is_empty() && !account::persistent_password(&self.form_password);
+        if temporary {
+            let _ = muted(
+                ui,
+                p,
+                if zh {
+                    "临时密码不会保存。"
+                } else {
+                    "Temporary passwords are never saved."
+                },
+            );
+        } else {
+            let label = if zh {
+                "在当前账号云端记住密码"
+            } else {
+                "Remember password in this account"
+            };
+            let _ = theme::checkbox(ui, p, &mut self.remember_password, label, true);
+            let _ = muted(
+                ui,
+                p,
+                if zh {
+                    "只在当前服务器加密保存。可在设备菜单中清除。"
+                } else {
+                    "Encrypted on this server only. Clear it in the device menu."
+                },
+            );
+        }
+    }
+
+    pub(super) fn sync_contact(&mut self, id: Id) {
+        let Some(d) = self.book.device(id) else {
+            return;
+        };
+        let Ok(server) = self.server.server(self.s) else {
+            return;
+        };
+        let Some(scope @ Scope::Official(_)) = self.account.scope(server) else {
+            return;
+        };
+        if !account::valid_code9(&d.addr) {
+            return;
+        }
+        self.queue_cloud(Job::Contact {
+            scope,
+            code: d.addr.clone(),
+            save: Some((d.title(), d.favorite)),
+        });
+    }
+    pub(super) fn remove_cloud(&mut self, code: &str) {
+        if !account::valid_code9(code) {
+            return;
+        }
+        let Ok(server) = self.server.server(self.s) else {
+            return;
+        };
+        let Some(scope) = self.account.scope(server) else {
+            return;
+        };
+        if matches!(scope, Scope::Official(_)) {
+            self.queue_cloud(Job::Contact {
+                scope: scope.clone(),
+                code: code.into(),
+                save: None,
+            });
+        }
+        self.queue_cloud(Job::Write {
+            scope,
+            code: code.into(),
+            secret: None,
+        });
+    }
+
+    fn connect_cloud_device(&mut self, code: &str) {
+        if let Some(d) = self.book.device_at(code) {
+            self.connect_device(d.id, Intent::Remote);
+            return;
+        }
+        self.form.addr = code.into();
+        self.target_changed();
+        self.connect_mode = Intent::Remote;
+        self.launch.clear();
+        self.focus_password = true;
+    }
+
+    pub(super) fn cloud_directory(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Ok(server) = self.server.server(self.s) else {
+            return;
+        };
+        let Some(scope @ Scope::Official(_)) = self.account.scope(server) else {
+            return;
+        };
+        let (snapshot, busy) = self.account.snapshot();
+        let dir = snapshot.directory;
+        let zh = self.s.lang == Lang::Zh;
+        let now = unix_now();
+        let title = if zh {
+            "同账号设备与云端收藏"
+        } else {
+            "Account devices and cloud favorites"
+        };
+        egui::CollapsingHeader::new(text(title, font::BODY, Weight::Semibold))
+            .id_salt("account-devices")
+            .default_open(!dir.peers.is_empty() || !dir.contacts.is_empty())
+            .show(ui, |ui| {
+                if snapshot.directory_failed {
+                    ui.colored_label(
+                        p.problem.text,
+                        if zh {
+                            "设备同步失败，稍后会重试。"
+                        } else {
+                            "Device sync failed. Retrying automatically."
+                        },
+                    );
+                }
+                if dir.peers.is_empty() && dir.contacts.is_empty() {
+                    let _ = muted(
+                        ui,
+                        p,
+                        if zh {
+                            "其他设备登录此账号后会显示在这里。"
+                        } else {
+                            "Sign in on another device to see it here."
+                        },
+                    );
+                }
+                let mut row = |ui: &mut egui::Ui,
+                               code: &str,
+                               name: &str,
+                               description: &str,
+                               book: Option<bool>| {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((ui.available_width() - 222.).max(90.), 42.),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(text(name, font::BODY, Weight::Medium))
+                                        .truncate(),
+                                )
+                                .on_hover_text(name);
+                                ui.add(
+                                    egui::Label::new(
+                                        text(description, font::SMALL, Weight::Regular)
+                                            .color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(description);
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(
+                                ui,
+                                p,
+                                self.s.connect,
+                                ControlSize::Small,
+                                !code.is_empty(),
+                            )
+                            .clicked()
+                            {
+                                self.connect_cloud_device(code);
+                            }
+                            if code.is_empty() {
+                                return;
+                            }
+                            let favorite = book.unwrap_or(false);
+                            if link_button(
+                                ui,
+                                p,
+                                if favorite {
+                                    self.s.remove_favorite
+                                } else {
+                                    self.s.add_favorite
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.queue_cloud(Job::Contact {
+                                    scope: scope.clone(),
+                                    code: code.into(),
+                                    save: Some((name.into(), !favorite)),
+                                });
+                            }
+                            if book.is_some()
+                                && theme::quiet_icon(
+                                    ui,
+                                    p,
+                                    icon::X,
+                                    if zh {
+                                        "移出云端设备簿"
+                                    } else {
+                                        "Remove from cloud contacts"
+                                    },
+                                )
+                                .clicked()
+                            {
+                                self.queue_cloud(Job::Contact {
+                                    scope: scope.clone(),
+                                    code: code.into(),
+                                    save: None,
+                                });
+                            }
+                        });
+                    });
+                };
+                egui::ScrollArea::vertical()
+                    .max_height(155.)
+                    .id_salt("cloud-devices")
+                    .show(ui, |ui| {
+                        for peer in &dir.peers {
+                            let seen =
+                                if peer.last_seen > 0 && now.saturating_sub(peer.last_seen) < 150 {
+                                    if zh {
+                                        "在线"
+                                    } else {
+                                        "Online"
+                                    }
+                                } else if zh {
+                                    "最近登录"
+                                } else {
+                                    "Recently signed in"
+                                };
+                            let status = format!("{} · {seen}  {}", peer.platform, peer.code);
+                            let book = dir
+                                .contacts
+                                .iter()
+                                .find(|d| d.code == peer.code)
+                                .map(|d| d.favorite);
+                            row(ui, &peer.code, &peer.name, &status, book);
+                        }
+                        for d in &dir.contacts {
+                            if dir.peers.iter().all(|peer| peer.code != d.code) {
+                                row(ui, &d.code, &d.name, &d.code, Some(d.favorite));
+                            }
+                        }
+                    });
+                if secondary_button(ui, p, self.s.refresh, ControlSize::Small, !busy).clicked() {
+                    self.account.submit(account::Command::Reload);
+                }
+            });
+    }
+}

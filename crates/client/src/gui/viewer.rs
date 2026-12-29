@@ -126,7 +126,7 @@ pub struct Viewer {
     /// 正在试连（等结论）。
     power_attempt: bool,
     /// 重新连接对方的办法（用原来的目标和保存的密码）；主窗口在发起连接时给。
-    reconnect: Option<Box<dyn Fn() -> ViewHandle>>,
+    reconnect: Option<Reconnect>,
     /// 设备簿里这台设备的地址（查在线状态用）。
     book_addr: Option<String>,
     /// 连的是哪种服务器（官方、自建、直接连地址）：决定额度行、能不能换路径。
@@ -302,6 +302,9 @@ impl DisplayLog {
     }
 }
 
+/// 账户失效时在打开网络连接前停止重试。
+pub(super) type Reconnect = Box<dyn Fn() -> Result<ViewHandle, &'static str>>;
+
 impl Viewer {
     /// 为一个刚开始的、用途是 `purpose` 的会话建窗口。用途不含画面时不开观看窗口（见 [`Viewer::show`]）。
     pub fn with_purpose(serial: u64, title: String, handle: ViewHandle, purpose: Purpose) -> Self {
@@ -391,7 +394,18 @@ impl Viewer {
     fn retry(&mut self) {
         if let Some(again) = &self.reconnect {
             self.handle.stop();
-            self.handle = again();
+            self.handle = match again() {
+                Ok(handle) => handle,
+                Err(message) => {
+                    self.phase = ViewPhase::Ended {
+                        status: super::state::Status::error(message),
+                        summary: None,
+                        route: None,
+                        notice: None,
+                    };
+                    return;
+                }
+            };
             self.texture = None;
             self.yuv = super::yuv::YuvView::default();
             self.showing_yuv = false;
@@ -400,7 +414,7 @@ impl Viewer {
     }
 
     /// 告诉窗口怎么重新连接对方、它在设备簿里的地址（重启后自动连回用）。
-    pub fn set_reconnect(&mut self, again: Box<dyn Fn() -> ViewHandle>, book_addr: Option<String>) {
+    pub fn set_reconnect(&mut self, again: Reconnect, book_addr: Option<String>) {
         self.reconnect = Some(again);
         self.book_addr = book_addr;
     }

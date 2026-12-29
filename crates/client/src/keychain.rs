@@ -67,6 +67,29 @@ impl KeyStore for SystemKeyStore {
     }
 }
 
+// 与远控密码的密钥隔离。只持久化轮换后的刷新凭证，钥匙串不可用时不回退到文件。
+pub(crate) fn account_refresh() -> Result<Option<String>, ()> {
+    match entry("official-device-refresh")
+        .map_err(|_| ())?
+        .get_password()
+    {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+pub(crate) fn set_account_refresh(secret: Option<&str>) -> Result<(), ()> {
+    let entry = entry("official-device-refresh").map_err(|_| ())?;
+    match secret {
+        Some(value) => entry.set_password(value).map_err(|_| ()),
+        None => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(()),
+        },
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;

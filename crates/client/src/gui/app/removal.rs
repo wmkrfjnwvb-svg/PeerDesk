@@ -8,6 +8,7 @@ use super::{
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Target {
     Device(Id),
+    Password(Id),
     Group(Id),
 }
 
@@ -37,6 +38,25 @@ impl Target {
                     name,
                     glyph: os_icon(device.os),
                     hint: s.forget_hint,
+                }
+            }
+            Self::Password(id) => {
+                let d = book.device(id)?;
+                let zh = s.lang == super::Lang::Zh;
+                Details {
+                    title: if zh {
+                        "清除已记住的密码"
+                    } else {
+                        "Forget saved password"
+                    },
+                    name: d.title(),
+                    code: Some(d.code().0),
+                    glyph: os_icon(d.os),
+                    hint: if zh {
+                        "清除此设备的本机旧密码及当前已登录账号中的云端密码。"
+                    } else {
+                        "Remove the legacy local password and the saved password for this device in your signed-in account."
+                    },
                 }
             }
             Self::Group(id) => Details {
@@ -76,6 +96,29 @@ impl App {
                 .book
                 .delete_group(id, now)
                 .map(|()| Some(s.group_deleted)),
+            Target::Password(id) => {
+                let Some(code) = self.book.device(id).map(|d| d.addr.clone()) else {
+                    return;
+                };
+                if let Some(scope) = self
+                    .server
+                    .server(self.s)
+                    .ok()
+                    .and_then(|s| self.account.scope(s))
+                {
+                    if crate::gui::account::valid_code9(&code) {
+                        self.queue_cloud(crate::gui::account::Job::Write {
+                            scope,
+                            code: code.clone(),
+                            secret: None,
+                        });
+                    }
+                }
+                if self.saved_passwords.set(&code, None).is_err() {
+                    self.status = Status::error(s.password_remove_failed);
+                }
+                Ok(None)
+            }
             Target::Device(id) => {
                 let Some(addr) = self.book.device(id).map(|d| d.addr.clone()) else {
                     return;
@@ -84,6 +127,7 @@ impl App {
                     if self.reason_of == Some(id) {
                         self.reason_of = None;
                     }
+                    self.remove_cloud(&addr);
                     match self.saved_passwords.set(&addr, None) {
                         Ok(()) => Some(s.device_removed),
                         Err(e) => {

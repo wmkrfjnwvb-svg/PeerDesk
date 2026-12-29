@@ -3,6 +3,7 @@
 
 mod appearance;
 mod book_dialog;
+mod cloud;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod device_flow;
@@ -12,6 +13,7 @@ mod device_menu;
 mod device_tests;
 mod recent_cards;
 mod removal;
+mod signin;
 
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -39,7 +41,7 @@ use super::home::{
 use super::i18n::{
     effective_lang, save_lang_choice, saved_lang, strings, Lang, LangChoice, Strings,
 };
-use super::launch::{Intent, Known, Plan, Quiet, Tool};
+use super::launch::{Intent, Known, Origin, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
 use super::open_state::OpenState;
 use super::session::{
@@ -204,8 +206,8 @@ struct Remember {
     addr: String,
     /// 核对过的指纹。
     pin: String,
-    /// 要加密保存的密码；`None` 表示不保存（并删掉以前保存的）。
-    password: Option<String>,
+    /// 握手成功后才可保存到原登录账号。未登录时不新增任何本地密码。
+    change: Option<(super::account::Scope, String)>,
 }
 
 /// 设备列表里的一个操作（点按钮、选菜单项），画完这一帧再统一执行。
@@ -304,6 +306,9 @@ struct App {
     selftest: bool,
     selftest_connect: bool,
     repaint: Repaint,
+    account: super::account::Account,
+    signin: signin::Editor,
+    cloud: cloud::Controller,
     page: Page,
     settings_group: SettingsGroup,
     password_visible_since: Option<Instant>,
@@ -1321,6 +1326,8 @@ impl App {
         self.form_error = None;
         self.password_error = None;
         self.form_password.clear();
+        self.remember_password = false;
+        self.cloud.lookup = None;
         let known = self
             .book
             .devices()
@@ -1544,7 +1551,7 @@ impl App {
         if self.focus_password {
             self.password_prompt = true;
         }
-        if !self.password_prompt {
+        if self.signin_prompt(ctx, p) || !self.password_prompt || self.poll_password() {
             return;
         }
         let s = self.s;
@@ -1577,14 +1584,7 @@ impl App {
                 );
                 ui.add_space(6.);
                 let enter = self.password_entry(ui, p);
-                theme::checkbox(
-                    ui,
-                    p,
-                    &mut self.remember_password,
-                    s.remember_password,
-                    true,
-                )
-                .on_hover_text(s.remember_password_tip);
+                self.cloud_remember(ui, p);
                 if self.connect_mode == Intent::Remote {
                     ui.horizontal(|ui| {
                         latency_choice(ui, p, s, &mut self.low_latency_test, true);
@@ -1609,6 +1609,8 @@ impl App {
         } else if modal.should_close() {
             self.password_prompt = false;
             self.form_password.clear();
+            self.remember_password = false;
+            self.cloud.lookup = None;
             self.password_error = None;
             self.launch.clear();
             self.focus_addr = true;
@@ -2011,6 +2013,7 @@ impl App {
             });
             ui.add_space(space::S12);
         }
+        self.cloud_directory(ui, p);
         // 最近、收藏的列表自己滚；分组、同一网络没有内层滚动，这里整块滚（始终只有一个滚动区域）
         if matches!(self.tab, Tab::Recent | Tab::Favorites) {
             self.devices_section(ui, p);
@@ -2184,7 +2187,7 @@ impl App {
             addrs: lan_addresses(),
             form: ConnectForm::default(),
             form_password: String::new(),
-            remember_password: true,
+            remember_password: false,
             saved_passwords,
             views: Vec::new(),
             files: {
@@ -2201,6 +2204,15 @@ impl App {
             status,
             selftest: std::env::var_os(SELFTEST_ENV).is_some(),
             selftest_connect: std::env::var_os(SELFTEST_ENV).is_some_and(|v| v != "host"),
+            account: {
+                let ctx = ctx.clone();
+                super::account::Account::new(
+                    Arc::new(move || ctx.request_repaint()),
+                    std::env::var_os(SELFTEST_ENV).is_some(),
+                )
+            },
+            signin: signin::Editor::default(),
+            cloud: cloud::Controller::default(),
             repaint: Arc::new(move || ctx2.request_repaint()),
             page: match std::env::var(PAGE_ENV).as_deref() {
                 Ok("devices") => Page::Devices,
@@ -2298,6 +2310,8 @@ impl App {
             Err(e) => (None, Some(e)),
         };
         self.device_code = None;
+        self.cloud.host_official =
+            server.is_some_and(|v| v.addr == peerdesk_net::rendezvous::OFFICIAL_SERVER.addr);
         self.register_failed = false;
         let config = HostConfig {
             port,
@@ -2327,27 +2341,25 @@ impl App {
         }
     }
 
-    fn connect(&mut self, target: Target, remember: Option<Remember>) {
+    fn connect(&mut self, origin: Origin, remember: Option<Remember>) {
         // 点“终端”“文件”来的：只要这个窗口，连接也不要画面（被控端不采集、不编码）
         let intent = remember
             .as_ref()
             .map_or(Intent::Remote, |r| self.launch.take_for(&r.addr));
-        let password = self.form_password.clone();
-        self.start_session(target, password, intent, remember, true);
+        self.start_session(origin, intent, remember, true);
     }
 
     /// 连一次 `target`，用途按 `intent`。终端、文件的连接替掉同一台设备上已经结束的同一用途的会话
     /// （窗口按标题认会话，留着结束的会认错）。
     fn start_session(
         &mut self,
-        target: Target,
-        password: String,
+        origin: Origin,
         intent: Intent,
         remember: Option<Remember>,
         show: bool,
     ) {
         self.serial += 1;
-        let title = super::launch::title_of(&target);
+        let title = super::launch::title_of(&origin.target);
         if let Some(tool) = intent.tool() {
             self.views.retain_mut(|(v, _)| {
                 let stale = v.title() == title
@@ -2360,8 +2372,16 @@ impl App {
             });
         }
         // 重启对方电脑后自动连回要用的：原来的目标、用途和连接时用的密码（保存的密码，或者这次填的）
-        let again: Box<dyn Fn() -> super::session::ViewHandle> = {
-            let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
+        let again: super::viewer::Reconnect = {
+            let tickets = self.account.tickets.clone();
+            let sign_in = signin::login_required(self.s.lang == Lang::Zh);
+            let untrusted = signin::signal_warning(self.s.lang == Lang::Zh);
+            let (target, password, purpose) = (
+                origin.target.clone(),
+                origin.password.clone(),
+                intent.purpose(),
+            );
+            let binding = origin.binding.clone();
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let relay = self.relay_policy;
             // 当前会话和重连固定使用同一选择。已有窗口、终端和文件连接不受影响。
@@ -2370,25 +2390,44 @@ impl App {
                 Intent::Terminal | Intent::Files => super::session::ViewMode::default(),
             };
             Box::new(move || {
-                start_view_in_mode(
+                // 每次新建或重连都重新读取凭证，绝不写进 Origin 或设备簿。
+                let mut current = target.clone();
+                if !tickets.prepare(&mut current, binding.as_ref()) {
+                    return Err(if tickets.untrusted_signal(&target) {
+                        untrusted
+                    } else {
+                        sign_in
+                    });
+                }
+                Ok(start_view_in_mode(
                     purpose,
-                    target.clone(),
+                    current,
                     &password,
                     dir.clone(),
                     relay,
                     Arc::clone(&repaint),
                     mode.clone(),
-                )
+                ))
             })
         };
-        let handle = again();
+        let handle = match again() {
+            Ok(handle) => handle,
+            Err(message) => {
+                self.status = Status::error(message);
+                self.toast = Some((message.into(), Instant::now()));
+                if self.needs_login(&origin.target) {
+                    self.signin.open_cloud();
+                }
+                return;
+            }
+        };
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
         // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;
         self.password_error = None;
         let book_addr = remember.as_ref().map(|r| r.addr.clone());
         let mut viewer = Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose())
-            .with_origin(super::launch::Origin { target, password });
+            .with_origin(origin);
         viewer.set_reconnect(again, book_addr);
         self.views.push((viewer, remember));
         if show {
@@ -2436,7 +2475,7 @@ impl App {
 
     /// 远程画面窗口里点了“终端”“文件”：这台设备已经有这个用途的连接就用它，没有就按画面会话的
     /// 连接信息另连一条不要画面的（各走各的连接，不挤画面的流量）。
-    fn open_beside(&mut self, title: &str, origin: Option<super::launch::Origin>, intent: Intent) {
+    fn open_beside(&mut self, title: &str, origin: Option<Origin>, intent: Intent) {
         self.ensure_beside(title, origin, intent, true);
     }
 
@@ -2445,14 +2484,14 @@ impl App {
     fn ensure_beside(
         &mut self,
         title: &str,
-        origin: Option<super::launch::Origin>,
+        origin: Option<Origin>,
         intent: Intent,
         show: bool,
     ) -> bool {
         let plan = super::launch::plan(intent, title, &self.known());
         match (plan, origin) {
             (Plan::Connect, Some(o)) => {
-                self.start_session(o.target, o.password, intent, None, show);
+                self.start_session(o, intent, None, show);
                 true
             }
             (Plan::Connect, None) => {
@@ -2474,25 +2513,46 @@ impl App {
         self.password_error = None;
         match self.form.target(self.s, self.server.server(self.s)) {
             Ok(mut target) => {
+                if self.needs_login(&target) {
+                    self.focus_password = true;
+                    self.signin.open_cloud();
+                    return;
+                }
                 if let Err(e) = super::form::require_password(&self.form_password, self.s) {
                     self.password_error = Some(e);
                     self.focus_password = true;
                     return;
                 }
 
-                if let Target::Device { account, .. } = &mut target {
-                    account.clone_from(&self.server.account);
+                if let Target::Device {
+                    server, account, ..
+                } = &mut target
+                {
+                    if server.addr != peerdesk_net::rendezvous::OFFICIAL_SERVER.addr {
+                        account.clone_from(&self.server.account);
+                    }
                 }
                 let pin = match target {
                     Target::Addr { .. } => self.form.pin.clone(),
                     Target::Device { .. } => String::new(),
                 };
+                let password = std::mem::take(&mut self.form_password);
+                let change = self.cloud_change(&target, &password);
+                self.remember_password = false;
                 let remember = Some(Remember {
                     addr: self.form.remembered(),
                     pin,
-                    password: self.remember_password.then(|| self.form_password.clone()),
+                    change,
                 });
-                self.connect(target, remember);
+                self.cloud.lookup = None;
+                self.connect(
+                    Origin {
+                        target,
+                        password,
+                        binding: None,
+                    },
+                    remember,
+                );
             }
             Err(e) => {
                 // 表单的错误就近显示在连接按钮下面
@@ -2608,8 +2668,11 @@ impl App {
                     };
                     if let Ok(access) = &self.access {
                         self.start_session(
-                            target,
-                            access.self_password().to_owned(),
+                            Origin {
+                                target,
+                                password: access.self_password().to_owned(),
+                                binding: None,
+                            },
                             Intent::Remote,
                             None,
                             true,
@@ -3189,11 +3252,22 @@ impl App {
         if self.focus_if_open(&self.device_title(&device), intent) {
             return;
         }
-        self.form_password = match self.saved_passwords.get(&device.addr) {
-            Ok(password) => password.unwrap_or_default().to_owned(),
-            Err(error) => {
-                self.status = Status::error(vault_error(&error, self.s));
-                String::new()
+        self.cloud.lookup = None;
+        self.remember_password = false;
+        let managed = device.via_server()
+            && self.server.server(self.s).is_ok_and(|s| {
+                s.addr == peerdesk_net::rendezvous::OFFICIAL_SERVER.addr
+                    || self.account.scope(s).is_some()
+            });
+        self.form_password = if managed {
+            String::new()
+        } else {
+            match self.saved_passwords.get(&device.addr) {
+                Ok(password) => password.unwrap_or_default().to_owned(),
+                Err(error) => {
+                    self.status = Status::error(vault_error(&error, self.s));
+                    String::new()
+                }
             }
         };
         self.form.addr = device.code().0;
@@ -3273,7 +3347,10 @@ impl App {
                     ));
                 }
             }),
-            Act::Favorite(id, on) => self.book.set_favorite(id, on, now),
+            Act::Favorite(id, on) => self
+                .book
+                .set_favorite(id, on, now)
+                .map(|()| self.sync_contact(id)),
             Act::Move(id, group) => self.book.move_device(id, group, now),
             Act::Copy(id) => {
                 if let Some(addr) = self.book.device(id).map(|d| d.addr.clone()) {
@@ -3304,8 +3381,21 @@ impl App {
         if self.removal.is_some() {
             self.removal_prompt(ctx, p);
         } else if let Some(editor) = &mut self.editing {
+            let previous = if let Editing::RenameDevice(id) = editor.target {
+                self.book
+                    .device(id)
+                    .filter(|d| d.favorite)
+                    .map(|d| (id, d.title()))
+            } else {
+                None
+            };
             if editor.finished(ctx, p, self.s, &mut self.book) {
                 self.editing = None;
+                if let Some((id, name)) = previous {
+                    if self.book.device(id).is_some_and(|d| d.title() != name) {
+                        self.sync_contact(id);
+                    }
+                }
             }
         } else {
             self.update_prompt(ctx, p);
@@ -3607,6 +3697,7 @@ impl App {
                 ui.label(RichText::new(s.font_fallback_missing).color(colors.text))
             });
         }
+        self.account_card(ui, p);
         row(
             ui,
             s.language,
@@ -3754,8 +3845,14 @@ impl App {
             // 自建服务器、指纹、会员令牌收在“高级”里；填了自己的服务器时默认展开
             let mut save = false;
             let mut official = false;
+            let mut changed = false;
+            let jump = std::mem::take(&mut self.signin.jump_to_server);
+            if jump {
+                ui.scroll_to_cursor(Some(Align::Min));
+            }
             egui::CollapsingHeader::new(text(s.section_advanced, font::BODY, Weight::Semibold))
                 .id_salt("server-advanced")
+                .open(jump.then_some(true))
                 .default_open(self.server.is_custom())
                 .show(ui, |ui| {
                     ui.label(text(s.own_server, font::BODY, Weight::Semibold));
@@ -3773,6 +3870,7 @@ impl App {
                         ui.add_space(space::S4);
                         let _ = muted(ui, p, label);
                         let r = big_input(ui, p, value, "", secret);
+                        changed |= !secret && r.changed();
                         save |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     }
                     ui.add_space(space::S8);
@@ -3786,6 +3884,10 @@ impl App {
                         }
                     });
                 });
+            if changed || official {
+                self.clear_custom_login();
+            }
+            self.custom_account_row(ui, p);
             if official {
                 self.server.use_official();
                 save = true;
@@ -3996,8 +4098,11 @@ impl App {
                     };
                     if let Ok(access) = &self.access {
                         self.start_session(
-                            target,
-                            access.self_password().to_owned(),
+                            Origin {
+                                target,
+                                password: access.self_password().to_owned(),
+                                binding: None,
+                            },
                             Intent::Remote,
                             None,
                             true,
@@ -4276,6 +4381,7 @@ impl eframe::App for App {
         {
             self.device_code = Some(code);
         }
+        self.poll_cloud();
         self.poll_presence(ctx);
         self.poll_update(ctx);
 
@@ -4501,9 +4607,12 @@ impl eframe::App for App {
             if let Err(e) = self.book.learn_fingerprint(&r.addr, &peer_id) {
                 self.status = Status::error(book_error(&e, s));
             }
-            // 记住密码：加密保存；没勾时删掉以前保存的
-            if let Err(e) = self.saved_passwords.set(&r.addr, r.password.as_deref()) {
-                self.status = Status::error(vault_error(&e, s));
+            if let Some((scope, secret)) = r.change {
+                self.queue_cloud(super::account::Job::Write {
+                    scope,
+                    code: r.addr,
+                    secret: Some((secret, peer_id)),
+                });
             }
         }
     }

@@ -75,6 +75,14 @@ impl DeviceMenu<'_> {
             self.group_choices(ui, p, s, acts);
         });
         ui.separator();
+        let forget = if s.lang == super::Lang::Zh {
+            "清除已记住的密码"
+        } else {
+            "Forget saved password"
+        };
+        if ui.add(item(p, icon::X, forget)).clicked() {
+            acts.push(Act::AskRemove(super::removal::Target::Password(id)));
+        }
         if ui.add(remove(p, s.forget_device)).clicked() {
             acts.push(Act::AskRemove(super::removal::Target::Device(id)));
         }

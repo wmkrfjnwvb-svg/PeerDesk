@@ -1,0 +1,302 @@
+//! 设备列表、同账号在线设备和按次读取的远控密码。只传设备码、名称和收藏状态。
+//! 密码单独请求，必须绑定原登录会话及远端 32 字节完整指纹。
+use super::*;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::gui) enum Scope {
+    Official(String),
+    Custom(Server, u64),
+}
+
+#[derive(Deserialize)]
+pub(in crate::gui) struct Peer {
+    pub name: String,
+    pub platform: String,
+    pub code: String,
+    pub last_seen: u64,
+}
+#[derive(Deserialize)]
+pub(in crate::gui) struct Contact {
+    pub code: String,
+    pub name: String,
+    pub favorite: bool,
+}
+#[derive(Default)]
+pub(in crate::gui) struct Directory {
+    pub peers: Vec<Peer>,
+    pub contacts: Vec<Contact>,
+}
+
+pub(in crate::gui) struct RemoteSecret {
+    pub password: String,
+    pub fingerprint: [u8; 32],
+}
+
+pub(in crate::gui) enum Job {
+    Context(Option<String>),
+    Read {
+        scope: Scope,
+        code: String,
+        reply: mpsc::Sender<Result<Option<RemoteSecret>, Failure>>,
+    },
+    Write {
+        scope: Scope,
+        code: String,
+        secret: Option<(String, String)>,
+    },
+    Contact {
+        scope: Scope,
+        code: String,
+        save: Option<(String, bool)>,
+    },
+}
+
+pub(in crate::gui) fn valid_code9(code: &str) -> bool {
+    code.len() == 9 && code.bytes().all(|c| c.is_ascii_digit())
+}
+pub(in crate::gui) fn persistent_password(value: &str) -> bool {
+    const MOBILE_TEMPORARY: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let one_time_mobile = value.len() == 10 && value.bytes().all(|c| MOBILE_TEMPORARY.contains(&c));
+    value.len() <= 1024
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
+        && !crate::gui::password::is_valid(value)
+        && !one_time_mobile
+}
+
+pub(super) fn parse_pin(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 {
+        return None;
+    }
+    peerdesk_net::identity::parse_hex(value)
+        .ok()
+        .filter(|id| *id != [0; 32])
+}
+impl State {
+    pub fn scope(&self, server: Server, now: u64) -> Option<Scope> {
+        if server.addr == OFFICIAL_SERVER.addr {
+            return self
+                .profile
+                .as_ref()
+                .filter(|_| self.ready(now))
+                .map(|p| Scope::Official(p.session.clone()));
+        }
+        self.custom
+            .as_ref()
+            .filter(|c| c.server == server && c.until > now)
+            .map(|c| Scope::Custom(server, c.id))
+    }
+}
+
+impl Account {
+    pub fn scope(&self, server: Server) -> Option<Scope> {
+        self.tickets.lock().state.scope(server, unix_now())
+    }
+    pub fn queue(&self, job: Job) -> bool {
+        self.tx.send(Command::Data(job)).is_ok()
+    }
+    pub fn context(&mut self, code: Option<String>) {
+        if code != self.code {
+            self.code = code.clone();
+            self.queue(Job::Context(code));
+        }
+    }
+}
+
+impl<A: Transport, V: Store> Worker<A, V> {
+    pub(super) fn directory(&mut self, name: &str, code: &str, now: u64) -> Result<(), Failure> {
+        if !code.is_empty() && !valid_code9(code) {
+            return Err(Failure::Invalid);
+        }
+        let name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect();
+        let name = if name.trim().is_empty() {
+            "PeerDesk"
+        } else {
+            name.as_str()
+        };
+        let peers = self.authorized(
+            "/device/peers",
+            Method::PUT,
+            Some(json!({"name":name,"code":code})),
+            now,
+        )?;
+        let mut peers: Vec<Peer> =
+            serde_json::from_value(peers.get("devices").cloned().ok_or(Failure::Protocol)?)
+                .map_err(|_| Failure::Protocol)?;
+        peers.retain(|p| p.code.is_empty() || (valid_code9(&p.code) && p.code != code));
+        let book = self.authorized("/device/book", Method::GET, None, now)?;
+        let mut contacts: Vec<Contact> =
+            serde_json::from_value(book.get("devices").cloned().ok_or(Failure::Protocol)?)
+                .map_err(|_| Failure::Protocol)?;
+        contacts.retain(|p| valid_code9(&p.code));
+        self.state.directory = std::sync::Arc::new(Directory { peers, contacts });
+        Ok(())
+    }
+
+    fn password_api(
+        &mut self,
+        scope: &Scope,
+        code: &str,
+        method: Method,
+        body: Option<Value>,
+        now: u64,
+    ) -> Result<Value, Failure> {
+        if !valid_code9(code) {
+            return Err(Failure::Invalid);
+        }
+        match scope {
+            Scope::Official(_)
+                if self.state.scope(OFFICIAL_SERVER, now).as_ref() == Some(scope) =>
+            {
+                self.authorized(&format!("/device/passwords/{code}"), method, body, now)
+            }
+            Scope::Custom(server, _) if self.state.scope(*server, now).as_ref() == Some(scope) => {
+                let c = self.state.custom.as_ref().ok_or(Failure::Custom)?;
+                let result = self.api.send(
+                    method,
+                    &format!("{}/passwords/{code}", c.base),
+                    Some(&c.token),
+                    body,
+                );
+                if matches!(result, Err(Failure::Unauthorized)) {
+                    self.state.custom = None;
+                    return Err(Failure::Custom);
+                }
+                result
+            }
+            Scope::Official(_) | Scope::Custom(_, _) => Err(Failure::Invalid),
+        }
+    }
+    pub(super) fn read_password(
+        &mut self,
+        scope: &Scope,
+        code: &str,
+        now: u64,
+    ) -> Result<Option<RemoteSecret>, Failure> {
+        let data = match self.password_api(scope, code, Method::GET, None, now) {
+            Err(Failure::Missing) => return Ok(None),
+            result => result?,
+        };
+        let password = data
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|p| persistent_password(p))
+            .ok_or(Failure::Protocol)?;
+        let fingerprint = data
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .and_then(parse_pin)
+            .ok_or(Failure::Protocol)?;
+        Ok(Some(RemoteSecret {
+            password: password.to_owned(),
+            fingerprint,
+        }))
+    }
+    pub(super) fn write_password(
+        &mut self,
+        scope: &Scope,
+        code: &str,
+        secret: Option<(&str, &str)>,
+        now: u64,
+    ) -> Result<(), Failure> {
+        if let Some((password, fingerprint)) = secret {
+            if !persistent_password(password) || parse_pin(fingerprint).is_none() {
+                return Err(Failure::Invalid);
+            }
+            self.password_api(
+                scope,
+                code,
+                Method::PUT,
+                Some(json!({"password":password,"fingerprint":fingerprint})),
+                now,
+            )?;
+        } else {
+            match self.password_api(scope, code, Method::DELETE, None, now) {
+                Ok(_) | Err(Failure::Missing) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_job(&mut self, job: Job, now: u64) -> Result<(), Failure> {
+        match job {
+            Job::Context(code) => {
+                self.code = code;
+                self.state.directory = Default::default();
+            }
+            Job::Read { scope, code, reply } => {
+                let _ = reply.send(self.read_password(&scope, &code, now));
+                return Ok(());
+            }
+            Job::Write {
+                scope,
+                code,
+                secret,
+            } => {
+                return self.write_password(
+                    &scope,
+                    &code,
+                    secret.as_ref().map(|(p, f)| (p.as_str(), f.as_str())),
+                    now,
+                );
+            }
+            Job::Contact { scope, code, save } => {
+                if self.state.scope(OFFICIAL_SERVER, now).as_ref() != Some(&scope)
+                    || !valid_code9(&code)
+                {
+                    return Err(Failure::Invalid);
+                }
+                let (method, body) = if let Some((name, favorite)) = save {
+                    let name: String = name
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(40)
+                        .collect();
+                    (Method::PUT, Some(json!({"name":name,"favorite":favorite})))
+                } else {
+                    (Method::DELETE, None)
+                };
+                self.authorized(&format!("/device/book/{code}"), method, body, now)?;
+            }
+        }
+        self.poll_directory(now)
+    }
+    pub(super) fn poll_directory(&mut self, now: u64) -> Result<(), Failure> {
+        if self.state.ready(now) {
+            if let Some(code) = self.code.clone() {
+                let name = crate::local::device_name();
+                self.directory(&name, &code, now)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::gui) struct Binding {
+    pub scope: Scope,
+    pub fingerprint: [u8; 32],
+}
+impl Tickets {
+    pub fn prepare(&self, target: &mut Target, binding: Option<&Binding>) -> bool {
+        let snapshot = self.lock();
+        let now = unix_now();
+        if let Some(binding) = binding {
+            let Target::Device { server, device, .. } = target else {
+                return false;
+            };
+            if snapshot.state.scope(*server, now).as_ref() != Some(&binding.scope) {
+                return false;
+            }
+            *device = peerdesk_net::rendezvous::Lookup::Device(binding.fingerprint);
+        }
+        snapshot.state.attach(target, now)
+    }
+}
