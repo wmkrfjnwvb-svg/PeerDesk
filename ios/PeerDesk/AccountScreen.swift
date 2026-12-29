@@ -2,6 +2,10 @@ import SwiftUI
 
 struct AccountScreen: View {
     @EnvironmentObject private var account: Account
+    @EnvironmentObject private var session: Session
+    @State private var phone = ""
+    @State private var sms: SMSChallenge?
+    @State private var smsFailed = false
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var methods: LoginMethods?
@@ -27,6 +31,11 @@ struct AccountScreen: View {
                 if let message = account.message {
                     Label(message, systemImage: "info.circle")
                         .font(.callout).foregroundStyle(Color.peerMuted)
+                }
+                NavigationLink {
+                    SettingsScreen(session: session, network: true)
+                } label: {
+                    Label("Use a self-hosted server", systemImage: "server.rack").frame(minHeight: 44)
                 }
                 Divider()
                 Text("Sign in on multiple devices to share your account list. Connecting still requires remote authorization.")
@@ -74,6 +83,25 @@ struct AccountScreen: View {
             Label(user.name, systemImage: "person.crop.circle.fill").font(.headline)
             Text(verbatim: user.id).font(.caption.monospaced()).foregroundStyle(Color.peerMuted)
                 .textSelection(.enabled)
+            if user.signalCredential == nil {
+                Text("Cannot verify the official server yet. Try again in a minute.")
+                    .font(.footnote).foregroundStyle(Color.peerWarning)
+            }
+            if let plan = user.membership {
+                Text(plan.vip ? "VIP membership" : "Free plan").font(.headline).foregroundStyle(Color.peerAction)
+                if plan.vip && plan.expires_at > 0 {
+                    LabeledContent("Expires", value: Date(timeIntervalSince1970: Double(plan.expires_at)).formatted(date: .abbreviated, time: .omitted))
+                }
+                if plan.unlimited {
+                    Text("Unlimited VIP relay")
+                } else {
+                    LabeledContent("Relay left this month") {
+                        Text(verbatim: String(format: "%.2f / %.0f GB", Double(plan.remaining_bytes) / 1000000000,
+                                              Double(plan.monthly_bytes) / 1000000000))
+                    }
+                }
+                Text("P2P is preferred and uses no relay data.").font(.footnote).foregroundStyle(Color.peerMuted)
+            }
             Button(role: .destructive) { confirmingSignOut = true } label: {
                 Text("Sign out on this device").frame(minHeight: 44)
             }
@@ -90,12 +118,36 @@ struct AccountScreen: View {
             if loading || !loaded {
                 ProgressView("Checking sign-in options…").frame(minHeight: 44)
             } else {
-                if let title = methods?.title {
+                if methods?.sms == true {
+                    if let sms {
+                        SecureField("6-digit SMS code", text: $code)
+                            .textContentType(.oneTimeCode).keyboardType(.numberPad)
+                            .privacySensitive().focused($enteringCode).fieldStyle(enteringCode)
+                        Button("Sign in") {
+                            account.login(sms, code: code)
+                            code = ""
+                            enteringCode = false
+                        }.buttonStyle(PeerActionStyle()).disabled(!SMSChallenge.validCode(code))
+                        Button("Change number or resend", action: cancel).frame(minHeight: 44)
+                    } else {
+                        TextField("Mobile number (+86)", text: $phone).keyboardType(.phonePad)
+                            .textContentType(.telephoneNumber).privacySensitive().fieldStyle(false)
+                        Button("Send code") {
+                            let number = phone
+                            Task { await sendCode(number) }
+                        }.buttonStyle(PeerActionStyle()).disabled(!SMSChallenge.validPhone(phone))
+                    }
+                    if smsFailed {
+                        Text("Check the number or try again in a minute.").foregroundStyle(Color.peerWarning)
+                    }
+                }
+                if methods?.wechat == true && sms == nil {
+                    let title = String(localized: "Sign in with WeChat")
                     Button(action: start) {
                         Label(title, systemImage: "arrow.up.right.square")
                             .font(.body.weight(.semibold)).frame(maxWidth: .infinity)
                     }.buttonStyle(PeerActionStyle())
-                } else {
+                } else if methods?.sms != true {
                     Label("Sign-in unavailable.", systemImage: "exclamationmark.circle")
                         .foregroundStyle(Color.peerWarning)
                 }
@@ -172,6 +224,19 @@ struct AccountScreen: View {
         cancel()
     }
 
+    private func sendCode(_ number: String) async {
+        guard SMSChallenge.validPhone(number), !loading, !AppRuntime.offline else { return }
+        loading = true
+        defer { loading = false }
+        smsFailed = false
+        do {
+            let result: SMSChallenge = try await AccountAPI.send("auth/sms/send", "POST", body: ["phone": number])
+            guard !result.challenge.isEmpty else { throw AccountError.invalid }
+            sms = result
+            enteringCode = true
+        } catch { smsFailed = true }
+    }
+
     private func load() async {
         guard !loading else { return }
         loading = true
@@ -197,5 +262,8 @@ struct AccountScreen: View {
         enteringCode = false
         code = ""
         request = nil
+        sms = nil
+        smsFailed = false
+        if account.profile != nil { phone = "" }
     }
 }

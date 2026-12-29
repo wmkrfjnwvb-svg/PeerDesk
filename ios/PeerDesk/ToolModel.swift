@@ -136,18 +136,18 @@ struct RemoteEntry: Decodable, Identifiable {
 }
 
 enum ToolEvent: Decodable {
-    case ready, places([RemotePlace]), listing(String, [RemoteEntry], Bool), created(String)
+    case verified(String), ready, places([RemotePlace]), listing(String, [RemoteEntry], Bool), created(String)
     case progress(UInt64, UInt64), uploaded(String), downloaded(String, String)
     case screen(TerminalFrame), error(String), ended(String), unknown
 
     private enum Key: String, CodingKey {
-        case type, path, items, truncated, name, done, total, message
+        case type, path, items, truncated, name, done, total, message, fingerprint
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
         switch try c.decode(String.self, forKey: .type) {
-        case "ready": self = .ready
+        case "ready": self = try c.decodeIfPresent(String.self, forKey: .fingerprint).map(Self.verified) ?? .ready
         case "created": self = .created(try c.decode(String.self, forKey: .name))
         case "places": self = .places(try c.decode([RemotePlace].self, forKey: .items))
         case "list":

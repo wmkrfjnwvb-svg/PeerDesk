@@ -13,7 +13,7 @@ import java.util.UUID
 
 /** Tools never run a local shell. Only the authenticated connection carries commands. */
 internal interface ToolConnection {
-    fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long
+    fun start(directory: String, server: String, code: String, password: String, relay: String, pin: String, terminal: Boolean): Long
     fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
     fun poll(handle: Long): String?
     fun stop(handle: Long)
@@ -21,7 +21,7 @@ internal interface ToolConnection {
 
 internal object ToolNative : ToolConnection {
     init { System.loadLibrary("peerdesk_mobile") }
-    external override fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long
+    external override fun start(directory: String, server: String, code: String, password: String, relay: String, pin: String, terminal: Boolean): Long
     external override fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
     external override fun poll(handle: Long): String?
     external override fun stop(handle: Long)
@@ -89,6 +89,7 @@ internal class MobileToolModel(
     private var staging: File? = null
     private var stack = listOf<String>()
     private var nextStack = listOf<String>()
+    var fingerprint = ""; private set
     var ready by mutableStateOf(false); private set
     var ended by mutableStateOf(false); private set
     var notice by mutableStateOf<ToolNotice?>(null); private set
@@ -109,9 +110,9 @@ internal class MobileToolModel(
     val ancestors: List<String> get() = stack
     private fun message(id: Int, vararg args: Any) = application.getString(id, *args)
 
-    fun open(server: String, code: String, password: String, terminal: Boolean) {
+    fun open(server: String, code: String, password: String, terminal: Boolean, relay: String = "", pin: String = "") {
         if (handle != 0L || ended) return
-        val h = connection.start(application.filesDir.absolutePath, server, code, password, terminal)
+        val h = connection.start(application.filesDir.absolutePath, server, code, password, relay, pin, terminal)
         if (h == 0L) {
             ended = true
             notice = ToolNotice(message(R.string.mt_start_failed), true)
@@ -138,7 +139,7 @@ internal class MobileToolModel(
         when (event.getString("type")) {
             // The link is authenticated before the host starts its shell. Sending
             // resize now would generate a local blank frame in the Rust worker.
-            "ready" -> { ready = !terminal; notice = null }
+            "ready" -> { fingerprint = event.optString("fingerprint"); ready = !terminal; notice = null }
             "places" -> {
                 val items = event.getJSONArray("items")
                 places = List(items.length()) {

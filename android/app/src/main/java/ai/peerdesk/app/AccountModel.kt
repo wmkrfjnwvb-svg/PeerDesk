@@ -14,7 +14,7 @@ private const val TOKEN = "sealed-refresh"
 private const val LOCAL = "local-book"
 
 // 同一进程中即使 Activity 重建，也共用串行的凭据轮换。
-private object AccountService {
+internal object AccountService {
     private var instance: AccountClient? = null
 
     @Synchronized fun get(app: Application): AccountClient {
@@ -55,6 +55,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         prefs.edit { putString(layoutKey(user), layout.encode()) }
     }
 
+    var peers by mutableStateOf<List<AccountPeer>>(emptyList())
+        private set
     var remote by mutableStateOf<List<BookDevice>?>(null)
         private set
     var owner by mutableStateOf<Profile?>(null)
@@ -62,6 +64,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     var methods by mutableStateOf<Methods?>(null)
         private set
     var pending by mutableStateOf<Approval?>(null)
+        private set
+    var sms by mutableStateOf<SmsChallenge?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
@@ -78,6 +82,75 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 restoring = false
             }
+        }
+    }
+
+    // Lifecycle foreground checks share the same serialized operation as book edits.
+    suspend fun refreshWhileActive(official: Boolean, code: String) {
+        var updateAt = 0L
+        while (currentCoroutineContext().isActive) {
+            val current = owner ?: return
+            if (busy) {
+                delay(1000)
+                continue
+            }
+            val report = official && SystemClock.elapsedRealtime() >= updateAt
+            val wait = if (official) minOf(client.nextRefresh(), updateAt - SystemClock.elapsedRealtime())
+                else client.nextRefresh()
+            if (wait > 0) {
+                delay(wait)
+                continue
+            }
+            if (report) updateAt = SystemClock.elapsedRealtime() + 60000
+            try {
+                withContext(Dispatchers.IO) { client.restore() }
+                if (report) {
+                    val others = withContext(Dispatchers.IO) {
+                        client.reloadProfile(current)
+                        client.peers(current, android.os.Build.MODEL, code)
+                    }
+                    if (owner?.session != current.session) return
+                    peers = others
+                    val devices = withContext(Dispatchers.IO) { client.book(current) }
+                    if (!busy && owner?.session == current.session) {
+                        remote = devices
+                        remoteLayout = readLayout(current).retain(devices)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Unauthorized) {
+                if (owner?.session == current.session) forgetSession()
+                return
+            } catch (_: Exception) {
+                // A missed presence update must not break a working connection.
+            }
+            if (owner?.session == current.session && !busy) owner = client.currentProfile()
+            delay(1000)
+        }
+    }
+
+    private fun forgetSession() {
+        owner = null
+        remote = null
+        peers = emptyList()
+        remoteLayout = DeviceOrganization()
+        issue = R.string.account_expired
+    }
+
+    fun sendSms(phone: String) {
+        if (owner != null || methods?.sms != true || !phone.matches(phonePattern)) return
+        runRequest(R.string.account_sms_failed) {
+            sms = withContext(Dispatchers.IO) { client.sendSms(phone) }
+        }
+    }
+
+    fun verifySms(code: String) {
+        val current = sms ?: return
+        runRequest(R.string.account_sms_denied) {
+            owner = withContext(Dispatchers.IO) { client.loginSms(current, code) }
+            methods = null
+            sms = null
         }
     }
 
@@ -123,6 +196,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     fun cancel() {
         if (!busy) {
             pending = null
+            sms = null
             issue = null
         }
     }
@@ -141,6 +215,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         if (busy) return
         owner = null
         remote = null
+        peers = emptyList()
         remoteLayout = DeviceOrganization()
         runRequest(R.string.account_logout_error) {
             withContext(Dispatchers.IO) { client.logout(current) }
@@ -157,11 +232,10 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
                 val updated = if (edit != null && layout.group(newGroup) != null) layout.move(edit.code, newGroup) else layout
                 organize(true, updated.retain(devices))
                 remote = devices
+                if (edit == null) peers = withContext(Dispatchers.IO) { client.peers(current) }
+                owner = client.currentProfile()
             } catch (_: Unauthorized) {
-                owner = null
-                remote = null
-                remoteLayout = DeviceOrganization()
-                issue = R.string.account_expired
+                forgetSession()
             }
         }
     }

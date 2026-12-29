@@ -2,7 +2,7 @@
     <string name="device_control">Remote control</string>
     <string name="device_terminal">Terminal</string>
     <string name="device_files">Files</string>
-    <string name="device_save_failed">This phone could not save your password. Check the device lock settings.</string>
+    <string name="device_save_failed">Could not sync this password. Sign in to the selected server and use a permanent password.</string>
     <string name="device_all">All</string>
     <string name="device_starred">Favorites</string>
     <string name="device_empty_title">No saved devices</string>
@@ -27,13 +27,13 @@
     <string name="mobile_auto">System</string>
     <string name="mobile_light">Light</string>
     <string name="mobile_dark">Dark</string>
-    <string name="mobile_credentials">Saved passwords</string>
+    <string name="mobile_credentials">Legacy passwords on this device</string>
     <plurals name="mobile_credential_count">
         <item quantity="one">%1$d device · Stored only on this phone</item>
         <item quantity="other">%1$d devices · Stored only on this phone</item>
     </plurals>
-    <string name="mobile_clear_credentials">Clear saved passwords</string>
-    <string name="mobile_clear_confirm">You will need to enter a password the next time you connect to each device.</string>
+    <string name="mobile_clear_credentials">Clear legacy passwords on this device</string>
+    <string name="mobile_clear_confirm">Cloud passwords are unaffected.</string>
     <string name="mobile_clear">Clear</string>
     <string name="mobile_gestures">Gestures and input</string>
     <string name="mobile_check">Check for updates</string>

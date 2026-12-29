@@ -29,7 +29,7 @@ struct PasswordTarget: Hashable {
 
 protocol DevicePasswords {
     func read(_ target: PasswordTarget) throws -> String?
-    func write(_ password: String?, for target: PasswordTarget) throws
+    func deleteLegacy(_ target: PasswordTarget) throws
     func clear(owner: String?) throws
 }
 
@@ -63,19 +63,10 @@ struct LocalPasswords: DevicePasswords {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw AccountError.storage }
     }
 
-    func write(_ password: String?, for target: PasswordTarget) throws {
-        let key = query(target)
-        guard let password else { return try remove(key) }
-        guard !password.isEmpty, !password.utf8.contains(0) else { throw AccountError.invalid }
-        let attributes: [String: Any] = [
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecValueData as String: Data(password.utf8)
-        ]
-        let result = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
-        if result == errSecItemNotFound {
-            let item = key.merging(attributes) { _, new in new }
-            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw AccountError.storage }
-        } else if result != errSecSuccess { throw AccountError.storage }
+    // Legacy credentials can still be read and removed. No new password
+    // material is written to this device.
+    func deleteLegacy(_ target: PasswordTarget) throws {
+        try remove(query(target))
     }
 
     func clear(owner: String?) throws {

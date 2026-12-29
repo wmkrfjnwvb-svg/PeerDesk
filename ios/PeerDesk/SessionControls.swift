@@ -24,7 +24,7 @@ struct LinkSample: Decodable {
 }
 
 enum SessionEvent: Decodable {
-    case connected(String?)
+    case connected(String?, String = "")
     case peer(String?, String?)
     case quality(LinkSample)
     case switchFailed(String?)
@@ -35,14 +35,14 @@ enum SessionEvent: Decodable {
     case unknown
 
     private enum Key: String, CodingKey {
-        case type, name, os, text, route, rtt_ms, fps, attempt, ok, restricted, why
+        case type, name, os, text, route, fingerprint, rtt_ms, fps, attempt, ok, restricted, why
     }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: Key.self)
         switch try fields.decode(String.self, forKey: .type) {
         case "connected":
-            self = .connected(try fields.decodeIfPresent(String.self, forKey: .route))
+            self = .connected(try fields.decodeIfPresent(String.self, forKey: .route), try fields.decodeIfPresent(String.self, forKey: .fingerprint) ?? "")
         case "peer":
             self = .peer(try fields.decodeIfPresent(String.self, forKey: .name),
                          try fields.decodeIfPresent(String.self, forKey: .os))

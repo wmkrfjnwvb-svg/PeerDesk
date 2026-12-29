@@ -21,7 +21,7 @@ typedef bool (*PDPresent)(uintptr_t, const PDPacket *);
 typedef void (*PDRelease)(uintptr_t);
 
 // Transfers one renderer reference to Rust even if validation fails.
-PDHandle *pd_start(const char *directory, const char *server, const char *code, const char *password,
+PDHandle *pd_start(const char *directory, const char *server, const char *code, const char *password, const char *relay, const char *pin,
                    uintptr_t renderer, PDPresent present, PDRelease release);
 char *pd_poll(const PDHandle *);
 // Accepted requests finish through a connected or switch_failed poll event.
@@ -37,7 +37,7 @@ void pd_stop(PDHandle *);
 // Independent authenticated tools. All calls are issued on the main thread.
 // pd_tool_poll returns owned UTF-8 JSON or NULL, released via pd_free_string.
 typedef struct PDTool PDTool;
-PDTool *pd_tool_start(const char *directory, const char *server, const char *code, const char *password,
+PDTool *pd_tool_start(const char *directory, const char *server, const char *code, const char *password, const char *relay, const char *pin,
                       bool terminal);
 bool pd_tool_send(PDTool *, const char *op, const char *a, const char *b, const char *c);
 char *pd_tool_poll(PDTool *);

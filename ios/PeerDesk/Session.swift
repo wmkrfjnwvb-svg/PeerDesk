@@ -59,6 +59,28 @@ final class Session: ObservableObject {
     @Published private(set) var passwordNotice = ""
     private let passwords: any DevicePasswords
     private let defaults: UserDefaults
+    weak var account: Account?
+    @Published var customLogin: SelfHosted? {
+        didSet {
+            guard idle, !officialServer(form.endpoint) else { return }
+            form.password = ""
+            pausedDraft = nil
+            restorePassword()
+        }
+    }
+    private var authenticatedPin = ""
+    private var cloud: CloudPassword?
+    private var saving = false
+    private var generation = UUID()
+    private var vault: PasswordVault? {
+        if officialServer(form.endpoint) {
+            guard let account, let profile = account.profile, owner == profile.id else { return nil }
+            return .official(account, profile.session)
+        }
+        guard let customLogin, !customLogin.credential(for: form.endpoint).isEmpty else { return nil }
+        return .custom(customLogin, form.endpoint)
+    }
+    @Published var needsLogin = false
     private var owner: String?
     // An app switch can also be a trip to the website or the document picker.
     // Keep this draft in process memory only, and only for exactly the same target.
@@ -110,6 +132,7 @@ final class Session: ObservableObject {
         guard owner != value else { return }
         stop()
         clearTransfers()
+        customLogin = nil
         owner = value
         pausedDraft = nil
         form.password = ""
@@ -120,7 +143,10 @@ final class Session: ObservableObject {
     func edit(code: String? = nil, server: String? = nil) {
         guard idle else { return }
         let previous = target
-        if let server { form.server = server }
+        if let server {
+            if form.endpoint != server.trimmingCharacters(in: .whitespacesAndNewlines) { customLogin = nil }
+            form.server = server
+        }
         if let code { form.code = code }
         notice = ""
         if previous != target {
@@ -153,6 +179,9 @@ final class Session: ObservableObject {
     }
 
     private func restorePassword() {
+        generation = UUID()
+        saving = false
+        cloud = nil
         remember = false
         passwordNotice = ""
         guard let target else { return }
@@ -160,24 +189,61 @@ final class Session: ObservableObject {
             if let saved = try passwords.read(target) {
                 form.password = saved
                 remember = true
+                return
             }
-        } catch { keychainFailed() }
+        } catch { keychainFailed(); return }
+        guard let vault, !AppRuntime.offline else { return }
+        let request = generation
+        Task {
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+                guard generation == request, idle, form.password.isEmpty else { return }
+                guard let saved = try await vault.read(target.code), generation == request, idle, form.password.isEmpty else { return }
+                cloud = saved
+                form.password = saved.password
+                remember = true
+            } catch {
+                if generation == request { passwordFailure() }
+            }
+        }
+    }
+
+    private func passwordFailure() {
+        passwordNotice = String(localized: "Password sync failed. Sign in to the selected server and use a permanent password.")
+    }
+
+    private func updateCloud(_ saved: CloudPassword?, target: PasswordTarget) {
+        guard let vault, !AppRuntime.offline else { passwordFailure(); return }
+        let request = generation
+        Task {
+            do { try await vault.write(saved, code: target.code) }
+            catch { if generation == request { passwordFailure() } }
+        }
     }
 
     func setRemember(_ enabled: Bool) {
         guard idle else { return }
+        if enabled && vault == nil { passwordFailure(); return }
+        generation = UUID()
+        passwordNotice = ""
         if !enabled, let target {
-            do { try passwords.write(nil, for: target) }
+            do { try passwords.deleteLegacy(target) }
             catch { keychainFailed(); return }
+            if vault != nil { updateCloud(nil, target: target) }
+        }
+        if !enabled && cloud != nil {
+            cloud = nil
+            form.password = ""
         }
         remember = enabled
-        passwordNotice = ""
+        saving = enabled
     }
 
     func forgetPasswords() {
         guard idle else { return }
         do {
             try passwords.clear(owner: owner)
+            if cloud != nil { return }
             pausedDraft = nil
             form.password = ""
             remember = false
@@ -192,6 +258,8 @@ final class Session: ObservableObject {
     }
 
     func deviceLocked() {
+        generation = UUID()
+        cloud = nil
         clearTransfers()
         pausedDraft = nil
         form.password = ""
@@ -205,13 +273,15 @@ final class Session: ObservableObject {
         else if remember { restorePassword() }
     }
 
-    // Only a successful authentication can replace a known-good keychain password.
+    // Existing Keychain entries remain local. Only an explicit opt-in can
+    // upload a password, and only after the remote host authenticated.
     func rememberAuthenticatedPassword() {
-        guard remember, form.ready, let target else { return }
-        do {
-            try passwords.write(form.password, for: target)
-            passwordNotice = ""
-        } catch { keychainFailed() }
+        guard remember, saving, form.ready, let target else { return }
+        saving = false
+        let secret = CloudPassword(password: form.password, fingerprint: authenticatedPin)
+        guard secret.valid else { passwordFailure(); return }
+        cloud = secret
+        updateCloud(secret, target: target)
     }
 
     func remove(_ device: RecentDevice) {
@@ -279,6 +349,22 @@ final class Session: ObservableObject {
             return
         }
         #endif
+        authenticatedPin = ""
+        let pin = cloud?.fingerprint ?? ""
+        let credential: String
+        if officialServer(form.endpoint) {
+            guard let profile = account?.profile, profile.id == owner else {
+                needsLogin = true
+                return
+            }
+            guard let verified = profile.signalCredential else {
+                notice = String(localized: "Cannot verify the official server yet. Try again in a minute.")
+                return
+            }
+            credential = verified
+        } else {
+            credential = customLogin?.credential(for: form.endpoint) ?? ""
+        }
         let storage: URL
         do {
             storage = try FileManager.default.url(for: .applicationSupportDirectory,
@@ -288,7 +374,7 @@ final class Session: ObservableObject {
             return
         }
         if action != .desktop {
-            guard let client = ToolSession(storage: storage, form: form, action: action) else {
+            guard let client = ToolSession(storage: storage, form: form, action: action, relay: credential, pin: pin) else {
                 notice = String(localized: "Check the device code and password.")
                 return
             }
@@ -296,13 +382,16 @@ final class Session: ObservableObject {
                 guard let self, let client, self.tool === client else { return }
                 self.recordTransfer(record)
             }
-            client.onReady = { [weak self] in self?.authenticated(name: nil, os: nil) }
+            client.onReady = { [weak self, weak client] in
+                self?.authenticatedPin = client?.fingerprint ?? ""
+                self?.authenticated(name: nil, os: nil)
+            }
             tool = client
             notice = ""
             return
         }
         let output = PDVideo()
-        guard let h = PDConnect(output, storage.path, form.endpoint, form.code, form.password) else {
+        guard let h = PDConnect(output, storage.path, form.endpoint, form.code, form.password, credential, pin) else {
             notice = String(localized: "Check the device code and password.")
             return
         }
@@ -351,7 +440,8 @@ final class Session: ObservableObject {
             guard let handle, let event = read(pd_poll(handle), as: SessionEvent.self) else { return }
             controls.receive(event)
             switch event {
-            case .connected(let path):
+            case .connected(let path, let fingerprint):
+                authenticatedPin = fingerprint
                 currentPath = path.flatMap { DesktopPath(rawValue: $0) }
                 pendingPath = nil
                 sample = nil

@@ -1,6 +1,10 @@
 package ai.peerdesk.app
 
 import android.content.Intent
+import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.core.net.toUri
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
@@ -30,13 +34,16 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun AccountCard(model: AccountModel) {
+internal fun AccountCard(model: AccountModel, selfHosted: () -> Unit) {
     val context = LocalContext.current
     key(model.pending) {
         AccountPanel(
             name = model.owner?.let { it.name.ifBlank { it.id } },
             prefix = model.pending?.prefix, methods = model.methods, busy = model.busy, issue = model.issue,
             discover = model::discover, cancel = model::cancel, login = model::login, logout = model::logout,
+            signalUnavailable = model.owner?.signalCredential()?.isEmpty() == true,
+            membership = model.owner?.membership, smsSent = model.sms != null,
+            sendSms = model::sendSms, verifySms = model::verifySms, selfHosted = selfHosted,
             start = { model.start { context.startActivity(Intent(Intent.ACTION_VIEW, it.toUri())) } },
         )
     }
@@ -46,6 +53,8 @@ internal fun AccountCard(model: AccountModel) {
 internal fun AccountPanel(
     name: String?, prefix: String?, methods: Methods?, busy: Boolean, issue: Int?,
     discover: () -> Unit, start: () -> Unit, cancel: () -> Unit, login: (String) -> Unit, logout: () -> Unit,
+    membership: Membership? = null, signalUnavailable: Boolean = false, smsSent: Boolean = false,
+    sendSms: (String) -> Unit = {}, verifySms: (String) -> Unit = {}, selfHosted: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val action = Modifier.heightIn(min = 48.dp)
@@ -82,8 +91,24 @@ internal fun AccountPanel(
             if (prefix == null) errorMessage()
             if (discoverable && compact) discoverButton(Modifier.fillMaxWidth())
             when {
-                name != null -> PhoneButton(logout, enabled = !busy, tone = PhoneButtonTone.Outline) {
-                    Text(stringResource(R.string.account_logout))
+                name != null -> {
+                    if (signalUnavailable) Text(stringResource(R.string.signal_unavailable),
+                        style = MaterialTheme.typography.bodyMedium, color = colors.error)
+                    if (membership != null) {
+                        val expiry = java.text.DateFormat.getDateInstance().format(java.util.Date(membership.expiresAt * 1000L))
+                        Text(if (membership.vip) stringResource(R.string.account_vip, expiry)
+                            else stringResource(R.string.account_free),
+                            color = colors.primary, style = MaterialTheme.typography.titleSmall)
+                        Text(if (membership.unlimited) stringResource(R.string.account_unlimited)
+                            else stringResource(R.string.account_quota, membership.remainingBytes / 1000000000.0,
+                                membership.monthlyBytes / 1000000000.0),
+                            style = MaterialTheme.typography.bodyMedium)
+                        Text(stringResource(R.string.account_p2p), style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
+                    }
+                    PhoneButton(logout, enabled = !busy, tone = PhoneButtonTone.Outline) {
+                        Text(stringResource(R.string.account_logout))
+                    }
                 }
                 prefix != null -> {
                     // Keep this short-lived code only in the current challenge's composition.
@@ -117,16 +142,103 @@ internal fun AccountPanel(
                     }
                 }
                 methods != null -> {
-                    val label = when {
-                        methods.sms && methods.wechat -> R.string.account_both
-                        methods.sms -> R.string.account_sms
-                        methods.wechat -> R.string.account_wechat
-                        else -> null
+                    if (methods.sms) {
+                        var phone by remember { mutableStateOf("") }
+                        var code by remember(smsSent) { mutableStateOf("") }
+                        val valid = !busy && code.length == 6
+                        val focus = LocalFocusManager.current
+                        if (smsSent) {
+                            OutlinedTextField(code, { raw ->
+                                val next = raw.filterNot(Char::isWhitespace)
+                                if (next.length <= 6 && next.all { it in '0'..'9' }) code = next
+                            }, Modifier.fillMaxWidth().semantics { password() }, enabled = !busy, singleLine = true,
+                                shape = ControlShape, colors = workspaceFieldColors(), isError = issue != null,
+                                label = { Text(stringResource(R.string.account_sms_code)) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { if (valid) { focus.clearFocus(); verifySms(code) } }),
+                                visualTransformation = PasswordVisualTransformation())
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PhoneButton({ focus.clearFocus(); verifySms(code) }, enabled = valid) {
+                                    Text(stringResource(R.string.account_login))
+                                }
+                                TextButton(cancel, action, enabled = !busy) { Text(stringResource(R.string.account_sms_again)) }
+                            }
+                        } else {
+                            OutlinedTextField(phone, { raw ->
+                                val next = raw.filterNot(Char::isWhitespace)
+                                if (next.length <= 11 && next.all { it in '0'..'9' }) phone = next
+                            }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true, shape = ControlShape,
+                                colors = workspaceFieldColors(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                label = { Text(stringResource(R.string.account_phone)) })
+                            PhoneButton({ focus.clearFocus(); sendSms(phone) }, enabled = !busy && phone.matches(phonePattern),
+                                fullWidth = true) { Text(stringResource(R.string.account_send_sms)) }
+                        }
                     }
-                    if (label == null) Text(stringResource(R.string.account_disabled))
-                    else PhoneButton(start, enabled = !busy, fullWidth = true) { Text(stringResource(label)) }
-                    TextButton(discover, action, enabled = !busy) { Text(stringResource(R.string.account_refresh)) }
+                    if (methods.wechat && !smsSent) TextButton(start, action, enabled = !busy) {
+                        Text(stringResource(R.string.account_wechat))
+                    }
+                    if (!methods.sms && !methods.wechat) Text(stringResource(R.string.account_disabled))
+                    if (!smsSent) TextButton(discover, action, enabled = !busy) { Text(stringResource(R.string.account_refresh)) }
                 }
+            }
+            if (signedOut) TextButton(selfHosted, action, enabled = !busy) {
+                Text(stringResource(R.string.account_self_hosted))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CustomSignIn(server: String, vm: PeerDeskViewModel) {
+    val scope = rememberCoroutineScope()
+    var address by remember(server) { mutableStateOf("") }
+    var user by remember(server) { mutableStateOf("") }
+    var password by remember(server) { mutableStateOf("") }
+    var failed by remember(server) { mutableStateOf(false) }
+    var busy by remember(server) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(stringResource(R.string.account_custom), style = MaterialTheme.typography.titleMedium)
+        if (!vm.customLogin?.credential(server, SystemClock.elapsedRealtime()).isNullOrEmpty()) {
+            Text(stringResource(R.string.account_custom_ok), color = MaterialTheme.colorScheme.primary)
+            PhoneButton({ vm.customAccount(server, null) }, tone = PhoneButtonTone.Outline) {
+                Text(stringResource(R.string.account_logout))
+            }
+        } else {
+            OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
+                shape = ControlShape, colors = workspaceFieldColors(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                label = { Text(stringResource(R.string.account_custom_url)) },
+                placeholder = { Text("https://console.example.org") })
+            OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
+                shape = ControlShape, colors = workspaceFieldColors(),
+                label = { Text(stringResource(R.string.account_custom_user)) })
+            OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth().semantics { password() },
+                enabled = !busy, singleLine = true, shape = ControlShape, colors = workspaceFieldColors(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                visualTransformation = PasswordVisualTransformation(),
+                label = { Text(stringResource(R.string.account_custom_password)) })
+            if (failed) Text(stringResource(R.string.account_custom_failed), color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall)
+            PhoneButton({
+                busy = true
+                val secret = password
+                password = ""
+                scope.launch {
+                    try {
+                        val account = withContext(Dispatchers.IO) {
+                            SelfHosted.login(server, address, user, secret, SystemClock.elapsedRealtime())
+                        }
+                        vm.customAccount(server, account)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        failed = true
+                    } finally {
+                        busy = false
+                    }
+                }
+            }, enabled = !busy && address.isNotBlank() && user.isNotBlank() && password.isNotEmpty()) {
+                Text(stringResource(R.string.account_login))
             }
         }
     }

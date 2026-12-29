@@ -521,10 +521,11 @@ fn events_become_one_line_of_json() {
     let cases = [
         (
             Event::Connected {
+                fingerprint: "test".into(),
                 route: "Direct".into(),
                 detail: "局域网 \"快\"\n".into(),
             },
-            r#"{"type":"connected","route":"Direct","detail":"局域网 \"快\"\u000a"}"#,
+            r#"{"type":"connected","route":"Direct","detail":"局域网 \"快\"\u000a","fingerprint":"test"}"#,
         ),
         (
             Event::SwitchFailed {
@@ -753,4 +754,66 @@ fn mobile_local_view_only_releases_held_input_before_resume() {
     );
     session.stop();
     assert!(!session.set_view_only(true));
+}
+
+#[test]
+fn relay_credential_is_scoped_to_the_official_signal_service() {
+    let token = format!("r1.{}", "A".repeat(43));
+    let credential = format!("{token}@{}", "ba".repeat(32));
+    let malformed = format!("{token}@broken");
+    for missing in ["", "jwt.access.token", "r1.truncated", &token, &malformed] {
+        assert!(
+            peerdesk_mobile::device_target_with_relay("", "123456789", missing.into()).is_err()
+        );
+    }
+    for (endpoint, expected) in [
+        ("", token.as_str()),
+        ("signal.peerdesk.cn", token.as_str()),
+        ("127.0.0.1:443", ""),
+        ("[::1]:443", ""),
+    ] {
+        let target =
+            peerdesk_mobile::device_target_with_relay(endpoint, "123456789", credential.clone())
+                .unwrap();
+        assert!(!peerdesk_mobile::describe_target(&target).contains(&token));
+        let ViewTarget::Device {
+            server,
+            account,
+            policy,
+            ..
+        } = target
+        else {
+            panic!()
+        };
+        assert_eq!(account, expected);
+        assert_eq!(server.pin, (!expected.is_empty()).then_some([0xba; 32]));
+        assert_eq!(policy, PathPolicy::Auto);
+    }
+}
+
+#[test]
+fn self_hosted_sign_in_never_uses_the_official_account() {
+    let token = format!("s1.{}", "a".repeat(64));
+    assert!(peerdesk_mobile::device_target_with_relay("", "123456789", token.clone()).is_err());
+    let target =
+        peerdesk_mobile::device_target_with_relay("127.0.0.1", "123456789", token.clone()).unwrap();
+    let ViewTarget::Device { account, .. } = target else {
+        panic!()
+    };
+    assert_eq!(account, token);
+}
+
+#[test]
+fn cloud_secret_requires_a_pinned_target_and_a_scoped_account() {
+    let token = format!("r1.{}@{}", "A".repeat(43), "ba".repeat(32));
+    let pin = "ab".repeat(32);
+    let target = peerdesk_mobile::session_target("", "123456789", token.clone(), &pin).unwrap();
+    let ViewTarget::Device { device, .. } = target else {
+        panic!()
+    };
+    assert_eq!(device, Lookup::Device([0xab; 32]));
+    assert!(peerdesk_mobile::session_target("", "123456789", token, "bad").is_err());
+    assert!(
+        peerdesk_mobile::session_target("127.0.0.1", "123456789", String::new(), &pin).is_err()
+    );
 }

@@ -93,6 +93,8 @@ fn missing_password_cannot_open_an_unauthenticated_session() {
             empty.as_ptr(),
             code.as_ptr(),
             empty.as_ptr(),
+            empty.as_ptr(),
+            empty.as_ptr(),
             0,
             show,
             release,
@@ -179,6 +181,8 @@ fn invalid_strings_and_failed_identity_creation_release_the_renderer_once_per_st
                 server,
                 code.as_ptr(),
                 password.as_ptr(),
+                c"".as_ptr(),
+                c"".as_ptr(),
                 0,
                 show,
                 count_drop,
@@ -214,7 +218,15 @@ fn tools_validate_arguments_and_release_the_failure_message_and_session_once() {
         let null = ptr::null_mut();
         let empty = c"".as_ptr();
         let start = |code, password, terminal| {
-            pd_tool_start(dir.as_ptr(), server.as_ptr(), code, password, terminal)
+            pd_tool_start(
+                dir.as_ptr(),
+                server.as_ptr(),
+                code,
+                password,
+                empty,
+                empty,
+                terminal,
+            )
         };
         assert!(start(ptr::null(), password.as_ptr(), false).is_null());
         assert!(start(empty, password.as_ptr(), false).is_null());

@@ -64,7 +64,7 @@ enum OfflinePeer {
         }
 
         func read(_ target: PasswordTarget) throws -> String? { values[target] }
-        func write(_ value: String?, for target: PasswordTarget) throws { values[target] = value }
+        func deleteLegacy(_ target: PasswordTarget) throws { values[target] = nil }
         func clear(owner: String?) throws { values = values.filter { $0.key.owner != owner } }
     }
 

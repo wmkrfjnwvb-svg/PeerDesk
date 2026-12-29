@@ -60,11 +60,11 @@ import java.util.Date
 internal fun MobileToolsScreen(
     server: String, code: String, password: String, terminal: Boolean,
     onAuthenticated: () -> Unit = {}, model: MobileToolModel = viewModel(),
-    onSwitch: ((DeviceAction) -> Unit)? = null, peerName: String = "", onClose: () -> Unit,
+    onSwitch: ((DeviceAction) -> Unit)? = null, peerName: String = "", relay: String = "", pin: String = "", onClose: () -> Unit,
 ) {
     val activity = LocalActivity.current
     val auth by rememberUpdatedState(onAuthenticated)
-    LaunchedEffect(model, server, code, terminal) { model.open(server, code, password, terminal) }
+    LaunchedEffect(model, server, code, terminal) { model.open(server, code, password, terminal, relay, pin) }
     LaunchedEffect(model.ready) { if (model.ready) auth() }
     val closeCurrent by rememberUpdatedState(onClose)
     val lifecycle = LocalLifecycleOwner.current.lifecycle

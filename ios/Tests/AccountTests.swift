@@ -35,11 +35,56 @@ final class AccountTests: XCTestCase {
     }
 
     func testTokenRotationRejectsWrongSessionAndReplay() throws {
-        let access = String(repeating: "A", count: 43)
+        let access = "header.payload.signature"
         let tokens = Credentials(session: "one", refresh: "one.2.tag", access: access, expires_in: 600)
         XCTAssertNoThrow(try tokens.validate(previous: "one.1.tag"))
         XCTAssertThrowsError(try tokens.validate(previous: "two.1.tag"))
         XCTAssertThrowsError(try tokens.validate(previous: tokens.refresh))
+    }
+
+    func testSMSAndJWT() throws {
+        XCTAssertTrue(SMSChallenge.validPhone("13800138000"))
+        XCTAssertFalse(SMSChallenge.validPhone("12800138000"))
+        XCTAssertTrue(SMSChallenge.validCode("000014"))
+        XCTAssertFalse(SMSChallenge.validCode("00001４"))
+        let credentials = Credentials(session: "abc", refresh: "abc.2.tag", access: "header.payload.signature", expires_in: 600)
+        XCTAssertNoThrow(try credentials.validate(previous: "abc.1.tag"))
+        let json = #"{"id":"1","name":"A","session":"abc","relay_token":"r1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","signal_pin":"babababababababababababababababababababababababababababababababa","membership":{"vip":true,"expires_at":1,"remaining_bytes":3000000000,"monthly_bytes":5368709120,"unlimited":false}}"#
+        let user = try JSONDecoder().decode(AccountProfile.self, from: Data(json.utf8))
+        XCTAssertEqual(user.membership?.remaining_bytes, 3_000_000_000)
+        try user.validate(session: "abc", previous: nil)
+        XCTAssertEqual(user.signalCredential, user.relay_token + "@" + String(repeating: "ba", count: 32))
+    }
+
+    func testSelfHostedLoginScope() throws {
+        let url = try SelfHosted.endpoint("https://example.org:9000/")
+        XCTAssertEqual(url.absoluteString, "https://example.org:9000/api/login")
+        for bad in ["http://example.org", "https://user@example.org", "https://host/path",
+                    "https://host?args", "https://api.peerdesk.cn", "https://peerdesk.cn."] {
+            XCTAssertThrowsError(try SelfHosted.endpoint(bad))
+        }
+        let token = "s1." + String(repeating: "a", count: 64)
+        let user = try SelfHosted(server: "example.org", token: token, expires: 5000)
+        XCTAssertEqual(user.credential(for: "example.org", now: 1000), token)
+        XCTAssertEqual(user.credential(for: "other.example", now: 1000), "")
+        XCTAssertEqual(user.credential(for: "example.org", now: 5000), "")
+        XCTAssertTrue(officialServer("signal.peerdesk.cn:443"))
+        XCTAssertFalse(officialServer("signal.peerdesk.cn.example"))
+    }
+
+    func testAccountPeers() throws {
+        let json = #"{"devices":[{"name":"Mac","platform":"macos","code":"000000002","last_seen":100},{"name":"Phone","platform":"ios","code":"","last_seen":200}]}"#
+        let peers = try JSONDecoder().decode(AccountPeers.self, from: Data(json.utf8))
+        XCTAssertEqual(peers.devices.map(\.code), ["000000002", ""])
+    }
+
+    func testRememberedPasswordsRequireVerifiedDeviceAndPermanentPassword() throws {
+        let pin = String(repeating: "ab", count: 32)
+        XCTAssertFalse(CloudPassword(password: "abcdefgh", fingerprint: pin).valid)
+        XCTAssertFalse(CloudPassword(password: "AB23CD78EF", fingerprint: pin).valid)
+        XCTAssertFalse(CloudPassword(password: "long-lived!", fingerprint: "bad").valid)
+        XCTAssertFalse(CloudPassword(password: "long-lived!", fingerprint: String(repeating: "0", count: 64)).valid)
+        XCTAssertTrue(CloudPassword(password: "long-lived!", fingerprint: pin).valid)
     }
 
     func testBook() throws {

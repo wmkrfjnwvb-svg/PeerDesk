@@ -22,12 +22,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -44,6 +47,14 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val ui by vm.ui.collectAsStateWithLifecycle()
+            val host by ShareService.status.collectAsStateWithLifecycle()
+            val owner = account.owner?.session
+            val official = officialServer(ui.server)
+            LaunchedEffect(owner, official, host.code) {
+                if (owner != null) repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    account.refreshWhileActive(official, if (ShareService.officialHost) host.code else "")
+                }
+            }
             val dark = when (ui.appearance) {
                 Appearance.System -> isSystemInDarkTheme()
                 Appearance.Light -> false

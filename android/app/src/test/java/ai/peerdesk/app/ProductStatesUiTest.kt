@@ -41,23 +41,40 @@ class ProductStatesUiTest {
         }
     }
 
+    @Test fun smsSignInRequiresPhoneAndSixDigits() {
+        val submissions = mutableListOf<String>()
+        var sent by mutableStateOf(false)
+        render {
+            AccountPanel(null, null, Methods(true, false), false, null,
+                discover = {}, start = {}, cancel = {}, login = {}, logout = {},
+                smsSent = sent, sendSms = { sent = it == "13800138000" }, verifySms = { submissions += it })
+        }
+        text(R.string.account_phone).performTextInput("13800138000")
+        text(R.string.account_send_sms).performClick()
+        text(R.string.account_sms_code).performTextInput("12345")
+        text(R.string.account_login).assertIsNotEnabled()
+        text(R.string.account_sms_code).performTextInput("6")
+        text(R.string.account_login).performClick()
+        app.runOnIdle { assertEquals(listOf("123456"), submissions) }
+    }
+
     @Test fun approvalCanBeCancelledAndNeverSubmitsAPartialCode() {
         var methods by mutableStateOf<Methods?>(null)
         var prefix by mutableStateOf<String?>(null)
         val submissions = mutableListOf<String>()
         render {
             AccountPanel(null, prefix, methods, busy = false, issue = null,
-                discover = { methods = Methods(true, true) }, start = { prefix = "Pd2Kx4" },
+                discover = { methods = Methods(false, true) }, start = { prefix = "Pd2Kx4" },
                 cancel = { prefix = null }, login = { submissions += it }, logout = {})
         }
         text(R.string.account_login).assertHeightIsAtLeast(48.dp).performClick()
-        text(R.string.account_both).performClick()
+        text(R.string.account_wechat).performClick()
         app.onNodeWithText("Pd2Kx4").assertIsDisplayed()
         text(R.string.account_code).performTextInput("123")
         text(R.string.account_login).assertIsNotEnabled()
         text(R.string.mt_cancel).performClick()
         text(R.string.account_code).assertDoesNotExist()
-        text(R.string.account_both).performClick()
+        text(R.string.account_wechat).performClick()
         text(R.string.account_code).performTextInput("1234567")
         text(R.string.account_login).assertIsNotEnabled()
         text(R.string.account_code).performTextInput("8")
@@ -84,11 +101,11 @@ class ProductStatesUiTest {
             app.saveUiShot("account-unavailable-large")
             text(R.string.action_retry).performScrollTo().assertIsDisplayed().performClick().assertIsNotEnabled()
             app.runOnIdle {
-                methods = Methods(true, false)
+                methods = Methods(false, true)
                 issue = null
                 busy = false
             }
-            text(R.string.account_sms).performScrollTo().performClick()
+            text(R.string.account_wechat).performScrollTo().performClick()
             text(R.string.account_browser_error).performScrollTo().assertIsDisplayed()
             text(R.string.account_refresh).performScrollTo().assertIsDisplayed()
         } finally {

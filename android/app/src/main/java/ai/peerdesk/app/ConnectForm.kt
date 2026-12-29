@@ -23,6 +23,8 @@ internal fun UiState.editTarget(code: String = this.code, server: String = this.
         code = digits, server = server,
         password = if (same) password else "",
         rememberPassword = same && rememberPassword,
+        passwordPin = if (same) passwordPin else "",
+        saveToCloud = same && saveToCloud,
     )
 }
 

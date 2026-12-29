@@ -45,6 +45,196 @@ class AccountTest {
     private val token = "A".repeat(43)
     private fun client(api: AccountApi) = AccountClient(api, { stored }, { stored = it }, { 0L })
 
+    @Test fun smsJwtRefreshRetriesOnceAndNeverPersistsRelayCredentials() {
+        val jwt = "header.payload.signature"
+        var clock = 0L
+        var rotations = 0
+        var denied = true
+        var reads = 0
+        val api = AccountApi { method, path, body, bearer ->
+            when (path) {
+                "/auth/sms/send" -> {
+                    assertEquals("POST", method)
+                    assertEquals("13800138000", body?.get("phone"))
+                    assertNull(bearer)
+                    JSONObject("""{"challenge":"request"}""")
+                }
+                "/auth/device/sms", "/auth/device/refresh" -> {
+                    assertNull(bearer)
+                    assertNull(stored)
+                    if (path.endsWith("sms")) {
+                        assertEquals("android", body?.get("platform"))
+                        assertEquals("000014", body?.get("code"))
+                        assertEquals("request", body?.get("challenge"))
+                    } else {
+                        assertEquals("abc.$rotations.tag", body?.get("refresh"))
+                        rotations++
+                    }
+                    JSONObject("""{"access":"$jwt","refresh":"abc.$rotations.tag","session":"abc","expires_in":600}""")
+                }
+                "/device/me" -> {
+                    assertEquals(jwt, bearer)
+                    JSONObject("""{"id":"owner","name":"User","session":"abc","signal_pin":"${"ba".repeat(32)}","relay_token":"r1.${rotations.toString().repeat(43)}",
+                        "membership":{"vip":${rotations == 0},"expires_at":0,"unlimited":false,
+                        "monthly_bytes":5368709120,"remaining_bytes":3000000000}}""")
+                }
+                "/device/book" -> {
+                    assertEquals(jwt, bearer)
+                    reads++
+                    if (denied) {
+                        denied = false
+                        throw Unauthorized()
+                    }
+                    writeBook(emptyList())
+                }
+                "/auth/device/logout" -> JSONObject("""{"ok":true}""")
+                else -> error(path)
+            }
+        }
+        val client = AccountClient(api, { stored }, { stored = it }, { clock })
+        assertThrows(IllegalArgumentException::class.java) { client.sendSms("123") }
+        val sms = client.sendSms("13800138000")
+        assertThrows(IllegalArgumentException::class.java) { client.loginSms(sms, "00123４") }
+        val owner = client.loginSms(sms, "000014")
+        assertEquals(true, owner.membership?.vip)
+        assertEquals(3000000000L, owner.membership?.remainingBytes)
+        assertEquals("r1." + "0".repeat(43), client.relayToken())
+        assertEquals(client.relayToken() + "@" + "ba".repeat(32), owner.signalCredential())
+        assertEquals("abc.0.tag", stored)
+        client.book(owner)
+        assertEquals(1, rotations)
+        assertEquals(2, reads)
+        assertEquals("r1." + "1".repeat(43), client.relayToken())
+        assertEquals(false, client.restore()?.membership?.vip)
+        clock = 590000L
+        client.restore()
+        assertEquals(2, rotations)
+        assertEquals("abc.2.tag", stored)
+        client.logout(owner)
+        assertEquals("", client.relayToken())
+        assertNull(stored)
+    }
+
+    @Test fun repeatedUnauthorizedOnlyRetriesOnceAndClearsCredentials() {
+        stored = "abc.0.tag"
+        var count = 0
+        val client = client { _, path, _, _ ->
+            when (path) {
+                "/auth/device/refresh" -> {
+                    count++
+                    JSONObject("""{"access":"h.p.s","refresh":"abc.$count.tag","session":"abc","expires_in":600}""")
+                }
+                "/device/me" -> JSONObject("""{"id":"a","name":"A","session":"abc","signal_pin":"${"ba".repeat(32)}","relay_token":"r1.$token"}""")
+                "/device/book" -> throw Unauthorized()
+                else -> error(path)
+            }
+        }
+        val owner = checkNotNull(client.restore())
+        assertThrows(Unauthorized::class.java) { client.book(owner) }
+        assertEquals(2, count)
+        assertNull(stored)
+        assertTrue(client.relayToken().isEmpty())
+    }
+
+    @Test fun selfHostedLoginOnlyUsesAnExplicitHttpsOriginAndItsChosenServer() {
+        assertEquals("https://console.example:9000/api/login",
+            SelfHosted.endpoint("https://console.example:9000/").toExternalForm())
+        for (bad in listOf("http://example", "https://user@host", "https://host/path",
+            "https://host?arg", "https://host#f", "https://api.peerdesk.cn", "https://peerdesk.cn.")) {
+            assertThrows(IllegalArgumentException::class.java) { SelfHosted.endpoint(bad) }
+        }
+        val token = "s1." + "a".repeat(64)
+        val host = SelfHosted("node.example", token, 5000)
+        assertEquals(token, host.credential("node.example", 1000))
+        assertEquals("", host.credential("other.example", 1000))
+        assertEquals("", host.credential("node.example", 5000))
+        assertTrue(officialServer("signal.peerdesk.cn:443"))
+        assertTrue(officialServer("API.PEERDESK.CN"))
+        assertFalse(officialServer("signal.peerdesk.cn.example"))
+    }
+
+    @Test fun peerUpdatesOnlySendNameAndOfficialCode() {
+        stored = "abc.0.tag"
+        val client = client { method, path, body, _ ->
+            when (path) {
+                "/auth/device/refresh" -> JSONObject("""{"access":"h.p.s","refresh":"abc.1.tag","session":"abc","expires_in":600}""")
+                "/device/me" -> JSONObject("""{"id":"a","name":"A","session":"abc","signal_pin":"${"ba".repeat(32)}","relay_token":"r1.$token"}""")
+                "/device/peers" -> {
+                    assertEquals("PUT", method)
+                    assertEquals(2, body?.length())
+                    assertEquals("Phone", body?.get("name"))
+                    assertEquals("123456789", body?.get("code"))
+                    JSONObject("""{"devices":[{"name":"Mac","platform":"macos","code":"000000002","last_seen":100},
+                        {"name":"iPhone","platform":"ios","code":"","last_seen":101}]}""")
+                }
+                else -> error(path)
+            }
+        }
+        val owner = checkNotNull(client.restore())
+        val peers = client.peers(owner, "Phone", "123456789")
+        assertEquals(listOf("000000002", ""), peers.map { it.code })
+    }
+
+    @Test fun passwordVaultUsesVerifiedFingerprintsAndRejectsTemporaryPasswords() {
+        val pin = "ac".repeat(32)
+        assertThrows(IllegalArgumentException::class.java) { CloudPassword("abcdefgh", pin) }
+        assertThrows(IllegalArgumentException::class.java) { CloudPassword("AB23CD78EF", pin) }
+        assertThrows(IllegalArgumentException::class.java) { CloudPassword("long-lived!", "bad") }
+        assertThrows(IllegalArgumentException::class.java) { CloudPassword("long-lived!", "0".repeat(64)) }
+        var written: JSONObject? = null
+        val vault = PasswordVault { method, code, body ->
+            assertEquals("123456789", code)
+            when (method) {
+                "GET" -> written ?: throw MissingPassword()
+                "PUT", "DELETE" -> {
+                    written = body
+                    JSONObject("""{"ok":true}""")
+                }
+                else -> error(method)
+            }
+        }
+        assertNull(vault.read("123456789"))
+        vault.write("123456789", CloudPassword("long-lived!", pin))
+        assertEquals(pin, vault.read("123456789")?.fingerprint)
+        assertFalse(vault.read("123456789").toString().contains("long-lived!"))
+        vault.write("123456789", null)
+        assertNull(vault.read("123456789"))
+        assertThrows(IllegalArgumentException::class.java) { vault.read("../000000") }
+    }
+
+    @Test fun officialCredentialRequiresServerPin() {
+        for (pin in listOf("", "ba", "0".repeat(64), "AB".repeat(32))) {
+            assertTrue(Profile("a", "name", "s", null, "r1.$token", pin).signalCredential().isEmpty())
+        }
+    }
+
+    @Test fun concurrentRefreshesUseOneStoredGeneration() {
+        var generation = 0
+        var clock = 0L
+        val client = AccountClient({ _, path, _, _ ->
+            when (path) {
+                "/auth/device/refresh" -> {
+                    generation++
+                    JSONObject("""{"access":"h.p.s","refresh":"abc.$generation.tag","session":"abc","expires_in":600}""")
+                }
+                "/device/me" -> JSONObject("""{"id":"a","name":"A","session":"abc","relay_token":"r1.$token"}""")
+                else -> error(path)
+            }
+        }, { stored }, { stored = it }, { clock })
+        stored = "abc.0.tag"
+        client.restore()
+        clock = 580000
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(5)
+        try {
+            val requests = List(10) { pool.submit<String?> { client.restore()?.session } }
+            requests.forEach { assertEquals("abc", it.get(5, java.util.concurrent.TimeUnit.SECONDS)) }
+            assertEquals(2, generation)
+            assertEquals("abc.2.tag", stored)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     @Test fun uncertainRefreshCannotBeReplayed() {
         stored = "abc.1.$token"
         var calls = 0
@@ -62,7 +252,7 @@ class AccountTest {
     @Test fun profileMustMatchSession() {
         val client = client { _, path, _, _ ->
             if (path == "/device/me") JSONObject("""{"id":"123","session":"def","name":"A"}""")
-            else JSONObject("""{"access":"$token","refresh":"abc.1.$token","session":"abc","expires_in":600}""")
+            else JSONObject("""{"access":"h.p.$token","refresh":"abc.1.$token","session":"abc","expires_in":600}""")
         }
         assertThrows(Exception::class.java) { client.login(Approval(), "12345678") }
         assertNull(stored)
@@ -79,19 +269,19 @@ class AccountTest {
                     assertNull(bearer)
                     if (generation > 0) assertEquals("abc.$generation.$token", body?.get("refresh"))
                     generation++
-                    JSONObject("""{"access":"$token","refresh":"abc.$generation.$token","session":"abc","expires_in":600}""")
+                    JSONObject("""{"access":"h.p.$token","refresh":"abc.$generation.$token","session":"abc","expires_in":600}""")
                 }
                 "/device/me" -> {
-                    assertEquals(token, bearer)
-                    JSONObject("""{"id":"A","session":"abc","name":"Ada"}""")
+                    assertEquals("h.p.$token", bearer)
+                    JSONObject("""{"id":"A","session":"abc","name":"Ada","signal_pin":"${"ba".repeat(32)}","relay_token":"r1.$token"}""")
                 }
                 "/device/book" -> {
-                    assertEquals(token, bearer)
+                    assertEquals("h.p.$token", bearer)
                     reads++
                     writeBook(if (reads == 1) listOf(item) else emptyList())
                 }
                 "/device/book/001234567" -> {
-                    assertEquals(token, bearer)
+                    assertEquals("h.p.$token", bearer)
                     if (method == "PUT") {
                         assertEquals(2, body?.length())
                         assertEquals("Office", body?.get("name"))
@@ -103,7 +293,7 @@ class AccountTest {
                     JSONObject("""{"ok":true}""")
                 }
                 "/auth/device/logout" -> {
-                    assertEquals(token, bearer)
+                    assertEquals("h.p.$token", bearer)
                     JSONObject("""{"ok":true}""")
                 }
                 else -> error(path)

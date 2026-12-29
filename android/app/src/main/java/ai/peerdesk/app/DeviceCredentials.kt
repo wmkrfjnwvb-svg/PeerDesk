@@ -58,20 +58,6 @@ internal class DeviceCredentials(val prefs: SharedPreferences, private val profi
             else SecretStore.decrypt(blob, slot)
     }
 
-    /** 只在对端认证成功之后调用。系统加密失败时保留上一次可用的密文。 */
-    fun save(editor: SharedPreferences.Editor, state: UiState): Boolean {
-        val slot = passwordSlot(state.server, state.code, profile) ?: return false
-        // 新目标写入时不能使无有效设备码的旧记录误绑到新目标。
-        editor.remove(LEGACY)
-        if (!state.rememberPassword) {
-            editor.remove(slot)
-            return true
-        }
-        val cipher = SecretStore.encrypt(state.password, slot) ?: return false
-        editor.putString(slot, cipher)
-        return true
-    }
-
     fun forget(server: String, code: String) {
         passwordSlot(server, code, profile)?.let { prefs.edit().remove(it).apply() }
     }

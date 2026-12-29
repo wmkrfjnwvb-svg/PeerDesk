@@ -8,5 +8,5 @@ NS_ASSUME_NONNULL_BEGIN
 @property(atomic, readonly) CGSize pictureSize;
 @end
 PDHandle * _Nullable PDConnect(PDVideo *video, NSString *directory, NSString *server,
-                               NSString *code, NSString *password);
+                               NSString *code, NSString *password, NSString *relay, NSString *pin);
 NS_ASSUME_NONNULL_END

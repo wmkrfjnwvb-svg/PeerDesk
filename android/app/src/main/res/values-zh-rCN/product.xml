@@ -2,7 +2,7 @@
     <string name="device_control">远程控制</string>
     <string name="device_terminal">终端</string>
     <string name="device_files">文件</string>
-    <string name="device_save_failed">手机无法保存密码，请检查系统锁屏设置。</string>
+    <string name="device_save_failed">密码同步失败。请登录当前服务器账号，使用长期密码并检查网络。</string>
     <string name="device_all">全部</string>
     <string name="device_starred">收藏</string>
     <string name="device_empty_title">还没有常用设备</string>
@@ -27,12 +27,12 @@
     <string name="mobile_auto">跟随系统</string>
     <string name="mobile_light">浅色</string>
     <string name="mobile_dark">深色</string>
-    <string name="mobile_credentials">已保存的密码</string>
+    <string name="mobile_credentials">旧版本机密码</string>
     <plurals name="mobile_credential_count">
         <item quantity="other">%1$d 台 · 密码仅保存在本机</item>
     </plurals>
-    <string name="mobile_clear_credentials">清除已保存的密码</string>
-    <string name="mobile_clear_confirm">下次连接每台设备时都需重新输入密码。</string>
+    <string name="mobile_clear_credentials">清除旧版本机密码</string>
+    <string name="mobile_clear_confirm">不会删除已同步到云端的密码。</string>
     <string name="mobile_clear">清除</string>
     <string name="mobile_gestures">手势与输入</string>
     <string name="mobile_check">检查更新</string>

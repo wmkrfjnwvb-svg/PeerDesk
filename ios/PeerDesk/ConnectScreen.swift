@@ -26,6 +26,10 @@ struct ConnectScreen: View {
                         Label(session.notice, systemImage: "info.circle")
                             .font(.callout).foregroundStyle(Color.peerMuted)
                     }
+                    if !session.passwordNotice.isEmpty {
+                        Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
+                            .font(.footnote).foregroundStyle(Color.peerWarning)
+                    }
                     content(page)
                     Text("Leaving PeerDesk ends the session.")
                         .font(.footnote).foregroundStyle(Color.peerMuted)
@@ -408,11 +412,11 @@ struct PasswordPrompt: View {
                             .accessibilityIdentifier("home.endpoint")
                         }
                         if !fullScreen { password }
-                        Toggle("Remember password", isOn: Binding(get: { session.remember }, set: session.setRemember))
+                        Toggle("Remember in cloud", isOn: Binding(get: { session.remember }, set: session.setRemember))
                             .font(.subheadline).frame(minHeight: 44)
                             .disabled(session.form.code.count != 9)
                         if session.passwordNotice.isEmpty {
-                            Text("Use a temporary or security password.").font(.footnote).foregroundStyle(Color.peerMuted)
+                            Text("Only permanent passwords can be saved to your signed-in server.").font(.footnote).foregroundStyle(Color.peerMuted)
                         } else {
                             Label(session.passwordNotice, systemImage: "lock.trianglebadge.exclamationmark")
                                 .font(.footnote).foregroundStyle(Color.peerWarning)

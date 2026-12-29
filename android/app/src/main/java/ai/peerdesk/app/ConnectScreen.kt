@@ -97,12 +97,14 @@ fun ConnectScreen(
                 .padding(horizontal = PhoneGutter, vertical = if (low) 2.dp else 10.dp),
             verticalArrangement = Arrangement.spacedBy(if (low) 4.dp else 14.dp),
         ) {
+            if (ui.saveFailed) Text(stringResource(R.string.device_save_failed),
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             // 失败原因直接写在页面上，不弹窗
             ui.notice?.let { n ->
                 ConnectionNotice(
                     n,
                     canRetry = canConnect,
-                    onRetry = vm::connect,
+                    onRetry = { onAction(DeviceAction.Control) },
                     onServerSettings = onNetwork,
                 )
             }
@@ -309,11 +311,12 @@ private fun CredentialsCard(
 }
 
 @Composable
-internal fun PasswordPrompt(ui: UiState, vm: PeerDeskViewModel, action: DeviceAction, onDismiss: () -> Unit) {
+internal fun PasswordPrompt(ui: UiState, vm: PeerDeskViewModel, action: DeviceAction,
+    begin: (DeviceAction) -> Unit = vm::launchAction, onDismiss: () -> Unit) {
     androidx.activity.compose.BackHandler(onBack = onDismiss)
     DeviceAuthorization(action, ui, vm, overlay = true, dismiss = onDismiss) {
         onDismiss()
-        vm.launchAction(action)
+        begin(action)
     }
 }
 

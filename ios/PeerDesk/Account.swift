@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 final class Account: ObservableObject {
     @Published private(set) var profile: AccountProfile?
+    @Published private(set) var peers: [AccountPeers.Peer] = []
     @Published private(set) var book = DeviceBook()
     @Published private(set) var organization = DeviceOrganization()
     @Published private(set) var busy = false
@@ -39,6 +40,7 @@ final class Account: ObservableObject {
     }
 
     private func reset() {
+        peers = []
         book = DeviceBook()
         organization = DeviceOrganization()
         loaded = false
@@ -66,12 +68,28 @@ final class Account: ObservableObject {
         }
     }
 
+    func login(_ sms: SMSChallenge, code: String) {
+        guard profile == nil, SMSChallenge.validCode(code), !sms.challenge.isEmpty else { return }
+        perform {
+            do {
+                let tokens: Credentials = try await AccountAPI.send("auth/device/sms", "POST",
+                    body: ["challenge": sms.challenge, "code": code, "platform": "ios"])
+                try await self.accept(tokens, previous: nil)
+            } catch AccountError.storage {
+                throw AccountError.storage
+            } catch {
+                self.message = String(localized: "Check the SMS code or request a new one.")
+                return
+            }
+            try await self.fetch()
+        }
+    }
+
     private func accept(_ tokens: Credentials, previous: String?) async throws {
         try tokens.validate(previous: previous)
         let until = Date().addingTimeInterval(Double(tokens.expires_in) - 30)
         let user: AccountProfile = try await AccountAPI.send("device/me", bearer: tokens.access)
-        guard !user.id.isEmpty, user.session == tokens.session,
-              profile == nil || profile?.id == user.id else { throw AccountError.unauthorized }
+        try user.validate(session: tokens.session, previous: profile)
         try RefreshKey.store(tokens.refresh)
         profile = user
         access = tokens.access
@@ -92,23 +110,77 @@ final class Account: ObservableObject {
         }
     }
 
-    private func ensureAccess() async throws {
-        if deadline > Date() { return }
+    private func ensureAccess(force: Bool = false) async throws {
+        if !force && deadline > Date() { return }
         guard let refresh = try RefreshKey.read(), let profile,
               refresh.hasPrefix(profile.session + ".") else { throw AccountError.unauthorized }
         try await rotate(refresh)
+    }
+
+    private func authorized<T: Decodable>(_ path: String, _ method: String = "GET",
+                                          body: [String: Any]? = nil) async throws -> T {
+        try await ensureAccess()
+        do {
+            return try await AccountAPI.send(path, method, bearer: access, body: body)
+        } catch AccountError.unauthorized {
+            try await ensureAccess(force: true)
+            return try await AccountAPI.send(path, method, bearer: access, body: body)
+        }
+    }
+
+    // Called by the foreground lifecycle. A refresh always finishes through
+    // perform, even when the view disappears or the scene goes into background.
+    func maintain(official: Bool, name: String) async {
+        var nextUpdate = Date.distantPast
+        while !Task.isCancelled, profile != nil {
+            if !busy {
+                let report = official && nextUpdate <= Date()
+                if report || deadline <= Date() {
+                    if report { nextUpdate = Date().addingTimeInterval(60) }
+                    perform {
+                        try await self.ensureAccess()
+                        guard report, let current = self.profile else { return }
+                        let updated: AccountProfile = try await self.authorized("device/me")
+                        try updated.validate(session: current.session, previous: current)
+                        self.profile = updated
+                        // The iOS client does not expose a host code.
+                        let result: AccountPeers = try await self.authorized("device/peers", "PUT",
+                            body: ["name": String(name.prefix(40)), "code": ""])
+                        self.peers = result.devices
+                        try await self.fetch()
+                    }
+                }
+            }
+            let seconds = busy ? 1 : max(1, min(deadline.timeIntervalSinceNow,
+                official ? nextUpdate.timeIntervalSinceNow : 600))
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+        }
+    }
+
+    // Serialize vault requests with token rotation, including foreground sync.
+    func password<T: Decodable>(owner: String, code: String, method: String, body: [String: Any]?) async throws -> T {
+        while busy { try await Task.sleep(for: .milliseconds(100)) }
+        guard profile?.session == owner else { throw AccountError.unauthorized }
+        busy = true
+        defer { busy = false }
+        do {
+            return try await authorized("device/passwords/" + code, method, body: body)
+        } catch AccountError.unauthorized {
+            reset()
+            try RefreshKey.clear()
+            message = String(localized: "Please sign in again.")
+            throw AccountError.unauthorized
+        }
     }
 
     func logout() {
         guard profile != nil else { return }
         perform {
             do {
-                try await self.ensureAccess()
-                try RefreshKey.clear()
-                let token = self.access
-                self.reset()
-                let response: AccountAPI.Reply = try await AccountAPI.send("auth/device/logout", "POST", bearer: token)
+                let response: AccountAPI.Reply = try await self.authorized("auth/device/logout", "POST")
                 guard response.ok else { throw AccountError.invalid }
+                try RefreshKey.clear()
+                self.reset()
             } catch AccountError.storage {
                 throw AccountError.storage
             } catch {
@@ -131,7 +203,7 @@ final class Account: ObservableObject {
     }
 
     private func fetch() async throws {
-        let result: DeviceBook = try await AccountAPI.send("device/book", bearer: access)
+        let result: DeviceBook = try await authorized("device/book")
         guard result.devices.count <= 200 else { throw AccountError.invalid }
         book = result
         if let key = organizationKey, let owner = profile?.session {
@@ -147,6 +219,8 @@ final class Account: ObservableObject {
             self.loaded = false
             try await self.ensureAccess()
             try await self.fetch()
+            let result: AccountPeers = try await self.authorized("device/peers")
+            self.peers = result.devices
         }
     }
 
@@ -155,8 +229,8 @@ final class Account: ObservableObject {
         perform {
             self.loaded = false
             try await self.ensureAccess()
-            let response: AccountAPI.Reply = try await AccountAPI.send("device/book/" + entry.code,
-                remove ? "DELETE" : "PUT", bearer: self.access,
+            let response: AccountAPI.Reply = try await self.authorized("device/book/" + entry.code,
+                remove ? "DELETE" : "PUT",
                 body: remove ? nil : ["name": entry.name, "favorite": entry.favorite])
             guard response.ok else { throw AccountError.invalid }
             try await self.fetch()
@@ -166,5 +240,40 @@ final class Account: ObservableObject {
                 self.organize(layout, owner: owner)
             }
         }
+    }
+}
+
+@MainActor
+enum PasswordVault {
+    case official(Account, String)
+    case custom(SelfHosted, String)
+
+    private func exchange<T: Decodable>(_ code: String, _ method: String, body: [String: Any]? = nil) async throws -> T {
+        guard code.utf8.count == 9, code.utf8.allSatisfy({ (48...57).contains($0) }) else { throw AccountError.invalid }
+        switch self {
+        case .official(let account, let owner):
+            return try await account.password(owner: owner, code: code, method: method, body: body)
+        case .custom(let login, let server):
+            return try await AccountAPI.customPassword(session: login, server: server, code: code, method: method, body: body)
+        }
+    }
+
+    func read(_ code: String) async throws -> CloudPassword? {
+        do {
+            let result: CloudPassword = try await exchange(code, "GET")
+            guard result.valid else { throw AccountError.invalid }
+            return result
+        } catch AccountError.missing { return nil }
+    }
+
+    func write(_ saved: CloudPassword?, code: String) async throws {
+        let reply: AccountAPI.Reply
+        if let saved {
+            guard saved.valid else { throw AccountError.invalid }
+            reply = try await exchange(code, "PUT", body: ["password": saved.password, "fingerprint": saved.fingerprint])
+        } else {
+            reply = try await exchange(code, "DELETE")
+        }
+        guard reply.ok else { throw AccountError.invalid }
     }
 }

@@ -149,11 +149,13 @@ impl ToolSession {
         server: String,
         code: String,
         password: String,
+        relay: String,
+        pin: String,
         terminal: bool,
     ) -> Self {
         Self::start_with(
             directory,
-            move || crate::device_target(&server, &code),
+            move || crate::session_target(&server, &code, relay, &pin),
             password,
             terminal,
         )
@@ -289,7 +291,13 @@ impl Worker {
                     .ok_or_else(|| "工具连接未建立，请检查网络和对方版本".to_owned())?
             }
         };
-        self.events.send("ready", String::new());
+        self.events.send(
+            "ready",
+            format!(
+                ",\"fingerprint\":\"{}\"",
+                peerdesk_net::identity::to_hex(link.peer_fingerprint())
+            ),
+        );
         let active = async {
             if terminal {
                 terminal::run(&link, &mut self).await

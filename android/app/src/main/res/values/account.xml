@@ -3,7 +3,7 @@
     <string name="tab_devices">Devices</string>
     <string name="tab_settings">Settings</string>
     <string name="account">Account</string>
-    <string name="account_note">Sync your devices. Remote access requires permission.</string>
+    <string name="account_note">Sign in to use the official server. Remote access still requires permission.</string>
     <string name="account_sms">Sign in with SMS</string>
     <string name="account_wechat">Sign in with WeChat QR</string>
     <string name="account_both">Choose SMS or WeChat on the website</string>
@@ -31,4 +31,24 @@
     <string name="book_favorite">Add %1$s to favorites</string>
     <string name="book_unfavorite">Remove %1$s from favorites</string>
     <string name="book_cloud_note">Changes here sync to this account. Devices on this phone stay separate.</string>
+    <string name="account_phone">Mobile number (+86)</string>
+    <string name="account_sms_code">6-digit SMS code</string>
+    <string name="account_sms_again">Change number or resend</string>
+    <string name="account_send_sms">Send code</string>
+    <string name="account_sms_failed">Could not send a code. Check the number or try again in a minute.</string>
+    <string name="account_sms_denied">Check the code or request a new one.</string>
+    <string name="account_self_hosted">Use a self-hosted server</string>
+    <string name="account_custom">Server account (optional)</string>
+    <string name="account_custom_url">HTTPS console address</string>
+    <string name="account_custom_user">Username</string>
+    <string name="account_custom_password">Password</string>
+    <string name="account_custom_ok">Signed in to this server</string>
+    <string name="account_custom_failed">Check the address and credentials. Use the deployment key in the Server console to create an account first.</string>
+    <string name="account_vip">VIP · Until %1$s</string>
+    <string name="account_free">Free plan</string>
+    <string name="account_unlimited">Unlimited VIP relay</string>
+    <string name="account_quota">Relay left this month · %1$.2f / %2$.0f GB</string>
+    <string name="account_p2p">P2P is preferred and uses no relay data.</string>
+    <string name="account_other_devices">Other signed-in devices</string>
+    <string name="signal_unavailable">Cannot verify the official server yet. Try again in a minute.</string>
 </resources>

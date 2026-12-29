@@ -335,6 +335,8 @@ async fn no_connection_for_an_invalid_code_or_empty_password() {
             String::new(),
             code.into(),
             password.into(),
+            format!("r1.{}@{}", "A".repeat(43), "ba".repeat(32)),
+            String::new(),
             true,
         );
         let ended = next(&tool, "ended").await;

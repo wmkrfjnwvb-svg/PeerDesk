@@ -20,7 +20,7 @@ use peerdesk_net::NetError;
 use super::codec::SurfaceDecoder;
 use crate::gesture::{Gestures, Phase, Touch, View, RIGHT};
 use crate::{
-    addr_from_handle, apply, device_target, handle_from_addr, keymap, DecoderFactory, ScreenSink,
+    addr_from_handle, apply, handle_from_addr, keymap, session_target, DecoderFactory, ScreenSink,
     Session, SinkFactory,
 };
 
@@ -65,15 +65,21 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     server: JString<'local>,
     code: JString<'local>,
     password: JString<'local>,
+    relay: JString<'local>,
+    pin: JString<'local>,
     surface: JObject<'local>,
     slop: jfloat,
     notch: jfloat,
 ) -> jlong {
-    let (data_dir, server, code, password) = (
+    let Ok(pin) = env.get_string(&pin).map(String::from) else {
+        return 0;
+    };
+    let (data_dir, server, code, password, relay) = (
         string(&mut env, &data_dir),
         string(&mut env, &server),
         string(&mut env, &code),
         string(&mut env, &password),
+        string(&mut env, &relay),
     );
     // SAFETY: `env` 是这次 JNI 调用的有效环境，`surface` 是 Kotlin 传来的 android.view.Surface（不是 null 时）；
     // `from_surface` 增加了引用计数，之后和 Java 对象的生命周期无关。
@@ -90,7 +96,7 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     // 查服务器的 DNS 在会话线程里做（start_with）：这个函数在界面线程上调，要马上返回
     let session = Session::start_with(
         PathBuf::from(data_dir),
-        move || device_target(&server, &code),
+        move || session_target(&server, &code, relay, &pin),
         &password,
         sink,
         Some(decoder),

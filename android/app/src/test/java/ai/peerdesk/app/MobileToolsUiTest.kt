@@ -55,7 +55,7 @@ class MobileToolsUiTest {
         private val places = """{"type":"places","items":[{"label":"Documents","path":"/Documents"},{"label":"Downloads","path":"/Downloads"},{"label":"Studio","path":"/Users/studio"}]}"""
         fun end() { events.add("""{"type":"ended","message":"Session ended by the other computer"}""") }
         val actions = mutableListOf<Pair<String, String>>()
-        override fun start(directory: String, server: String, code: String, password: String, terminal: Boolean): Long {
+        override fun start(directory: String, server: String, code: String, password: String, relay: String, pin: String, terminal: Boolean): Long {
             sessions++
             events.add("""{"type":"ready"}""")
             if (terminal && waitingForShell) return 1L

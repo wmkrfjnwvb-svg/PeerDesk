@@ -9,7 +9,7 @@ object Native {
     }
 
     external fun start(
-        dataDir: String, server: String, code: String, password: String,
+        dataDir: String, server: String, code: String, password: String, relay: String, pin: String,
         surface: Surface, slopPx: Float, notchPx: Float,
     ): Long
 

@@ -77,12 +77,13 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         }
         MobileToolsScreen(
             ui.server.trim(), ui.code, ui.password, tool.action == DeviceAction.Terminal,
+            relay = vm.credential(ui.server), pin = ui.passwordPin,
             peerName = ui.recent.firstOrNull { it.matches(ui.server, ui.code) }?.name.orEmpty(),
             onSwitch = { action ->
                 vm.closeTool(tool)
                 pending = action
             },
-            model = model, onAuthenticated = { vm.toolReady(tool) }, onClose = { vm.closeTool(tool) },
+            model = model, onAuthenticated = { vm.toolReady(tool, model.fingerprint) }, onClose = { vm.closeTool(tool) },
         )
         return
     }
@@ -93,9 +94,19 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
     }
+    LaunchedEffect(ui.profile, ui.server, ui.code, vm.customLogin) { vm.loadCloudPassword() }
+    fun begin(action: DeviceAction) {
+        val selected = vm.ui.value
+        if (officialServer(selected.server) && vm.credential(selected.server).isEmpty()) {
+            settings = SettingsTab.General
+            page = Page.Settings
+            return
+        }
+        vm.launchAction(action)
+    }
     fun launch(action: DeviceAction) {
         val selected = vm.ui.value
-        if (canStartConnection(selected.code, selected.password)) vm.launchAction(action)
+        if (canStartConnection(selected.code, selected.password)) begin(action)
         else pending = action
     }
     BackHandler(page != Page.Connect && pending == null) { page = Page.Connect }
@@ -103,7 +114,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         BackHandler { pending = null }
         DeviceAuthorization(action, ui, vm, overlay = false, dismiss = { pending = null }) {
             pending = null
-            vm.launchAction(action)
+            begin(action)
         }
         return
     }
@@ -193,7 +204,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
                 }
             }
         }
-        prompt?.let { PasswordPrompt(ui, vm, it) { prompt = null } }
+        prompt?.let { PasswordPrompt(ui, vm, it, ::begin) { prompt = null } }
     }
 }
 
@@ -352,19 +363,19 @@ private data class Edit(val device: BookDevice? = null, val delete: Boolean = fa
 private fun Devices(
     model: AccountModel, ui: UiState, wide: Boolean, short: Boolean, launch: (String, DeviceAction) -> Unit,
 ) {
-    val owner = model.owner
+    val owner = model.owner.takeIf { officialServer(ui.server) }
     var cloud by rememberSaveable(owner?.id) { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var favorites by rememberSaveable { mutableStateOf(false) }
-    var edit by remember(owner, cloud) { mutableStateOf<Edit?>(null) }
+    var edit by remember(owner?.session, cloud) { mutableStateOf<Edit?>(null) }
     val devices = if (cloud) model.remote.orEmpty() else model.local
     val ready = !cloud || (!model.busy && model.remote != null && model.issue == null)
     val layout = if (cloud) model.remoteLayout else model.localLayout
     var selected by rememberSaveable(owner?.id, cloud) { mutableStateOf<String?>(null) }
     val group = selected?.takeIf { it.isEmpty() || layout.group(it) != null }
     var filter by rememberSaveable(owner?.id, cloud) { mutableStateOf(BookFilter.All) }
-    var groupsOpen by remember(owner, cloud) { mutableStateOf(false) }
-    var moving by remember(owner, cloud) { mutableStateOf<BookDevice?>(null) }
+    var groupsOpen by remember(owner?.session, cloud) { mutableStateOf(false) }
+    var moving by remember(owner?.session, cloud) { mutableStateOf<BookDevice?>(null) }
     val narrowed = query.isNotBlank() || favorites || group != null || filter != BookFilter.All
     // The address book stores only a code, so never suggest a peer on a different server.
     val recent = remember(ui.recent, ui.server) { ui.recent.filter { it.server == ui.server.trim() } }
@@ -436,6 +447,22 @@ private fun Devices(
         if (owner != null) item {
             SectionTabs(listOf(R.string.device_local_list, R.string.book_remote), if (cloud) 1 else 0) {
                 cloud = it == 1
+            }
+        }
+        if (owner != null && !narrowed && model.peers.isNotEmpty()) {
+            item { PhoneSection(R.string.account_other_devices) }
+            items(model.peers) { peer ->
+                val relative = android.text.format.DateUtils.getRelativeTimeSpanString(peer.lastSeen * 1000L)
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .clickable(enabled = peer.code.isNotEmpty()) { launch(peer.code, DeviceAction.Control) }
+                    .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(peer.name, style = MaterialTheme.typography.titleSmall)
+                        Text(peer.platform + "  " + formatCode(peer.code), style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
+                    }
+                    Text(relative.toString(), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
             }
         }
         if (!empty || layout.groups.isNotEmpty()) item {

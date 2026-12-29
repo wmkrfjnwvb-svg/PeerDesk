@@ -112,13 +112,17 @@ extern "system" fn Java_ai_peerdesk_app_ToolNative_start<'a>(
     server: JString<'a>,
     code: JString<'a>,
     password: JString<'a>,
+    relay: JString<'a>,
+    pin: JString<'a>,
     terminal: jboolean,
 ) -> jlong {
-    let (Some(dir), Some(server), Some(code), Some(password)) = (
+    let (Some(dir), Some(server), Some(code), Some(password), Some(relay), Some(pin)) = (
         read(&mut env, &dir),
         read(&mut env, &server),
         read(&mut env, &code),
         read(&mut env, &password),
+        read(&mut env, &relay),
+        read(&mut env, &pin),
     ) else {
         return 0;
     };
@@ -130,6 +134,8 @@ extern "system" fn Java_ai_peerdesk_app_ToolNative_start<'a>(
         server,
         code,
         password,
+        relay,
+        pin,
         terminal == JNI_TRUE,
     );
     let id = NEXT.fetch_add(1, Ordering::Relaxed);

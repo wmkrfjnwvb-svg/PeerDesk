@@ -32,6 +32,16 @@ struct SettingsScreen: View {
     @State private var saved = false
     @State private var update: UpdateCheck?
     @State private var checking = false
+    @State private var address = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var signingIn = false
+    @State private var failedLogin = false
+
+    init(session: Session, network: Bool = false) {
+        self.session = session
+        _page = State(initialValue: network ? .network : .general)
+    }
 
     var body: some View {
         let compact = heightClass == .compact || typeSize.isAccessibilitySize
@@ -202,14 +212,14 @@ struct SettingsScreen: View {
             }.frame(maxWidth: .infinity, alignment: .leading).settingGroup()
             VStack(alignment: .leading, spacing: 10) {
                 caption("Privacy", "lock.shield")
-                Text("Remembered passwords stay in this device’s Keychain and are not synced with your account.")
+                Text("Only permanent passwords are saved to your selected server. Clearing legacy passwords leaves cloud passwords intact.")
                     .font(.footnote).foregroundStyle(Color.peerMuted)
                 Button(role: .destructive) { confirmPasswords = true } label: {
-                    Text("Forget saved passwords").frame(minHeight: 44)
+                    Text("Clear legacy passwords on this device").frame(minHeight: 44)
                 }
                 .confirmationDialog("Forget passwords on this device?", isPresented: $confirmPasswords,
                                     titleVisibility: .visible) {
-                    Button("Forget saved passwords", role: .destructive) { session.forgetPasswords() }
+                    Button("Clear legacy passwords on this device", role: .destructive) { session.forgetPasswords() }
                     Button("Cancel", role: .cancel) {}
                 }
                 if !session.passwordNotice.isEmpty {
@@ -298,6 +308,41 @@ struct SettingsScreen: View {
                 .disabled(!canSaveServer)
                 if customServer {
                     Button { customServer = false } label: { Text("Use default").frame(minHeight: 44) }
+                }
+            }
+            if customServer && session.form.endpoint == nextServer && !officialServer(nextServer) {
+                Divider()
+                Text("Server account (optional)").font(.headline)
+                if let login = session.customLogin, !login.credential(for: nextServer).isEmpty {
+                    Label("Signed in to this server", systemImage: "person.crop.circle.badge.checkmark")
+                    Button("Sign out on this device") { session.customLogin = nil }.frame(minHeight: 44)
+                } else {
+                    TextField("HTTPS console address", text: $address).keyboardType(.URL)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle(false)
+                    TextField("Username", text: $username).textInputAutocapitalization(.never)
+                        .autocorrectionDisabled().fieldStyle(false)
+                    SecureField("Password", text: $password).privacySensitive().fieldStyle(false)
+                    if failedLogin {
+                        Text("Check your details. Use the deployment key in the Server console to create an account first.")
+                            .font(.footnote).foregroundStyle(Color.peerWarning)
+                    }
+                    Button("Sign in") {
+                        let secret = password
+                        password = ""
+                        let server = nextServer
+                        signingIn = true
+                        Task {
+                            defer { signingIn = false }
+                            do {
+                                guard !AppRuntime.offline else { throw AccountError.invalid }
+                                let login = try await AccountAPI.loginCustom(server: server, address: address, username: username, password: secret)
+                                guard server == session.form.endpoint else { return }
+                                session.customLogin = login
+                                failedLogin = false
+                            } catch { failedLogin = true }
+                        }
+                    }.buttonStyle(PeerActionStyle())
+                        .disabled(signingIn || username.isEmpty || password.isEmpty || address.isEmpty)
                 }
             }
             if saved { Label("Saved", systemImage: "checkmark.circle.fill").font(.footnote).foregroundStyle(Color.peerSuccess) }

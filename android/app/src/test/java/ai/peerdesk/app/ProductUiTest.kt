@@ -197,6 +197,7 @@ class ProductUiTest {
         app.runOnIdle {
             val factory = viewModelFactory { initializer { MobileToolModel(app.activity.application, peer) } }
             ViewModelProvider(app.activity, factory)[MobileToolModel::class.java]
+            ViewModelProvider(app.activity)[PeerDeskViewModel::class.java].setServer("test.invalid")
             ViewModelProvider(app.activity)[AccountModel::class.java]
                 .editLocal(BookDevice("123456789", "Studio", true), delete = false)
         }

@@ -39,7 +39,14 @@ struct PeerDeskApp: App {
             .transformEnvironment(\.openURL) { action in
                 if AppRuntime.offline { action = OpenURLAction { _ in .discarded } }
             }
-            .task { if !AppRuntime.offline { account.restore() } }
+            .task {
+                session.account = account
+                if !AppRuntime.offline { account.restore() }
+            }
+            .task(id: Maintenance(session: account.profile?.session, server: session.form.endpoint, active: scene == .active)) {
+                guard !AppRuntime.offline, scene == .active else { return }
+                await account.maintain(official: officialServer(session.form.endpoint), name: UIDevice.current.model)
+            }
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .onChange(of: account.profile?.id) { _, id in session.setOwner(id) }
             .tint(.peerAction)
@@ -50,6 +57,12 @@ struct PeerDeskApp: App {
             }
         }
     }
+}
+
+private struct Maintenance: Equatable {
+    let session: String?
+    let server: String
+    let active: Bool
 }
 
 struct Brand: View {
@@ -137,6 +150,13 @@ private struct Home: View {
                             .tag(area)
                     }
                 }
+            }
+        }
+        .onChange(of: session.needsLogin) { _, needed in
+            if needed {
+                tab = .connect
+                showingAccount = true
+                session.needsLogin = false
             }
         }
         .sheet(isPresented: $passwordSheet, onDismiss: completeApproval) {

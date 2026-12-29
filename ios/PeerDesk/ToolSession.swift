@@ -108,6 +108,7 @@ struct Download: Identifiable {
 final class ToolSession: ObservableObject {
     let action: DeviceAction
     let device: String
+    private(set) var fingerprint = ""
     var onReady: (() -> Void)?
     var onCompleted: ((TransferRecord) -> Void)?
     @Published private(set) var ready = false
@@ -155,9 +156,9 @@ final class ToolSession: ObservableObject {
     }
     #endif
 
-    init?(storage: URL, form: ConnectionForm, action: DeviceAction) {
+    init?(storage: URL, form: ConnectionForm, action: DeviceAction, relay: String = "", pin: String = "") {
         guard action != .desktop, form.ready,
-              let handle = pd_tool_start(storage.path, form.endpoint, form.code, form.password, action == .terminal)
+              let handle = pd_tool_start(storage.path, form.endpoint, form.code, form.password, relay, pin, action == .terminal)
         else { return nil }
         self.handle = handle
         self.action = action
@@ -208,6 +209,9 @@ final class ToolSession: ObservableObject {
 
     private func receive(_ event: ToolEvent) {
         switch event {
+        case .verified(let pin):
+            fingerprint = pin
+            receive(.ready)
         case .ready:
             ready = true
             onReady?()

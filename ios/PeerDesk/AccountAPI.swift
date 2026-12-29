@@ -42,10 +42,100 @@ struct LoginRequest {
     }
 }
 
-enum AccountError: Error { case storage, unauthorized, invalid }
+enum AccountError: Error { case storage, unauthorized, invalid, missing }
+
+struct CloudPassword: Decodable {
+    let password, fingerprint: String
+    var valid: Bool {
+        guard (1...1024).contains(password.utf8.count), !password.utf8.contains(0), fingerprint.utf8.count == 64,
+              fingerprint.contains(where: { $0 != "0" }),
+              fingerprint.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return false }
+        if password.count == 8 && password.allSatisfy({ "abcdefghjkmnpqrstuvwxyz23456789".contains($0) }) { return false }
+        if password.count == 10 && password.allSatisfy({ "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains($0) }) { return false }
+        return true
+    }
+}
+
+struct SMSChallenge: Decodable {
+    let challenge: String
+
+    static func validPhone(_ phone: String) -> Bool {
+        phone.utf8.count == 11 && phone.hasPrefix("1") && (phone.utf8.dropFirst().first ?? 0) >= 51 &&
+            phone.utf8.allSatisfy { (48...57).contains($0) }
+    }
+    static func validCode(_ code: String) -> Bool {
+        code.utf8.count == 6 && code.utf8.allSatisfy { (48...57).contains($0) }
+    }
+}
+
+func officialServer(_ server: String) -> Bool {
+    ["", "signal.peerdesk.cn", "signal.peerdesk.cn:443", "api.peerdesk.cn", "api.peerdesk.cn:4433"]
+        .contains(server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}
+
+struct SelfHosted {
+    private let server, token: String
+    private let expires: TimeInterval
+    let origin: URL?
+
+    init(server: String, token: String, expires: TimeInterval, origin: URL? = nil) throws {
+        guard !officialServer(server), token.hasPrefix("s1."), token.utf8.count == 67,
+              token.dropFirst(3).allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase }) else {
+            throw AccountError.invalid
+        }
+        self.server = server
+        self.token = token
+        self.expires = expires
+        self.origin = origin
+    }
+
+    func credential(for server: String, now: TimeInterval = Date().timeIntervalSince1970) -> String {
+        self.server == server && now < expires ? token : ""
+    }
+
+    static func endpoint(_ address: String) throws -> URL {
+        guard var origin = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              origin.scheme == "https", let host = origin.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty, host != "peerdesk.cn", !host.hasSuffix(".peerdesk.cn"),
+              origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
+              ["", "/"].contains(origin.path), (1...65535).contains(origin.port ?? 443) else { throw AccountError.invalid }
+        origin.path = "/api/login"
+        guard let url = origin.url else { throw AccountError.invalid }
+        return url
+    }
+}
+
+struct AccountPeers: Decodable {
+    struct Peer: Decodable {
+        let name, platform, code: String
+        let last_seen: Int64
+    }
+    let devices: [Peer]
+}
 
 struct AccountProfile: Decodable, Equatable {
-    let id, name, session: String
+    struct Membership: Decodable, Equatable {
+        let vip, unlimited: Bool
+        let expires_at: Int64
+        let remaining_bytes, monthly_bytes: UInt64
+    }
+    let id, name, session, relay_token: String
+    let signal_pin: String?
+    var signalCredential: String? {
+        guard let signal_pin, signal_pin.utf8.count == 64, signal_pin.contains(where: { $0 != "0" }),
+              signal_pin.allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase }) else { return nil }
+        return relay_token + "@" + signal_pin
+    }
+    let membership: Membership?
+
+    func validate(session expected: String, previous: Self?) throws {
+        guard !id.isEmpty, session == expected,
+              relay_token.hasPrefix("r1."), relay_token.utf8.count == 46,
+              relay_token.dropFirst(3).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) }),
+              previous == nil || (previous?.id == id && previous?.session == session) else {
+            throw AccountError.unauthorized
+        }
+    }
 }
 
 struct Credentials: Decodable {
@@ -54,7 +144,9 @@ struct Credentials: Decodable {
 
     func validate(previous: String?) throws {
         guard !session.isEmpty, (1...600).contains(expires_in),
-              access.count == 43, access.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+              access.split(separator: ".", omittingEmptySubsequences: false).count == 3,
+              access.split(separator: ".").count == 3,
+              access.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }),
               refresh.hasPrefix(session + "."), previous != refresh,
               previous?.hasPrefix(session + ".") ?? true else { throw AccountError.invalid }
     }
@@ -124,6 +216,28 @@ enum AccountAPI {
     static func send<T: Decodable>(_ path: String, _ method: String = "GET", bearer: String? = nil,
                                    body: [String: Any]? = nil) async throws -> T {
         guard let url = AccountEndpoints.api(path) else { throw AccountError.invalid }
+        return try await request(url, method, bearer: bearer, body: body)
+    }
+
+    static func loginCustom(server: String, address: String, username: String, password: String) async throws -> SelfHosted {
+        struct Reply: Decodable { let token: String; let expires_in: Int }
+        guard !officialServer(server), !username.isEmpty, !password.isEmpty else { throw AccountError.invalid }
+        let reply: Reply = try await request(SelfHosted.endpoint(address), "POST", bearer: nil,
+            body: ["username": username, "password": password])
+        guard (1...86400).contains(reply.expires_in) else { throw AccountError.invalid }
+        return try SelfHosted(server: server, token: reply.token, expires: Date().timeIntervalSince1970 + Double(reply.expires_in), origin: SelfHosted.endpoint(address))
+    }
+
+    static func customPassword<T: Decodable>(session: SelfHosted, server: String, code: String,
+                                             method: String, body: [String: Any]?) async throws -> T {
+        let bearer = session.credential(for: server)
+        guard !bearer.isEmpty, let origin = session.origin,
+              let url = URL(string: "/api/passwords/" + code, relativeTo: origin)?.absoluteURL else { throw AccountError.invalid }
+        return try await request(url, method, bearer: bearer, body: body)
+    }
+
+    private static func request<T: Decodable>(_ url: URL, _ method: String, bearer: String?,
+                                               body: [String: Any]?) async throws -> T {
         var request = URLRequest(url: url)
         request.httpMethod = method
         if let body {
@@ -133,6 +247,7 @@ enum AccountAPI {
         if let bearer { request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization") }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw AccountError.invalid }
+        if http.statusCode == 404 { throw AccountError.missing }
         if http.statusCode == 401 { throw AccountError.unauthorized }
         guard http.statusCode == 200 else { throw AccountError.invalid }
         return try JSONDecoder().decode(T.self, from: data)

@@ -7,7 +7,7 @@ mod decoder;
 mod tests;
 
 use crate::gesture::{Gestures, Phase, Touch, View};
-use crate::{apply, device_target, DecoderFactory, ScreenSink, Session, SinkFactory};
+use crate::{apply, session_target, DecoderFactory, ScreenSink, Session, SinkFactory};
 #[cfg(test)]
 use decoder::Packet;
 use decoder::{AppleDecoder, Output, Present, Release};
@@ -55,6 +55,8 @@ unsafe extern "C" fn pd_start(
     server: *const c_char,
     code: *const c_char,
     password: *const c_char,
+    relay: *const c_char,
+    pin: *const c_char,
     context: usize,
     show: Present,
     release: Release,
@@ -65,13 +67,15 @@ unsafe extern "C" fn pd_start(
         show,
         release,
     });
-    // SAFETY: All four pointers have the call-scoped lifetime described above.
-    let (Some(dir), Some(server), Some(code), Some(password)) = (unsafe {
+    // SAFETY: All six pointers have the call-scoped lifetime described above.
+    let (Some(dir), Some(server), Some(code), Some(password), Some(relay), Some(pin)) = (unsafe {
         (
             copy_string(directory),
             copy_string(server),
             copy_string(code),
             copy_string(password),
+            copy_string(relay),
+            copy_string(pin),
         )
     }) else {
         return ptr::null_mut();
@@ -85,7 +89,7 @@ unsafe extern "C" fn pd_start(
     let sink: SinkFactory = Arc::new(|| Box::new(Direct));
     let session = Session::start_with(
         PathBuf::from(dir),
-        move || device_target(&server, &code),
+        move || session_target(&server, &code, relay, &pin),
         &password,
         sink,
         Some(decoder),
@@ -256,15 +260,19 @@ unsafe extern "C" fn pd_tool_start(
     server: *const c_char,
     code: *const c_char,
     password: *const c_char,
+    relay: *const c_char,
+    pin: *const c_char,
     terminal: bool,
 ) -> *mut ToolSession {
-    // SAFETY: 调用者保证四个字符串在本次调用期间有效。工作线程只接收其副本。
-    let (Some(dir), Some(server), Some(code), Some(password)) = (unsafe {
+    // SAFETY: 调用者保证六个字符串在本次调用期间有效。工作线程只接收其副本。
+    let (Some(dir), Some(server), Some(code), Some(password), Some(relay), Some(pin)) = (unsafe {
         (
             copy_string(directory),
             copy_string(server),
             copy_string(code),
             copy_string(password),
+            copy_string(relay),
+            copy_string(pin),
         )
     }) else {
         return ptr::null_mut();
@@ -277,6 +285,8 @@ unsafe extern "C" fn pd_tool_start(
         server,
         code,
         password,
+        relay,
+        pin,
         terminal,
     )))
 }

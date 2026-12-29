@@ -52,9 +52,28 @@ struct DevicesScreen: View {
                         }
                     }
                     group(local, owner: nil)
-                    if let user = account.profile {
+                    if let user = account.profile, officialServer(session.form.endpoint) {
+                        if !account.peers.isEmpty && !favorites && search.isEmpty {
+                            Text("Other signed-in devices").font(.headline)
+                            ForEach(Array(account.peers.enumerated()), id: \.offset) { _, peer in
+                                let available = peer.code.count == 9 && peer.code.allSatisfy { $0.isASCII && $0.isNumber }
+                                Button {
+                                    if available { select(peer.code, .desktop) }
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "laptopcomputer.and.iphone")
+                                        VStack(alignment: .leading) {
+                                            Text(verbatim: peer.name).font(.headline)
+                                            Text(verbatim: peer.platform + "  " + peer.code).font(.footnote)
+                                        }
+                                        Spacer()
+                                        Text(Date(timeIntervalSince1970: Double(peer.last_seen)), style: .relative).font(.caption)
+                                    }.frame(minHeight: 48)
+                                }.disabled(!available)
+                            }
+                        }
                         group(account.book, owner: user.session)
-                    } else {
+                    } else if account.profile == nil {
                         NavigationLink { AccountScreen() } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "person.crop.circle").font(.title2)

@@ -16,6 +16,8 @@ private final class MockDevicePasswords: DevicePasswords {
         values[target] = password
     }
 
+    func deleteLegacy(_ target: PasswordTarget) throws { try write(nil, for: target) }
+
     func clear(owner: String?) throws {
         if locked { throw AccountError.storage }
         values = values.filter { $0.key.owner != owner }
@@ -34,7 +36,7 @@ final class MobileToolsTests: XCTestCase {
     }
 
     @MainActor
-    func testSameDeviceSelectionKeepsDraftAndOnlyAuthenticatedSecretsSurviveRestart() async throws {
+    func testSameDeviceKeepsDraftAndOnlyLegacySecretsAreReadFromKeychain() async throws {
         let suite = "PeerDeskTest." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -57,6 +59,11 @@ final class MobileToolsTests: XCTestCase {
         session.setRemember(true)
         XCTAssertTrue(passwords.values.isEmpty)
         session.rememberAuthenticatedPassword()
+        XCTAssertTrue(passwords.values.isEmpty)
+        XCTAssertFalse(session.remember)
+        XCTAssertFalse(session.passwordNotice.isEmpty)
+        let first = try XCTUnwrap(PasswordTarget(owner: nil, form: session.form))
+        try passwords.write("first", for: first)
         session.form.password = "unverified draft"
         session.edit(code: "987654321")
         XCTAssertTrue(session.form.password.isEmpty)
@@ -64,6 +71,9 @@ final class MobileToolsTests: XCTestCase {
         session.form.password = "second"
         session.setRemember(true)
         session.rememberAuthenticatedPassword()
+        XCTAssertEqual(passwords.values.count, 1)
+        let second = try XCTUnwrap(PasswordTarget(owner: nil, form: session.form))
+        try passwords.write("second", for: second)
         session.select(recent)
         XCTAssertEqual(session.form.password, "first")
         session.edit(server: "private")
@@ -138,9 +148,11 @@ final class MobileToolsTests: XCTestCase {
         session.choose(.terminal, code: "123456789")
         XCTAssertEqual(session.action, .terminal)
         XCTAssertTrue(session.idle)
-        session.form.password = "local"
-        session.setRemember(true)
-        session.rememberAuthenticatedPassword()
+        let local = try XCTUnwrap(PasswordTarget(owner: nil, form: session.form))
+        try passwords.write("local", for: local)
+        session.edit(code: "")
+        session.edit(code: local.code)
+        XCTAssertTrue(session.remember)
         passwords.locked = true
         session.setRemember(false)
         XCTAssertTrue(session.remember)
@@ -148,9 +160,8 @@ final class MobileToolsTests: XCTestCase {
         passwords.locked = false
         session.setOwner("one")
         XCTAssertTrue(session.form.password.isEmpty)
-        session.form.password = "account"
-        session.setRemember(true)
-        session.rememberAuthenticatedPassword()
+        let first = try XCTUnwrap(PasswordTarget(owner: "one", form: session.form))
+        try passwords.write("account", for: first)
         session.setOwner("two")
         XCTAssertTrue(session.form.password.isEmpty)
         session.setOwner("one")

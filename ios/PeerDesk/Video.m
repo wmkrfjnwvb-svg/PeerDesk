@@ -101,7 +101,7 @@ static void releaseVideo(uintptr_t context) {
 }
 
 PDHandle *PDConnect(PDVideo *video, NSString *directory, NSString *server,
-                    NSString *code, NSString *password) {
-    return pd_start(directory.UTF8String, server.UTF8String, code.UTF8String, password.UTF8String,
+                    NSString *code, NSString *password, NSString *relay, NSString *pin) {
+    return pd_start(directory.UTF8String, server.UTF8String, code.UTF8String, password.UTF8String, relay.UTF8String, pin.UTF8String,
                     (uintptr_t)(__bridge_retained void *)video, present, releaseVideo);
 }

@@ -44,6 +44,8 @@ class ShareService : Service() {
         private var active: ShareService? = null
         private val state = MutableStateFlow(HostStatus())
         internal val status: StateFlow<HostStatus> = state
+        internal var officialHost = false
+            private set
 
         internal fun notificationsVisible(context: Context): Boolean {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return false
@@ -55,6 +57,7 @@ class ShareService : Service() {
             if (active != null || pending != null || !notificationsVisible(context) ||
                 (input && !ShareInput.available())
             ) return false
+            officialHost = officialServer(server)
             pending = Approval(server, input, projection)
             state.value = HostStatus(HostPhase.Starting, controls = input)
             return try {

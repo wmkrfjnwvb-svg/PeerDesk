@@ -61,6 +61,8 @@ pub type SinkFactory = Arc<dyn Fn() -> Box<dyn ScreenSink> + Send + Sync>;
 pub enum Event {
     /// 连上了，开始握手。`route` 是直连还是中继，`detail` 是路径的说明（种类和往返时间）。
     Connected {
+        /// TLS peer, used only after the matching Peer event.
+        fingerprint: String,
         /// 直连还是中继。
         route: String,
         /// 路径说明。
@@ -126,10 +128,10 @@ impl Event {
     #[must_use]
     pub fn to_json(&self) -> String {
         match self {
-            Self::Connected { route, detail } => format!(
-                "{{\"type\":\"connected\",\"route\":{},\"detail\":{}}}",
+            Self::Connected { route, detail, fingerprint } => format!(
+                "{{\"type\":\"connected\",\"route\":{},\"detail\":{},\"fingerprint\":{}}}",
                 json_string(route),
-                json_string(detail)
+                json_string(detail), json_string(fingerprint)
             ),
             Self::Peer { os, name } => format!(
                 "{{\"type\":\"peer\",\"os\":{},\"name\":{}}}",
@@ -191,7 +193,13 @@ impl Event {
     #[must_use]
     pub fn from_view(event: viewer::ViewEvent) -> Option<Self> {
         Some(match event {
-            viewer::ViewEvent::Connected { route, detail, .. } => Self::Connected {
+            viewer::ViewEvent::Connected {
+                route,
+                detail,
+                peer,
+                ..
+            } => Self::Connected {
+                fingerprint: peer,
                 route: format!("{route:?}"),
                 detail,
             },
@@ -261,6 +269,88 @@ pub fn device_target(server: &str, code: &str) -> Result<ViewTarget, String> {
         policy: PathPolicy::Auto,
         account: String::new(),
     })
+}
+
+/// Resolve an outbound application session. Only the pinned service receives
+/// the device relay credential, even if a custom host resolves to the same IP.
+///
+/// # Errors
+/// Invalid address or code, or no scoped credential for the official service.
+pub fn device_target_with_relay(
+    server: &str,
+    code: &str,
+    relay: String,
+) -> Result<ViewTarget, String> {
+    let mut target = device_target(server, code)?;
+    if let ViewTarget::Device {
+        server, account, ..
+    } = &mut target
+    {
+        if server.addr == OFFICIAL_SERVER.addr {
+            // The native client obtains both values over the authenticated
+            // account API. The TLS pin must never be part of the wire token.
+            let (credential, pin) = relay
+                .split_once('@')
+                .ok_or_else(|| "请先登录官方账号，或在网络设置中选择自建服务器".to_owned())?;
+            let valid = credential.strip_prefix("r1.").is_some_and(|token| {
+                token.len() == 43
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            });
+            if !valid {
+                return Err("请先登录官方账号，或在网络设置中选择自建服务器".into());
+            }
+            let signal_pin = peerdesk_net::identity::parse_hex(pin)
+                .ok()
+                .filter(|fingerprint| {
+                    *fingerprint != [0; 32] && !pin.bytes().any(|b| b.is_ascii_uppercase())
+                })
+                .ok_or_else(|| "官方信令服务器指纹无效".to_owned())?;
+            server.pin = Some(signal_pin);
+            *account = credential.to_owned();
+        } else if relay.strip_prefix("s1.").is_some_and(|token| {
+            token.len() == 64
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        }) {
+            *account = relay;
+        }
+    }
+    Ok(target)
+}
+
+/// A restored password must only be presented to the authenticated device
+/// that supplied it, even if its public code was reassigned.
+///
+/// # Errors
+/// Invalid account, server, code or cloud password fingerprint.
+pub fn session_target(
+    server: &str,
+    code: &str,
+    relay: String,
+    pin: &str,
+) -> Result<ViewTarget, String> {
+    let mut target = device_target_with_relay(server, code, relay)?;
+    if !pin.is_empty() {
+        let ViewTarget::Device {
+            device, account, ..
+        } = &mut target
+        else {
+            return Err("无法确认设备身份".into());
+        };
+        if account.is_empty() {
+            return Err("请先登录以使用云端密码".into());
+        }
+        let fingerprint =
+            peerdesk_net::identity::parse_hex(pin).map_err(|_| "无法确认设备身份".to_owned())?;
+        if fingerprint == [0; 32] {
+            return Err("无法确认设备身份".into());
+        }
+        *device = Lookup::Device(fingerprint);
+    }
+    Ok(target)
 }
 
 fn resolve_server(server: &str) -> Result<Server, String> {
