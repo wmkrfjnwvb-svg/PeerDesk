@@ -1,5 +1,7 @@
 # PeerDesk 开发交接
 
+本轮短信登录、权限弹窗和上架前检查见[手机端隐私与权限验收](mobile-privacy.md)。
+
 传输协议升级和本机对照数据见[后量子密钥协商](post-quantum.md)。本分支的远控和账号 HTTPS 强制 TLS 1.3 + X25519MLKEM768，旧端无法连接。
 
 客户端 `redesign/peerdesk-ui` 分支的界面、交互回归和平台差异见[云白客户端](cloud-white.md)。
