@@ -1,5 +1,6 @@
 //! HTTPS for desktop and native account clients. Uses the public WebPKI store,
 //! never the certificate verifier used for device-to-device QUIC.
+pub mod sms;
 use reqwest::{blocking::Client, header, Method, Url};
 use std::{
     io::Read,
@@ -107,7 +108,9 @@ pub fn account_request(
     bearer: Option<&str>,
     body: Option<&[u8]>,
 ) -> Option<(u16, Vec<u8>)> {
-    if bearer.is_some_and(|s| s.starts_with("s1.")) {
+    if bearer.is_some_and(|s| s.starts_with("s1."))
+        || (url == sms::URL && (bearer.is_some() || body.is_none()))
+    {
         return None;
     }
     send(official(method, url)?, bearer, body)
@@ -179,6 +182,9 @@ fn send_with(
     body: Option<&[u8]>,
 ) -> Option<(u16, Vec<u8>)> {
     let (method, target) = route;
+    // 两种原生入口已分别通过路径白名单，自建没有短信路由。
+    let login_sms =
+        method == Method::POST && target.path() == "/api/v1/auth/sms/send" && bearer.is_none();
     let mut request = client.request(method, target.clone());
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
@@ -188,7 +194,11 @@ fn send_with(
             .header(header::CONTENT_TYPE, "application/json")
             .body(data.to_vec());
     }
-    let response = request.send().ok()?;
+    let response = if login_sms {
+        sms::submit(request).ok()?
+    } else {
+        request.send().ok()?
+    };
     let status = response.status().as_u16();
     Some((status, read_account_body(response, target.path()).ok()??))
 }
@@ -239,6 +249,8 @@ mod tests {
 
     #[test]
     fn native_credentials_never_leave_the_account_origin() {
+        assert!(account_request("POST", sms::URL, Some("secret"), Some(b"{}")).is_none());
+        assert!(account_request("POST", sms::URL, None, None).is_none());
         let base = "https://api.peerdesk.cn/api/v1/";
         for (method, path) in [
             ("GET", "device/me"),
