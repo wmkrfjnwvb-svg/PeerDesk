@@ -1,0 +1,193 @@
+//! HTTPS for desktop and native account clients. Uses the public WebPKI store,
+//! never the certificate verifier used for device-to-device QUIC.
+use reqwest::{blocking::Client, header, Method, Url};
+use std::{
+    io::Read,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+const MAX_RESPONSE: u64 = 256 * 1024;
+
+fn config(roots: rustls::RootCertStore) -> Option<rustls::ClientConfig> {
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::hybrid_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Some(tls)
+}
+
+/// Blocking client for the account worker. No redirects, ambient proxies or
+/// automatic replays of one-time login and refresh requests.
+pub fn client() -> Option<Client> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    client_with_roots(roots)
+}
+
+fn client_with_roots(roots: rustls::RootCertStore) -> Option<Client> {
+    Client::builder()
+        .use_preconfigured_tls(config(roots)?)
+        .https_only(true)
+        .http1_only()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .ok()
+}
+
+fn official(method: &str, url: &str) -> Option<(Method, Url)> {
+    if !url.starts_with("https://api.peerdesk.cn/api/v1/") {
+        return None;
+    }
+    let target = Url::parse(url).ok()?;
+    let path = target.path().strip_prefix("/api/v1/")?;
+    if target.as_str() != url || target.query().is_some() || target.fragment().is_some() {
+        return None;
+    }
+    let allowed = match (method, path) {
+        ("GET", "auth/methods" | "device/me" | "device/book" | "device/peers")
+        | ("PUT", "device/peers")
+        | (
+            "POST",
+            "auth/sms/send"
+            | "auth/device/sms"
+            | "auth/device/exchange"
+            | "auth/device/refresh"
+            | "auth/device/logout",
+        ) => true,
+        ("GET" | "PUT" | "DELETE", _) => path
+            .strip_prefix("device/passwords/")
+            .or_else(|| path.strip_prefix("device/book/"))
+            .is_some_and(valid_code),
+        _ => false,
+    };
+    if !allowed {
+        return None;
+    }
+    Some((Method::from_bytes(method.as_bytes()).ok()?, target))
+}
+
+/// Native account API. Call from a blocking worker, outside a Tokio runtime.
+/// Non-success HTTP status codes are returned to the caller for auth handling.
+pub fn account_request(
+    method: &str,
+    url: &str,
+    bearer: Option<&str>,
+    body: Option<&[u8]>,
+) -> Option<(u16, Vec<u8>)> {
+    if bearer.is_some_and(|s| s.starts_with("s1.")) {
+        return None;
+    }
+    send(official(method, url)?, bearer, body)
+}
+
+/// Self-hosted accounts have a separate origin and a distinct session token format.
+pub fn custom_account_request(
+    method: &str,
+    url: &str,
+    bearer: Option<&str>,
+    body: Option<&[u8]>,
+) -> Option<(u16, Vec<u8>)> {
+    send(custom(method, url, bearer)?, bearer, body)
+}
+
+fn custom(method: &str, url: &str, bearer: Option<&str>) -> Option<(Method, Url)> {
+    let target = Url::parse(url).ok()?;
+    let host = target.host_str()?.trim_end_matches('.');
+    if target.scheme() != "https"
+        || host.is_empty()
+        || host == "peerdesk.cn"
+        || host.ends_with(".peerdesk.cn")
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    match (method, target.path(), bearer) {
+        ("POST", "/api/login", None) => {}
+        ("GET" | "PUT" | "DELETE", path, Some(token))
+            if path.strip_prefix("/api/passwords/").is_some_and(valid_code)
+                && token
+                    .strip_prefix("s1.")
+                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())) => {
+        }
+        _ => return None,
+    }
+    Some((Method::from_bytes(method.as_bytes()).ok()?, target))
+}
+
+fn valid_code(code: &str) -> bool {
+    code.len() == 9 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn send(route: (Method, Url), bearer: Option<&str>, body: Option<&[u8]>) -> Option<(u16, Vec<u8>)> {
+    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    send_with(CLIENT.get_or_init(client).as_ref()?, route, bearer, body)
+}
+
+fn send_with(
+    client: &Client,
+    route: (Method, Url),
+    bearer: Option<&str>,
+    body: Option<&[u8]>,
+) -> Option<(u16, Vec<u8>)> {
+    let (method, target) = route;
+    let mut request = client.request(method, target);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    if let Some(data) = body {
+        request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(data.to_vec());
+    }
+    let response = request.send().ok()?;
+    let status = response.status().as_u16();
+    let mut data = Vec::new();
+    response
+        .take(MAX_RESPONSE + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 <= MAX_RESPONSE).then_some((status, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_credentials_never_leave_the_account_origin() {
+        let base = "https://api.peerdesk.cn/api/v1/";
+        for (method, path) in [
+            ("GET", "device/me"),
+            ("POST", "auth/device/sms"),
+            ("POST", "auth/device/refresh"),
+            ("PUT", "device/peers"),
+            ("GET", "device/passwords/012345678"),
+            ("DELETE", "device/book/012345678"),
+        ] {
+            assert!(official(method, &format!("{base}{path}")).is_some());
+        }
+        for url in [
+            "http://api.peerdesk.cn/api/v1/device/me",
+            "https://api.peerdesk.cn@example.org/api/v1/device/me",
+            "https://peerdesk.cn/api/v1/device/me",
+            "https://api.peerdesk.cn/api/v1/../admin",
+            "https://api.peerdesk.cn/api/v1/device/me?code=x",
+            "https://api.peerdesk.cn/api/v1/device/passwords/1",
+        ] {
+            assert!(account_request("GET", url, None, None).is_none());
+        }
+        assert!(client().is_some());
+    }
+}
+
+#[cfg(test)]
+mod loopback;

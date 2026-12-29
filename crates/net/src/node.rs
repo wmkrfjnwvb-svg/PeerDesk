@@ -71,7 +71,7 @@ fn endpoint_on(
             tokio::spawn(async move {
                 let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
                     Err(_) => Err(NetError::Timeout("握手")),
-                    Ok(Err(e)) => Err(NetError::Connect(e.to_string())),
+                    Ok(Err(e)) => Err(crate::tls::handshake_error(e)),
                     Ok(Ok(conn)) => Link::new(conn),
                 };
                 if let Ok(link) = &result {
@@ -96,7 +96,7 @@ async fn connect_on(
     let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
         .await
         .map_err(|_| NetError::Timeout("握手"))?
-        .map_err(|e| NetError::Connect(e.to_string()))?;
+        .map_err(crate::tls::handshake_error)?;
     let link = Link::new(conn)?;
     if let Some(expected) = pin {
         if link.peer != *expected {

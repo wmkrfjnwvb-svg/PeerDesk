@@ -15,16 +15,7 @@ impl Transport for Https {
         body: Option<Value>,
     ) -> Result<Value, Failure> {
         if self.0.is_none() {
-            self.0 = Some(
-                Client::builder()
-                    .https_only(true)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .no_proxy()
-                    .connect_timeout(Duration::from_secs(5))
-                    .timeout(Duration::from_secs(12))
-                    .build()
-                    .map_err(|_| Failure::Offline)?,
-            );
+            self.0 = peerdesk_net::https::client();
         }
         let client = self.0.as_ref().ok_or(Failure::Offline)?;
         let mut req = client.request(method, url);

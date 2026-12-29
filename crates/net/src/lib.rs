@@ -81,6 +81,9 @@ pub mod term;
 #[cfg(feature = "terminal-client")]
 pub mod term_client;
 mod tls;
+pub use tls::third_party_provider;
+#[cfg(feature = "account-https")]
+pub mod https;
 mod tls_verifier;
 pub mod updates;
 #[cfg(feature = "media")]

@@ -41,7 +41,7 @@ fn error_text(error: Failure, zh: bool) -> &'static str {
     let (cn,en)=match error{
         Failure::Unauthorized=>("登录已失效，请重新登录。","Your session expired. Sign in again."),
         Failure::Invalid=>("手机号或验证码有误，或验证码已过期。","Check your phone number and code, or request a new code."),
-        Failure::Offline=>("无法连接账号服务，请检查网络后重试。","Account service unavailable. Check your network and retry."),
+        Failure::Offline=>("账号服务连接失败。请检查网络、证书和服务器的后量子 TLS 配置。","Check the network, certificate and post-quantum TLS settings on the account server."),
         Failure::Protocol|Failure::Missing=>("无法读取账号信息，请稍后重试。","Unable to read your account details. Try again later."),
         Failure::Limited=>("操作过于频繁，请稍后重试。","Too many attempts. Try again later."),
         Failure::Vault=>("系统钥匙串不可用，请先解锁钥匙串。","Credential storage unavailable. Unlock your system keychain."),
