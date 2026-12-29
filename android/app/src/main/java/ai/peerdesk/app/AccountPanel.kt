@@ -1,6 +1,8 @@
 package ai.peerdesk.app
 
 import android.content.Intent
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
 import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -74,13 +76,14 @@ internal fun AccountPanel(
         val compact = maxWidth < 288.dp * LocalDensity.current.fontScale
         Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.size(40.dp).background(colors.primaryContainer, CircleShape), contentAlignment = Alignment.Center) {
+                if (smsOpen) {
+                    Image(painterResource(R.drawable.peerdesk_mark), null, Modifier.size(30.dp))
+                } else Box(Modifier.size(40.dp).background(colors.primaryContainer, CircleShape), contentAlignment = Alignment.Center) {
                     Icon(Icons.Default.Person, null, Modifier.size(22.dp), tint = colors.onPrimaryContainer)
                 }
                 Column(Modifier.weight(1f)) {
                     val headingResource = when {
                         !smsOpen -> R.string.account
-                        prompt is SmsChallenge -> R.string.account_sms_sent
                         else -> R.string.account_sms
                     }
                     Text(stringResource(headingResource), Modifier.semantics { heading() },
@@ -152,7 +155,7 @@ internal fun AccountPanel(
                     if (!methods.sms && !methods.wechat) Text(stringResource(R.string.account_disabled))
                     if (prompt == null && (methods.wechat || !methods.sms)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (methods.wechat) TextButton(start, action, enabled = !busy) {
+                            if (methods.wechat) OutlinedButton(start, if (methods.sms) action.fillMaxWidth() else action, enabled = !busy, shape = ControlShape) {
                                 Text(stringResource(R.string.account_wechat))
                             }
                             if (!methods.sms) TextButton(discover, action, enabled = !busy) {
@@ -162,7 +165,7 @@ internal fun AccountPanel(
                     }
                 }
             }
-            if (signedOut) TextButton(selfHosted, action, enabled = !busy) {
+            if (signedOut) TextButton(selfHosted, if (smsOpen) action.align(Alignment.CenterHorizontally) else action, enabled = !busy) {
                 Text(stringResource(R.string.account_self_hosted))
             }
         }

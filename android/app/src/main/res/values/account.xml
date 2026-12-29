@@ -4,7 +4,7 @@
     <string name="tab_settings">Settings</string>
     <string name="account">Account</string>
     <string name="account_note">Sign in to use the official server. Remote access still requires permission.</string>
-    <string name="account_sms">Sign in with SMS</string>
+    <string name="account_sms">Sign in to PeerDesk</string>
     <string name="account_wechat">Sign in with WeChat QR</string>
     <string name="account_both">Choose SMS or WeChat on the website</string>
     <string name="account_disabled">Sign-in is currently disabled.</string>
@@ -31,18 +31,18 @@
     <string name="book_favorite">Add %1$s to favorites</string>
     <string name="book_unfavorite">Remove %1$s from favorites</string>
     <string name="book_cloud_note">Changes here sync to this account. Devices on this phone stay separate.</string>
-    <string name="account_phone">Mobile number (+86)</string>
-    <string name="account_sms_code">6-digit SMS code</string>
+    <string name="account_phone">Mobile number</string>
+    <string name="account_sms_code">SMS code</string>
     <string name="account_change_number">Change number</string>
-    <string name="account_captcha_code">5-character code</string>
-    <string name="account_captcha_hint">Enter the letters and numbers shown. Case doesn’t matter.</string>
+    <string name="account_captcha_code">Verification code</string>
+    <string name="account_captcha_hint">Enter 5 letters or digits. Case doesn’t matter.</string>
     <string name="account_captcha_image">Verification image</string>
     <string name="account_captcha_refresh">New image</string>
-    <string name="account_captcha_submit">Verify and send SMS</string>
+    <string name="account_captcha_submit">Verify and send</string>
     <string name="account_captcha_invalid">Code incorrect or expired. Try the new image.</string>
     <string name="account_captcha_load_failed">Could not load the image. Request a new one.</string>
     <string name="account_captcha_expired">Image expired. Request a new one.</string>
-    <string name="account_sms_sent">SMS code sent</string>
+    <string name="account_sms_sent">The 6-digit code expires in 5 minutes.</string>
     <string name="account_sms_resend_wait">Resend in %1$d s</string>
     <string name="account_resend">Resend</string>
     <string name="account_rate_limited">Too many requests. Please try again later.</string>
@@ -65,4 +65,7 @@
     <string name="account_p2p">P2P is preferred and uses no relay data.</string>
     <string name="account_other_devices">Other signed-in devices</string>
     <string name="signal_unavailable">Cannot verify the official server yet. Try again in a minute.</string>
+    <string name="account_picture_hint">5 characters</string>
+    <string name="account_phone_hint">11-digit number</string>
+    <string name="account_code_hint">6 digits</string>
 </resources>
