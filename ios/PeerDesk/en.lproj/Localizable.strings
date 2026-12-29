@@ -70,3 +70,9 @@
 "Remote sessions" = "Remote sessions";
 "Screen content, control input, terminal commands and file transfers travel between the connected devices. Only connect to devices you trust." = "Screen content, control input, terminal commands and file transfers travel between the connected devices. Only connect to devices you trust.";
 "Send SMS" = "Send SMS";
+"Mobile number" = "Mobile number";
+"SMS code" = "SMS code";
+"Sign in to PeerDesk" = "Sign in to PeerDesk";
+"11-digit mobile number" = "11-digit mobile number";
+"Case insensitive. Verify to send the SMS." = "Case insensitive. Verify to send the SMS.";
+"The 6-digit code is valid for 5 minutes." = "The 6-digit code is valid for 5 minutes.";

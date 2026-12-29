@@ -356,8 +356,8 @@
 "Change number" = "更换号码";
 "Resend in %lld s" = "%lld 秒后可重发";
 "Resend" = "重新发送";
-"5-character code" = "5 位图形码";
-"Verify and send SMS" = "验证并发送短信";
+"5-character code" = "输入图中字符";
+"Verify and send SMS" = "验证并发送";
 "Enter the letters and numbers shown. Case doesn’t matter." = "请输入图中 5 位字母或数字，不区分大小写。";
 "Verification image" = "图形验证码";
 "New image" = "换一张";
@@ -397,3 +397,9 @@
 "Remote sessions" = "远程会话";
 "Screen content, control input, terminal commands and file transfers travel between the connected devices. Only connect to devices you trust." = "远程画面、操作输入、终端命令和文件会在连接的设备之间传输。请只连接你信任的设备。";
 "Send SMS" = "发送短信";
+"Mobile number" = "手机号";
+"SMS code" = "短信验证码";
+"Sign in to PeerDesk" = "登录 PeerDesk";
+"11-digit mobile number" = "输入 11 位手机号";
+"Case insensitive. Verify to send the SMS." = "不区分大小写，验证后发送短信。";
+"The 6-digit code is valid for 5 minutes." = "已发送 6 位短信验证码，5 分钟内有效。";

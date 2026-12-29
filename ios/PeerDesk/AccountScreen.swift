@@ -123,7 +123,7 @@ struct AccountScreen: View {
                     Button(action: start) {
                         Label(title, systemImage: "arrow.up.right.square")
                             .font(.body.weight(.semibold)).frame(maxWidth: .infinity)
-                    }.buttonStyle(PeerActionStyle())
+                    }.buttonStyle(PeerActionStyle(subtle: methods?.sms == true))
                 } else if methods?.sms != true && signInError == nil {
                     Label("Sign-in unavailable.", systemImage: "exclamationmark.circle")
                         .foregroundStyle(Color.peerWarning)

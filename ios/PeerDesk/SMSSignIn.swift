@@ -5,6 +5,7 @@ struct SMSSignIn: View {
     @EnvironmentObject private var account: Account
     @Environment(\.verticalSizeClass) private var height
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var scheme
     @Binding var active: Bool
     @State private var phone = ""
     @State private var code = ""
@@ -40,61 +41,56 @@ struct SMSSignIn: View {
         return nil
     }
 
+    private var caption: LocalizedStringKey {
+        switch field {
+        case .phone: return "Mobile number"
+        case .image: return "Verification image"
+        case .sms: return "SMS code"
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            let title: LocalizedStringKey = field == .sms ? "SMS code sent" : "Sign in with SMS"
-            Text(title)
-                .font(.headline).accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image("PeerDeskMark").resizable().scaledToFit()
+                    .frame(width: 28, height: 28).accessibilityHidden(true)
+                Text("Sign in to PeerDesk").font(.headline).accessibilityAddTraits(.isHeader)
+            }
             if let prompt {
-                let masked = "+86 \(prompt.phone.prefix(3)) •••• \(prompt.phone.suffix(4))"
                 let layout = typeSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 8))
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                    : AnyLayout(HStackLayout(spacing: 8))
                 layout {
-                    Text(verbatim: masked)
-                        .font(.subheadline).foregroundStyle(Color.peerMuted).privacySensitive()
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(verbatim: "+86 \(prompt.phone.prefix(3)) •••• \(prompt.phone.suffix(4))")
+                        .font(.subheadline).monospacedDigit().foregroundStyle(Color.peerMuted)
+                        .privacySensitive().frame(maxWidth: .infinity, alignment: .leading)
                     Button("Change number", action: changeNumber)
                         .font(.subheadline).frame(minHeight: 44).layoutPriority(1)
                 }
-                if prompt.image != nil { verificationHint(prompt) }
             }
+            Text(caption).font(.subheadline.weight(.medium)).accessibilityHidden(true)
             let compact = height == .compact && typeSize < .xxLarge
-            let form = compact ? AnyLayout(HStackLayout(spacing: 12))
-                : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-            form {
-                if field == .image {
-                    verificationImage.frame(maxWidth: compact ? 160 : 190, maxHeight: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+            let row = compact ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+            row {
+                VStack(alignment: .leading, spacing: 8) {
+                    fieldRow
+                    hint
                 }
-                input.padding(.horizontal, 12).frame(minHeight: 48)
-                    .inputSurface(focused: focus == field, warning: warning != nil)
                 Button(action: submit) {
                     HStack(spacing: 8) {
                         if waiting || account.busy { ProgressView().controlSize(.small) }
                         Text(compact && field == .image ? LocalizedStringKey("Send SMS") : action)
                             .font(.body.weight(.semibold))
-                    }.frame(maxWidth: compact ? nil : .infinity)
+                    }.frame(maxWidth: compact ? nil : .infinity, minHeight: 38)
                 }
                 .buttonStyle(PeerActionStyle()).disabled(!ready)
                 .accessibilityLabel(Text(action))
                 .accessibilityIdentifier("account.sms.submit")
                 .layoutPriority(1)
             }
-            if let warning {
-                Text(warning).font(.footnote).foregroundStyle(Color.peerWarning)
-                    .accessibilityIdentifier("account.sms.warning")
-            }
-            if let prompt, prompt.sms != nil {
-                if remaining > 0 {
-                    Text(String(format: String(localized: "Resend in %lld s"), remaining))
-                        .font(.subheadline).monospacedDigit().foregroundStyle(Color.peerMuted)
-                } else {
-                    Button("Resend") {
-                        if let request = try? SMSRequest.send(prompt.phone) { send(request) }
-                    }.frame(minHeight: 44)
-                }
-            }
         }
+        .tint(Color.peerAction)
         .disabled(waiting || account.busy)
         .task(id: prompt?.deadline) {
             guard let prompt else { return }
@@ -110,23 +106,73 @@ struct SMSSignIn: View {
         }
     }
 
-    @ViewBuilder private var verificationImage: some View {
-        if let picture {
-            Image(uiImage: picture).resizable().scaledToFit()
-                .accessibilityLabel("Verification image")
-        } else { Color.peerInset }
+    // Keep the same text field when the timer ticks or the image is refreshed.
+    private var fieldRow: some View {
+        let stacked = typeSize >= .xxLarge
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                if field == .phone {
+                    Text(verbatim: "+86").monospacedDigit().fixedSize()
+                    Rectangle().fill(Color.peerLine).frame(width: 1, height: 18)
+                }
+                input.font(.body.monospacedDigit()).accessibilityLabel(Text(caption))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                if !stacked { accessory }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, stacked || field == .phone ? 12 : 4)
+            .frame(minHeight: 52)
+            .inputSurface(focused: focus == field, warning: warning != nil)
+            if stacked { accessory }
+        }
     }
 
-    private func verificationHint(_ prompt: SMSPrompt) -> some View {
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            Text("Enter the letters and numbers shown. Case doesn’t matter.")
-                .font(.footnote).foregroundStyle(Color.peerMuted)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button("New image") {
+    @ViewBuilder private var accessory: some View {
+        if let prompt, prompt.image != nil {
+            Button {
                 if let request = try? SMSRequest.refresh(prompt) { send(request) }
-            }.font(.subheadline).frame(minHeight: 44).layoutPriority(1)
+            } label: {
+                HStack(spacing: 4) {
+                    if let picture, remaining > 0 {
+                        let image = Image(uiImage: picture).resizable().scaledToFit().frame(width: 96, height: 36)
+                        if scheme == .dark {
+                            image.colorInvert().hueRotation(.degrees(180)).contrast(0.76)
+                        } else {
+                            image
+                        }
+                    } else {
+                        Text("New image").font(.footnote)
+                    }
+                    Image(systemName: "arrow.clockwise").font(.subheadline)
+                }
+                .padding(.horizontal, 8).frame(minHeight: 44)
+                .background(Color.peerInset, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("New image")
+        } else if let prompt, prompt.sms != nil {
+            Group {
+                if remaining > 0 {
+                    Text(String(format: String(localized: "Resend in %lld s"), remaining))
+                        .monospacedDigit().foregroundStyle(Color.peerMuted)
+                } else {
+                    Button("Resend") {
+                        if let request = try? SMSRequest.send(prompt.phone) { send(request) }
+                    }
+                }
+            }
+            .font(.footnote).padding(.horizontal, 8).frame(minHeight: 44)
+        }
+    }
+
+    @ViewBuilder private var hint: some View {
+        if let warning {
+            Text(warning).font(.footnote).foregroundStyle(Color.peerWarning)
+                .accessibilityIdentifier("account.sms.warning")
+        } else if field == .image {
+            Text("Case insensitive. Verify to send the SMS.").font(.footnote).foregroundStyle(Color.peerMuted)
+        } else if field == .sms {
+            Text("The 6-digit code is valid for 5 minutes.").font(.footnote).foregroundStyle(Color.peerMuted)
         }
     }
 
@@ -141,7 +187,7 @@ struct SMSSignIn: View {
     @ViewBuilder private var input: some View {
         switch field {
         case .phone:
-            TextField("Mobile number (+86)", text: Binding(get: { phone }, set: { new in
+            TextField("11-digit mobile number", text: Binding(get: { phone }, set: { new in
                 if let number = SMSRequest.normalizedPhone(new) { phone = number; error = nil }
             }))
             .keyboardType(.phonePad).textContentType(.telephoneNumber).privacySensitive()
