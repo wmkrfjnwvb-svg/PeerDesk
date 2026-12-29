@@ -21,6 +21,8 @@ enum AppRuntime {
 }
 
 #if DEBUG && targetEnvironment(simulator)
+import UIKit
+
 /// Private to an explicitly opted-in simulator process. No shared defaults,
 /// Keychain items, account restoration, network or external URLs in this mode.
 enum OfflinePeer {
@@ -28,6 +30,24 @@ enum OfflinePeer {
 
     static func preview(_ flag: String) -> Bool {
         AppRuntime.offline && ProcessInfo.processInfo.environment["PEERDESK_PREVIEW_" + flag] == "1"
+    }
+
+    /// A simulator-only image fixture. Never calls the API or accepts a login.
+    @MainActor
+    static func smsReply(_ request: SMSRequest) throws -> SMSReply {
+        guard preview("SMS") else { throw AccountError.invalid }
+        let answer = request.body["captcha_answer"] as? String
+        if answer == "12345" { return .sent(SMSChallenge(challenge: "fixture-only")) }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 190, height: 64), format: format)
+        let png = renderer.pngData { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 190, height: 64))
+            ("1 2 3 4 5" as NSString).draw(at: CGPoint(x: 18, y: 9),
+                withAttributes: [.font: UIFont.boldSystemFont(ofSize: 34), .foregroundColor: UIColor.systemBlue])
+        }
+        return .image(VerificationImage(id: UUID().uuidString, png: png, incorrect: answer != nil, expiresIn: 120))
     }
 
     static func makeDefaults() -> UserDefaults {
@@ -49,6 +69,7 @@ enum OfflinePeer {
         defaults.set(recent.data, forKey: "recent")
         defaults.set(code, forKey: "code")
         defaults.set("light", forKey: "appearance")
+        if !preview("PRIVACY") { defaults.set(PrivacyChoice.accepted.rawValue, forKey: PrivacyChoice.key) }
         return defaults
     }
 

@@ -22,6 +22,7 @@ struct SettingsScreen: View {
     @Environment(\.verticalSizeClass) private var heightClass
     @FocusState private var editingAddress: Bool
     @AppStorage("reduceMotion") private var reduceMotion = false
+    @AppStorage(PrivacyChoice.key) private var consent = ""
     @AppStorage("appearance") private var appearance = "system"
     @State private var page = SettingsPage.general
     @State private var confirmRecent = false
@@ -157,6 +158,17 @@ struct SettingsScreen: View {
                     Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).settingGroup()
+            NavigationLink {
+                PrivacyDetails(withdraw: { consent = PrivacyChoice.declined.rawValue },
+                               canWithdraw: session.idle && !account.busy)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "hand.raised").foregroundStyle(Color.peerAction)
+                    Text("Privacy and permissions").font(.subheadline.weight(.medium))
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Color.peerMuted)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityIdentifier("settings.privacy").settingGroup()
             if let link = URL(string: UIApplication.openSettingsURLString) {
                 Link(destination: link) {
                     HStack(spacing: 12) {

@@ -360,7 +360,7 @@ struct ToolScreen: View {
                     Label("Upload", systemImage: "arrow.up.to.line")
                 }
                 .accessibilityLabel("Upload")
-                .accessibilityHint("Choose a file")
+                .accessibilityHint("Files only shares the item you select. Confirm before uploading.")
                 .disabled(!tool.canBrowse)
             }
         }

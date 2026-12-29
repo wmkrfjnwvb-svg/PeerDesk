@@ -17,7 +17,7 @@ The PeerDesk scheme includes the app, unit tests and UI tests. The application t
 
 ## Validation
 
-On Linux or macOS with a Swift toolchain, run `./check-layout.sh` from this directory. The script parses app sources for iOS 17 device and Debug simulator targets and runs the Foundation-only tests in a temporary Swift package. It covers toolbar and keyboard geometry, desktop touch boundaries, access-state changes, terminal input, file sorting, file names and remote paths. When available, `plutil` checks the Simplified Chinese string table. Native SwiftUI rendering and dynamic color contrast checks require the Apple SDK.
+On Linux or macOS with a Swift toolchain, run `./check-layout.sh` from this directory. The script parses app sources for iOS 17 device and Debug simulator targets and runs the Foundation-only tests in a temporary Swift package. It covers toolbar and keyboard geometry, desktop touch boundaries, access-state changes, terminal input, file sorting, file names, remote paths, SMS and image challenges, and versioned privacy choices. When available, `plutil` checks the privacy manifest and both languages’ app and system permission strings. Native SwiftUI rendering and dynamic color contrast checks require the Apple SDK.
 
 From `ios/`, generate the project and select an available iPhone simulator. The UI tests run in the Debug configuration.
 
@@ -32,9 +32,19 @@ xcodebuild test -project PeerDesk.xcodeproj -scheme PeerDesk -configuration Debu
 
 The UI tests set `PEERDESK_OFFLINE_UI=1` in the simulator process. This fixture is compiled only for Debug simulators. It resets a dedicated preferences suite on each launch, keeps synthetic credentials in memory and blocks account restoration, external links, live peer connections and local file access from the tools. Tests exercise the actual app menus, device search, password selection, connection cancellation, terminal input, remote file browsing, download confirmation, account error state, server save and update status. The result bundle includes screenshots in English and Simplified Chinese, with landscape, large text and dark appearance cases.
 
+The isolated suite starts with consent for existing workflow tests. Set `PEERDESK_PREVIEW_PRIVACY=1` to start undecided and exercise the privacy sheet, refusal and reconsideration. With `PEERDESK_PREVIEW_SMS=1`, the simulator draws a local verification image and stops at SMS entry. It sends no message and never signs in.
+
 The optional fixtures `PEERDESK_PREVIEW_CONNECTED`, `PEERDESK_PREVIEW_RESTRICTED`, `PEERDESK_PREVIEW_APPROVAL`, `PEERDESK_PREVIEW_FAIL_ONCE`, `PEERDESK_PREVIEW_TRANSFERS`, `PEERDESK_PREVIEW_BUSY_TRANSFER` and `PEERDESK_PREVIEW_OPENING` are active only in offline mode on a Debug simulator. They exercise the assistant, host-enforced viewing restrictions, the approval-code form, a pending shell, failed commands, sample transfer history and cancelling an in-progress transfer without contacting a host or sending a code. The simulator tests also check that switching tools and rotating during entry preserve or explicitly discard the right draft.
 
 The fixture does not test real authentication, media, StoreKit availability or file providers. Use a real Mac or Windows host to verify the first frame, screen rotation, in-session resolution changes, text entry, left and right clicks, zoom, reconnect and disconnect. Check a second session after backgrounding. A frame accepted by AVFoundation does not prove the display time or visual quality on a device. Run the Rust bridge checks separately from `check-layout.sh`.
+
+## Privacy and permission checks
+
+First launch keeps account restoration, remote sessions and update checks behind a versioned consent choice. Declining keeps the local notice available. Settings → General → Privacy and permissions lets someone withdraw consent without deleting their account or signing out.
+
+On a physical device, check first launch, decline, relaunch and reconsideration. Confirm that an iOS local network prompt appears only when the system needs it for a connection. Test local devices and a self-hosted address with access granted and denied. Verify the purpose string in both English and Simplified Chinese. Try the Files picker with a provider-backed document, cancel once and check that upload still requires confirmation.
+
+Before a store release, compare the archive privacy report and App Store Connect disclosures with the deployed services. `PrivacyInfo.xcprivacy` declares first-party account and device data, saved user content and service use. The required-reason declarations cover app preferences, elapsed time for input events and metadata for app files and documents explicitly selected by the user. The app does not request SMS, photo library or broad storage access.
 
 ## App Store updates
 

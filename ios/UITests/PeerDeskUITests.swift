@@ -8,6 +8,7 @@ final class PeerDeskUITests: XCTestCase {
         case connected = "CONNECTED"
         case restricted = "RESTRICTED"
         case approval = "APPROVAL"
+        case sms = "SMS"
         case failOnce = "FAIL_ONCE"
         case transfers = "TRANSFERS"
         case busyTransfer = "BUSY_TRANSFER"
@@ -32,6 +33,26 @@ final class PeerDeskUITests: XCTestCase {
             throw FixtureUnavailable.notSeeded
         }
         return app
+    }
+
+    @MainActor
+    func testPrivacyCanBeReadAndDeclinedBeforeOpeningAnyAccount() {
+        let app = XCUIApplication()
+        app.launchEnvironment["PEERDESK_OFFLINE_UI"] = "1"
+        app.launchEnvironment["PEERDESK_PREVIEW_PRIVACY"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        tap(app.buttons["privacy.details"])
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "privacy.files").firstMatch.waitForExistence(timeout: 4))
+        tap(app.navigationBars["Privacy and permissions"].buttons.firstMatch)
+        tap(app.buttons["privacy.decline"])
+        XCTAssertFalse(app.textFields["home.code"].exists)
+        tap(app.buttons["privacy.review"])
+        tap(app.buttons["privacy.agree"])
+        XCTAssertTrue(app.textFields["home.code"].waitForExistence(timeout: 6))
+        tab("Settings", in: app)
+        tap(app.buttons["settings.privacy"])
+        XCTAssertTrue(app.buttons["privacy.withdraw"].waitForExistence(timeout: 4))
     }
 
     private enum FixtureUnavailable: Error { case notSeeded }
@@ -428,6 +449,37 @@ final class PeerDeskUITests: XCTestCase {
         tap(app.buttons["Disconnect"])
         XCTAssertTrue(app.buttons["connect"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["home.mode.files"].isSelected)
+    }
+
+    @MainActor
+    func testImageVerificationIsSeparateFromTheSMSAndCanBeReset() async throws {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = try launch(previews: [.sms])
+        tap(app.buttons["home.account"])
+        let phone = app.textFields["account.phone"]
+        tap(phone)
+        phone.typeText("13800138000")
+        let send = app.buttons["account.sms.submit"]
+        tap(send)
+        let answer = app.textFields["account.imageCode"]
+        XCTAssertTrue(answer.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.secureTextFields["account.smsCode"].exists)
+        XCTAssertFalse(send.isEnabled)
+        tap(app.buttons["New image"])
+        tap(answer)
+        answer.typeText("55555")
+        tap(send)
+        XCTAssertTrue(app.staticTexts["account.sms.warning"].waitForExistence(timeout: 4))
+        try await rotate(.landscapeRight, in: app)
+        tap(answer)
+        answer.typeText("12345")
+        tap(send)
+        XCTAssertTrue(app.secureTextFields["account.smsCode"].waitForExistence(timeout: 5))
+        XCTAssertFalse(send.isEnabled)
+        tap(app.buttons["Change number"])
+        XCTAssertTrue(phone.waitForExistence(timeout: 5))
+        XCTAssertFalse(send.isEnabled)
     }
 
     @MainActor

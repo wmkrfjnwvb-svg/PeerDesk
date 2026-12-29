@@ -27,7 +27,7 @@ final class AccountTests: XCTestCase {
         }
         let reply: SMSChallenge = try await transport.send("auth/device/refresh", "POST", body: ["refresh": "abc.0.tag"])
         XCTAssertEqual(reply.challenge, "工作室😀")
-        for (status, expected) in [(401, AccountError.unauthorized), (404, .missing), (302, .invalid), (0, .secureConnection)] {
+        for (status, expected) in [(401, AccountError.unauthorized), (404, .missing), (302, .invalid), (429, .tooManyRequests), (0, .secureConnection)] {
             let rejected = AccountTransport { _, _, _, _, _ in
                 status == 0 ? nil : Data([UInt8(status >> 8), UInt8(status & 255)])
             }

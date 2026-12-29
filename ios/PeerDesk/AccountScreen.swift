@@ -3,8 +3,7 @@ import SwiftUI
 struct AccountScreen: View {
     @EnvironmentObject private var account: Account
     @EnvironmentObject private var session: Session
-    @State private var phone = ""
-    @State private var sms: SMSChallenge?
+    @State private var verifying = false
     @State private var signInError: String?
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -118,27 +117,8 @@ struct AccountScreen: View {
             if loading || !loaded {
                 ProgressView("Checking sign-in options…").frame(minHeight: 44)
             } else {
-                if methods?.sms == true {
-                    if let sms {
-                        SecureField("6-digit SMS code", text: $code)
-                            .textContentType(.oneTimeCode).keyboardType(.numberPad)
-                            .privacySensitive().focused($enteringCode).fieldStyle(enteringCode)
-                        Button("Sign in") {
-                            account.login(sms, code: code)
-                            code = ""
-                            enteringCode = false
-                        }.buttonStyle(PeerActionStyle()).disabled(!SMSChallenge.validCode(code))
-                        Button("Change number or resend", action: cancel).frame(minHeight: 44)
-                    } else {
-                        TextField("Mobile number (+86)", text: $phone).keyboardType(.phonePad)
-                            .textContentType(.telephoneNumber).privacySensitive().fieldStyle(false)
-                        Button("Send code") {
-                            let number = phone
-                            Task { await sendCode(number) }
-                        }.buttonStyle(PeerActionStyle()).disabled(!SMSChallenge.validPhone(phone))
-                    }
-                }
-                if methods?.wechat == true && sms == nil {
+                if methods?.sms == true { SMSSignIn(active: $verifying) }
+                if methods?.wechat == true && !verifying {
                     let title = String(localized: "Sign in with WeChat")
                     Button(action: start) {
                         Label(title, systemImage: "arrow.up.right.square")
@@ -155,9 +135,11 @@ struct AccountScreen: View {
                     Label("Unable to open peerdesk.cn.", systemImage: "exclamationmark.circle")
                         .foregroundStyle(Color.peerWarning)
                 }
-                Button { Task { await load() } } label: {
-                    Label("Refresh sign-in options", systemImage: "arrow.clockwise")
-                        .frame(minHeight: 44)
+                if methods?.sms != true {
+                    Button { Task { await load() } } label: {
+                        Label("Refresh sign-in options", systemImage: "arrow.clockwise")
+                            .frame(minHeight: 44)
+                    }
                 }
             }
         }
@@ -224,28 +206,17 @@ struct AccountScreen: View {
         cancel()
     }
 
-    private func sendCode(_ number: String) async {
-        guard SMSChallenge.validPhone(number), !loading, !AppRuntime.offline else { return }
-        loading = true
-        defer { loading = false }
-        signInError = nil
-        do {
-            let result: SMSChallenge = try await AccountAPI.send("auth/sms/send", "POST", body: ["phone": number])
-            guard !result.challenge.isEmpty else { throw AccountError.invalid }
-            sms = result
-            enteringCode = true
-        } catch AccountError.secureConnection {
-            signInError = AccountError.secureConnectionMessage
-        } catch {
-            signInError = String(localized: "Check the number or try again in a minute.")
-        }
-    }
-
     private func load() async {
         guard !loading else { return }
         loading = true
         defer { loading = false; loaded = true }
         failed = false
+        #if DEBUG && targetEnvironment(simulator)
+        if OfflinePeer.preview("SMS") {
+            methods = LoginMethods(sms: true, wechat: false)
+            return
+        }
+        #endif
         guard !AppRuntime.offline else { return }
         methods = nil
         signInError = nil
@@ -270,8 +241,7 @@ struct AccountScreen: View {
         enteringCode = false
         code = ""
         request = nil
-        sms = nil
+        verifying = false
         signInError = nil
-        if account.profile != nil { phone = "" }
     }
 }

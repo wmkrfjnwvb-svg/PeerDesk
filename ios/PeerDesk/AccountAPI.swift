@@ -42,7 +42,7 @@ struct LoginRequest {
     }
 }
 
-enum AccountError: Error { case storage, unauthorized, invalid, missing, secureConnection }
+enum AccountError: Error { case storage, unauthorized, invalid, missing, secureConnection, tooManyRequests }
 
 struct CloudPassword: Decodable {
     let password, fingerprint: String
@@ -53,18 +53,6 @@ struct CloudPassword: Decodable {
         if password.count == 8 && password.allSatisfy({ "abcdefghjkmnpqrstuvwxyz23456789".contains($0) }) { return false }
         if password.count == 10 && password.allSatisfy({ "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains($0) }) { return false }
         return true
-    }
-}
-
-struct SMSChallenge: Decodable {
-    let challenge: String
-
-    static func validPhone(_ phone: String) -> Bool {
-        phone.utf8.count == 11 && phone.hasPrefix("1") && (phone.utf8.dropFirst().first ?? 0) >= 51 &&
-            phone.utf8.allSatisfy { (48...57).contains($0) }
-    }
-    static func validCode(_ code: String) -> Bool {
-        code.utf8.count == 6 && code.utf8.allSatisfy { (48...57).contains($0) }
     }
 }
 
@@ -264,6 +252,7 @@ enum AccountAPI {
     }
 
     fileprivate static func decode<T: Decodable>(_ data: Data, status: Int) throws -> T {
+        if status == 429 { throw AccountError.tooManyRequests }
         if status == 404 { throw AccountError.missing }
         if status == 401 { throw AccountError.unauthorized }
         guard status == 200 else { throw AccountError.invalid }

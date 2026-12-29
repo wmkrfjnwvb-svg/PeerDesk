@@ -3,58 +3,74 @@ import UIKit
 
 @main
 struct PeerDeskApp: App {
-    @StateObject private var session = AppRuntime.makeSession()
-    @StateObject private var account = Account()
-    @AppStorage("reduceMotion", store: AppRuntime.defaults) private var reduceMotion = false
+    @AppStorage(PrivacyChoice.key, store: AppRuntime.defaults) private var consent = ""
     @AppStorage("appearance", store: AppRuntime.defaults) private var appearance = "system"
-    @Environment(\.scenePhase) private var scene
 
     init() {
+        // Delete only our own abandoned temporary exports, including after withdrawal.
         if !AppRuntime.offline { ToolFiles.discardStaleTransfers(in: FileManager.default.temporaryDirectory) }
     }
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if let video = session.video {
-                    RemoteScreen(session: session, video: video)
-                        .id(ObjectIdentifier(video))
-                } else if let tool = session.tool {
-                    ToolScreen(tool: tool, switchTool: session.switchTool(to:)) { session.stop() }
-                        .id(ObjectIdentifier(tool))
+                if PrivacyChoice(stored: consent).allowsServices {
+                    PeerDeskWorkspace()
                 } else {
-                    Home(session: session)
+                    PrivacyWelcome(choice: PrivacyChoice(stored: consent)) { consent = $0.rawValue }
                 }
             }
-            .modifier(PrivacyCover())
-            .transaction { phase in
-                if reduceMotion { phase.animation = nil; phase.disablesAnimations = true }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-                session.deviceLocked()
-            }
-            .environmentObject(account)
-            .environmentObject(session)
             .defaultAppStorage(AppRuntime.defaults)
             .transformEnvironment(\.openURL) { action in
                 if AppRuntime.offline { action = OpenURLAction { _ in .discarded } }
             }
-            .task {
-                session.account = account
-                if !AppRuntime.offline { account.restore() }
-            }
-            .task(id: Maintenance(session: account.profile?.session, server: session.form.endpoint, active: scene == .active)) {
-                guard !AppRuntime.offline, scene == .active else { return }
-                await account.maintain(official: officialServer(session.form.endpoint), name: UIDevice.current.model)
-            }
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
-            .onChange(of: account.profile?.id) { _, id in session.setOwner(id) }
             .tint(.peerAction)
-            .modifier(StoreUpdate(idle: session.idle && scene == .active))
-            .onChange(of: scene) { _, phase in
-                if phase == .background { session.background() }
-                if phase == .active { session.foreground() }
+        }
+    }
+}
+
+// No Session, Keychain restoration, presence or update task exists before consent.
+private struct PeerDeskWorkspace: View {
+    @StateObject private var session = AppRuntime.makeSession()
+    @StateObject private var account = Account()
+    @AppStorage("reduceMotion", store: AppRuntime.defaults) private var reduceMotion = false
+    @Environment(\.scenePhase) private var scene
+
+    var body: some View {
+        Group {
+            if let video = session.video {
+                RemoteScreen(session: session, video: video)
+                    .id(ObjectIdentifier(video))
+            } else if let tool = session.tool {
+                ToolScreen(tool: tool, switchTool: session.switchTool(to:)) { session.stop() }
+                    .id(ObjectIdentifier(tool))
+            } else {
+                Home(session: session)
             }
+        }
+        .modifier(PrivacyCover())
+        .transaction { phase in
+            if reduceMotion { phase.animation = nil; phase.disablesAnimations = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+            session.deviceLocked()
+        }
+        .environmentObject(account)
+        .environmentObject(session)
+        .task {
+            session.account = account
+            if !AppRuntime.offline { account.restore() }
+        }
+        .task(id: Maintenance(session: account.profile?.session, server: session.form.endpoint, active: scene == .active)) {
+            guard !AppRuntime.offline, scene == .active else { return }
+            await account.maintain(official: officialServer(session.form.endpoint), name: UIDevice.current.model)
+        }
+        .onChange(of: account.profile?.id) { _, id in session.setOwner(id) }
+        .modifier(StoreUpdate(idle: session.idle && scene == .active))
+        .onChange(of: scene) { _, phase in
+            if phase == .background { session.background() }
+            if phase == .active { session.foreground() }
         }
     }
 }

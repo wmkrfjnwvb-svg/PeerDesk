@@ -18,6 +18,9 @@ targets:
     platform: iOS
     sources:
       - path: PeerDesk
+        excludes: [PrivacyInfo.xcprivacy]
+      - path: PeerDesk/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cn.peerdesk.remote
@@ -25,7 +28,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: PeerDesk
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Connect directly to the desktop you select on your network."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Connect directly to a computer or self-hosted server on your local network for remote control, files or terminal access."
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

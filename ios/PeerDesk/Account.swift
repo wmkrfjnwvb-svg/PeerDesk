@@ -47,6 +47,10 @@ final class Account: ObservableObject {
         }
     }
 
+    func clearSignInMessage() {
+        if !busy && profile == nil { message = nil }
+    }
+
     private func reset() {
         peers = []
         book = DeviceBook()
@@ -87,6 +91,9 @@ final class Account: ObservableObject {
                 throw AccountError.storage
             } catch AccountError.secureConnection {
                 throw AccountError.secureConnection
+            } catch AccountError.tooManyRequests {
+                self.message = String(localized: "Too many requests. Please try again later.")
+                return
             } catch {
                 self.message = String(localized: "Check the SMS code or request a new one.")
                 return

@@ -99,6 +99,12 @@ struct FileBrowser: View {
                     }
                     if tool.folder != nil && (split || !local) && !filtering &&
                         tool.transfer == nil && proxy.size.height >= 228 {
+                        if !split && !selecting && proxy.size.height >= 460 && !typeSize.isAccessibilitySize {
+                            Text("Only the file you choose will be shared.")
+                                .font(.footnote).foregroundStyle(Color.peerMuted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14).padding(.vertical, 6)
+                        }
                         fileActions
                     }
                 }
@@ -231,6 +237,7 @@ struct FileBrowser: View {
                     Label("Upload", systemImage: "arrow.up").font(.subheadline.weight(.semibold)).lineLimit(1)
                 }
                 .accessibilityLabel("Upload")
+                .accessibilityHint("Files only shares the item you select. Confirm before uploading.")
                 .buttonStyle(PeerActionStyle())
                 .disabled(!tool.canBrowse)
             }
@@ -247,6 +254,8 @@ struct FileBrowser: View {
                         .font(.headline).frame(minHeight: 44)
                     Divider()
                 }
+                Text("Files only shares the item you select. Confirm before uploading.")
+                    .font(.footnote).foregroundStyle(Color.peerMuted)
                 Button { importing = true } label: {
                     Label("Choose a file", systemImage: "folder.badge.plus")
                         .font(.body.weight(.medium))
@@ -287,9 +296,6 @@ struct FileBrowser: View {
                             }
                         }
                     }
-                } else {
-                    Text("Only files you choose are shown here.").font(.footnote)
-                        .foregroundStyle(Color.peerMuted)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
