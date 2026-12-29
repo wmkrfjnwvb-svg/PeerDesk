@@ -10,9 +10,21 @@
 - `cargo test --locked -p peerdesk-net --features account-https --lib -- https::` 验证账号查询参数、HTTPS 回环、通讯录 2 MiB 和普通响应 256 KiB 两种边界以及各自超出 1 字节的处理。`cargo test --locked -p peerdesk --lib` 验证通讯录变化、缺失内容时保留旧列表和退出时清空。`gradle :app:testDebugUnitTest` 通过 306 项，覆盖 Android 自建上报的平台名、大列表读写与满额替换。
 - iOS 在 Linux 用 Swift 解析所有源文件并通过模拟会话验证轮询和登出。未在 Xcode、真实手机或生产服务上联调。真机需检查切换账号、前后台切换，以及一台设备删除最后一项后另一台显示空列表。
 
-## 启动登录 · 2026-12-29
+## 启动登录与被控密码 · 2026-12-29
 
-桌面、Android、iOS 默认进入官方登录流程，已登录自动恢复，支持从登录页切换自建。实机待验收项目包括真实短信、冷启动恢复、退出登录和返回官方服务，见[登录和回归](../mobile-privacy.md#登录和回归)。
+桌面和手机一次只登录一个服务。macOS 冷启动仅检查不含凭据的登录标记，升级时可由已有账号目录判断是否显示「继续登录」。点击后读取一次官方会话刷新凭据。没有可恢复的会话时可改用短信登录或选择自建。旧版 keyring 在更新或删除时先读取旧值，新版 macOS 直接调用 Security Framework 写入或删除。系统仍可能单独询问写入权限。
+
+桌面登录后向当前账号服务请求此安装的访问设置。仅当服务端明确返回空记录或指定临时模式时，才只用内存中的临时密码。长期模式不生成临时密码。两种均可时，两种密码都能用于新连接。改为仅临时会替换旧的长期密码记录。旧版本地密码不读取、不上传、不自动删除。Windows 新安装使用登录后的桌面被控，不再安装依赖本地密码的登录前服务。
+
+官方使用 `POST /api/v1/device/host-access`，自建使用 `POST /api/device/host-access`。服务端使用 ML-KEM-768 与 AES-256-GCM 加密持久记录。记录与账号、服务地址和本机身份关联，重建本机身份会获得新的记录。服务端确认保存后才更新当前访问方式。加载失败时提示检查连接或升级服务，允许在设置中重试。退出和切换服务会丢弃待处理的旧回复。
+
+### 本地回归
+
+- `cargo test --locked -p peerdesk -p peerdesk-core -p peerdesk-server -p peerdesk-net --lib --test binary --test auth --no-fail-fast` 覆盖模拟登录、10 个固定种子各 96 步、锁定与解锁、会话切换、过期回复、三种密码模式和本机直连与中继。
+- `cargo build --locked -p peerdesk-server && python3 scripts/test-host-access.py` 用临时目录启动回环服务。6 个固定种子各 24 次变更，交替读写两个登录会话。测试拒绝异常写入、服务重启、密钥丢失及恢复。
+- `cd android && ./gradlew :app:testDebugUnitTest` 验证旧密码不会自动填入。iOS 增加了 15 组地址、设备码和账号切换组合。完整 iOS XCTest、Windows 安装和 macOS 授权弹窗仍需实机验收。Mac 上分别检查冷启动、点击继续、拒绝解锁、退出后重启、切换自建，不要记录凭据。另见[登录和回归](../mobile-privacy.md#登录和回归)。
+
+本轮 Linux 回归中，桌面客户端、核心、网络、自建服务的库与指定集成测试共通过 2003 项，另有 6 项手动基准和统计报告未执行。Android 单元测试通过 306 项，`bash ios/check-layout.sh` 中的 Foundation 测试通过 50 项。另用 Linux Swift 单独复测历史记录切换的 15 组组合。macOS 钥匙串模块通过 Apple Silicon 交叉编译，生成代码中写入与删除未调用旧的预读取路径。测试均使用合成账号和本机环境。
 
 ## 00–12 合并状态与收尾清单
 
