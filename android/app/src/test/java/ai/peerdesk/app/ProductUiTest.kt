@@ -30,6 +30,8 @@ class ProductUiTest {
     @get:Rule val app = createAndroidComposeRule<MainActivity>()
 
     @Before fun isolateLocalBook() {
+        val agree = app.activity.getString(R.string.privacy_accept)
+        if (app.onAllNodesWithText(agree).fetchSemanticsNodes().isNotEmpty()) app.onNodeWithText(agree).performClick()
         // 同一 Robolectric 进程内可能保留上一个用例的模拟数据。用正式删除路径同步内存和存储。
         app.runOnIdle {
             val book = ViewModelProvider(app.activity)[AccountModel::class.java]

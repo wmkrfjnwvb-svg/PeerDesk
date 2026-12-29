@@ -42,9 +42,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 private data class Permissions(val notify: Boolean, val requestNotify: Boolean)
 
-private fun permissions(context: Context) = Permissions(
+private fun permissions(context: Context, activity: Activity?) = Permissions(
     notify = ShareService.notificationsVisible(context),
     requestNotify = Build.VERSION.SDK_INT >= 33 &&
+        (!context.privacyChoices.getBoolean("notifyAsked", false) ||
+            activity?.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) == true) &&
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED,
 )
 
@@ -56,10 +58,12 @@ internal fun HostCard(server: String, inSettings: Boolean = false) {
         return
     }
     val context = LocalContext.current
+    val activity = androidx.activity.compose.LocalActivity.current
     val owner = LocalLifecycleOwner.current
     val state by ShareService.status.collectAsStateWithLifecycle()
     val inputReady by ShareInput.bound.collectAsStateWithLifecycle()
-    var grants by remember { mutableStateOf(permissions(context)) }
+    var grants by remember { mutableStateOf(permissions(context, activity)) }
+    var access by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf(false) }
     var request by remember { mutableStateOf<ShareRequest?>(null) }
@@ -69,7 +73,7 @@ internal fun HostCard(server: String, inSettings: Boolean = false) {
     DisposableEffect(owner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                grants = permissions(context)
+                grants = permissions(context, activity)
                 if (grants.notify && failure == R.string.share_notify_needed) failure = null
             }
         }
@@ -105,9 +109,12 @@ internal fun HostCard(server: String, inSettings: Boolean = false) {
     val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         val pending = request
         if (pending?.step == HostConsent.NotifyPermission) {
-            grants = permissions(context)
-            request = pending.withNotification(allowed && grants.notify)
-            if (request == null) failure = R.string.share_notify_needed else requestCapture()
+            if (!allowed) context.privacyChoices.edit().putBoolean("notifyAsked", true).apply()
+            grants = permissions(context, activity)
+            request = null
+            if (pending.withNotification(allowed && grants.notify) == null) {
+                failure = R.string.share_notify_needed
+            } else confirm = true
         }
     }
     fun openSettings(intent: Intent) {
@@ -128,7 +135,7 @@ internal fun HostCard(server: String, inSettings: Boolean = false) {
         start = {
             if (request == null) {
                 failure = null
-                grants = permissions(context)
+                grants = permissions(context, activity)
                 input = false
                 confirm = true
             }
@@ -140,7 +147,21 @@ internal fun HostCard(server: String, inSettings: Boolean = false) {
         onNotifications = ::openNotifications,
         inSettings = inSettings,
     )
-    if (confirm && !state.active) {
+    if (access && !state.active) {
+        WorkspaceDialog(
+            title = stringResource(R.string.privacy_input),
+            confirmLabel = stringResource(R.string.privacy_allow),
+            dismissLabel = stringResource(R.string.privacy_view),
+            onDismiss = { access = false; input = false },
+            onConfirm = {
+                access = false
+                openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            },
+        ) {
+            Text(stringResource(R.string.share_input_description))
+            Text(stringResource(R.string.privacy_access))
+        }
+    } else if (confirm && !state.active) {
         val step = consentStep(input, inputReady, grants.requestNotify, grants.notify)
         WorkspaceDialog(
             title = stringResource(R.string.share_confirm),
@@ -154,7 +175,7 @@ internal fun HostCard(server: String, inSettings: Boolean = false) {
             onDismiss = { confirm = false },
             onConfirm = {
                 when (step) {
-                    HostConsent.InputSettings -> openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    HostConsent.InputSettings -> access = true
                     HostConsent.NotifySettings -> openNotifications()
                     HostConsent.NotifyPermission, HostConsent.ScreenCapture -> {
                         request = ShareRequest(server.trim(), input, step)

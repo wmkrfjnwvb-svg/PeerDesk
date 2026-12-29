@@ -423,10 +423,11 @@ private fun ColumnScope.FilePanel(
         ) { Text(stringResource(R.string.workspace_upload_confirm, document.name, model.path)) }
     }
     val staged = model.toSave
+    val explain = rememberDocumentNotice(model, model.path, staged)
     LaunchedEffect(model.promptSave, staged) {
         if (model.promptSave && staged != null) {
             model.didPrompt()
-            export.launch(staged.name)
+            explain(DocumentUse.Save) { export.launch(staged.name) }
         }
     }
     val colors = MaterialTheme.colorScheme
@@ -447,7 +448,7 @@ private fun ColumnScope.FilePanel(
     BackHandler(enabled = allowBack && local && !paired && selected == null && model.transfer == null && staged == null) {
         local = false
     }
-    val upload = { picker.launch(arrayOf("*/*")) }
+    val upload = { explain(DocumentUse.Upload) { picker.launch(arrayOf("*/*")) } }
     val size = { bytes: Long -> Formatter.formatShortFileSize(context, bytes) }
     val dates = remember(locale) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale) }
     val idle = model.idle
@@ -586,7 +587,7 @@ private fun ColumnScope.FilePanel(
                     TextButton(onClick = model::discard, modifier = Modifier.heightIn(min = 48.dp)) {
                         Text(stringResource(R.string.mt_discard))
                     }
-                    PhoneButton(onClick = { export.launch(staged.name) }) {
+                    PhoneButton(onClick = { explain(DocumentUse.Save) { export.launch(staged.name) } }) {
                         Text(stringResource(R.string.mt_save))
                     }
                 }
@@ -601,7 +602,7 @@ private fun ColumnScope.FilePanel(
                             IconButton(model::discard, Modifier.size(48.dp)) {
                                 Icon(Icons.Default.Delete, stringResource(R.string.mt_discard), tint = colors.error)
                             }
-                            PhoneButton({ export.launch(staged.name) }, Modifier.size(48.dp)) {
+                            PhoneButton({ explain(DocumentUse.Save) { export.launch(staged.name) } }, Modifier.size(48.dp)) {
                                 Icon(painterResource(R.drawable.ic_tool_download), stringResource(R.string.mt_save))
                             }
                         } else actions()
@@ -621,7 +622,7 @@ private fun ColumnScope.FilePanel(
         val busy = model.transfer != null || staged != null
         val documents = model.documents
         @Composable fun choose() {
-            PhoneButton({ chooseDocuments.launch(arrayOf("*/*")) }, enabled = idle && !model.readingSelection,
+            PhoneButton({ explain(DocumentUse.Select) { chooseDocuments.launch(arrayOf("*/*")) } }, enabled = idle && !model.readingSelection,
                 tone = PhoneButtonTone.Outline) {
                 Text(stringResource(R.string.workspace_choose))
             }

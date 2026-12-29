@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var accepted by mutableStateOf(false)
     private var covered by mutableStateOf(false)
     private var addedSecureFlag = false
     private val account: AccountModel by viewModels()
@@ -43,9 +44,22 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
-        lifecycleScope.launch(Dispatchers.IO) { applicationContext.expireShares() }
+        accepted = hasConsent
         enableEdgeToEdge()
         setContent {
+            if (!accepted) {
+                MaterialTheme(colorScheme = if (isSystemInDarkTheme()) PeerDeskDarkColors else PeerDeskLightColors) {
+                    PrivacyWelcome {
+                        privacyChoices.edit().putBoolean("accepted", true).apply()
+                        accepted = true
+                        vm.onForeground()
+                    }
+                }
+                return@setContent
+            }
+            LaunchedEffect(Unit) {
+                kotlinx.coroutines.withContext(Dispatchers.IO) { applicationContext.expireShares() }
+            }
             val ui by vm.ui.collectAsStateWithLifecycle()
             val host by ShareService.status.collectAsStateWithLifecycle()
             val owner = account.owner?.session
@@ -104,7 +118,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.onForeground()
+        if (accepted) vm.onForeground()
         // 文件选择器返回时，工具页的安全标志仍然有效。
         if (addedSecureFlag) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         addedSecureFlag = false
@@ -113,7 +127,7 @@ class MainActivity : ComponentActivity() {
 
     /** 第一版：离开应用就断开，回来重新连（连接页会写明）。 */
     override fun onStop() {
-        if (!isChangingConfigurations) vm.onBackground()
+        if (accepted && !isChangingConfigurations) vm.onBackground()
         super.onStop()
     }
 }

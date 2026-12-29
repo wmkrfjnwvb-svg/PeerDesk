@@ -29,6 +29,7 @@ internal fun WorkspaceDialog(
     confirmEnabled: Boolean = true,
     destructive: Boolean = false,
     securePolicy: SecureFlagPolicy = SecureFlagPolicy.Inherit,
+    showSecondary: Boolean = true,
     body: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(
@@ -55,7 +56,7 @@ internal fun WorkspaceDialog(
                     FlowRow(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End),
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onSecondary, Modifier.heightIn(min = 48.dp), shape = ControlShape) {
+                        if (showSecondary) TextButton(onSecondary, Modifier.heightIn(min = 48.dp), shape = ControlShape) {
                             Text(dismissLabel)
                         }
                         PhoneButton(onConfirm, enabled = confirmEnabled,

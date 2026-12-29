@@ -311,6 +311,13 @@ private fun SavedPasswords(vm: PeerDeskViewModel) {
 @Composable
 private fun AboutApp(vm: PeerDeskViewModel) {
     val ctx = LocalContext.current
+    val activity = androidx.activity.compose.LocalActivity.current
+    var privacy by remember { mutableStateOf(false) }
+    if (privacy) PrivacyDetails(onDismiss = { privacy = false }, withdraw = {
+        ctx.privacyChoices.edit().clear().putBoolean("accepted", false).apply()
+        ShareService.end(ctx)
+        activity?.finishAffinity()
+    })
     val scope = rememberCoroutineScope()
     val version = remember(ctx) { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName.orEmpty() }
     var checking by remember { mutableStateOf(false) }
@@ -329,6 +336,8 @@ private fun AboutApp(vm: PeerDeskViewModel) {
                     Hint(version)
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
+            LinkRow(R.drawable.ic_privacy_lock, R.string.privacy_policy) { privacy = true }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
             LinkRow(R.drawable.ic_visit, R.string.mobile_website, PeerDeskSite.WEBSITE_HOST) {
                 open(PeerDeskSite.WEBSITE)

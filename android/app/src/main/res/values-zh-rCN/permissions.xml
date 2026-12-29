@@ -1,0 +1,32 @@
+<resources>
+    <string name="privacy_policy">隐私政策</string>
+    <string name="privacy_welcome">使用 PeerDesk 前</string>
+    <string name="privacy_intro">连接时，PeerDesk 会向所选服务器发送设备码和网络信息，用于查找设备、建立连接。短信登录时，手机号将用于发送验证码和识别账号。</string>
+    <string name="privacy_optional">文件由你选择。共享屏幕、通知和远程操作会在使用时单独征求同意。拒绝这些权限仍可连接其他设备。</string>
+    <string name="privacy_accept">同意并继续</string>
+    <string name="privacy_decline">暂不同意</string>
+    <string name="privacy_paused">尚未启用联网服务。你可以查看隐私政策，随时重新选择。</string>
+    <string name="privacy_review">重新选择</string>
+    <string name="privacy_back">返回</string>
+    <string name="privacy_account">账号与设备</string>
+    <string name="privacy_account_text">选择官方短信登录时，阿里云短信服务接收手机号和验证码以完成发送。应用不读取短信。账号服务处理登录凭据、设备名称和设备码、订阅状态和中继用量，用于登录、设备同步与计费。若选择记住远控密码，所选服务器会加密保存，供已授权的设备读取。自建服务由其管理员维护。</string>
+    <string name="privacy_remote">远程连接与共享</string>
+    <string name="privacy_remote_text">所选服务器处理设备码和网络地址以建立连接，必要时转发加密数据。远程画面、操作和终端命令在连接设备间传输。主动共享本机时，对方可看到屏幕和通知，你可随时通过通知停止共享。无障碍服务仅在你允许本次操作后执行对方的手势和输入，窗口检查在本机进行。</string>
+    <string name="privacy_files">文件与存储</string>
+    <string name="privacy_files_text">通过系统选择器指定文件和保存位置。下载时会临时缓存文件。分享时所选应用会收到文件副本。最近连接、本地设备和传输记录保存在本机，请仅向信任的设备发送文件。</string>
+    <string name="privacy_choice">管理与撤回</string>
+    <string name="privacy_choice_text">可在系统设置中关闭通知和无障碍服务，在「设置 → 关于」撤回隐私同意。撤回将停止共享并退出应用，不会注销账号或删除云端数据。官网说明见 peerdesk.cn/privacy。</string>
+    <string name="privacy_withdraw">撤回同意</string>
+    <string name="privacy_stop">撤回并退出</string>
+    <string name="privacy_stop_hint">将停止共享、关闭当前连接并退出。再次使用联网功能前需要重新同意。账号和云端数据会保留。</string>
+    <string name="privacy_continue">继续</string>
+    <string name="privacy_upload">下一步在系统文件选择器中选一个文件。选中后会立即上传至当前远程目录。取消选择不会发送文件。</string>
+    <string name="privacy_select">只会读取你选择的文件名称和大小。选好后，仍需确认上传才会发送文件。</string>
+    <string name="privacy_save">文件已暂存。下一步由你在系统中选择保存位置。取消后，你仍可返回文件页保存或丢弃。</string>
+    <string name="privacy_input">允许对方操作手机？</string>
+    <string name="privacy_view">仅观看</string>
+    <string name="privacy_allow">同意并前往设置</string>
+    <string name="privacy_access">窗口信息和无障碍事件不会发送给对方。对方仍可通过屏幕共享看到画面。你可以拒绝操作并继续仅观看的共享。</string>
+    <string name="privacy_online">在官网查看最新政策</string>
+    <string name="privacy_unavailable">无法打开浏览器，请访问 peerdesk.cn/privacy。</string>
+</resources>

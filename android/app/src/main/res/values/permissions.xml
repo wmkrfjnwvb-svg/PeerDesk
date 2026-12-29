@@ -1,0 +1,32 @@
+<resources>
+    <string name="privacy_policy">Privacy policy</string>
+    <string name="privacy_welcome">Before you connect</string>
+    <string name="privacy_intro">PeerDesk uses device IDs and network information to connect through your chosen server. SMS sign-in uses your number for verification and account access.</string>
+    <string name="privacy_optional">You choose which files to share. We ask separately about screen sharing, notifications and remote input. You can still connect to other devices if you decline.</string>
+    <string name="privacy_accept">Agree and continue</string>
+    <string name="privacy_decline">Not now</string>
+    <string name="privacy_paused">Online services are paused. You can read the privacy policy and reconsider at any time.</string>
+    <string name="privacy_review">Review privacy choices</string>
+    <string name="privacy_back">Back</string>
+    <string name="privacy_account">Account and devices</string>
+    <string name="privacy_account_text">For official SMS sign-in, Alibaba Cloud receives your number and code for delivery. PeerDesk does not read your messages. The account service processes credentials, device names and IDs, plan and relay usage for sign-in, sync and billing. Remembered remote passwords are encrypted on the chosen server for authorized devices. Self-hosted data is managed by its operator.</string>
+    <string name="privacy_remote">Remote access and sharing</string>
+    <string name="privacy_remote_text">The server uses device IDs and network addresses to connect devices and relay encrypted data when needed. Screens, input and terminal commands travel between devices. Sharing exposes your screen and notifications. Stop it from the notification. Accessibility checks windows locally and applies remote gestures and text only for an authorized session.</string>
+    <string name="privacy_files">Files and storage</string>
+    <string name="privacy_files_text">Choose files and destinations in the system picker. Downloads use temporary storage. Sharing sends a copy to the app you select. Recent connections, local devices and transfer history stay on this device. Send files only to trusted devices.</string>
+    <string name="privacy_choice">Your choices</string>
+    <string name="privacy_choice_text">Manage notifications and accessibility in system settings. Withdraw consent under Settings → About to stop sharing and exit. This does not delete the account or cloud data. See peerdesk.cn/privacy.</string>
+    <string name="privacy_withdraw">Withdraw consent</string>
+    <string name="privacy_stop">Withdraw and exit</string>
+    <string name="privacy_stop_hint">Sharing and connections will stop. You will need to agree again before using online services. Your account and cloud data will remain.</string>
+    <string name="privacy_continue">Continue</string>
+    <string name="privacy_upload">Choose one file in the system picker. Selecting it uploads it immediately to the current remote folder. Cancel to send nothing.</string>
+    <string name="privacy_select">Only names and sizes of selected files are read for the list. Files are sent only after you confirm an upload.</string>
+    <string name="privacy_save">Your download is ready. Choose a destination in the system picker. If you cancel, you can still save or discard the file here.</string>
+    <string name="privacy_input">Allow remote input?</string>
+    <string name="privacy_view">View only</string>
+    <string name="privacy_allow">Agree and open settings</string>
+    <string name="privacy_access">Window details and accessibility events stay on this device. Screen sharing still shows the display to the other person. You can continue in view-only mode.</string>
+    <string name="privacy_online">View current policy on peerdesk.cn</string>
+    <string name="privacy_unavailable">Cannot open a browser. Visit peerdesk.cn/privacy.</string>
+</resources>

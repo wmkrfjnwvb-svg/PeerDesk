@@ -7,6 +7,8 @@ import android.view.WindowInsets
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.*
@@ -100,6 +102,36 @@ class MobileToolsUiTest {
     private var switched: DeviceAction? = null
     private lateinit var tools: MobileToolModel
     private val viewport = mutableStateOf<DpSize?>(null)
+
+    @Test fun fileNoticeOnlyOpensThePickerForTheConfirmedUseAndCurrentPath() {
+        val model = MobileToolModel(RuntimeEnvironment.getApplication(), peer)
+        var path by mutableStateOf("/first")
+        var opens = 0
+        lateinit var request: (DocumentUse, () -> Unit) -> Unit
+        app.setContent {
+            MaterialTheme(colorScheme = PeerDeskLightColors) {
+                request = rememberDocumentNotice(model, path, null)
+            }
+        }
+        for (use in DocumentUse.entries) {
+            fun choose() = app.runOnIdle { request(use) { opens++ } }
+            val previous = opens
+            choose()
+            text(use.message).assertIsDisplayed()
+            text(R.string.mt_cancel).performClick()
+            choose()
+            app.runOnIdle { path += "/changed" }
+            text(use.message).assertDoesNotExist()
+            app.runOnIdle { assertEquals(previous, opens) }
+            choose()
+            text(R.string.privacy_continue).performClick()
+            app.runOnIdle { assertEquals(previous + 1, opens) }
+            choose()
+            text(use.message).assertDoesNotExist()
+            app.runOnIdle { assertEquals(previous + 2, opens) }
+        }
+    }
+
     private fun show(terminal: Boolean, dark: Boolean = terminal) {
         val context: Application = RuntimeEnvironment.getApplication()
         val model = MobileToolModel(context, peer, kotlinx.coroutines.Dispatchers.Main.immediate) { uri ->
