@@ -37,6 +37,8 @@ fn version_and_exit_codes() {
 #[test]
 fn gui_without_a_display_fails_cleanly() {
     let out = Command::new(BIN)
+        // 只验证一次启动的返回值，避免无显示器时守护进程反复拉起 GUI。
+        .env(peerdesk::guard::GUARDED_ENV, "1")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env("PEERDESK_DATA_DIR", temp_dir("gui"))
@@ -64,13 +66,21 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 /// 进程内启动一个开了信令和中继的 `peerdesk-server` 节点。
 fn start_server(dir: &std::path::Path) -> peerdesk_server::Node {
-    let cfg = ServerConfig::from_toml(&format!(
+    let config = format!(
         "node_id = 1\nregion = \"us\"\nhttp_listen = \"127.0.0.1:0\"\n\
          cluster_listen = \"127.0.0.1:0\"\nadvertise = \"127.0.0.1:1\"\n\
          signal_listen = \"127.0.0.1:0\"\nrelay_listen = \"127.0.0.1:0\"\ndata_dir = {:?}\n",
         dir.to_str().unwrap()
-    ))
+    );
+    let path = dir.join("node.toml");
+    std::fs::write(&path, &config).unwrap();
+    peerdesk_server::bootstrap(
+        path.to_str().unwrap(),
+        true,
+        &b"fixture\nsynthetic session login\n"[..],
+    )
     .unwrap();
+    let cfg = ServerConfig::from_toml(&config).unwrap();
     peerdesk_server::Node::start(&cfg, ClusterConfig::default()).unwrap()
 }
 
@@ -93,6 +103,49 @@ fn session_through_server(tag: &str, extra: &[&str]) -> (String, String) {
         temp_dir(&format!("{tag}-ctrl")),
     );
     let server = start_server(&server_dir);
+    // 合成账号只使用临时目录和回环服务。实际登录取得当前会话的中继授权。
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let base = format!("http://{}/api", server.http_addr());
+    let login = http
+        .post(format!("{base}/login"))
+        .json(&serde_json::json!({"username":"fixture","password":"synthetic session login"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .unwrap();
+    let token = login["token"].as_str().unwrap();
+    let slot = peerdesk_net::Identity::load_or_create(&host_dir)
+        .unwrap()
+        .host_access_slot(&base);
+    let host_access = |value: serde_json::Value| {
+        http.post(format!("{base}/device/host-access"))
+            .bearer_auth(token)
+            .json(&value)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .unwrap()
+    };
+    assert!(host_access(serde_json::json!({"host":slot}))["record"].is_null());
+    assert_eq!(
+        host_access(serde_json::json!({"host":slot,"record":"security\nsynthetic remote secret"}))
+            ["ok"],
+        true
+    );
+    let settings = host_access(serde_json::json!({"host":slot}));
+    let secret = settings["record"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("security\n")
+        .unwrap();
     let info = server.signal().unwrap();
     let (addr, server_pin) = (
         info.addr.to_string(),
@@ -104,7 +157,6 @@ fn session_through_server(tag: &str, extra: &[&str]) -> (String, String) {
             "host",
             "--listen",
             "127.0.0.1:0",
-            "--open",
             "--once",
             "--source",
             "demo",
@@ -113,6 +165,7 @@ fn session_through_server(tag: &str, extra: &[&str]) -> (String, String) {
         .arg("--data-dir")
         .arg(&host_dir)
         // 日志也写到这个目录（失败时附上，看被控端编码器的情况）
+        .env("PEERDESK_PASSWORD", secret)
         .env("PEERDESK_DATA_DIR", &host_dir)
         .stdout(Stdio::piped())
         .spawn()
@@ -143,6 +196,8 @@ fn session_through_server(tag: &str, extra: &[&str]) -> (String, String) {
     let out = Command::new(BIN)
         .args(["connect", "--server", &addr, "--server-pin", &server_pin])
         .args(["--device", &host_pin, "--seconds", "3"])
+        .args(["--account", token])
+        .env("PEERDESK_PASSWORD", secret)
         .args(extra)
         .arg("--data-dir")
         .arg(&ctrl_dir)
