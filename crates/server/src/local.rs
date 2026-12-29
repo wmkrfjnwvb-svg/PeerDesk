@@ -168,7 +168,7 @@ fn password_hash(password: &str, salt: &[u8]) -> Option<[u8; 32]> {
     Some(hash)
 }
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str, (u16, String)> {
-    v[k].as_str().ok_or_else(invalid)
+    v.get(k).and_then(Value::as_str).ok_or_else(invalid)
 }
 fn credentials(input: &Value) -> Result<(&str, &str), (u16, String)> {
     let name = field(input, "username")?;
@@ -235,13 +235,24 @@ impl Local {
         if (next.get(name).is_some()) == (action == "add") {
             return Err((409, "账号已存在或尚未创建".into()));
         }
+        // A missing file permits anonymous access until the very first account.
+        // Never turn an empty (but initialized) account map back into null.
+        if next.is_null() {
+            next = json!({});
+        }
+        let users = next.as_object_mut().ok_or_else(unavailable)?;
         if let Some(mut value) = value {
             if action == "reset" {
-                value["vault"] = next[name]["vault"].clone();
+                let vault = users
+                    .get(name)
+                    .and_then(|u| u.get("vault"))
+                    .filter(|v| v.is_object())
+                    .ok_or_else(unavailable)?;
+                *value.get_mut("vault").ok_or_else(unavailable)? = vault.clone();
             }
-            next[name] = value;
+            users.insert(name.to_owned(), value);
         } else {
-            next.as_object_mut().ok_or_else(invalid)?.remove(name);
+            users.remove(name);
         }
         self.save(&next)?;
         state.users = next;
@@ -260,7 +271,9 @@ impl Local {
                 return Err((429, "登录频繁，请稍后再试".into()));
             }
             s.limit.1 += 1;
-            (s.users[name]["salt"].clone(), s.users[name]["hash"].clone())
+            let user = s.users.get(name);
+            let read = |key: &str| user.and_then(|u| u.get(key)).cloned().unwrap_or_default();
+            (read("salt"), read("hash"))
         };
         let decode = |v: &Value| hex::decode(v.as_str().unwrap_or_default()).unwrap_or_default();
         let hash = decode(&saved.1);
@@ -272,7 +285,10 @@ impl Local {
             if hash.is_empty() { &[0; 32] } else { &hash },
         );
         let mut s = self.state();
-        if check.is_err() || hash.len() != 32 || s.users[name]["hash"] != saved.1 {
+        if check.is_err()
+            || hash.len() != 32
+            || s.users.get(name).and_then(|u| u.get("hash")) != Some(&saved.1)
+        {
             return Err(unauthorized());
         }
         let token = format!(
@@ -291,8 +307,11 @@ impl Local {
         let path = self.file.with_file_name("vault.seed");
         if !path.try_exists().map_err(|_| unavailable())? {
             if state.users.as_object().is_some_and(|o| {
-                o.values()
-                    .any(|u| u["vault"].as_object().is_some_and(|v| !v.is_empty()))
+                o.values().any(|u| {
+                    u.get("vault")
+                        .and_then(Value::as_object)
+                        .is_some_and(|v| !v.is_empty())
+                })
             }) {
                 return Err(unavailable());
             }
@@ -315,6 +334,11 @@ impl Local {
             .to_owned();
         let context = |pin: &str| json!(["self-hosted", name, code, pin]).to_string();
         let mut next = s.users.clone();
+        let records = next
+            .get_mut(&name)
+            .and_then(|u| u.get_mut("vault"))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(unavailable)?;
         match req.method.as_str() {
             "PUT" => {
                 let data: Value = serde_json::from_str(&req.body).map_err(|_| invalid())?;
@@ -329,10 +353,10 @@ impl Local {
                 }
                 let c = vault::seal(&self.seed(&s)?, context(pin).as_bytes(), pass.as_bytes())
                     .ok_or_else(unavailable)?;
-                next[&name]["vault"][code] = json!({"pin":pin,"box":hex::encode(c)});
+                records.insert(code.to_owned(), json!({"pin":pin,"box":hex::encode(c)}));
             }
             "GET" => {
-                let saved = next[&name]["vault"]
+                let saved = records
                     .get(code)
                     .ok_or_else(|| (404, "没有已保存密码".into()))?;
                 let pin = field(saved, "pin")?;
@@ -342,10 +366,7 @@ impl Local {
                 return Ok(json!({"fingerprint":pin,"password":String::from_utf8(pass).map_err(|_|unavailable())?}).to_string());
             }
             "DELETE" => {
-                next[&name]["vault"]
-                    .as_object_mut()
-                    .ok_or_else(invalid)?
-                    .remove(code);
+                records.remove(code);
             }
             _ => return Err((405, "不支持的操作".into())),
         }
@@ -382,7 +403,10 @@ mod tests {
         db.manage(&user.to_string()).unwrap();
         assert!(!db.allowed(""));
         let login = || {
-            serde_json::from_str::<Value>(&db.login(&user.to_string()).unwrap()).unwrap()["token"]
+            serde_json::from_str::<Value>(&db.login(&user.to_string()).unwrap())
+                .unwrap()
+                .get("token")
+                .unwrap()
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -406,7 +430,27 @@ mod tests {
             .password(&req, "123456789")
             .unwrap()
             .contains("synthetic-remote"));
-        user["action"] = json!("remove");
+        *user.get_mut("action").unwrap() = json!("reset");
+        db.manage(&user.to_string()).unwrap();
+        assert!(!db.allowed(&other));
+        req.token = Some(
+            serde_json::from_str::<Value>(&db.login(&user.to_string()).unwrap())
+                .unwrap()
+                .get("token")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        assert!(db
+            .password(&req, "123456789")
+            .unwrap()
+            .contains("synthetic-remote"));
+        req.method = "DELETE".into();
+        db.password(&req, "123456789").unwrap();
+        req.method = "GET".into();
+        assert_eq!(db.password(&req, "123456789").unwrap_err().0, 404);
+        *user.get_mut("action").unwrap() = json!("remove");
         db.manage(&user.to_string()).unwrap();
         assert!(!db.allowed(&other));
         assert!(!Local::load(path.to_str().unwrap()).unwrap().allowed(""));
