@@ -206,7 +206,7 @@ fn unsuccessful_resend_does_not_claim_delivery_or_restart_countdown() {
     form.pending = Some(form::Action::Send);
     let mut state = State::default();
     state.sms = SmsStep::Sent {
-        at: unix_now().saturating_sub(61),
+        at: unix_now().saturating_sub(10),
     };
     state.error = Some(Failure::Limited);
     frame(&mut form, &ctx, &state, &Palette::LIGHT, &ZH, 320., vec![]);

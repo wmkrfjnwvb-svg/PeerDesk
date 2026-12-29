@@ -107,7 +107,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
             self.reset_sms();
             self.sms_phone = phone;
         }
-        if matches!(self.state.sms,SmsStep::Sent{at} if now<at.saturating_add(60)) {
+        if matches!(self.state.sms,SmsStep::Sent{at} if now<at.saturating_add(SMS_RESEND_SECONDS)) {
             return Err(Failure::Limited);
         }
         self.submit_sms(json!({"phone":self.sms_phone}), false, now)

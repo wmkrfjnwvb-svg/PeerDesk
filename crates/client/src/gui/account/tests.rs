@@ -613,7 +613,7 @@ fn graphic_verification_issues_no_sms_until_server_confirms_and_tracks_each_repl
     );
     assert!(matches!(a.state.sms, SmsStep::Sent { at: 1004 }));
     assert_eq!(
-        a.apply(Command::Sms("13900001122".into()), 1063),
+        a.apply(Command::Sms("13900001122".into()), 1013),
         Err(Failure::Limited)
     );
     a.apply(Command::Login("001234".into()), 1064)?;
@@ -1164,5 +1164,19 @@ fn self_hosted_access_round_trip_never_uses_official_tokens_or_identifiers() -> 
     );
     assert!(a.state.scope(server, 1003).is_none());
     assert_eq!(a.store.reads.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn can_resend_in_ten_seconds_without_replacing_a_challenge_early() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(json!({"challenge":"first"})),
+        Ok(json!({"challenge":"second"})),
+    ]);
+    let send = || Command::Sms("13900001122".into());
+    a.apply(send(), 1000)?;
+    assert_eq!(a.apply(send(), 1009), Err(Failure::Limited));
+    a.apply(send(), 1010)?;
+    assert_eq!(a.api.calls.len(), 2);
     Ok(())
 }

@@ -50,7 +50,7 @@ class ProductStatesUiTest {
                 discover = {}, start = {}, cancel = {}, login = {}, logout = {},
                 prompt = prompt, sendSms = {
                     assertEquals("13800138000", it.phone)
-                    prompt = SmsChallenge(it.phone, "test", android.os.SystemClock.elapsedRealtime() + 60000)
+                    prompt = SmsChallenge(it.phone, "test", android.os.SystemClock.elapsedRealtime() + 10000)
                 }, verifySms = { submissions += it })
         }
         app.saveUiShot("account-phone")

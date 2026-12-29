@@ -168,9 +168,9 @@ class AccountTest {
         assertEquals(phone, body.getString("phone"))
         val sent = submitted.decode(JSONObject().put("challenge", "login"), 100) as SmsChallenge
         assertEquals("login", sent.challenge)
-        assertEquals(60, sent.remaining(101))
-        assertEquals(1, sent.remaining(60099))
-        assertEquals(0, sent.remaining(60100))
+        assertEquals(10, sent.remaining(101))
+        assertEquals(1, sent.remaining(10099))
+        assertEquals(0, sent.remaining(10100))
         assertThrows(Exception::class.java) { refresh.decode(JSONObject().put("challenge", "unexpected"), 0) }
         for (bad in listOf("1234", "abc!?", "Ａ1234", " abcde", "123456")) {
             assertThrows(IllegalArgumentException::class.java) { SmsRequest.answer(prompt, bad) }

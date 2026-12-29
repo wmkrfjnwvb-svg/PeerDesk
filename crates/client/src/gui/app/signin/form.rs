@@ -521,9 +521,14 @@ impl Editor {
         match &state.sms {
             SmsStep::Idle => None,
             SmsStep::Picture(pic) => self.picture_fields(ui, p, zh, pic, busy, now),
-            SmsStep::Sent { at } => {
-                self.sms_code(ui, p, zh, busy, at.saturating_add(60).saturating_sub(now))
-            }
+            SmsStep::Sent { at } => self.sms_code(
+                ui,
+                p,
+                zh,
+                busy,
+                at.saturating_add(account::SMS_RESEND_SECONDS)
+                    .saturating_sub(now),
+            ),
         }
     }
 

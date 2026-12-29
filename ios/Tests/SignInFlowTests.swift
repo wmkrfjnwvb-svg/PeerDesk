@@ -39,9 +39,9 @@ final class SignInFlowTests: XCTestCase {
         let sent = try submitted.receive(reply, now: 10)
         XCTAssertNil(sent.image)
         XCTAssertEqual(sent.sms?.challenge, "login")
-        XCTAssertEqual(sent.remaining(10.2), 60)
-        XCTAssertEqual(sent.remaining(69.9), 1)
-        XCTAssertEqual(sent.remaining(70), 0)
+        XCTAssertEqual(sent.remaining(10.2), 10)
+        XCTAssertEqual(sent.remaining(19.9), 1)
+        XCTAssertEqual(sent.remaining(20), 0)
         for bad in ["1234", "abc!?", "Ａ1234", " abcde", "123456"] {
             XCTAssertThrowsError(try SMSRequest.answer(prompt, bad))
         }

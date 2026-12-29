@@ -2,6 +2,7 @@
 //! 登录和重连只读取当前票据，直连/中继策略仍由原来的连接流程决定。
 mod cloud;
 mod http;
+pub(super) const SMS_RESEND_SECONDS: u64 = 10;
 mod sms;
 pub(super) use cloud::{persistent_password, valid_code9, Binding, Job, RemoteSecret, Scope};
 use reqwest::Method;

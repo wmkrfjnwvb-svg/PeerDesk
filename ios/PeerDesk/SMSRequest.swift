@@ -110,7 +110,7 @@ struct SMSRequest {
         switch reply {
         case .sent:
             guard !refreshOnly else { throw SMSInputError.invalid }
-            return SMSPrompt(phone: phone, reply: reply, deadline: now + 60)
+            return SMSPrompt(phone: phone, reply: reply, deadline: now + 10)
         case .image(let image):
             return SMSPrompt(phone: phone, reply: reply, deadline: now + Double(image.expiresIn))
         }

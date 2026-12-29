@@ -45,7 +45,7 @@ internal class SmsRequest private constructor(
         require(!refreshOnly && (!json.has("captcha_required") || json.opt("captcha_required") == false))
         val challenge = json.get("challenge") as String
         require(challenge.isNotBlank())
-        return SmsChallenge(phone, challenge, now + 60000L)
+        return SmsChallenge(phone, challenge, now + 10_000L)
     }
 
     companion object {
