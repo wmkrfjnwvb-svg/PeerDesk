@@ -86,7 +86,7 @@
 "Device already saved." = "列表中已有此设备。";
 "Enter a name (1–40 characters) and a 9-digit code." = "请输入 1 至 40 个字符的名称和 9 位数字设备码。";
 "Save" = "保存";
-"The server is saved after connecting. Account services always use peerdesk.cn." = "连接成功后保存服务器地址。账号服务始终使用 peerdesk.cn。";
+"The server is saved after connecting. Account services always use api.peerdesk.cn." = "连接成功后保存服务器地址。账号服务始终使用 api.peerdesk.cn。";
 "Clear recent devices" = "清空最近连接";
 "Clear recent devices?" = "清空最近连接记录？";
 
@@ -116,7 +116,7 @@
 "Remembered passwords stay in this device’s Keychain and are not synced with your account." = "记住的密码保存在本机钥匙串中，不会同步到账号。";
 "Forget saved passwords" = "清除已记住的密码";
 "Forget passwords on this device?" = "清除当前身份在本机记住的所有设备密码？";
-"Account services always use peerdesk.cn." = "账号服务始终使用 peerdesk.cn。";
+"Account services always use api.peerdesk.cn." = "账号服务始终使用 api.peerdesk.cn。";
 "Use default" = "恢复默认";
 "Saved" = "已保存";
 "Version" = "版本";

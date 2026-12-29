@@ -6,6 +6,14 @@ import org.junit.Test
 import java.io.IOException
 
 class AccountTest {
+    @Test fun nativeCallsUseApiWhileApprovalsUseTheWebsite() {
+        for (path in listOf("/auth/methods", "/auth/device/exchange", "/auth/device/refresh",
+            "/auth/device/logout", "/device/me", "/device/book", "/device/book/123456789")) {
+            assertEquals("https://api.peerdesk.cn/api/v1$path", PeerDeskSite.endpoint(path).toExternalForm())
+        }
+        assertTrue(Approval().url.startsWith("https://peerdesk.cn/#account/android/"))
+    }
+
     @Test fun availableMethodsAreStrict() {
         assertEquals(Methods(true, false), Methods.parse(JSONObject("""{"sms":true,"wechat":false}""")))
         for (json in listOf("""{"sms":"true","wechat":true}""", """{"sms":true}""")) {

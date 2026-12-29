@@ -2,6 +2,13 @@ import XCTest
 @testable import PeerDesk
 
 final class AccountTests: XCTestCase {
+    func testNativeRequestsUseTheApiDomain() {
+        for path in ["auth/methods", "auth/device/exchange", "auth/device/refresh", "auth/device/logout",
+                     "device/me", "device/book", "device/book/123456789"] {
+            XCTAssertEqual(AccountEndpoints.api(path)?.absoluteString, "https://api.peerdesk.cn/api/v1/" + path)
+        }
+    }
+
     func testMethodsRequireBothBooleans() throws {
         let decoder = JSONDecoder()
         let methods = try decoder.decode(LoginMethods.self, from: Data(#"{"sms":false,"wechat":true}"#.utf8))

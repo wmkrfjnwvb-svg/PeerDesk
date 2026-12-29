@@ -286,7 +286,7 @@ struct SettingsScreen: View {
             } else if nextServer != session.form.endpoint {
                 Text("Save to apply the new server.").font(.footnote).foregroundStyle(Color.peerMuted)
             }
-            Text("Account services always use peerdesk.cn.").font(.footnote).foregroundStyle(Color.peerMuted)
+            Text("Account services always use api.peerdesk.cn.").font(.footnote).foregroundStyle(Color.peerMuted)
             let layout = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 14))
             layout {

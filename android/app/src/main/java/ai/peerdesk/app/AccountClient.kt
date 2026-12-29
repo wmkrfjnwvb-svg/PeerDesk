@@ -68,8 +68,10 @@ internal fun interface AccountApi {
 }
 
 internal object PeerDeskSite : AccountApi {
+    fun endpoint(path: String) = URL("https://api.peerdesk.cn/api/v1$path")
+
     override fun call(method: String, path: String, body: JSONObject?, bearer: String?): JSONObject {
-        val connection = URL("$SITE/api/v1$path").openConnection() as HttpsURLConnection
+        val connection = endpoint(path).openConnection() as HttpsURLConnection
         try {
             with(connection) {
                 instanceFollowRedirects = false

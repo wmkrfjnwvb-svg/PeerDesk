@@ -97,6 +97,12 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
     }
 }
 
+enum AccountEndpoints {
+    static func api(_ path: String) -> URL? {
+        URL(string: "https://api.peerdesk.cn/api/v1/" + path)
+    }
+}
+
 enum AccountAPI {
     struct Reply: Decodable { let ok: Bool }
 
@@ -113,7 +119,7 @@ enum AccountAPI {
 
     static func send<T: Decodable>(_ path: String, _ method: String = "GET", bearer: String? = nil,
                                    body: [String: Any]? = nil) async throws -> T {
-        guard let url = URL(string: "https://peerdesk.cn/api/v1/" + path) else { throw AccountError.invalid }
+        guard let url = AccountEndpoints.api(path) else { throw AccountError.invalid }
         var request = URLRequest(url: url)
         request.httpMethod = method
         if let body {
