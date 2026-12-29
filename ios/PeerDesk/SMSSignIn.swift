@@ -273,7 +273,7 @@ struct SMSSignIn: View {
             } catch AccountError.tooManyRequests {
                 error = String(localized: "Too many requests. Please try again later.")
             } catch {
-                error = request.refreshOnly ? String(localized: "Image unavailable. Request a new one.")
+                self.error = request.refreshOnly ? String(localized: "Image unavailable. Request a new one.")
                     : String(localized: "Check the number or try again in a minute.")
             }
         }
