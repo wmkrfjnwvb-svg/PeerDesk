@@ -40,6 +40,13 @@ fn trim_phone(value: &mut String) {
 }
 
 impl Editor {
+    fn offers_resume(&self, state: &State) -> bool {
+        self.at_launch
+            && state.resume
+            && !self.use_sms
+            && self.custom.is_none()
+            && self.server_draft.is_none()
+    }
     fn begin(&mut self, action: Action, cmd: Command) -> Option<Command> {
         self.validation = None;
         self.pending = Some(action);
@@ -97,13 +104,23 @@ impl Editor {
         }
         if self.at_launch {
             let mut result = Dialog::default();
-            let height = if state.signed_in && self.server_draft.is_none() {
-                300.
-            } else {
-                452.
-            };
+            let height =
+                if self.offers_resume(state) || (state.signed_in && self.server_draft.is_none()) {
+                    300.
+                } else {
+                    452.
+                };
             startup::page(ctx, p, s, height, |ui| {
-                let (title, caption) = if self.custom.is_some() && self.server_draft.is_none() {
+                let (title, caption) = if self.offers_resume(state) {
+                    (
+                        "PeerDesk",
+                        if zh {
+                            "继续使用上次登录的账号"
+                        } else {
+                            "Use the sign-in saved on this Mac."
+                        },
+                    )
+                } else if self.custom.is_some() && self.server_draft.is_none() {
                     if zh {
                         ("登录自建服务器", "使用安装时创建的账号")
                     } else {
@@ -316,6 +333,32 @@ impl Editor {
                         result.official = link_button(ui, p, s.use_official).clicked();
                     })
                 });
+            }
+        } else if self.offers_resume(state) {
+            if let Some(err) = state.error {
+                message(ui, p, error_text(err, zh), true);
+            }
+            let label = match (busy, zh) {
+                (true, true) => "正在恢复登录…",
+                (true, false) => "Signing in…",
+                (false, true) => "继续登录",
+                (false, false) => "Continue",
+            };
+            if submit(ui, p, label, !busy) {
+                result.command = self.begin(Action::Login, Command::Continue);
+            }
+            if ui
+                .add_enabled_ui(!busy, |ui| {
+                    ui.vertical_centered(|ui| {
+                        link_button(ui, p, if zh { "短信登录" } else { "Sign in by SMS" }).clicked()
+                    })
+                    .inner
+                })
+                .inner
+            {
+                self.use_sms = true;
+                self.error = None;
+                self.focus = Some(Field::Phone);
             }
         } else if state.signed_in {
             if busy {

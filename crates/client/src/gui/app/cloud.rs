@@ -7,9 +7,30 @@ use std::sync::mpsc;
 #[derive(Default)]
 pub(super) struct Controller {
     book_key: Option<String>,
+    access_scope: Option<Scope>,
+    access_request: Option<AccessRequest>,
     pub(super) lookup: Option<Lookup>,
     pub(super) host_server: Option<Server>,
 }
+struct AccessRequest {
+    saving: bool,
+    reply: mpsc::Receiver<Result<Option<String>, Failure>>,
+}
+impl Controller {
+    fn change_access_scope(&mut self, scope: Option<Scope>) -> bool {
+        if self.access_scope == scope {
+            return false;
+        }
+        self.access_request = None;
+        self.access_scope = scope;
+        true
+    }
+
+    pub(super) fn access_pending(&self) -> bool {
+        self.access_request.is_some()
+    }
+}
+
 pub(super) struct Lookup {
     own: bool,
     scope: Scope,
@@ -532,5 +553,148 @@ impl App {
                     self.account.submit(account::Command::Reload);
                 }
             });
+    }
+}
+
+impl App {
+    fn access_failure(&mut self, saving: bool, failure: Failure) {
+        let zh = self.s.lang == Lang::Zh;
+        if saving {
+            let why = if zh {
+                "未确认保存成功，请重试。"
+            } else {
+                "Could not confirm the save. Try again."
+            };
+            self.editor.error = Some(why.to_owned());
+            self.status = Status::error(why);
+        } else {
+            let why = match (failure, zh) {
+                (Failure::Offline, true) => "无法连接服务器，请重试。",
+                (Failure::Offline, false) => "Cannot connect to the server. Try again.",
+                (Failure::Missing, true) => "服务器不支持访问设置，请升级服务端。",
+                (Failure::Missing, false) => "Update the server to load access settings.",
+                _ => self.s.access_locked,
+            };
+            self.access = Err(why.into());
+            self.status = Status::error(why);
+        }
+    }
+    pub(super) fn request_access(&mut self, record: Option<String>) {
+        if self.cloud.access_pending() {
+            return;
+        }
+        let saving = record.is_some();
+        let Some(scope) = self.cloud.access_scope.clone() else {
+            self.access_failure(saving, Failure::Unauthorized);
+            return;
+        };
+        let Ok(identity) = Identity::load_or_create(&self.data_dir) else {
+            self.access_failure(saving, Failure::Invalid);
+            return;
+        };
+        if self.fingerprint.as_ref().ok() != Some(&to_hex(&identity.fingerprint())) {
+            self.access_failure(saving, Failure::Invalid);
+            return;
+        }
+        let (reply, rx) = mpsc::channel();
+        if self.account.queue(Job::HostAccess {
+            scope,
+            identity,
+            record,
+            reply,
+        }) {
+            self.cloud.access_request = Some(AccessRequest { saving, reply: rx });
+        } else {
+            self.access_failure(saving, Failure::Offline);
+        }
+    }
+
+    pub(super) fn sync_access(&mut self, locked: bool) {
+        let scope = if locked {
+            None
+        } else {
+            self.server
+                .server(self.s)
+                .ok()
+                .and_then(|server| self.account.scope(server))
+        };
+        // 退出、会话失效或换服务器时丢弃旧结果和编辑框，不能沿用上一个账号的访问方式。
+        if self.cloud.change_access_scope(scope) {
+            self.editor = Editor::new(Mode::Temporary);
+            self.access = Err(String::new());
+            self.password_visible_since = None;
+            if self.host.is_some() && self.phase != HostPhase::Stopping {
+                self.auto_host = true;
+                self.stop_hosting();
+            }
+            if self.cloud.access_scope.is_some() {
+                self.request_access(None);
+            }
+        }
+        let Some(pending) = self.cloud.access_request.as_ref() else {
+            return;
+        };
+        let saving = pending.saving;
+        let result = match pending.reply.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Offline),
+        };
+        self.cloud.access_request = None;
+        match result.and_then(|record| {
+            Access::from_server(record.as_deref()).map_err(|_| Failure::Protocol)
+        }) {
+            Ok(access) => {
+                self.editor = Editor::new(access.mode);
+                self.access = Ok(access);
+                self.apply_access();
+                self.status = Status::info(if saving { self.s.saved } else { self.s.ready });
+            }
+            Err(failure) => self.access_failure(saving, failure),
+        }
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn logout_and_server_changes_drop_both_queued_and_late_password_replies() {
+        let mut state = Controller::default();
+        let official = Scope::Official("one".into());
+        let local = Scope::Custom(
+            Server {
+                addr: SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+                pin: None,
+            },
+            1,
+        );
+        for saving in [false, true] {
+            for previous in [official.clone(), local.clone()] {
+                for next in [
+                    None,
+                    Some(Scope::Official("two".into())),
+                    Some(Scope::Custom(
+                        Server {
+                            addr: SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+                            pin: None,
+                        },
+                        2,
+                    )),
+                ] {
+                    state.change_access_scope(Some(previous.clone()));
+                    let (tx, reply) = mpsc::channel();
+                    state.access_request = Some(AccessRequest { saving, reply });
+                    assert!(!state.change_access_scope(Some(previous.clone())));
+                    assert!(tx.send(Ok(Some("security\nsynthetic-one".into()))).is_ok());
+                    assert!(state.change_access_scope(next));
+                    assert!(tx
+                        .send(Ok(Some("security\nsynthetic-late".into())))
+                        .is_err());
+                    assert!(!state.access_pending());
+                }
+            }
+        }
     }
 }

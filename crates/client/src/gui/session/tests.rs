@@ -1694,6 +1694,49 @@ fn watch_thread_says_why_it_could_not_start() {
     );
 }
 
+/// 从服务器记录切换访问方式，逐一验证新连接实际能否通过认证。
+#[test]
+fn confirmed_access_modes_control_new_quic_sessions() {
+    use crate::gui::access::Access;
+
+    let host_dir = temp_dir("policy-host");
+    let ctrl_dir = temp_dir("policy-controller");
+    let initial = Access::from_server(None).unwrap();
+    let (h, port, mut events) = host(&host_dir, initial.self_password(), None);
+    let mut check = |password: &str, allowed: bool| {
+        let v = start_view(local(port, None), password, ctrl_dir.clone(), counter().0);
+        if !allowed {
+            let failure = ended(&v, &mut Log::new()).unwrap_err();
+            assert_eq!(Reason::of_error(&failure), Reason::WrongPassword);
+            return;
+        }
+        wait_for(|| h.poll(), &mut events, |e| *e == HostEvent::Established);
+        h.kick();
+        ended(&v, &mut Log::new()).unwrap();
+        wait_for(
+            || h.poll(),
+            &mut events,
+            |e| matches!(e, HostEvent::SessionEnded(_)),
+        );
+    };
+    check(initial.self_password(), true);
+    let security = Access::from_server(Some("security\nsynthetic-permanent")).unwrap();
+    h.set_auth(security.auth());
+    check(initial.self_password(), false);
+    check("synthetic-permanent", true);
+    let both = Access::from_server(Some("both\nsynthetic-permanent")).unwrap();
+    h.set_auth(both.auth());
+    check(both.temporary().unwrap(), true);
+    check("synthetic-permanent", true);
+    let restored = Access::from_server(Some("temporary")).unwrap();
+    h.set_auth(restored.auth());
+    check("synthetic-permanent", false);
+    check(restored.self_password(), true);
+    drop(h);
+    let _ = std::fs::remove_dir_all(host_dir);
+    let _ = std::fs::remove_dir_all(ctrl_dir);
+}
+
 #[test]
 fn rotating_a_temporary_password_preserves_the_session_and_revokes_the_old_password() {
     let host_dir = temp_dir("rotate-live-host");

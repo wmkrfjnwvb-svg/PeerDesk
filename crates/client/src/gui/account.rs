@@ -64,6 +64,7 @@ pub(super) enum Failure {
 }
 
 pub(super) enum Command {
+    Continue,
     Sms(String),
     VerifyCaptcha(String),
     RefreshCaptcha,
@@ -129,6 +130,7 @@ pub(super) struct State {
     pub directory: std::sync::Arc<cloud::Directory>,
     pub directory_failed: bool,
     pub signed_in: bool,
+    pub resume: bool,
     pub persisted: bool,
     pub sms: SmsStep,
     pub error: Option<Failure>,
@@ -206,12 +208,34 @@ trait Store {
     fn replace(&mut self, value: Option<&str>) -> Result<(), Failure>;
 }
 struct Keychain;
+impl Keychain {
+    // 仅用于选择启动表单。文件不含账号、令牌或密码，不能用来证明登录状态。
+    fn hint() -> std::path::PathBuf {
+        crate::remote::default_data_dir().join("login-available")
+    }
+    fn startup() -> Option<bool> {
+        cfg!(target_os = "macos").then(|| match std::fs::read(Self::hint()).as_deref() {
+            Ok(b"1") => true,
+            Ok(_) => false,
+            Err(_) => crate::remote::default_data_dir().join("profiles").is_dir(),
+        })
+    }
+    fn remember(available: bool) {
+        if cfg!(target_os = "macos") {
+            let _ = std::fs::write(Self::hint(), if available { b"1" } else { b"0" });
+        }
+    }
+}
 impl Store for Keychain {
     fn read(&self) -> Result<Option<String>, Failure> {
-        crate::keychain::account_refresh().map_err(|()| Failure::Vault)
+        let saved = crate::keychain::account_refresh().map_err(|()| Failure::Vault)?;
+        Self::remember(saved.is_some());
+        Ok(saved)
     }
     fn replace(&mut self, value: Option<&str>) -> Result<(), Failure> {
-        crate::keychain::set_account_refresh(value).map_err(|()| Failure::Vault)
+        let saved = crate::keychain::set_account_refresh(value).map_err(|()| Failure::Vault);
+        Self::remember(saved.is_ok() && value.is_some());
+        saved
     }
 }
 trait Transport {
@@ -280,11 +304,19 @@ impl<A: Transport, V: Store> Worker<A, V> {
             host_pin: None,
         }
     }
+    fn startup(&mut self, prompt: Option<bool>, now: u64) -> Result<(), Failure> {
+        if let Some(available) = prompt {
+            self.state.resume = available && self.selected.addr == OFFICIAL_SERVER.addr;
+            return Ok(());
+        }
+        self.restore(now)
+    }
     fn restore(&mut self, now: u64) -> Result<(), Failure> {
         if self.selected.addr != OFFICIAL_SERVER.addr {
             return self.clear();
         }
         self.refresh = self.store.read()?;
+        self.state.resume = false;
         self.state.signed_in = self.refresh.is_some();
         self.state.persisted = self.state.signed_in;
         if self.state.signed_in {
@@ -393,6 +425,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
         self.state.profile = None;
         self.state.directory = Default::default();
         self.state.directory_failed = false;
+        self.state.resume = false;
         self.state.signed_in = false;
         self.state.persisted = false;
         self.state.valid_to = 0;
@@ -425,7 +458,16 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 self.selected = server;
                 self.clear()
             }
-            Command::Sms(phone) => self.request_sms(phone, now),
+            Command::Continue => {
+                if !self.state.resume || self.state.signed_in {
+                    return Err(Failure::Invalid);
+                }
+                self.restore(now)
+            }
+            Command::Sms(phone) => {
+                self.state.resume = false;
+                self.request_sms(phone, now)
+            }
             Command::VerifyCaptcha(answer) => self.answer_picture(Some(answer), now),
             Command::RefreshCaptcha => self.answer_picture(None, now),
             Command::ResetSms => {
@@ -702,7 +744,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
         repaint: Repaint,
         feedback: mpsc::Sender<(bool, Failure)>,
     ) {
-        self.state.error = self.restore(unix_now()).err();
+        self.state.error = self.startup(Keychain::startup(), unix_now()).err();
         writer.publish(&self.state, true);
         let mut next = self.next_check(unix_now());
         let mut peers_due = std::time::Instant::now() + cloud::PEER_INTERVAL;
@@ -758,7 +800,10 @@ impl<A: Transport, V: Store> Worker<A, V> {
             } else {
                 let update = matches!(
                     cmd,
-                    Command::Login(_) | Command::Custom { .. } | Command::Reload
+                    Command::Continue
+                        | Command::Login(_)
+                        | Command::Custom { .. }
+                        | Command::Reload
                 );
                 self.state.error = self.apply(cmd, unix_now()).err();
                 if update || !self.state.signed_in {

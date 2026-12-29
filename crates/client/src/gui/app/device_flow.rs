@@ -201,23 +201,14 @@ fn failed_removals(page: &mut Page) {
     assert!(page.app.book.device(id).is_some());
     assert!(page.app.book_error.is_some());
     std::fs::remove_dir(tmp).unwrap();
-    // 只模拟锁定的凭据，不打开测试机的钥匙串。
-    struct Locked;
-    impl crate::vault::KeyStore for Locked {
-        fn load(&self) -> Result<Option<[u8; 32]>, crate::vault::KeyError> {
-            Err(crate::vault::KeyError::Other("locked".into()))
-        }
-        fn store(&self, _: &[u8; 32]) -> Result<(), String> {
-            panic!("移除设备不应创建密钥")
-        }
-    }
-    page.app.saved_passwords = SavedPasswords::new(&page.app.data_dir, &Locked);
-    std::fs::write(page.app.data_dir.join(crate::vault::FILE), "PDV1").unwrap();
+    // 旧密码库即使不可用，也不能影响删除设备或被自动更新。
+    let legacy = page.app.data_dir.join("passwords.vault");
+    std::fs::write(&legacy, b"PDV1").unwrap();
     page.menu("Build", ZH.forget_device);
     page.choose(ZH.forget_device);
     assert!(page.app.book.device(id).is_none());
-    assert!(page.app.toast.is_none());
-    assert_eq!(page.app.status.text, ZH.password_remove_failed);
+    assert_eq!(std::fs::read(legacy).unwrap(), b"PDV1");
+    assert_eq!(page.app.toast.as_ref().unwrap().0, ZH.device_removed);
 }
 
 /// Exercise the entire eframe update, including sidebar, layout, clipping and persistence.

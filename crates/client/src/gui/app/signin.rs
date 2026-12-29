@@ -11,6 +11,7 @@ use peerdesk_net::rendezvous::{Server, OFFICIAL_SERVER};
 pub(super) struct Editor {
     active: bool,
     at_launch: bool,
+    use_sms: bool,
     server_draft: Option<ServerSettings>,
     save_error: Option<String>,
     custom: Option<Server>,

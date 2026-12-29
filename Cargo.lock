@@ -1135,7 +1135,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
- "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -3603,7 +3602,6 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
- "chacha20poly1305",
  "eframe",
  "egui-phosphor",
  "embed-resource",
@@ -3623,7 +3621,7 @@ dependencies = [
  "png",
  "raw-window-handle",
  "reqwest",
- "secret-service",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sys-locale",
@@ -3631,7 +3629,6 @@ dependencies = [
  "tokio",
  "tray-icon",
  "win32console",
- "zbus 4.4.0",
 ]
 
 [[package]]

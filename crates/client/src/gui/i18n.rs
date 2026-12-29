@@ -412,8 +412,6 @@ pub struct Strings {
     pub forget_hint: &'static str,
     /// 设备记录已删除。
     pub device_removed: &'static str,
-    /// 删除记录后无法删除保存的密码。
-    pub password_remove_failed: &'static str,
     /// 删除分组的影响。
     pub delete_group_hint: &'static str,
     /// 删除分组后的提示。
@@ -955,20 +953,20 @@ pub struct Strings {
     pub either_password: &'static str,
     /// 保存后将移除安全密码，并生成新的临时密码。
     pub access_remove: &'static str,
-    /// 无法读取访问密码，已暂停被控。请解锁系统钥匙串后重试。
+    /// 当前账号服务不可用。
     pub access_locked: &'static str,
     /// 重新读取
     pub access_retry: &'static str,
-    /// Linux 的桌面密钥服务无法访问。
-    pub secret_service_help: &'static str,
-    /// 仅使用安全密码。密码加密保存在本机，重启后仍可使用。
+    pub access_syncing: &'static str,
+    /// 仅使用安全密码。密码由当前账号的服务器加密保存。
     pub security_description: &'static str,
-    /// 临时密码或安全密码均可连接。旧版控制端请使用临时密码。
+    /// 临时密码仅本次运行有效，安全密码由当前账号的服务器加密保存。
     pub either_description: &'static str,
     /// 留空保留原安全密码
     pub security_keep: &'static str,
     /// 安全密码须为 10 至 128 个字符
     pub security_length: &'static str,
+    pub security_reserved: &'static str,
     /// 再次输入安全密码
     pub security_confirm: &'static str,
     /// 两次输入的密码不一致
@@ -1582,9 +1580,8 @@ pub const ZH: Strings = Strings {
     delete_group: "删除分组",
     copy_address: "复制设备码",
     forget_device: "移除设备",
-    forget_hint: "删除设备记录和已保存的密码。已登录时也从当前账号删除，对方电脑上的文件不受影响。",
+    forget_hint: "从当前账号移除设备及记住的密码。对方电脑上的文件不受影响。",
     device_removed: "已移除设备记录",
-    password_remove_failed: "设备记录已移除，未能删除保存的密码。",
     delete_group_hint: "组内设备会回到“未分组”，下级分组会移到上一级。设备和密码会保留。",
     group_deleted: "分组已删除，里面的设备回到“未分组”",
     group_name_hint: "分组名称",
@@ -1871,17 +1868,14 @@ pub const ZH: Strings = Strings {
     security: "安全密码",
     either_password: "两种都可用",
     access_remove: "保存后将移除安全密码，并生成新的临时密码。",
-    access_locked: if cfg!(target_os = "linux") {
-        "无法读取访问密码，已暂停被控。请检查访问密码设置。"
-    } else {
-        "无法读取访问密码，已暂停被控。请解锁系统钥匙串后重试。"
-    },
+    access_locked: "无法读取访问设置，请重试。",
     access_retry: "重新读取",
-    secret_service_help: "无法读写原有密码。请解锁系统钥匙串后重试。Debian 缺少 Secret Service 时，可安装 gnome-keyring 后重新登录。",
-    security_description: "仅使用安全密码。密码加密保存在本机，重启后仍可使用。",
-    either_description: "临时密码或安全密码均可连接。旧版控制端请使用临时密码。",
+    access_syncing: "正在同步访问设置…",
+    security_description: "仅使用安全密码。密码由当前账号的服务器加密保存。",
+    either_description: "临时密码仅本次运行有效，安全密码由当前账号的服务器加密保存。",
     security_keep: "留空保留原安全密码",
     security_length: "安全密码须为 10 至 128 个字符",
+    security_reserved: "请设置新的安全密码，不要使用临时密码或授权码。",
     security_confirm: "再次输入安全密码",
     security_mismatch: "两次输入的密码不一致",
     security_only: "只允许使用安全密码连接",
@@ -2275,9 +2269,8 @@ pub const EN: Strings = Strings {
     delete_group: "Delete group",
     copy_address: "Copy device code",
     forget_device: "Remove device",
-    forget_hint: "This removes the device entry and saved password here and from the currently signed-in account. Remote files are unaffected.",
+    forget_hint: "Remove the device and its saved password from this account. Remote files are unaffected.",
     device_removed: "Device entry removed",
-    password_remove_failed: "Device entry removed. Could not delete the saved password.",
     delete_group_hint: "Devices move to Ungrouped and subgroups move up one level. Devices and saved passwords are kept.",
     group_deleted: "Group deleted. Its devices are now under Ungrouped",
     group_name_hint: "Group name",
@@ -2564,17 +2557,14 @@ pub const EN: Strings = Strings {
     security: "Security password",
     either_password: "Allow either",
     access_remove: "Saving removes the security password and generates a new temporary password.",
-    access_locked: if cfg!(target_os = "linux") {
-        "Incoming access is paused. Check your access password settings."
-    } else {
-        "Incoming access is paused. Unlock the system keychain and try again."
-    },
+    access_locked: "Unable to load access settings. Try again.",
     access_retry: "Try again",
-    secret_service_help: "Previous passwords unavailable. Unlock your keyring and retry. If Debian lacks Secret Service, install gnome-keyring and sign in again.",
-    security_description: "Only the security password is accepted. It stays encrypted on this computer across restarts.",
-    either_description: "Both passwords work. Use the temporary password with older controllers.",
+    access_syncing: "Syncing access settings…",
+    security_description: "Only the security password is accepted. Your account server stores it encrypted.",
+    either_description: "The temporary password expires on restart. Your server stores the security password encrypted.",
     security_keep: "Leave blank to keep your current password",
     security_length: "Use 10 to 128 characters",
+    security_reserved: "Choose a different password. Temporary passwords and session credentials cannot be saved.",
     security_confirm: "Confirm the security password",
     security_mismatch: "The passwords do not match",
     security_only: "Security password required",

@@ -11,6 +11,28 @@ fn frame(
     width: f32,
     events: Vec<egui::Event>,
 ) -> (Vec<String>, Option<Command>) {
+    let (output, command) = render(form, ctx, state, p, s, width, events);
+    let mut labels = Vec::new();
+    for item in output.shapes {
+        if let egui::Shape::Text(t) = item.shape {
+            let center = t.visual_bounding_rect().center();
+            if item.clip_rect.contains(center) && (0.0..=width).contains(&center.x) {
+                labels.push(t.galley.text().to_owned());
+            }
+        }
+    }
+    (labels, command)
+}
+
+fn render(
+    form: &mut Editor,
+    ctx: &egui::Context,
+    state: &State,
+    p: &Palette,
+    s: &Strings,
+    width: f32,
+    events: Vec<egui::Event>,
+) -> (egui::FullOutput, Option<Command>) {
     let mut command = None;
     let output = ctx.run(
         egui::RawInput {
@@ -25,16 +47,7 @@ fn frame(
             command = form.dialog(ctx, p, s, state, false).command;
         },
     );
-    let mut labels = Vec::new();
-    for item in output.shapes {
-        if let egui::Shape::Text(t) = item.shape {
-            let center = t.visual_bounding_rect().center();
-            if item.clip_rect.contains(center) && (0.0..=width).contains(&center.x) {
-                labels.push(t.galley.text().to_owned());
-            }
-        }
-    }
-    (labels, command)
+    (output, command)
 }
 
 #[test]
@@ -443,5 +456,62 @@ fn startup_is_a_single_centered_form_across_steps() {
             }
             assert_eq!(count, 3);
         }
+    }
+}
+
+#[test]
+fn cold_start_offers_continue_or_another_account_without_auto_submit() {
+    for (s, p, label) in [
+        (&ZH, &Palette::LIGHT, "继续登录"),
+        (&EN, &Palette::DARK, "Continue"),
+    ] {
+        let mut editor = Editor {
+            at_launch: true,
+            ..Default::default()
+        };
+        editor.open_cloud();
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        let mut state = State::default();
+        state.resume = true;
+        let _ = frame(&mut editor, &ctx, &state, p, s, 380., vec![]);
+        let (labels, cmd) = frame(&mut editor, &ctx, &state, p, s, 380., vec![]);
+        assert!(cmd.is_none());
+        assert!(
+            labels.iter().any(|l| l == label) && labels.iter().any(|l| l == s.own_server),
+            "{labels:?}"
+        );
+        let (output, none) = render(&mut editor, &ctx, &state, p, s, 380., vec![]);
+        assert!(none.is_none());
+        let pos = output
+            .shapes
+            .into_iter()
+            .find_map(|item| {
+                let egui::Shape::Text(t) = item.shape else {
+                    return None;
+                };
+                (t.galley.text() == label).then(|| t.visual_bounding_rect().center())
+            })
+            .unwrap();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, down) = frame(
+            &mut editor,
+            &ctx,
+            &state,
+            p,
+            s,
+            380.,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+        );
+        assert!(down.is_none());
+        let (_, click) = frame(&mut editor, &ctx, &state, p, s, 380., vec![press(false)]);
+        assert!(matches!(click, Some(Command::Continue)));
+        let (_, idle) = frame(&mut editor, &ctx, &state, p, s, 380., vec![]);
+        assert!(idle.is_none());
     }
 }

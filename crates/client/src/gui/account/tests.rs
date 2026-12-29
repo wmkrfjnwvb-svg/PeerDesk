@@ -3,13 +3,17 @@ use crate::gui::{form::ConnectForm, i18n::ZH};
 use std::collections::VecDeque;
 
 #[derive(Default)]
-struct Memory(Option<String>);
+struct Memory {
+    saved: Option<String>,
+    reads: std::cell::Cell<usize>,
+}
 impl Store for Memory {
     fn read(&self) -> Result<Option<String>, Failure> {
-        Ok(self.0.clone())
+        self.reads.set(self.reads.get() + 1);
+        Ok(self.saved.clone())
     }
     fn replace(&mut self, value: Option<&str>) -> Result<(), Failure> {
-        self.0 = value.map(str::to_owned);
+        self.saved = value.map(str::to_owned);
         Ok(())
     }
 }
@@ -50,7 +54,7 @@ fn worker(replies: impl IntoIterator<Item = Result<Value, Failure>>) -> Worker<M
             methods: vec![],
             replies: replies.into_iter().collect(),
         },
-        Memory(None),
+        Memory::default(),
     )
 }
 
@@ -66,6 +70,28 @@ fn only_native_phone_and_six_digit_code_are_accepted() {
 }
 
 #[test]
+fn restoring_rotating_and_signing_out_read_the_saved_refresh_only_once() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(tokens(1)),
+        Ok(me()),
+        Ok(tokens(2)),
+        Ok(me()),
+        Ok(json!({})),
+    ]);
+    a.store.saved = Some("saved".into());
+    a.restore(1000)?;
+    assert_eq!(a.store.reads.get(), 1);
+    assert_eq!(a.store.saved.as_deref(), Some("refresh1"));
+    a.sync(1541)?;
+    assert_eq!(a.api.calls[2].2, Some(json!({"refresh":"refresh1"})));
+    assert_eq!(a.store.saved.as_deref(), Some("refresh2"));
+    a.apply(Command::Logout, 1542)?;
+    assert!(a.store.saved.is_none());
+    assert_eq!(a.store.reads.get(), 1);
+    Ok(())
+}
+
+#[test]
 fn sms_login_rotates_before_expiry_and_persists_only_the_latest_refresh() -> Result<(), Failure> {
     let mut a = worker([
         Ok(json!({"challenge":"challenge"})),
@@ -77,7 +103,7 @@ fn sms_login_rotates_before_expiry_and_persists_only_the_latest_refresh() -> Res
     a.apply(Command::Sms("13900001122".into()), 1000)?;
     a.apply(Command::Login("001200".into()), 1001)?;
     assert!(a.state.ready(1001));
-    assert_eq!(a.store.0.as_deref(), Some("refresh1"));
+    assert_eq!(a.store.saved.as_deref(), Some("refresh1"));
     assert_eq!(a.api.calls[0].0, format!("{API}/auth/sms/send"));
     assert_eq!(
         a.api.calls[1].2,
@@ -87,7 +113,7 @@ fn sms_login_rotates_before_expiry_and_persists_only_the_latest_refresh() -> Res
     a.sync(1541)?;
     assert_eq!(a.api.calls[3].2, Some(json!({"refresh":"refresh1"})));
     assert_eq!(a.api.calls[4].1.as_deref(), Some("jwt2"));
-    assert_eq!(a.store.0.as_deref(), Some("refresh2"));
+    assert_eq!(a.store.saved.as_deref(), Some("refresh2"));
     Ok(())
 }
 
@@ -102,14 +128,14 @@ fn unauthorized_me_rotates_once_then_clears_revoked_login() -> Result<(), Failur
         Err(Failure::Unauthorized),
         Err(Failure::Unauthorized),
     ]);
-    a.store.0 = Some("previous".into());
+    a.store.saved = Some("previous".into());
     a.restore(1000)?;
     a.sync(1050)?;
     assert!(a.state.ready(1050));
-    assert_eq!(a.store.0.as_deref(), Some("refresh2"));
+    assert_eq!(a.store.saved.as_deref(), Some("refresh2"));
     assert_eq!(a.sync(1150), Err(Failure::Unauthorized));
     assert!(!a.state.ready(1150));
-    assert!(a.store.0.is_none());
+    assert!(a.store.saved.is_none());
     assert!(a.grant.is_none());
     Ok(())
 }
@@ -118,12 +144,12 @@ fn unauthorized_me_rotates_once_then_clears_revoked_login() -> Result<(), Failur
 fn logout_revokes_current_bearer_and_drops_local_secrets_before_io_failure() -> Result<(), Failure>
 {
     let mut a = worker([Ok(tokens(1)), Ok(me()), Err(Failure::Offline)]);
-    a.store.0 = Some("restore".into());
+    a.store.saved = Some("restore".into());
     a.restore(1000)?;
     assert_eq!(a.apply(Command::Logout, 1020), Err(Failure::Offline));
     assert_eq!(a.api.calls[2].0, format!("{API}/auth/device/logout"));
     assert_eq!(a.api.calls[2].1.as_deref(), Some("jwt1"));
-    assert!(a.store.0.is_none());
+    assert!(a.store.saved.is_none());
     assert!(!a.state.ready(1020));
     Ok(())
 }
@@ -138,10 +164,10 @@ fn transient_error_keeps_rotated_credentials_but_never_replays_stale_ticket() ->
         Err(Failure::Offline),
         Ok(me()),
     ]);
-    a.store.0 = Some("first".into());
+    a.store.saved = Some("first".into());
     a.restore(1000)?;
     assert_eq!(a.sync(1550), Err(Failure::Offline));
-    assert_eq!(a.store.0.as_deref(), Some("refresh2"));
+    assert_eq!(a.store.saved.as_deref(), Some("refresh2"));
     assert!(!a.state.ready(1601));
     a.sync(1610)?;
     assert!(a.state.ready(1610));
@@ -173,14 +199,14 @@ fn tickets_are_bound_to_their_servers_and_cloud_credentials_never_reach_custom(
     ]);
     assert!(!a.state.attach(&mut official, 1000));
     assert!(!a.state.attach(&mut custom, 1000));
-    a.store.0 = Some("old".into());
+    a.store.saved = Some("old".into());
     assert!(a.restore(1000).is_ok());
     assert!(a.state.attach(&mut official, 1000));
     assert!(!a.state.attach(&mut custom, 1000));
     assert!(matches!(&official, Target::Device{account,..} if *account==ticket()));
     a.api.replies.insert(0, Ok(json!({})));
     assert!(a.apply(Command::SelectServer(server), 1000).is_ok());
-    assert!(a.store.0.is_none() && a.state.profile.is_none());
+    assert!(a.store.saved.is_none() && a.state.profile.is_none());
     assert!(a.apply(Command::Sms("13900001122".into()), 1000).is_err());
     assert!(a
         .apply(
@@ -233,7 +259,7 @@ fn account_book_and_passwords_use_current_scope_and_refresh_401_once() -> Result
         Ok(json!({})),
         Ok(json!({})),
     ]);
-    a.store.0 = Some("saved".into());
+    a.store.saved = Some("saved".into());
     a.restore(1000)?;
     let scope = a
         .state
@@ -323,7 +349,7 @@ fn cloud_password_is_pinned_and_invalidated_on_logout_or_switch(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let now = unix_now();
     let mut worker = worker([Ok(tokens(1)), Ok(me())]);
-    worker.store.0 = Some("first".into());
+    worker.store.saved = Some("first".into());
     assert!(worker.restore(now).is_ok());
     let scope = worker
         .state
@@ -366,7 +392,7 @@ fn bad_otp_never_triggers_a_refresh_or_hits_device_profile() {
         worker.apply(Command::Login("000000".into()), 2),
         Err(Failure::Invalid)
     );
-    assert!(worker.store.0.is_none());
+    assert!(worker.store.saved.is_none());
     assert!(!worker.state.signed_in);
     assert_eq!(worker.api.calls.len(), 2);
 }
@@ -377,7 +403,7 @@ fn mismatched_profile_session_and_invalid_tickets_do_not_authorize_connections()
         let mut profile = me();
         profile[field] = json!("wrong");
         let mut worker = worker([Ok(tokens(1)), Ok(profile)]);
-        worker.store.0 = Some("first".into());
+        worker.store.saved = Some("first".into());
         assert_eq!(worker.restore(10), Err(Failure::Protocol));
         assert!(!worker.state.ready(11));
     }
@@ -390,7 +416,7 @@ fn rejects_unbound_secrets_and_enforces_code_and_account() -> Result<(), Failure
         Ok(me()),
         Ok(json!({"password":"valid-secret","fingerprint":"0".repeat(64)})),
     ]);
-    a.store.0 = Some("restore".into());
+    a.store.saved = Some("restore".into());
     a.restore(1000)?;
     let scope = a
         .state
@@ -413,7 +439,7 @@ fn rejects_unbound_secrets_and_enforces_code_and_account() -> Result<(), Failure
 fn due_checks_follow_the_jwt_and_tier_expiration_before_the_next_heartbeat() -> Result<(), Failure>
 {
     let mut a = worker([Ok(tokens(1)), Ok(me())]);
-    a.store.0 = Some("restore".into());
+    a.store.saved = Some("restore".into());
     a.restore(1000)?;
     assert_eq!(a.next_check(1000), 1060);
     assert_eq!(a.next_check(1520), 1540);
@@ -434,7 +460,7 @@ fn official_ticket_travels_only_with_the_expected_signal_pin() -> Result<(), Fai
     let mut profile = me();
     profile["signal_pin"] = json!("ab".repeat(32));
     let mut a = worker([Ok(tokens(1)), Ok(profile)]);
-    a.store.0 = Some("restore".into());
+    a.store.saved = Some("restore".into());
     a.restore(1000)?;
     let form = ConnectForm {
         addr: "123456789".into(),
@@ -481,7 +507,7 @@ fn invalid_server_pins_are_never_treated_as_no_pin() {
         let mut profile = me();
         profile["signal_pin"] = json!(pin);
         let mut a = worker([Ok(tokens(1)), Ok(profile)]);
-        a.store.0 = Some("restore".into());
+        a.store.saved = Some("restore".into());
         assert_eq!(a.restore(1000), Err(Failure::Protocol));
         assert!(!a.state.ready(1001));
     }
@@ -495,7 +521,7 @@ fn missing_signal_pin_keeps_profile_but_sends_no_credentials() -> Result<(), Fai
         .ok_or(Failure::Invalid)?
         .remove("signal_pin");
     let mut a = worker([Ok(tokens(1)), Ok(profile)]);
-    a.store.0 = Some("restore".into());
+    a.store.saved = Some("restore".into());
     a.restore(1000)?;
     assert!(a.state.ready(1001));
     let form = ConnectForm {
@@ -695,7 +721,7 @@ fn same_account_uses_a_short_lived_pin_bound_ticket_and_never_the_vault() -> Res
         Err(Failure::Missing),
         Ok(json!({"ticket":"password","fingerprint":pin})),
     ]);
-    a.store.0 = Some("saved".into());
+    a.store.saved = Some("saved".into());
     a.restore(1000)?;
     a.host_pin = Some("12".repeat(32));
     a.directory("Desktop", "123456781", 1000)?;
@@ -744,7 +770,7 @@ fn full_book_accepts_updates_and_replaces_every_entry_on_change() -> Result<(), 
             json!({"devices":[],"book":[{"code":"999999999","name":"New","favorite":true}],"book_version":"b".repeat(64)}),
         ),
     ]);
-    a.store.0 = Some("saved".into());
+    a.store.saved = Some("saved".into());
     a.restore(1000)?;
     a.poll_peers(1000)?;
     assert_eq!(a.state.directory.contacts.len(), 5000);
@@ -796,9 +822,10 @@ fn custom_poll_is_read_only_and_signout_removes_both_lists() -> Result<(), Failu
         Ok(json!({"ok":true})),
     ]);
     a.selected = server;
-    a.store.0 = Some("old".into());
+    a.store.saved = Some("old".into());
     a.restore(100)?;
-    assert!(a.api.calls.is_empty() && a.store.0.is_none());
+    assert!(a.api.calls.is_empty() && a.store.saved.is_none());
+    assert_eq!(a.store.reads.get(), 0);
     a.apply(
         Command::Custom {
             server,
@@ -839,5 +866,303 @@ fn custom_poll_is_read_only_and_signout_removes_both_lists() -> Result<(), Failu
         .iter()
         .skip(1)
         .all(|v| v.1.as_deref() == Some(&token)));
+    Ok(())
+}
+
+#[test]
+fn mac_startup_never_touches_credentials_until_continue() -> Result<(), Failure> {
+    let mut a = worker([Ok(tokens(1)), Ok(me())]);
+    a.store.saved = Some("existing".into());
+    a.startup(Some(true), 1000)?;
+    assert!(a.state.resume && !a.state.signed_in);
+    assert_eq!(a.store.reads.get(), 0);
+    assert!(a.api.calls.is_empty());
+    a.apply(Command::Continue, 1001)?;
+    assert!(a.state.ready(1001) && !a.state.resume);
+    assert_eq!(a.apply(Command::Continue, 1002), Err(Failure::Invalid));
+    assert_eq!(a.store.reads.get(), 1);
+
+    let mut b = worker([]);
+    b.startup(Some(true), 1000)?;
+    b.apply(Command::Continue, 1001)?;
+    assert!(!b.state.resume && !b.state.signed_in);
+    assert_eq!(b.store.reads.get(), 1);
+    assert!(b.api.calls.is_empty());
+    b.selected = Server {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+        pin: None,
+    };
+    b.store.saved = Some("untouched".into());
+    b.startup(Some(true), 1002)?;
+    assert!(!b.state.resume && b.store.saved.is_some());
+    assert_eq!(b.apply(Command::Continue, 1003), Err(Failure::Invalid));
+    assert_eq!(b.store.reads.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn host_settings_require_the_live_scope_and_explicit_confirmation() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(tokens(1)),
+        Ok(me()),
+        Ok(json!({"record":null})),
+        Ok(json!({"ok":true})),
+        Ok(json!({"record":"security\nlong-synthetic"})),
+        Ok(json!({})),
+        Err(Failure::Missing),
+        Err(Failure::Offline),
+    ]);
+    a.store.saved = Some("old".into());
+    a.restore(1000)?;
+    let scope = a
+        .state
+        .scope(OFFICIAL_SERVER, 1000)
+        .ok_or(Failure::Invalid)?;
+    let id = peerdesk_net::Identity::generate().map_err(|_| Failure::Invalid)?;
+    assert_eq!(a.host_access(&scope, &id, None, 1000)?, None);
+    let record = "security\nlong-synthetic";
+    assert_eq!(
+        a.host_access(&scope, &id, Some(record.into()), 1000)?
+            .as_deref(),
+        Some(record)
+    );
+    assert_eq!(
+        a.host_access(&scope, &id, None, 1000)?.as_deref(),
+        Some(record)
+    );
+    assert_eq!(
+        a.host_access(&scope, &id, None, 1000),
+        Err(Failure::Protocol)
+    );
+    assert_eq!(
+        a.host_access(&scope, &id, None, 1000),
+        Err(Failure::Missing)
+    );
+    assert_eq!(
+        a.host_access(&scope, &id, Some("temporary".into()), 1000),
+        Err(Failure::Offline)
+    );
+    assert_eq!(a.api.calls[2].0, format!("{API}/device/host-access"));
+    assert_eq!(a.api.calls[2].2, a.api.calls[4].2);
+    assert!(!a.api.calls[2].0.contains(record));
+    assert!(!a.api.calls[2]
+        .2
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains(&peerdesk_net::identity::to_hex(&id.fingerprint())));
+    a.clear()?;
+    assert_eq!(
+        a.host_access(&scope, &id, None, 1001),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(a.api.calls.len(), 8);
+    Ok(())
+}
+
+#[test]
+fn seeded_host_settings_follow_the_last_confirmed_mode_across_restarts() -> Result<(), Failure> {
+    use crate::gui::access::{Access, Editor, Mode};
+    use peerdesk_core::auth::Auth;
+    for seed in [
+        0,
+        1,
+        2,
+        42,
+        443,
+        3478,
+        0xdead_beef,
+        0x5eed_cafe,
+        0x0123_4567_89ab_cdef,
+        u64::MAX,
+    ] {
+        let mut rng = seed;
+        let id = peerdesk_net::Identity::generate().map_err(|_| Failure::Invalid)?;
+        let mut a = worker([Ok(tokens(1)), Ok(me())]);
+        a.store.saved = Some("existing".into());
+        a.startup(Some(true), 1000)?;
+        assert_eq!(a.store.reads.get(), 0);
+        a.apply(Command::Continue, 1000)?;
+        let mut db: Option<String> = None;
+        let mut current = Access::from_server(None).map_err(|_| Failure::Protocol)?;
+        let mut expected = Mode::Temporary;
+        for step in 0..96 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let event = (rng >> 32) % 12;
+            let scope = a
+                .state
+                .scope(OFFICIAL_SERVER, 1000)
+                .ok_or(Failure::Invalid)?;
+            let before = current.auth();
+            let temporary = current.temporary().map(str::to_string);
+            match event {
+                0..=4 => {
+                    let mode = match event {
+                        0 => Mode::Temporary,
+                        1 | 2 => Mode::Both,
+                        _ => Mode::Security,
+                    };
+                    let mut editor = Editor::new(mode);
+                    if mode != Mode::Temporary {
+                        editor.secret = if step % 2 == 0 {
+                            "界".repeat(128)
+                        } else {
+                            "密".repeat(10)
+                        };
+                        editor.confirm = editor.secret.clone();
+                    }
+                    let record = current.record(&editor, &ZH).map_err(|_| Failure::Invalid)?;
+                    if let Some(tmp) = temporary {
+                        assert!(!record.contains(&tmp), "seed={seed} step={step}");
+                    }
+                    let success = event != 2 && event != 4;
+                    a.api.replies.push_back(if success {
+                        Ok(json!({"ok":true}))
+                    } else if event == 2 {
+                        Err(Failure::Offline)
+                    } else {
+                        Ok(json!({"ok":false}))
+                    });
+                    let result = a.host_access(&scope, &id, Some(record.clone()), 1000);
+                    if success {
+                        db = Some(record);
+                        expected = mode;
+                        current = Access::from_server(result?.as_deref())
+                            .map_err(|_| Failure::Protocol)?;
+                    } else {
+                        assert!(result.is_err(), "seed={seed} step={step}");
+                        assert_eq!(before, current.auth());
+                    }
+                }
+                5 | 6 => {
+                    let mut restarted = worker([Ok(tokens(1)), Ok(me()), Ok(json!({"record":db}))]);
+                    restarted.store.saved = a.store.saved.take();
+                    restarted.startup(Some(true), 1000)?;
+                    assert_eq!(restarted.store.reads.get(), 0);
+                    restarted.apply(Command::Continue, 1000)?;
+                    let active = restarted
+                        .state
+                        .scope(OFFICIAL_SERVER, 1000)
+                        .ok_or(Failure::Invalid)?;
+                    let result = restarted.host_access(&active, &id, None, 1000)?;
+                    current =
+                        Access::from_server(result.as_deref()).map_err(|_| Failure::Protocol)?;
+                    if let Some(tmp) = temporary {
+                        assert_ne!(current.temporary(), Some(tmp.as_str()));
+                    }
+                    a = restarted;
+                }
+                7 => current.renew().map_err(|_| Failure::Protocol)?,
+                8 | 9 => {
+                    a.api.replies.push_back(if event == 8 {
+                        Err(Failure::Missing)
+                    } else {
+                        Ok(json!({"record":false}))
+                    });
+                    assert!(
+                        a.host_access(&scope, &id, None, 1000).is_err(),
+                        "seed={seed} step={step}"
+                    );
+                }
+                10 => {
+                    for invalid in [
+                        "x".repeat(9),
+                        "密".repeat(129),
+                        " ".repeat(12),
+                        "bad\npassword".into(),
+                        format!("p0.{}", "a".repeat(64)),
+                    ] {
+                        let mut editor = Editor::new(Mode::Security);
+                        editor.secret = invalid.clone();
+                        editor.confirm = invalid;
+                        assert!(
+                            current.record(&editor, &ZH).is_err(),
+                            "seed={seed} step={step}"
+                        );
+                    }
+                }
+                _ => {
+                    a.api.replies.push_back(Ok(json!({"record":"corrupt"})));
+                    let invalid = a.host_access(&scope, &id, None, 1000)?;
+                    assert!(Access::from_server(invalid.as_deref()).is_err());
+                }
+            }
+            assert_eq!(current.mode, expected, "seed={seed} step={step}");
+            assert_eq!(
+                current.temporary().is_some(),
+                expected != Mode::Security,
+                "seed={seed} step={step}"
+            );
+            assert_eq!(
+                matches!(current.auth(), Auth::Either { .. }),
+                expected == Mode::Both
+            );
+            assert!(a.api.replies.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn self_hosted_access_round_trip_never_uses_official_tokens_or_identifiers() -> Result<(), Failure>
+{
+    let server = Server {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+        pin: None,
+    };
+    let id = peerdesk_net::Identity::generate().map_err(|_| Failure::Invalid)?;
+    let token = format!("s1.{}", "b".repeat(64));
+    let record = "both\nlong-synthetic";
+    let mut a = worker([
+        Ok(json!({"token":token,"expires_in":600})),
+        Ok(json!({"ok":true})),
+        Ok(json!({"record":record})),
+        Err(Failure::Unauthorized),
+    ]);
+    a.selected = server;
+    a.startup(Some(true), 1000)?;
+    a.apply(
+        Command::Custom {
+            server,
+            user: "account".into(),
+            url: "https://local.example".into(),
+            password: "local".into(),
+        },
+        1000,
+    )?;
+    let scope = a.state.scope(server, 1001).ok_or(Failure::Invalid)?;
+    for value in [Some(record.into()), None] {
+        let (tx, rx) = mpsc::channel();
+        a.run_job(
+            Job::HostAccess {
+                scope: scope.clone(),
+                identity: id.clone(),
+                record: value,
+                reply: tx,
+            },
+            1001,
+        )?;
+        assert_eq!(
+            rx.recv().map_err(|_| Failure::Protocol)??.as_deref(),
+            Some(record)
+        );
+        let (url, bearer, body) = a.api.calls.last().ok_or(Failure::Protocol)?;
+        assert_eq!(url, "https://local.example/api/device/host-access");
+        assert_eq!(bearer.as_deref(), Some(token.as_str()));
+        let host = body
+            .as_ref()
+            .and_then(|b| b["host"].as_str())
+            .ok_or(Failure::Protocol)?;
+        assert_eq!(host, id.host_access_slot("https://local.example/api"));
+        assert_ne!(host, id.host_access_slot(API));
+    }
+    assert_eq!(
+        a.host_access(&scope, &id, None, 1002),
+        Err(Failure::Unauthorized)
+    );
+    assert!(a.state.scope(server, 1003).is_none());
+    assert_eq!(a.store.reads.get(), 0);
     Ok(())
 }

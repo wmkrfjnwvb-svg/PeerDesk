@@ -1,8 +1,7 @@
 //! 从设备簿删除与清空最近连接有不同的后果。只在明确确认后修改设备簿和凭据。
 use super::{
     book_error, danger_button, egui, font, icon, muted, os_icon, pad, radius, secondary_button,
-    space, text, Align, App, Book, ControlSize, Id, Instant, Layout, Palette, Status, Strings,
-    Weight,
+    space, text, Align, App, Book, ControlSize, Id, Instant, Layout, Palette, Strings, Weight,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -53,9 +52,9 @@ impl Target {
                     code: Some(d.code().0),
                     glyph: os_icon(d.os),
                     hint: if zh {
-                        "清除此设备的本机旧密码及当前已登录账号中的云端密码。"
+                        "从当前账号中删除为这台设备记住的密码。设备仍会保留在列表中。"
                     } else {
-                        "Remove the legacy local password and the saved password for this device in your signed-in account."
+                        "Remove this device’s saved password from your account. The device will stay in your list."
                     },
                 }
             }
@@ -114,9 +113,6 @@ impl App {
                         });
                     }
                 }
-                if self.saved_passwords.set(&code, None).is_err() {
-                    self.status = Status::error(s.password_remove_failed);
-                }
                 Ok(None)
             }
             Target::Device(id) => {
@@ -128,14 +124,7 @@ impl App {
                         self.reason_of = None;
                     }
                     self.remove_cloud(&addr);
-                    match self.saved_passwords.set(&addr, None) {
-                        Ok(()) => Some(s.device_removed),
-                        Err(e) => {
-                            log::warn!("Removing saved password failed: {e}");
-                            self.status = Status::error(s.password_remove_failed);
-                            None
-                        }
-                    }
+                    Some(s.device_removed)
                 })
             }
         };

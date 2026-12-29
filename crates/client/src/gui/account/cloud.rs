@@ -45,6 +45,12 @@ pub(in crate::gui) struct RemoteSecret {
 
 pub(in crate::gui) enum Job {
     Context(Option<String>, Option<String>),
+    HostAccess {
+        scope: Scope,
+        identity: peerdesk_net::Identity,
+        record: Option<String>,
+        reply: mpsc::Sender<Result<Option<String>, Failure>>,
+    },
     Read {
         own: bool,
         scope: Scope,
@@ -66,16 +72,7 @@ pub(in crate::gui) enum Job {
 pub(in crate::gui) fn valid_code9(code: &str) -> bool {
     code.len() == 9 && code.bytes().all(|c| c.is_ascii_digit())
 }
-pub(in crate::gui) fn persistent_password(value: &str) -> bool {
-    const MOBILE_TEMPORARY: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    let one_time_mobile = value.len() == 10 && value.bytes().all(|c| MOBILE_TEMPORARY.contains(&c));
-    value.len() <= 1024
-        && !value.trim().is_empty()
-        && !value.chars().any(char::is_control)
-        && !crate::gui::password::is_valid(value)
-        && !one_time_mobile
-        && peerdesk_core::auth::peer_slot(value).is_none()
-}
+pub(in crate::gui) use peerdesk_core::auth::persistent_password;
 
 pub(super) fn parse_pin(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64 {
@@ -144,6 +141,47 @@ impl<A: Transport, V: Store> Worker<A, V> {
         }
         response
     }
+    pub(super) fn host_access(
+        &mut self,
+        scope: &Scope,
+        identity: &peerdesk_net::Identity,
+        record: Option<String>,
+        now: u64,
+    ) -> Result<Option<String>, Failure> {
+        if self.state.scope(self.selected, now).as_ref() != Some(scope) {
+            return Err(Failure::Invalid);
+        }
+        let base = match scope {
+            Scope::Official(_) => API,
+            Scope::Custom(_, _) => self
+                .state
+                .custom
+                .as_ref()
+                .ok_or(Failure::Invalid)?
+                .base
+                .as_str(),
+        };
+        let slot = identity.host_access_slot(base);
+        let body = match &record {
+            Some(value) => json!({"host":slot,"record":value}),
+            None => json!({"host":slot}),
+        };
+        let data = self.device_api("/device/host-access", Method::POST, Some(body), now)?;
+        if record.is_some() {
+            return if data.get("ok") == Some(&Value::Bool(true)) {
+                Ok(record)
+            } else {
+                Err(Failure::Protocol)
+            };
+        }
+        // 必须收到明确的空记录。404、空响应或服务异常不能打开临时密码通道。
+        match data.get("record") {
+            Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
     fn peers_path(&self) -> String {
         self.state.directory.book_version.as_ref().map_or_else(
             || "/device/peers".to_owned(),
@@ -363,6 +401,15 @@ impl<A: Transport, V: Store> Worker<A, V> {
 
     pub(super) fn run_job(&mut self, job: Job, now: u64) -> Result<(), Failure> {
         match job {
+            Job::HostAccess {
+                scope,
+                identity,
+                record,
+                reply,
+            } => {
+                let _ = reply.send(self.host_access(&scope, &identity, record, now));
+                return Ok(());
+            }
             Job::Context(code, pin) => {
                 self.host_pin = pin;
                 self.code = code;

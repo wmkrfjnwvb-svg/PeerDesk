@@ -29,7 +29,7 @@ use peerdesk_net::netcheck::NetReport;
 use peerdesk_net::Identity;
 use peerdesk_platform::guide::{guide, mac_settings_names, Action, Guide, Os};
 
-use super::access::{vault_error, Access, Editor, Mode, SavedPasswords};
+use super::access::{Access, Editor, Mode};
 use super::background::{self, Background, Startup};
 use super::book::{Book, Device, Id, Row};
 use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
@@ -261,9 +261,8 @@ struct App {
     addrs: Vec<IpAddr>,
     form: ConnectForm,
     form_password: String,
-    /// 连上之后把密码加密保存（见 `crate::vault`）。
+    /// 成功连接后交给当前账号服务加密保存。
     remember_password: bool,
-    saved_passwords: SavedPasswords<'static>,
     /// 设备簿：连接过的设备和分组。
     book: Book,
     /// 设备的在线状态（订阅收到的现状，见 `presence.rs`）。
@@ -1142,10 +1141,11 @@ impl App {
                                     });
                                 });
                             } else if service.is_none() {
-                                let label = if self.access.is_ok() {
-                                    s.security_only
-                                } else {
-                                    s.access_locked
+                                let label = match &self.access {
+                                    Ok(_) => s.security_only,
+                                    Err(_) if self.cloud.access_pending() => s.access_syncing,
+                                    Err(why) if !why.is_empty() => why.as_str(),
+                                    Err(_) => s.access_locked,
                                 };
                                 ui.label(
                                     text(
@@ -2098,14 +2098,17 @@ impl App {
         let fingerprint = Identity::load_or_create(&data_dir)
             .map(|id| to_hex(&id.fingerprint()))
             .map_err(|e| format!("{}：{e}", s.err_identity));
-        let access = Access::load(&data_dir, &crate::keychain::HOST, s);
-        let saved_passwords = SavedPasswords::new(&data_dir, &crate::keychain::SAVED);
-        let editor = Editor::new(access.as_ref().map_or(Mode::Temporary, |a| a.mode));
-        let status = if access.is_ok() {
-            Status::info(s.ready)
+        // 启动阶段不读取旧密码库。真实会话必须先得到当前账号服务的明确答复。
+        let access = if cfg!(test)
+            || std::env::var_os(SELFTEST_ENV).is_some()
+            || std::env::var_os(PREVIEW_MAC_ENV).is_some()
+        {
+            Access::from_server(None)
         } else {
-            Status::error(s.access_locked)
+            Err(String::new())
         };
+        let editor = Editor::new(Mode::Temporary);
+        let status = Status::info(s.ready);
         // 上次崩溃了：服务器设置读不出或无效时跳过报告，不能改发给其他服务器。
         let server = ServerSettings::try_load(&data_dir);
         let destination = server
@@ -2207,7 +2210,6 @@ impl App {
             form: ConnectForm::default(),
             form_password: String::new(),
             remember_password: false,
-            saved_passwords,
             views: Vec::new(),
             files: {
                 // PEERDESK_GUI_FILES=1：启动就打开文件管理（截图用）
@@ -2856,19 +2858,30 @@ impl App {
 
     fn access_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
+        let mut save = None;
         theme::settings_section(ui, p, |ui| {
+            if self.cloud.access_pending() {
+                section_title(ui, s.access_title, |_| {});
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let _ = muted(ui, p, s.access_syncing);
+                });
+                return;
+            }
             let Ok(access) = &mut self.access else {
                 section_title(ui, s.access_title, |_| {});
-                ui.colored_label(p.problem.text, s.access_locked);
                 if let Err(why) = &self.access {
-                    let _ = muted(ui, p, why);
+                    ui.colored_label(
+                        p.problem.text,
+                        if why.is_empty() {
+                            s.access_locked
+                        } else {
+                            why.as_str()
+                        },
+                    );
                 }
                 if secondary_button(ui, p, s.access_retry, ControlSize::Small, true).clicked() {
-                    self.access = Access::load(&self.data_dir, &crate::keychain::HOST, s);
-                    if let Ok(access) = &self.access {
-                        self.editor = Editor::new(access.mode);
-                        self.status = Status::info(s.ready);
-                    }
+                    self.request_access(None);
                 }
                 return;
             };
@@ -2925,28 +2938,9 @@ impl App {
             if dirty {
                 ui.horizontal(|ui| {
                     if primary_button(ui, p, s.save, ControlSize::Medium, true).clicked() {
-                        let result = editor
-                            .validate(has_secret, s)
-                            .map_err(str::to_owned)
-                            .and_then(|()| {
-                                access.save(
-                                    &self.data_dir,
-                                    &crate::keychain::HOST,
-                                    editor.mode,
-                                    &editor.secret,
-                                    s,
-                                )
-                            });
-                        match result {
-                            Ok(()) => {
-                                *editor = Editor::new(access.mode);
-                                self.password_visible_since = None;
-                                if let Some(host) = &self.host {
-                                    host.set_auth(access.auth());
-                                }
-                                self.status = Status::info(s.saved);
-                            }
-                            Err(e) => editor.error = Some(e),
+                        match access.record(editor, s) {
+                            Ok(record) => save = Some(record),
+                            Err(why) => editor.error = Some(why.into()),
                         }
                     }
                     if secondary_button(ui, p, s.cancel, ControlSize::Medium, true).clicked() {
@@ -2955,6 +2949,9 @@ impl App {
                 });
             }
         });
+        if let Some(record) = save {
+            self.request_access(Some(record));
+        }
     }
 
     /// 有人正在用这台电脑的终端：一直显示，被控端的人知道，并且一键就能关掉。
@@ -3274,22 +3271,7 @@ impl App {
         }
         self.cloud.lookup = None;
         self.remember_password = false;
-        let managed = device.via_server()
-            && self.server.server(self.s).is_ok_and(|s| {
-                s.addr == peerdesk_net::rendezvous::OFFICIAL_SERVER.addr
-                    || self.account.scope(s).is_some()
-            });
-        self.form_password = if managed {
-            String::new()
-        } else {
-            match self.saved_passwords.get(&device.addr) {
-                Ok(password) => password.unwrap_or_default().to_owned(),
-                Err(error) => {
-                    self.status = Status::error(vault_error(&error, self.s));
-                    String::new()
-                }
-            }
-        };
+        self.form_password.clear();
         self.form.addr = device.code().0;
         self.form.pin = device.pin;
         self.form_error = None;
@@ -4413,6 +4395,9 @@ impl eframe::App for App {
         }
         let p = Palette::of(ctx);
         let locked = !self.selftest && !self.preview_mac && self.show_entry(ctx, &p);
+        if !self.selftest && !self.preview_mac {
+            self.sync_access(locked);
+        }
         if locked && self.host.is_some() && self.phase != HostPhase::Stopping {
             self.auto_host = true;
             self.stop_hosting();
@@ -4420,6 +4405,7 @@ impl eframe::App for App {
         // 两种模式都要等当前账号通过验证后再登记。
         if !locked
             && self.auto_host
+            && self.access.is_ok()
             && !self.preview_mac
             && self.host_ready()
             && self.phase == HostPhase::Off
