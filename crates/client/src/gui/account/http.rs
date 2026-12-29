@@ -29,11 +29,13 @@ impl Transport for Https {
             200..=299 => {}
             401 | 403 => return Err(Failure::Unauthorized),
             404 => return Err(Failure::Missing),
+            409 if res.url().path().contains("/device/book/") => return Err(Failure::BookFull),
             429 => return Err(Failure::Limited),
             400..=499 => return Err(Failure::Invalid),
             _ => return Err(Failure::Offline),
         }
-        let bytes = peerdesk_net::https::read_account_body(res)
+        let path = res.url().path().to_owned();
+        let bytes = peerdesk_net::https::read_account_body(res, &path)
             .map_err(|_| Failure::Offline)?
             .ok_or(Failure::Protocol)?;
         if bytes.is_empty() {

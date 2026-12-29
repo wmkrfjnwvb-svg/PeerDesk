@@ -8,12 +8,17 @@ use std::{
 };
 
 /// 读取账号响应。超过上限时只多读取一个字节，返回 None，避免解析被截断的列表。
-pub fn read_account_body(response: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+pub fn read_account_body(response: impl Read, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let max = match path {
+        "/api/v1/device/peers"
+        | "/api/device/peers"
+        | "/api/v1/device/book"
+        | "/api/device/book" => crate::MAX_DIRECTORY_BYTES,
+        _ => crate::MAX_ACCOUNT_RESPONSE_BYTES,
+    };
     let mut data = Vec::new();
-    response
-        .take(crate::MAX_ACCOUNT_RESPONSE_BYTES as u64 + 1)
-        .read_to_end(&mut data)?;
-    Ok((data.len() <= crate::MAX_ACCOUNT_RESPONSE_BYTES).then_some(data))
+    response.take(max as u64 + 1).read_to_end(&mut data)?;
+    Ok((data.len() <= max).then_some(data))
 }
 
 fn config(roots: rustls::RootCertStore) -> Option<rustls::ClientConfig> {
@@ -171,7 +176,7 @@ fn send_with(
     body: Option<&[u8]>,
 ) -> Option<(u16, Vec<u8>)> {
     let (method, target) = route;
-    let mut request = client.request(method, target);
+    let mut request = client.request(method, target.clone());
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
     }
@@ -182,7 +187,7 @@ fn send_with(
     }
     let response = request.send().ok()?;
     let status = response.status().as_u16();
-    Some((status, read_account_body(response).ok()??))
+    Some((status, read_account_body(response, target.path()).ok()??))
 }
 
 #[cfg(test)]
@@ -190,14 +195,21 @@ mod tests {
     use super::*;
     #[test]
     fn account_body_accepts_the_boundary_and_stops_after_one_extra_byte() {
-        let limit = crate::MAX_ACCOUNT_RESPONSE_BYTES;
-        assert!(matches!(
-            read_account_body(std::io::repeat(0).take(limit as u64)),
-            Ok(Some(data)) if data.len() == limit
-        ));
-        let mut oversized = std::io::Cursor::new(vec![0; limit + 1024]);
-        assert!(matches!(read_account_body(&mut oversized), Ok(None)));
-        assert_eq!(oversized.position(), limit as u64 + 1);
+        for (path, limit) in [
+            ("/api/v1/device/me", 256 * 1024),
+            ("/api/device/peers/access", 256 * 1024),
+            ("/api/v1/device/peers", 2 * 1024 * 1024),
+            ("/api/device/peers", 2 * 1024 * 1024),
+            ("/api/device/book", 2 * 1024 * 1024),
+        ] {
+            assert!(matches!(
+                read_account_body(std::io::repeat(0).take(limit as u64), path),
+                Ok(Some(data)) if data.len() == limit
+            ));
+            let mut oversized = std::io::Cursor::new(vec![0; limit + 1024]);
+            assert!(matches!(read_account_body(&mut oversized, path), Ok(None)));
+            assert_eq!(oversized.position(), limit as u64 + 1);
+        }
     }
 
     #[test]

@@ -31,6 +31,13 @@ pub(in crate::gui) struct Directory {
     book_version: Option<String>,
 }
 
+impl Directory {
+    pub(in crate::gui) fn full_for(&self, code: &str) -> bool {
+        self.contacts.len() >= peerdesk_net::MAX_BOOK_DEVICES
+            && !self.contacts.iter().any(|entry| entry.code == code)
+    }
+}
+
 pub(in crate::gui) struct RemoteSecret {
     pub password: String,
     pub fingerprint: [u8; 32],
@@ -168,7 +175,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
                     .book_version
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                || contacts.len() > 200
+                || contacts.len() > peerdesk_net::MAX_BOOK_DEVICES
                 || contacts
                     .iter()
                     .any(|c| !valid_code9(&c.code) || !codes.insert(&c.code))
@@ -391,6 +398,9 @@ impl<A: Transport, V: Store> Worker<A, V> {
                     || !valid_code9(&code)
                 {
                     return Err(Failure::Invalid);
+                }
+                if save.is_some() && self.state.directory.full_for(&code) {
+                    return Err(Failure::BookFull);
                 }
                 let (method, body) = if let Some((name, favorite)) = save {
                     let name: String = name

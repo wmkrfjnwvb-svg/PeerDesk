@@ -21,6 +21,7 @@
     <string name="book_remote">Account devices</string>
     <string name="book_note">Select a device to fill its code on the current server. No passwords are saved here.</string>
     <string name="book_unavailable">Could not sync devices. Refresh to check changes.</string>
+    <string name="book_limit">You can save up to 5,000 devices. Remove a device to add another.</string>
     <string name="book_add">Add device</string>
     <string name="book_edit">Rename</string>
     <string name="book_delete">Remove device</string>

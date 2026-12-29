@@ -173,7 +173,7 @@ pub(super) fn signal_warning(zh: bool) -> &'static str {
     }
 }
 
-fn error_text(error: Failure, zh: bool) -> &'static str {
+pub(super) fn error_text(error: Failure, zh: bool) -> &'static str {
     let (cn, en) = match error {
         Failure::Unauthorized => (
             "登录已失效，请重新登录。",
@@ -194,6 +194,10 @@ fn error_text(error: Failure, zh: bool) -> &'static str {
         Failure::Limited => (
             "操作过于频繁，请稍后重试。",
             "Too many attempts. Try again later.",
+        ),
+        Failure::BookFull => (
+            "最多可添加 5000 台设备，请先移除一台再添加。",
+            "You can save up to 5,000 devices. Remove a device to add another.",
         ),
         Failure::Vault => (
             "系统钥匙串不可用，请先解锁钥匙串。",

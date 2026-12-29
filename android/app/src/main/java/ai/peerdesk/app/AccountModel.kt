@@ -239,6 +239,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
                 action()
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: BookFull) {
+                issue = R.string.book_limit
             } catch (_: TooManyRequests) {
                 issue = R.string.account_rate_limited
             } catch (_: SecureConnectionFailed) {

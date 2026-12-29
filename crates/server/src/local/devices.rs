@@ -151,14 +151,17 @@ impl Local {
                     json!({"name":p.name,"platform":p.platform,"code":p.code,"last_seen":p.last_seen})
                 }).collect();
                 result.insert("devices".into(), json!(devices));
-                // 账号通讯录按设备码排序。心跳、主机指纹和控制授权不影响版本。
-                let book = state.contacts(&user);
-                let version = hex::encode(ring::digest::digest(
-                    &ring::digest::SHA256,
-                    json!([user, book]).to_string().as_bytes(),
-                ));
+                // 仅在内容改变后计算一次。设备心跳和临时授权不参与版本。
+                let version = state.book_versions.get(&user).cloned().unwrap_or_else(|| {
+                    let version = hex::encode(ring::digest::digest(
+                        &ring::digest::SHA256,
+                        json!([user, state.contacts(&user)]).to_string().as_bytes(),
+                    ));
+                    state.book_versions.insert(user.clone(), version.clone());
+                    version
+                });
                 if crate::http::query_param(&req.query, "book_version") != Some(&version) {
-                    result.insert("book".into(), json!(book));
+                    result.insert("book".into(), json!(state.contacts(&user)));
                 }
                 result.insert("book_version".into(), Value::String(version));
                 Ok(Value::Object(result).to_string())
@@ -188,7 +191,10 @@ impl Local {
                         .get("favorite")
                         .and_then(Value::as_bool)
                         .ok_or_else(invalid)?;
-                    if !label(name) || (book.len() >= 200 && !book.contains_key(code)) {
+                    if book.len() >= peerdesk_net::MAX_BOOK_DEVICES && !book.contains_key(code) {
+                        return Err((409, "已达 5000 台设备上限，请先移除一台设备。".into()));
+                    }
+                    if !label(name) {
                         return Err(invalid());
                     }
                     book.insert(
@@ -198,6 +204,7 @@ impl Local {
                 }
                 self.save(&next)?;
                 state.users = next;
+                state.book_versions.remove(&user);
                 Ok(json!({"ok":true}).to_string())
             }
             _ => Err((405, "不支持的操作".into())),
@@ -216,7 +223,7 @@ mod tests {
         let name = "😀".repeat(40);
         let mut state = db.state();
         let mut book = json!({});
-        for i in 0..200 {
+        for i in 0..5000 {
             let code = format!("{i:09}");
             book[&code] = json!({"code":code,"name":name,"favorite":false});
         }
@@ -257,10 +264,19 @@ mod tests {
             .unwrap();
         let snapshot: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(snapshot["devices"].as_array().unwrap().len(), 128);
-        assert_eq!(snapshot["book"].as_array().unwrap().len(), 200);
+        assert_eq!(snapshot["book"].as_array().unwrap().len(), 5000);
         assert!(snapshot.get("host").is_some());
         eprintln!("full directory bytes: {}", response.len());
-        assert!(response.len() < peerdesk_net::MAX_ACCOUNT_RESPONSE_BYTES);
+        assert!(response.len() > 256 * 1024);
+        let over = db.devices(&Request {
+            token: Some("0".into()),
+            method: "PUT".into(),
+            path: "/api/device/book/999999999".into(),
+            query: String::new(),
+            body: json!({"name":"Office","favorite":false}).to_string(),
+        });
+        assert_eq!(over.unwrap_err().0, 409);
+        assert!(response.len() < peerdesk_net::MAX_DIRECTORY_BYTES);
     }
 
     #[test]

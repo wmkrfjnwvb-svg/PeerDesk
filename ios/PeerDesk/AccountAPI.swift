@@ -42,7 +42,7 @@ struct LoginRequest {
     }
 }
 
-enum AccountError: Error { case storage, unauthorized, invalid, missing, secureConnection, tooManyRequests }
+enum AccountError: Error { case storage, unauthorized, invalid, missing, secureConnection, tooManyRequests, bookFull }
 
 struct PeerAccess: Decodable {
     let ticket, fingerprint: String
@@ -121,7 +121,7 @@ struct AccountPeers: Decodable {
               book_version.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { throw AccountError.invalid }
         if previous == book_version { return nil }
-        guard let book, book.count <= 200 else { throw AccountError.invalid }
+        guard let book else { throw AccountError.invalid }
         return try DeviceBook(entries: book)
     }
 }
@@ -243,6 +243,7 @@ struct AccountTransport: Sendable {
         guard let reply else { throw AccountError.secureConnection }
         guard reply.count >= 2, reply.count <= Int(PD_ACCOUNT_CAPACITY) else { throw AccountError.invalid }
         let status = reply.prefix(2).reduce(0) { ($0 << 8) | Int($1) }
+        if status == 409, method == "PUT", endpoint.path.contains("/device/book/") { throw AccountError.bookFull }
         return try AccountAPI.decode(reply.dropFirst(2), status: status)
     }
 }

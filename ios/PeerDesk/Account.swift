@@ -36,6 +36,9 @@ final class Account: ObservableObject {
             do { try await operation() }
             catch AccountError.storage {
                 message = String(localized: "Keychain unavailable. Unlock this device and retry.")
+            } catch AccountError.bookFull {
+                loaded = true
+                message = String(localized: "You can save up to 5,000 devices. Remove a device to add another.")
             } catch AccountError.secureConnection {
                 message = AccountError.secureConnectionMessage
             } catch AccountError.unauthorized {
@@ -337,6 +340,7 @@ final class Account: ObservableObject {
     func change(_ entry: BookEntry, remove: Bool, owner: String, newGroup: String? = nil) {
         guard profile?.session == owner, loaded else { return }
         perform {
+            if !remove && !self.book.canSave(entry) { throw AccountError.bookFull }
             self.loaded = false
             try await self.ensureAccess()
             let response: AccountAPI.Reply = try await self.authorized("device/book/" + entry.code,

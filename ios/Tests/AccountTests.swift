@@ -121,6 +121,24 @@ final class AccountTests: XCTestCase {
         XCTAssertFalse(officialServer("signal.peerdesk.cn.example"))
     }
 
+    func testDeviceLimitAllowsReplacingAndDeletingAtCapacity() throws {
+        let entries = try (0..<5000).map { index in
+            try XCTUnwrap(BookEntry(code: String(format: "%09d", index), name: "Desk", favorite: false))
+        }
+        let extra = try XCTUnwrap(BookEntry(code: "999999999", name: "New", favorite: true))
+        var book = try DeviceBook(entries: entries)
+        book.save(extra)
+        XCTAssertEqual(book.devices.count, 5000)
+        XCTAssertThrowsError(try DeviceBook(entries: entries + [extra]))
+        var changed = entries[1]
+        changed.favorite = true
+        book.save(changed)
+        XCTAssertTrue(book.devices.last?.favorite == true)
+        book.remove(changed)
+        book.save(extra)
+        XCTAssertEqual(book.devices.last, extra)
+    }
+
     func testAccountPeers() throws {
         let json = #"{"book_version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","book":[{"code":"000123456","name":"Studio","favorite":true}],"devices":[{"name":"Mac","platform":"macos","code":"000000002","last_seen":100},{"name":"Phone","platform":"ios","code":"","last_seen":200}]}"#
         let peers = try JSONDecoder().decode(AccountPeers.self, from: Data(json.utf8))

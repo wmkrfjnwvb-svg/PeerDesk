@@ -728,6 +728,50 @@ fn same_account_uses_a_short_lived_pin_bound_ticket_and_never_the_vault() -> Res
 }
 
 #[test]
+fn full_book_accepts_updates_and_replaces_every_entry_on_change() -> Result<(), Failure> {
+    let contacts: Vec<_> = (0..5000)
+        .map(|i| {
+            json!({
+                "code": format!("{i:09}"), "name": "😀".repeat(40), "favorite": false
+            })
+        })
+        .collect();
+    let mut a = worker([
+        Ok(tokens(1)),
+        Ok(me()),
+        Ok(json!({"devices":[],"book":contacts,"book_version":"a".repeat(64)})),
+        Ok(
+            json!({"devices":[],"book":[{"code":"999999999","name":"New","favorite":true}],"book_version":"b".repeat(64)}),
+        ),
+    ]);
+    a.store.0 = Some("saved".into());
+    a.restore(1000)?;
+    a.poll_peers(1000)?;
+    assert_eq!(a.state.directory.contacts.len(), 5000);
+    assert!(a.state.directory.full_for("999999999"));
+    let scope = a
+        .state
+        .scope(OFFICIAL_SERVER, 1000)
+        .ok_or(Failure::Invalid)?;
+    assert_eq!(
+        a.run_job(
+            Job::Contact {
+                scope,
+                code: "999999999".into(),
+                save: Some(("New".into(), true)),
+            },
+            1000
+        ),
+        Err(Failure::BookFull)
+    );
+    assert!(!a.state.directory.full_for("000000001"));
+    a.poll_peers(1002)?;
+    assert_eq!(a.state.directory.contacts.len(), 1);
+    assert_eq!(a.state.directory.contacts[0].name, "New");
+    Ok(())
+}
+
+#[test]
 fn custom_poll_is_read_only_and_signout_removes_both_lists() -> Result<(), Failure> {
     let server = Server {
         addr: std::net::SocketAddr::from(([127, 0, 0, 1], 4433)).into(),

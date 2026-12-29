@@ -32,6 +32,7 @@ struct DevicesScreen: View {
     @State private var favorites = false
     @State private var editor: Selection?
     @State private var deletion: Selection?
+    @State private var showingLimit = false
 
     private var local: DeviceBook {
         (try? JSONDecoder().decode(DeviceBook.self, from: data)) ?? DeviceBook()
@@ -114,7 +115,8 @@ struct DevicesScreen: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    editor = Selection(owner: nil, entry: nil)
+                    if local.full { showingLimit = true }
+                    else { editor = Selection(owner: nil, entry: nil) }
                 } label: { Label("Add device", systemImage: "plus") }
             }
         }
@@ -135,6 +137,9 @@ struct DevicesScreen: View {
                 search = ""
                 if !entry.favorite { favorites = false }
             }
+        }
+        .alert("You can save up to 5,000 devices. Remove a device to add another.", isPresented: $showingLimit) {
+            Button("OK", role: .cancel) {}
         }
         .alert("Remove device?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
                presenting: deletion) { target in
@@ -210,11 +215,12 @@ struct DevicesScreen: View {
                                 Image(systemName: "arrow.clockwise").toolGlyph().toolTarget()
                             }.accessibilityLabel("Reload account devices")
                         }
-                        if book.devices.count < 200 {
-                            Button { editor = Selection(owner: owner, entry: nil) } label: {
-                                Image(systemName: "plus").toolGlyph().toolTarget()
-                            }.disabled(suspended).accessibilityLabel("Add account device")
-                        }
+                        Button {
+                            if book.full { showingLimit = true }
+                            else { editor = Selection(owner: owner, entry: nil) }
+                        } label: {
+                            Image(systemName: "plus").toolGlyph().toolTarget()
+                        }.disabled(suspended).accessibilityLabel("Add account device")
                     }
                 }.frame(minHeight: 36)
             }
@@ -353,6 +359,10 @@ struct DevicesScreen: View {
     }
 
     private func change(_ entry: BookEntry, owner: String?, remove: Bool = false, adding: Bool = false) {
+        if !remove && !(owner == nil ? local : account.book).canSave(entry) {
+            showingLimit = true
+            return
+        }
         let newGroup = adding ? selections[owner ?? "local"] : nil
         if let owner {
             account.change(entry, remove: remove, owner: owner, newGroup: newGroup)

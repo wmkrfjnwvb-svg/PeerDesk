@@ -2,7 +2,7 @@
 //! worker. The caller explicitly selects the account scope, never a fallback.
 //! The shared network layer enforces TLS, trusted roots and per-scope routes.
 
-pub(super) const CAPACITY: usize = 2 + peerdesk_net::MAX_ACCOUNT_RESPONSE_BYTES;
+pub(super) const CAPACITY: usize = 2 + peerdesk_net::MAX_DIRECTORY_BYTES;
 
 // Both apps decode the two-byte, big-endian HTTP status before touching the
 // response body. A transport error has no status and is never replayed here.

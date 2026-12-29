@@ -826,6 +826,7 @@ fn send_error(error: Failure, zh: bool) -> &'static str {
         }
         Failure::Invalid
         | Failure::Unauthorized
+        | Failure::BookFull
         | Failure::Vault
         | Failure::Console
         | Failure::Custom => error_text(error, zh),

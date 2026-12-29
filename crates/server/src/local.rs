@@ -173,6 +173,7 @@ struct Login {
 }
 struct State {
     presence: BTreeMap<String, devices::Presence>,
+    book_versions: BTreeMap<String, String>,
     users: Value,
     sessions: BTreeMap<String, Login>,
     limit: (Instant, u32),
@@ -241,6 +242,7 @@ impl Local {
                 users,
                 sessions: BTreeMap::new(),
                 presence: BTreeMap::new(),
+                book_versions: BTreeMap::new(),
                 limit: (Instant::now(), 0),
             }),
         })
@@ -308,6 +310,7 @@ impl Local {
         }
         self.save(&next)?;
         state.users = next;
+        state.book_versions.remove(name);
         state.sessions.retain(|_, login| login.name != name);
         state.prune_presence();
         Ok(json!({"ok":true}).to_string())

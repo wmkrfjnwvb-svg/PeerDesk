@@ -82,7 +82,11 @@ pub mod term;
 pub mod term_client;
 mod tls;
 pub use tls::third_party_provider;
-/// 账号接口单次响应正文的字节上限。修改时同步更新 iOS 的 PD_ACCOUNT_CAPACITY。
+/// 每个账号可保存的设备数量，与托管服务和两个移动端一致。
+pub const MAX_BOOK_DEVICES: usize = 5_000;
+/// 完整通讯录和设备状态响应上限，与 iOS 的 PD_ACCOUNT_CAPACITY 保持一致。
+pub const MAX_DIRECTORY_BYTES: usize = 2 * 1024 * 1024;
+/// 其他账号接口响应正文上限。
 pub const MAX_ACCOUNT_RESPONSE_BYTES: usize = 256 * 1024;
 #[cfg(feature = "account-https")]
 pub mod https;

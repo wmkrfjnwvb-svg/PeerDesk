@@ -56,12 +56,13 @@ impl App {
     pub(super) fn queue_cloud(&mut self, job: Job) {
         let password = matches!(job, Job::Write { .. });
         if !self.account.queue(job) {
-            self.cloud_error(password);
+            self.cloud_error(password, Failure::Offline);
         }
     }
 
-    fn cloud_error(&mut self, password: bool) {
+    fn cloud_error(&mut self, password: bool, failure: Failure) {
         let msg = match (password, self.s.lang == Lang::Zh) {
+            (false, zh) if failure == Failure::BookFull => signin::error_text(failure, zh),
             (true, true) => "远控密码同步失败，请检查连接与登录状态后重试。",
             (true, false) => "Password sync failed. Check your connection and sign-in, then retry.",
             (false, true) => "设备列表同步失败，请检查网络后重试。",
@@ -96,8 +97,8 @@ impl App {
                     .map(|(_, l)| l.clone()),
             );
         }
-        while let Ok(password) = self.account.failures.try_recv() {
-            self.cloud_error(password);
+        while let Ok((password, failure)) = self.account.failures.try_recv() {
+            self.cloud_error(password, failure);
         }
     }
 
@@ -486,11 +487,26 @@ impl App {
                         });
                     });
                 };
+                // 只绘制可见行，避免滚动或收到心跳时为整个通讯录创建控件。
+                let online: std::collections::HashSet<_> =
+                    dir.peers.iter().map(|p| p.code.as_str()).collect();
+                let offline: Vec<_> = dir
+                    .contacts
+                    .iter()
+                    .filter(|d| !online.contains(d.code.as_str()))
+                    .collect();
                 egui::ScrollArea::vertical()
                     .max_height(155.)
                     .id_salt("cloud-devices")
-                    .show(ui, |ui| {
-                        for peer in &dir.peers {
+                    .show_rows(ui, 42., dir.peers.len() + offline.len(), |ui, rows| {
+                        for index in rows {
+                            let Some(peer) = dir.peers.get(index) else {
+                                if let Some(d) = offline.get(index.saturating_sub(dir.peers.len()))
+                                {
+                                    row(ui, &d.code, &d.name, &d.code, Some(d.favorite));
+                                }
+                                continue;
+                            };
                             let seen =
                                 if peer.last_seen > 0 && now.saturating_sub(peer.last_seen) < 150 {
                                     if zh {
@@ -510,11 +526,6 @@ impl App {
                                 .find(|d| d.code == peer.code)
                                 .map(|d| d.favorite);
                             row(ui, &peer.code, &peer.name, &status, book);
-                        }
-                        for d in &dir.contacts {
-                            if dir.peers.iter().all(|peer| peer.code != d.code) {
-                                row(ui, &d.code, &d.name, &d.code, Some(d.favorite));
-                            }
                         }
                     });
                 if secondary_button(ui, p, self.s.refresh, ControlSize::Small, !busy).clicked() {

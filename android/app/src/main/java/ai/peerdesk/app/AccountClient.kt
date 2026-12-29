@@ -30,6 +30,9 @@ internal data class Methods(val sms: Boolean, val wechat: Boolean) {
     }
 }
 
+internal const val MAX_BOOK_DEVICES = 5_000
+internal class BookFull : IOException()
+
 internal data class BookDevice(val code: String, val name: String, val favorite: Boolean) {
     init {
         require(code.matches(Regex("[0-9]{9}")))
@@ -41,7 +44,7 @@ internal data class BookDevice(val code: String, val name: String, val favorite:
 
 internal fun readBook(json: JSONObject, field: String = "devices"): List<BookDevice> {
     val array = json.getJSONArray(field)
-    require(array.length() <= 200)
+    require(array.length() <= MAX_BOOK_DEVICES)
     val devices = List(array.length()) {
         val d = array.getJSONObject(it)
         BookDevice(d.get("code") as String, d.get("name") as String, d.get("favorite") as Boolean)
@@ -58,6 +61,7 @@ internal fun writeBook(devices: List<BookDevice>): JSONObject {
 
 internal fun List<BookDevice>.edited(device: BookDevice, delete: Boolean): List<BookDevice> {
     val rest = filterNot { it.code == device.code }
+    require(delete || rest.size < MAX_BOOK_DEVICES)
     return if (delete) rest else listOf(device) + rest
 }
 
@@ -144,11 +148,16 @@ internal class AccountTransport(
     private fun request(custom: Boolean, url: URL, method: String, body: JSONObject?, bearer: String?): JSONObject {
         val bytes = exchange(custom, method, url.toExternalForm(),
             bearer.orEmpty(), body?.toString().orEmpty()) ?: throw SecureConnectionFailed()
-        if (bytes.size !in 2..(2 + 256 * 1024)) throw IOException()
+        val maxBytes = when (url.path) {
+            "/api/v1/device/peers", "/api/device/peers", "/api/v1/device/book", "/api/device/book" -> 2 * 1024 * 1024
+            else -> 256 * 1024
+        }
+        if (bytes.size !in 2..(2 + maxBytes)) throw IOException()
         val status = ((bytes[0].toInt() and 255) shl 8) or (bytes[1].toInt() and 255)
         when (status) {
             401 -> throw Unauthorized()
             404 -> throw MissingPassword()
+            409 -> if (method == "PUT" && url.path.contains("/device/book/")) throw BookFull() else throw IOException()
             429 -> throw TooManyRequests()
             !in 200..299 -> throw IOException()
         }

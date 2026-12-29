@@ -6,8 +6,8 @@
 
 此前每分钟更新一次通讯录，另一台设备修改收藏后要等到下次上报。现在桌面端和前台手机每 2 秒查询设备状态，按通讯录内容版本决定是否带回列表。登录、编辑和删除后立即查询。上线顺序和容量见[自建部署说明](../deploy-server.md)。
 
-- 自建端 `cargo test --locked -p peerdesk-server` 通过。在内存中模拟 130 个会话，带回 128 条其他设备状态、200 个联系人和共享授权，名称与平台都使用 40 个四字节字符，正文约 91 KiB。另用本机回环和临时数据目录验证双端登录、200 个联系人、改名、清空、登出和重启。
-- `cargo test --locked -p peerdesk-net --features account-https --lib -- https::` 验证账号查询参数、HTTPS 回环、响应正文恰好 256 KiB 和超出 1 字节的处理。`cargo test --locked -p peerdesk --lib` 验证通讯录变化、缺失内容时保留旧列表和退出时清空。`gradle :app:testDebugUnitTest` 通过 305 项，覆盖 Android 自建上报的平台名。
+- 自建端 `cargo test --locked -p peerdesk-server` 通过。在内存中模拟 130 个会话，带回 128 条其他设备状态、5000 个联系人和共享授权，名称与平台都使用 40 个四字节字符，正文约 1.04 MiB。另用本机回环和临时数据目录验证双端登录、第 5000 台写入、第 5001 台拒绝、满额改名、删除后再添加和重启。
+- `cargo test --locked -p peerdesk-net --features account-https --lib -- https::` 验证账号查询参数、HTTPS 回环、通讯录 2 MiB 和普通响应 256 KiB 两种边界以及各自超出 1 字节的处理。`cargo test --locked -p peerdesk --lib` 验证通讯录变化、缺失内容时保留旧列表和退出时清空。`gradle :app:testDebugUnitTest` 通过 306 项，覆盖 Android 自建上报的平台名、大列表读写与满额替换。
 - iOS 在 Linux 用 Swift 解析所有源文件并通过模拟会话验证轮询和登出。未在 Xcode、真实手机或生产服务上联调。真机需检查切换账号、前后台切换，以及一台设备删除最后一项后另一台显示空列表。
 
 ## 启动登录 · 2026-12-29

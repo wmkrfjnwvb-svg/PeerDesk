@@ -56,6 +56,7 @@ pub(super) enum Failure {
     Offline,
     Protocol,
     Limited,
+    BookFull,
     Missing,
     Vault,
     Console,
@@ -620,7 +621,7 @@ pub(super) struct Account {
     pub tickets: Tickets,
     code: Option<String>,
     host_pin: Option<String>,
-    pub failures: mpsc::Receiver<bool>,
+    pub failures: mpsc::Receiver<(bool, Failure)>,
 }
 
 impl Account {
@@ -699,7 +700,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
         rx: mpsc::Receiver<Command>,
         writer: &Tickets,
         repaint: Repaint,
-        feedback: mpsc::Sender<bool>,
+        feedback: mpsc::Sender<(bool, Failure)>,
     ) {
         self.state.error = self.restore(unix_now()).err();
         writer.publish(&self.state, true);
@@ -743,15 +744,15 @@ impl<A: Transport, V: Store> Worker<A, V> {
             if let Command::Data(job) = cmd {
                 let password = matches!(job, Job::Write { .. });
                 let context = matches!(job, Job::Context(..));
-                let failed = self.run_job(job, unix_now()).is_err();
+                let outcome = self.run_job(job, unix_now());
                 if !self.state.signed_in && self.state.custom.is_none() {
                     next = self.next_check(unix_now());
                 }
                 if context {
                     peers_due = std::time::Instant::now() + cloud::PEER_INTERVAL;
-                    self.state.directory_failed = failed;
-                } else if failed {
-                    let _ = feedback.send(password);
+                    self.state.directory_failed = outcome.is_err();
+                } else if let Err(failure) = outcome {
+                    let _ = feedback.send((password, failure));
                 }
                 writer.publish(&self.state, false);
             } else {

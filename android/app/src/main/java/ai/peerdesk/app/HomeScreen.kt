@@ -1,5 +1,7 @@
 package ai.peerdesk.app
 
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -407,7 +409,10 @@ private fun Devices(
     var favorites by rememberSaveable { mutableStateOf(false) }
     var edit by remember(owner?.session, cloud) { mutableStateOf<Edit?>(null) }
     val devices = if (cloud) model.remote.orEmpty() else model.local
-    val ready = !cloud || (!model.busy && model.remote != null && model.issue == null)
+    val context = LocalContext.current
+    val full = devices.size >= MAX_BOOK_DEVICES
+    fun showLimit() = Toast.makeText(context, R.string.book_limit, Toast.LENGTH_LONG).show()
+    val ready = !cloud || (!model.busy && model.remote != null && (model.issue == null || model.issue == R.string.book_limit))
     val layout = if (cloud) model.remoteLayout else model.localLayout
     var selected by rememberSaveable(owner?.id, cloud) { mutableStateOf<String?>(null) }
     val group = selected?.takeIf { it.isEmpty() || layout.group(it) != null }
@@ -417,13 +422,18 @@ private fun Devices(
     val narrowed = query.isNotBlank() || favorites || group != null || filter != BookFilter.All
     // The address book stores only a code, so never suggest a peer on a different server.
     val recent = remember(ui.recent, ui.server) { ui.recent.filter { it.server == ui.server.trim() } }
-    val suggested = if (cloud || !ready || devices.size >= 200 || narrowed) emptyList()
+    val suggested = if (cloud || !ready || full || narrowed) emptyList()
         else recent.filter { peer -> devices.none { it.code == peer.code } }
     val filtered = remember(devices, query, favorites, group, filter, recent, layout) {
         layout.visible(devices.visibleDevices(query, favorites), group, filter, recent)
     }
     fun change(d: BookDevice, remove: Boolean) {
         val adding = devices.none { it.code == d.code } && !remove
+        if (adding && full) {
+            edit = null
+            showLimit()
+            return
+        }
         val newGroup = group?.takeIf { adding && it.isNotEmpty() }
         if (cloud) model.sync(d, remove, newGroup) else model.editLocal(d, remove, newGroup)
         if (adding) {
@@ -473,8 +483,8 @@ private fun Devices(
                     if (cloud) IconButton({ model.sync() }, enabled = !model.busy, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Default.Refresh, stringResource(R.string.account_refresh))
                     }
-                    if (!emptyAction) TextButton({ edit = Edit() }, modifier = Modifier.heightIn(min = 48.dp),
-                        enabled = ready && devices.size < 200, shape = ControlShape) {
+                    if (!emptyAction) TextButton({ if (full) showLimit() else edit = Edit() },
+                        modifier = Modifier.heightIn(min = 48.dp), enabled = ready, shape = ControlShape) {
                         Icon(Icons.Default.Add, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(5.dp))
                         Text(stringResource(R.string.book_add), fontWeight = FontWeight.SemiBold)

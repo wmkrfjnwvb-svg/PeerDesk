@@ -6,6 +6,17 @@ import org.junit.Test
 import java.io.IOException
 
 class AccountTest {
+    @Test fun fullBookCanBeReplacedAndEditedButNotExtended() {
+        val devices = List(5000) { BookDevice(it.toString().padStart(9, '0'), "😀".repeat(40), false) }
+        assertEquals(devices, readBook(writeBook(devices)))
+        val extra = BookDevice("999999999", "New", true)
+        val updated = devices.first().copy(name = "Changed", favorite = true)
+        assertEquals(updated, devices.edited(updated, false).first())
+        assertThrows(IllegalArgumentException::class.java) { devices.edited(extra, false) }
+        assertThrows(IllegalArgumentException::class.java) { readBook(writeBook(devices + extra)) }
+        assertEquals(5000, devices.edited(updated, true).edited(extra, false).size)
+    }
+
     @Test fun customAccountReportsOnceThenPollsOnlyItsOwnDirectoryAndLogsOut() {
         val tokenV1 = "d".repeat(64)
         val routes = mutableListOf<String>()

@@ -3367,10 +3367,23 @@ impl App {
                     ));
                 }
             }),
-            Act::Favorite(id, on) => self
-                .book
-                .set_favorite(id, on, now)
-                .map(|()| self.sync_contact(id)),
+            Act::Favorite(id, on) => {
+                if on
+                    && self.book.device(id).is_some_and(|d| {
+                        super::account::valid_code9(&d.addr)
+                            && self.account.snapshot().0.directory.full_for(&d.addr)
+                    })
+                {
+                    self.book_error = Some(
+                        signin::error_text(super::account::Failure::BookFull, s.lang == Lang::Zh)
+                            .into(),
+                    );
+                    return;
+                }
+                self.book
+                    .set_favorite(id, on, now)
+                    .map(|()| self.sync_contact(id))
+            }
             Act::Move(id, group) => self.book.move_device(id, group, now),
             Act::Copy(id) => {
                 if let Some(addr) = self.book.device(id).map(|d| d.addr.clone()) {

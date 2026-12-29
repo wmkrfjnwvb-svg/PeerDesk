@@ -27,6 +27,12 @@ struct BookEntry: Codable, Identifiable, Equatable {
 }
 
 struct DeviceBook: Codable {
+    static let limit = 5000
+    var full: Bool { devices.count >= Self.limit }
+    func canSave(_ entry: BookEntry) -> Bool {
+        !full || devices.contains { $0.code == entry.code }
+    }
+
     private(set) var devices: [BookEntry] = []
 
     init() {}
@@ -37,7 +43,7 @@ struct DeviceBook: Codable {
     }
 
     init(entries: [BookEntry]) throws {
-        guard Set(entries.map(\.code)).count == entries.count else { throw CocoaError(.coderReadCorrupt) }
+        guard entries.count <= Self.limit, Set(entries.map(\.code)).count == entries.count else { throw CocoaError(.coderReadCorrupt) }
         devices = entries
     }
 
@@ -55,12 +61,13 @@ struct DeviceBook: Codable {
     // A book entry has no server field. Suggest only peers that would resolve
     // to the same endpoint when the user later opens this book.
     func suggestions(in history: [RecentDevice], endpoint: String) -> [RecentDevice] {
-        guard devices.count < 200 else { return [] }
+        guard !full else { return [] }
         let saved = Set(devices.map(\.code))
         return history.filter { $0.server == endpoint && !saved.contains($0.code) }
     }
 
     mutating func save(_ entry: BookEntry) {
+        guard canSave(entry) else { return }
         remove(entry)
         devices.append(entry)
     }
