@@ -19,3 +19,4 @@ pub use node::Node;
 pub mod vault;
 pub use peerdesk_net::service::{ForwardQueue, Grant, Pending, RelayPolicy};
 mod local;
+pub use local::bootstrap;

@@ -188,7 +188,7 @@ function Users({ token, busy, setBusy }) {
   }
   return <section className="panel">
     <h3>自建客户端账号</h3>
-    <p className="hint">创建首个账号后，发起连接需要登录此节点。客户端使用普通账号，管理令牌仅用于此页面。删除最后一个账号后仍需登录。</p>
+    <p className="hint">客户端使用安装时创建的普通账号登录。管理访问码仅用于此页面。重置密码会让该账号的所有设备退出。</p>
     <form onSubmit={submit}>
       <div className="row">
         <select aria-label="账号操作" value={action} disabled={!!busy}

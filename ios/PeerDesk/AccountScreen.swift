@@ -5,6 +5,9 @@ struct AccountScreen: View {
     @AppStorage(PrivacyChoice.key) private var consent = ""
     @EnvironmentObject private var account: Account
     @EnvironmentObject private var session: Session
+    @State private var address = ""
+    @State private var username = ""
+    @State private var password = ""
     @State private var verifying = false
     @State private var signInError: String?
     @Environment(\.openURL) private var openURL
@@ -23,6 +26,8 @@ struct AccountScreen: View {
             VStack(alignment: .leading, spacing: 20) {
                 if let user = account.profile {
                     profile(user)
+                } else if !officialServer(session.form.endpoint) {
+                    serverSignIn
                 } else if let request {
                     approval(request)
                 } else {
@@ -49,7 +54,7 @@ struct AccountScreen: View {
                     }
                 }
                 Divider()
-                Text("Sign in on multiple devices to share your account list. Connecting still requires remote authorization.")
+                Text("Sign in with the same account to see your devices.")
                     .font(.footnote).foregroundStyle(Color.peerMuted)
             }
             .frame(maxWidth: 560, alignment: .leading)
@@ -69,6 +74,7 @@ struct AccountScreen: View {
             }
         }
         .task(id: account.profile?.session) {
+            guard officialServer(session.form.endpoint) else { return }
             if account.profile != nil {
                 cancel()
                 methods = nil
@@ -89,12 +95,31 @@ struct AccountScreen: View {
         }
     }
 
+    private var serverSignIn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Sign in to your server").font(.title2.bold())
+            Text(verbatim: session.form.endpoint).foregroundStyle(Color.peerMuted)
+            TextField("HTTPS account URL", text: $address).keyboardType(.URL)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle(false)
+            TextField("Username", text: $username).textInputAutocapitalization(.never).accessibilityIdentifier("custom.username")
+                .autocorrectionDisabled().fieldStyle(false)
+            SecureField("Password", text: $password).privacySensitive().fieldStyle(false)
+            Button("Sign in") {
+                guard !AppRuntime.offline else { return }
+                account.loginCustom(address: address, username: username, password: password)
+                password = ""
+            }.buttonStyle(PeerActionStyle())
+                .disabled(account.busy || username.isEmpty || password.isEmpty || address.isEmpty)
+            Button("Use default") { session.saveServer("") }.frame(minHeight: 44).accessibilityIdentifier("custom.official")
+        }
+    }
+
     private func profile(_ user: AccountProfile) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(user.name, systemImage: "person.crop.circle.fill").font(.headline)
-            Text(verbatim: user.id).font(.caption.monospaced()).foregroundStyle(Color.peerMuted)
-                .textSelection(.enabled)
-            if user.signalCredential == nil {
+            Text(verbatim: account.custom == nil ? user.id : session.form.endpoint)
+                .font(.caption.monospaced()).foregroundStyle(Color.peerMuted).textSelection(.enabled)
+            if account.custom == nil && user.signalCredential == nil {
                 Text("Cannot verify the official server yet. Try again in a minute.")
                     .font(.footnote).foregroundStyle(Color.peerWarning)
             }
@@ -269,17 +294,17 @@ private struct StartSelfHosted: View {
                 TextField("Server address", text: $address)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     .focused($focused).fieldStyle(focused).accessibilityIdentifier("network.server")
-                if !address.isEmpty && needsAccount(address, signedIn: false) {
+                if !address.isEmpty && invalidCustomAddress(address) {
                     Text("Enter the hostname or IP address of your own server.")
                         .font(.footnote).foregroundStyle(Color.peerWarning)
                 } else {
                     Text(verbatim: "server.example.com:4433").font(.footnote).foregroundStyle(Color.peerMuted)
                 }
-                Text("No PeerDesk account required. You can sign in to your server under Settings → Network.")
+                Text("Next, enter the HTTPS account URL and sign in with the account created during installation.")
                     .font(.callout).foregroundStyle(Color.peerMuted)
                 Button { session.saveServer(address) } label: { Label("Save", systemImage: "checkmark") }
                     .buttonStyle(PeerActionStyle()).accessibilityIdentifier("network.save")
-                    .disabled(needsAccount(address, signedIn: false))
+                    .disabled(invalidCustomAddress(address))
             }
             .frame(maxWidth: 480, alignment: .leading).padding(20).frame(maxWidth: .infinity)
         }

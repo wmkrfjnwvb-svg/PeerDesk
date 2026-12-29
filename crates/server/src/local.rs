@@ -134,17 +134,55 @@ fn volume_config(cfg: ServerConfig, text: &str) -> Result<(ServerConfig, bool), 
     Ok((cfg, first))
 }
 
+mod devices;
+/// First installation only. Credentials arrive over stdin, never in arguments or logs.
+pub fn bootstrap(path: &str, create: bool, input: impl std::io::BufRead) -> Result<bool, Error> {
+    let fail = || Error::Config("无法初始化自建账号，请检查 data_dir、目录权限及账号格式".into());
+    let cfg = ServerConfig::from_toml(&fs::read_to_string(path).map_err(|_| fail())?)?;
+    let dir = cfg.data_dir.as_deref().ok_or_else(fail)?;
+    fs::create_dir_all(dir).map_err(|_| fail())?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(Path::new(dir).join("bootstrap.lock"))
+        .map_err(|_| fail())?;
+    lock.lock().map_err(|_| fail())?;
+    let db = Local::load(dir)?;
+    if !db.state().users.is_null() {
+        return Ok(true);
+    }
+    if !create {
+        return Ok(false);
+    }
+    let mut lines = input.lines();
+    let mut read = || lines.next().and_then(Result::ok).ok_or_else(fail);
+    let name = read()?;
+    let password = read()?;
+    db.manage(&json!({"action":"add","username":name,"password":password}).to_string())
+        .map_err(|_| {
+            Error::Config("请输入 1–40 字符的账号和至少 10 字符、至多 256 字节的密码".into())
+        })?;
+    Ok(true)
+}
+
+struct Login {
+    name: String,
+    expiry: Instant,
+    membership: String,
+}
 struct State {
+    presence: BTreeMap<String, devices::Presence>,
     users: Value,
-    sessions: BTreeMap<String, (String, Instant)>,
+    sessions: BTreeMap<String, Login>,
     limit: (Instant, u32),
 }
 impl State {
     fn user(&self, token: &str) -> Option<&str> {
         self.sessions
             .get(token)
-            .filter(|(_, expires)| *expires > Instant::now())
-            .map(|(name, _)| name.as_str())
+            .filter(|login| login.expiry > Instant::now())
+            .map(|login| login.name.as_str())
     }
 }
 pub(crate) struct Local {
@@ -202,6 +240,7 @@ impl Local {
             state: Mutex::new(State {
                 users,
                 sessions: BTreeMap::new(),
+                presence: BTreeMap::new(),
                 limit: (Instant::now(), 0),
             }),
         })
@@ -209,9 +248,17 @@ impl Local {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub(crate) fn allowed(&self, token: &str) -> bool {
+    // A membership only selects relay policy. It never replaces a login, and
+    // plan_relay still verifies the membership with the cluster billing key.
+    pub(crate) fn relay_membership(&self, token: &str) -> Option<String> {
         let state = self.state();
-        state.users.is_null() || state.user(token).is_some()
+        state.user(token)?;
+        Some(state.sessions.get(token)?.membership.clone())
+    }
+    #[cfg(test)]
+    fn allowed(&self, token: &str) -> bool {
+        let state = self.state();
+        state.user(token).is_some()
     }
     fn save(&self, next: &Value) -> Result<(), (u16, String)> {
         write_private(&self.file, next.to_string().as_bytes()).map_err(|_| unavailable())
@@ -228,14 +275,14 @@ impl Local {
             }
             let salt = random::<32>().map_err(|_| unavailable())?;
             let hash = password_hash(pass, &salt).ok_or_else(unavailable)?;
-            Some(json!({"hash":hex::encode(hash),"salt":hex::encode(salt),"vault":{}}))
+            Some(json!({"hash":hex::encode(hash),"salt":hex::encode(salt),"vault":{},"book":{}}))
         };
         let mut state = self.state();
         let mut next = state.users.clone();
         if (next.get(name).is_some()) == (action == "add") {
             return Err((409, "账号已存在或尚未创建".into()));
         }
-        // A missing file permits anonymous access until the very first account.
+        // An uninitialized installation must also reject anonymous access.
         // Never turn an empty (but initialized) account map back into null.
         if next.is_null() {
             next = json!({});
@@ -249,6 +296,11 @@ impl Local {
                     .filter(|v| v.is_object())
                     .ok_or_else(unavailable)?;
                 *value.get_mut("vault").ok_or_else(unavailable)? = vault.clone();
+                *value.get_mut("book").ok_or_else(unavailable)? = users
+                    .get(name)
+                    .and_then(|u| u.get("book"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
             }
             users.insert(name.to_owned(), value);
         } else {
@@ -256,7 +308,8 @@ impl Local {
         }
         self.save(&next)?;
         state.users = next;
-        state.sessions.retain(|_, (n, _)| n != name);
+        state.sessions.retain(|_, login| login.name != name);
+        state.prune_presence();
         Ok(json!({"ok":true}).to_string())
     }
     pub(crate) fn login(&self, body: &str) -> Reply {
@@ -296,10 +349,20 @@ impl Local {
             hex::encode(random::<32>().map_err(|_| unavailable())?)
         );
         let now = Instant::now();
-        s.sessions.retain(|_, (_, expiry)| *expiry > now);
+        s.sessions.retain(|_, login| login.expiry > now);
+        s.prune_presence();
         s.sessions.insert(
             token.clone(),
-            (name.to_owned(), now + Duration::from_secs(86400)),
+            Login {
+                name: name.to_owned(),
+                expiry: now + Duration::from_secs(86400),
+                membership: input
+                    .get("membership")
+                    .and_then(Value::as_str)
+                    .filter(|m| m.len() <= 256)
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
         );
         Ok(json!({"token":token,"expires_in":86400}).to_string())
     }
@@ -398,7 +461,7 @@ mod tests {
         assert!(created && !again);
         assert_eq!(first.admin_token, second.admin_token);
         let db = Local::load(path.to_str().unwrap()).unwrap();
-        assert!(db.allowed(""));
+        assert!(!db.allowed(""));
         let mut user = json!({"username":"test","password":"not a real pass","action":"add"});
         db.manage(&user.to_string()).unwrap();
         assert!(!db.allowed(""));

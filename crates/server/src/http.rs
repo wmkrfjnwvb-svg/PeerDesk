@@ -243,7 +243,11 @@ pub fn respond(
     assets: &'static [(&'static str, &'static [u8])],
 ) -> Response {
     let code = request.path.strip_prefix("/api/passwords/");
-    if code.is_some() || (request.method == "POST" && request.path == "/api/login") {
+    if code.is_some()
+        || request.path.starts_with("/api/device/")
+        || (request.method == "POST"
+            && matches!(request.path.as_str(), "/api/login" | "/api/logout"))
+    {
         return match api.account(request, code) {
             Ok(json) => Response::json(200, json),
             Err((status, why)) => Response::json(status, error_json(&why)),

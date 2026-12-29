@@ -27,10 +27,10 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [34], qualifiers = "w375dp-h812dp-port-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ProductUiTest {
-    @get:Rule val app = createAndroidComposeRule<MainActivity>()
+    @get:Rule(order = 0) val accounts = LoginFixture(true)
+    @get:Rule(order = 1) val app = createAndroidComposeRule<MainActivity>()
 
     @Before fun isolateLocalBook() {
-        app.activity.getSharedPreferences("peerdesk", 0).edit().putString("configured-server", "localhost").commit()
         val agree = app.activity.getString(R.string.privacy_accept)
         if (app.onAllNodesWithText(agree).fetchSemanticsNodes().isNotEmpty()) app.onNodeWithText(agree).performClick()
         // 同一 Robolectric 进程内可能保留上一个用例的模拟数据。用正式删除路径同步内存和存储。
@@ -58,6 +58,40 @@ class ProductUiTest {
         app.waitUntil(10_000) { app.onAllNodesWithText("PeerDesk").fetchSemanticsNodes().isNotEmpty() }
         text(R.string.connect_password).assertDoesNotExist()
         app.onNodeWithTag("target-code").assertExists()
+    }
+
+    @Test fun logoutDropsAllDeviceRowsAndLocalBooksAreIsolated() {
+        ready()
+        val model = ViewModelProvider(app.activity)[AccountModel::class.java]
+        val saved = BookDevice("456789012", "Office PC", true)
+        app.runOnIdle {
+            model.editLocal(saved, delete = false)
+            check(model.local == listOf(saved))
+            model.logout()
+            check(model.owner == null && model.remote == null && model.peers.isEmpty() && model.local.isEmpty())
+        }
+        fun signIn(name: String) {
+            val username = app.activity.getString(R.string.account_custom_user)
+            app.waitUntil(10_000) {
+                app.onAllNodesWithText(username).fetchSemanticsNodes().isNotEmpty() && !model.busy
+            }
+            app.onNodeWithTag("target-code").assertDoesNotExist()
+            text(R.string.account_custom_url).performTextInput("https://local.example")
+            text(R.string.account_custom_user).performTextInput(name)
+            text(R.string.account_custom_password).performTextInput("fixture")
+            text(R.string.account_login).performScrollTo().performClick()
+            app.waitUntil(10_000) {
+                app.onAllNodesWithTag("target-code").fetchSemanticsNodes().isNotEmpty() && !model.busy
+            }
+            check(model.owner?.name == name)
+        }
+        signIn("another")
+        app.runOnIdle {
+            check(model.local.isEmpty())
+            model.logout()
+        }
+        signIn("alex")
+        app.runOnIdle { check(model.local == listOf(saved)) }
     }
 
     private fun addDevice(code: String = "123 456 789", name: String = "Studio") {
@@ -136,8 +170,14 @@ class ProductUiTest {
         text(R.string.mobile_settings_network).performClick()
         text(R.string.connect_server).performTextReplacement("test.invalid")
         text(R.string.book_save).performScrollTo().performClick()
-        text(R.string.tab_connect).performClick()
-        verifyPassword(false)
+        app.waitUntil(10_000) { app.onAllNodesWithText(app.activity.getString(R.string.account_custom_user)).fetchSemanticsNodes().isNotEmpty() }
+        app.onNodeWithTag("target-code").assertDoesNotExist()
+        app.runOnIdle {
+            val vm = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java]
+            check(vm.ui.value.password.isEmpty() && vm.ui.value.peerAccess == null)
+            val model = ViewModelProvider(app.activity)[AccountModel::class.java]
+            check(model.owner == null && model.remote == null && model.peers.isEmpty() && model.local.isEmpty())
+        }
     }
 
     @Test fun appearanceAndAboutRemainReachableOnSmallScreens() {
@@ -147,7 +187,7 @@ class ProductUiTest {
             icon(action).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
         }
         icon(R.string.tab_settings).performClick()
-        text(R.string.account_login).assertIsDisplayed()
+        text(R.string.account_logout).assertIsDisplayed()
         text(R.string.mobile_dark).performClick()
         text(R.string.mobile_dark).assertIsSelected()
         text(R.string.cloud_reduce_motion).assertIsOff().performClick().assertIsOn()
@@ -201,7 +241,6 @@ class ProductUiTest {
         app.runOnIdle {
             val factory = viewModelFactory { initializer { MobileToolModel(app.activity.application, peer) } }
             ViewModelProvider(app.activity, factory)[MobileToolModel::class.java]
-            ViewModelProvider(app.activity)[PeerDeskViewModel::class.java].setServer("test.invalid")
             ViewModelProvider(app.activity)[AccountModel::class.java]
                 .editLocal(BookDevice("123456789", "Studio", true), delete = false)
         }
@@ -280,7 +319,7 @@ class ProductUiTest {
     @Test @Config(qualifiers = "zh-rCN-w360dp-h800dp-port-xhdpi")
     fun phoneRecentSuggestionIsLocalEditableAndRequiresConfirmation() {
         ready()
-        val server = "203.0.113.8:4433"
+        val server = "localhost"
         val mac = RecentDevice(server, "123456789", "工作室 MacBook Pro", PeerOs.MacOs)
         val desktop = RecentDevice(server, "768542319", "DESKTOP-8GCTKR2", PeerOs.Windows)
         val other = RecentDevice("", "267391468", "开发服务器", PeerOs.Linux)
@@ -637,7 +676,7 @@ class ProductUiTest {
             text(R.string.book_save).assertIsNotEnabled()
             text(R.string.mt_cancel).performScrollTo().performClick()
             icon(R.string.tab_settings).performClick()
-            text(R.string.account_login).performScrollTo().assertIsDisplayed()
+            text(R.string.account_logout).performScrollTo().assertIsDisplayed()
             app.saveUiShot("settings-large-en")
         } finally {
             RuntimeEnvironment.setFontScale(1f)

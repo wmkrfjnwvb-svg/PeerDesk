@@ -39,9 +39,11 @@ impl Editor {
     }
 }
 
-// 只看已保存的服务器。不能因为正在编辑地址，或手写了官方域名而跳过登录。
-fn needs_account(server: Option<Server>, signed_in: bool) -> bool {
-    !signed_in && server.is_none_or(|s| s.addr == OFFICIAL_SERVER.addr || s.addr.port() == 0)
+// The saved endpoint, never an edit in progress, selects the only valid session.
+fn needs_account(server: Option<Server>, state: &State) -> bool {
+    state
+        .scope(server.unwrap_or(OFFICIAL_SERVER), unix_now())
+        .is_none()
 }
 
 pub(super) struct Entry {
@@ -59,9 +61,24 @@ impl Entry {
 }
 
 impl App {
+    pub(super) fn apply_server(&mut self, draft: ServerSettings, server: Server) {
+        self.server = draft.clone();
+        self.server_draft = draft;
+        if self.entry.selected != Some(server) {
+            self.account.submit(Command::SelectServer(server));
+            self.entry.selected = Some(server);
+            self.signin = Editor::default();
+            self.target_changed();
+            self.password_prompt = false;
+            self.page = Page::Home;
+        }
+        self.entry.editor = None;
+    }
     pub(super) fn show_entry(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
         let (state, busy) = self.account.snapshot();
-        if !needs_account(self.entry.selected, state.ready(unix_now())) {
+        let selected = self.entry.selected.unwrap_or(OFFICIAL_SERVER);
+        self.bind_book(state.book_key(selected, unix_now()));
+        if !needs_account(self.entry.selected, &state) {
             self.entry.editor = None;
             return false;
         }
@@ -85,29 +102,45 @@ impl App {
             });
             return true;
         }
+        let custom = self
+            .entry
+            .selected
+            .filter(|v| v.addr != OFFICIAL_SERVER.addr);
         let editor = self.entry.editor.get_or_insert_with(|| {
             let mut editor = Editor {
                 at_launch: true,
                 ..Default::default()
             };
-            editor.open_cloud();
+            if let Some(server) = custom {
+                editor.custom = Some(server);
+                editor.active = true;
+                editor.focus = Some(form::Field::Url);
+            } else {
+                editor.open_cloud();
+            }
             editor
         });
         let result = editor.dialog(ctx, p, s, &state, busy);
-        if result.jump {
-            editor.server_draft = Some(ServerSettings::default());
+        if result.official && !busy {
+            let draft = ServerSettings::default();
+            match draft.save(&self.data_dir) {
+                Ok(()) => self.apply_server(draft, OFFICIAL_SERVER),
+                Err(_) => editor.error = Some(Failure::Vault),
+            }
+        } else if result.jump {
+            editor.server_draft = Some(self.server.clone());
             editor.focus = Some(form::Field::Address);
             editor.save_error = None;
-        } else if result.save_server {
+        } else if result.save_server && !busy {
             if let Some(draft) = &editor.server_draft {
                 match draft.server(s) {
-                    Ok(server) if !needs_account(Some(server), false) => {
+                    Ok(server)
+                        if server.addr != OFFICIAL_SERVER.addr && server.addr.port() != 0 =>
+                    {
                         match draft.save(&self.data_dir) {
                             Ok(()) => {
-                                self.server = draft.clone();
-                                self.entry.selected = Some(server);
-                                self.entry.editor = None;
-                                self.account.submit(Command::ResetSms);
+                                let saved = draft.clone();
+                                self.apply_server(saved, server);
                                 self.page = Page::Home;
                                 ctx.request_repaint();
                             }
@@ -141,15 +174,39 @@ pub(super) fn signal_warning(zh: bool) -> &'static str {
 }
 
 fn error_text(error: Failure, zh: bool) -> &'static str {
-    let (cn,en)=match error{
-        Failure::Unauthorized=>("登录已失效，请重新登录。","Your session expired. Sign in again."),
-        Failure::Invalid=>("手机号或验证码有误，或验证码已过期。","Check your phone number and code, or request a new code."),
-        Failure::Offline=>("无法连接账号服务，请检查网络后重试。","Unable to connect. Check your network and try again."),
-        Failure::Protocol|Failure::Missing=>("无法读取账号信息，请稍后重试。","Unable to read your account details. Try again later."),
-        Failure::Limited=>("操作过于频繁，请稍后重试。","Too many attempts. Try again later."),
-        Failure::Vault=>("系统钥匙串不可用，请先解锁钥匙串。","Credential storage unavailable. Unlock your system keychain."),
-        Failure::Console=>("请填写自建管理台的 HTTPS 地址。","Enter the HTTPS address of your own server console."),
-        Failure::Custom=>("登录失败。请先用部署时生成的管理密钥登录 Server 管理台，创建账号。","Sign-in failed. Use your deployment key in the Server console to create an account first."),
+    let (cn, en) = match error {
+        Failure::Unauthorized => (
+            "登录已失效，请重新登录。",
+            "Your session expired. Sign in again.",
+        ),
+        Failure::Invalid => (
+            "手机号或验证码有误，或验证码已过期。",
+            "Check your phone number and code, or request a new code.",
+        ),
+        Failure::Offline => (
+            "无法连接账号服务，请检查网络后重试。",
+            "Unable to connect. Check your network and try again.",
+        ),
+        Failure::Protocol | Failure::Missing => (
+            "无法读取账号信息，请稍后重试。",
+            "Unable to read your account details. Try again later.",
+        ),
+        Failure::Limited => (
+            "操作过于频繁，请稍后重试。",
+            "Too many attempts. Try again later.",
+        ),
+        Failure::Vault => (
+            "系统钥匙串不可用，请先解锁钥匙串。",
+            "Credential storage unavailable. Unlock your system keychain.",
+        ),
+        Failure::Console => (
+            "请填写自建管理台的 HTTPS 地址。",
+            "Enter the HTTPS address of your own server console.",
+        ),
+        Failure::Custom => (
+            "登录失败，请检查服务地址和安装时设置的账号密码。",
+            "Check the server URL and the credentials set during installation.",
+        ),
     };
     if zh {
         cn
@@ -226,6 +283,14 @@ impl App {
     }
     pub(super) fn account_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let zh = self.s.lang == Lang::Zh;
+        if self
+            .entry
+            .selected
+            .is_some_and(|v| v.addr != OFFICIAL_SERVER.addr)
+        {
+            theme::settings_section(ui, p, |ui| self.custom_account_row(ui, p));
+            return;
+        }
         let (state, busy) = self.account.snapshot();
         theme::settings_section(ui, p, |ui| {
             let title = state.profile.as_ref().map_or(
@@ -364,9 +429,9 @@ impl App {
                 ui,
                 p,
                 if zh {
-                    "自建服务可直接使用，无需登录官方账号。"
+                    "使用安装时创建的账号登录。"
                 } else {
-                    "Self-hosted connections do not require a PeerDesk account."
+                    "Use the account created during installation."
                 },
             );
         }

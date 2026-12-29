@@ -14,8 +14,17 @@ struct DevicesScreen: View {
     @EnvironmentObject private var account: Account
     @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var searching: Bool
-    @AppStorage("localBook") private var data = Data()
-    @AppStorage("localBook.layout") private var layoutData = Data()
+    @AppStorage private var data: Data
+    @AppStorage private var layoutData: Data
+
+    init(session: Session, newConnection: @escaping () -> Void, select: @escaping (String, DeviceAction) -> Void) {
+        self.session = session
+        self.newConnection = newConnection
+        self.select = select
+        let suffix = session.account?.profile.map { "." + $0.id } ?? ""
+        _data = AppStorage(wrappedValue: Data(), "localBook" + suffix)
+        _layoutData = AppStorage(wrappedValue: Data(), "localBook.layout" + suffix)
+    }
     @State private var selections: [String: String] = [:]
     @State private var filtersByBook: [String: DeviceOrganization.Filter] = [:]
     @State private var organizer: Selection?
@@ -52,7 +61,7 @@ struct DevicesScreen: View {
                         }
                     }
                     group(local, owner: nil)
-                    if let user = account.profile, officialServer(session.form.endpoint) {
+                    if let user = account.profile {
                         if !account.peers.isEmpty && !favorites && search.isEmpty {
                             Text("Other signed-in devices").font(.headline)
                             ForEach(Array(account.peers.enumerated()), id: \.offset) { _, peer in

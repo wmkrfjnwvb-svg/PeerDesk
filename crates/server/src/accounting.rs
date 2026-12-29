@@ -216,16 +216,8 @@ impl Directory for ClusterDirectory {
     ) -> crate::Pending<'a, Option<RelayPlan>> {
         Box::pin(async move {
             let Some(policy) = &self.hosted else {
-                if self
-                    .local
-                    .as_ref()
-                    .is_some_and(|local| !local.allowed(token))
-                {
-                    return None;
-                }
-                return Some(
-                    self.plan_relay(caller, if token.starts_with("s1.") { "" } else { token }),
-                );
+                let membership = self.local.as_ref()?.relay_membership(token)?;
+                return Some(self.plan_relay(caller, &membership));
             };
             let session = peerdesk_net::service::new_session_id()?;
             let access = policy.authorize(token, session).await?;

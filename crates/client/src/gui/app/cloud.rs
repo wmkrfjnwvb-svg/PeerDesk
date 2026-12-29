@@ -1,13 +1,14 @@
 //! 可同步的数据只由当前所选服务器和登录会话决定。本地密码库不参与云端同步。
 use super::*;
 use crate::gui::account::{self, Binding, Failure, Job, RemoteSecret, Scope};
-use peerdesk_net::rendezvous::OFFICIAL_SERVER;
+use peerdesk_net::rendezvous::Server;
 use std::sync::mpsc;
 
 #[derive(Default)]
 pub(super) struct Controller {
+    book_key: Option<String>,
     pub(super) lookup: Option<Lookup>,
-    pub(super) host_official: bool,
+    pub(super) host_server: Option<Server>,
 }
 pub(super) struct Lookup {
     own: bool,
@@ -23,6 +24,35 @@ fn matches_known(secret: &RemoteSecret, saved: Option<&Device>) -> bool {
 }
 
 impl App {
+    pub(super) fn bind_book(&mut self, key: Option<String>) {
+        if self.cloud.book_key == key {
+            return;
+        }
+        self.book = match &key {
+            Some(id) => Book::load(&self.data_dir.join("profiles").join(id), unix_now()),
+            None => Book::empty(),
+        };
+        self.cloud.book_key = key;
+        self.watcher = None;
+        self.watched.clear();
+        self.presence = crate::gui::presence::Board::new();
+        self.form = ConnectForm::default();
+        self.target_changed();
+        self.password_prompt = false;
+        self.editing = None;
+        self.removal = None;
+        self.menu_open = None;
+        self.reason_of = None;
+        self.book_error = None;
+        self.history_query.clear();
+        self.history_filter = history::Filter::All;
+        self.history_undo = None;
+        self.tab = Tab::Recent;
+        for (_, pending) in &mut self.views {
+            *pending = None;
+        }
+    }
+
     pub(super) fn queue_cloud(&mut self, job: Job) {
         let password = matches!(job, Job::Write { .. });
         if !self.account.queue(job) {
@@ -42,13 +72,10 @@ impl App {
     }
 
     pub(super) fn poll_cloud(&mut self) {
-        let official = self
-            .server
-            .server(self.s)
-            .is_ok_and(|s| s.addr == OFFICIAL_SERVER.addr);
-        let code = official.then(|| {
+        let selected = self.server.server(self.s).ok();
+        let code = selected.map(|server| {
             self.device_code
-                .filter(|_| self.cloud.host_official && !self.register_failed)
+                .filter(|_| self.cloud.host_server == Some(server) && !self.register_failed)
                 .map(|n| format!("{n:09}"))
                 .unwrap_or_default()
         });
@@ -62,7 +89,9 @@ impl App {
                     .hosting
                     .as_ref()
                     .filter(|(id, _)| {
-                        state.ready(unix_now()) && !id.is_empty() && code.as_ref() == Some(id)
+                        selected.and_then(|v| state.scope(v, unix_now())).is_some()
+                            && !id.is_empty()
+                            && code.as_ref() == Some(id)
                     })
                     .map(|(_, l)| l.clone()),
             );
@@ -105,15 +134,14 @@ impl App {
             .is_none_or(|v| v.code != code || v.scope != scope)
         {
             let (reply, rx) = mpsc::channel();
-            let own = matches!(&scope, Scope::Official(_))
-                && self
-                    .account
-                    .snapshot()
-                    .0
-                    .directory
-                    .peers
-                    .iter()
-                    .any(|v| v.code == code);
+            let own = self
+                .account
+                .snapshot()
+                .0
+                .directory
+                .peers
+                .iter()
+                .any(|v| v.code == code);
             self.account.queue(Job::Read {
                 own,
                 scope: scope.clone(),
@@ -289,7 +317,7 @@ impl App {
         let Ok(server) = self.server.server(self.s) else {
             return;
         };
-        let Some(scope @ Scope::Official(_)) = self.account.scope(server) else {
+        let Some(scope) = self.account.scope(server) else {
             return;
         };
         if !account::valid_code9(&d.addr) {
@@ -311,7 +339,7 @@ impl App {
         let Some(scope) = self.account.scope(server) else {
             return;
         };
-        if matches!(scope, Scope::Official(_)) {
+        {
             self.queue_cloud(Job::Contact {
                 scope: scope.clone(),
                 code: code.into(),
@@ -341,7 +369,7 @@ impl App {
         let Ok(server) = self.server.server(self.s) else {
             return;
         };
-        let Some(scope @ Scope::Official(_)) = self.account.scope(server) else {
+        let Some(scope) = self.account.scope(server) else {
             return;
         };
         let (snapshot, busy) = self.account.snapshot();

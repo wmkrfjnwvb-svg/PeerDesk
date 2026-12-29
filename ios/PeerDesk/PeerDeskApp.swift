@@ -47,8 +47,8 @@ private struct PeerDeskWorkspace: View {
                     .id(ObjectIdentifier(tool))
             } else if !AppRuntime.offline && account.restoring {
                 ProgressView()
-            } else if !AppRuntime.previewHome && needsAccount(session.form.endpoint, signedIn: account.profile != nil) {
-                NavigationStack { AccountScreen(atLaunch: true) }
+            } else if !AppRuntime.previewHome && account.profile == nil {
+                NavigationStack { AccountScreen(atLaunch: true) }.id(session.form.endpoint)
             } else {
                 Home(session: session)
             }
@@ -64,11 +64,11 @@ private struct PeerDeskWorkspace: View {
         .environmentObject(session)
         .task {
             session.account = account
-            if !AppRuntime.offline { account.restore() }
+            if !AppRuntime.offline { account.restore(server: session.form.endpoint) }
         }
         .task(id: Maintenance(session: account.profile?.session, server: session.form.endpoint, active: scene == .active)) {
             guard !AppRuntime.offline, scene == .active else { return }
-            await account.maintain(official: officialServer(session.form.endpoint), name: UIDevice.current.model)
+            await account.maintain(endpoint: session.form.endpoint, name: UIDevice.current.model)
         }
         .onChange(of: account.profile?.id) { _, id in session.setOwner(id) }
         .modifier(StoreUpdate(idle: session.idle && scene == .active))

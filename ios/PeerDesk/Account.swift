@@ -18,6 +18,8 @@ final class Account: ObservableObject {
     @Published private(set) var restoring = true
     @Published private(set) var message: String?
     @Published private(set) var loaded = false
+    private(set) var custom: SelfHosted?
+    private var server = ""
     private var access = ""
     private var deadline = Date.distantPast
 
@@ -58,11 +60,18 @@ final class Account: ObservableObject {
         organization = DeviceOrganization()
         loaded = false
         profile = nil
+        custom = nil
         access = ""
         deadline = .distantPast
     }
 
-    func restore() {
+    func restore(server: String = "") {
+        self.server = server
+        if !officialServer(server) {
+            restoring = false
+            try? RefreshKey.clear()
+            return
+        }
         guard profile == nil else { restoring = false; return }
         perform {
             defer { self.restoring = false }
@@ -72,8 +81,37 @@ final class Account: ObservableObject {
         }
     }
 
+    func selectServer(_ next: String) -> Bool {
+        guard !busy else { return false }
+        if next != server {
+            if profile != nil { logout() }
+            server = next
+            message = nil
+        }
+        return true
+    }
+
+    func loginCustom(address: String, username: String, password: String) {
+        guard !officialServer(server), profile == nil else { return }
+        let endpoint = server
+        perform {
+            do {
+                let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+                let login = try await AccountAPI.loginCustom(server: endpoint, address: address, username: user, password: password)
+                guard let origin = login.origin, endpoint == self.server else { throw AccountError.invalid }
+                let id = "local." + Data([endpoint, origin.absoluteString, user].joined(separator: "\u{0}").utf8).base64EncodedString()
+                self.custom = login
+                self.deadline = Date(timeIntervalSince1970: login.expires)
+                self.profile = AccountProfile(id: id, name: user, session: UUID().uuidString,
+                    relay_token: "", signal_pin: nil, membership: nil)
+            } catch {
+                self.message = String(localized: "Check the server URL and the credentials set during installation.")
+            }
+        }
+    }
+
     func login(_ request: LoginRequest, code: String) {
-        guard profile == nil, LoginRequest.valid(code) else { return }
+        guard officialServer(server), profile == nil, LoginRequest.valid(code) else { return }
         perform {
             let tokens: Credentials = try await AccountAPI.send("auth/device/exchange", "POST",
                 body: ["verifier": request.verifier, "code": code])
@@ -83,7 +121,7 @@ final class Account: ObservableObject {
     }
 
     func login(_ sms: SMSChallenge, code: String) {
-        guard profile == nil, SMSChallenge.validCode(code), !sms.challenge.isEmpty else { return }
+        guard officialServer(server), profile == nil, SMSChallenge.validCode(code), !sms.challenge.isEmpty else { return }
         perform {
             do {
                 let tokens: Credentials = try await AccountAPI.send("auth/device/sms", "POST",
@@ -130,6 +168,11 @@ final class Account: ObservableObject {
     }
 
     private func ensureAccess(force: Bool = false) async throws {
+        if let custom {
+            guard !custom.credential(for: server).isEmpty else { throw AccountError.unauthorized }
+            return
+        }
+        guard officialServer(server) else { throw AccountError.unauthorized }
         if !force && deadline > Date() { return }
         guard let refresh = try RefreshKey.read(), let profile,
               refresh.hasPrefix(profile.session + ".") else { throw AccountError.unauthorized }
@@ -139,6 +182,7 @@ final class Account: ObservableObject {
     private func authorized<T: Decodable>(_ path: String, _ method: String = "GET",
                                           body: [String: Any]? = nil) async throws -> T {
         try await ensureAccess()
+        if let custom { return try await AccountAPI.customDevice(custom, path, method, body: body) }
         do {
             return try await AccountAPI.send(path, method, bearer: access, body: body)
         } catch AccountError.unauthorized {
@@ -149,29 +193,57 @@ final class Account: ObservableObject {
 
     // Called by the foreground lifecycle. A refresh always finishes through
     // perform, even when the view disappears or the scene goes into background.
-    func maintain(official: Bool, name: String) async {
+    func maintain(endpoint: String, name: String) async {
+        guard let session = profile?.session, server == endpoint else { return }
         var nextUpdate = Date.distantPast
-        while !Task.isCancelled, profile != nil {
+        var nextPeers = Date.distantPast
+        while !Task.isCancelled, profile?.session == session, server == endpoint {
             if !busy {
-                let report = official && nextUpdate <= Date()
+                let report = nextUpdate <= Date()
                 if report || deadline <= Date() {
                     if report { nextUpdate = Date().addingTimeInterval(60) }
+                    nextPeers = Date().addingTimeInterval(2)
                     perform {
                         try await self.ensureAccess()
                         guard report, let current = self.profile else { return }
-                        let updated: AccountProfile = try await self.authorized("device/me")
-                        try updated.validate(session: current.session, previous: current)
-                        self.profile = updated
-                        // The iOS client does not expose a host code.
-                        let result: AccountPeers = try await self.authorized("device/peers", "PUT",
-                            body: ["name": String(name.prefix(40)), "code": ""])
+                        var data = ["name": String(name.prefix(40)), "code": ""]
+                        if self.custom == nil {
+                            let updated: AccountProfile = try await self.authorized("device/me")
+                            try updated.validate(session: current.session, previous: current)
+                            self.profile = updated
+                        } else { data["platform"] = "iOS" }
+                        // iOS can control another device but cannot host a session.
+                        let result: AccountPeers = try await self.authorized("device/peers", "PUT", body: data)
                         self.peers = result.devices
                         try await self.fetch()
                     }
+                } else if nextPeers <= Date() {
+                    // A read never rotates tokens or disables the form. Ignore late results
+                    // after switching accounts, a manual update or a background transition.
+                    let token = access
+                    do {
+                        let result: AccountPeers
+                        if let custom {
+                            result = try await AccountAPI.customDevice(custom, "device/peers", "GET", body: nil)
+                        } else {
+                            result = try await AccountAPI.send("device/peers", bearer: token)
+                        }
+                        if !Task.isCancelled, !busy, profile?.session == session, token == access, peers != result.devices {
+                            peers = result.devices
+                        }
+                    } catch AccountError.unauthorized {
+                        if !Task.isCancelled, !busy, profile?.session == session, token == access {
+                            if custom != nil { reset(); return }
+                            deadline = .distantPast
+                        }
+                    } catch {
+                        // A transient network failure should not clear the directory.
+                    }
+                    nextPeers = Date().addingTimeInterval(2)
                 }
             }
-            let seconds = busy ? 1 : max(1, min(deadline.timeIntervalSinceNow,
-                official ? nextUpdate.timeIntervalSinceNow : 600))
+            let seconds = busy ? 0.5 : max(0.1, min(deadline.timeIntervalSinceNow,
+                nextUpdate.timeIntervalSinceNow, nextPeers.timeIntervalSinceNow))
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
         }
     }
@@ -205,19 +277,22 @@ final class Account: ObservableObject {
     }
 
     func logout() {
-        guard profile != nil else { return }
+        guard profile != nil, !busy else { return }
+        let login = custom
+        let token = access
+        reset()
         perform {
+            if login == nil { try RefreshKey.clear() }
             do {
-                let response: AccountAPI.Reply = try await self.authorized("auth/device/logout", "POST")
+                let response: AccountAPI.Reply
+                if let login {
+                    response = try await AccountAPI.customDevice(login, "auth/device/logout", "POST", body: [:])
+                } else {
+                    response = try await AccountAPI.send("auth/device/logout", "POST", bearer: token)
+                }
                 guard response.ok else { throw AccountError.invalid }
-                try RefreshKey.clear()
-                self.reset()
-            } catch AccountError.storage {
-                throw AccountError.storage
             } catch {
-                try RefreshKey.clear()
-                self.reset()
-                self.message = String(localized: "Signed out locally. Revoke this device on peerdesk.cn.")
+                self.message = String(localized: "Signed out locally. The server could not be reached.")
             }
         }
     }

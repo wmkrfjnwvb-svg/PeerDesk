@@ -208,7 +208,8 @@ impl Api for Shared {
             .as_ref()
             .ok_or_else(|| (403, "此节点未启用自建账号".into()))?;
         match code {
-            None => local.login(&req.body),
+            None if req.path == "/api/login" => local.login(&req.body),
+            None => local.devices(req),
             Some(code) => local.password(req, code),
         }
     }

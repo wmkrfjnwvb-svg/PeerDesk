@@ -114,8 +114,18 @@ fn custom(method: &str, url: &str, bearer: Option<&str>) -> Option<(Method, Url)
     }
     match (method, target.path(), bearer) {
         ("POST", "/api/login", None) => {}
-        ("GET" | "PUT" | "DELETE", path, Some(token))
-            if path.strip_prefix("/api/passwords/").is_some_and(valid_code)
+        (_, path, Some(token))
+            if (matches!(
+                (method, path),
+                ("GET" | "PUT", "/api/device/peers")
+                    | ("GET", "/api/device/book")
+                    | ("POST", "/api/device/peers/access" | "/api/logout")
+            ) || (matches!(method, "GET" | "PUT" | "DELETE")
+                && path.strip_prefix("/api/passwords/").is_some_and(valid_code))
+                || (matches!(method, "PUT" | "DELETE")
+                    && path
+                        .strip_prefix("/api/device/book/")
+                        .is_some_and(valid_code)))
                 && token
                     .strip_prefix("s1.")
                     .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())) => {

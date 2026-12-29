@@ -102,7 +102,10 @@ internal fun SettingsPage(
                     key(tab) {
                         when (tab) {
                             SettingsTab.General -> {
-                                SettingGroup { AccountCard(account) { select(SettingsTab.Network) } }
+                                SettingGroup {
+                                    if (officialServer(ui.server)) AccountCard(account) { select(SettingsTab.Network) }
+                                    else CustomSignIn(ui.server, account)
+                                }
                                 SettingGroup {
                                     PhoneSection(R.string.mobile_appearance, Modifier.padding(top = 10.dp, bottom = 12.dp))
                                     AppearanceSelector(ui.appearance, vm::theme)
@@ -138,11 +141,10 @@ internal fun SettingsPage(
                             }
                             SettingsTab.Network -> SettingGroup {
                                 PhoneSection(R.string.mobile_server_title, Modifier.padding(vertical = 12.dp))
-                                ServerEditor(ui.server, vm::setServer)
-                                if (ui.server.isNotBlank()) TextButton({ vm.setServer("") }, Modifier.heightIn(min = 48.dp)) {
+                                ServerEditor(ui.server, account::selectServer, enabled = !account.busy)
+                                if (ui.server.isNotBlank()) TextButton({ account.selectServer("") }, Modifier.heightIn(min = 48.dp)) {
                                     Text(stringResource(R.string.mobile_official_reset))
                                 } else Spacer(Modifier.height(12.dp))
-                                if (!officialServer(ui.server)) key(ui.server.trim()) { CustomSignIn(ui.server.trim(), vm) }
                             }
                             SettingsTab.About -> AboutApp(vm)
                         }

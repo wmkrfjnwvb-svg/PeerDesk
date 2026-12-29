@@ -70,6 +70,32 @@ if ! grep -Eq '^[[:space:]]*admin_token[[:space:]]*=' "$conf"; then
   mv "$temp" "$conf"
   trap - EXIT
 fi
+# 首装直接创建普通登录账号。升级只检查，不重置用户、密码或管理访问码。
+install -d -o peerdesk -g peerdesk -m 0700 /var/lib/peerdesk
+as_service=(runuser -u peerdesk -- /usr/local/bin/peerdesk-server)
+if "${as_service[@]}" --account-status "$conf"; then
+  echo "保留已有自建账号。"
+else
+  rc=$?
+  if [[ $rc != 3 ]]; then exit "$rc"; fi
+  if [[ -t 0 ]]; then
+    echo "创建客户端登录账号。请在自己的电脑和手机上使用同一账号，管理访问码另行保管。"
+    IFS= read -r -p '账号（1–40 个字符）：' username
+    while true; do
+      IFS= read -rs -p '密码（至少 10 个字符）：' password
+      printf '\n'
+      IFS= read -rs -p '再次输入密码：' confirm
+      printf '\n'
+      if [[ "$password" == "$confirm" && ${#password} -ge 10 ]]; then break; fi
+      echo "两次密码不一致或长度不足，请重新输入。"
+    done
+    printf '%s\n%s\n' "$username" "$password" | "${as_service[@]}" --init-account "$conf"
+    unset username password confirm
+  else
+    # 非交互安装从标准输入依次读取两行。没有提供时终止，禁止匿名回退。
+    "${as_service[@]}" --init-account "$conf"
+  fi
+fi
 # 3. 启动（升级时重启）
 systemctl daemon-reload
 systemctl enable peerdesk-server >/dev/null 2>&1
@@ -99,6 +125,7 @@ else
 fi
 echo "别忘了放行防火墙/云安全组的 UDP 4433 和 UDP 3478，见 部署说明.md。"
 
+echo "客户端登录还需要 HTTPS 账号地址，请反代到 127.0.0.1:8080，只开放 /api/login、/api/logout、/api/device/、/api/passwords/。"
 echo "本机管理平台 http://127.0.0.1:8080/admin，永久访问码见 $conf 的 admin_token。"
 if [[ -t 1 && -n ${admin_code:-} ]]; then
   printf '首次生成管理访问码 %s\n' "$admin_code"

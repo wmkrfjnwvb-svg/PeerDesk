@@ -70,7 +70,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     var prompt by rememberSaveable(ui.profile, ui.server, ui.code) { mutableStateOf<DeviceAction?>(null) }
     var verifying by remember(account.owner?.session, ui.server) { mutableStateOf<Pair<String, DeviceAction>?>(null) }
     var unavailable by remember(account.owner?.session, ui.server) { mutableStateOf<DeviceAction?>(null) }
-    fun own(s: UiState) = officialServer(s.server) && s.code.length == 9 && account.peers.any { it.code == s.code }
+    fun own(s: UiState) = s.code.length == 9 && account.peers.any { it.code == s.code }
     val tool = ui.tool
     if (tool != null) {
         val model = androidx.lifecycle.viewmodel.compose.viewModel<MobileToolModel>()
@@ -92,16 +92,16 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     }
     // 恢复账号之前不展示本地模式的密码，切换账号也不复用上一个人的表单。
     val profile = remember(account.owner?.id) { profileKey(account.owner?.id) }
-    if (account.restoring || profile != ui.profile) {
-        if (!account.restoring) LaunchedEffect(profile) { vm.bindProfile(profile) }
+    if (account.restoring || profile != ui.profile || account.server != ui.server) {
+        if (!account.restoring) LaunchedEffect(profile, account.server, ui.phase, ui.tool) { vm.bindProfile(profile, account.server) }
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
     }
-    if (needsAccount(ui.server, account.owner != null)) {
-        StartupLogin(account, vm)
+    if (account.owner == null) {
+        StartupLogin(account)
         return
     }
-    LaunchedEffect(ui.profile, ui.server, ui.code, vm.customLogin, own(ui)) {
+    LaunchedEffect(ui.profile, ui.server, ui.code, account.owner?.session, own(ui)) {
         if (!own(ui)) vm.loadCloudPassword()
     }
     verifying?.let { request ->
@@ -134,7 +134,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     }
     fun begin(action: DeviceAction) {
         val selected = vm.ui.value
-        if (officialServer(selected.server) && vm.credential(selected.server).isEmpty()) {
+        if (vm.credential(selected.server).isEmpty()) {
             settings = SettingsTab.General
             page = Page.Settings
             return
@@ -401,7 +401,7 @@ private data class Edit(val device: BookDevice? = null, val delete: Boolean = fa
 private fun Devices(
     model: AccountModel, ui: UiState, wide: Boolean, short: Boolean, launch: (String, DeviceAction) -> Unit,
 ) {
-    val owner = model.owner.takeIf { officialServer(ui.server) }
+    val owner = model.owner
     var cloud by rememberSaveable(owner?.id) { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var favorites by rememberSaveable { mutableStateOf(false) }

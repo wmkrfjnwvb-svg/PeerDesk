@@ -27,6 +27,7 @@ pub(super) enum Action {
 pub(super) struct Dialog {
     pub command: Option<Command>,
     pub jump: bool,
+    pub official: bool,
     pub save_server: bool,
     pub close: bool,
 }
@@ -102,16 +103,29 @@ impl Editor {
                 452.
             };
             startup::page(ctx, p, s, height, |ui| {
-                let (title, caption) = match (self.server_draft.is_some(), state.signed_in, zh) {
-                    (true, _, true) => ("自建服务器", "填写信令地址即可连接，无需官方账号。"),
-                    (true, _, false) => ("Your own server", "No PeerDesk account required."),
-                    (_, true, true) => ("恢复登录", ""),
-                    (_, true, false) => ("Restore sign-in", ""),
-                    (_, _, true) => ("登录 PeerDesk", "首次登录将自动创建账号"),
-                    (_, _, false) => (
-                        "Sign in to PeerDesk",
-                        "Your first sign-in creates an account.",
-                    ),
+                let (title, caption) = if self.custom.is_some() && self.server_draft.is_none() {
+                    if zh {
+                        ("登录自建服务器", "使用安装时创建的账号")
+                    } else {
+                        (
+                            "Sign in to your server",
+                            "Use the account created during installation.",
+                        )
+                    }
+                } else {
+                    match (self.server_draft.is_some(), state.signed_in, zh) {
+                        (true, _, true) => ("自建服务器", "先填写信令地址，再登录自建账号。"),
+                        (true, _, false) => {
+                            ("Your own server", "Enter a signal address, then sign in.")
+                        }
+                        (_, true, true) => ("恢复登录", ""),
+                        (_, true, false) => ("Restore sign-in", ""),
+                        (_, _, true) => ("登录 PeerDesk", "首次登录将自动创建账号"),
+                        (_, _, false) => (
+                            "Sign in to PeerDesk",
+                            "Your first sign-in creates an account.",
+                        ),
+                    }
                 };
                 ui.vertical_centered(|ui| {
                     ui.label(text(title, 24., Weight::Semibold).color(p.ink));
@@ -229,9 +243,9 @@ impl Editor {
                     ui,
                     p,
                     if zh {
-                        "自建账号可在连接后前往设置登录。"
+                        "下一步需要 HTTPS 账号服务地址和安装时创建的账号。"
                     } else {
-                        "You can sign in later from Settings."
+                        "Next, enter your HTTPS account URL and sign in."
                     },
                     false,
                 );
@@ -292,6 +306,17 @@ impl Editor {
         }
         if let Some(server) = self.custom {
             result.command = self.custom_fields(ui, p, zh, server, busy);
+            if self.at_launch {
+                ui.add_space(space::S12);
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal(|ui| {
+                        result.jump =
+                            link_button(ui, p, if zh { "修改服务器" } else { "Edit server" })
+                                .clicked();
+                        result.official = link_button(ui, p, s.use_official).clicked();
+                    })
+                });
+            }
         } else if state.signed_in {
             if busy {
                 ui.horizontal(|ui| {
@@ -704,9 +729,9 @@ impl Editor {
                     &mut self.focus,
                     Field::Url,
                     if zh {
-                        "管理台地址"
+                        "账号服务地址（HTTPS）"
                     } else {
-                        "Console address"
+                        "HTTPS account URL"
                     },
                     &mut self.url,
                     "https://console.example.com",

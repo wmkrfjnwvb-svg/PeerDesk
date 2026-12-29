@@ -77,6 +77,7 @@ pub(super) enum Command {
         password: String,
     },
     ClearCustom,
+    SelectServer(Server),
     Data(Job),
 }
 
@@ -91,6 +92,7 @@ pub(super) struct Membership {
 
 #[derive(Clone, Deserialize)]
 pub(super) struct Profile {
+    id: String,
     pub name: String,
     pub membership: Membership,
     session: String,
@@ -134,6 +136,26 @@ pub(super) struct State {
 }
 
 impl State {
+    // Stable across credential rotation and separate even if two servers issue the same username.
+    pub fn book_key(&self, server: Server, now: u64) -> Option<String> {
+        let identity = match self.scope(server, now)? {
+            Scope::Official(_) => {
+                let id = &self.profile.as_ref()?.id;
+                if id.trim().is_empty() {
+                    return None;
+                }
+                format!("official\0{id}")
+            }
+            Scope::Custom(_, _) => {
+                let custom = self.custom.as_ref()?;
+                format!("custom\0{}\0{}\0{}", server.addr, custom.base, custom.user)
+            }
+        };
+        let mut hash = peerdesk_core::update::Hasher::new();
+        hash.update(identity.as_bytes());
+        Some(hash.finish_hex())
+    }
+
     pub fn ready(&self, now: u64) -> bool {
         self.profile.is_some() && now < self.valid_to
     }
@@ -167,16 +189,14 @@ impl State {
             }
             return false;
         }
-        // 仅手填的自建令牌沿用旧设置。会话令牌绝不沿用，防止重连切服泄漏。
-        if account.starts_with("r1.") || account.starts_with("s1.") {
-            account.clear();
-        }
+        account.clear();
         if let Some(session) = &self.custom {
             if session.server == *server && now < session.until {
                 account.clone_from(&session.token);
+                return true;
             }
         }
-        true
+        false
     }
 }
 
@@ -237,6 +257,7 @@ struct Worker<A, V> {
     grant: Option<Grant>,
     expires: u64,
     generation: u64,
+    selected: Server,
     code: Option<String>,
     host_pin: Option<String>,
 }
@@ -253,11 +274,15 @@ impl<A: Transport, V: Store> Worker<A, V> {
             grant: None,
             expires: 0,
             generation: 0,
+            selected: OFFICIAL_SERVER,
             code: None,
             host_pin: None,
         }
     }
     fn restore(&mut self, now: u64) -> Result<(), Failure> {
+        if self.selected.addr != OFFICIAL_SERVER.addr {
+            return self.clear();
+        }
         self.refresh = self.store.read()?;
         self.state.signed_in = self.refresh.is_some();
         self.state.persisted = self.state.signed_in;
@@ -345,7 +370,8 @@ impl<A: Transport, V: Store> Worker<A, V> {
         let Some(token) = profile.relay_token.strip_prefix("r1.") else {
             return Err(Failure::Protocol);
         };
-        if token.len() != 43
+        if profile.id.trim().is_empty()
+            || token.len() != 43
             || !token
                 .bytes()
                 .all(|n| n.is_ascii_alphanumeric() || n == b'-' || n == b'_')
@@ -372,7 +398,32 @@ impl<A: Transport, V: Store> Worker<A, V> {
         self.store.replace(None)
     }
     fn apply(&mut self, command: Command, now: u64) -> Result<(), Failure> {
+        if self.selected.addr != OFFICIAL_SERVER.addr
+            && !matches!(
+                command,
+                Command::SelectServer(_)
+                    | Command::Custom { .. }
+                    | Command::ClearCustom
+                    | Command::Data(_)
+                    | Command::ResetSms
+                    | Command::Reload
+            )
+        {
+            return Err(Failure::Invalid);
+        }
         match command {
+            Command::SelectServer(server) => {
+                if self.selected == server {
+                    return Ok(());
+                }
+                if self.state.signed_in {
+                    let _ = self.apply(Command::Logout, now);
+                }
+                self.clear_custom();
+                self.reset_sms();
+                self.selected = server;
+                self.clear()
+            }
             Command::Sms(phone) => self.request_sms(phone, now),
             Command::VerifyCaptcha(answer) => self.answer_picture(Some(answer), now),
             Command::RefreshCaptcha => self.answer_picture(None, now),
@@ -400,6 +451,13 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 self.install(body, now)?;
                 self.reset_sms();
                 self.sync(now)
+            }
+            Command::Reload if self.selected.addr != OFFICIAL_SERVER.addr => {
+                if self.state.custom_user(self.selected, now).is_none() {
+                    self.drop_custom();
+                    return Err(Failure::Unauthorized);
+                }
+                Ok(())
             }
             Command::Reload => self.sync(now),
             Command::Logout => {
@@ -446,6 +504,9 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 password,
             } => {
                 if server.addr == OFFICIAL_SERVER.addr
+                    || server != self.selected
+                    || self.state.signed_in
+                    || self.state.custom.is_some()
                     || user.trim().is_empty()
                     || password.is_empty()
                 {
@@ -494,10 +555,25 @@ impl<A: Transport, V: Store> Worker<A, V> {
             }
             Command::Data(job) => self.run_job(job, now),
             Command::ClearCustom => {
-                self.state.custom = None;
+                self.clear_custom();
                 Ok(())
             }
         }
+    }
+    fn drop_custom(&mut self) {
+        self.state.custom = None;
+        self.state.directory = Default::default();
+        self.state.directory_failed = false;
+    }
+    fn clear_custom(&mut self) {
+        if let Some(c) = self.state.custom.take() {
+            let _ = self.api.request(
+                &format!("{}/logout", c.base),
+                Some(&c.token),
+                Some(json!({})),
+            );
+        }
+        self.drop_custom();
     }
 }
 
@@ -548,7 +624,7 @@ pub(super) struct Account {
 }
 
 impl Account {
-    pub fn new(repaint: Repaint, disabled: bool) -> Self {
+    pub fn new(repaint: Repaint, disabled: bool, selected: Server) -> Self {
         let (tx, rx) = mpsc::channel();
         let (feedback, failures) = mpsc::channel();
         let tickets = Tickets::default();
@@ -558,8 +634,9 @@ impl Account {
             if std::thread::Builder::new()
                 .name("peerdesk-account".into())
                 .spawn(move || {
-                    Worker::new(http::Https::default(), Keychain)
-                        .run(rx, &writer, repaint, feedback);
+                    let mut worker = Worker::new(http::Https::default(), Keychain);
+                    worker.selected = selected;
+                    worker.run(rx, &writer, repaint, feedback);
                 })
                 .is_err()
             {
@@ -583,11 +660,11 @@ impl Account {
         if out.busy && !matches!(cmd, Command::ClearCustom | Command::ResetSms) {
             return;
         }
-        if matches!(cmd, Command::Logout) {
-            out.state.profile = None;
-        }
-        if matches!(cmd, Command::ClearCustom) {
-            out.state.custom = None;
+        if matches!(
+            cmd,
+            Command::Logout | Command::ClearCustom | Command::SelectServer(_)
+        ) {
+            out.state = State::default();
         }
         out.state.error = None;
         out.busy = self.tx.send(cmd).is_ok();
@@ -599,6 +676,9 @@ impl Account {
 
 impl<A: Transport, V: Store> Worker<A, V> {
     fn next_check(&self, now: u64) -> u64 {
+        if let Some(c) = &self.state.custom {
+            return now.saturating_add(60).min(c.until);
+        }
         if !self.state.signed_in {
             return now.saturating_add(3600);
         }
@@ -624,21 +704,37 @@ impl<A: Transport, V: Store> Worker<A, V> {
         self.state.error = self.restore(unix_now()).err();
         writer.publish(&self.state, true);
         let mut next = self.next_check(unix_now());
+        let mut peers_due = std::time::Instant::now() + cloud::PEER_INTERVAL;
         repaint();
         loop {
             let now = unix_now();
             // 同步密码、读取设备等操作不延后续签。到点时优先检查 JWT 与套餐。
             let delay = next.saturating_sub(now).min(3600);
-            let (cmd, completed) = if delay == 0 && self.state.signed_in {
+            let active = self.state.signed_in || self.state.custom.is_some();
+            let polling = self.code.is_some() && self.state.scope(self.selected, now).is_some();
+            let mut wait = Duration::from_secs(delay.max(1));
+            if polling {
+                wait = wait.min(peers_due.saturating_duration_since(std::time::Instant::now()));
+            }
+            let (cmd, completed) = if delay == 0 && active {
                 (Command::Reload, false)
             } else {
-                match rx.recv_timeout(Duration::from_secs(delay.max(1))) {
+                match rx.recv_timeout(wait) {
                     Ok(cmd) => (cmd, true),
-                    Err(mpsc::RecvTimeoutError::Timeout) if self.state.signed_in => {
-                        (Command::Reload, false)
-                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        next = self.next_check(unix_now());
+                        if !active {
+                            next = self.next_check(unix_now());
+                        } else if polling
+                            && unix_now() < next
+                            && std::time::Instant::now() >= peers_due
+                        {
+                            let changed = self.poll_peers(unix_now());
+                            peers_due = std::time::Instant::now() + cloud::PEER_INTERVAL;
+                            if changed.unwrap_or(true) {
+                                writer.publish(&self.state, false);
+                                repaint();
+                            }
+                        }
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -648,17 +744,21 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 let password = matches!(job, Job::Write { .. });
                 let context = matches!(job, Job::Context(..));
                 let failed = self.run_job(job, unix_now()).is_err();
-                if !self.state.signed_in {
+                if !self.state.signed_in && self.state.custom.is_none() {
                     next = self.next_check(unix_now());
                 }
                 if context {
+                    peers_due = std::time::Instant::now() + cloud::PEER_INTERVAL;
                     self.state.directory_failed = failed;
                 } else if failed {
                     let _ = feedback.send(password);
                 }
                 writer.publish(&self.state, false);
             } else {
-                let update = matches!(cmd, Command::Login(_) | Command::Reload);
+                let update = matches!(
+                    cmd,
+                    Command::Login(_) | Command::Custom { .. } | Command::Reload
+                );
                 self.state.error = self.apply(cmd, unix_now()).err();
                 if update || !self.state.signed_in {
                     next = self.next_check(unix_now());
@@ -667,6 +767,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 repaint();
                 if update && self.state.error.is_none() {
                     self.state.directory_failed = self.poll_directory(unix_now()).is_err();
+                    peers_due = std::time::Instant::now() + cloud::PEER_INTERVAL;
                     writer.publish(&self.state, false);
                 }
             }

@@ -6,14 +6,44 @@ import org.junit.Test
 import java.io.IOException
 
 class AccountTest {
-    @Test fun startupOnlyOpensForAnAccountOrAValidSelfHostedAddress() {
+    @Test fun customAccountReportsOnceThenPollsOnlyItsOwnDirectoryAndLogsOut() {
+        val routes = mutableListOf<String>()
+        val auth = "s1." + "a".repeat(64)
+        val transport = AccountTransport { custom, method, url, bearer, _ ->
+            assertTrue(custom)
+            assertTrue(url.startsWith("https://local.example/api/"))
+            val path = url.substringAfter("/api/")
+            routes.add("$method $path")
+            if (path != "login") assertEquals(auth, bearer)
+            val response = when (path) {
+                "login" -> """{"token":"$auth","expires_in":3600}"""
+                "device/peers" -> """{"devices":[{"name":"Laptop","platform":"Linux","code":"123456789","last_seen":100}]}"""
+                "logout" -> """{"ok":true}"""
+                else -> error(path)
+            }
+            byteArrayOf(0, 200.toByte()) + response.toByteArray()
+        }
+        val client = AccountClient({ _, path, _, _ -> error(path) }, { error("official store") }, {}, { 0L }, transport)
+        val owner = client.loginCustom("node.example", "https://local.example", "alex", "fixture")
+        assertEquals(2000L, PEER_INTERVAL_MS)
+        assertSame(owner, client.restore())
+        assertTrue(owner.signalCredential().isEmpty())
+        client.reloadProfile(owner)
+        client.peers(owner, "Pixel")
+        assertEquals("Laptop", client.peers(owner).single().name)
+        client.logout(owner)
+        assertNull(client.currentProfile())
+        assertThrows(Unauthorized::class.java) { client.peers(owner) }
+        assertEquals(listOf("POST login", "PUT device/peers", "GET device/peers", "POST logout"), routes)
+    }
+
+    @Test fun onlyDistinctValidSelfHostedEndpointsCanBeSaved() {
         for (address in listOf("", "signal.peerdesk.cn", "SIGNAL.PEERDESK.CN:443", "api.peerdesk.cn:4433",
             "signal。peerdesk.cn：４４３", "https://wrong.example", "bad port", "host:0", "host:65536")) {
-            assertTrue(address, needsAccount(address, false))
-            assertFalse(address, needsAccount(address, true))
+            assertTrue(address, invalidCustomAddress(address))
         }
         for (address in listOf("localhost", "10.0.0.1:4433", "node.example.org", "[::1]:4433")) {
-            assertFalse(address, needsAccount(address, false))
+            assertFalse(address, invalidCustomAddress(address))
         }
     }
 

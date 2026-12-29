@@ -17,13 +17,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun StartupLogin(account: AccountModel, vm: PeerDeskViewModel) {
-    var custom by rememberSaveable { mutableStateOf(false) }
+internal fun StartupLogin(account: AccountModel) {
+    var custom by rememberSaveable(account.server) { mutableStateOf(false) }
     var privacy by rememberSaveable { mutableStateOf(false) }
     if (privacy) AccountPrivacy { privacy = false }
     BackHandler(custom && !privacy) { custom = false }
-    LaunchedEffect(Unit) {
-        if (!custom && account.methods == null && account.issue == null) account.discover()
+    LaunchedEffect(account.server, custom, account.busy) {
+        if (officialServer(account.server) && !custom && account.methods == null && account.issue == null && !account.busy) account.discover()
     }
     Surface(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()),
@@ -33,9 +33,16 @@ internal fun StartupLogin(account: AccountModel, vm: PeerDeskViewModel) {
                 if (custom) {
                     Text(stringResource(R.string.account_self_hosted), style = MaterialTheme.typography.titleLarge)
                     Spacer(Modifier.height(16.dp))
-                    ServerEditor("", vm::setServer, atLaunch = true)
+                    ServerEditor(account.server, { account.selectServer(it); custom = false }, atLaunch = true, enabled = !account.busy)
                     TextButton({ custom = false }, Modifier.heightIn(min = 48.dp)) {
                         Text(stringResource(R.string.mt_cancel))
+                    }
+                } else if (!officialServer(account.server)) {
+                    Text(account.server, style = MaterialTheme.typography.titleMedium)
+                    CustomSignIn(account.server, account)
+                    Row {
+                        TextButton({ custom = true }, enabled = !account.busy) { Text(stringResource(R.string.connect_server)) }
+                        TextButton({ account.selectServer("") }, enabled = !account.busy) { Text(stringResource(R.string.mobile_official_reset)) }
                     }
                 } else AccountCard(account) {
                     account.cancel()
@@ -62,10 +69,10 @@ internal fun AccountPrivacy(dismiss: () -> Unit) {
 
 // Commit only a complete address. A temporary blank while editing must not switch accounts.
 @Composable
-internal fun ServerEditor(server: String, save: (String) -> Unit, atLaunch: Boolean = false) {
+internal fun ServerEditor(server: String, save: (String) -> Unit, atLaunch: Boolean = false, enabled: Boolean = true) {
     var draft by rememberSaveable(server) { mutableStateOf(server) }
     val address = cleanServerInput(draft).trim()
-    val allowed = !needsAccount(address, false) || (!atLaunch && officialServer(address))
+    val allowed = !invalidCustomAddress(address) || (!atLaunch && officialServer(address))
     OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), singleLine = true,
         colors = workspaceFieldColors(), shape = ControlShape,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -79,7 +86,7 @@ internal fun ServerEditor(server: String, save: (String) -> Unit, atLaunch: Bool
         })) })
     if (atLaunch || address != server.trim()) {
         Spacer(Modifier.height(12.dp))
-        PhoneButton({ save(address) }, Modifier.fillMaxWidth(), enabled = allowed) {
+        PhoneButton({ save(address) }, Modifier.fillMaxWidth(), enabled = allowed && enabled) {
             Text(stringResource(R.string.book_save))
         }
     }

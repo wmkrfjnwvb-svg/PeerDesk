@@ -63,10 +63,9 @@ class MainActivity : ComponentActivity() {
             val ui by vm.ui.collectAsStateWithLifecycle()
             val host by ShareService.status.collectAsStateWithLifecycle()
             val owner = account.owner?.session
-            val official = officialServer(ui.server)
-            LaunchedEffect(owner, official, host) {
+            LaunchedEffect(owner, ui.server, host) {
                 if (owner != null) repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    account.refreshWhileActive(official, host)
+                    account.refreshWhileActive(ui.server, host)
                 }
             }
             val dark = when (ui.appearance) {

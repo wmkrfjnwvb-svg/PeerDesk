@@ -50,7 +50,7 @@
     <string name="mobile_server_title">Connection server</string>
     <string name="mobile_official_reset">Use default server</string>
     <string name="server_address_invalid">Enter a self-hosted hostname or IP address, with an optional port.</string>
-    <string name="server_custom_note">No PeerDesk account required. Your server may require its own credentials.</string>
+    <string name="server_custom_note">Next, enter the HTTPS account URL and sign in with the credentials created during installation.</string>
     <string name="official_signal_host" translatable="false">signal.peerdesk.cn</string>
     <string name="peer_verifying">Verifying your device…</string>
     <string name="peer_unavailable">Unable to verify this device</string>

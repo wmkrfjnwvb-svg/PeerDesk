@@ -175,7 +175,7 @@ fn custom_console_fields_are_labeled_and_do_not_show_cloud_actions() {
     let state = State::default();
     frame(&mut form, &ctx, &state, &Palette::DARK, &ZH, 320., vec![]);
     let (labels, _) = frame(&mut form, &ctx, &state, &Palette::DARK, &ZH, 320., vec![]);
-    for label in ["管理台地址", "用户名", "密码", "登录"] {
+    for label in ["账号服务地址（HTTPS）", "用户名", "密码", "登录"] {
         assert!(labels.iter().any(|l| l == label), "{label} {labels:?}");
     }
     assert!(!labels
@@ -265,7 +265,7 @@ fn header_and_form_have_separate_rows_when_changing_steps() {
 }
 
 #[test]
-fn startup_blocks_official_and_invalid_settings_until_signed_in() {
+fn startup_requires_matching_login_in_both_modes() {
     for address in [
         "",
         "signal.peerdesk.cn",
@@ -278,14 +278,13 @@ fn startup_blocks_official_and_invalid_settings_until_signed_in() {
             ..Default::default()
         };
         let server = config.server(&ZH).ok();
-        assert!(needs_account(server, false), "{address}");
-        assert!(!needs_account(server, true), "{address}");
+        assert!(needs_account(server, &State::default()), "{address}");
     }
     let local = ServerSettings {
         addr: "127.0.0.1:4433".into(),
         ..Default::default()
     };
-    assert!(!needs_account(local.server(&ZH).ok(), false));
+    assert!(needs_account(local.server(&ZH).ok(), &State::default()));
 }
 
 #[test]

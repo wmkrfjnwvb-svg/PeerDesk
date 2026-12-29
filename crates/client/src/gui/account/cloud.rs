@@ -8,20 +8,22 @@ pub(in crate::gui) enum Scope {
     Custom(Server, u64),
 }
 
-#[derive(Deserialize)]
+pub(super) const PEER_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, PartialEq, Deserialize)]
 pub(in crate::gui) struct Peer {
     pub name: String,
     pub platform: String,
     pub code: String,
     pub last_seen: u64,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(in crate::gui) struct Contact {
     pub code: String,
     pub name: String,
     pub favorite: bool,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::gui) struct Directory {
     pub hosting: Option<(String, peerdesk_net::host::PeerLease)>,
     pub peers: Vec<Peer>,
@@ -110,6 +112,46 @@ impl Account {
 }
 
 impl<A: Transport, V: Store> Worker<A, V> {
+    fn device_api(
+        &mut self,
+        path: &str,
+        method: Method,
+        body: Option<Value>,
+        now: u64,
+    ) -> Result<Value, Failure> {
+        if self.selected.addr == OFFICIAL_SERVER.addr {
+            return self.authorized(path, method, body, now);
+        }
+        let c = self
+            .state
+            .custom
+            .as_ref()
+            .filter(|c| c.server == self.selected && now < c.until)
+            .ok_or(Failure::Unauthorized)?;
+        let response = self
+            .api
+            .send(method, &format!("{}{path}", c.base), Some(&c.token), body);
+        if matches!(response, Err(Failure::Unauthorized)) {
+            self.drop_custom();
+        }
+        response
+    }
+    fn parse_peers(peers: &Value, code: &str) -> Result<Vec<Peer>, Failure> {
+        let mut peers: Vec<Peer> =
+            serde_json::from_value(peers.get("devices").cloned().ok_or(Failure::Protocol)?)
+                .map_err(|_| Failure::Protocol)?;
+        peers.retain(|p| p.code.is_empty() || (valid_code9(&p.code) && p.code != code));
+        Ok(peers)
+    }
+    pub(super) fn poll_peers(&mut self, now: u64) -> Result<bool, Failure> {
+        let result = self.device_api("/device/peers", Method::GET, None, now)?;
+        let peers = Self::parse_peers(&result, self.code.as_deref().unwrap_or_default())?;
+        if self.state.directory.peers == peers {
+            return Ok(false);
+        }
+        std::sync::Arc::make_mut(&mut self.state.directory).peers = peers;
+        Ok(true)
+    }
     pub(super) fn directory(&mut self, name: &str, code: &str, now: u64) -> Result<(), Failure> {
         if !code.is_empty() && !valid_code9(code) {
             return Err(Failure::Invalid);
@@ -125,11 +167,21 @@ impl<A: Transport, V: Store> Worker<A, V> {
         } else {
             name.as_str()
         };
-        let mut report = json!({"name":name,"code":code});
+        let mut report = serde_json::Map::new();
+        report.insert("name".into(), json!(name));
+        report.insert("code".into(), json!(code));
         if let Some(pin) = self.host_pin.as_ref().filter(|_| !code.is_empty()) {
-            report["fingerprint"] = json!(pin);
+            report.insert("fingerprint".into(), json!(pin));
         }
-        let peers = self.authorized("/device/peers", Method::PUT, Some(report), now)?;
+        if self.selected.addr != OFFICIAL_SERVER.addr {
+            report.insert("platform".into(), json!(std::env::consts::OS));
+        }
+        let peers = self.device_api(
+            "/device/peers",
+            Method::PUT,
+            Some(Value::Object(report)),
+            now,
+        )?;
         let hosting = peers.get("host").and_then(|lease| {
             self.host_pin.as_ref()?;
             Some((
@@ -140,11 +192,8 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 )?,
             ))
         });
-        let mut peers: Vec<Peer> =
-            serde_json::from_value(peers.get("devices").cloned().ok_or(Failure::Protocol)?)
-                .map_err(|_| Failure::Protocol)?;
-        peers.retain(|p| p.code.is_empty() || (valid_code9(&p.code) && p.code != code));
-        let book = self.authorized("/device/book", Method::GET, None, now)?;
+        let peers = Self::parse_peers(&peers, code)?;
+        let book = self.device_api("/device/book", Method::GET, None, now)?;
         let mut contacts: Vec<Contact> =
             serde_json::from_value(book.get("devices").cloned().ok_or(Failure::Protocol)?)
                 .map_err(|_| Failure::Protocol)?;
@@ -183,7 +232,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
                     body,
                 );
                 if matches!(result, Err(Failure::Unauthorized)) {
-                    self.state.custom = None;
+                    self.drop_custom();
                     return Err(Failure::Custom);
                 }
                 result
@@ -197,10 +246,10 @@ impl<A: Transport, V: Store> Worker<A, V> {
         code: &str,
         now: u64,
     ) -> Result<Option<RemoteSecret>, Failure> {
-        if !valid_code9(code) || self.state.scope(OFFICIAL_SERVER, now).as_ref() != Some(scope) {
+        if !valid_code9(code) || self.state.scope(self.selected, now).as_ref() != Some(scope) {
             return Err(Failure::Invalid);
         }
-        let data = match self.authorized(
+        let data = match self.device_api(
             "/device/peers/access",
             Method::POST,
             Some(json!({"code":code})),
@@ -311,7 +360,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 );
             }
             Job::Contact { scope, code, save } => {
-                if self.state.scope(OFFICIAL_SERVER, now).as_ref() != Some(&scope)
+                if self.state.scope(self.selected, now).as_ref() != Some(&scope)
                     || !valid_code9(&code)
                 {
                     return Err(Failure::Invalid);
@@ -327,13 +376,13 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 } else {
                     (Method::DELETE, None)
                 };
-                self.authorized(&format!("/device/book/{code}"), method, body, now)?;
+                self.device_api(&format!("/device/book/{code}"), method, body, now)?;
             }
         }
         self.poll_directory(now)
     }
     pub(super) fn poll_directory(&mut self, now: u64) -> Result<(), Failure> {
-        if self.state.ready(now) {
+        if self.state.scope(self.selected, now).is_some() {
             if let Some(code) = self.code.clone() {
                 let name = crate::local::device_name();
                 self.directory(&name, &code, now)?;

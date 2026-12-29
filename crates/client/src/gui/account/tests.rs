@@ -165,20 +165,23 @@ fn tickets_are_bound_to_their_servers_and_cloud_credentials_never_reach_custom(
     if let Target::Device { account, .. } = &mut custom {
         *account = "manual".into();
     }
-    let original = custom.clone();
+
     let mut a = worker([
         Ok(tokens(1)),
         Ok(me()),
         Ok(json!({"token":format!("s1.{}","f".repeat(64)),"expires_in":86400})),
     ]);
     assert!(!a.state.attach(&mut official, 1000));
-    assert!(a.state.attach(&mut custom, 1000));
+    assert!(!a.state.attach(&mut custom, 1000));
     a.store.0 = Some("old".into());
     assert!(a.restore(1000).is_ok());
     assert!(a.state.attach(&mut official, 1000));
-    assert!(a.state.attach(&mut custom, 1000));
+    assert!(!a.state.attach(&mut custom, 1000));
     assert!(matches!(&official, Target::Device{account,..} if *account==ticket()));
-    assert_eq!(custom, original);
+    a.api.replies.insert(0, Ok(json!({})));
+    assert!(a.apply(Command::SelectServer(server), 1000).is_ok());
+    assert!(a.store.0.is_none() && a.state.profile.is_none());
+    assert!(a.apply(Command::Sms("13900001122".into()), 1000).is_err());
     assert!(a
         .apply(
             Command::Custom {
@@ -190,12 +193,11 @@ fn tickets_are_bound_to_their_servers_and_cloud_credentials_never_reach_custom(
             1000
         )
         .is_ok());
-    assert_eq!(a.api.calls[2].0, "https://console.test/api/login");
-    assert!(a.api.calls[2].1.is_none());
+    assert_eq!(a.api.calls[3].0, "https://console.test/api/login");
+    assert!(a.api.calls[3].1.is_none());
     assert!(a.state.attach(&mut custom, 1001));
     assert!(matches!(custom, Target::Device{account,..} if account.starts_with("s1.")));
-    assert!(a.state.attach(&mut official, 1001));
-    assert!(matches!(&official, Target::Device{account,..} if *account==ticket()));
+    assert!(!a.state.attach(&mut official, 1001));
     assert!(!a.state.attach(&mut official, 1601));
     Ok(())
 }
@@ -285,6 +287,7 @@ fn self_hosted_password_uses_only_custom_origin_and_token() -> Result<(), Failur
         Ok(json!({"token":token,"expires_in":86400})),
         Err(Failure::Missing),
     ]);
+    a.apply(Command::SelectServer(server), 100)?;
     a.apply(
         Command::Custom {
             server,
@@ -302,9 +305,17 @@ fn self_hosted_password_uses_only_custom_origin_and_token() -> Result<(), Failur
     );
     assert_eq!(a.api.calls[1].1.as_deref(), Some(token.as_str()));
     assert!(a.state.scope(OFFICIAL_SERVER, 104).is_none());
+    let original = a.state.book_key(server, 104).ok_or(Failure::Protocol)?;
+    let custom = a.state.custom.as_mut().ok_or(Failure::Protocol)?;
+    custom.id += 1;
+    assert_eq!(a.state.book_key(server, 104), Some(original.clone()));
+    a.state.custom.as_mut().ok_or(Failure::Protocol)?.user = "another".into();
+    assert_ne!(a.state.book_key(server, 104), Some(original));
     a.apply(Command::ClearCustom, 105)?;
+    assert!(a.state.book_key(server, 105).is_none());
     assert!(a.read_password(&scope, "123456789", 106).is_err());
-    assert_eq!(a.api.calls.len(), 2);
+    assert_eq!(a.api.calls.len(), 3);
+    assert!(a.api.calls[2].0.ends_with("/api/logout"));
     Ok(())
 }
 
@@ -454,7 +465,7 @@ fn official_ticket_travels_only_with_the_expected_signal_pin() -> Result<(), Fai
         .target(&ZH, Ok(custom))
         .map_err(|_| Failure::Protocol)?;
     let copy = local.clone();
-    assert!(a.state.attach(&mut local, 1001));
+    assert!(!a.state.attach(&mut local, 1001));
     assert_eq!(copy, local);
     Ok(())
 }
@@ -710,5 +721,62 @@ fn same_account_uses_a_short_lived_pin_bound_ticket_and_never_the_vault() -> Res
         .all(|(path, _, _)| !path.contains("passwords")));
     assert_eq!(a.api.calls[4].0, format!("{API}/device/peers/access"));
     assert_eq!(a.api.calls[4].2, Some(json!({"code":"123456789"})));
+    Ok(())
+}
+
+#[test]
+fn custom_poll_is_read_only_and_signout_removes_both_lists() -> Result<(), Failure> {
+    let server = Server {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+        pin: None,
+    };
+    let token = format!("s1.{}", "a".repeat(64));
+    let mut a = worker([
+        Ok(json!({"token":token,"expires_in":86400})),
+        Ok(json!({"devices":[]})),
+        Ok(json!({"devices":[{"name":"office","code":"123456789","favorite":true}]})),
+        Ok(
+            json!({"devices":[{"name":"desk","code":"123456789","platform":"macOS","last_seen":102}]}),
+        ),
+        Err(Failure::Offline),
+        Ok(json!({"ok":true})),
+    ]);
+    a.selected = server;
+    a.store.0 = Some("old".into());
+    a.restore(100)?;
+    assert!(a.api.calls.is_empty() && a.store.0.is_none());
+    a.apply(
+        Command::Custom {
+            server,
+            url: "https://local.example".into(),
+            user: "office".into(),
+            password: "test".into(),
+        },
+        100,
+    )?;
+    a.code = Some(String::new());
+    a.poll_directory(100)?;
+    assert_eq!(cloud::PEER_INTERVAL, Duration::from_secs(2));
+    assert!(a.poll_peers(102)?);
+    assert_eq!(
+        a.api.methods,
+        [Method::POST, Method::PUT, Method::GET, Method::GET]
+    );
+    assert!(a.poll_peers(104).is_err());
+    assert_eq!(a.state.directory.contacts.len(), 1);
+    assert_eq!(a.state.directory.peers.len(), 1);
+    a.apply(Command::ClearCustom, 105)?;
+    assert!(a.state.directory.contacts.is_empty() && a.state.directory.peers.is_empty());
+    assert!(a
+        .api
+        .calls
+        .iter()
+        .all(|v| v.0.starts_with("https://local.example/api/")));
+    assert!(a
+        .api
+        .calls
+        .iter()
+        .skip(1)
+        .all(|v| v.1.as_deref() == Some(&token)));
     Ok(())
 }

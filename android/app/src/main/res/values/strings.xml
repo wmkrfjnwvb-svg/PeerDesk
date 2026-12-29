@@ -59,7 +59,7 @@
 
     <!-- 连接页：服务器默认官方的，自己的服务器收在“高级”里；失败提示的按钮和详情 -->
     <string name="connect_server">Server address</string>
-    <string name="connect_server_note">Enter a custom server address or leave blank to use the PeerDesk server.</string>
+    <string name="connect_server_note">Switching servers signs you out on this device.</string>
     <string name="connect_server_official">PeerDesk server</string>
     <string name="connect_server_custom">Custom server · %1$s</string>
     <string name="action_retry">Try again</string>

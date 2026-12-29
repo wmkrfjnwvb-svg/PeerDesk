@@ -70,8 +70,9 @@ struct CloudPassword: Decodable {
 }
 
 struct SelfHosted {
-    private let server, token: String
-    private let expires: TimeInterval
+    let server: String
+    private let token: String
+    let expires: TimeInterval
     let origin: URL?
 
     static func validToken(_ value: String) -> Bool {
@@ -106,7 +107,7 @@ struct SelfHosted {
 }
 
 struct AccountPeers: Decodable {
-    struct Peer: Decodable {
+    struct Peer: Decodable, Equatable {
         let name, platform, code: String
         let last_seen: Int64
     }
@@ -249,6 +250,14 @@ enum AccountAPI {
             body: ["username": username, "password": password])
         guard (1...86400).contains(reply.expires_in) else { throw AccountError.invalid }
         return try SelfHosted(server: server, token: reply.token, expires: Date().timeIntervalSince1970 + Double(reply.expires_in), origin: SelfHosted.endpoint(address))
+    }
+
+    static func customDevice<T: Decodable>(_ login: SelfHosted, _ path: String, _ method: String, body: [String: Any]?) async throws -> T {
+        let bearer = login.credential(for: login.server)
+        guard !bearer.isEmpty, let origin = login.origin else { throw AccountError.unauthorized }
+        let route = path == "auth/device/logout" ? "logout" : path
+        guard let url = URL(string: "/api/" + route, relativeTo: origin)?.absoluteURL else { throw AccountError.invalid }
+        return try await AccountTransport.native.sendCustom(url, method, bearer: bearer, body: body)
     }
 
     static func customPassword<T: Decodable>(session: SelfHosted, server: String, code: String,

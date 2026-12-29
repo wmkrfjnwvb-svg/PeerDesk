@@ -7,6 +7,21 @@ use std::{io::Write, net::TcpListener, thread};
 #[test]
 fn custom_sessions_cannot_cross_origins_or_use_plaintext() {
     let token = format!("s1.{}", "7".repeat(64));
+    for (method, path) in [
+        ("GET", "device/peers"),
+        ("PUT", "device/peers"),
+        ("POST", "device/peers/access"),
+        ("POST", "logout"),
+        ("GET", "device/book"),
+        ("PUT", "device/book/123456789"),
+        ("DELETE", "device/book/123456789"),
+    ] {
+        let endpoint = format!("https://office.test/api/{path}");
+        assert!(custom(method, &endpoint, Some(&token)).is_some());
+        assert!(custom(method, &endpoint, Some("r1.official")).is_none());
+        assert!(custom(method, &endpoint, None).is_none());
+    }
+    assert!(custom("POST", "https://office.test/api/users", Some(&token)).is_none());
     let vault = "https://office.test:8443/api/passwords/012345678";
     assert!(custom("POST", "https://office.test/api/login", None).is_some());
     for method in ["GET", "PUT", "DELETE"] {

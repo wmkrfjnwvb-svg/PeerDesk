@@ -189,13 +189,14 @@ struct ConnectScreen: View {
 
     private func recent(_ page: DevicePageLayout) -> some View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let devices = session.history.devices.filter { device in
+        let history = session.history.devices.filter { $0.server == session.form.endpoint }
+        let devices = history.filter { device in
             (platform.isEmpty || device.os == platform) &&
                 (query.isEmpty || device.name.localizedCaseInsensitiveContains(query) ||
                  device.code.contains(query.filter { !$0.isWhitespace }) ||
                  device.server.localizedCaseInsensitiveContains(query))
         }
-        let platforms = Set(session.history.devices.map(\.os).filter { !$0.isEmpty }).sorted()
+        let platforms = Set(history.map(\.os).filter { !$0.isEmpty }).sorted()
         return VStack(alignment: .leading, spacing: 0) {
             let heading = (page.inlineFilters || (page.columnWidth >= 340 && typeSize <= .large)) ? AnyLayout(HStackLayout(spacing: 8))
                                              : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
@@ -207,7 +208,7 @@ struct ConnectScreen: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if !session.history.devices.isEmpty {
+                if !history.isEmpty {
                     recentSearch(platforms: platforms)
                         .frame(maxWidth: page.inlineFilters ? 290 : (page.columnWidth >= 340 && typeSize <= .large) ? 186 : .infinity)
                 }
@@ -216,9 +217,9 @@ struct ConnectScreen: View {
             .onChange(of: platforms) { _, current in
                 if !current.contains(platform) { platform = "" }
             }
-            if !session.history.devices.isEmpty { Divider() }
+            if !history.isEmpty { Divider() }
             if devices.isEmpty {
-                if session.history.devices.isEmpty {
+                if history.isEmpty {
                     VStack(spacing: 9) {
                         if heightClass != .compact && typeSize < .xxLarge { EmptyDevicesArtwork().padding(.bottom, 8) }
                         Text("No recent devices").font(.subheadline.weight(.semibold))
@@ -357,7 +358,7 @@ struct ConnectScreen: View {
                 if serverDraft != session.form.endpoint {
                     Button("Save") { session.saveServer(serverDraft); field = nil }
                         .frame(minHeight: 44)
-                        .disabled(!officialServer(serverDraft) && needsAccount(serverDraft, signedIn: false))
+                        .disabled(!officialServer(serverDraft) && invalidCustomAddress(serverDraft))
                 }
                 Text("Leave blank to use the PeerDesk server.").font(.footnote).foregroundStyle(Color.peerMuted)
             } label: {

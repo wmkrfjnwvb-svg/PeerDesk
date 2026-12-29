@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
+internal const val PEER_INTERVAL_MS = 2000L
 private const val TOKEN = "sealed-refresh"
 private const val LOCAL = "local-book"
 
@@ -37,30 +38,45 @@ internal object AccountService {
 internal class AccountModel(app: Application) : AndroidViewModel(app) {
     private val client = AccountService.get(app)
     private val prefs = app.getSharedPreferences("peerdesk-devices", Context.MODE_PRIVATE)
-    var local by mutableStateOf(runCatching {
-        readBook(JSONObject(prefs.getString(LOCAL, null) ?: """{"devices":[]}"""))
-    }.getOrDefault(emptyList()))
+    var local by mutableStateOf<List<BookDevice>>(emptyList())
         private set
-    var localLayout by mutableStateOf(readLayout(null).retain(local))
+    var localLayout by mutableStateOf(DeviceOrganization())
         private set
     var remoteLayout by mutableStateOf(DeviceOrganization())
         private set
 
-    private fun layoutKey(user: Profile?) = if (user == null) "layout.local" else "layout.account." + profileKey(user.id)
-    private fun readLayout(user: Profile?) = DeviceOrganization.decode(prefs.getString(layoutKey(user), null))
+    private fun localKey(user: Profile) = "$LOCAL." + profileKey(user.id)
+    private fun layoutKey(user: Profile, cloud: Boolean) =
+        (if (cloud) "layout.account." else "layout.local.") + profileKey(user.id)
+    private fun readLayout(user: Profile, cloud: Boolean = true) =
+        DeviceOrganization.decode(prefs.getString(layoutKey(user, cloud), null))
 
     fun organize(cloud: Boolean, layout: DeviceOrganization) {
-        val user = if (cloud) owner ?: return else null
+        val user = owner ?: return
         if (cloud) remoteLayout = layout else localLayout = layout
-        prefs.edit { putString(layoutKey(user), layout.encode()) }
+        prefs.edit { putString(layoutKey(user, cloud), layout.encode()) }
     }
 
     var peers by mutableStateOf<List<AccountPeer>>(emptyList())
         private set
     var remote by mutableStateOf<List<BookDevice>?>(null)
         private set
-    var owner by mutableStateOf<Profile?>(null)
-        private set
+    private var activeProfile by mutableStateOf<Profile?>(null)
+    var owner: Profile?
+        get() = activeProfile
+        private set(value) {
+            if (value?.session != activeProfile?.session) {
+                peers = emptyList()
+                remote = null
+                remoteLayout = DeviceOrganization()
+                local = value?.let { user ->
+                    val saved = prefs.getString(localKey(user), null) ?: return@let null
+                    runCatching { readBook(JSONObject(saved)) }.getOrNull()
+                }.orEmpty()
+                localLayout = value?.let { readLayout(it, false).retain(local) } ?: DeviceOrganization()
+            }
+            activeProfile = value
+        }
     var methods by mutableStateOf<Methods?>(null)
         private set
     var pending by mutableStateOf<Approval?>(null)
@@ -75,12 +91,53 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     var restoring by mutableStateOf(true)
         private set
 
+    private val settings = app.getSharedPreferences("peerdesk", Context.MODE_PRIVATE)
+    var server by mutableStateOf(settings.getString("configured-server", settings.getString("server", "")).orEmpty().trim())
+        private set
+
     init {
-        runRequest(R.string.account_expired) {
+        val current = client.currentProfile()
+        val saved = app.getSharedPreferences("peerdesk-account", Context.MODE_PRIVATE).contains(TOKEN)
+        if (current == null && !saved) {
+            restoring = false
+        } else if (current?.custom?.server == server && client.nextRefresh() > 0) {
+            owner = current
+            restoring = false
+        } else runRequest(R.string.account_expired) {
             try {
-                owner = withContext(Dispatchers.IO) { client.restore() }
+                owner = withContext(Dispatchers.IO) {
+                    val live = client.currentProfile()?.custom
+                    if (live?.server == server || (live == null && officialServer(server))) client.restore()
+                    else { client.deactivate(); null }
+                }
             } finally {
                 restoring = false
+            }
+        }
+    }
+
+    fun selectServer(address: String) {
+        val next = cleanServerInput(address).trim()
+        if (busy || server == next || (!officialServer(next) && invalidCustomAddress(next))) return
+        val old = owner
+        forgetSession()
+        methods = null
+        pending = null
+        sms = null
+        server = next
+        settings.edit { putString("configured-server", next) }
+        runRequest(R.string.account_logout_error) {
+            withContext(Dispatchers.IO) {
+                if (old != null) client.logout(old) else client.deactivate()
+            }
+        }
+    }
+
+    fun loginCustom(endpoint: String, address: String, username: String, password: String) {
+        if (server != endpoint || officialServer(server) || owner != null) return
+        runRequest(R.string.account_custom_failed) {
+            owner = withContext(Dispatchers.IO) {
+                client.loginCustom(endpoint, address, username, password)
             }
         }
     }
@@ -94,27 +151,29 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     // Lifecycle foreground checks share the same serialized operation as book edits.
-    suspend fun refreshWhileActive(official: Boolean, host: HostStatus) {
-        val sharing = official && ShareService.officialHost && host.phase == HostPhase.Waiting
+    suspend fun refreshWhileActive(endpoint: String, host: HostStatus) {
+        if (endpoint.trim() != server) return
+        val sharing = ShareService.hostServer == server && host.phase == HostPhase.Waiting
         val code = if (sharing) host.code else ""
         if (!sharing) ShareService.lease(host, null)
         var updateAt = 0L
+        var peersAt = 0L
         while (currentCoroutineContext().isActive) {
             val current = owner ?: return
             if (busy) {
                 delay(1000)
                 continue
             }
-            val report = official && SystemClock.elapsedRealtime() >= updateAt
-            val wait = if (official) minOf(client.nextRefresh(), updateAt - SystemClock.elapsedRealtime())
-                else client.nextRefresh()
+            val now = SystemClock.elapsedRealtime()
+            val report = now >= updateAt
+            val wait = minOf(client.nextRefresh(), updateAt - now, peersAt - now)
             if (wait > 0) {
                 delay(wait)
                 continue
             }
             if (report) updateAt = SystemClock.elapsedRealtime() + 60000
             try {
-                withContext(Dispatchers.IO) { client.restore() }
+                if (report || client.nextRefresh() <= 0) withContext(Dispatchers.IO) { client.restore() }
                 if (report) {
                     var lease: PeerLease? = null
                     val others = withContext(Dispatchers.IO) {
@@ -129,6 +188,10 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
                         remote = devices
                         remoteLayout = readLayout(current).retain(devices)
                     }
+                } else if (now >= peersAt) {
+                    val others = withContext(Dispatchers.IO) { client.peers(current) }
+                    if (owner?.session != current.session) return
+                    peers = others
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -138,22 +201,22 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             } catch (_: Exception) {
                 // A missed presence update must not break a working connection.
             }
-            if (owner?.session == current.session && !busy) owner = client.currentProfile()
-            delay(1000)
+            if (owner?.session != current.session) return
+            if (!busy) owner = client.currentProfile()
+            peersAt = SystemClock.elapsedRealtime() + PEER_INTERVAL_MS
+            if (client.nextRefresh() == 0L) delay(1000)
         }
     }
 
     private fun forgetSession() {
+        if (owner != null && ShareService.status.value.phase != HostPhase.Idle) ShareService.end(getApplication())
         owner = null
-        remote = null
         ShareService.lease(ShareService.status.value, null)
-        peers = emptyList()
-        remoteLayout = DeviceOrganization()
         issue = R.string.account_expired
     }
 
     fun sendSms(request: SmsRequest) {
-        if (owner != null || methods?.sms != true || pending != null) return
+        if (!officialServer(server) || owner != null || methods?.sms != true || pending != null) return
         val current = sms
         if (current != null && request.phone != current.phone) return
         if (current is SmsChallenge && current.remaining(SystemClock.elapsedRealtime()) > 0) return
@@ -194,7 +257,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun discover() {
-        if (owner != null || pending != null || busy || sms != null) return
+        if (!officialServer(server) || owner != null || pending != null || busy || sms != null) return
         methods = null
         runRequest(R.string.account_unavailable) {
             methods = withContext(Dispatchers.IO) { client.methods() }
@@ -234,11 +297,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     fun logout() {
         val current = owner ?: return
         if (busy) return
-        owner = null
-        remote = null
-        ShareService.lease(ShareService.status.value, null)
-        peers = emptyList()
-        remoteLayout = DeviceOrganization()
+        forgetSession()
         runRequest(R.string.account_logout_error) {
             withContext(Dispatchers.IO) { client.logout(current) }
         }
@@ -263,10 +322,11 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun editLocal(device: BookDevice, delete: Boolean, newGroup: String? = null) {
+        val user = owner ?: return
         local = local.edited(device, delete)
         val layout = if (localLayout.group(newGroup) != null) localLayout.move(device.code, newGroup) else localLayout
         val updated = layout.retain(local)
         if (updated != localLayout) organize(false, updated)
-        prefs.edit { putString(LOCAL, writeBook(local).toString()) }
+        prefs.edit { putString(localKey(user), writeBook(local).toString()) }
     }
 }

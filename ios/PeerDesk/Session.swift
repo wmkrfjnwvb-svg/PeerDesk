@@ -60,15 +60,7 @@ final class Session: ObservableObject {
     private let passwords: any DevicePasswords
     private let defaults: UserDefaults
     weak var account: Account?
-    @Published var customLogin: SelfHosted? {
-        didSet {
-            guard idle, !officialServer(form.endpoint) else { return }
-            form.password = ""
-            endRequest()
-            pausedDraft = nil
-            restorePassword()
-        }
-    }
+    private var customLogin: SelfHosted? { account?.custom }
     private var authenticatedPin = ""
     private var cloud: CloudPassword?
     private var saving = false
@@ -83,6 +75,9 @@ final class Session: ObservableObject {
     }
     @Published var needsLogin = false
     private var owner: String?
+    private func scoped(_ name: String) -> String {
+        owner.map { name + "." + $0 } ?? name
+    }
     // An app switch can also be a trip to the website or the document picker.
     // Keep this draft in process memory only, and only for exactly the same target.
     private var pausedDraft: (target: PasswordTarget, text: String)?
@@ -123,9 +118,9 @@ final class Session: ObservableObject {
             ]
         }
         #endif
-        history = DeviceHistory(data: defaults.data(forKey: "recent"))
+        history = DeviceHistory(data: defaults.data(forKey: scoped("recent")))
         form.server = defaults.string(forKey: "server") ?? ""
-        form.code = defaults.string(forKey: "code") ?? ""
+        form.code = defaults.string(forKey: scoped("code")) ?? ""
         restorePassword()
     }
 
@@ -133,8 +128,11 @@ final class Session: ObservableObject {
         guard owner != value else { return }
         stop()
         clearTransfers()
-        customLogin = nil
         owner = value
+        history = value == nil ? DeviceHistory() : DeviceHistory(data: defaults.data(forKey: scoped("recent")))
+        form.code = value == nil ? "" : (defaults.string(forKey: scoped("code")) ?? "")
+        name = "PeerDesk"
+        notice = ""
         pausedDraft = nil
         form.password = ""
         action = .desktop
@@ -145,7 +143,7 @@ final class Session: ObservableObject {
         guard idle else { return }
         let previous = target
         if let server {
-            if form.endpoint != server.trimmingCharacters(in: .whitespacesAndNewlines) { customLogin = nil }
+            guard account?.profile == nil || form.endpoint == server.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             form.server = server
         }
         if let code { form.code = code }
@@ -160,7 +158,9 @@ final class Session: ObservableObject {
 
     func saveServer(_ server: String) {
         guard idle else { return }
-        edit(server: server.trimmingCharacters(in: .whitespacesAndNewlines))
+        let next = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard account?.selectServer(next) != false else { return }
+        edit(server: next)
         defaults.set(form.endpoint, forKey: "server")
     }
 
@@ -171,6 +171,7 @@ final class Session: ObservableObject {
 
     func choose(_ mode: DeviceAction, code: String, server: String? = nil) {
         guard idle else { return }
+        if let server, server != form.endpoint, account?.profile != nil { return }
         edit(code: code, server: server)
         action = mode
         if form.ready && !sameAccount(form.code) { start() }
@@ -202,7 +203,7 @@ final class Session: ObservableObject {
     }
 
     func sameAccount(_ code: String) -> Bool {
-        officialServer(form.endpoint) && code.count == 9 && account?.peers.contains(where: { $0.code == code }) == true
+        code.count == 9 && account?.peers.contains(where: { $0.code == code }) == true
     }
 
     private func connectPeer(code: String, action mode: DeviceAction) async throws {
@@ -335,11 +336,10 @@ final class Session: ObservableObject {
     func remove(_ device: RecentDevice) {
         guard idle else { return }
         history.remove(device)
-        defaults.set(history.data, forKey: "recent")
+        defaults.set(history.data, forKey: scoped("recent"))
         if form.code == device.code && form.endpoint == device.server { edit(code: "") }
-        if defaults.string(forKey: "code") == device.code && defaults.string(forKey: "server") == device.server {
-            defaults.removeObject(forKey: "code")
-            defaults.removeObject(forKey: "server")
+        if defaults.string(forKey: scoped("code")) == device.code && defaults.string(forKey: "server") == device.server {
+            defaults.removeObject(forKey: scoped("code"))
         }
     }
 
@@ -351,9 +351,9 @@ final class Session: ObservableObject {
         let target = RecentDevice(form: form, name: peer ?? old?.name, os: os ?? old?.os)
         name = target.name.isEmpty ? target.formattedCode : target.name
         history.record(target)
-        defaults.set(history.data, forKey: "recent")
+        defaults.set(history.data, forKey: scoped("recent"))
         defaults.set(target.server, forKey: "server")
-        defaults.set(target.code, forKey: "code")
+        defaults.set(target.code, forKey: scoped("code"))
     }
 
     func selectTool(_ next: DeviceAction) {
@@ -377,7 +377,7 @@ final class Session: ObservableObject {
     private func start(peer: PeerAccess?) {
         var connection = self.form
         if let peer {
-            guard peer.valid, officialServer(connection.endpoint) else { return }
+            guard peer.valid, account?.profile?.id == owner else { return }
             connection.password = peer.ticket
         }
         guard connection.ready, idle else { return }
@@ -418,7 +418,9 @@ final class Session: ObservableObject {
             }
             credential = verified
         } else {
-            credential = customLogin?.credential(for: form.endpoint) ?? ""
+            guard let token = customLogin?.credential(for: form.endpoint), !token.isEmpty,
+                  account?.profile?.id == owner else { needsLogin = true; return }
+            credential = token
         }
         let storage: URL
         do {

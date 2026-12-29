@@ -3,10 +3,6 @@ package ai.peerdesk.app
 import android.content.Intent
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
-import android.os.SystemClock
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import androidx.core.net.toUri
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
@@ -173,18 +169,17 @@ internal fun AccountPanel(
 }
 
 @Composable
-internal fun CustomSignIn(server: String, vm: PeerDeskViewModel) {
-    val scope = rememberCoroutineScope()
+internal fun CustomSignIn(server: String, model: AccountModel) {
     var address by remember(server) { mutableStateOf("") }
     var user by remember(server) { mutableStateOf("") }
     var password by remember(server) { mutableStateOf("") }
-    var error by remember(server) { mutableStateOf<Int?>(null) }
-    var busy by remember(server) { mutableStateOf(false) }
+    val error = model.issue
+    val busy = model.busy
     Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(stringResource(R.string.account_custom), style = MaterialTheme.typography.titleMedium)
-        if (!vm.customLogin?.credential(server, SystemClock.elapsedRealtime()).isNullOrEmpty()) {
-            Text(stringResource(R.string.account_custom_ok), color = MaterialTheme.colorScheme.primary)
-            PhoneButton({ vm.customAccount(server, null) }, tone = PhoneButtonTone.Outline) {
+        Text(stringResource(if (model.owner == null) R.string.account_custom else R.string.account_custom_ok), style = MaterialTheme.typography.titleMedium)
+        if (model.owner?.custom?.server == server) {
+            Text(model.owner?.name.orEmpty(), color = MaterialTheme.colorScheme.primary)
+            PhoneButton(model::logout, enabled = !busy, tone = PhoneButtonTone.Outline) {
                 Text(stringResource(R.string.account_logout))
             }
         } else {
@@ -204,26 +199,8 @@ internal fun CustomSignIn(server: String, vm: PeerDeskViewModel) {
             error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall) }
             PhoneButton({
-                error = null
-                busy = true
-                val secret = password
+                model.loginCustom(server, address, user, password)
                 password = ""
-                scope.launch {
-                    try {
-                        val account = withContext(Dispatchers.IO) {
-                            SelfHosted.login(server, address, user, secret, SystemClock.elapsedRealtime())
-                        }
-                        vm.customAccount(server, account)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (_: SecureConnectionFailed) {
-                        error = R.string.account_secure_failed
-                    } catch (_: Exception) {
-                        error = R.string.account_custom_failed
-                    } finally {
-                        busy = false
-                    }
-                }
             }, enabled = !busy && address.isNotBlank() && user.isNotBlank() && password.isNotEmpty()) {
                 Text(stringResource(R.string.account_login))
             }

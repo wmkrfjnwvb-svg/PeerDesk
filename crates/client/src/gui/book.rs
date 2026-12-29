@@ -242,18 +242,26 @@ pub struct Book {
 }
 
 impl Book {
-    /// 读取数据目录里的设备簿。没有时从老的最近连接列表导入（`now` 是当前的 Unix 秒）；
-    /// 读不了时从空的开始。看不懂的字段取默认值，指向不存在的分组的引用当作没有。
+    /// 未登录时不加载本机或其他账号的设备。
     #[must_use]
-    pub fn load(dir: &Path, now: u64) -> Self {
-        let path = dir.join(FILE);
-        let mut book = Self {
-            path,
+    pub fn empty() -> Self {
+        Self {
+            path: PathBuf::new(),
             devices: Vec::new(),
             groups: Vec::new(),
             removed: Vec::new(),
             unknown: Vec::new(),
             read_error: None,
+        }
+    }
+
+    /// 读取数据目录里的设备簿。没有时从老的最近连接列表导入（`now` 是当前的 Unix 秒）；
+    /// 读不了时从空的开始。看不懂的字段取默认值，指向不存在的分组的引用当作没有。
+    #[must_use]
+    pub fn load(dir: &Path, now: u64) -> Self {
+        let mut book = Self {
+            path: dir.join(FILE),
+            ..Self::empty()
         };
         match std::fs::read_to_string(&book.path) {
             Ok(text) => book.parse(&text),

@@ -33,12 +33,6 @@ struct SettingsScreen: View {
     @State private var saved = false
     @State private var update: UpdateCheck?
     @State private var checking = false
-    @State private var address = ""
-    @State private var username = ""
-    @State private var password = ""
-    @State private var signingIn = false
-    @State private var loginError: String?
-
     init(session: Session, network: Bool = false) {
         self.session = session
         _page = State(initialValue: network ? .network : .general)
@@ -262,7 +256,7 @@ struct SettingsScreen: View {
     }
 
     private var canSaveServer: Bool {
-        !customServer || !needsAccount(nextServer, signedIn: false)
+        !customServer || !invalidCustomAddress(nextServer)
     }
 
     private func saveServer() {
@@ -308,7 +302,7 @@ struct SettingsScreen: View {
             } else if nextServer != session.form.endpoint {
                 Text("Save to apply the new server.").font(.footnote).foregroundStyle(Color.peerMuted)
             }
-            Text("Account services always use api.peerdesk.cn.").font(.footnote).foregroundStyle(Color.peerMuted)
+            Text("Switching servers signs you out on this device.").font(.footnote).foregroundStyle(Color.peerMuted)
             let layout = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 14))
             layout {
@@ -317,47 +311,9 @@ struct SettingsScreen: View {
                 }
                 .buttonStyle(PeerActionStyle())
                 .accessibilityIdentifier("network.save")
-                .disabled(!canSaveServer)
+                .disabled(!canSaveServer || account.busy)
                 if customServer {
                     Button { customServer = false } label: { Text("Use default").frame(minHeight: 44) }
-                }
-            }
-            if customServer && session.form.endpoint == nextServer && !officialServer(nextServer) {
-                Divider()
-                Text("Server account (optional)").font(.headline)
-                if let login = session.customLogin, !login.credential(for: nextServer).isEmpty {
-                    Label("Signed in to this server", systemImage: "person.crop.circle.badge.checkmark")
-                    Button("Sign out on this device") { session.customLogin = nil }.frame(minHeight: 44)
-                } else {
-                    TextField("HTTPS console address", text: $address).keyboardType(.URL)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle(false)
-                    TextField("Username", text: $username).textInputAutocapitalization(.never)
-                        .autocorrectionDisabled().fieldStyle(false)
-                    SecureField("Password", text: $password).privacySensitive().fieldStyle(false)
-                    if let loginError {
-                        Text(loginError).font(.footnote).foregroundStyle(Color.peerWarning)
-                    }
-                    Button("Sign in") {
-                        let secret = password
-                        password = ""
-                        let server = nextServer
-                        loginError = nil
-                        signingIn = true
-                        Task {
-                            defer { signingIn = false }
-                            do {
-                                guard !AppRuntime.offline else { throw AccountError.invalid }
-                                let login = try await AccountAPI.loginCustom(server: server, address: address, username: username, password: secret)
-                                guard server == session.form.endpoint else { return }
-                                session.customLogin = login
-                            } catch AccountError.secureConnection {
-                                loginError = AccountError.secureConnectionMessage
-                            } catch {
-                                loginError = String(localized: "Check your details. Use the deployment key in the Server console to create an account first.")
-                            }
-                        }
-                    }.buttonStyle(PeerActionStyle())
-                        .disabled(signingIn || username.isEmpty || password.isEmpty || address.isEmpty)
                 }
             }
             if saved { Label("Saved", systemImage: "checkmark.circle.fill").font(.footnote).foregroundStyle(Color.peerSuccess) }

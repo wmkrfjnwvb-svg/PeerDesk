@@ -125,6 +125,17 @@ internal class AccountTransport(
     fun loginCustom(url: URL, username: String, password: String) =
         request(true, url, "POST", JSONObject().put("username", username).put("password", password), null)
 
+    fun customDevice(origin: URL, token: String, method: String, path: String, body: JSONObject?): JSONObject {
+        require(token.matches(Regex("s1[.][a-f0-9]{64}")))
+        val route = when {
+            path == "/auth/device/logout" -> "/api/logout"
+            path.startsWith("/device/passwords/") -> "/api" + path.removePrefix("/device")
+            path.startsWith("/device/book") || path.startsWith("/device/peers") -> "/api$path"
+            else -> throw Unauthorized()
+        }
+        return request(true, URL(origin, route), method, body, token)
+    }
+
     fun customVault(origin: URL, token: String) = PasswordVault { method, code, body ->
         require(token.matches(Regex("s1[.][a-f0-9]{64}")))
         request(true, URL(origin, "/api/passwords/$code"), method, body, token)
@@ -169,8 +180,7 @@ internal fun officialServer(server: String): Boolean {
         (host == "api.peerdesk.cn" && (port == null || port == 4433))
 }
 
-internal fun needsAccount(server: String, signedIn: Boolean): Boolean {
-    if (signedIn) return false
+internal fun invalidCustomAddress(server: String): Boolean {
     val raw = cleanServerInput(server).trim()
     if (officialServer(raw)) return true
     val bareV6 = raw.count { it == ':' } > 1 && !raw.startsWith('[')
@@ -182,13 +192,24 @@ internal fun needsAccount(server: String, signedIn: Boolean): Boolean {
 }
 
 // Kept only in memory and bound to the exact signal endpoint selected during login.
-internal class SelfHosted(private val server: String, private val token: String, private val expires: Long, private val origin: URL? = null) {
+internal class SelfHosted(val server: String, private val token: String, val expires: Long, private val origin: URL? = null, private val transport: AccountTransport = PeerDeskSite.transport) {
     init {
         require(!officialServer(server) && token.matches(Regex("s1[.][a-f0-9]{64}")))
     }
 
+    fun request(now: Long, method: String, path: String, body: JSONObject?): JSONObject {
+        if (now >= expires || origin == null) throw Unauthorized()
+        if (path == "/device/peers" && method == "PUT") body?.put("platform", "Android")
+        return transport.customDevice(origin, token, method, path, body)
+    }
+
+    fun profile(user: String): Profile {
+        val id = "local:" + listOf(server, origin.toString(), user).joinToString("\u0000")
+        return Profile(id, user, java.util.UUID.randomUUID().toString(), null, "", "", this)
+    }
+
     fun vault(server: String, now: Long): PasswordVault? = origin?.let {
-        credential(server, now).takeIf(String::isNotEmpty)?.let { token -> PeerDeskSite.transport.customVault(it, token) }
+        credential(server, now).takeIf(String::isNotEmpty)?.let { token -> transport.customVault(it, token) }
     }
 
     fun credential(endpoint: String, now: Long) = if (endpoint == server && now < expires) token else ""
@@ -204,18 +225,19 @@ internal class SelfHosted(private val server: String, private val token: String,
             return uri.resolve("/api/login").toURL()
         }
 
-        fun login(server: String, origin: String, username: String, password: String, now: Long): SelfHosted {
+        fun login(server: String, origin: String, username: String, password: String, now: Long,
+                  transport: AccountTransport = PeerDeskSite.transport): SelfHosted {
             require(!officialServer(server) && username.isNotBlank() && password.isNotEmpty())
-            val reply = PeerDeskSite.transport.loginCustom(endpoint(origin), username.trim(), password)
+            val reply = transport.loginCustom(endpoint(origin), username.trim(), password)
             val seconds = reply.get("expires_in") as Int
             require(seconds in 1..86400)
-            return SelfHosted(server, reply.get("token") as String, now + seconds * 1000L, endpoint(origin))
+            return SelfHosted(server, reply.get("token") as String, now + seconds * 1000L, endpoint(origin), transport)
         }
     }
 }
 
 internal val phonePattern = Regex("1[3-9][0-9]{9}")
-internal class AccountPeer(val name: String, val platform: String, val code: String, val lastSeen: Long)
+internal data class AccountPeer(val name: String, val platform: String, val code: String, val lastSeen: Long)
 internal class Membership(json: JSONObject) {
     val vip = json.get("vip") as Boolean
     val unlimited = json.get("unlimited") as Boolean
@@ -226,7 +248,7 @@ internal class Membership(json: JSONObject) {
 }
 internal class Profile(
     val id: String, val name: String, val session: String, val membership: Membership?,
-    val relayToken: String, private val signalPin: String,
+    val relayToken: String, private val signalPin: String, val custom: SelfHosted? = null,
 ) {
     fun signalCredential(): String {
         if (!signalPin.matches(Regex("[a-f0-9]{64}")) || signalPin.all { it == '0' }) return ""
@@ -239,13 +261,14 @@ internal class AccountClient(
     private val load: () -> String?,
     private val save: (String?) -> Unit,
     private val now: () -> Long,
+    private val customTransport: AccountTransport = PeerDeskSite.transport,
 ) {
     @Volatile private var profile: Profile? = null
     fun currentProfile() = profile
     fun relayToken() = profile?.relayToken.orEmpty()
     private var access = ""
     @Volatile private var until = 0L
-    fun nextRefresh() = (until - now() - 30000L).coerceAtLeast(0L)
+    fun nextRefresh() = (until - now() - if (profile?.custom == null) 30000L else 0L).coerceAtLeast(0L)
 
     fun methods() = Methods.parse(api.call("GET", "/auth/methods", null, null))
 
@@ -267,7 +290,21 @@ internal class AccountClient(
         return accept(api.call("POST", "/auth/device/exchange", approval.body(code), null), null)
     }
 
+    @Synchronized fun loginCustom(endpoint: String, address: String, user: String, password: String): Profile {
+        check(profile == null)
+        val login = SelfHosted.login(endpoint, address, user, password, now(), customTransport)
+        clear()
+        until = login.expires
+        return login.profile(user.trim()).also { profile = it }
+    }
+
+    @Synchronized fun deactivate() = clear()
+
     @Synchronized fun restore(): Profile? {
+        profile?.custom?.let {
+            if (now() >= it.expires) { clear(); throw Unauthorized() }
+            return profile
+        }
         if (profile != null) {
             authorize()
             return profile
@@ -312,11 +349,12 @@ internal class AccountClient(
 
     @Synchronized fun reloadProfile(owner: Profile) {
         if (profile?.session != owner.session || profile?.id != owner.id) throw Unauthorized()
-        profile = verifyProfile(authorized("GET", "/device/me"), owner.session)
+        if (owner.custom == null) profile = verifyProfile(authorized("GET", "/device/me"), owner.session)
     }
 
     private fun clear() {
         profile = null
+        until = 0L
         access = ""
         save(null)
     }
@@ -333,6 +371,10 @@ internal class AccountClient(
 
     // Retry only the rejected operation, never an already successful write.
     private fun authorized(method: String, path: String, body: JSONObject? = null): JSONObject {
+        profile?.custom?.let {
+            try { return it.request(now(), method, path, body) }
+            catch (e: Unauthorized) { clear(); throw e }
+        }
         authorize()
         return try {
             api.call(method, path, body, access)

@@ -2,14 +2,13 @@ import XCTest
 @testable import PeerDesk
 
 final class SignInFlowTests: XCTestCase {
-    func testStartupRequiresAccountUnlessUsingAValidSelfHostedServer() {
+    func testCustomAddressValidationDoesNotSelectAuthentication() {
         for endpoint in ["", "signal.peerdesk.cn", "SIGNAL.PEERDESK.CN:443", "api.peerdesk.cn:4433",
                          "signal。peerdesk.cn：４４３", "bad port", "https://example.com", "host:0", "host:65536"] {
-            XCTAssertTrue(needsAccount(endpoint, signedIn: false), endpoint)
-            XCTAssertFalse(needsAccount(endpoint, signedIn: true), endpoint)
+            XCTAssertTrue(invalidCustomAddress(endpoint), endpoint)
         }
         for endpoint in ["localhost", "node.example.org", "10.0.0.1:4433", "[::1]:4433"] {
-            XCTAssertFalse(needsAccount(endpoint, signedIn: false), endpoint)
+            XCTAssertFalse(invalidCustomAddress(endpoint), endpoint)
         }
     }
 

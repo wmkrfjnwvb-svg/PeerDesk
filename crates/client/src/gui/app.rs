@@ -246,6 +246,7 @@ struct App {
     editor: Editor,
     port: String,
     server: ServerSettings,
+    server_draft: ServerSettings,
     host_view_only: bool,
     confirm_view_only: bool,
     device_code: Option<u32>,
@@ -2156,7 +2157,11 @@ impl App {
         } else {
             peerdesk_platform::check_permissions()
         };
-        let book = Book::load(&data_dir, unix_now());
+        let book = if preview_mac || std::env::var_os(SELFTEST_ENV).is_some() {
+            Book::load(&data_dir, unix_now())
+        } else {
+            Book::empty()
+        };
         Self {
             s,
             book,
@@ -2179,6 +2184,7 @@ impl App {
             low_latency_test: false,
             focus_password: false,
             password_prompt: false,
+            server_draft: server.as_ref().cloned().unwrap_or_default(),
             server: server.unwrap_or_default(),
             host_view_only,
             confirm_view_only: false,
@@ -2222,6 +2228,7 @@ impl App {
                 super::account::Account::new(
                     Arc::new(move || ctx.request_repaint()),
                     std::env::var_os(SELFTEST_ENV).is_some(),
+                    destination.unwrap_or(peerdesk_net::rendezvous::OFFICIAL_SERVER),
                 )
             },
             signin: signin::Editor::default(),
@@ -2324,8 +2331,7 @@ impl App {
             Err(e) => (None, Some(e)),
         };
         self.device_code = None;
-        self.cloud.host_official =
-            server.is_some_and(|v| v.addr == peerdesk_net::rendezvous::OFFICIAL_SERVER.addr);
+        self.cloud.host_server = server;
         self.register_failed = false;
         let config = HostConfig {
             port,
@@ -3859,7 +3865,7 @@ impl App {
             // 自建服务器、指纹、会员令牌收在“高级”里；填了自己的服务器时默认展开
             let mut save = false;
             let mut official = false;
-            let mut changed = false;
+            let enabled = !self.account.snapshot().1;
             let jump = std::mem::take(&mut self.signin.jump_to_server);
             if jump {
                 ui.scroll_to_cursor(Some(Align::Min));
@@ -3867,7 +3873,7 @@ impl App {
             egui::CollapsingHeader::new(text(s.section_advanced, font::BODY, Weight::Semibold))
                 .id_salt("server-advanced")
                 .open(jump.then_some(true))
-                .default_open(self.server.is_custom())
+                .default_open(self.server_draft.is_custom())
                 .show(ui, |ui| {
                     ui.label(text(s.own_server, font::BODY, Weight::Semibold));
                     ui.add(
@@ -3877,42 +3883,52 @@ impl App {
                         .wrap(),
                     );
                     for (label, value, secret) in [
-                        (s.server_addr, &mut self.server.addr, false),
-                        (s.server_pin, &mut self.server.pin, false),
-                        (s.account_token, &mut self.server.account, true),
+                        (s.server_addr, &mut self.server_draft.addr, false),
+                        (s.server_pin, &mut self.server_draft.pin, false),
                     ] {
                         ui.add_space(space::S4);
                         let _ = muted(ui, p, label);
                         let r = big_input(ui, p, value, "", secret);
-                        changed |= !secret && r.changed();
+
                         save |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     }
                     ui.add_space(space::S8);
+                    let _ = muted(
+                        ui,
+                        p,
+                        if s.lang == Lang::Zh {
+                            "切换服务器会退出本机当前账号。"
+                        } else {
+                            "Switching servers signs you out on this device."
+                        },
+                    );
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::S10;
-                        save |= primary_button(ui, p, s.save, ControlSize::Medium, true).clicked();
-                        if self.server.is_custom() {
-                            official =
-                                secondary_button(ui, p, s.use_official, ControlSize::Medium, true)
-                                    .clicked();
+                        save |=
+                            primary_button(ui, p, s.save, ControlSize::Medium, enabled).clicked();
+                        if self.server_draft.is_custom() {
+                            official = secondary_button(
+                                ui,
+                                p,
+                                s.use_official,
+                                ControlSize::Medium,
+                                enabled,
+                            )
+                            .clicked();
                         }
                     });
                 });
-            if changed || official {
-                self.clear_custom_login();
-            }
-            self.custom_account_row(ui, p);
             if official {
-                self.server.use_official();
+                self.server_draft.use_official();
                 save = true;
             }
-            if save {
-                self.status = match self.server.server(s) {
+            if save && enabled {
+                self.status = match self.server_draft.server(s) {
                     Err(e) => Status::error(e),
-                    Ok(server) => match self.server.save(&self.data_dir) {
+                    Ok(server) => match self.server_draft.save(&self.data_dir) {
                         // 本机正在被控：下次开启时用新服务器登记。
                         Ok(()) => {
-                            self.entry.selected = Some(server);
+                            self.apply_server(self.server_draft.clone(), server);
                             self.toast = Some((s.saved.to_owned(), Instant::now()));
                             Status::info(s.saved)
                         }
@@ -4384,7 +4400,11 @@ impl eframe::App for App {
         }
         let p = Palette::of(ctx);
         let locked = !self.selftest && !self.preview_mac && self.show_entry(ctx, &p);
-        // 等待官方账号恢复或用户选定自建地址，再启动本机登记。
+        if locked && self.host.is_some() && self.phase != HostPhase::Stopping {
+            self.auto_host = true;
+            self.stop_hosting();
+        }
+        // 两种模式都要等当前账号通过验证后再登记。
         if !locked
             && self.auto_host
             && !self.preview_mac

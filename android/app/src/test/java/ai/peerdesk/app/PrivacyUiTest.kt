@@ -2,8 +2,6 @@ package ai.peerdesk.app
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import org.junit.Before
-import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,24 +13,23 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [34], qualifiers = "w375dp-h812dp-port-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PrivacyUiTest {
-    @get:Rule val app = createAndroidComposeRule<MainActivity>()
-    private val service = AccountService::class.java.getDeclaredField("instance").apply { isAccessible = true }
-
-    @Before fun useOfflineLogin() {
-        val api = AccountApi { _, path, _, _ ->
-            check(path == "/auth/methods")
-            org.json.JSONObject().put("sms", true).put("wechat", false)
-        }
-        service.set(null, AccountClient(api, { null }, {}, { 0L }))
-    }
-    @After fun clearLogin() { service.set(null, null) }
+    @get:Rule(order = 0) val accounts = LoginFixture(false)
+    @get:Rule(order = 1) val app = createAndroidComposeRule<MainActivity>()
 
     private fun openLocalWorkspace() {
         app.onNodeWithText("Agree and continue").performClick()
-        app.runOnIdle {
-            androidx.lifecycle.ViewModelProvider(app.activity)[PeerDeskViewModel::class.java].setServer("localhost")
-        }
-        app.onNodeWithTag("target-code").assertExists()
+        selectOwnServer()
+        signInLocally()
+    }
+
+    private fun signInLocally() {
+        app.waitUntil(10_000) { app.onAllNodesWithText("HTTPS account URL").fetchSemanticsNodes().isNotEmpty() }
+        app.onNodeWithTag("target-code").assertDoesNotExist()
+        app.onNodeWithText("HTTPS account URL").performTextInput("https://local.example")
+        app.onNodeWithText("Username").performTextInput("alex")
+        app.onNodeWithText("Password").performTextInput("fixture-only")
+        app.onNodeWithText(app.activity.getString(R.string.account_login)).performScrollTo().performClick()
+        app.waitUntil(10_000) { app.onAllNodesWithTag("target-code").fetchSemanticsNodes().isNotEmpty() }
     }
 
     private fun awaitAccount() {
@@ -72,9 +69,9 @@ class PrivacyUiTest {
         app.onNodeWithText("Save").assertIsNotEnabled()
         app.onNodeWithText("Cancel").performClick()
         selectOwnServer()
-        app.onNodeWithTag("target-code").assertExists()
+        app.onNodeWithTag("target-code").assertDoesNotExist()
         app.activityRule.scenario.recreate()
-        app.onNodeWithTag("target-code").assertExists()
+        signInLocally()
         app.onNodeWithContentDescription(app.activity.getString(R.string.tab_settings)).performClick()
         app.onNodeWithText(app.activity.getString(R.string.mobile_settings_network)).performClick()
         app.onNodeWithText(app.activity.getString(R.string.mobile_official_reset)).performScrollTo().performClick()
@@ -108,4 +105,48 @@ class PrivacyUiTest {
         app.onNodeWithText("Withdraw and exit").performClick()
         app.runOnIdle { check(!ctx.hasConsent) }
     }
+}
+
+class LoginFixture(private val signedIn: Boolean) : org.junit.rules.ExternalResource() {
+    private val service = AccountService::class.java.getDeclaredField("instance").apply { isAccessible = true }
+
+    class ApplicationProbe(app: android.app.Application) : androidx.lifecycle.AndroidViewModel(app)
+
+    override fun before() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        context.privacyChoices.edit().clear().commit()
+        // Robolectric may reuse AndroidX's process-wide factory across application sandboxes.
+        val modelContext = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(context)
+            .create(ApplicationProbe::class.java).getApplication<android.app.Application>()
+        for (app in setOf(context, modelContext)) {
+            check(app.getSharedPreferences("peerdesk", 0).edit().clear()
+                .putString("configured-server", if (signedIn) "localhost" else "").commit())
+            check(app.getSharedPreferences("peerdesk-devices", 0).edit().clear().commit())
+        }
+        val client = offlineAccountClient()
+        if (signedIn) client.loginCustom("localhost", "https://local.example", "alex", "fixture")
+        service.set(null, client)
+    }
+
+    override fun after() { service.set(null, null) }
+}
+
+private fun offlineAccountClient(): AccountClient {
+    val api = AccountApi { _, path, _, _ ->
+        check(path == "/auth/methods")
+        org.json.JSONObject().put("sms", true).put("wechat", false)
+    }
+    val transport = AccountTransport { custom, _, url, bearer, _ ->
+        check(custom && url.startsWith("https://local.example/api/"))
+        val response = when {
+            url.endsWith("/login") -> """{"token":"s1.${"a".repeat(64)}","expires_in":3600}"""
+            url.endsWith("/logout") -> """{"ok":true}"""
+            else -> {
+                check(bearer.startsWith("s1."))
+                """{"devices":[]}"""
+            }
+        }
+        byteArrayOf(0, 200.toByte()) + response.toByteArray()
+    }
+    return AccountClient(api, { null }, {}, android.os.SystemClock::elapsedRealtime, transport)
 }

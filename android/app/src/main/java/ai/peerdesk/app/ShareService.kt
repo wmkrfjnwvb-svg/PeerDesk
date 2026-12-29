@@ -48,14 +48,14 @@ class ShareService : Service() {
 
         internal fun lease(source: HostStatus, value: PeerLease?) {
             val service = active ?: return
-            if (!officialHost || state.value !== source || source.phase != HostPhase.Waiting) return
+            if (state.value !== source || source.phase != HostPhase.Waiting) return
             service.worker.post {
                 if (service.handle != 0L && state.value === source) {
                     HostNative.grant(service.handle, value?.current.orEmpty(), value?.next.orEmpty(), value?.remaining ?: 0)
                 }
             }
         }
-        internal var officialHost = false
+        internal var hostServer = ""
             private set
 
         internal fun notificationsVisible(context: Context): Boolean {
@@ -68,7 +68,7 @@ class ShareService : Service() {
             if (active != null || pending != null || !notificationsVisible(context) ||
                 (input && !ShareInput.available())
             ) return false
-            officialHost = officialServer(server)
+            hostServer = server.trim()
             pending = Approval(server, input, projection)
             state.value = HostStatus(HostPhase.Starting, controls = input)
             return try {

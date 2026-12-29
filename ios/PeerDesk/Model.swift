@@ -20,8 +20,7 @@ func officialServer(_ server: String) -> Bool {
         || (host == "api.peerdesk.cn" && (parts.count == 1 || port == 4433))
 }
 
-func needsAccount(_ server: String, signedIn: Bool) -> Bool {
-    if signedIn { return false }
+func invalidCustomAddress(_ server: String) -> Bool {
     let raw = normalizedServer(server)
     guard !officialServer(raw), !raw.contains(where: { $0.isWhitespace }),
           !raw.contains(where: { "/@?#%\\".contains($0) }) else { return true }

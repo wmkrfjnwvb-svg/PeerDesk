@@ -43,6 +43,7 @@ use peerdesk_net::rendezvous::{
 use peerdesk_net::{Identity, Node};
 use peerdesk_server::node::Node as ServerNode;
 
+mod common;
 const SECRET: &str = "load-cluster-secret-0123456789abcdef";
 
 fn env_num(name: &str, default: u64) -> u64 {
@@ -79,6 +80,7 @@ cluster_listen = "127.0.0.1:{cluster}"
 advertise = "127.0.0.1:{cluster}"
 peers = [{peers}]
 cluster_secret = "{SECRET}"
+admin_token = "{SECRET}"
 signal_listen = "127.0.0.1:{signal}"
 relay_listen = "127.0.0.1:{relay}"
 data_dir = '{dir}'
@@ -209,6 +211,20 @@ async fn run(devices: usize, sessions: usize, seconds: u64) -> Summary {
             ))
         })
         .collect();
+    let logins: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let port = node.http_addr().port();
+            let free = common::login(port, SECRET, "");
+            let paid = common::login(
+                port,
+                SECRET,
+                &issue(SECRET.as_bytes(), (index as u64 + 1).to_be_bytes(), 0),
+            );
+            (free, paid)
+        })
+        .collect();
     let servers: Vec<Server> = nodes
         .iter()
         .map(|n| {
@@ -316,13 +332,13 @@ async fn run(devices: usize, sessions: usize, seconds: u64) -> Summary {
         let mut order = servers.clone();
         order.rotate_left(session % servers.len());
         let relay_only = session % 2 == 0;
+        let (free, paid) = &logins[session % servers.len()];
         let token = if relay_only && session % 4 == 0 {
-            let mut id = [0u8; 8];
-            id[..8].copy_from_slice(&(session as u64 + 1).to_be_bytes());
-            issue(SECRET.as_bytes(), id, 50)
+            paid
         } else {
-            String::new()
-        };
+            free
+        }
+        .clone();
         let received = Arc::clone(&received);
         tasks.push(tokio::spawn(async move {
             let path_policy = if relay_only {

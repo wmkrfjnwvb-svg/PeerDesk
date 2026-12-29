@@ -11,11 +11,9 @@
 "Mobile number (+86)" = "Mobile number (+86)";
 "Send code" = "Send code";
 "Check the number or try again in a minute." = "Check the number or try again in a minute.";
-"Server account (optional)" = "Server account (optional)";
 "Signed in to this server" = "Signed in to this server";
-"HTTPS console address" = "HTTPS console address";
+"HTTPS account URL" = "HTTPS account URL";
 "Username" = "Username";
-"Check your details. Use the deployment key in the Server console to create an account first." = "Check your details. Use the deployment key in the Server console to create an account first.";
 "Other signed-in devices" = "Other signed-in devices";
 "Remember in cloud" = "Remember in cloud";
 "Clear legacy passwords on this device" = "Clear legacy passwords on this device";
@@ -76,7 +74,6 @@
 "11-digit mobile number" = "11-digit mobile number";
 "Case insensitive. Verify to send the SMS." = "Case insensitive. Verify to send the SMS.";
 "The 6-digit code is valid for 5 minutes." = "The 6-digit code is valid for 5 minutes.";
-"No PeerDesk account required. You can sign in to your server under Settings → Network." = "No PeerDesk account required. You can sign in to your server under Settings → Network.";
 "Enter the hostname or IP address of your own server." = "Enter the hostname or IP address of your own server.";
 
 "Could not read the saved password. Enter the remote password to continue." = "Could not read the saved password. Enter the remote password to continue.";
@@ -86,3 +83,15 @@
 "Check that the other device is signed in and sharing its screen." = "Check that the other device is signed in and sharing its screen.";
 "Verifying your device…" = "Verifying your device…";
 "Enter password" = "Enter password";
+
+"Sign in to your server" = "Sign in to your server";
+
+"Check the server URL and the credentials set during installation." = "Check the server URL and the credentials set during installation.";
+
+"Next, enter the HTTPS account URL and sign in with the account created during installation." = "Next, enter the HTTPS account URL and sign in with the account created during installation.";
+
+"Switching servers signs you out on this device." = "Switching servers signs you out on this device.";
+
+"Sign in with the same account to see your devices." = "Sign in with the same account to see your devices.";
+
+"Signed out locally. The server could not be reached." = "Signed out locally. The server could not be reached.";

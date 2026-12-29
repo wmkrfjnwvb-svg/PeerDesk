@@ -104,7 +104,7 @@ data class UiState(
     val containerH: Float = 0f,
     val view: ViewState = ViewState(),
 ) {
-    private val grant get() = peerAccess?.takeIf { officialServer(server) && code == it.code }
+    private val grant get() = peerAccess?.takeIf { code == it.code }
     internal val connectionSecret get() = grant?.ticket ?: password
     internal val connectionPin get() = grant?.fingerprint ?: passwordPin
 
@@ -167,28 +167,21 @@ data class UiState(
 class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("peerdesk", Context.MODE_PRIVATE)
     private var credentials = DeviceCredentials(prefs, profileKey(null))
-    internal var customLogin by mutableStateOf<SelfHosted?>(null)
-        private set
-
-    internal fun customAccount(server: String, user: SelfHosted?) {
-        if (server != _ui.value.server.trim()) return
-        customLogin = user
-        _ui.update { it.copy(password = "", passwordPin = "", rememberPassword = false, saveToCloud = false) }
-    }
-
     internal fun credential(server: String): String {
         val endpoint = server.trim()
-        if (!officialServer(endpoint)) return customLogin?.credential(endpoint, SystemClock.elapsedRealtime()).orEmpty()
         val owner = AccountService.get(getApplication()).currentProfile() ?: return ""
-        return if (profileKey(owner.id) == _ui.value.profile) owner.signalCredential() else ""
+        if (profileKey(owner.id) != _ui.value.profile) return ""
+        if (!officialServer(endpoint)) return owner.custom?.credential(endpoint, SystemClock.elapsedRealtime()).orEmpty()
+        return owner.signalCredential()
     }
 
     private var verifiedFingerprint = ""
     private fun vault(state: UiState): PasswordVault? {
-        if (!officialServer(state.server)) return customLogin?.vault(state.server.trim(), SystemClock.elapsedRealtime())
         val account = AccountService.get(getApplication())
         val owner = account.currentProfile() ?: return null
-        return if (profileKey(owner.id) == state.profile) account.vault(owner) else null
+        if (profileKey(owner.id) != state.profile) return null
+        if (!officialServer(state.server)) return owner.custom?.vault(state.server.trim(), SystemClock.elapsedRealtime())
+        return if (owner.custom == null) account.vault(owner) else null
     }
 
     private fun UiState.sameTarget(other: UiState) =
@@ -262,24 +255,24 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // —— 连接页 ——
 
-    internal fun bindProfile(profile: String) {
+    internal fun bindProfile(profile: String, endpoint: String? = null) {
         val current = _ui.value
-        if (current.phase != Phase.Connect || current.tool != null || current.profile == profile) return
+        if (current.phase != Phase.Connect || current.tool != null || (current.profile == profile && (endpoint == null || current.server == endpoint))) return
         browserReturn = null
-        customLogin = null
         val store = if (profile == profileKey(null)) prefs else getApplication<Application>()
             .getSharedPreferences("peerdesk-profile-$profile", Context.MODE_PRIVATE)
         credentials = DeviceCredentials(store, profile)
         // 兼容旧版的已验证目标。手填服务器可能尚未连通过，不能给它配上旧设备码和凭据。
+        val signedOut = endpoint != null && profile == profileKey(null)
         val verifiedServer = store.getString(KEY_SERVER, "").orEmpty()
-        val configured = store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
+        val configured = endpoint ?: store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
         _ui.value = credentials.restore(current.copy(
             profile = profile, transfers = emptyList(), peerAccess = null, readFailed = false, password = "", rememberPassword = false,
             passwordPin = "", saveToCloud = false,
             saveFailed = false, notice = null, advancedOpen = false,
             server = configured,
-            code = if (configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
-            recent = RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
+            code = if (!signedOut && configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
+            recent = if (signedOut) emptyList() else RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
         ))
     }
 
@@ -296,7 +289,6 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun setServer(v: String) {
         // 两个输入框和“恢复官方”都在这里保存。显式保存空串，避免重启后回到旧的自建服务器。
         val server = cleanServerInput(v)
-        if (_ui.value.server.trim() != server.trim()) customLogin = null
         credentials.prefs.edit().putString(KEY_CONFIGURED_SERVER, server.trim()).apply()
         _ui.update { it.selectTarget(server = server, load = credentials::read).copy(saveFailed = false) }
     }
@@ -325,7 +317,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseRecent(device: RecentDevice) {
-        if (_ui.value.server.trim() != device.server.trim()) customLogin = null
+        if (_ui.value.server.trim() != device.server.trim() && AccountService.get(getApplication()).currentProfile() != null) return
         _ui.update { it.selectTarget(device.code, device.server, credentials::read)
             .copy(notice = null, advancedOpen = false, saveFailed = false) }
     }
@@ -342,7 +334,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val s = _ui.value
         val profile = AccountService.get(getApplication()).currentProfile() ?: return
         if (profile.session != grant.session || profileKey(profile.id) != s.profile || grant.code != s.code ||
-            !officialServer(s.server) || s.phase != Phase.Connect || s.tool != null || credential(s.server).isEmpty()) return
+            s.phase != Phase.Connect || s.tool != null || credential(s.server).isEmpty()) return
         _ui.value = s.copy(peerAccess = grant, password = "", passwordPin = "", saveToCloud = false,
             rememberPassword = false, saveFailed = false, readFailed = false)
         launchAction(action)
