@@ -78,7 +78,7 @@ fn official(method: &str, url: &str) -> Option<(Method, Url)> {
     let allowed = match (method, path) {
         ("GET", "auth/methods" | "device/me" | "device/book" | "device/peers")
         | ("PUT", "device/peers")
-        | ("POST", "device/peers/access")
+        | ("POST", "device/peers/access" | "device/host-access")
         | (
             "POST",
             "auth/sms/send"
@@ -144,7 +144,10 @@ fn custom(method: &str, url: &str, bearer: Option<&str>) -> Option<(Method, Url)
                 (method, path),
                 ("GET" | "PUT", "/api/device/peers")
                     | ("GET", "/api/device/book")
-                    | ("POST", "/api/device/peers/access" | "/api/logout")
+                    | (
+                        "POST",
+                        "/api/device/peers/access" | "/api/device/host-access" | "/api/logout"
+                    )
             ) || (matches!(method, "GET" | "PUT" | "DELETE")
                 && path.strip_prefix("/api/passwords/").is_some_and(valid_code))
                 || (matches!(method, "PUT" | "DELETE")
@@ -213,6 +216,28 @@ mod tests {
     }
 
     #[test]
+    fn host_access_uses_only_post_and_the_right_account_service() {
+        let local = "https://self.example/api/device/host-access";
+        let hosted = "https://api.peerdesk.cn/api/v1/device/host-access";
+        let session = format!("s1.{}", "a".repeat(64));
+        for method in ["GET", "PUT", "POST", "DELETE"] {
+            assert_eq!(official(method, hosted).is_some(), method == "POST");
+            assert_eq!(
+                custom(method, local, Some(&session)).is_some(),
+                method == "POST"
+            );
+        }
+        for suffix in ["?host=secret", "#fragment", "/extra", "/"] {
+            assert!(official("POST", &format!("{hosted}{suffix}")).is_none());
+            assert!(custom("POST", &format!("{local}{suffix}"), Some(&session)).is_none());
+        }
+        assert!(custom("POST", local, None).is_none());
+        assert!(custom("POST", local, Some("official-token")).is_none());
+        assert!(custom("POST", hosted, Some(&session)).is_none());
+        assert!(official("POST", local).is_none());
+    }
+
+    #[test]
     fn native_credentials_never_leave_the_account_origin() {
         let base = "https://api.peerdesk.cn/api/v1/";
         for (method, path) in [
@@ -221,6 +246,7 @@ mod tests {
             ("POST", "auth/device/refresh"),
             ("PUT", "device/peers"),
             ("POST", "device/peers/access"),
+            ("POST", "device/host-access"),
             ("GET", "device/passwords/012345678"),
             ("DELETE", "device/book/012345678"),
         ] {

@@ -206,6 +206,17 @@ fn password_hash(password: &str, salt: &[u8]) -> Option<[u8; 32]> {
     );
     Some(hash)
 }
+fn valid_host_record(record: &str) -> bool {
+    if record == "temporary" {
+        return true;
+    }
+    let Some((mode, password)) = record.split_once('\n') else {
+        return false;
+    };
+    matches!(mode, "security" | "both")
+        && (10..=128).contains(&password.chars().count())
+        && peerdesk_core::auth::persistent_password(password)
+}
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str, (u16, String)> {
     v.get(k).and_then(Value::as_str).ok_or_else(invalid)
 }
@@ -389,6 +400,53 @@ impl Local {
             .try_into()
             .map_err(|_| unavailable())
     }
+    // 独立于“记住对端密码”的 9 位设备码。请求中的设备标识不写入路径或数据文件。
+    fn host_access(&self, state: &mut State, user: &str, body: &Value) -> Reply {
+        let host = field(body, "host")?;
+        if host.len() != 64
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || host.bytes().all(|b| b == b'0')
+            || body
+                .as_object()
+                .is_none_or(|o| o.keys().any(|k| k != "host" && k != "record"))
+        {
+            return Err(invalid());
+        }
+        let slot = format!(
+            "host:{}",
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, host.as_bytes()))
+        );
+        let aad = json!(["self-hosted/host-access/v1", user, slot]).to_string();
+        let mut next = state.users.clone();
+        let vault = next
+            .get_mut(user)
+            .and_then(|u| u.get_mut("vault"))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(unavailable)?;
+        if body.get("record").is_some() {
+            let record = field(body, "record")?;
+            if !valid_host_record(record) {
+                return Err(invalid());
+            }
+            let sealed = vault::seal(&self.seed(state)?, aad.as_bytes(), record.as_bytes())
+                .ok_or_else(unavailable)?;
+            vault.insert(slot, json!(hex::encode(sealed)));
+            self.save(&next)?;
+            state.users = next;
+            return Ok(json!({"ok":true}).to_string());
+        }
+        let Some(saved) = vault.get(&slot) else {
+            return Ok(json!({"record":null}).to_string());
+        };
+        let sealed =
+            hex::decode(saved.as_str().ok_or_else(unavailable)?).map_err(|_| unavailable())?;
+        let record = vault::open(&self.seed(state)?, aad.as_bytes(), &sealed)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(unavailable)?;
+        Ok(json!({"record":record}).to_string())
+    }
     pub(crate) fn password(&self, req: &Request, code: &str) -> Reply {
         if code.len() != 9 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Err(invalid());
@@ -413,7 +471,7 @@ impl Local {
                 if pin.len() != 64
                     || !pin.bytes().all(|b| b.is_ascii_hexdigit())
                     || pin.bytes().all(|b| b == b'0')
-                    || !(1..=1024).contains(&pass.len())
+                    || !peerdesk_core::auth::persistent_password(pass)
                 {
                     return Err(invalid());
                 }
@@ -485,6 +543,46 @@ mod tests {
             body: json!({"password":"synthetic-remote","fingerprint":"af".repeat(32)}).to_string(),
         };
         let other = login();
+        let slot = "be".repeat(32);
+        let mut host = Request {
+            method: "POST".into(),
+            path: "/api/device/host-access".into(),
+            query: String::new(),
+            token: req.token.clone(),
+            body: json!({"host":slot}).to_string(),
+        };
+        let read = |db: &Local, r: &Request| {
+            serde_json::from_str::<Value>(&db.devices(r).unwrap()).unwrap()
+        };
+        assert_eq!(read(&db, &host), json!({"record":null}));
+        for bad in [
+            json!({"host":"00".repeat(32)}),
+            json!({"host":slot,"record":"security\nshort"}),
+            json!({"host":slot,"record":"temporary\n12345678"}),
+            json!({"host":slot,"record":"security\nABCDEFGH23"}),
+        ] {
+            host.body = bad.to_string();
+            assert_eq!(db.devices(&host).unwrap_err().0, 400);
+        }
+        for record in [
+            "both\nnew-long-synthetic",
+            "temporary",
+            "security\nnew-long-synthetic",
+        ] {
+            host.body = json!({"host":slot,"record":record}).to_string();
+            assert_eq!(read(&db, &host), json!({"ok":true}));
+            host.body = json!({"host":slot}).to_string();
+            host.token = Some(other.clone());
+            assert_eq!(read(&db, &host), json!({"record":record}));
+            let stored = fs::read_to_string(&db.file).unwrap();
+            assert!(
+                !stored.contains(record)
+                    && !stored.contains("new-long-synthetic")
+                    && !stored.contains(&slot)
+            );
+            host.body = json!({"host":"cd".repeat(32)}).to_string();
+            assert_eq!(read(&db, &host), json!({"record":null}));
+        }
         assert!(db.allowed(req.token.as_ref().unwrap()) && db.allowed(&other));
         db.password(&req, "123456789").unwrap();
         assert!(!fs::read_to_string(&db.file)

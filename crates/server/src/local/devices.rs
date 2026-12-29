@@ -59,6 +59,7 @@ impl Local {
             .as_secs();
         let body = || serde_json::from_str::<Value>(&req.body).map_err(|_| invalid());
         match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/device/host-access") => self.host_access(&mut state, &user, &body()?),
             ("POST", "/api/logout") => {
                 state.presence.remove(token);
                 state.sessions.remove(token);

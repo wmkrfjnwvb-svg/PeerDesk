@@ -17,6 +17,25 @@ pub const PROOF_LEN: usize = 32;
 /// SPAKE2 消息的最大长度。
 pub const MAX_PAKE_MSG: usize = 64;
 
+/// 排除两类会话密码与同账号短期票据，避免把它们当作长期密码同步。
+#[must_use]
+pub fn persistent_password(value: &str) -> bool {
+    let temporary = match value.len() {
+        8 => value
+            .bytes()
+            .all(|b| b"abcdefghjkmnpqrstuvwxyz23456789".contains(&b)),
+        10 => value
+            .bytes()
+            .all(|b| b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b)),
+        _ => false,
+    };
+    value.len() <= 1024
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
+        && !temporary
+        && peer_slot(value).is_none()
+}
+
 /// The two adjacent time slots overlap during rollover. The selector is public,
 /// but the ticket itself is only used as the secret for the existing PAKE.
 pub fn peer_slot(ticket: &str) -> Option<bool> {
@@ -42,11 +61,14 @@ impl PeerTickets {
     pub(crate) const EMPTY: Self = Self([None, None]);
     pub fn insert(&mut self, ticket: String) {
         if let Some(slot) = peer_slot(&ticket) {
-            self.0[usize::from(slot)] = Some(ticket);
+            let [even, odd] = &mut self.0;
+            let entry = if slot { odd } else { even };
+            *entry = Some(ticket);
         }
     }
     pub(crate) fn select(&self, odd: bool) -> Option<&str> {
-        self.0[usize::from(odd)].as_deref()
+        let [even_slot, odd_slot] = &self.0;
+        if odd { odd_slot } else { even_slot }.as_deref()
     }
 }
 impl std::fmt::Debug for PeerTickets {
@@ -254,6 +276,17 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_credentials_are_not_persistent_passwords() {
+        assert!(!persistent_password("abcde234"));
+        assert!(!persistent_password("ABCDEFGH23"));
+        assert!(!persistent_password(&format!("p1.{}", "f".repeat(64))));
+        assert!(!persistent_password("long\npassword"));
+        assert!(persistent_password("long synthetic password"));
+        assert!(persistent_password(&"x".repeat(1024)));
+        assert!(!persistent_password(&"x".repeat(1025)));
+    }
 
     fn exchange(pw_c: &str, pw_h: &str, bind_c: &[u8], bind_h: &[u8]) -> (Proofs, Proofs) {
         let (c, msg_c) = Pake::start(Side::Controller, pw_c);

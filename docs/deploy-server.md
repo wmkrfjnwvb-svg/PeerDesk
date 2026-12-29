@@ -223,7 +223,7 @@ ssl_session_tickets off;
 ssl_conf_command NumTickets 0;
 ssl_early_data off;
 
-location ~ "^/api/(login|logout|passwords/[0-9]{9}|device/(peers(/access)?|book(/[0-9]{9})?))$" {
+location ~ "^/api/(login|logout|passwords/[0-9]{9}|device/(host-access|peers(/access)?|book(/[0-9]{9})?))$" {
     access_log off;
     proxy_pass http://127.0.0.1:8080;
     proxy_set_header Authorization $http_authorization;
@@ -236,6 +236,8 @@ location / { return 404; }
 ~~~
 
 在客户端切到自建服务器，填入信令地址和安装时显示的证书指纹，再用独立 HTTPS 地址与普通账号登录。自建会话保留在内存里，最长一天，可同时登录多台设备，服务进程重启后需重新登录。自建服务器之间不会同步账号。不会向 PeerDeskWeb 发送自建密码。
+
+升级自建服务后，在更新桌面客户端前确认 HTTPS 代理允许 `POST /api/device/host-access`。该接口使用当前账号和安装身份保存这台电脑的被控方式与长期密码，独立于记住的远端密码。两类记录共用服务端密码库。仅临时模式不上传临时密码。请勿记录请求正文、响应正文或凭据。接口未开放或密钥丢失时，客户端会提示读取失败，修复后可在设置中重试。
 
 先更新自建服务器，再更新客户端。登录或开启共享时立即上报本机，之后每 60 秒上报本机状态并续期共享授权。桌面端和前台手机每 2 秒通过同一个请求查询设备状态和通讯录变化。本机编辑成功后立即刷新，其他设备在下次成功查询时看到修改。手机回到前台会重新查询。
 

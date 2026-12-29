@@ -192,6 +192,22 @@ impl Identity {
         Ok(key)
     }
 
+    /// 用已有设备身份派生仅对指定账号服务有效的访问记录索引。不能从公开指纹推算。
+    /// 只在认证后的 HTTPS 请求体使用，不能写入日志、URL 或通讯录。
+    #[must_use]
+    pub fn host_access_slot(&self, service: &str) -> String {
+        use ring::hmac;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key_der);
+        let mut mac = hmac::Context::with_key(&key);
+        mac.update(b"PeerDesk/host-access/v1\0");
+        mac.update(service.as_bytes());
+        let mut output = String::with_capacity(64);
+        for byte in mac.sign().as_ref() {
+            let _ = write!(output, "{byte:02x}");
+        }
+        output
+    }
+
     /// 证书的 DER 编码。
     #[must_use]
     pub fn cert_der(&self) -> &[u8] {
