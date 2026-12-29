@@ -289,13 +289,17 @@ fn resolve_server(server: &str) -> Result<Server, String> {
             if !port.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid());
             }
-            (host.trim_end(), port.parse::<u16>().map_err(|_| invalid())?)
+            (
+                host.trim_end(),
+                Some(port.parse::<u16>().map_err(|_| invalid())?),
+            )
         }
-        _ => (text, DEFAULT_PORT),
+        _ => (text, None),
     };
     if peerdesk_net::rendezvous::ServerAddr::is_official_host(host, port) {
         return Ok(OFFICIAL_SERVER);
     }
+    let port = port.unwrap_or(DEFAULT_PORT);
     let addr = if let Ok(ip) = host.parse::<IpAddr>() {
         SocketAddr::new(ip, port)
     } else if host.starts_with('[') {

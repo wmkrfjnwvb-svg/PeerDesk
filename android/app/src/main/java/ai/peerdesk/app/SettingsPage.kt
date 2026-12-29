@@ -130,7 +130,7 @@ internal fun SettingsPage(
                                         pluralStringResource(R.plurals.device_sort_count, count, count)) { select(SettingsTab.Phone) }
                                     HorizontalDivider(Modifier.padding(start = 32.dp), color = colors.outlineVariant)
                                     PreferenceLink(R.drawable.ic_server, R.string.mobile_server_title,
-                                        ui.server.ifBlank { stringResource(R.string.connect_server_official) }) { select(SettingsTab.Network) }
+                                        ui.server.ifBlank { stringResource(R.string.official_signal_host) }) { select(SettingsTab.Network) }
                                 }
                             }
                             SettingsTab.Phone -> {
@@ -145,7 +145,7 @@ internal fun SettingsPage(
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                                     leadingIcon = { Icon(painterResource(R.drawable.ic_server), null, Modifier.size(20.dp)) },
                                     label = { Text(stringResource(R.string.connect_server)) },
-                                    placeholder = { Text(stringResource(R.string.connect_server_hint)) })
+                                    placeholder = { Text(stringResource(R.string.official_signal_host)) })
                                 Spacer(Modifier.height(12.dp))
                                 Hint(stringResource(R.string.connect_server_note))
                                 Spacer(Modifier.height(6.dp))

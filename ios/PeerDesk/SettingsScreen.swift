@@ -277,7 +277,7 @@ struct SettingsScreen: View {
                     .onChange(of: server) { _, value in if value != session.form.endpoint { saved = false } }
                     .accessibilityIdentifier("network.server")
             } else {
-                Label("PeerDesk server", systemImage: "server.rack")
+                Label { Text(verbatim: "signal.peerdesk.cn") } icon: { Image(systemName: "server.rack") }
                     .font(.subheadline).foregroundStyle(Color.peerMuted)
             }
             if !canSaveServer {

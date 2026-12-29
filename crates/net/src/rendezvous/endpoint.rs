@@ -7,7 +7,9 @@ use std::time::Duration;
 use super::Server;
 use crate::{Link, NetError, Node};
 
-pub const OFFICIAL_HOST: &str = "api.peerdesk.cn";
+pub const OFFICIAL_HOST: &str = "signal.peerdesk.cn";
+const OFFICIAL_PORT: u16 = 443;
+/// 自建服务器和直接连接沿用原来的端口。
 pub const DEFAULT_PORT: u16 = 4433;
 
 /// 官方服务和指定的套接字保持不同的身份，即使它们当前指向相同 IP。
@@ -29,7 +31,7 @@ impl ServerAddr {
     #[must_use]
     pub const fn port(self) -> u16 {
         match self {
-            Self::Official => DEFAULT_PORT,
+            Self::Official => OFFICIAL_PORT,
             Self::Socket(addr) => addr.port(),
         }
     }
@@ -54,8 +56,11 @@ impl ServerAddr {
     }
 
     #[must_use]
-    pub fn is_official_host(host: &str, port: u16) -> bool {
-        port == DEFAULT_PORT && host.eq_ignore_ascii_case(OFFICIAL_HOST)
+    pub fn is_official_host(host: &str, port: Option<u16>) -> bool {
+        // 旧官方域名仅用作保存设置的别名。保留指纹，信令不再发往账号 API。
+        (host.eq_ignore_ascii_case(OFFICIAL_HOST) && port.unwrap_or(OFFICIAL_PORT) == OFFICIAL_PORT)
+            || (host.eq_ignore_ascii_case("api.peerdesk.cn")
+                && port.unwrap_or(DEFAULT_PORT) == DEFAULT_PORT)
     }
 }
 
@@ -68,7 +73,7 @@ impl From<SocketAddr> for ServerAddr {
 impl fmt::Display for ServerAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Official => write!(f, "{OFFICIAL_HOST}:{DEFAULT_PORT}"),
+            Self::Official => f.write_str(OFFICIAL_HOST),
             Self::Socket(addr) => addr.fmt(f),
         }
     }
@@ -77,10 +82,10 @@ impl fmt::Display for ServerAddr {
 impl FromStr for ServerAddr {
     type Err = AddrParseError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text.eq_ignore_ascii_case(OFFICIAL_HOST)
+        if Self::is_official_host(text, None)
             || text.rsplit_once(':').is_some_and(|(host, port)| {
                 port.parse::<u16>()
-                    .is_ok_and(|port| Self::is_official_host(host, port))
+                    .is_ok_and(|port| Self::is_official_host(host, Some(port)))
             })
         {
             return Ok(Self::Official);
@@ -108,7 +113,7 @@ impl Server {
     }
 
     async fn connect_official(&self, node: &Node) -> Result<Link, NetError> {
-        let lookup = tokio::net::lookup_host((OFFICIAL_HOST, DEFAULT_PORT));
+        let lookup = tokio::net::lookup_host((OFFICIAL_HOST, OFFICIAL_PORT));
         let addresses = resolve(lookup, node.local_addr()?.is_ipv6()).await?;
         self.try_addresses(node, &addresses).await
     }
@@ -162,10 +167,16 @@ mod tests {
 
     #[test]
     fn official_host_is_not_a_socket_or_a_custom_alias() {
-        for text in ["api.peerdesk.cn", "API.PEERDESK.CN:4433"] {
+        for text in [
+            "signal.peerdesk.cn",
+            "SIGNAL.PEERDESK.CN:443",
+            "api.peerdesk.cn",
+            "API.PEERDESK.CN:4433",
+        ] {
             let addr = text.parse::<ServerAddr>().unwrap();
             assert_eq!(addr, OFFICIAL_SERVER.addr);
-            assert_eq!(addr.port(), 4433);
+            assert_eq!(addr.port(), 443);
+            assert_eq!(addr.to_string(), "signal.peerdesk.cn");
             assert_eq!(addr.socket(), None);
         }
         for text in [

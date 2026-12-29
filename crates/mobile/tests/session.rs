@@ -448,6 +448,9 @@ fn device_targets_are_parsed_with_reasons() {
         })
     );
     for host in [
+        "signal.peerdesk.cn",
+        "SIGNAL.PEERDESK.CN:443",
+        "signal。peerdesk。cn：４４３",
         "api.peerdesk.cn",
         "API.PEERDESK.CN:4433",
         "api。peerdesk。cn：４４３３",

@@ -3734,7 +3734,11 @@ impl App {
             let in_use = if self.server.is_custom() {
                 format!("{}  {}", s.server_custom, self.server.addr.trim())
             } else {
-                s.server_official.to_owned()
+                format!(
+                    "{}  {}",
+                    s.server_official,
+                    peerdesk_net::rendezvous::OFFICIAL_HOST
+                )
             };
             section_title(ui, s.section_server, |ui| {
                 ui.label(text(state, font::SMALL, Weight::Medium).color(p.signal(signal).text));

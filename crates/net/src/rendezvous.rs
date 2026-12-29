@@ -1251,7 +1251,8 @@ mod tests {
 
     #[test]
     fn official_address_is_a_dns_endpoint_not_a_fixed_ip() {
-        assert_eq!(OFFICIAL_SERVER.addr.to_string(), "api.peerdesk.cn:4433");
+        assert_eq!(OFFICIAL_SERVER.addr.to_string(), "signal.peerdesk.cn");
+        assert_eq!(OFFICIAL_SERVER.addr.port(), 443);
     }
 
     #[test]
