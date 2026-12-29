@@ -91,10 +91,10 @@ impl App {
         let now = super::unix_now();
         let s = self.s;
         let result = match target {
-            Target::Group(id) => self
-                .book
-                .delete_group(id, now)
-                .map(|()| Some(s.group_deleted)),
+            Target::Group(id) => self.book.delete_group(id, now).map(|()| {
+                self.sync_group_changes();
+                Some(s.group_deleted)
+            }),
             Target::Password(id) => {
                 let Some(code) = self.book.device(id).map(|d| d.addr.clone()) else {
                     return;

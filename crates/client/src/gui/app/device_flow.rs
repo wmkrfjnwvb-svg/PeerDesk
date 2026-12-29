@@ -209,6 +209,69 @@ fn failed_removals(page: &mut Page) {
     assert!(page.app.book.device(id).is_none());
     assert_eq!(std::fs::read(legacy).unwrap(), b"PDV1");
     assert_eq!(page.app.toast.as_ref().unwrap().0, ZH.device_removed);
+    // Account devices use the normal searchable list. A presence refresh must keep
+    // selection and prior local connection history, even after a cloud deletion.
+    page.app.bind_book(Some("synthetic".into()));
+    let local = page
+        .app
+        .book
+        .remember("100000011", "local-pin", PeerOs::Mac, "Mac", 17)
+        .unwrap();
+    let now = unix_now();
+    let mut dir = Arc::new(crate::gui::account::Directory {
+        book_version: Some("a".repeat(64)),
+        peers: serde_json::from_value(serde_json::json!([
+            {"name":"Mac","platform":"macOS","code":"100000011","last_seen":now},
+            {"name":"Mac","platform":"macOS","code":"100000012","last_seen":now}
+        ]))
+        .unwrap(),
+        contacts: serde_json::from_value(serde_json::json!([
+            {"name":"Remote lab","favorite":true,"code":"100000012","group":["Work"]},
+            {"name":"Saved desk","favorite":false,"code":"100000011","group":[]}
+        ]))
+        .unwrap(),
+        ..Default::default()
+    });
+    page.app.merge_directory(&dir);
+    page.app.merge_directory(&dir);
+    let peer = page.app.book.device_at("100000012").unwrap().id;
+    let known = page.app.book.device(local).unwrap();
+    assert_eq!(known.pin, "local-pin");
+    assert_eq!(known.title(), "Saved desk");
+    assert_eq!(
+        page.app.list_status(known, now),
+        crate::gui::presence::Presence::Online
+    );
+    assert_eq!(page.app.book.recent(10).len(), 1);
+    assert_eq!(page.app.book.favorites().len(), 1);
+    let peer_info = Arc::make_mut(&mut dir).peers.first_mut().unwrap();
+    peer_info.last_seen = now.saturating_sub(151);
+    page.app.merge_directory(&dir);
+    assert_ne!(
+        page.app
+            .list_status(page.app.book.device(local).unwrap(), now),
+        crate::gui::presence::Presence::Online
+    );
+    page.app.tab = Tab::Favorites;
+    page.app.history_query = "lab".into();
+    // Separate the preceding delete confirmation from this double click in egui time.
+    for _ in 0..60 {
+        page.frame(vec![]);
+    }
+    page.choose("Remote lab");
+    page.choose("Remote lab");
+    assert_eq!(page.app.form.remembered(), "100000012");
+    assert_eq!(page.app.book.device_at("100000012").unwrap().id, peer);
+    let next = Arc::new(crate::gui::account::Directory {
+        book_version: Some("b".repeat(64)),
+        ..Default::default()
+    });
+    page.app.merge_directory(&next);
+    assert!(page.app.book.device(peer).is_none());
+    assert_eq!(page.app.book.recent(10).first().unwrap().last_used, 17);
+    page.app.bind_book(None);
+    page.app.merge_directory(&dir);
+    assert!(page.app.book.devices().is_empty());
 }
 
 /// Exercise the entire eframe update, including sidebar, layout, clipping and persistence.

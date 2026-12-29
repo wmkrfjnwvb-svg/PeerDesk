@@ -61,28 +61,9 @@ struct DevicesScreen: View {
                             filters.frame(maxWidth: page.inlineFilters ? 330 : .infinity)
                         }
                     }
-                    group(local, owner: nil)
+                    if account.profile == nil || !local.devices.isEmpty { group(local, owner: nil) }
                     if let user = account.profile {
-                        if !account.peers.isEmpty && !favorites && search.isEmpty {
-                            Text("Other signed-in devices").font(.headline)
-                            ForEach(Array(account.peers.enumerated()), id: \.offset) { _, peer in
-                                let available = peer.code.count == 9 && peer.code.allSatisfy { $0.isASCII && $0.isNumber }
-                                Button {
-                                    if available { select(peer.code, .desktop) }
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "laptopcomputer.and.iphone")
-                                        VStack(alignment: .leading) {
-                                            Text(verbatim: peer.name).font(.headline)
-                                            Text(verbatim: peer.platform + "  " + peer.code).font(.footnote)
-                                        }
-                                        Spacer()
-                                        Text(Date(timeIntervalSince1970: Double(peer.last_seen)), style: .relative).font(.caption)
-                                    }.frame(minHeight: 48)
-                                }.disabled(!available)
-                            }
-                        }
-                        group(account.book, owner: user.session)
+                        group(account.directory, owner: user.session)
                     } else if account.profile == nil {
                         NavigationLink { AccountScreen() } label: {
                             HStack(spacing: 12) {
@@ -115,8 +96,8 @@ struct DevicesScreen: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    if local.full { showingLimit = true }
-                    else { editor = Selection(owner: nil, entry: nil) }
+                    if (account.profile == nil ? local : account.book).full { showingLimit = true }
+                    else { editor = Selection(owner: account.profile?.session, entry: nil) }
                 } label: { Label("Add device", systemImage: "plus") }
             }
         }
@@ -130,7 +111,7 @@ struct DevicesScreen: View {
             }
         }
         .sheet(item: $editor) { target in
-            let book = target.owner == nil ? local : account.book
+            let book = target.owner == nil ? local : account.directory
             EntryEditor(target: target, book: book) { entry in
                 change(entry, owner: target.owner, adding: target.entry == nil)
                 filtersByBook[target.owner ?? "local"] = nil
@@ -216,7 +197,7 @@ struct DevicesScreen: View {
                             }.accessibilityLabel("Reload account devices")
                         }
                         Button {
-                            if book.full { showingLimit = true }
+                            if account.book.full { showingLimit = true }
                             else { editor = Selection(owner: owner, entry: nil) }
                         } label: {
                             Image(systemName: "plus").toolGlyph().toolTarget()

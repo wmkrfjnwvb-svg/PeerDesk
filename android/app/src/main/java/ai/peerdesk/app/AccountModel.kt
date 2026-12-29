@@ -53,7 +53,27 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
 
     fun organize(cloud: Boolean, layout: DeviceOrganization) {
         val user = owner ?: return
-        if (cloud) remoteLayout = layout else localLayout = layout
+        if (cloud) {
+            val updates = remote.orEmpty().withPeers(peers).mapNotNull { device ->
+                val path = layout.pathNames(device.code)
+                if (path == remoteLayout.pathNames(device.code)) null else device.copy(group = path)
+            }
+            if (updates.isNotEmpty()) {
+                runRequest(R.string.book_unavailable) {
+                    val version = bookVersion
+                    val next = withContext(Dispatchers.IO) {
+                        for (device in updates) client.updateBook(user, device)
+                        client.peers(user, version = version)
+                    }
+                    if (owner?.session == user.session) {
+                        prefs.edit { putString(layoutKey(user, true), layout.encode()) }
+                        applySnapshot(user, next)
+                    }
+                }
+                return
+            }
+            remoteLayout = layout
+        } else localLayout = layout
         prefs.edit { putString(layoutKey(user, cloud), layout.encode()) }
     }
 
@@ -303,7 +323,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     private fun applySnapshot(current: Profile, snapshot: AccountSnapshot) {
         if (peers != snapshot.peers) peers = snapshot.peers
         snapshot.book?.let { devices ->
-            remoteLayout = readLayout(current).retain(devices)
+            remoteLayout = readLayout(current).applyPaths(devices)
             remote = devices
             bookVersion = snapshot.version
         }
@@ -315,14 +335,14 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             try {
                 val version = bookVersion
                 val snapshot = withContext(Dispatchers.IO) {
-                    if (edit != null) client.updateBook(current, edit, delete)
+                    if (edit != null) {
+                        val path = remoteLayout.path(newGroup ?: remoteLayout.members[edit.code]).map { it.name }
+                        client.updateBook(current, edit.copy(group = path), delete)
+                    }
                     client.peers(current, version = version)
                 }
                 if (owner?.session != current.session) return@runRequest
                 applySnapshot(current, snapshot)
-                if (edit != null && !delete && remoteLayout.group(newGroup) != null) {
-                    organize(true, remoteLayout.move(edit.code, newGroup))
-                }
                 owner = client.currentProfile()
             } catch (_: Unauthorized) {
                 forgetSession()

@@ -79,6 +79,7 @@ impl App {
         let (state, busy) = self.account.snapshot();
         let selected = self.entry.selected.unwrap_or(OFFICIAL_SERVER);
         self.bind_book(state.book_key(selected, unix_now()));
+        self.merge_directory(&state.directory);
         if !needs_account(self.entry.selected, &state) {
             self.entry.editor = None;
             return false;

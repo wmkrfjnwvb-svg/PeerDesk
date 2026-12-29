@@ -3,6 +3,7 @@ import Foundation
 struct BookEntry: Codable, Identifiable, Equatable {
     let code, name: String
     var favorite: Bool
+    var group: [String]?
     var id: String { code }
 
     init?(code: String, name: String, favorite: Bool) {
@@ -23,6 +24,14 @@ struct BookEntry: Codable, Identifiable, Equatable {
                                         favorite: values.decode(Bool.self, forKey: .favorite))
         else { throw CocoaError(.coderReadCorrupt) }
         self = entry
+        group = try values.decodeIfPresent([String].self, forKey: .group)
+        if let group {
+            guard group.count <= DeviceOrganization.maxDepth, group.allSatisfy({ name in
+                (1...40).contains(name.unicodeScalars.count) &&
+                name.trimmingCharacters(in: .whitespacesAndNewlines) == name &&
+                !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+            }) else { throw CocoaError(.coderReadCorrupt) }
+        }
     }
 }
 
@@ -45,6 +54,13 @@ struct DeviceBook: Codable {
     init(entries: [BookEntry]) throws {
         guard entries.count <= Self.limit, Set(entries.map(\.code)).count == entries.count else { throw CocoaError(.coderReadCorrupt) }
         devices = entries
+    }
+
+    func including(_ peers: [BookEntry]) -> DeviceBook {
+        var result = self
+        var codes = Set(devices.map(\.code))
+        result.devices.append(contentsOf: peers.filter { codes.insert($0.code).inserted })
+        return result
     }
 
     func matching(_ query: String) -> [BookEntry] {
@@ -77,7 +93,7 @@ struct DeviceBook: Codable {
     }
 }
 
-// Presentation only. The account service accepts code, name and favorite.
+// Group IDs and sort order stay on this device. Only the path travels with an entry.
 struct DeviceGroup: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
     var name: String
@@ -166,6 +182,27 @@ struct DeviceOrganization: Codable, Equatable {
     mutating func move(_ code: String, to id: String?) {
         guard id == nil || group(id) != nil else { return }
         members[code] = id
+    }
+
+    func pathNames(_ code: String) -> [String] { path(members[code]).map(\.name) }
+
+    mutating func applyPaths(_ book: DeviceBook) {
+        members.removeAll()
+        var ids: [String: [String: String]] = [:]
+        for group in groups { ids[group.parent ?? "", default: [:]][group.name] = group.id }
+        for entry in book.devices {
+            var parent: String?
+            for name in entry.group ?? [] {
+                if let id = ids[parent ?? ""]?[name] { parent = id }
+                else {
+                    let group = DeviceGroup(name: name, parent: parent)
+                    groups.append(group)
+                    ids[parent ?? "", default: [:]][name] = group.id
+                    parent = group.id
+                }
+            }
+            members[entry.code] = parent
+        }
     }
 
     mutating func retain(_ book: DeviceBook) {

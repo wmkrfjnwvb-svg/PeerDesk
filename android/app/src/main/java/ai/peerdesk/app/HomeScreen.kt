@@ -404,13 +404,15 @@ private fun Devices(
     model: AccountModel, ui: UiState, wide: Boolean, short: Boolean, launch: (String, DeviceAction) -> Unit,
 ) {
     val owner = model.owner
-    var cloud by rememberSaveable(owner?.id) { mutableStateOf(false) }
+    var cloud by rememberSaveable(owner?.id) { mutableStateOf(owner != null) }
     var query by rememberSaveable { mutableStateOf("") }
     var favorites by rememberSaveable { mutableStateOf(false) }
     var edit by remember(owner?.session, cloud) { mutableStateOf<Edit?>(null) }
-    val devices = if (cloud) model.remote.orEmpty() else model.local
+    val devices = remember(cloud, model.remote, model.peers, model.local) {
+        if (cloud) model.remote.orEmpty().withPeers(model.peers) else model.local
+    }
     val context = LocalContext.current
-    val full = devices.size >= MAX_BOOK_DEVICES
+    val full = (if (cloud) model.remote.orEmpty().size else devices.size) >= MAX_BOOK_DEVICES
     fun showLimit() = Toast.makeText(context, R.string.book_limit, Toast.LENGTH_LONG).show()
     val ready = !cloud || (!model.busy && model.remote != null && (model.issue == null || model.issue == R.string.book_limit))
     val layout = if (cloud) model.remoteLayout else model.localLayout
@@ -495,22 +497,6 @@ private fun Devices(
         if (owner != null) item {
             SectionTabs(listOf(R.string.device_local_list, R.string.book_remote), if (cloud) 1 else 0) {
                 cloud = it == 1
-            }
-        }
-        if (owner != null && !narrowed && model.peers.isNotEmpty()) {
-            item { PhoneSection(R.string.account_other_devices) }
-            items(model.peers) { peer ->
-                val relative = android.text.format.DateUtils.getRelativeTimeSpanString(peer.lastSeen * 1000L)
-                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                    .clickable(enabled = peer.code.isNotEmpty()) { launch(peer.code, DeviceAction.Control) }
-                    .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(peer.name, style = MaterialTheme.typography.titleSmall)
-                        Text(peer.platform + "  " + formatCode(peer.code), style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant)
-                    }
-                    Text(relative.toString(), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                }
             }
         }
         if (!empty || layout.groups.isNotEmpty()) item {

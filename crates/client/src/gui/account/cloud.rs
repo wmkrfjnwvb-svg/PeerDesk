@@ -22,13 +22,15 @@ pub(in crate::gui) struct Contact {
     pub code: String,
     pub name: String,
     pub favorite: bool,
+    #[serde(default)]
+    pub group: Vec<String>,
 }
 #[derive(Clone, Default)]
 pub(in crate::gui) struct Directory {
     pub hosting: Option<(String, peerdesk_net::host::PeerLease)>,
     pub peers: Vec<Peer>,
     pub contacts: Vec<Contact>,
-    book_version: Option<String>,
+    pub book_version: Option<String>,
 }
 
 impl Directory {
@@ -65,7 +67,7 @@ pub(in crate::gui) enum Job {
     Contact {
         scope: Scope,
         code: String,
-        save: Option<(String, bool)>,
+        save: Option<(String, bool, Vec<String>)>,
     },
 }
 
@@ -197,8 +199,10 @@ impl<A: Transport, V: Store> Worker<A, V> {
             book: Option<Vec<Contact>>,
         }
         let mut next: Snapshot = serde_json::from_value(value).map_err(|_| Failure::Protocol)?;
+        let mut seen = std::collections::HashSet::new();
+        next.devices.sort_by_key(|p| std::cmp::Reverse(p.last_seen));
         next.devices
-            .retain(|p| p.code.is_empty() || (valid_code9(&p.code) && p.code != code));
+            .retain(|p| valid_code9(&p.code) && p.code != code && seen.insert(p.code.clone()));
         let current = &self.state.directory;
         let changed = current.book_version.as_ref() != Some(&next.book_version);
         if !changed && next.devices == current.peers {
@@ -214,9 +218,16 @@ impl<A: Transport, V: Store> Worker<A, V> {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 || contacts.len() > peerdesk_net::MAX_BOOK_DEVICES
-                || contacts
-                    .iter()
-                    .any(|c| !valid_code9(&c.code) || !codes.insert(&c.code))
+                || contacts.iter().any(|c| {
+                    !valid_code9(&c.code)
+                        || !codes.insert(&c.code)
+                        || c.group.len() > super::super::book::MAX_DEPTH
+                        || c.group.iter().any(|name| {
+                            !(1..=super::super::book::MAX_NAME).contains(&name.chars().count())
+                                || name.trim() != name
+                                || name.chars().any(char::is_control)
+                        })
+                })
             {
                 return Err(Failure::Protocol);
             }
@@ -449,14 +460,17 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 if save.is_some() && self.state.directory.full_for(&code) {
                     return Err(Failure::BookFull);
                 }
-                let (method, body) = if let Some((name, favorite)) = save {
+                let (method, body) = if let Some((name, favorite, group)) = save {
                     let name: String = name
                         .trim()
                         .chars()
                         .filter(|c| !c.is_control())
                         .take(40)
                         .collect();
-                    (Method::PUT, Some(json!({"name":name,"favorite":favorite})))
+                    (
+                        Method::PUT,
+                        Some(json!({"name":name,"favorite":favorite,"group":group})),
+                    )
                 } else {
                     (Method::DELETE, None)
                 };

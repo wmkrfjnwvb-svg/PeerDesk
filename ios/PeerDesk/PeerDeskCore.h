@@ -8,7 +8,7 @@
 // strings for absent bearer and JSON body. Returns 0 on
 // failure, otherwise a big-endian uint16 status followed by JSON bytes.
 // No pointer is retained and the output must not be passed to pd_free_string.
-enum { PD_ACCOUNT_CAPACITY = 2 + 2 * 1024 * 1024 };
+enum { PD_ACCOUNT_CAPACITY = 2 + 5 * 1024 * 1024 };
 size_t pd_account_request(bool custom, const char *method, const char *url, const char *bearer,
                           const char *body, uint8_t *out, size_t capacity);
 

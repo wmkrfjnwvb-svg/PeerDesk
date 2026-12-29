@@ -1700,23 +1700,26 @@ impl App {
     fn recent_section(&mut self, ui: &mut egui::Ui, p: &Palette, devices_tab: Option<Tab>) {
         let s = self.s;
         let now = unix_now();
-        let all = match devices_tab {
+        let mut all = match devices_tab {
             None => self.book.recent(usize::MAX),
             Some(Tab::Recent | Tab::Groups | Tab::Network) => {
                 // Clearing home history must not hide a saved device in the address book.
                 let mut all: Vec<_> = self.book.devices().iter().collect();
                 all.sort_by_key(|d| std::cmp::Reverse(d.last_used));
-                self.presence.online_first(all)
+                all
             }
-            Some(Tab::Favorites) => self.presence.online_first(self.book.favorites()),
+            Some(Tab::Favorites) => self.book.favorites(),
         };
+        if devices_tab.is_some() {
+            all.sort_by_key(|d| self.list_status(d, now) != super::presence::Presence::Online);
+        }
         let total = all.len();
         let (query, filter) = if devices_tab.is_some() {
             (self.history_query.as_str(), self.history_filter)
         } else {
             ("", history::Filter::All)
         };
-        let kept = history::filter_rows(&all, query, filter, |d| self.presence.status(d));
+        let kept = history::filter_rows(&all, query, filter, |d| self.list_status(d, now));
         let shown = kept.len();
         let rows: Vec<history::Row> = kept
             .iter()
@@ -2027,7 +2030,16 @@ impl App {
             });
             ui.add_space(space::S12);
         }
-        self.cloud_directory(ui, p);
+        if self.account.snapshot().0.directory_failed {
+            ui.colored_label(
+                p.problem.text,
+                if self.s.lang == Lang::Zh {
+                    "设备同步失败，稍后会重试。"
+                } else {
+                    "Device sync failed. Retrying automatically."
+                },
+            );
+        }
         // 最近、收藏的列表自己滚；分组、同一网络没有内层滚动，这里整块滚（始终只有一个滚动区域）
         if matches!(self.tab, Tab::Recent | Tab::Favorites) {
             self.devices_section(ui, p);
@@ -3366,7 +3378,10 @@ impl App {
                     .set_favorite(id, on, now)
                     .map(|()| self.sync_contact(id))
             }
-            Act::Move(id, group) => self.book.move_device(id, group, now),
+            Act::Move(id, group) => self
+                .book
+                .move_device(id, group, now)
+                .map(|()| self.sync_contact(id)),
             Act::Copy(id) => {
                 if let Some(addr) = self.book.device(id).map(|d| d.addr.clone()) {
                     self.copy(ui, &addr);
@@ -3397,14 +3412,15 @@ impl App {
             self.removal_prompt(ctx, p);
         } else if let Some(editor) = &mut self.editing {
             let previous = if let Editing::RenameDevice(id) = editor.target {
-                self.book
-                    .device(id)
-                    .filter(|d| d.favorite)
-                    .map(|d| (id, d.title()))
+                self.book.device(id).map(|d| (id, d.title()))
             } else {
                 None
             };
+            let renamed_group = matches!(editor.target, Editing::RenameGroup(_));
             if editor.finished(ctx, p, self.s, &mut self.book) {
+                if renamed_group {
+                    self.sync_group_changes();
+                }
                 self.editing = None;
                 if let Some((id, name)) = previous {
                     if self.book.device(id).is_some_and(|d| d.title() != name) {
@@ -3584,7 +3600,7 @@ impl App {
                         }
                         Row::Device { id, .. } => {
                             if let Some(device) = self.book.device(*id).cloned() {
-                                let status = self.presence.status(&device);
+                                let status = self.list_status(&device, unix_now());
                                 let row = history::row(&device, &status, unix_now(), s);
                                 let menu = Some((&device, groups.as_slice()));
                                 let open = snapshot.of(&self.device_title(&device));

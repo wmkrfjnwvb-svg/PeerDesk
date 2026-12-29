@@ -16,7 +16,7 @@ internal enum class BookFilter(val title: Int, val os: PeerOs? = null) {
     Linux(R.string.org_linux, PeerOs.Linux), Unknown(R.string.org_unknown, PeerOs.Unknown),
 }
 
-// Local presentation preferences. Never include these in the account book payload.
+// Only group names travel with a saved device. IDs, order and history stay local.
 internal data class DeviceOrganization(
     val groups: List<DeviceGroup> = emptyList(),
     val members: Map<String, String> = emptyMap(),
@@ -84,6 +84,26 @@ internal data class DeviceOrganization(
     fun move(code: String, id: String?): DeviceOrganization {
         require(id == null || group(id) != null)
         return copy(members = if (id == null) members - code else members + (code to id))
+    }
+
+    fun pathNames(code: String) = path(members[code]).map { it.name }
+
+    fun applyPaths(devices: List<BookDevice>): DeviceOrganization {
+        val nodes = groups.toMutableList()
+        val ids = groups.associate { (it.parent to it.name) to it.id }.toMutableMap()
+        val assigned = mutableMapOf<String, String>()
+        for (entry in devices) {
+            var parent: String? = null
+            for (part in entry.group.orEmpty()) {
+                parent = ids.getOrPut(parent to part) {
+                    val node = DeviceGroup(UUID.randomUUID().toString(), part, parent)
+                    nodes.add(node)
+                    node.id
+                }
+            }
+            if (parent != null) assigned[entry.code] = parent
+        }
+        return copy(groups = nodes, members = assigned)
     }
 
     fun retain(devices: List<BookDevice>): DeviceOrganization {

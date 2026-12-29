@@ -305,23 +305,43 @@ final class Account: ObservableObject {
     // Scope presentation preferences to the stable account ID, never to a bearer token.
     private var organizationKey: String? { profile.map { "book.layout." + $0.id } }
 
+    var directory: DeviceBook {
+        book.including(peers.compactMap { BookEntry(code: $0.code, name: $0.name, favorite: false) })
+    }
+
+    private func storeLayout(_ layout: DeviceOrganization, key: String) {
+        organization = layout
+        if let encoded = try? JSONEncoder().encode(layout) { UserDefaults.standard.set(encoded, forKey: key) }
+    }
+
     func organize(_ layout: DeviceOrganization, owner: String) {
         guard profile?.session == owner, let key = organizationKey else { return }
-        var current = layout
-        current.retain(book)
-        organization = current
-        if let encoded = try? JSONEncoder().encode(current) { UserDefaults.standard.set(encoded, forKey: key) }
+        let moved = directory.devices.filter { layout.pathNames($0.code) != organization.pathNames($0.code) }
+        if moved.isEmpty { storeLayout(layout, key: key); return }
+        perform {
+            for entry in moved {
+                try await self.saveEntry(entry, remove: false, group: layout.pathNames(entry.code))
+            }
+            self.storeLayout(layout, key: key)
+            try await self.fetch()
+        }
     }
 
     private func applySnapshot(_ snapshot: AccountPeers) throws {
         let replacement = try snapshot.updatedBook(since: bookVersion)
-        if peers != snapshot.devices { peers = snapshot.devices }
+        var seen = Set<String>()
+        let visible = snapshot.devices.sorted { $0.last_seen > $1.last_seen }.filter {
+            $0.code.utf8.count == 9 && $0.code.utf8.allSatisfy { (48...57).contains($0) } && seen.insert($0.code).inserted
+        }
+        if peers != visible { peers = visible }
         if let replacement {
             book = replacement
             bookVersion = snapshot.book_version
-            if let key = organizationKey, let owner = profile?.session {
+            if let key = organizationKey {
                 let data = UserDefaults.standard.data(forKey: key) ?? Data()
-                organize((try? JSONDecoder().decode(DeviceOrganization.self, from: data)) ?? DeviceOrganization(), owner: owner)
+                var layout = (try? JSONDecoder().decode(DeviceOrganization.self, from: data)) ?? DeviceOrganization()
+                layout.applyPaths(replacement)
+                storeLayout(layout, key: key)
             }
         }
         if !loaded { loaded = true }
@@ -337,22 +357,20 @@ final class Account: ObservableObject {
         perform { try await self.fetch() }
     }
 
+    private func saveEntry(_ entry: BookEntry, remove: Bool, group: [String]) async throws {
+        if !remove && !book.canSave(entry) { throw AccountError.bookFull }
+        let response: AccountAPI.Reply = try await authorized("device/book/" + entry.code,
+            remove ? "DELETE" : "PUT",
+            body: remove ? nil : ["name": entry.name, "favorite": entry.favorite, "group": group])
+        guard response.ok else { throw AccountError.invalid }
+    }
+
     func change(_ entry: BookEntry, remove: Bool, owner: String, newGroup: String? = nil) {
         guard profile?.session == owner, loaded else { return }
         perform {
-            if !remove && !self.book.canSave(entry) { throw AccountError.bookFull }
-            self.loaded = false
-            try await self.ensureAccess()
-            let response: AccountAPI.Reply = try await self.authorized("device/book/" + entry.code,
-                remove ? "DELETE" : "PUT",
-                body: remove ? nil : ["name": entry.name, "favorite": entry.favorite])
-            guard response.ok else { throw AccountError.invalid }
+            let group = self.organization.path(newGroup ?? self.organization.members[entry.code]).map(\.name)
+            try await self.saveEntry(entry, remove: remove, group: group)
             try await self.fetch()
-            if let newGroup, !remove {
-                var layout = self.organization
-                layout.move(entry.code, to: newGroup)
-                self.organize(layout, owner: owner)
-            }
         }
     }
 }

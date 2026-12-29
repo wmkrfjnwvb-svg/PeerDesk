@@ -4,7 +4,9 @@ mod cloud;
 mod http;
 pub(super) const SMS_RESEND_SECONDS: u64 = 10;
 mod sms;
-pub(super) use cloud::{persistent_password, valid_code9, Binding, Job, RemoteSecret, Scope};
+pub(super) use cloud::{
+    persistent_password, valid_code9, Binding, Directory, Job, RemoteSecret, Scope,
+};
 use reqwest::Method;
 pub(super) use sms::{valid_answer, Picture, SmsStep};
 #[cfg(test)]
@@ -128,7 +130,7 @@ struct CustomSession {
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub profile: Option<Profile>,
-    pub directory: std::sync::Arc<cloud::Directory>,
+    pub directory: std::sync::Arc<Directory>,
     pub directory_failed: bool,
     pub signed_in: bool,
     pub resume: bool,

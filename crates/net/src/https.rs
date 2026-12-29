@@ -201,9 +201,9 @@ mod tests {
         for (path, limit) in [
             ("/api/v1/device/me", 256 * 1024),
             ("/api/device/peers/access", 256 * 1024),
-            ("/api/v1/device/peers", 2 * 1024 * 1024),
-            ("/api/device/peers", 2 * 1024 * 1024),
-            ("/api/device/book", 2 * 1024 * 1024),
+            ("/api/v1/device/peers", 5 * 1024 * 1024),
+            ("/api/device/peers", 5 * 1024 * 1024),
+            ("/api/device/book", 5 * 1024 * 1024),
         ] {
             assert!(matches!(
                 read_account_body(std::io::repeat(0).take(limit as u64), path),

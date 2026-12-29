@@ -784,7 +784,7 @@ fn full_book_accepts_updates_and_replaces_every_entry_on_change() -> Result<(), 
             Job::Contact {
                 scope,
                 code: "999999999".into(),
-                save: Some(("New".into(), true)),
+                save: Some(("New".into(), true, vec![])),
             },
             1000
         ),
@@ -1178,5 +1178,71 @@ fn can_resend_in_ten_seconds_without_replacing_a_challenge_early() -> Result<(),
     assert_eq!(a.apply(send(), 1009), Err(Failure::Limited));
     a.apply(send(), 1010)?;
     assert_eq!(a.api.calls.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn synced_devices_join_one_book_without_creating_connection_history() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(tokens(0)),
+        Ok(me()),
+        Ok(json!({
+            "devices":[
+                {"code":"","name":"Mac","platform":"macOS","last_seen":1},
+                {"code":"000000001","name":"Mac","platform":"macOS","last_seen":2},
+                {"code":"000000001","name":"Mac","platform":"macOS","last_seen":3},
+                {"code":"000000002","name":"Mac","platform":"macOS","last_seen":3}
+            ],"book_version":"a".repeat(64),
+            "book":[{"code":"000000001","name":"Office","favorite":true,"group":["Work","Desktop"]}]
+        })),
+        Ok(json!({"devices":[],"book_version":"b".repeat(64),"book":[]})),
+    ]);
+    a.store.saved = Some("saved".into());
+    a.restore(1000)?;
+    a.poll_peers(1000)?;
+    let mut book = super::super::book::Book::empty();
+    let dir = &a.state.directory;
+    assert_eq!(dir.peers.len(), 2);
+    book.apply_directory(dir);
+    book.apply_directory(dir);
+    assert_eq!(book.devices().len(), 2);
+    assert_eq!(book.favorites().len(), 1);
+    let d = book.device_at("000000001").ok_or(Failure::Invalid)?;
+    assert_eq!(d.title(), "Office");
+    assert_eq!(book.group_path(d.group), ["Work", "Desktop"]);
+    assert!(book.recent(10).is_empty());
+    a.poll_peers(1002)?;
+    book.apply_directory(&a.state.directory);
+    assert!(book.devices().is_empty());
+    Ok(())
+}
+
+#[test]
+fn editing_a_group_sends_no_local_connection_details() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(tokens(1)),
+        Ok(me()),
+        Ok(json!({"ok":true})),
+        Ok(json!({"devices":[],"book_version":"a".repeat(64),"book":[]})),
+    ]);
+    a.store.saved = Some("saved".into());
+    a.restore(1000)?;
+    let scope = a
+        .state
+        .scope(OFFICIAL_SERVER, 1000)
+        .ok_or(Failure::Invalid)?;
+    a.run_job(
+        Job::Contact {
+            scope,
+            code: "000000111".into(),
+            save: Some(("Office".into(), true, vec!["Work".into()])),
+        },
+        1000,
+    )?;
+    assert_eq!(
+        a.api.calls[2].2,
+        Some(json!({"name":"Office","favorite":true,"group":["Work"]}))
+    );
+    assert_eq!(a.api.calls[3].0, format!("{API}/device/peers"));
     Ok(())
 }

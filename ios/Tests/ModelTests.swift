@@ -3,6 +3,21 @@ import XCTest
 @testable import PeerDesk
 
 final class ModelTests: XCTestCase {
+    func testDirectoryJoinsByCodeWithoutAddingHistory() throws {
+        let json = #"{"code":"000000001","name":"Alias","favorite":true,"group":["Office","Lab"]}"#
+        let entry = try JSONDecoder().decode(BookEntry.self, from: Data(json.utf8))
+        let book = try DeviceBook(entries: [entry])
+        let peer = try XCTUnwrap(BookEntry(code: "000000002", name: "Alias", favorite: false))
+        let list = book.including([entry, peer, peer])
+        XCTAssertEqual(list.devices.map(\.code), ["000000001", "000000002"])
+        var layout = DeviceOrganization()
+        layout.applyPaths(book)
+        XCTAssertEqual(layout.pathNames(entry.code), ["Office", "Lab"])
+        XCTAssertTrue(layout.visible(list.devices, selected: nil, filter: .recent, recent: []).isEmpty)
+        layout.applyPaths(DeviceBook())
+        XCTAssertTrue(layout.members.isEmpty)
+    }
+
     func testFoldersSurviveRestartAndRemovalPreservesChildren() throws {
         var layout = DeviceOrganization()
         let work = try XCTUnwrap(layout.save("Work"))

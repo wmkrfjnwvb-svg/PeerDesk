@@ -7,6 +7,8 @@ use std::sync::mpsc;
 #[derive(Default)]
 pub(super) struct Controller {
     book_key: Option<String>,
+    displayed: Option<Arc<account::Directory>>,
+    reports: std::collections::HashMap<String, u64>,
     access_scope: Option<Scope>,
     access_request: Option<AccessRequest>,
     pub(super) lookup: Option<Lookup>,
@@ -54,6 +56,8 @@ impl App {
             None => Book::empty(),
         };
         self.cloud.book_key = key;
+        self.cloud.displayed = None;
+        self.cloud.reports.clear();
         self.watcher = None;
         self.watched.clear();
         self.presence = crate::gui::presence::Board::new();
@@ -348,7 +352,7 @@ impl App {
         self.queue_cloud(Job::Contact {
             scope,
             code: d.addr.clone(),
-            save: Some((d.title(), d.favorite)),
+            save: Some((d.title(), d.favorite, self.book.group_path(d.group))),
         });
     }
     pub(super) fn remove_cloud(&mut self, code: &str) {
@@ -375,188 +379,79 @@ impl App {
         });
     }
 
-    fn connect_cloud_device(&mut self, code: &str) {
-        if let Some(d) = self.book.device_at(code) {
-            self.connect_device(d.id, Intent::Remote);
+    pub(super) fn merge_directory(&mut self, dir: &Arc<account::Directory>) {
+        if self.cloud.book_key.is_none() || dir.book_version.is_none() {
             return;
         }
-        self.form.addr = code.into();
-        self.target_changed();
-        self.connect_mode = Intent::Remote;
-        self.launch.clear();
-        self.focus_password = true;
-    }
-
-    pub(super) fn cloud_directory(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let Ok(server) = self.server.server(self.s) else {
+        if self
+            .cloud
+            .displayed
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, dir))
+        {
             return;
-        };
-        let Some(scope) = self.account.scope(server) else {
-            return;
-        };
-        let (snapshot, busy) = self.account.snapshot();
-        let dir = snapshot.directory;
-        let zh = self.s.lang == Lang::Zh;
-        let now = unix_now();
-        let title = if zh {
-            "同账号设备与云端收藏"
-        } else {
-            "Account devices and cloud favorites"
-        };
-        egui::CollapsingHeader::new(text(title, font::BODY, Weight::Semibold))
-            .id_salt("account-devices")
-            .default_open(!dir.peers.is_empty() || !dir.contacts.is_empty())
-            .show(ui, |ui| {
-                if snapshot.directory_failed {
-                    ui.colored_label(
-                        p.problem.text,
-                        if zh {
-                            "设备同步失败，稍后会重试。"
-                        } else {
-                            "Device sync failed. Retrying automatically."
-                        },
-                    );
-                }
-                if dir.peers.is_empty() && dir.contacts.is_empty() {
-                    let _ = muted(
-                        ui,
-                        p,
-                        if zh {
-                            "其他设备登录此账号后会显示在这里。"
-                        } else {
-                            "Sign in on another device to see it here."
-                        },
-                    );
-                }
-                let mut row = |ui: &mut egui::Ui,
-                               code: &str,
-                               name: &str,
-                               description: &str,
-                               book: Option<bool>| {
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2((ui.available_width() - 222.).max(90.), 42.),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(text(name, font::BODY, Weight::Medium))
-                                        .truncate(),
-                                )
-                                .on_hover_text(name);
-                                ui.add(
-                                    egui::Label::new(
-                                        text(description, font::SMALL, Weight::Regular)
-                                            .color(p.muted),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(description);
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(
-                                ui,
-                                p,
-                                self.s.connect,
-                                ControlSize::Small,
-                                !code.is_empty(),
-                            )
-                            .clicked()
-                            {
-                                self.connect_cloud_device(code);
-                            }
-                            if code.is_empty() {
-                                return;
-                            }
-                            let favorite = book.unwrap_or(false);
-                            if link_button(
-                                ui,
-                                p,
-                                if favorite {
-                                    self.s.remove_favorite
-                                } else {
-                                    self.s.add_favorite
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.queue_cloud(Job::Contact {
-                                    scope: scope.clone(),
-                                    code: code.into(),
-                                    save: Some((name.into(), !favorite)),
-                                });
-                            }
-                            if book.is_some()
-                                && theme::quiet_icon(
-                                    ui,
-                                    p,
-                                    icon::X,
-                                    if zh {
-                                        "移出云端设备簿"
-                                    } else {
-                                        "Remove from cloud contacts"
-                                    },
-                                )
-                                .clicked()
-                            {
-                                self.queue_cloud(Job::Contact {
-                                    scope: scope.clone(),
-                                    code: code.into(),
-                                    save: None,
-                                });
-                            }
-                        });
-                    });
-                };
-                // 只绘制可见行，避免滚动或收到心跳时为整个通讯录创建控件。
-                let online: std::collections::HashSet<_> =
-                    dir.peers.iter().map(|p| p.code.as_str()).collect();
-                let offline: Vec<_> = dir
-                    .contacts
+        }
+        self.cloud.reports = dir
+            .peers
+            .iter()
+            .map(|p| (p.code.clone(), p.last_seen))
+            .collect();
+        if let Some(last) = &self.cloud.displayed {
+            if last.book_version == dir.book_version
+                && last
+                    .peers
                     .iter()
-                    .filter(|d| !online.contains(d.code.as_str()))
-                    .collect();
-                egui::ScrollArea::vertical()
-                    .max_height(155.)
-                    .id_salt("cloud-devices")
-                    .show_rows(ui, 42., dir.peers.len() + offline.len(), |ui, rows| {
-                        for index in rows {
-                            let Some(peer) = dir.peers.get(index) else {
-                                if let Some(d) = offline.get(index.saturating_sub(dir.peers.len()))
-                                {
-                                    row(ui, &d.code, &d.name, &d.code, Some(d.favorite));
-                                }
-                                continue;
-                            };
-                            let seen =
-                                if peer.last_seen > 0 && now.saturating_sub(peer.last_seen) < 150 {
-                                    if zh {
-                                        "在线"
-                                    } else {
-                                        "Online"
-                                    }
-                                } else if zh {
-                                    "最近登录"
-                                } else {
-                                    "Recently signed in"
-                                };
-                            let status = format!("{} · {seen}  {}", peer.platform, peer.code);
-                            let book = dir
-                                .contacts
-                                .iter()
-                                .find(|d| d.code == peer.code)
-                                .map(|d| d.favorite);
-                            row(ui, &peer.code, &peer.name, &status, book);
-                        }
-                    });
-                if secondary_button(ui, p, self.s.refresh, ControlSize::Small, !busy).clicked() {
-                    self.account.submit(account::Command::Reload);
-                }
-            });
+                    .map(|p| (&p.name, &p.platform, &p.code))
+                    .eq(dir.peers.iter().map(|p| (&p.name, &p.platform, &p.code)))
+            {
+                self.cloud.displayed = Some(dir.clone());
+                return;
+            }
+        }
+        self.book.apply_directory(dir);
+        self.cloud.displayed = Some(dir.clone());
     }
-}
 
-impl App {
+    // Presence is for display only. Authorization still requires a fresh ticket and a pinned host.
+    pub(super) fn list_status(&self, device: &Device, now: u64) -> crate::gui::presence::Presence {
+        use crate::gui::presence::Presence;
+        let status = self.presence.status(device);
+        if matches!(status, Presence::Unknown(_))
+            && self
+                .cloud
+                .reports
+                .get(&device.addr)
+                .is_some_and(|seen| *seen > 0 && now.abs_diff(*seen) < 100)
+        {
+            Presence::Online
+        } else {
+            status
+        }
+    }
+
+    pub(super) fn sync_group_changes(&mut self) {
+        let dir = self.account.snapshot().0.directory;
+        let paths: std::collections::HashMap<_, _> = dir
+            .contacts
+            .iter()
+            .map(|c| (c.code.as_str(), &c.group))
+            .collect();
+        let ids: Vec<_> = self
+            .book
+            .devices()
+            .iter()
+            .filter(|d| {
+                paths
+                    .get(d.addr.as_str())
+                    .is_some_and(|path| **path != self.book.group_path(d.group))
+            })
+            .map(|d| d.id)
+            .collect();
+        for id in ids {
+            self.sync_contact(id);
+        }
+    }
+
     fn access_failure(&mut self, saving: bool, failure: Failure) {
         let zh = self.s.lang == Lang::Zh;
         if saving {

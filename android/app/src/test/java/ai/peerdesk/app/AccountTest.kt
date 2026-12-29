@@ -6,6 +6,20 @@ import org.junit.Test
 import java.io.IOException
 
 class AccountTest {
+    @Test fun cloudDirectoryMergesByCodeAndCarriesOnlyDeviceMetadata() {
+        val mac = BookDevice("123456789","Alias",true,listOf("Work","Lab"))
+        val contacts = readBook(writeBook(listOf(mac)))
+        val peers = listOf(AccountPeer("Mac","macOS",mac.code,10),
+            AccountPeer("Mac","macOS","123456780",10),AccountPeer("Mac","macOS","",1))
+        val rows = contacts.withPeers(peers + peers)
+        assertEquals(listOf(mac.code,"123456780"),rows.map { it.code })
+        assertEquals(mac, rows.first())
+        val groups = DeviceOrganization().applyPaths(contacts)
+        assertEquals(mac.group, groups.pathNames(mac.code))
+        assertEquals(setOf("name","favorite","group"),mac.body().keys().asSequence().toSet())
+        assertTrue(groups.applyPaths(listOf(mac.copy(group=emptyList()))).members.isEmpty())
+    }
+
     @Test fun fullBookCanBeReplacedAndEditedButNotExtended() {
         val devices = List(5000) { BookDevice(it.toString().padStart(9, '0'), "😀".repeat(40), false) }
         assertEquals(devices, readBook(writeBook(devices)))
@@ -389,7 +403,7 @@ class AccountTest {
         }
         val owner = checkNotNull(client.restore())
         val peers = client.peers(owner, "Phone", "123456789")
-        assertEquals(listOf("000000002", ""), peers.peers.map { it.code })
+        assertEquals(listOf("000000002"), peers.peers.map { it.code })
     }
 
     @Test fun passwordVaultUsesVerifiedFingerprintsAndRejectsTemporaryPasswords() {

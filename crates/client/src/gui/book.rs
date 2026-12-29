@@ -231,6 +231,8 @@ fn field(s: &str) -> &str {
 #[derive(Debug, Clone)]
 pub struct Book {
     path: PathBuf,
+    synced: std::collections::HashSet<Id>,
+    synced_groups: std::collections::HashSet<Id>,
     devices: Vec<Device>,
     groups: Vec<Group>,
     /// 墓碑：删掉的设备和分组的 id、删除时间。
@@ -247,6 +249,8 @@ impl Book {
     pub fn empty() -> Self {
         Self {
             path: PathBuf::new(),
+            synced: Default::default(),
+            synced_groups: Default::default(),
             devices: Vec::new(),
             groups: Vec::new(),
             removed: Vec::new(),
@@ -398,6 +402,120 @@ impl Book {
         }
     }
 
+    pub(super) fn group_path(&self, mut group: Option<Id>) -> Vec<String> {
+        let mut path = Vec::new();
+        while let Some(g) = group.and_then(|id| self.group(id)) {
+            path.push(g.name.clone());
+            group = g.parent;
+        }
+        path.reverse();
+        path
+    }
+
+    // Project one scoped snapshot into the existing book. No synthetic connection
+    // times, fingerprints or pins. Local history remains independent of presence.
+    pub(super) fn apply_directory(&mut self, dir: &super::account::Directory) {
+        use std::collections::{HashMap, HashSet};
+        let contacts: HashMap<_, _> = dir.contacts.iter().map(|d| (d.code.as_str(), d)).collect();
+        let peers: HashMap<_, _> = dir.peers.iter().map(|p| (p.code.as_str(), p)).collect();
+        let incoming: HashSet<_> = contacts.keys().chain(peers.keys()).copied().collect();
+        let prior = std::mem::take(&mut self.synced);
+        self.devices.retain_mut(|d| {
+            if !prior.contains(&d.id) || incoming.contains(d.addr.as_str()) {
+                return true;
+            }
+            d.favorite = false;
+            d.alias.clear();
+            d.group = None;
+            d.last_used > 0 || !d.pin.is_empty() || !d.fingerprint.is_empty()
+        });
+        let mut paths: HashMap<_, _> = self
+            .groups
+            .iter()
+            .map(|g| ((g.parent, g.name.clone()), g.id))
+            .collect();
+        let mut available: HashSet<_> = self.devices.iter().map(|d| d.addr.clone()).collect();
+        for code in incoming {
+            if available.insert(code.into()) {
+                self.devices.push(Device {
+                    id: Id::random(),
+                    addr: code.into(),
+                    pin: String::new(),
+                    os: PeerOs::Unknown,
+                    name: String::new(),
+                    alias: String::new(),
+                    favorite: false,
+                    group: None,
+                    last_used: 0,
+                    modified: 0,
+                    fingerprint: String::new(),
+                    last_seen: 0,
+                });
+            }
+        }
+        let mut active_groups = HashSet::new();
+        for d in &mut self.devices {
+            let contact = contacts.get(d.addr.as_str());
+            let peer = peers.get(d.addr.as_str());
+            if contact.is_none() && peer.is_none() {
+                continue;
+            }
+            self.synced.insert(d.id);
+            if let Some(p) = peer {
+                d.name = clean(&p.name);
+                d.os = match p.platform.as_str() {
+                    "macOS" | "macos" => PeerOs::Mac,
+                    "Windows" | "windows" => PeerOs::Windows,
+                    "Linux" | "linux" => PeerOs::Linux,
+                    _ => d.os,
+                };
+            }
+            if let Some(c) = contact {
+                d.alias = clean(&c.name);
+                d.favorite = c.favorite;
+                let mut parent = None;
+                for part in &c.group {
+                    let id = *paths.entry((parent, part.clone())).or_insert_with(|| {
+                        let id = Id::random();
+                        self.groups.push(Group {
+                            id,
+                            parent,
+                            name: part.clone(),
+                            collapsed: false,
+                            modified: 0,
+                        });
+                        self.synced_groups.insert(id);
+                        id
+                    });
+                    active_groups.insert(id);
+                    parent = Some(id);
+                }
+                d.group = parent;
+            } else {
+                d.alias.clear();
+                d.favorite = false;
+                d.group = None;
+            }
+        }
+        // Keep local descendants and their ancestors if a remote group disappeared.
+        for start in self.devices.iter().filter_map(|d| d.group).chain(
+            self.groups
+                .iter()
+                .filter(|g| !self.synced_groups.contains(&g.id))
+                .filter_map(|g| g.parent),
+        ) {
+            let mut at = Some(start);
+            while let Some(id) = at {
+                if !active_groups.insert(id) {
+                    break;
+                }
+                at = self.group(id).and_then(|g| g.parent);
+            }
+        }
+        self.groups
+            .retain(|g| !self.synced_groups.contains(&g.id) || active_groups.contains(&g.id));
+        self.synced_groups.retain(|id| active_groups.contains(id));
+    }
     /// 全部设备（顺序不定，要排序的用 [`Self::recent`]、[`Self::favorites`]、[`Self::tree`]）。
     #[must_use]
     pub fn devices(&self) -> &[Device] {
@@ -877,6 +995,10 @@ impl Book {
             ));
         }
         for d in &self.devices {
+            let synced = self.synced.contains(&d.id);
+            if synced && d.last_used == 0 && d.pin.is_empty() && d.fingerprint.is_empty() {
+                continue;
+            }
             out.push_str(&format!(
                 "D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 d.id.text(),
@@ -884,9 +1006,9 @@ impl Book {
                 field(&d.pin),
                 os_key(d.os),
                 field(&d.name),
-                field(&d.alias),
-                flag(d.favorite),
-                link(d.group),
+                if synced { "-" } else { field(&d.alias) },
+                flag(!synced && d.favorite),
+                link(if synced { None } else { d.group }),
                 d.last_used,
                 d.modified,
                 field(&d.fingerprint),

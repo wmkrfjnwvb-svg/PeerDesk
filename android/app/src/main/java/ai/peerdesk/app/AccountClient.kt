@@ -33,13 +33,23 @@ internal data class Methods(val sms: Boolean, val wechat: Boolean) {
 internal const val MAX_BOOK_DEVICES = 5_000
 internal class BookFull : IOException()
 
-internal data class BookDevice(val code: String, val name: String, val favorite: Boolean) {
+internal data class BookDevice(val code: String, val name: String, val favorite: Boolean, val group: List<String>? = null) {
     init {
         require(code.matches(Regex("[0-9]{9}")))
         require(name == name.trim() && name.codePointCount(0, name.length) in 1..40 &&
             name.none(Char::isISOControl) && name.toByteArray().toString(Charsets.UTF_8) == name)
     }
-    fun body(): JSONObject = JSONObject().put("name", name).put("favorite", favorite)
+    fun body(): JSONObject = JSONObject().put("name", name).put("favorite", favorite).also { body ->
+        group?.let { body.put("group", JSONArray(it)) }
+    }
+}
+
+internal fun List<BookDevice>.withPeers(peers: List<AccountPeer>): List<BookDevice> {
+    val saved = mapTo(mutableSetOf()) { it.code }
+    return this + peers.mapNotNull {
+        if (it.code.isBlank() || !saved.add(it.code)) null
+        else BookDevice(it.code, it.name, false)
+    }
 }
 
 internal fun readBook(json: JSONObject, field: String = "devices"): List<BookDevice> {
@@ -47,7 +57,13 @@ internal fun readBook(json: JSONObject, field: String = "devices"): List<BookDev
     require(array.length() <= MAX_BOOK_DEVICES)
     val devices = List(array.length()) {
         val d = array.getJSONObject(it)
-        BookDevice(d.get("code") as String, d.get("name") as String, d.get("favorite") as Boolean)
+        val path = if (d.has("group")) d.getJSONArray("group").let { groups ->
+            require(groups.length() <= DeviceOrganization.MAX_DEPTH)
+            List(groups.length()) { i -> (groups.get(i) as String).also { part ->
+                require(part.trim() == part && part.codePointCount(0,part.length) in 1..40 && part.none(Char::isISOControl))
+            } }
+        } else null
+        BookDevice(d.get("code") as String, d.get("name") as String, d.get("favorite") as Boolean, path)
     }
     require(devices.distinctBy { it.code }.size == devices.size)
     return devices
@@ -149,7 +165,7 @@ internal class AccountTransport(
         val bytes = exchange(custom, method, url.toExternalForm(),
             bearer.orEmpty(), body?.toString().orEmpty()) ?: throw SecureConnectionFailed()
         val maxBytes = when (url.path) {
-            "/api/v1/device/peers", "/api/device/peers", "/api/v1/device/book", "/api/device/book" -> 2 * 1024 * 1024
+            "/api/v1/device/peers", "/api/device/peers", "/api/v1/device/book", "/api/device/book" -> 5 * 1024 * 1024
             else -> 256 * 1024
         }
         if (bytes.size !in 2..(2 + maxBytes)) throw IOException()
@@ -450,7 +466,9 @@ internal class AccountClient(
             require(peerCode.isEmpty() || peerCode.matches(Regex("[0-9]{9}")))
             AccountPeer(d.get("name") as String, d.get("platform") as String, peerCode, d.getLong("last_seen"))
         }
-        return AccountSnapshot(peers, next, book, lease)
+        val visible = peers.filter { it.code.isNotEmpty() && it.code != code }
+            .sortedByDescending { it.lastSeen }.distinctBy { it.code }
+        return AccountSnapshot(visible, next, book, lease)
     }
 
     @Synchronized fun logout(owner: Profile) {

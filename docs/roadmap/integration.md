@@ -2,6 +2,15 @@
 
 2026-12-16 · [当前分支与用途](../BRANCHES.md) · [按功能查实验与工作记录](README.md) · [接手说明](../HANDOFF.md)
 
+## 登录限频与账号设备列表 · 2026-12-29
+
+登录会话不代表设备。按服务器和账号隔离，按九位设备码合并同账号上报和通讯录。名称相同的设备可以共存。没有设备码的会话仍可发起控制。设备状态按最新上报展示，授权继续核对会话和指纹。客户端默认展示合并列表，账号设备的别名、收藏和分组路径经现有设备接口保存。新上报不会生成本机连接历史。空组和仅本机列表不上传。需先升级官方 PeerDeskWeb 或自建端，再更新客户端。
+
+- `cargo test --offline --locked -p peerdesk -p peerdesk-server -p peerdesk-net --features peerdesk-net/account-https --lib --no-fail-fast -- --test-threads=3` 通过，5 项按原设置忽略。包含 5000 条四层长分组与 128 个其他设备，目录接口单独使用 5 MiB 上限。普通账号响应仍为 256 KiB。
+- `cargo test --offline --locked -p peerdesk --lib -- editing_a_group device_flow::manage_devices` 验证上传字段、收藏页搜索和双击、设备 ID、刷新后历史与本机指纹、退出清空。设备行的双击测试要与上一次确认删除分开，避免 egui 合并为三击。
+- Android 运行 `gradle --offline :app:testDebugUnitTest` 选取 AccountTest、DeviceOrganizationTest、ProductStatesUiTest，35 项通过。iOS 用 Swift 解析全部源码并以合成数据运行账号、设备簿和短信模型，验证版本更新、退出清空、按码合并、分组、历史隔离及 10 秒倒计时。未在 Xcode、真实手机或用户的 Mac 上联调，未发送真实短信。
+- 发布前仍需双机实测保存、改名、切换账号及跨端移动分组。未对客户端重新统计完整行覆盖率。
+
 ## 账号设备状态与通讯录 · 2026-12-29
 
 此前每分钟更新一次通讯录，另一台设备修改收藏后要等到下次上报。现在桌面端和前台手机每 2 秒查询设备状态，按通讯录内容版本决定是否带回列表。登录、编辑和删除后立即查询。上线顺序和容量见[自建部署说明](../deploy-server.md)。

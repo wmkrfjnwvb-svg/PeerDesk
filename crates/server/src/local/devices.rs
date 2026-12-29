@@ -148,7 +148,11 @@ impl Local {
                     .map(|(_, p)| p)
                     .collect();
                 visible.sort_by_key(|p| std::cmp::Reverse(p.reported));
-                let devices: Vec<_> = visible.into_iter().take(128).map(|p| {
+                let mut seen = std::collections::HashSet::new();
+                if let Some(own) = state.presence.get(token) {
+                    seen.insert(own.code.as_str());
+                }
+                let devices: Vec<_> = visible.into_iter().filter(|p|code_ok(&p.code)&&seen.insert(p.code.as_str())).take(128).map(|p| {
                     json!({"name":p.name,"platform":p.platform,"code":p.code,"last_seen":p.last_seen})
                 }).collect();
                 result.insert("devices".into(), json!(devices));
@@ -187,6 +191,12 @@ impl Local {
                     book.remove(code);
                 } else {
                     let data = body()?;
+                    if data.as_object().is_none_or(|o| {
+                        o.keys()
+                            .any(|k| !matches!(k.as_str(), "group" | "name" | "favorite"))
+                    }) {
+                        return Err(invalid());
+                    }
                     let name = field(&data, "name")?;
                     let favorite = data
                         .get("favorite")
@@ -198,10 +208,21 @@ impl Local {
                     if !label(name) {
                         return Err(invalid());
                     }
-                    book.insert(
-                        code.into(),
-                        json!({"code":code,"name":name,"favorite":favorite}),
-                    );
+                    let mut record = json!({"code":code,"name":name,"favorite":favorite});
+                    if let Some(group) = data.get("group").or_else(|| book.get(code)?.get("group"))
+                    {
+                        let path = group.as_array().ok_or_else(invalid)?;
+                        if path.len() > 4 || path.iter().any(|v| !v.as_str().is_some_and(label)) {
+                            return Err(invalid());
+                        }
+                        if !path.is_empty() {
+                            record
+                                .as_object_mut()
+                                .ok_or_else(unavailable)?
+                                .insert("group".into(), group.clone());
+                        }
+                    }
+                    book.insert(code.into(), record);
                 }
                 self.save(&next)?;
                 state.users = next;
@@ -226,7 +247,8 @@ mod tests {
         let mut book = json!({});
         for i in 0..5000 {
             let code = format!("{i:09}");
-            book[&code] = json!({"code":code,"name":name,"favorite":false});
+            book[&code] =
+                json!({"code":code,"name":name,"favorite":false,"group":[name,name,name,name]});
         }
         state.users = json!({"alex":{"book":book}});
         let now = Instant::now();
@@ -268,7 +290,7 @@ mod tests {
         assert_eq!(snapshot["book"].as_array().unwrap().len(), 5000);
         assert!(snapshot.get("host").is_some());
         eprintln!("full directory bytes: {}", response.len());
-        assert!(response.len() > 256 * 1024);
+        assert!(response.len() > 4 * 1024 * 1024);
         let over = db.devices(&Request {
             token: Some("0".into()),
             method: "PUT".into(),
@@ -348,13 +370,15 @@ mod tests {
             .contains(&grant["ticket"]));
         let duplicate = login();
         request(&duplicate, "PUT", "device/peers", report).unwrap();
+        assert_eq!(list(&phone).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(list(&pc).unwrap(), json!([]));
         assert_eq!(access(&phone).unwrap_err().0, 404);
         request(&duplicate, "POST", "logout", json!({})).unwrap();
         request(
             &pc,
             "PUT",
             "device/book/123456789",
-            json!({"name":"My desk","favorite":true}),
+            json!({"name":"My desk","favorite":true,"group":["Office","Mac"]}),
         )
         .unwrap();
         assert_eq!(
@@ -363,10 +387,23 @@ mod tests {
         );
         let snapshot = request(&phone, "GET", "device/peers", Value::Null).unwrap();
         assert_eq!(snapshot["book"][0]["name"], "My desk");
+        assert_eq!(snapshot["book"][0]["group"], json!(["Office", "Mac"]));
         assert_eq!(
             request("other", "GET", "device/peers", Value::Null).unwrap()["book"],
             json!([])
         );
+        for extra in [
+            json!({"name":"test","favorite":true,"history":[]}),
+            json!({"name":"test","favorite":true,"group":[""]}),
+            json!({"name":"test","favorite":true,"group":["a","b","c","d","e"]}),
+        ] {
+            assert_eq!(
+                request(&pc, "PUT", "device/book/123456789", extra)
+                    .unwrap_err()
+                    .0,
+                400
+            );
+        }
         let version = snapshot["book_version"].as_str().unwrap();
         assert_eq!(version.len(), 64);
         let cached = format!("device/peers?book_version={version}");
