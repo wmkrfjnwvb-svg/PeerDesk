@@ -205,7 +205,7 @@ fn tickets_are_bound_to_their_servers_and_cloud_credentials_never_reach_custom(
     assert!(!a.state.attach(&mut custom, 1000));
     assert!(matches!(&official, Target::Device{account,..} if *account==ticket()));
     a.api.replies.insert(0, Ok(json!({})));
-    assert!(a.apply(Command::SelectServer(server), 1000).is_ok());
+    assert!(a.apply(Command::SelectServer(Some(server)), 1000).is_ok());
     assert!(a.store.saved.is_none() && a.state.profile.is_none());
     assert!(a.apply(Command::Sms("13900001122".into()), 1000).is_err());
     assert!(a
@@ -312,7 +312,7 @@ fn self_hosted_password_uses_only_custom_origin_and_token() -> Result<(), Failur
         Ok(json!({"token":token,"expires_in":86400})),
         Err(Failure::Missing),
     ]);
-    a.apply(Command::SelectServer(server), 100)?;
+    a.apply(Command::SelectServer(Some(server)), 100)?;
     a.apply(
         Command::Custom {
             server,
@@ -821,7 +821,7 @@ fn custom_poll_is_read_only_and_signout_removes_both_lists() -> Result<(), Failu
         Err(Failure::Offline),
         Ok(json!({"ok":true})),
     ]);
-    a.selected = server;
+    a.selected = Some(server);
     a.store.saved = Some("old".into());
     a.restore(100)?;
     assert!(a.api.calls.is_empty() && a.store.saved.is_none());
@@ -888,10 +888,10 @@ fn mac_startup_never_touches_credentials_until_continue() -> Result<(), Failure>
     assert!(!b.state.resume && !b.state.signed_in);
     assert_eq!(b.store.reads.get(), 1);
     assert!(b.api.calls.is_empty());
-    b.selected = Server {
+    b.selected = Some(Server {
         addr: std::net::SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
         pin: None,
-    };
+    });
     b.store.saved = Some("untouched".into());
     b.startup(Some(true), 1002)?;
     assert!(!b.state.resume && b.store.saved.is_some());
@@ -1121,7 +1121,7 @@ fn self_hosted_access_round_trip_never_uses_official_tokens_or_identifiers() -> 
         Ok(json!({"record":record})),
         Err(Failure::Unauthorized),
     ]);
-    a.selected = server;
+    a.selected = Some(server);
     a.startup(Some(true), 1000)?;
     a.apply(
         Command::Custom {
@@ -1244,5 +1244,113 @@ fn editing_a_group_sends_no_local_connection_details() -> Result<(), Failure> {
         Some(json!({"name":"Office","favorite":true,"group":["Work"]}))
     );
     assert_eq!(a.api.calls[3].0, format!("{API}/device/peers"));
+    Ok(())
+}
+
+#[test]
+fn offline_custom_logout_then_official_sms_uses_only_the_official_origin() -> Result<(), Failure> {
+    let server = Server {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+        pin: Some([3; 32]),
+    };
+    let token = format!("s1.{}", "1".repeat(64));
+    let mut a = worker([
+        Ok(json!({"token":token,"expires_in":600})),
+        Err(Failure::Offline), // the old console is down during sign-out
+        Err(Failure::Offline), // the first official request fails independently
+        Ok(picture_fixture("id", false)),
+        Ok(json!({"challenge":"ok"})),
+        Ok(tokens(1)),
+        Ok(me()),
+    ]);
+    a.selected = Some(server);
+    a.startup(Some(true), 1000)?;
+    let send = || Command::Sms("13900001122".into());
+    assert_eq!(a.apply(send(), 1001), Err(Failure::Invalid));
+    assert!(a.api.calls.is_empty());
+    a.apply(
+        Command::Custom {
+            server,
+            url: "https://private.test".into(),
+            user: "test".into(),
+            password: "synthetic".into(),
+        },
+        1002,
+    )?;
+    assert!(a.state.scope(server, 1002).is_some());
+    a.code = Some("123456789".into());
+    a.host_pin = Some("25".repeat(32));
+    a.apply(Command::SelectServer(Some(OFFICIAL_SERVER)), 1003)?;
+    assert_eq!(a.api.calls[1].0, "https://private.test/api/logout");
+    assert_eq!(a.api.calls[1].1.as_deref(), Some(token.as_str()));
+    assert!(a.state.scope(server, 1003).is_none());
+    assert!(a.code.as_deref().is_none_or(str::is_empty) && a.host_pin.is_none());
+    assert_eq!(a.apply(send(), 1004), Err(Failure::Offline));
+    assert!(matches!(a.state.sms, SmsStep::Idle));
+    a.apply(send(), 1006)?;
+    assert!(matches!(a.state.sms, SmsStep::Picture(_)));
+    a.apply(Command::VerifyCaptcha("ABC23".into()), 1008)?;
+    for (url, bearer, _) in &a.api.calls[2..] {
+        assert_eq!(url, "https://api.peerdesk.cn/api/v1/auth/sms/send");
+        assert!(bearer.is_none());
+    }
+    assert_eq!(a.api.calls[2], a.api.calls[3]);
+    a.apply(Command::Login("001234".into()), 1010)?;
+    assert!(a.state.ready(1010));
+    assert!(a.state.scope(server, 1010).is_none());
+    assert_eq!(a.store.reads.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn only_the_selected_sign_in_form_can_initiate_a_login() -> Result<(), Failure> {
+    let custom = Server {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+        pin: None,
+    };
+    let credentials = || Command::Custom {
+        server: custom,
+        url: "https://office.test".into(),
+        user: "test".into(),
+        password: "synthetic".into(),
+    };
+    let sms = || Command::Sms("13900001122".into());
+    let mut a = worker([
+        Ok(picture_fixture("before-switch", false)),
+        Err(Failure::Offline),
+        Ok(json!({"token":format!("s1.{}", "a".repeat(64)),"expires_in":240})),
+        Ok(json!({})),
+        Ok(json!({"challenge":"after-switch"})),
+    ]);
+    a.startup(Some(false), 100)?;
+    a.apply(sms(), 100)?;
+    assert!(matches!(a.state.sms, SmsStep::Picture(_)));
+    a.apply(Command::SelectServer(None), 101)?;
+    assert!(matches!(a.state.sms, SmsStep::Idle));
+    for command in [
+        Command::VerifyCaptcha("12345".into()),
+        Command::RefreshCaptcha,
+        sms(),
+        Command::Continue,
+    ] {
+        assert_eq!(a.apply(command, 102), Err(Failure::Invalid));
+    }
+    assert_eq!(a.api.calls.len(), 1);
+    assert_eq!(a.apply(credentials(), 103), Err(Failure::Custom));
+    assert_eq!(a.selected, Some(custom));
+    assert_eq!(a.apply(sms(), 104), Err(Failure::Invalid));
+    a.apply(credentials(), 105)?;
+    assert_eq!(a.api.calls[1], a.api.calls[2]);
+    assert_eq!(a.api.calls[1].0, "https://office.test/api/login");
+    assert_eq!(
+        a.api.calls[1].2,
+        Some(json!({"username":"test","password":"synthetic"}))
+    );
+    a.apply(Command::SelectServer(Some(OFFICIAL_SERVER)), 106)?;
+    assert!(a.apply(credentials(), 107).is_err());
+    assert_eq!(a.selected, Some(OFFICIAL_SERVER));
+    a.apply(sms(), 108)?;
+    assert!(matches!(a.state.sms, SmsStep::Sent { .. }));
+    assert_eq!(a.api.calls.len(), 5);
     Ok(())
 }

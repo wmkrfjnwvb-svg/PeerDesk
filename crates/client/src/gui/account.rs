@@ -30,7 +30,7 @@ pub(super) fn valid_code(value: &str) -> bool {
     value.len() == 6 && value.bytes().all(|n| n.is_ascii_digit())
 }
 
-fn console_url(input: &str) -> Result<String, Failure> {
+pub(super) fn console_url(input: &str) -> Result<String, Failure> {
     let mut url = reqwest::Url::parse(input.trim()).map_err(|_| Failure::Console)?;
     let host = url
         .host_str()
@@ -57,6 +57,7 @@ pub(super) enum Failure {
     Unauthorized,
     Invalid,
     Offline,
+    Sms(peerdesk_net::https::sms::Failure),
     Protocol,
     Limited,
     BookFull,
@@ -82,7 +83,7 @@ pub(super) enum Command {
         password: String,
     },
     ClearCustom,
-    SelectServer(Server),
+    SelectServer(Option<Server>),
     Data(Job),
 }
 
@@ -217,11 +218,8 @@ impl Keychain {
         crate::remote::default_data_dir().join("login-available")
     }
     fn startup() -> Option<bool> {
-        cfg!(target_os = "macos").then(|| match std::fs::read(Self::hint()).as_deref() {
-            Ok(b"1") => true,
-            Ok(_) => false,
-            Err(_) => crate::remote::default_data_dir().join("profiles").is_dir(),
-        })
+        cfg!(target_os = "macos")
+            .then(|| matches!(std::fs::read(Self::hint()).as_deref(), Ok(b"1")))
     }
     fn remember(available: bool) {
         if cfg!(target_os = "macos") {
@@ -285,7 +283,7 @@ struct Worker<A, V> {
     grant: Option<Grant>,
     expires: u64,
     generation: u64,
-    selected: Server,
+    selected: Option<Server>,
     code: Option<String>,
     host_pin: Option<String>,
 }
@@ -302,20 +300,30 @@ impl<A: Transport, V: Store> Worker<A, V> {
             grant: None,
             expires: 0,
             generation: 0,
-            selected: OFFICIAL_SERVER,
+            selected: Some(OFFICIAL_SERVER),
             code: None,
             host_pin: None,
         }
     }
+    fn official(&self) -> bool {
+        self.selected
+            .is_some_and(|s| s.addr == OFFICIAL_SERVER.addr)
+    }
+    fn current_scope(&self, now: u64) -> Option<Scope> {
+        self.state.scope(self.selected?, now)
+    }
     fn startup(&mut self, prompt: Option<bool>, now: u64) -> Result<(), Failure> {
+        if !self.official() {
+            return Ok(());
+        }
         if let Some(available) = prompt {
-            self.state.resume = available && self.selected.addr == OFFICIAL_SERVER.addr;
+            self.state.resume = available;
             return Ok(());
         }
         self.restore(now)
     }
     fn restore(&mut self, now: u64) -> Result<(), Failure> {
-        if self.selected.addr != OFFICIAL_SERVER.addr {
+        if !self.official() {
             return self.clear();
         }
         self.refresh = self.store.read()?;
@@ -434,8 +442,30 @@ impl<A: Transport, V: Store> Worker<A, V> {
         self.state.valid_to = 0;
         self.store.replace(None)
     }
+    // None 表示已选自建，等待地址。该状态既不能发短信，也不能连接上一台服务器。
+    fn select_server(&mut self, next: Option<Server>, now: u64) -> Result<(), Failure> {
+        if self.selected == next {
+            return Ok(());
+        }
+        if self.state.signed_in {
+            let _ = self.apply(Command::Logout, now);
+        } else if self.state.resume && self.clear().is_err() {
+            // 本地钥匙串不可用也必须完成切换。此时内存中的旧会话已经清空。
+            log::warn!("could not remove the previous sign-in credential");
+        }
+        self.clear_custom();
+        self.reset_sms();
+        // 新服务必须重新登记，不能沿用旧服务分配的设备码或上报指纹。
+        if let Some(code) = &mut self.code {
+            code.clear();
+        }
+        self.host_pin = None;
+        self.state = State::default();
+        self.selected = next;
+        Ok(())
+    }
     fn apply(&mut self, command: Command, now: u64) -> Result<(), Failure> {
-        if self.selected.addr != OFFICIAL_SERVER.addr
+        if !self.official()
             && !matches!(
                 command,
                 Command::SelectServer(_)
@@ -449,18 +479,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
             return Err(Failure::Invalid);
         }
         match command {
-            Command::SelectServer(server) => {
-                if self.selected == server {
-                    return Ok(());
-                }
-                if self.state.signed_in {
-                    let _ = self.apply(Command::Logout, now);
-                }
-                self.clear_custom();
-                self.reset_sms();
-                self.selected = server;
-                self.clear()
-            }
+            Command::SelectServer(next) => self.select_server(next, now),
             Command::Continue => {
                 if !self.state.resume || self.state.signed_in {
                     return Err(Failure::Invalid);
@@ -498,8 +517,8 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 self.reset_sms();
                 self.sync(now)
             }
-            Command::Reload if self.selected.addr != OFFICIAL_SERVER.addr => {
-                if self.state.custom_user(self.selected, now).is_none() {
+            Command::Reload if !self.official() => {
+                if self.current_scope(now).is_none() {
                     self.drop_custom();
                     return Err(Failure::Unauthorized);
                 }
@@ -549,9 +568,9 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 user,
                 password,
             } => {
-                if server.addr == OFFICIAL_SERVER.addr
-                    || server != self.selected
-                    || self.state.signed_in
+                if self.official()
+                    || server.addr == OFFICIAL_SERVER.addr
+                    || server.addr.port() == 0
                     || self.state.custom.is_some()
                     || user.trim().is_empty()
                     || password.is_empty()
@@ -559,6 +578,8 @@ impl<A: Transport, V: Store> Worker<A, V> {
                     return Err(Failure::Console);
                 }
                 let endpoint = console_url(&url)?;
+                // 启动页只提交一次已验证并保存的服务器选择和凭据，避免两次排队间穿插旧请求。
+                self.select_server(Some(server), now)?;
                 let base = endpoint
                     .strip_suffix("/login")
                     .ok_or(Failure::Console)?
@@ -670,7 +691,7 @@ pub(super) struct Account {
 }
 
 impl Account {
-    pub fn new(repaint: Repaint, disabled: bool, selected: Server) -> Self {
+    pub fn new(repaint: Repaint, disabled: bool, selected: Option<Server>) -> Self {
         let (tx, rx) = mpsc::channel();
         let (feedback, failures) = mpsc::channel();
         let tickets = Tickets::default();
@@ -682,6 +703,9 @@ impl Account {
                 .spawn(move || {
                     let mut worker = Worker::new(http::Https::default(), Keychain);
                     worker.selected = selected;
+                    if worker.official() {
+                        worker.state.error = worker.startup(Keychain::startup(), unix_now()).err();
+                    }
                     worker.run(rx, &writer, repaint, feedback);
                 })
                 .is_err()
@@ -708,7 +732,10 @@ impl Account {
         }
         if matches!(
             cmd,
-            Command::Logout | Command::ClearCustom | Command::SelectServer(_)
+            Command::Logout
+                | Command::ClearCustom
+                | Command::SelectServer(_)
+                | Command::Custom { .. }
         ) {
             out.state = State::default();
         }
@@ -747,7 +774,6 @@ impl<A: Transport, V: Store> Worker<A, V> {
         repaint: Repaint,
         feedback: mpsc::Sender<(bool, Failure)>,
     ) {
-        self.state.error = self.startup(Keychain::startup(), unix_now()).err();
         writer.publish(&self.state, true);
         let mut next = self.next_check(unix_now());
         let mut peers_due = std::time::Instant::now() + cloud::PEER_INTERVAL;
@@ -757,7 +783,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
             // 同步密码、读取设备等操作不延后续签。到点时优先检查 JWT 与套餐。
             let delay = next.saturating_sub(now).min(3600);
             let active = self.state.signed_in || self.state.custom.is_some();
-            let polling = self.code.is_some() && self.state.scope(self.selected, now).is_some();
+            let polling = self.code.is_some() && self.current_scope(now).is_some();
             let mut wait = Duration::from_secs(delay.max(1));
             if polling {
                 wait = wait.min(peers_due.saturating_duration_since(std::time::Instant::now()));

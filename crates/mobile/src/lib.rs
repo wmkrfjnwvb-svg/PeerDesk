@@ -391,6 +391,10 @@ fn resolve_server(server: &str) -> Result<Server, String> {
     if peerdesk_net::rendezvous::ServerAddr::is_official_host(host, port) {
         return Ok(OFFICIAL_SERVER);
     }
+    let domain = host.trim_end_matches('.').to_ascii_lowercase();
+    if domain == "peerdesk.cn" || domain.ends_with(".peerdesk.cn") {
+        return Err(invalid());
+    }
     let port = port.unwrap_or(DEFAULT_PORT);
     let addr = if let Ok(ip) = host.parse::<IpAddr>() {
         SocketAddr::new(ip, port)

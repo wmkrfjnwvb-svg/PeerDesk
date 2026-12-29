@@ -57,10 +57,10 @@ impl ServerAddr {
 
     #[must_use]
     pub fn is_official_host(host: &str, port: Option<u16>) -> bool {
-        // 旧官方域名仅用作保存设置的别名。保留指纹，信令不再发往账号 API。
-        (host.eq_ignore_ascii_case(OFFICIAL_HOST) && port.unwrap_or(OFFICIAL_PORT) == OFFICIAL_PORT)
-            || (host.eq_ignore_ascii_case("api.peerdesk.cn")
-                && port.unwrap_or(DEFAULT_PORT) == DEFAULT_PORT)
+        host.strip_suffix('.')
+            .unwrap_or(host)
+            .eq_ignore_ascii_case(OFFICIAL_HOST)
+            && port.unwrap_or(OFFICIAL_PORT) == OFFICIAL_PORT
     }
 }
 
@@ -170,8 +170,7 @@ mod tests {
         for text in [
             "signal.peerdesk.cn",
             "SIGNAL.PEERDESK.CN:443",
-            "api.peerdesk.cn",
-            "API.PEERDESK.CN:4433",
+            "signal.peerdesk.cn.:443",
         ] {
             let addr = text.parse::<ServerAddr>().unwrap();
             assert_eq!(addr, OFFICIAL_SERVER.addr);
@@ -180,6 +179,8 @@ mod tests {
             assert_eq!(addr.socket(), None);
         }
         for text in [
+            "api.peerdesk.cn",
+            "API.PEERDESK.CN:4433",
             "api.peerdesk.cn:9443",
             "api.peerdesk.cn.example",
             "peerdesk.cn",

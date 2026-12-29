@@ -2148,9 +2148,8 @@ fn server_receives_matching_real_records_after_viewer_closes() {
     let host_dir = root.join("host");
     let ctrl_dir = root.join("controller");
     let settings = ServerSettings {
-        addr: server.addr.to_string(),
+        addr: Some(server.addr.to_string()),
         pin: to_hex(&server.pin.unwrap()),
-        account: String::new(),
     };
     settings.save(&host_dir).unwrap();
     settings.save(&ctrl_dir).unwrap();

@@ -126,14 +126,14 @@ impl<A: Transport, V: Store> Worker<A, V> {
         body: Option<Value>,
         now: u64,
     ) -> Result<Value, Failure> {
-        if self.selected.addr == OFFICIAL_SERVER.addr {
+        if self.official() {
             return self.authorized(path, method, body, now);
         }
         let c = self
             .state
             .custom
             .as_ref()
-            .filter(|c| c.server == self.selected && now < c.until)
+            .filter(|c| Some(c.server) == self.selected && now < c.until)
             .ok_or(Failure::Unauthorized)?;
         let response = self
             .api
@@ -150,7 +150,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
         record: Option<String>,
         now: u64,
     ) -> Result<Option<String>, Failure> {
-        if self.state.scope(self.selected, now).as_ref() != Some(scope) {
+        if self.current_scope(now).as_ref() != Some(scope) {
             return Err(Failure::Invalid);
         }
         let base = match scope {
@@ -265,7 +265,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
         if let Some(pin) = self.host_pin.as_ref().filter(|_| !code.is_empty()) {
             report.insert("fingerprint".into(), json!(pin));
         }
-        if self.selected.addr != OFFICIAL_SERVER.addr {
+        if !self.official() {
             report.insert("platform".into(), json!(std::env::consts::OS));
         }
         let peers = self.device_api(
@@ -329,7 +329,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
         code: &str,
         now: u64,
     ) -> Result<Option<RemoteSecret>, Failure> {
-        if !valid_code9(code) || self.state.scope(self.selected, now).as_ref() != Some(scope) {
+        if !valid_code9(code) || self.current_scope(now).as_ref() != Some(scope) {
             return Err(Failure::Invalid);
         }
         let data = match self.device_api(
@@ -452,9 +452,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
                 );
             }
             Job::Contact { scope, code, save } => {
-                if self.state.scope(self.selected, now).as_ref() != Some(&scope)
-                    || !valid_code9(&code)
-                {
+                if self.current_scope(now).as_ref() != Some(&scope) || !valid_code9(&code) {
                     return Err(Failure::Invalid);
                 }
                 if save.is_some() && self.state.directory.full_for(&code) {
@@ -481,7 +479,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
         self.poll_directory(now)
     }
     pub(super) fn poll_directory(&mut self, now: u64) -> Result<(), Failure> {
-        if self.state.scope(self.selected, now).is_some() {
+        if self.current_scope(now).is_some() {
             if let Some(code) = self.code.clone() {
                 let name = crate::local::device_name();
                 self.directory(&name, &code, now)?;

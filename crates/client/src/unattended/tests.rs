@@ -478,7 +478,7 @@ fn an_agent_restart_never_changes_a_custom_server_to_the_public_one() {
         peerdesk_net::rendezvous::OFFICIAL_SERVER
     );
     let mut settings = ServerSettings {
-        addr: "127.0.0.1:9".into(),
+        addr: Some("127.0.0.1:9".into()),
         ..ServerSettings::default()
     };
     settings.save(&agent).unwrap();
@@ -536,7 +536,7 @@ fn agent_accepts_only_memory_authorization_and_ignores_old_local_passwords() {
     assert!(run_agent(&base, &agent, 0, &AtomicBool::new(true), None).is_err());
     // 不连真服务器：服务器设置指向本机一个没人的端口，登记失败不影响被控
     ServerSettings {
-        addr: "127.0.0.1:9".into(),
+        addr: Some("127.0.0.1:9".into()),
         ..ServerSettings::default()
     }
     .save(&agent)
@@ -609,7 +609,7 @@ fn agent_command() {
 fn agent_says_why_it_stopped() {
     let base = temp("portbusy");
     ServerSettings {
-        addr: "127.0.0.1:9".into(),
+        addr: Some("127.0.0.1:9".into()),
         ..ServerSettings::default()
     }
     .save(&agent_dir(&base))
@@ -743,7 +743,7 @@ fn install_copies_the_installers_server() {
     let base = temp("copyserver");
     let user = temp("copyserver-user");
     ServerSettings {
-        addr: "10.0.0.1:4433".into(),
+        addr: Some("10.0.0.1:4433".into()),
         ..ServerSettings::default()
     }
     .save(&user)
@@ -751,7 +751,7 @@ fn install_copies_the_installers_server() {
     let mut ok = |_: &Command| Ok((true, String::new()));
     service_with(&["install".into()], &mut Vec::new(), &base, &user, &mut ok).unwrap();
     assert_eq!(
-        ServerSettings::load(&agent_dir(&base)).addr,
+        ServerSettings::load(&agent_dir(&base)).address(),
         "10.0.0.1:4433"
     );
 }

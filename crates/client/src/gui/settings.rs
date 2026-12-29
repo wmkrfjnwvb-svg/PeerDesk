@@ -3,7 +3,7 @@
 //! 默认用官方服务器（[`OFFICIAL_SERVER`]），桌面客户端先登录，再自动登记设备。
 //! 自建服务器的用户在登录页或设置的“高级”里填自己的地址；清空地址就回到官方服务器。
 //!
-//! 文件三行：自己的服务器 `地址:端口`（空着表示官方服务器）、服务器指纹（可以空着）、会员令牌（可以空着）。
+//! 只保存地址和可选的服务器指纹。账号凭据由登录会话提供。
 
 use std::path::{Path, PathBuf};
 
@@ -18,12 +18,10 @@ pub const FILE: &str = "server.txt";
 /// 服务器设置。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerSettings {
-    /// 自己的服务器 `地址:端口`，空着表示用官方服务器。
-    pub addr: String,
+    /// None 是默认官方。Some("") 表示已选自建、尚未提交服务器地址。
+    pub addr: Option<String>,
     /// 服务器指纹，空着表示不核对。
     pub pin: String,
-    /// 会员令牌，空着表示免费用户。
-    pub account: String,
 }
 
 impl ServerSettings {
@@ -42,52 +40,63 @@ impl ServerSettings {
         };
         let mut lines = text.lines().map(str::trim);
         Ok(Self {
-            addr: lines.next().unwrap_or_default().to_owned(),
+            addr: Some(lines.next().unwrap_or_default().to_owned()),
             pin: lines.next().unwrap_or_default().to_owned(),
-            account: lines.next().unwrap_or_default().to_owned(),
         })
+    }
+
+    #[must_use]
+    pub fn self_hosted() -> Self {
+        Self {
+            addr: Some(String::new()),
+            pin: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn address(&self) -> &str {
+        self.addr.as_deref().unwrap_or_default().trim()
     }
 
     /// 保存到数据目录。
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        if self.addr.is_none() {
+            return match std::fs::remove_file(path(dir)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+        }
         std::fs::create_dir_all(dir)?;
         std::fs::write(
             path(dir),
-            format!(
-                "{}\n{}\n{}\n",
-                self.addr.trim(),
-                self.pin.trim(),
-                self.account.trim()
-            ),
+            format!("{}\n{}\n", self.address(), self.pin.trim()),
         )
     }
 
-    /// 是否填了自己的服务器（没填就用官方服务器）。
+    /// 只有明确选择官方服务才可使用手机号登录。无效地址仍留在自建表单。
     #[must_use]
     pub fn is_custom(&self) -> bool {
-        !self.addr.trim().is_empty()
+        self.addr.is_some() && self.address().parse().ok() != Some(OFFICIAL_SERVER.addr)
     }
 
     /// 要用的服务器：填了自己的就用自己的，没填用官方服务器。自己的填错了给出错误说明
     /// （不悄悄换成官方服务器：用户明确要自建，就该知道没生效）。
     pub fn server(&self, s: &Strings) -> Result<Server, String> {
-        if !self.is_custom() {
+        if self.addr.is_none() {
             return Ok(OFFICIAL_SERVER);
         }
         Ok(Server {
             addr: self
-                .addr
-                .trim()
+                .address()
                 .parse()
-                .or_else(|_| parse_addr(&self.addr, s.err_bad_server).map(Into::into))?,
+                .or_else(|_| parse_addr(self.address(), s.err_bad_server).map(Into::into))?,
             pin: parse_pin(&self.pin, s)?,
         })
     }
 
-    /// 改回官方服务器：清空自己的地址和指纹（会员令牌留着，它跟着账户，不跟着服务器）。
+    /// 恢复默认官方设置。
     pub fn use_official(&mut self) {
-        self.addr.clear();
-        self.pin.clear();
+        *self = Self::default();
     }
 }
 
@@ -197,27 +206,28 @@ mod tests {
 
         let fp = "ab".repeat(32);
         let set = ServerSettings {
-            addr: " 203.0.113.5:4433 ".into(),
+            addr: Some(" 203.0.113.5:4433 ".into()),
             pin: fp.clone(),
-            account: "pdk1-token".into(),
         };
         set.save(&dir).unwrap();
         let back = ServerSettings::load(&dir);
-        assert_eq!(back.addr, "203.0.113.5:4433");
-        assert_eq!(back.account, "pdk1-token");
+        assert_eq!(back.address(), "203.0.113.5:4433");
+        assert_eq!(
+            std::fs::read_to_string(path(&dir)).unwrap().lines().count(),
+            2
+        );
         let server = back.server(&ZH).unwrap();
         assert_eq!(server.addr, "203.0.113.5:4433".parse().unwrap());
         assert_eq!(server.pin, Some([0xab; 32]));
 
         let bad = ServerSettings {
-            addr: "nope".into(),
+            addr: Some("nope".into()),
             ..ServerSettings::default()
         };
         assert_eq!(bad.server(&ZH), Err(ZH.err_bad_server.to_owned()));
         let bad_pin = ServerSettings {
-            addr: "1.2.3.4".into(),
+            addr: Some("1.2.3.4".into()),
             pin: "zz".into(),
-            ..ServerSettings::default()
         };
         assert_eq!(bad_pin.server(&ZH), Err(ZH.err_bad_pin.to_owned()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -237,13 +247,13 @@ mod tests {
     #[test]
     fn explicit_official_hostname_keeps_manual_pin() {
         let settings = ServerSettings {
-            addr: " api.peerdesk.cn:4433 ".into(),
+            addr: Some(" signal.peerdesk.cn:443 ".into()),
             pin: "07".repeat(32),
-            ..ServerSettings::default()
         };
         let server = settings.server(&ZH).unwrap();
         assert_eq!(server.addr, OFFICIAL_SERVER.addr);
         assert_eq!(server.pin, Some([7; 32]));
+        assert!(!settings.is_custom());
     }
 
     #[test]
@@ -254,12 +264,16 @@ mod tests {
         let fresh = ServerSettings::load(&dir);
         assert!(!fresh.is_custom());
         assert_eq!(fresh.server(&ZH), Ok(OFFICIAL_SERVER));
-        // 只有空白也算没填
-        let blank = ServerSettings {
-            addr: "  ".into(),
-            ..ServerSettings::default()
-        };
-        assert_eq!(blank.server(&EN), Ok(OFFICIAL_SERVER));
+        // 用户明确切换自建后，即使地址尚未填写，重启也不能落回官方。
+        ServerSettings::self_hosted().save(&dir).unwrap();
+        let pending = ServerSettings::try_load(&dir).unwrap();
+        assert!(pending.is_custom());
+        assert!(pending.server(&EN).is_err());
+        ServerSettings::default().save(&dir).unwrap();
+        assert_eq!(
+            ServerSettings::try_load(&dir).unwrap().server(&EN),
+            Ok(OFFICIAL_SERVER)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -268,9 +282,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("peerdesk-custom-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mine = ServerSettings {
-            addr: "198.51.100.7:5000".into(),
+            addr: Some("198.51.100.7:5000".into()),
             pin: "cd".repeat(32),
-            account: "pdk1-token".into(),
         };
         mine.save(&dir).unwrap();
         let mut loaded = ServerSettings::load(&dir);
@@ -278,15 +291,19 @@ mod tests {
         let server = loaded.server(&ZH).unwrap();
         assert_ne!(server, OFFICIAL_SERVER);
         assert_eq!(server.addr, "198.51.100.7:5000".parse().unwrap());
-        // 清空：回到官方服务器，存盘后再读也是；会员令牌留着
+        // 切回官方时不留下自建地址或指纹。
         loaded.use_official();
         loaded.save(&dir).unwrap();
         let again = ServerSettings::load(&dir);
         assert!(!again.is_custom());
         assert_eq!(again.server(&ZH), Ok(OFFICIAL_SERVER));
+        assert_eq!(again, ServerSettings::default());
+        assert!(!path(&dir).exists());
+        // 再次选择官方是幂等操作。
+        again.save(&dir).unwrap();
         assert_eq!(
-            (again.pin.as_str(), again.account.as_str()),
-            ("", "pdk1-token")
+            ServerSettings::try_load(&dir).unwrap(),
+            ServerSettings::default()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

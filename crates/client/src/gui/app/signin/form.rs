@@ -28,7 +28,6 @@ pub(super) struct Dialog {
     pub command: Option<Command>,
     pub jump: bool,
     pub official: bool,
-    pub save_server: bool,
     pub close: bool,
 }
 
@@ -62,7 +61,7 @@ impl Editor {
         if action == Action::Send {
             self.resend_failed = matches!(state.sms, SmsStep::Sent { .. }) && self.error.is_some();
         }
-        self.focus = Some(if self.custom.is_some() {
+        self.focus = Some(if self.custom.is_some() || self.server_draft.is_some() {
             if self.error == Some(Failure::Console) {
                 Field::Url
             } else {
@@ -104,12 +103,13 @@ impl Editor {
         }
         if self.at_launch {
             let mut result = Dialog::default();
-            let height =
-                if self.offers_resume(state) || (state.signed_in && self.server_draft.is_none()) {
-                    300.
-                } else {
-                    452.
-                };
+            let height = if self.server_draft.is_some() {
+                584.
+            } else if self.offers_resume(state) || state.signed_in {
+                300.
+            } else {
+                452.
+            };
             startup::page(ctx, p, s, height, |ui| {
                 let (title, caption) = if self.offers_resume(state) {
                     (
@@ -120,7 +120,7 @@ impl Editor {
                             "Use the sign-in saved on this Mac."
                         },
                     )
-                } else if self.custom.is_some() && self.server_draft.is_none() {
+                } else if self.server_draft.is_some() {
                     if zh {
                         ("登录自建服务器", "使用安装时创建的账号")
                     } else {
@@ -130,15 +130,11 @@ impl Editor {
                         )
                     }
                 } else {
-                    match (self.server_draft.is_some(), state.signed_in, zh) {
-                        (true, _, true) => ("自建服务器", "先填写信令地址，再登录自建账号。"),
-                        (true, _, false) => {
-                            ("Your own server", "Enter a signal address, then sign in.")
-                        }
-                        (_, true, true) => ("恢复登录", ""),
-                        (_, true, false) => ("Restore sign-in", ""),
-                        (_, _, true) => ("登录 PeerDesk", "首次登录将自动创建账号"),
-                        (_, _, false) => (
+                    match (state.signed_in, zh) {
+                        (true, true) => ("恢复登录", ""),
+                        (true, false) => ("Restore sign-in", ""),
+                        (false, true) => ("登录 PeerDesk", "首次登录将自动创建账号"),
+                        (false, false) => (
                             "Sign in to PeerDesk",
                             "Your first sign-in creates an account.",
                         ),
@@ -230,109 +226,16 @@ impl Editor {
     ) -> Dialog {
         let mut result = Dialog::default();
         let zh = s.lang == Lang::Zh;
-        if let Some(draft) = &mut self.server_draft {
-            let address = input(
-                ui,
-                p,
-                &mut self.focus,
-                Field::Address,
-                s.server_addr,
-                &mut draft.addr,
-                "192.168.1.10:4433",
-            );
-            ui.add_space(space::S12);
-            let pin = input(
-                ui,
-                p,
-                &mut self.focus,
-                Field::Pin,
-                s.server_pin,
-                &mut draft.pin,
-                "",
-            );
-            if address.changed() || pin.changed() {
-                self.save_error = None;
-            }
-            if let Some(e) = &self.save_error {
-                message(ui, p, e, true);
-            } else {
-                message(
-                    ui,
-                    p,
-                    if zh {
-                        "下一步需要 HTTPS 账号服务地址和安装时创建的账号。"
-                    } else {
-                        "Next, enter your HTTPS account URL and sign in."
-                    },
-                    false,
-                );
-            }
-            if submit(
-                ui,
-                p,
-                if zh {
-                    "使用此服务器"
-                } else {
-                    "Use this server"
-                },
-                !busy,
-            ) || enter(ui, &pin)
-                || enter(ui, &address)
-            {
-                if draft.is_custom() {
-                    result.save_server = true;
-                } else {
-                    self.save_error = Some(
-                        if zh {
-                            "请输入服务器地址。"
-                        } else {
-                            "Enter a server address."
-                        }
-                        .to_owned(),
-                    );
-                    self.focus = Some(Field::Address);
-                    ui.ctx().request_repaint();
-                }
-            }
-            if ui
-                .vertical_centered(|ui| {
-                    link_button(
-                        ui,
-                        p,
-                        if zh {
-                            "返回登录"
-                        } else {
-                            "Back to sign-in"
-                        },
-                    )
-                    .clicked()
-                })
-                .inner
-                || ui.input(|i| i.key_pressed(egui::Key::Escape))
-            {
-                self.save_error = None;
-                self.server_draft = None;
-                result.save_server = false;
-                self.focus = Some(match state.sms {
-                    SmsStep::Idle => Field::Phone,
-                    SmsStep::Picture(_) => Field::Picture,
-                    SmsStep::Sent { .. } => Field::Sms,
-                });
-            }
-            return result;
-        }
-        if let Some(server) = self.custom {
-            result.command = self.custom_fields(ui, p, zh, server, busy);
+        if self.server_draft.is_some() || self.custom.is_some() {
+            result.command = self.custom_fields(ui, p, s, busy);
             if self.at_launch {
                 ui.add_space(space::S12);
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal(|ui| {
-                        result.jump =
-                            link_button(ui, p, if zh { "修改服务器" } else { "Edit server" })
-                                .clicked();
-                        result.official = link_button(ui, p, s.use_official).clicked();
+                result.official = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        ui.vertical_centered(|ui| link_button(ui, p, s.use_official).clicked())
+                            .inner
                     })
-                });
+                    .inner;
             }
         } else if self.offers_resume(state) {
             if let Some(err) = state.error {
@@ -394,7 +297,7 @@ impl Editor {
         } else {
             result.command = self.sms_fields(ui, p, zh, state, busy);
         }
-        if self.custom.is_none() {
+        if self.custom.is_none() && self.server_draft.is_none() {
             ui.add_space(if self.at_launch {
                 space::S12
             } else {
@@ -759,16 +662,46 @@ impl Editor {
         &mut self,
         ui: &mut egui::Ui,
         p: &Palette,
-        zh: bool,
-        server: Server,
+        s: &Strings,
         busy: bool,
     ) -> Option<Command> {
-        let note = if zh {
-            "仅本次登录，不保存密码。"
-        } else {
-            "Session only. Password is not saved."
-        };
-        message(ui, p, &format!("{} · {note}", server.addr), false);
+        let zh = s.lang == Lang::Zh;
+        if let Some(draft) = &mut self.server_draft {
+            ui.add_enabled_ui(!busy, |ui| {
+                let address = input(
+                    ui,
+                    p,
+                    &mut self.focus,
+                    Field::Address,
+                    s.server_addr,
+                    draft.addr.get_or_insert_default(),
+                    "192.168.1.10:4433",
+                );
+                if enter(ui, &address) {
+                    self.focus = Some(Field::Url);
+                }
+                let fingerprint = egui::CollapsingHeader::new(s.server_pin)
+                    .id_salt("login-server-pin")
+                    .default_open(!draft.pin.is_empty())
+                    .show(ui, |ui| {
+                        input(
+                            ui,
+                            p,
+                            &mut self.focus,
+                            Field::Pin,
+                            s.server_pin,
+                            &mut draft.pin,
+                            "",
+                        )
+                    });
+                if address.changed() || fingerprint.body_returned.is_some_and(|r| r.changed()) {
+                    self.save_error = None;
+                    self.error = None;
+                }
+            });
+        } else if let Some(server) = self.custom {
+            message(ui, p, &server.addr.to_string(), false);
+        }
         let (url, user, pw) = ui
             .add_enabled_ui(!busy, |ui| {
                 let url = input(
@@ -816,10 +749,16 @@ impl Editor {
         if url.changed() || user.changed() || pw.changed() {
             self.error = None;
         }
-        if let Some(error) = self.error {
+        if let Some(error) = &self.save_error {
+            message(ui, p, error, true);
+        } else if let Some(error) = self.error {
             message(ui, p, error_text(error, zh), true);
         }
-        let enabled = !self.url.trim().is_empty()
+        let enabled = self
+            .server_draft
+            .as_ref()
+            .is_none_or(|v| !v.address().is_empty())
+            && !self.url.trim().is_empty()
             && !self.user.trim().is_empty()
             && !self.password.is_empty();
         let label = if busy {
@@ -834,6 +773,30 @@ impl Editor {
             "Sign in"
         };
         if submit(ui, p, label, !busy && enabled) || (enter(ui, &pw) && enabled) {
+            let server = if let Some(draft) = &self.server_draft {
+                match draft.server(s).and_then(|server| {
+                    if server.addr == OFFICIAL_SERVER.addr || server.addr.port() == 0 {
+                        Err(s.err_bad_server.to_owned())
+                    } else {
+                        Ok(server)
+                    }
+                }) {
+                    Ok(server) => server,
+                    Err(why) => {
+                        self.save_error = Some(why);
+                        self.focus = Some(Field::Address);
+                        return None;
+                    }
+                }
+            } else {
+                self.custom?
+            };
+            if account::console_url(&self.url).is_err() {
+                self.error = Some(Failure::Console);
+                self.focus = Some(Field::Url);
+                return None;
+            }
+            self.save_error = None;
             let password = std::mem::take(&mut self.password);
             return self.begin(
                 Action::Login,
@@ -872,7 +835,8 @@ fn send_error(error: Failure, zh: bool) -> &'static str {
                 "Connection failed. Check your network and retry."
             }
         }
-        Failure::Invalid
+        Failure::Sms(_)
+        | Failure::Invalid
         | Failure::Unauthorized
         | Failure::BookFull
         | Failure::Vault

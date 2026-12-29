@@ -152,7 +152,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
     fn submit_sms(&mut self, body: Value, refresh: bool, now: u64) -> Result<(), Failure> {
         let data = self
             .api
-            .request(&format!("{API}/auth/sms/send"), None, Some(body))?;
+            .request(peerdesk_net::https::sms::URL, None, Some(body))?;
         if data.get("captcha_required") == Some(&Value::Bool(true)) {
             let picture = Picture::parse(&data, now).ok_or(Failure::Protocol)?;
             self.challenge = None;

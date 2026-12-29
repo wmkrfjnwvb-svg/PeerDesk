@@ -287,21 +287,21 @@ fn startup_requires_matching_login_in_both_modes() {
         "bad address",
     ] {
         let config = ServerSettings {
-            addr: address.into(),
+            addr: Some(address.into()),
             ..Default::default()
         };
         let server = config.server(&ZH).ok();
         assert!(needs_account(server, &State::default()), "{address}");
     }
     let local = ServerSettings {
-        addr: "127.0.0.1:4433".into(),
+        addr: Some("127.0.0.1:4433".into()),
         ..Default::default()
     };
     assert!(needs_account(local.server(&ZH).ok(), &State::default()));
 }
 
 #[test]
-fn startup_form_stays_open_and_only_escape_from_server_returns_to_signin() {
+fn startup_self_hosted_is_password_only_and_escape_never_selects_cloud() {
     for (s, p, width) in [(&ZH, &Palette::LIGHT, 380.), (&EN, &Palette::DARK, 700.)] {
         let ctx = egui::Context::default();
         let _ = theme::install(&ctx);
@@ -332,13 +332,20 @@ fn startup_form_stays_open_and_only_escape_from_server_returns_to_signin() {
         );
         editor.server_draft = Some(ServerSettings::default());
         let _ = frame(&mut editor, &ctx, &state, p, s, width, vec![]);
-        let (labels, _) = frame(&mut editor, &ctx, &state, p, s, width, vec![escape]);
-        assert!(
-            labels.iter().any(|label| label == s.server_addr),
-            "{labels:?}"
-        );
-        assert!(editor.server_draft.is_none());
-        assert!(editor.active);
+        let (labels, cmd) = frame(&mut editor, &ctx, &state, p, s, width, vec![escape]);
+        let zh = s.lang == Lang::Zh;
+        for label in [
+            s.server_addr,
+            if zh { "用户名" } else { "Username" },
+            if zh { "密码" } else { "Password" },
+        ] {
+            assert!(labels.iter().any(|l| l == label), "{labels:?}");
+        }
+        assert!(!labels.iter().any(|label| matches!(
+            label.as_str(),
+            "手机号" | "Mobile number" | "获取验证码" | "Send code"
+        )));
+        assert!(cmd.is_none() && editor.server_draft.is_some() && editor.active);
     }
 }
 

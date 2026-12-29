@@ -1523,7 +1523,7 @@ mod tests {
         assert_eq!(server.addr, "127.0.0.1:7".parse().unwrap());
         assert_eq!(server.pin, Some(parse_hex(&fp).unwrap()));
         let official =
-            parse_host(&strings(&["--open", "--server", "api.peerdesk.cn:4433"])).unwrap();
+            parse_host(&strings(&["--open", "--server", "signal.peerdesk.cn:443"])).unwrap();
         assert_eq!(
             official.server,
             Some(peerdesk_net::rendezvous::OFFICIAL_SERVER)

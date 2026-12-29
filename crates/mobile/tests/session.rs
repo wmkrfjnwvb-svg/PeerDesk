@@ -451,14 +451,20 @@ fn device_targets_are_parsed_with_reasons() {
         "signal.peerdesk.cn",
         "SIGNAL.PEERDESK.CN:443",
         "signal。peerdesk。cn：４４３",
-        "api.peerdesk.cn",
-        "API.PEERDESK.CN:4433",
-        "api。peerdesk。cn：４４３３",
+        "signal.peerdesk.cn.",
     ] {
         assert_eq!(
             device_target(host, "123456789"),
             device_target("", "123456789")
         );
+    }
+    for host in [
+        "api.peerdesk.cn",
+        "API.PEERDESK.CN:4433",
+        "api。peerdesk。cn：４４３３",
+        "signal.peerdesk.cn:4433",
+    ] {
+        assert!(device_target(host, "123456789").is_err());
     }
     // 填了自己的服务器：用自己的
     let ViewTarget::Device { server, .. } =

@@ -2242,7 +2242,7 @@ impl App {
                 super::account::Account::new(
                     Arc::new(move || ctx.request_repaint()),
                     std::env::var_os(SELFTEST_ENV).is_some(),
-                    destination.unwrap_or(peerdesk_net::rendezvous::OFFICIAL_SERVER),
+                    destination,
                 )
             },
             signin: signin::Editor::default(),
@@ -2546,7 +2546,7 @@ impl App {
     fn connect_from_form(&mut self) {
         self.password_error = None;
         match self.form.target(self.s, self.server.server(self.s)) {
-            Ok(mut target) => {
+            Ok(target) => {
                 if self.needs_login(&target) {
                     self.focus_password = true;
                     self.signin.open_cloud();
@@ -2558,14 +2558,6 @@ impl App {
                     return;
                 }
 
-                if let Target::Device {
-                    server, account, ..
-                } = &mut target
-                {
-                    if server.addr != peerdesk_net::rendezvous::OFFICIAL_SERVER.addr {
-                        account.clone_from(&self.server.account);
-                    }
-                }
                 let pin = match target {
                     Target::Addr { .. } => self.form.pin.clone(),
                     Target::Device { .. } => String::new(),
@@ -3854,7 +3846,7 @@ impl App {
             // 现在用的是哪个服务器、连上没有（默认官方服务器，什么都不用填）
             let (state, signal) = self.connection_badge();
             let in_use = if self.server.is_custom() {
-                format!("{}  {}", s.server_custom, self.server.addr.trim())
+                format!("{}  {}", s.server_custom, self.server.address())
             } else {
                 format!(
                     "{}  {}",
@@ -3873,7 +3865,7 @@ impl App {
                 ui.add(egui::Label::new(text(&in_use, font::BODY, Weight::Medium)).truncate())
                     .on_hover_text(in_use);
             });
-            // 自建服务器、指纹、会员令牌收在“高级”里；填了自己的服务器时默认展开
+            // 自建服务器和指纹收在“高级”里；填了自己的服务器时默认展开
             let mut save = false;
             let mut official = false;
             let enabled = !self.account.snapshot().1;
@@ -3894,7 +3886,11 @@ impl App {
                         .wrap(),
                     );
                     for (label, value, secret) in [
-                        (s.server_addr, &mut self.server_draft.addr, false),
+                        (
+                            s.server_addr,
+                            self.server_draft.addr.get_or_insert_default(),
+                            false,
+                        ),
                         (s.server_pin, &mut self.server_draft.pin, false),
                     ] {
                         ui.add_space(space::S4);
@@ -3917,7 +3913,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = space::S10;
                         save |=
                             primary_button(ui, p, s.save, ControlSize::Medium, enabled).clicked();
-                        if self.server_draft.is_custom() {
+                        if !self.server_draft.address().is_empty() {
                             official = secondary_button(
                                 ui,
                                 p,
@@ -3929,7 +3925,7 @@ impl App {
                         }
                     });
                 });
-            if official {
+            if official || (save && self.server_draft.address().is_empty()) {
                 self.server_draft.use_official();
                 save = true;
             }

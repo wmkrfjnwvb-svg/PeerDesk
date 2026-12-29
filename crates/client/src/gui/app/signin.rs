@@ -5,7 +5,10 @@ mod form;
 mod startup;
 use super::*;
 use crate::gui::account::{self, Command, Failure, Membership, Picture, SmsStep, State};
-use peerdesk_net::rendezvous::{Server, OFFICIAL_SERVER};
+use peerdesk_net::{
+    https::sms::Failure as SmsFailure,
+    rendezvous::{Server, OFFICIAL_SERVER},
+};
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -31,6 +34,20 @@ pub(super) struct Editor {
     pub jump_to_server: bool,
 }
 impl Editor {
+    fn self_hosted(draft: ServerSettings) -> Self {
+        let focus = if draft.address().is_empty() {
+            form::Field::Address
+        } else {
+            form::Field::Url
+        };
+        Self {
+            at_launch: true,
+            active: true,
+            server_draft: Some(draft),
+            focus: Some(focus),
+            ..Default::default()
+        }
+    }
     pub fn open_cloud(&mut self) {
         if !self.active {
             self.focus = Some(form::Field::Phone);
@@ -42,8 +59,8 @@ impl Editor {
 
 // The saved endpoint, never an edit in progress, selects the only valid session.
 fn needs_account(server: Option<Server>, state: &State) -> bool {
-    state
-        .scope(server.unwrap_or(OFFICIAL_SERVER), unix_now())
+    server
+        .and_then(|target| state.scope(target, unix_now()))
         .is_none()
 }
 
@@ -63,22 +80,30 @@ impl Entry {
 
 impl App {
     pub(super) fn apply_server(&mut self, draft: ServerSettings, server: Server) {
+        if self.entry.selected != Some(server) {
+            self.account.submit(Command::SelectServer(Some(server)));
+        }
+        self.set_destination(draft, server);
+        self.entry.editor = None;
+    }
+    fn set_destination(&mut self, draft: ServerSettings, server: Server) {
         self.server = draft.clone();
         self.server_draft = draft;
         if self.entry.selected != Some(server) {
-            self.account.submit(Command::SelectServer(server));
             self.entry.selected = Some(server);
             self.signin = Editor::default();
             self.target_changed();
             self.password_prompt = false;
             self.page = Page::Home;
         }
-        self.entry.editor = None;
     }
     pub(super) fn show_entry(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
         let (state, busy) = self.account.snapshot();
-        let selected = self.entry.selected.unwrap_or(OFFICIAL_SERVER);
-        self.bind_book(state.book_key(selected, unix_now()));
+        self.bind_book(
+            self.entry
+                .selected
+                .and_then(|selected| state.book_key(selected, unix_now())),
+        );
         self.merge_directory(&state.directory);
         if !needs_account(self.entry.selected, &state) {
             self.entry.editor = None;
@@ -104,22 +129,19 @@ impl App {
             });
             return true;
         }
-        let custom = self
+        let official = self
             .entry
             .selected
-            .filter(|v| v.addr != OFFICIAL_SERVER.addr);
+            .is_some_and(|v| v.addr == OFFICIAL_SERVER.addr);
         let editor = self.entry.editor.get_or_insert_with(|| {
+            if !official {
+                return Editor::self_hosted(self.server.clone());
+            }
             let mut editor = Editor {
                 at_launch: true,
                 ..Default::default()
             };
-            if let Some(server) = custom {
-                editor.custom = Some(server);
-                editor.active = true;
-                editor.focus = Some(form::Field::Url);
-            } else {
-                editor.open_cloud();
-            }
+            editor.open_cloud();
             editor
         });
         let result = editor.dialog(ctx, p, s, &state, busy);
@@ -129,31 +151,28 @@ impl App {
                 Ok(()) => self.apply_server(draft, OFFICIAL_SERVER),
                 Err(_) => editor.error = Some(Failure::Vault),
             }
-        } else if result.jump {
-            editor.server_draft = Some(self.server.clone());
-            editor.focus = Some(form::Field::Address);
-            editor.save_error = None;
-        } else if result.save_server && !busy {
-            if let Some(draft) = &editor.server_draft {
-                match draft.server(s) {
-                    Ok(server)
-                        if server.addr != OFFICIAL_SERVER.addr && server.addr.port() != 0 =>
-                    {
-                        match draft.save(&self.data_dir) {
-                            Ok(()) => {
-                                let saved = draft.clone();
-                                self.apply_server(saved, server);
-                                self.page = Page::Home;
-                                ctx.request_repaint();
-                            }
-                            Err(e) => editor.save_error = Some(e.to_string()),
-                        }
-                    }
-                    Ok(_) => editor.save_error = Some(s.err_bad_server.to_owned()),
-                    Err(e) => editor.save_error = Some(e),
-                }
+        } else if result.jump && !busy {
+            let draft = ServerSettings::self_hosted();
+            if draft.save(&self.data_dir).is_err() {
+                editor.error = Some(Failure::Vault);
+                return true;
             }
+            self.server = draft.clone();
+            self.entry.selected = None;
+            *editor = Editor::self_hosted(draft);
+            self.account.submit(Command::SelectServer(None));
         } else if let Some(command) = result.command {
+            if let Command::Custom { server, .. } = &command {
+                let Some(draft) = editor.server_draft.clone() else {
+                    return true;
+                };
+                if let Err(e) = draft.save(&self.data_dir) {
+                    editor.pending = None;
+                    editor.save_error = Some(e.to_string());
+                    return true;
+                }
+                self.set_destination(draft, *server);
+            }
             self.account.submit(command);
         }
         true
@@ -188,6 +207,30 @@ pub(super) fn error_text(error: Failure, zh: bool) -> &'static str {
         Failure::Offline => (
             "无法连接账号服务，请检查网络后重试。",
             "Unable to connect. Check your network and try again.",
+        ),
+        Failure::Sms(SmsFailure::Dns) => (
+            "无法解析官方账号服务地址，请检查 DNS。",
+            "Cannot resolve the official account service. Check DNS.",
+        ),
+        Failure::Sms(SmsFailure::Tls) => (
+            "无法验证安全连接，请检查证书和系统时间。",
+            "Secure connection failed. Check the certificate and system time.",
+        ),
+        Failure::Sms(SmsFailure::ConnectTimeout) => (
+            "连接官方账号服务超时，请稍后重试。",
+            "Connection to the account service timed out. Try again later.",
+        ),
+        Failure::Sms(SmsFailure::Refused | SmsFailure::Connect | SmsFailure::Interrupted) => (
+            "未连上官方账号服务，请重试。",
+            "Could not connect to the official account service. Try again.",
+        ),
+        Failure::Sms(SmsFailure::ResponseTimeout | SmsFailure::ResponseLost) => (
+            "未收到完整回复，请稍后再试。",
+            "No complete reply received. Please wait before retrying.",
+        ),
+        Failure::Sms(SmsFailure::Service) => (
+            "短信服务暂时不可用，请稍后重试。",
+            "SMS service unavailable. Try again later.",
         ),
         Failure::Protocol | Failure::Missing => (
             "无法读取账号信息，请稍后重试。",
