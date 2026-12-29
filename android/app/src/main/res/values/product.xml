@@ -49,6 +49,7 @@
     <string name="mobile_release_note">Updates are checked only when you tap the button. Android will ask before installing.</string>
     <string name="mobile_server_title">Connection server</string>
     <string name="mobile_official_reset">Use default server</string>
-    <string name="mobile_server_save_note">Saved automatically. Accounts still use api.peerdesk.cn.</string>
+    <string name="server_address_invalid">Enter a self-hosted hostname or IP address, with an optional port.</string>
+    <string name="server_custom_note">No PeerDesk account required. Your server may require its own credentials.</string>
     <string name="official_signal_host" translatable="false">signal.peerdesk.cn</string>
 </resources>

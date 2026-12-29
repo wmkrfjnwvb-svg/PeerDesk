@@ -7,6 +7,7 @@ struct ConnectScreen: View {
     @Environment(\.verticalSizeClass) private var heightClass
     @Environment(\.locale) private var locale
     @State private var serverOpen = false
+    @State private var serverDraft = ""
     @Binding var askingPassword: Bool
     @Binding var showingAccount: Bool
     @State private var search = ""
@@ -348,10 +349,16 @@ struct ConnectScreen: View {
     private var options: some View {
         VStack(alignment: .leading, spacing: 14) {
             DisclosureGroup(isExpanded: $serverOpen) {
-                TextField("Server address", text: Binding(get: { session.form.server }, set: { session.edit(server: $0) }))
+                TextField("Server address", text: $serverDraft)
+                    .onChange(of: session.form.endpoint, initial: true) { _, value in serverDraft = value }
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .keyboardType(.URL).focused($field, equals: .server)
                     .fieldStyle(field == .server).padding(.top, 12)
+                if serverDraft != session.form.endpoint {
+                    Button("Save") { session.saveServer(serverDraft); field = nil }
+                        .frame(minHeight: 44)
+                        .disabled(!officialServer(serverDraft) && needsAccount(serverDraft, signedIn: false))
+                }
                 Text("Leave blank to use the PeerDesk server.").font(.footnote).foregroundStyle(Color.peerMuted)
             } label: {
                 Label {

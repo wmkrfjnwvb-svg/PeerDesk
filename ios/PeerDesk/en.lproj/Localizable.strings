@@ -76,3 +76,5 @@
 "11-digit mobile number" = "11-digit mobile number";
 "Case insensitive. Verify to send the SMS." = "Case insensitive. Verify to send the SMS.";
 "The 6-digit code is valid for 5 minutes." = "The 6-digit code is valid for 5 minutes.";
+"No PeerDesk account required. You can sign in to your server under Settings → Network." = "No PeerDesk account required. You can sign in to your server under Settings → Network.";
+"Enter the hostname or IP address of your own server." = "Enter the hostname or IP address of your own server.";

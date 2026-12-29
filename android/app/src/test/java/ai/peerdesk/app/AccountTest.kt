@@ -6,6 +6,17 @@ import org.junit.Test
 import java.io.IOException
 
 class AccountTest {
+    @Test fun startupOnlyOpensForAnAccountOrAValidSelfHostedAddress() {
+        for (address in listOf("", "signal.peerdesk.cn", "SIGNAL.PEERDESK.CN:443", "api.peerdesk.cn:4433",
+            "signal。peerdesk.cn：４４３", "https://wrong.example", "bad port", "host:0", "host:65536")) {
+            assertTrue(address, needsAccount(address, false))
+            assertFalse(address, needsAccount(address, true))
+        }
+        for (address in listOf("localhost", "10.0.0.1:4433", "node.example.org", "[::1]:4433")) {
+            assertFalse(address, needsAccount(address, false))
+        }
+    }
+
     @Test fun nativeCallsUseApiWhileApprovalsUseTheWebsite() {
         for (path in listOf("/auth/methods", "/auth/device/exchange", "/auth/device/refresh",
             "/auth/device/logout", "/device/me", "/device/book", "/device/book/123456789")) {

@@ -56,11 +56,6 @@ struct CloudPassword: Decodable {
     }
 }
 
-func officialServer(_ server: String) -> Bool {
-    ["", "signal.peerdesk.cn", "signal.peerdesk.cn:443", "api.peerdesk.cn", "api.peerdesk.cn:4433"]
-        .contains(server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-}
-
 struct SelfHosted {
     private let server, token: String
     private let expires: TimeInterval

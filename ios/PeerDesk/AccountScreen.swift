@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct AccountScreen: View {
+    var atLaunch = false
+    @AppStorage(PrivacyChoice.key) private var consent = ""
     @EnvironmentObject private var account: Account
     @EnvironmentObject private var session: Session
     @State private var verifying = false
@@ -32,9 +34,19 @@ struct AccountScreen: View {
                         .font(.callout).foregroundStyle(Color.peerMuted)
                 }
                 NavigationLink {
-                    SettingsScreen(session: session, network: true)
+                    if atLaunch { StartSelfHosted() }
+                    else { SettingsScreen(session: session, network: true) }
                 } label: {
                     Label("Use a self-hosted server", systemImage: "server.rack").frame(minHeight: 44)
+                }
+                .accessibilityIdentifier("account.selfHosted")
+                if atLaunch {
+                    NavigationLink {
+                        PrivacyDetails(withdraw: { consent = PrivacyChoice.declined.rawValue },
+                                       canWithdraw: session.idle && !account.busy)
+                    } label: {
+                        Label("Privacy policy", systemImage: "hand.raised").frame(minHeight: 44)
+                    }
                 }
                 Divider()
                 Text("Sign in on multiple devices to share your account list. Connecting still requires remote authorization.")
@@ -47,7 +59,7 @@ struct AccountScreen: View {
         .scrollDismissesKeyboard(.interactively)
         .background(Color.peerBackground)
         .disabled(account.busy)
-        .navigationTitle("Account")
+        .navigationTitle(atLaunch ? "PeerDesk" : "Account")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if request != nil {
@@ -243,5 +255,36 @@ struct AccountScreen: View {
         request = nil
         verifying = false
         signInError = nil
+    }
+}
+
+private struct StartSelfHosted: View {
+    @EnvironmentObject private var session: Session
+    @State private var address = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                TextField("Server address", text: $address)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    .focused($focused).fieldStyle(focused).accessibilityIdentifier("network.server")
+                if !address.isEmpty && needsAccount(address, signedIn: false) {
+                    Text("Enter the hostname or IP address of your own server.")
+                        .font(.footnote).foregroundStyle(Color.peerWarning)
+                } else {
+                    Text(verbatim: "server.example.com:4433").font(.footnote).foregroundStyle(Color.peerMuted)
+                }
+                Text("No PeerDesk account required. You can sign in to your server under Settings → Network.")
+                    .font(.callout).foregroundStyle(Color.peerMuted)
+                Button { session.saveServer(address) } label: { Label("Save", systemImage: "checkmark") }
+                    .buttonStyle(PeerActionStyle()).accessibilityIdentifier("network.save")
+                    .disabled(needsAccount(address, signedIn: false))
+            }
+            .frame(maxWidth: 480, alignment: .leading).padding(20).frame(maxWidth: .infinity)
+        }
+        .background(Color.peerBackground)
+        .navigationTitle("Use a self-hosted server")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

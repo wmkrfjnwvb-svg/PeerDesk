@@ -15,6 +15,7 @@ final class Account: ObservableObject {
     @Published private(set) var book = DeviceBook()
     @Published private(set) var organization = DeviceOrganization()
     @Published private(set) var busy = false
+    @Published private(set) var restoring = true
     @Published private(set) var message: String?
     @Published private(set) var loaded = false
     private var access = ""
@@ -62,8 +63,9 @@ final class Account: ObservableObject {
     }
 
     func restore() {
-        guard profile == nil else { return }
+        guard profile == nil else { restoring = false; return }
         perform {
+            defer { self.restoring = false }
             guard let refresh = try RefreshKey.read() else { return }
             try await self.rotate(refresh)
             try await self.fetch()

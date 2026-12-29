@@ -263,3 +263,66 @@ fn header_and_form_have_separate_rows_when_changing_steps() {
         }
     }
 }
+
+#[test]
+fn startup_blocks_official_and_invalid_settings_until_signed_in() {
+    for address in [
+        "",
+        "signal.peerdesk.cn",
+        "SIGNAL.PEERDESK.CN:443",
+        "api.peerdesk.cn:4433",
+        "bad address",
+    ] {
+        let config = ServerSettings {
+            addr: address.into(),
+            ..Default::default()
+        };
+        let server = config.server(&ZH).ok();
+        assert!(needs_account(server, false), "{address}");
+        assert!(!needs_account(server, true), "{address}");
+    }
+    let local = ServerSettings {
+        addr: "127.0.0.1:4433".into(),
+        ..Default::default()
+    };
+    assert!(!needs_account(local.server(&ZH).ok(), false));
+}
+
+#[test]
+fn startup_form_stays_open_and_only_escape_from_server_returns_to_signin() {
+    for (s, p, width) in [(&ZH, &Palette::LIGHT, 380.), (&EN, &Palette::DARK, 700.)] {
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        ctx.set_visuals(theme::visuals(p));
+        let mut editor = Editor {
+            at_launch: true,
+            ..Default::default()
+        };
+        editor.open_cloud();
+        let state = State::default();
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut editor, &ctx, &state, p, s, width, vec![]);
+        let (labels, command) = frame(&mut editor, &ctx, &state, p, s, width, vec![escape.clone()]);
+        assert!(command.is_none());
+        assert!(
+            labels.iter().any(|label| label == s.own_server),
+            "{labels:?}"
+        );
+        assert!(!labels.iter().any(|label| label == icon::X));
+        editor.server_draft = Some(ServerSettings::default());
+        let _ = frame(&mut editor, &ctx, &state, p, s, width, vec![]);
+        let (labels, _) = frame(&mut editor, &ctx, &state, p, s, width, vec![escape]);
+        assert!(
+            labels.iter().any(|label| label == s.server_addr),
+            "{labels:?}"
+        );
+        assert!(editor.server_draft.is_none());
+        assert!(editor.active);
+    }
+}

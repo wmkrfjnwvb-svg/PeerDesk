@@ -403,3 +403,5 @@
 "11-digit mobile number" = "输入 11 位手机号";
 "Case insensitive. Verify to send the SMS." = "不区分大小写，验证后发送短信。";
 "The 6-digit code is valid for 5 minutes." = "已发送 6 位短信验证码，5 分钟内有效。";
+"No PeerDesk account required. You can sign in to your server under Settings → Network." = "无需登录官方账号。自建账号可在「设置 → 网络」中登录。";
+"Enter the hostname or IP address of your own server." = "请输入自建服务器的域名或 IP 地址。";

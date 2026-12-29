@@ -48,5 +48,6 @@
     <string name="mobile_release_note">手动检查公开发布的安装包，安装前由系统请求确认。</string>
     <string name="mobile_server_title">连接服务器</string>
     <string name="mobile_official_reset">恢复官方服务器</string>
-    <string name="mobile_server_save_note">地址自动保存，账号服务仍使用 api.peerdesk.cn。</string>
+    <string name="server_address_invalid">请输入自建服务器的域名或 IP 地址，可附端口。</string>
+    <string name="server_custom_note">无需登录官方账号。自建账号可在「设置 → 网络」中登录。</string>
 </resources>

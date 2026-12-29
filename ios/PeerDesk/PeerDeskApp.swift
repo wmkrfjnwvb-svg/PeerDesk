@@ -45,6 +45,10 @@ private struct PeerDeskWorkspace: View {
             } else if let tool = session.tool {
                 ToolScreen(tool: tool, switchTool: session.switchTool(to:)) { session.stop() }
                     .id(ObjectIdentifier(tool))
+            } else if !AppRuntime.offline && account.restoring {
+                ProgressView()
+            } else if !AppRuntime.previewHome && needsAccount(session.form.endpoint, signedIn: account.profile != nil) {
+                NavigationStack { AccountScreen(atLaunch: true) }
             } else {
                 Home(session: session)
             }

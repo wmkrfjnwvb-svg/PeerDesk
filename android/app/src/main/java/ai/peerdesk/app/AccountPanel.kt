@@ -165,7 +165,7 @@ internal fun AccountPanel(
                     }
                 }
             }
-            if (signedOut) TextButton(selfHosted, if (smsOpen) action.align(Alignment.CenterHorizontally) else action, enabled = !busy) {
+            if (signedOut) TextButton(selfHosted, if (smsOpen) action.align(Alignment.CenterHorizontally) else action, enabled = !busy || discoverable) {
                 Text(stringResource(R.string.account_self_hosted))
             }
         }

@@ -24,7 +24,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,7 +36,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -140,16 +138,7 @@ internal fun SettingsPage(
                             }
                             SettingsTab.Network -> SettingGroup {
                                 PhoneSection(R.string.mobile_server_title, Modifier.padding(vertical = 12.dp))
-                                OutlinedTextField(ui.server, vm::setServer, Modifier.fillMaxWidth(), singleLine = true,
-                                    colors = workspaceFieldColors(), shape = RoundedCornerShape(12.dp),
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                    leadingIcon = { Icon(painterResource(R.drawable.ic_server), null, Modifier.size(20.dp)) },
-                                    label = { Text(stringResource(R.string.connect_server)) },
-                                    placeholder = { Text(stringResource(R.string.official_signal_host)) })
-                                Spacer(Modifier.height(12.dp))
-                                Hint(stringResource(R.string.connect_server_note))
-                                Spacer(Modifier.height(6.dp))
-                                Hint(stringResource(R.string.mobile_server_save_note))
+                                ServerEditor(ui.server, vm::setServer)
                                 if (ui.server.isNotBlank()) TextButton({ vm.setServer("") }, Modifier.heightIn(min = 48.dp)) {
                                     Text(stringResource(R.string.mobile_official_reset))
                                 } else Spacer(Modifier.height(12.dp))
@@ -311,13 +300,8 @@ private fun SavedPasswords(vm: PeerDeskViewModel) {
 @Composable
 private fun AboutApp(vm: PeerDeskViewModel) {
     val ctx = LocalContext.current
-    val activity = androidx.activity.compose.LocalActivity.current
     var privacy by remember { mutableStateOf(false) }
-    if (privacy) PrivacyDetails(onDismiss = { privacy = false }, withdraw = {
-        ctx.privacyChoices.edit().clear().putBoolean("accepted", false).apply()
-        ShareService.end(ctx)
-        activity?.finishAffinity()
-    })
+    if (privacy) AccountPrivacy { privacy = false }
     val scope = rememberCoroutineScope()
     val version = remember(ctx) { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName.orEmpty() }
     var checking by remember { mutableStateOf(false) }

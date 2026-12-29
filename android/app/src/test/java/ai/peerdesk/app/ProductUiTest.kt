@@ -30,6 +30,7 @@ class ProductUiTest {
     @get:Rule val app = createAndroidComposeRule<MainActivity>()
 
     @Before fun isolateLocalBook() {
+        app.activity.getSharedPreferences("peerdesk", 0).edit().putString("configured-server", "localhost").commit()
         val agree = app.activity.getString(R.string.privacy_accept)
         if (app.onAllNodesWithText(agree).fetchSemanticsNodes().isNotEmpty()) app.onNodeWithText(agree).performClick()
         // 同一 Robolectric 进程内可能保留上一个用例的模拟数据。用正式删除路径同步内存和存储。
@@ -133,7 +134,8 @@ class ProductUiTest {
         verifyPassword(true)
         icon(R.string.tab_settings).performClick()
         text(R.string.mobile_settings_network).performClick()
-        text(R.string.connect_server).performTextInput("test.invalid")
+        text(R.string.connect_server).performTextReplacement("test.invalid")
+        text(R.string.book_save).performScrollTo().performClick()
         text(R.string.tab_connect).performClick()
         verifyPassword(false)
     }

@@ -9,6 +9,9 @@ use peerdesk_net::rendezvous::{Server, OFFICIAL_SERVER};
 #[derive(Default)]
 pub(super) struct Editor {
     active: bool,
+    at_launch: bool,
+    server_draft: Option<ServerSettings>,
+    save_error: Option<String>,
     custom: Option<Server>,
     phone: String,
     answer: String,
@@ -31,6 +34,96 @@ impl Editor {
         }
         self.custom = None;
         self.active = true;
+    }
+}
+
+// 只看已保存的服务器。不能因为正在编辑地址，或手写了官方域名而跳过登录。
+fn needs_account(server: Option<Server>, signed_in: bool) -> bool {
+    !signed_in && server.is_none_or(|s| s.addr == OFFICIAL_SERVER.addr || s.addr.port() == 0)
+}
+
+pub(super) struct Entry {
+    pub selected: Option<Server>,
+    editor: Option<Editor>,
+}
+
+impl Entry {
+    pub(super) fn new(selected: Option<Server>) -> Self {
+        Self {
+            selected,
+            editor: None,
+        }
+    }
+}
+
+impl App {
+    pub(super) fn show_entry(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
+        let (state, busy) = self.account.snapshot();
+        if !needs_account(self.entry.selected, state.ready(unix_now())) {
+            self.entry.editor = None;
+            return false;
+        }
+        let s = self.s;
+        let bg = workspace_background(p);
+        egui::TopBottomPanel::top("login-titlebar")
+            .frame(egui::Frame::new().fill(bg))
+            .show(ctx, |ui| {
+                ui.set_height(size::TITLE_BAR);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(space::S12);
+                    super::super::chrome::controls(ui, p, s);
+                    super::super::chrome::drag_space(ui);
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(bg))
+            .show(ctx, |ui| {
+                if busy && self.entry.editor.is_none() {
+                    ui.centered_and_justified(|ui| {
+                        ui.spinner();
+                    });
+                }
+            });
+        super::super::chrome::resize_edges(ctx);
+        if busy && self.entry.editor.is_none() {
+            return true;
+        }
+        let editor = self.entry.editor.get_or_insert_with(|| {
+            let mut editor = Editor {
+                at_launch: true,
+                ..Default::default()
+            };
+            editor.open_cloud();
+            editor
+        });
+        let result = editor.dialog(ctx, p, s, &state, busy);
+        if result.jump {
+            editor.server_draft = Some(ServerSettings::default());
+            editor.save_error = None;
+        } else if result.save_server {
+            if let Some(draft) = &editor.server_draft {
+                match draft.server(s) {
+                    Ok(server) if !needs_account(Some(server), false) => {
+                        match draft.save(&self.data_dir) {
+                            Ok(()) => {
+                                self.server = draft.clone();
+                                self.entry.selected = Some(server);
+                                self.entry.editor = None;
+                                self.account.submit(Command::ResetSms);
+                                self.page = Page::Home;
+                                ctx.request_repaint();
+                            }
+                            Err(e) => editor.save_error = Some(e.to_string()),
+                        }
+                    }
+                    Ok(_) => editor.save_error = Some(s.err_bad_server.to_owned()),
+                    Err(e) => editor.save_error = Some(e),
+                }
+            }
+        } else if let Some(command) = result.command {
+            self.account.submit(command);
+        }
+        true
     }
 }
 

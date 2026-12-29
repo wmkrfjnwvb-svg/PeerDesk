@@ -22,6 +22,7 @@ pub(super) enum Action {
 pub(super) struct Dialog {
     pub command: Option<Command>,
     pub jump: bool,
+    pub save_server: bool,
     pub close: bool,
 }
 
@@ -361,59 +362,78 @@ impl Editor {
         };
         let width = (screen.width() - inset * 2. - space::S24).clamp(144., 364.);
         let mut result = Dialog::default();
-        let modal = egui::Modal::new(egui::Id::new("account-login"))
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(p.surface)
-                    .inner_margin(pad(inset, inset)),
-            )
-            .backdrop_color(egui::Color32::from_black_alpha(if p.dark {
-                138
+        let launch = self.at_launch;
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(p.surface)
+            .inner_margin(pad(inset, inset));
+        let content = |ui: &mut egui::Ui| {
+            ui.set_width(width);
+            // set_max_height 会重置 egui 的纵向游标，必须先约束弹窗，再排标题和滚动区。
+            let header = if launch {
+                size::TITLE_BAR + space::S12
             } else {
-                70
-            }))
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                // set_max_height 会重置 egui 的纵向游标，必须先约束弹窗，再排标题和滚动区。
-                let max_height = (screen.height() - inset * 2. - 84.).max(85.);
-                ui.set_max_height(max_height + 84.);
-                ui.spacing_mut().item_spacing = egui::vec2(space::S8, space::S6);
-                let title = match (self.custom, zh) {
+                0.
+            };
+            let max_height = (screen.height() - header - inset * 2. - 84.).max(85.);
+            ui.set_max_height(max_height + 84.);
+            ui.spacing_mut().item_spacing = egui::vec2(space::S8, space::S6);
+            let title = if self.server_draft.is_some() {
+                s.own_server
+            } else {
+                match (self.custom, zh) {
                     (None, true) => "登录 PeerDesk",
                     (None, false) => "Sign in to PeerDesk",
                     (Some(_), true) => "登录自建服务器",
                     (Some(_), false) => "Sign in to your server",
-                };
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::quiet_icon(ui, p, icon::X, s.cancel).clicked() {
-                            ui.close();
-                        }
-                        if busy {
-                            ui.spinner();
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            if width > 280. || zh {
-                                if let Some(logo) = installed_icon(ui.ctx()) {
-                                    ui.image((logo, egui::Vec2::splat(28.)));
-                                }
+                }
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !launch && theme::quiet_icon(ui, p, icon::X, s.cancel).clicked() {
+                        ui.close();
+                    }
+                    if busy {
+                        ui.spinner();
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if width > 280. || zh {
+                            if let Some(logo) = installed_icon(ui.ctx()) {
+                                ui.image((logo, egui::Vec2::splat(28.)));
                             }
-                            ui.add(
-                                egui::Label::new(text(title, font::TITLE, Weight::Semibold)).wrap(),
-                            );
-                        });
+                        }
+                        ui.add(egui::Label::new(text(title, font::TITLE, Weight::Semibold)).wrap());
                     });
                 });
-                ui.add_space(if screen.height() < 380. {
-                    space::S4
-                } else {
-                    space::S12
-                });
-                egui::ScrollArea::vertical()
+            });
+            ui.add_space(if screen.height() < 380. {
+                space::S4
+            } else {
+                space::S12
+            });
+            egui::ScrollArea::vertical()
                     .id_salt("sign-in-body")
                     .max_height(max_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        if let Some(draft) = &mut self.server_draft {
+                            message(ui, p, if zh { "填写自建信令地址，无需登录官方账号。自建账号可在设置中登录。" } else { "Enter your own signal server. You can sign in to it in Settings without a PeerDesk account." }, false);
+                            for (label, value, hint) in [
+                                (s.server_addr, &mut draft.addr, "192.168.1.10:4433"),
+                                (s.server_pin, &mut draft.pin, ""),
+                            ] {
+                                ui.add_space(space::S4);
+                                let _ = muted(ui, p, label);
+                                if big_input(ui, p, value, hint, false).changed() { self.save_error = None; }
+                            }
+                            if let Some(err) = &self.save_error { message(ui, p, err, true); }
+                            result.save_server = submit(ui, p, s.save, draft.is_custom());
+                            if ui.vertical_centered(|ui| link_button(ui, p, s.cancel).clicked()).inner
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.server_draft = None;
+                                self.focus = Some(Field::Phone);
+                            }
+                            return;
+                        }
                         if let Some(server) = self.custom {
                             result.command = self.custom_fields(ui, p, zh, server, busy);
                         } else if state.signed_in {
@@ -450,8 +470,29 @@ impl Editor {
                             result.jump = cloud_links(ui, p, s);
                         }
                     });
-            });
-        result.close = modal.should_close();
+        };
+        if launch {
+            // 登录页没有可关闭的遮罩，保留标题栏拖动和窗口控制。
+            egui::Area::new(egui::Id::new("account-startup"))
+                .anchor(
+                    egui::Align2::CENTER_CENTER,
+                    egui::vec2(0., size::TITLE_BAR * 0.5),
+                )
+                .movable(false)
+                .show(ctx, |ui| {
+                    frame.show(ui, content);
+                });
+        } else {
+            let modal = egui::Modal::new(egui::Id::new("account-login"))
+                .frame(frame)
+                .backdrop_color(egui::Color32::from_black_alpha(if p.dark {
+                    138
+                } else {
+                    70
+                }))
+                .show(ctx, content);
+            result.close = modal.should_close();
+        }
         result
     }
 

@@ -338,17 +338,9 @@ internal fun ConnectionOptions(ui: UiState, vm: PeerDeskViewModel) {
                 onToggle = vm::toggleAdvanced,
             )
             if (ui.advancedOpen) {
-                OutlinedTextField(
-                    value = ui.server,
-                    onValueChange = vm::setServer,
-                    shape = ControlShape,
-                    label = { Text(stringResource(R.string.connect_server)) },
-                    placeholder = { Text(stringResource(R.string.connect_server_hint)) },
-                    supportingText = { Text(stringResource(R.string.connect_server_note)) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                )
+                Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
+                    ServerEditor(ui.server, vm::setServer)
+                }
             }
             HorizontalDivider(Modifier.padding(start = 52.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.16f))
             OptionRow(

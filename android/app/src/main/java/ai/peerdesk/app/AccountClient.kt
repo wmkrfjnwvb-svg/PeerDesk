@@ -140,9 +140,26 @@ internal object PeerDeskSite : AccountApi {
         transport.call(method, path, body, bearer)
 }
 
-internal fun officialServer(server: String): Boolean = server.trim().lowercase() in setOf(
-    "", "signal.peerdesk.cn", "signal.peerdesk.cn:443", "api.peerdesk.cn", "api.peerdesk.cn:4433"
-)
+internal fun officialServer(server: String): Boolean {
+    val raw = cleanServerInput(server).trim().lowercase()
+    if (raw.isEmpty()) return true
+    val host = raw.substringBefore(':').trimEnd().removeSuffix(".")
+    val port = if (':' in raw) raw.substringAfter(':').trim().toIntOrNull() ?: return false else null
+    return (host == "signal.peerdesk.cn" && (port == null || port == 443)) ||
+        (host == "api.peerdesk.cn" && (port == null || port == 4433))
+}
+
+internal fun needsAccount(server: String, signedIn: Boolean): Boolean {
+    if (signedIn) return false
+    val raw = cleanServerInput(server).trim()
+    if (officialServer(raw)) return true
+    val bareV6 = raw.count { it == ':' } > 1 && !raw.startsWith('[')
+    val authority = if (bareV6) "[$raw]" else raw
+    val uri = try { java.net.URI("tcp://$authority") } catch (_: java.net.URISyntaxException) { return true }
+    return uri.host == null || uri.rawUserInfo != null || !uri.rawPath.isNullOrEmpty() ||
+        uri.rawQuery != null || uri.rawFragment != null || authority.endsWith(':') ||
+        (uri.port != -1 && uri.port !in 1..65535)
+}
 
 // Kept only in memory and bound to the exact signal endpoint selected during login.
 internal class SelfHosted(private val server: String, private val token: String, private val expires: Long, private val origin: URL? = null) {

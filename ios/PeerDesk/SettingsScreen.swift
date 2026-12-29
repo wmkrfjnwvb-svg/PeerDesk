@@ -262,7 +262,7 @@ struct SettingsScreen: View {
     }
 
     private var canSaveServer: Bool {
-        !customServer || (!nextServer.isEmpty && !nextServer.utf8.contains(0))
+        !customServer || !needsAccount(nextServer, signedIn: false)
     }
 
     private func saveServer() {

@@ -1,5 +1,48 @@
 import Foundation
 
+// Match pasted address separators and the two official aliases accepted by the core.
+private func normalizedServer(_ input: String) -> String {
+    let cleaned = input.filter { !"\u{200b}\u{200e}\u{200f}\u{2060}\u{feff}".contains($0) }
+    return cleaned.folding(options: .widthInsensitive, locale: nil)
+        .replacingOccurrences(of: "。", with: ".")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+}
+
+func officialServer(_ server: String) -> Bool {
+    let raw = normalizedServer(server)
+    if raw.isEmpty { return true }
+    let parts = raw.components(separatedBy: ":")
+    guard parts.count <= 2 else { return false }
+    var host = parts[0].trimmingCharacters(in: .whitespaces)
+    if host.hasSuffix(".") { host.removeLast() }
+    let port = parts.count == 2 ? Int(parts[1].trimmingCharacters(in: .whitespaces)) : nil
+    return (host == "signal.peerdesk.cn" && (parts.count == 1 || port == 443))
+        || (host == "api.peerdesk.cn" && (parts.count == 1 || port == 4433))
+}
+
+func needsAccount(_ server: String, signedIn: Bool) -> Bool {
+    if signedIn { return false }
+    let raw = normalizedServer(server)
+    guard !officialServer(raw), !raw.contains(where: { $0.isWhitespace }),
+          !raw.contains(where: { "/@?#%\\".contains($0) }) else { return true }
+    let bareV6 = !raw.hasPrefix("[") && raw.filter({ $0 == ":" }).count > 1
+    let authority = bareV6 ? "[\(raw)]" : raw
+    guard !authority.hasSuffix(":"), let url = URLComponents(string: "tcp://\(authority)"),
+          let host = url.host, !host.isEmpty, (1...65535).contains(url.port ?? 4433) else { return true }
+    if host.contains(":") {
+        var address = in6_addr()
+        return inet_pton(AF_INET6, host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), &address) != 1
+    }
+    if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+        var address = in_addr()
+        return inet_pton(AF_INET, host, &address) != 1
+    }
+    return host.split(separator: ".", omittingEmptySubsequences: false).contains { label in
+        label.isEmpty || label.first == "-" || label.last == "-" ||
+            !label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+    }
+}
+
 struct ConnectionForm {
     private var digits = ""
     var password = ""

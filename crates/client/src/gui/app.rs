@@ -308,6 +308,7 @@ struct App {
     repaint: Repaint,
     account: super::account::Account,
     signin: signin::Editor,
+    entry: signin::Entry,
     cloud: cloud::Controller,
     page: Page,
     settings_group: SettingsGroup,
@@ -2212,6 +2213,7 @@ impl App {
                 )
             },
             signin: signin::Editor::default(),
+            entry: signin::Entry::new(destination),
             cloud: cloud::Controller::default(),
             repaint: Arc::new(move || ctx2.request_repaint()),
             page: match std::env::var(PAGE_ENV).as_deref() {
@@ -3895,9 +3897,10 @@ impl App {
             if save {
                 self.status = match self.server.server(s) {
                     Err(e) => Status::error(e),
-                    Ok(_) => match self.server.save(&self.data_dir) {
+                    Ok(server) => match self.server.save(&self.data_dir) {
                         // 本机正在被控：下次开启时用新服务器登记。
                         Ok(()) => {
+                            self.entry.selected = Some(server);
                             self.toast = Some((s.saved.to_owned(), Instant::now()));
                             Status::info(s.saved)
                         }
@@ -4367,8 +4370,14 @@ impl eframe::App for App {
         if !self.selftest {
             self.check_service();
         }
-        // 默认本机可以被控制：权限齐了就自动开启（只自动开一次，之后听用户的）
-        if self.auto_host && !self.preview_mac && self.host_ready() && self.phase == HostPhase::Off
+        let p = Palette::of(ctx);
+        let locked = !self.selftest && !self.preview_mac && self.show_entry(ctx, &p);
+        // 等待官方账号恢复或用户选定自建地址，再启动本机登记。
+        if !locked
+            && self.auto_host
+            && !self.preview_mac
+            && self.host_ready()
+            && self.phase == HostPhase::Off
         {
             self.auto_host = false;
             self.start_hosting();
@@ -4382,10 +4391,28 @@ impl eframe::App for App {
             self.device_code = Some(code);
         }
         self.poll_cloud();
-        self.poll_presence(ctx);
-        self.poll_update(ctx);
+        if !locked {
+            self.poll_presence(ctx);
+            self.poll_update(ctx);
+            self.workspace(ctx, p);
+        }
+        self.session_windows(ctx, locked);
+    }
 
-        let p = Palette::of(ctx);
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        for (viewer, _) in &mut self.views {
+            viewer.stop();
+        }
+        self.views.clear();
+        if let Some(gl) = gl {
+            super::yuv::collect(gl);
+        }
+        self.stop_hosting();
+    }
+}
+
+impl App {
+    fn workspace(&mut self, ctx: &egui::Context, p: Palette) {
         if session_nav::take_settings(ctx) {
             self.page = Page::Settings;
         }
@@ -4467,6 +4494,11 @@ impl eframe::App for App {
             .show(ctx, |ui| self.status_line(ui, &p));
         self.show_toast(ctx, &p);
         self.show_history_undo(ctx, &p);
+    }
+
+    // 正在传输的文件和已打开的会话仍然需要处理关闭、进度与清理事件。
+    fn session_windows(&mut self, ctx: &egui::Context, locked: bool) {
+        let p = Palette::of(ctx);
         let s = self.s;
         let mut remembered = Vec::new();
         let mut open_files = None;
@@ -4595,9 +4627,11 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        self.connection_prompt(ctx, &p);
-        self.book_or_update_prompt(ctx, &p);
-        self.run_focus_queue(ctx);
+        if !locked {
+            self.connection_prompt(ctx, &p);
+            self.book_or_update_prompt(ctx, &p);
+            self.run_focus_queue(ctx);
+        }
         self.close_idle_quiet();
         for (r, os, name, peer_id) in remembered {
             if let Err(e) = self.book.remember(&r.addr, &r.pin, os, &name, unix_now()) {
@@ -4615,17 +4649,6 @@ impl eframe::App for App {
                 });
             }
         }
-    }
-
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        for (viewer, _) in &mut self.views {
-            viewer.stop();
-        }
-        self.views.clear();
-        if let Some(gl) = gl {
-            super::yuv::collect(gl);
-        }
-        self.stop_hosting();
     }
 }
 

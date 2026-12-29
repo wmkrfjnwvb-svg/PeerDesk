@@ -94,6 +94,10 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
     }
+    if (needsAccount(ui.server, account.owner != null)) {
+        StartupLogin(account, vm)
+        return
+    }
     LaunchedEffect(ui.profile, ui.server, ui.code, vm.customLogin) { vm.loadCloudPassword() }
     fun begin(action: DeviceAction) {
         val selected = vm.ui.value

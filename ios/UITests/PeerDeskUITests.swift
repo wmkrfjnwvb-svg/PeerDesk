@@ -28,6 +28,11 @@ final class PeerDeskUITests: XCTestCase {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"]
         }
         app.launch()
+        if previews.contains(.sms) {
+            XCTAssertTrue(app.textFields["account.phone"].waitForExistence(timeout: 10))
+            XCTAssertFalse(app.textFields["home.code"].exists)
+            return app
+        }
         let code = app.textFields["home.code"]
         guard code.waitForExistence(timeout: 10), code.value as? String == "000000001" else {
             throw FixtureUnavailable.notSeeded
@@ -452,11 +457,28 @@ final class PeerDeskUITests: XCTestCase {
     }
 
     @MainActor
+    func testStartupCanSelectSelfHostedAndReturnToOfficialSignIn() throws {
+        let app = try launch(previews: [.sms])
+        tap(app.buttons["account.selfHosted"])
+        let server = app.textFields["network.server"]
+        tap(server)
+        server.typeText("studio.invalid")
+        XCTAssertFalse(app.textFields["home.code"].exists)
+        tap(app.buttons["network.save"])
+        XCTAssertTrue(app.textFields["home.code"].waitForExistence(timeout: 5))
+        tab("Settings", in: app)
+        tap(app.buttons["Network"])
+        tap(app.switches["network.custom"].firstMatch)
+        tap(app.buttons["network.save"])
+        XCTAssertTrue(app.textFields["account.phone"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["home.code"].exists)
+    }
+
+    @MainActor
     func testImageVerificationIsSeparateFromTheSMSAndCanBeReset() async throws {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = try launch(previews: [.sms])
-        tap(app.buttons["home.account"])
         let phone = app.textFields["account.phone"]
         tap(phone)
         phone.typeText("13800138000")

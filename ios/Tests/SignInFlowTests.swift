@@ -2,6 +2,17 @@ import XCTest
 @testable import PeerDesk
 
 final class SignInFlowTests: XCTestCase {
+    func testStartupRequiresAccountUnlessUsingAValidSelfHostedServer() {
+        for endpoint in ["", "signal.peerdesk.cn", "SIGNAL.PEERDESK.CN:443", "api.peerdesk.cn:4433",
+                         "signal。peerdesk.cn：４４３", "bad port", "https://example.com", "host:0", "host:65536"] {
+            XCTAssertTrue(needsAccount(endpoint, signedIn: false), endpoint)
+            XCTAssertFalse(needsAccount(endpoint, signedIn: true), endpoint)
+        }
+        for endpoint in ["localhost", "node.example.org", "10.0.0.1:4433", "[::1]:4433"] {
+            XCTAssertFalse(needsAccount(endpoint, signedIn: false), endpoint)
+        }
+    }
+
     func testCaptchaAndSMSAreDistinctAndBoundToThePhone() throws {
         let phone = "13800138000"
         let encoded = "iVBORw0KGgoAAAANSUhEUgAAAL4AAABACAAAAACBh5IoAAAAWklEQVR4nO3OQQ0AMAgAMfybnQVE7NGQXBV03mmjA3/qS/Wl+lJ9qb5UX6ov1ZfqS/Wl+lJ9qb5UX6ov1ZfqS/Wl+lJ9qb5UX6ov1ZfqS/Wl+lJ9qb5UX6ovLSyxWxVgyMh+AAAAAElFTkSuQmCC"

@@ -3,9 +3,11 @@ import Foundation
 enum AppRuntime {
     #if DEBUG && targetEnvironment(simulator)
     static let offline = ProcessInfo.processInfo.environment["PEERDESK_OFFLINE_UI"] == "1"
+    static var previewHome: Bool { offline && !OfflinePeer.preview("SMS") }
     static let defaults = offline ? OfflinePeer.makeDefaults() : UserDefaults.standard
     #else
     static let offline = false
+    static let previewHome = false
     static let defaults = UserDefaults.standard
     #endif
 
