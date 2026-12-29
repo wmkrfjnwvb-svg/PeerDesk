@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod dialog_tests;
 mod form;
+mod startup;
 use super::*;
 use crate::gui::account::{self, Command, Failure, Membership, Picture, SmsStep, State};
 use peerdesk_net::rendezvous::{Server, OFFICIAL_SERVER};
@@ -19,6 +20,7 @@ pub(super) struct Editor {
     origin: Option<egui::Id>,
     pending: Option<form::Action>,
     resend_failed: bool,
+    validation: Option<form::Field>,
     error: Option<Failure>,
     image: Option<(Arc<egui::ColorImage>, bool, egui::TextureHandle)>,
     code: String,
@@ -64,28 +66,23 @@ impl App {
             return false;
         }
         let s = self.s;
-        let bg = workspace_background(p);
-        egui::TopBottomPanel::top("login-titlebar")
-            .frame(egui::Frame::new().fill(bg))
-            .show(ctx, |ui| {
-                ui.set_height(size::TITLE_BAR);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if busy && self.entry.editor.is_none() {
+            startup::page(ctx, p, s, 196., |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(text("PeerDesk", 24., Weight::Semibold).color(p.ink));
                     ui.add_space(space::S12);
-                    super::super::chrome::controls(ui, p, s);
-                    super::super::chrome::drag_space(ui);
+                    ui.spinner();
+                    let _ = muted(
+                        ui,
+                        p,
+                        if s.lang == Lang::Zh {
+                            "正在恢复登录…"
+                        } else {
+                            "Restoring your session…"
+                        },
+                    );
                 });
             });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(bg))
-            .show(ctx, |ui| {
-                if busy && self.entry.editor.is_none() {
-                    ui.centered_and_justified(|ui| {
-                        ui.spinner();
-                    });
-                }
-            });
-        super::super::chrome::resize_edges(ctx);
-        if busy && self.entry.editor.is_none() {
             return true;
         }
         let editor = self.entry.editor.get_or_insert_with(|| {
@@ -99,6 +96,7 @@ impl App {
         let result = editor.dialog(ctx, p, s, &state, busy);
         if result.jump {
             editor.server_draft = Some(ServerSettings::default());
+            editor.focus = Some(form::Field::Address);
             editor.save_error = None;
         } else if result.save_server {
             if let Some(draft) = &editor.server_draft {
@@ -146,7 +144,7 @@ fn error_text(error: Failure, zh: bool) -> &'static str {
     let (cn,en)=match error{
         Failure::Unauthorized=>("登录已失效，请重新登录。","Your session expired. Sign in again."),
         Failure::Invalid=>("手机号或验证码有误，或验证码已过期。","Check your phone number and code, or request a new code."),
-        Failure::Offline=>("账号服务连接失败。请检查网络、证书和服务器的后量子 TLS 配置。","Check the network, certificate and post-quantum TLS settings on the account server."),
+        Failure::Offline=>("无法连接账号服务，请检查网络后重试。","Unable to connect. Check your network and try again."),
         Failure::Protocol|Failure::Missing=>("无法读取账号信息，请稍后重试。","Unable to read your account details. Try again later."),
         Failure::Limited=>("操作过于频繁，请稍后重试。","Too many attempts. Try again later."),
         Failure::Vault=>("系统钥匙串不可用，请先解锁钥匙串。","Credential storage unavailable. Unlock your system keychain."),

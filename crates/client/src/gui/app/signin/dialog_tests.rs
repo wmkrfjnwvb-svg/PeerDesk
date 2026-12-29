@@ -314,7 +314,10 @@ fn startup_form_stays_open_and_only_escape_from_server_returns_to_signin() {
             labels.iter().any(|label| label == s.own_server),
             "{labels:?}"
         );
-        assert!(!labels.iter().any(|label| label == icon::X));
+        assert_eq!(
+            labels.iter().filter(|l| *l == icon::X).count(),
+            usize::from(!cfg!(target_os = "macos"))
+        );
         editor.server_draft = Some(ServerSettings::default());
         let _ = frame(&mut editor, &ctx, &state, p, s, width, vec![]);
         let (labels, _) = frame(&mut editor, &ctx, &state, p, s, width, vec![escape]);
@@ -324,5 +327,122 @@ fn startup_form_stays_open_and_only_escape_from_server_returns_to_signin() {
         );
         assert!(editor.server_draft.is_none());
         assert!(editor.active);
+    }
+}
+
+#[test]
+fn startup_shows_phone_code_and_sign_in_before_a_request() {
+    let mut editor = Editor {
+        at_launch: true,
+        ..Default::default()
+    };
+    editor.open_cloud();
+    let ctx = egui::Context::default();
+    let _ = theme::install(&ctx);
+    let state = State::default();
+    frame(
+        &mut editor,
+        &ctx,
+        &state,
+        &Palette::LIGHT,
+        &ZH,
+        1120.,
+        vec![],
+    );
+    let (labels, cmd) = frame(
+        &mut editor,
+        &ctx,
+        &state,
+        &Palette::LIGHT,
+        &ZH,
+        1120.,
+        vec![],
+    );
+    assert!(cmd.is_none());
+    for label in ["+86", "获取验证码", "登录", "隐私政策", ZH.own_server] {
+        assert!(labels.iter().any(|s| s == label), "{label} {labels:?}");
+    }
+}
+#[test]
+fn pasted_phone_is_normalized_before_explicit_send() {
+    let mut editor = Editor {
+        at_launch: true,
+        ..Default::default()
+    };
+    editor.open_cloud();
+    let ctx = egui::Context::default();
+    let _ = theme::install(&ctx);
+    let state = State::default();
+    let mut draw = |events| {
+        frame(
+            &mut editor,
+            &ctx,
+            &state,
+            &Palette::LIGHT,
+            &ZH,
+            1120.,
+            events,
+        )
+        .1
+    };
+    assert!(draw(vec![]).is_none());
+    assert!(draw(vec![egui::Event::Paste(" +86 (139) 0000-1122 ".into())]).is_none());
+    assert!(
+        matches!(draw(vec![device_tests::press(egui::Key::Enter)]),Some(Command::Sms(number)) if number=="13900001122")
+    );
+}
+#[test]
+fn startup_is_a_single_centered_form_across_steps() {
+    for w in [720., 1120., 1440.] {
+        let mut editor = Editor {
+            at_launch: true,
+            ..Default::default()
+        };
+        editor.open_cloud();
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        let mut state = State::default();
+        editor.phone = "13900001122".into();
+        let mut action_y = None;
+        for step in [
+            SmsStep::Idle,
+            SmsStep::Picture(Picture::fixture(false, unix_now() + 120)),
+            SmsStep::Sent { at: unix_now() },
+        ] {
+            state.sms = step;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, 600.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    editor.dialog(ctx, &Palette::LIGHT, &ZH, &state, false);
+                },
+            );
+            let mut count = 0;
+            for item in out.shapes {
+                let egui::Shape::Text(t) = item.shape else {
+                    continue;
+                };
+                let label = t.galley.text();
+                if matches!(label, "登录 PeerDesk" | "登录" | "验证并发送" | "隐私政策")
+                {
+                    let center = t.visual_bounding_rect().center();
+                    assert!(
+                        (center.x - w * 0.5).abs() < 4. && item.clip_rect.contains(center),
+                        "{w} {label} {center:?}"
+                    );
+                    count += 1;
+                    if matches!(label, "登录" | "验证并发送") {
+                        let y = *action_y.get_or_insert(center.y);
+                        assert!((center.y - y).abs() <= 1., "{label}: {y}, {center:?}");
+                    }
+                }
+            }
+            assert_eq!(count, 3);
+        }
     }
 }
