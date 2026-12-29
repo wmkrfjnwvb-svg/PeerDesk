@@ -329,6 +329,14 @@ impl Local {
     pub(crate) fn login(&self, body: &str) -> Reply {
         let input: Value = serde_json::from_str(body).map_err(|_| invalid())?;
         let (name, pass) = credentials(&input)?;
+        // 只接受本地账号和可选的本集群中继凭证。拒绝混入短信、后台或刷新凭据。
+        let fields = input.as_object().ok_or_else(invalid)?;
+        if fields
+            .keys()
+            .any(|field| !matches!(field.as_str(), "username" | "password" | "membership"))
+        {
+            return Err(invalid());
+        }
         let saved = {
             let mut s = self.state();
             if s.limit.0.elapsed() >= Duration::from_secs(60) {
@@ -526,8 +534,14 @@ mod tests {
         let mut user = json!({"username":"test","password":"not a real pass","action":"add"});
         db.manage(&user.to_string()).unwrap();
         assert!(!db.allowed(""));
+        for extra in ["phone", "challenge", "code", "refresh", "action"] {
+            let mut mixed = json!({"username":"test","password":"not a real pass"});
+            mixed[extra] = json!("synthetic");
+            assert!(matches!(db.login(&mixed.to_string()), Err((400, _))));
+        }
+        let credentials = json!({"username":user["username"],"password":user["password"]});
         let login = || {
-            serde_json::from_str::<Value>(&db.login(&user.to_string()).unwrap())
+            serde_json::from_str::<Value>(&db.login(&credentials.to_string()).unwrap())
                 .unwrap()
                 .get("token")
                 .unwrap()
@@ -597,15 +611,7 @@ mod tests {
         *user.get_mut("action").unwrap() = json!("reset");
         db.manage(&user.to_string()).unwrap();
         assert!(!db.allowed(&other));
-        req.token = Some(
-            serde_json::from_str::<Value>(&db.login(&user.to_string()).unwrap())
-                .unwrap()
-                .get("token")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        );
+        req.token = Some(login());
         assert!(db
             .password(&req, "123456789")
             .unwrap()

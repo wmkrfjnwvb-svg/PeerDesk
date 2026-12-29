@@ -4,14 +4,14 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 pub fn login(port: u16, admin: &str, member: &str) -> String {
-    let mut body = json!({"username":"fixture","password":"not a real pass","action":"add"});
+    let body = json!({"username":"fixture","password":"not a real pass","action":"add"});
     if member.is_empty() {
         assert_eq!(
             http(port, "POST", "/api/users", Some(admin), &body.to_string()).0,
             200
         );
     }
-    body["membership"] = json!(member);
+    let body = json!({"username":"fixture","password":"not a real pass","membership":member});
     let (status, response) = http(port, "POST", "/api/login", None, &body.to_string());
     assert_eq!(status, 200);
     serde_json::from_str::<Value>(&response).unwrap()["token"]
