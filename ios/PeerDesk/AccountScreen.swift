@@ -5,7 +5,7 @@ struct AccountScreen: View {
     @EnvironmentObject private var session: Session
     @State private var phone = ""
     @State private var sms: SMSChallenge?
-    @State private var smsFailed = false
+    @State private var signInError: String?
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var methods: LoginMethods?
@@ -137,9 +137,6 @@ struct AccountScreen: View {
                             Task { await sendCode(number) }
                         }.buttonStyle(PeerActionStyle()).disabled(!SMSChallenge.validPhone(phone))
                     }
-                    if smsFailed {
-                        Text("Check the number or try again in a minute.").foregroundStyle(Color.peerWarning)
-                    }
                 }
                 if methods?.wechat == true && sms == nil {
                     let title = String(localized: "Sign in with WeChat")
@@ -147,9 +144,12 @@ struct AccountScreen: View {
                         Label(title, systemImage: "arrow.up.right.square")
                             .font(.body.weight(.semibold)).frame(maxWidth: .infinity)
                     }.buttonStyle(PeerActionStyle())
-                } else if methods?.sms != true {
+                } else if methods?.sms != true && signInError == nil {
                     Label("Sign-in unavailable.", systemImage: "exclamationmark.circle")
                         .foregroundStyle(Color.peerWarning)
+                }
+                if let signInError {
+                    Text(signInError).foregroundStyle(Color.peerWarning)
                 }
                 if failed {
                     Label("Unable to open peerdesk.cn.", systemImage: "exclamationmark.circle")
@@ -228,13 +228,17 @@ struct AccountScreen: View {
         guard SMSChallenge.validPhone(number), !loading, !AppRuntime.offline else { return }
         loading = true
         defer { loading = false }
-        smsFailed = false
+        signInError = nil
         do {
             let result: SMSChallenge = try await AccountAPI.send("auth/sms/send", "POST", body: ["phone": number])
             guard !result.challenge.isEmpty else { throw AccountError.invalid }
             sms = result
             enteringCode = true
-        } catch { smsFailed = true }
+        } catch AccountError.secureConnection {
+            signInError = AccountError.secureConnectionMessage
+        } catch {
+            signInError = String(localized: "Check the number or try again in a minute.")
+        }
     }
 
     private func load() async {
@@ -243,7 +247,11 @@ struct AccountScreen: View {
         defer { loading = false; loaded = true }
         failed = false
         guard !AppRuntime.offline else { return }
-        methods = try? await AccountAPI.send("auth/methods")
+        methods = nil
+        signInError = nil
+        do { methods = try await AccountAPI.send("auth/methods") }
+        catch AccountError.secureConnection { signInError = AccountError.secureConnectionMessage }
+        catch { signInError = String(localized: "Sign-in unavailable.") }
     }
 
     private func start() {
@@ -263,7 +271,7 @@ struct AccountScreen: View {
         code = ""
         request = nil
         sms = nil
-        smsFailed = false
+        signInError = nil
         if account.profile != nil { phone = "" }
     }
 }

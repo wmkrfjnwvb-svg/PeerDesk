@@ -42,7 +42,7 @@ struct LoginRequest {
     }
 }
 
-enum AccountError: Error { case storage, unauthorized, invalid, missing }
+enum AccountError: Error { case storage, unauthorized, invalid, missing, secureConnection }
 
 struct CloudPassword: Decodable {
     let password, fingerprint: String
@@ -78,9 +78,13 @@ struct SelfHosted {
     private let expires: TimeInterval
     let origin: URL?
 
+    static func validToken(_ value: String) -> Bool {
+        value.hasPrefix("s1.") && value.utf8.count == 67 &&
+            value.dropFirst(3).allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
+    }
+
     init(server: String, token: String, expires: TimeInterval, origin: URL? = nil) throws {
-        guard !officialServer(server), token.hasPrefix("s1."), token.utf8.count == 67,
-              token.dropFirst(3).allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase }) else {
+        guard !officialServer(server), Self.validToken(token) else {
             throw AccountError.invalid
         }
         self.server = server
@@ -183,14 +187,6 @@ enum RefreshKey {
     }
 }
 
-private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 enum AccountEndpoints {
     static let website = URL(string: "https://peerdesk.cn")!
 
@@ -199,30 +195,61 @@ enum AccountEndpoints {
     }
 }
 
+// Exactly one blocking Rust request on a background queue. The account
+// actor alone decides whether a rejected authenticated request can be retried.
+struct AccountTransport: Sendable {
+    let exchange: @Sendable (Bool, String, String, String, String) -> Data?
+
+    static let native = Self { custom, method, url, bearer, body in
+        var bytes = Data(count: Int(PD_ACCOUNT_CAPACITY))
+        let count = bytes.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+            pd_account_request(custom, method, url, bearer, body,
+                               buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count)
+        }
+        guard count >= 2, count <= bytes.count else { return nil }
+        return bytes.prefix(count)
+    }
+
+    func send<T: Decodable>(_ path: String, _ method: String = "GET", bearer: String? = nil,
+                            body: [String: Any]? = nil) async throws -> T {
+        guard let url = AccountEndpoints.api(path) else { throw AccountError.invalid }
+        return try await request(custom: false, url, method, bearer: bearer, body: body)
+    }
+
+    func sendCustom<T: Decodable>(_ url: URL, _ method: String, bearer: String?,
+                                   body: [String: Any]?) async throws -> T {
+        if let bearer, !SelfHosted.validToken(bearer) { throw AccountError.invalid }
+        return try await request(custom: true, url, method, bearer: bearer, body: body)
+    }
+
+    private func request<T: Decodable>(custom: Bool, _ endpoint: URL, _ method: String, bearer: String?,
+                                       body: [String: Any]?) async throws -> T {
+        let url = endpoint.absoluteString
+        let payload = try body.map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) } ?? ""
+        let reply: Data? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: exchange(custom, method, url, bearer ?? "", payload))
+            }
+        }
+        guard let reply else { throw AccountError.secureConnection }
+        guard reply.count >= 2, reply.count <= Int(PD_ACCOUNT_CAPACITY) else { throw AccountError.invalid }
+        let status = reply.prefix(2).reduce(0) { ($0 << 8) | Int($1) }
+        return try AccountAPI.decode(reply.dropFirst(2), status: status)
+    }
+}
+
 enum AccountAPI {
     struct Reply: Decodable { let ok: Bool }
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 25
-        return URLSession(configuration: config, delegate: RefuseRedirect(), delegateQueue: nil)
-    }()
-
     static func send<T: Decodable>(_ path: String, _ method: String = "GET", bearer: String? = nil,
                                    body: [String: Any]? = nil) async throws -> T {
-        guard let url = AccountEndpoints.api(path) else { throw AccountError.invalid }
-        return try await request(url, method, bearer: bearer, body: body)
+        try await AccountTransport.native.send(path, method, bearer: bearer, body: body)
     }
 
     static func loginCustom(server: String, address: String, username: String, password: String) async throws -> SelfHosted {
         struct Reply: Decodable { let token: String; let expires_in: Int }
         guard !officialServer(server), !username.isEmpty, !password.isEmpty else { throw AccountError.invalid }
-        let reply: Reply = try await request(SelfHosted.endpoint(address), "POST", bearer: nil,
+        let reply: Reply = try await AccountTransport.native.sendCustom(SelfHosted.endpoint(address), "POST", bearer: nil,
             body: ["username": username, "password": password])
         guard (1...86400).contains(reply.expires_in) else { throw AccountError.invalid }
         return try SelfHosted(server: server, token: reply.token, expires: Date().timeIntervalSince1970 + Double(reply.expires_in), origin: SelfHosted.endpoint(address))
@@ -233,23 +260,13 @@ enum AccountAPI {
         let bearer = session.credential(for: server)
         guard !bearer.isEmpty, let origin = session.origin,
               let url = URL(string: "/api/passwords/" + code, relativeTo: origin)?.absoluteURL else { throw AccountError.invalid }
-        return try await request(url, method, bearer: bearer, body: body)
+        return try await AccountTransport.native.sendCustom(url, method, bearer: bearer, body: body)
     }
 
-    private static func request<T: Decodable>(_ url: URL, _ method: String, bearer: String?,
-                                               body: [String: Any]?) async throws -> T {
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        if let body {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        if let bearer { request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw AccountError.invalid }
-        if http.statusCode == 404 { throw AccountError.missing }
-        if http.statusCode == 401 { throw AccountError.unauthorized }
-        guard http.statusCode == 200 else { throw AccountError.invalid }
+    fileprivate static func decode<T: Decodable>(_ data: Data, status: Int) throws -> T {
+        if status == 404 { throw AccountError.missing }
+        if status == 401 { throw AccountError.unauthorized }
+        guard status == 200 else { throw AccountError.invalid }
         return try JSONDecoder().decode(T.self, from: data)
     }
 }

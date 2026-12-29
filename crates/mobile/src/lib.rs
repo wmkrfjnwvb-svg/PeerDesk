@@ -8,6 +8,8 @@
 //! - [`gesture`]：触控到鼠标的状态机。
 //! - 解码器由平台层提供（Android 的 MediaCodec），Android 受助模式另启用 OpenH264。
 
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+mod account_http;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(test, target_os = "android"))]

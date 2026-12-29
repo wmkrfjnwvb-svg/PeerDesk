@@ -24,3 +24,4 @@
 "Only permanent passwords can be saved to your signed-in server." = "Only permanent passwords can be saved to your signed-in server.";
 "Password sync failed. Sign in to the selected server and use a permanent password." = "Password sync failed. Sign in to the selected server and use a permanent password.";
 "Cannot verify the official server yet. Try again in a minute." = "Cannot verify the official server yet. Try again in a minute.";
+"Could not connect securely. Check your network, the server certificate and support for TLS 1.3 with hybrid key exchange." = "Could not connect securely. Check your network, the server certificate and support for TLS 1.3 with hybrid key exchange.";

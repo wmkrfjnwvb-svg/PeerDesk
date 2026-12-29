@@ -3,6 +3,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Blocking HTTPS for official (false) or self-hosted (true) accounts.
+// Use a worker queue, one caller-owned buffer per request, and empty
+// strings for absent bearer and JSON body. Returns 0 on
+// failure, otherwise a big-endian uint16 status followed by JSON bytes.
+// No pointer is retained and the output must not be passed to pd_free_string.
+enum { PD_ACCOUNT_CAPACITY = 2 + 256 * 1024 };
+size_t pd_account_request(bool custom, const char *method, const char *url, const char *bearer,
+                          const char *body, uint8_t *out, size_t capacity);
+
 // Handles are owned by the main thread. Packets are borrowed only for the decoder callback.
 typedef struct PDHandle PDHandle;
 typedef struct {

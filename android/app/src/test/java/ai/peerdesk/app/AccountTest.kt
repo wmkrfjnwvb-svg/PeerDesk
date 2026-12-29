@@ -14,6 +14,78 @@ class AccountTest {
         assertTrue(Approval().url.startsWith("https://peerdesk.cn/#account/android/"))
     }
 
+    @Test fun nativeHttpsPreservesUnicodeAndMapsErrorsBeforeDecodingJson() {
+        val body = JSONObject().put("name", "工作室😀")
+        var response: ByteArray? = byteArrayOf(0, 200.toByte()) + body.toString().toByteArray()
+        var calls = 0
+        val api = AccountTransport { custom, method, url, bearer, payload ->
+            assertFalse(custom)
+            calls++
+            assertEquals("PUT", method)
+            assertEquals("https://api.peerdesk.cn/api/v1/device/book/123456789", url)
+            assertEquals("a.b.c", bearer)
+            assertEquals(body.toString(), payload)
+            response
+        }
+        fun send() = api.call("PUT", "/device/book/123456789", body, "a.b.c")
+        assertEquals("工作室😀", send().getString("name"))
+        response = byteArrayOf(1, 145.toByte())
+        assertThrows(Unauthorized::class.java) { send() }
+        response = byteArrayOf(1, 148.toByte())
+        assertThrows(MissingPassword::class.java) { send() }
+        response = byteArrayOf(1, 46) + "{}".toByteArray()
+        assertThrows(IOException::class.java) { send() }
+        response = byteArrayOf(1)
+        assertThrows(IOException::class.java) { send() }
+        response = null
+        assertThrows(IOException::class.java) { send() }
+        assertEquals(6, calls)
+    }
+
+    @Test fun customHttpsUsesOnlySelfHostedCredentialsAndTheSameErrorMapping() {
+        val login = SelfHosted.endpoint("https://console.example.org:8443")
+        val token = "s1." + "a".repeat(64)
+        var calls = 0
+        val api = AccountTransport { custom, method, url, bearer, body ->
+            assertTrue(custom)
+            calls++
+            if (method == "POST") {
+                assertEquals(login.toString(), url)
+                assertTrue(bearer.isEmpty())
+                assertEquals("alice", JSONObject(body).getString("username"))
+                byteArrayOf(0, 200.toByte()) + "{}".toByteArray()
+            } else {
+                assertEquals("GET", method)
+                assertEquals("https://console.example.org:8443/api/passwords/012345678", url)
+                assertEquals(token, bearer)
+                assertTrue(body.isEmpty())
+                byteArrayOf(1, 148.toByte())
+            }
+        }
+        api.loginCustom(login, "alice", "test")
+        assertNull(api.customVault(login, token).read("012345678"))
+        assertThrows(IllegalArgumentException::class.java) { api.customVault(login, "a.b.c").read("012345678") }
+        assertEquals(2, calls)
+    }
+
+    @Test fun nativeHttpsDoesNotReplayRefreshWhenNoResponseArrives() {
+        stored = "abc.0.tag"
+        var requests = 0
+        val transport = AccountTransport { custom, method, url, auth, body ->
+            assertFalse(custom)
+            requests++
+            assertEquals("POST", method)
+            assertEquals("https://api.peerdesk.cn/api/v1/auth/device/refresh", url)
+            assertTrue(auth.isEmpty())
+            assertEquals("abc.0.tag", JSONObject(body).getString("refresh"))
+            null
+        }
+        val client = client(transport)
+        assertThrows(SecureConnectionFailed::class.java) { client.restore() }
+        assertNull(client.restore())
+        assertEquals(1, requests)
+    }
+
     @Test fun availableMethodsAreStrict() {
         assertEquals(Methods(true, false), Methods.parse(JSONObject("""{"sms":true,"wechat":false}""")))
         for (json in listOf("""{"sms":"true","wechat":true}""", """{"sms":true}""")) {

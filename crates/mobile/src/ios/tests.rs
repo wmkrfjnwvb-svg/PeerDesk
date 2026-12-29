@@ -264,3 +264,38 @@ fn tools_validate_arguments_and_release_the_failure_message_and_session_once() {
     drop(file);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn https_rejects_missing_input_or_insufficient_output_before_network() {
+    let empty = c"".as_ptr();
+    let mut buffer = vec![7; crate::account_http::CAPACITY];
+    // SAFETY: All non-null strings live throughout each invocation. The
+    // writable output buffer is distinct and has the advertised capacity.
+    unsafe {
+        assert_eq!(
+            pd_account_request(
+                false,
+                ptr::null(),
+                empty,
+                empty,
+                empty,
+                buffer.as_mut_ptr(),
+                buffer.len()
+            ),
+            0
+        );
+        assert_eq!(
+            pd_account_request(
+                true,
+                empty,
+                empty,
+                empty,
+                empty,
+                buffer.as_mut_ptr(),
+                buffer.len() - 1
+            ),
+            0
+        );
+    }
+    assert!(buffer.into_iter().all(|b| b == 7));
+}

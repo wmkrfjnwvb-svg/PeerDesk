@@ -16,7 +16,7 @@ vt100 = "=0.16.2"
 getrandom = "0.2"
 peerdesk-core.workspace = true
 # 访问端由系统解码，终端只带协议与终端显示，不运行手机本地 shell。
-peerdesk-net = { workspace = true, features = ["media", "terminal-client"] }
+peerdesk-net = { workspace = true, features = ["account-https", "media", "terminal-client"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 # 访问端解析 Annex B（取 SPS、PPS）
 peerdesk-media.workspace = true

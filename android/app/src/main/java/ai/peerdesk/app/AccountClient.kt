@@ -1,5 +1,6 @@
 package ai.peerdesk.app
 
+import android.os.Looper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -7,7 +8,6 @@ import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
-import javax.net.ssl.HttpsURLConnection
 
 private val base64 = Base64.getUrlEncoder().withoutPadding()
 internal fun challenge(secret: String): String =
@@ -91,50 +91,51 @@ internal fun interface AccountApi {
     fun call(method: String, path: String, body: JSONObject?, bearer: String?): JSONObject
 }
 
+internal class SecureConnectionFailed : IOException()
+
+// Exactly one transport attempt. Only AccountClient can retry a rejected
+// authenticated operation, and it must rotate the access token first.
+internal class AccountTransport(
+    private val exchange: (Boolean, String, String, String, String) -> ByteArray?,
+) : AccountApi {
+    override fun call(method: String, path: String, body: JSONObject?, bearer: String?) =
+        request(false, PeerDeskSite.endpoint(path), method, body, bearer)
+
+    fun loginCustom(url: URL, username: String, password: String) =
+        request(true, url, "POST", JSONObject().put("username", username).put("password", password), null)
+
+    fun customVault(origin: URL, token: String) = PasswordVault { method, code, body ->
+        require(token.matches(Regex("s1[.][a-f0-9]{64}")))
+        request(true, URL(origin, "/api/passwords/$code"), method, body, token)
+    }
+
+    private fun request(custom: Boolean, url: URL, method: String, body: JSONObject?, bearer: String?): JSONObject {
+        val bytes = exchange(custom, method, url.toExternalForm(),
+            bearer.orEmpty(), body?.toString().orEmpty()) ?: throw SecureConnectionFailed()
+        if (bytes.size !in 2..(2 + 256 * 1024)) throw IOException()
+        val status = ((bytes[0].toInt() and 255) shl 8) or (bytes[1].toInt() and 255)
+        when (status) {
+            401 -> throw Unauthorized()
+            404 -> throw MissingPassword()
+            !in 200..299 -> throw IOException()
+        }
+        return JSONObject(String(bytes, 2, bytes.size - 2, Charsets.UTF_8))
+    }
+}
+
 internal object PeerDeskSite : AccountApi {
     const val WEBSITE_HOST = "peerdesk.cn"
     const val WEBSITE = "https://$WEBSITE_HOST"
 
     fun endpoint(path: String) = URL("https://api.peerdesk.cn/api/v1$path")
 
+    val transport = AccountTransport { custom, method, url, bearer, body ->
+        check(!Looper.getMainLooper().isCurrentThread)
+        Native.accountRequest(custom, method, url, bearer, body)
+    }
+
     override fun call(method: String, path: String, body: JSONObject?, bearer: String?) =
-        request(endpoint(path), method, body, bearer)
-
-    fun loginCustom(url: URL, username: String, password: String) =
-        request(url, "POST", JSONObject().put("username", username).put("password", password), null)
-
-    fun customVault(origin: URL, token: String) = PasswordVault { method, code, body ->
-        require(token.matches(Regex("s1[.][a-f0-9]{64}")))
-        request(URL(origin, "/api/passwords/$code"), method, body, token)
-    }
-
-    private fun request(url: URL, method: String, body: JSONObject?, bearer: String?): JSONObject {
-        val connection = url.openConnection() as HttpsURLConnection
-        try {
-            with(connection) {
-                instanceFollowRedirects = false
-                useCaches = false
-                requestMethod = method
-                connectTimeout = 10000
-                readTimeout = 12000
-                if (bearer != null) setRequestProperty("Authorization", "Bearer $bearer")
-                if (body != null) {
-                    doOutput = true
-                    val bytes = body.toString().toByteArray()
-                    setRequestProperty("Content-Type", "application/json")
-                    // 流模式禁止自动重放带轮换凭据的 POST。
-                    setFixedLengthStreamingMode(bytes.size)
-                    outputStream.use { it.write(bytes) }
-                }
-                if (responseCode == 404) throw MissingPassword()
-                if (responseCode == 401) throw Unauthorized()
-                check(responseCode in 200..299)
-                return JSONObject(inputStream.bufferedReader().use { it.readText() })
-            }
-        } finally {
-            connection.disconnect()
-        }
-    }
+        transport.call(method, path, body, bearer)
 }
 
 internal fun officialServer(server: String): Boolean = server.trim().lowercase() in setOf(
@@ -148,7 +149,7 @@ internal class SelfHosted(private val server: String, private val token: String,
     }
 
     fun vault(server: String, now: Long): PasswordVault? = origin?.let {
-        credential(server, now).takeIf(String::isNotEmpty)?.let { token -> PeerDeskSite.customVault(it, token) }
+        credential(server, now).takeIf(String::isNotEmpty)?.let { token -> PeerDeskSite.transport.customVault(it, token) }
     }
 
     fun credential(endpoint: String, now: Long) = if (endpoint == server && now < expires) token else ""
@@ -166,7 +167,7 @@ internal class SelfHosted(private val server: String, private val token: String,
 
         fun login(server: String, origin: String, username: String, password: String, now: Long): SelfHosted {
             require(!officialServer(server) && username.isNotBlank() && password.isNotEmpty())
-            val reply = PeerDeskSite.loginCustom(endpoint(origin), username.trim(), password)
+            val reply = PeerDeskSite.transport.loginCustom(endpoint(origin), username.trim(), password)
             val seconds = reply.get("expires_in") as Int
             require(seconds in 1..86400)
             return SelfHosted(server, reply.get("token") as String, now + seconds * 1000L, endpoint(origin))

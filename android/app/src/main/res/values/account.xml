@@ -43,6 +43,7 @@
     <string name="account_custom_user">Username</string>
     <string name="account_custom_password">Password</string>
     <string name="account_custom_ok">Signed in to this server</string>
+    <string name="account_secure_failed">Could not connect securely. Check your network, the server certificate and support for TLS 1.3 with hybrid key exchange.</string>
     <string name="account_custom_failed">Check the address and credentials. Use the deployment key in the Server console to create an account first.</string>
     <string name="account_vip">VIP · Until %1$s</string>
     <string name="account_free">Free plan</string>

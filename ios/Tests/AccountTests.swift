@@ -14,6 +14,55 @@ final class AccountTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testOfficialHTTPSIsOffMainAndPreservesStatusCodes() async throws {
+        let transport = AccountTransport { custom, method, url, auth, body in
+            XCTAssertFalse(custom)
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(method, "POST")
+            XCTAssertEqual(url, "https://api.peerdesk.cn/api/v1/auth/device/refresh")
+            XCTAssertEqual(auth, "")
+            XCTAssertTrue(body.contains("abc.0.tag"))
+            return Data([0, 200]) + Data(#"{"challenge":"工作室😀"}"#.utf8)
+        }
+        let reply: SMSChallenge = try await transport.send("auth/device/refresh", "POST", body: ["refresh": "abc.0.tag"])
+        XCTAssertEqual(reply.challenge, "工作室😀")
+        for (status, expected) in [(401, AccountError.unauthorized), (404, .missing), (302, .invalid), (0, .secureConnection)] {
+            let rejected = AccountTransport { _, _, _, _, _ in
+                status == 0 ? nil : Data([UInt8(status >> 8), UInt8(status & 255)])
+            }
+            do {
+                let _: SMSChallenge = try await rejected.send("device/me", bearer: "a.b.c")
+                XCTFail("Accepted a failed native request")
+            } catch {
+                XCTAssertEqual(error as? AccountError, expected)
+            }
+        }
+    }
+
+    @MainActor
+    func testCustomHTTPSUsesOnlySelfHostedCredentials() async throws {
+        let token = "s1." + String(repeating: "a", count: 64)
+        let transport = AccountTransport { custom, method, url, auth, body in
+            XCTAssertTrue(custom)
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(method, "GET")
+            XCTAssertEqual(url, "https://console.example.org:8443/api/passwords/012345678")
+            XCTAssertEqual(auth, token)
+            XCTAssertTrue(body.isEmpty)
+            return Data([1, 148])
+        }
+        let url = URL(string: "https://console.example.org:8443/api/passwords/012345678")!
+        for (bearer, expected) in [(token, AccountError.missing), ("a.b.c", .invalid)] {
+            do {
+                let _: CloudPassword = try await transport.sendCustom(url, "GET", bearer: bearer, body: nil)
+                XCTFail("Accepted a missing password or invalid token")
+            } catch {
+                XCTAssertEqual(error as? AccountError, expected)
+            }
+        }
+    }
+
     func testMethodsRequireBothBooleans() throws {
         let decoder = JSONDecoder()
         let methods = try decoder.decode(LoginMethods.self, from: Data(#"{"sms":false,"wechat":true}"#.utf8))

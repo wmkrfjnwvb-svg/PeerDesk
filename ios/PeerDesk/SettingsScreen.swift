@@ -36,7 +36,7 @@ struct SettingsScreen: View {
     @State private var username = ""
     @State private var password = ""
     @State private var signingIn = false
-    @State private var failedLogin = false
+    @State private var loginError: String?
 
     init(session: Session, network: Bool = false) {
         self.session = session
@@ -322,14 +322,14 @@ struct SettingsScreen: View {
                     TextField("Username", text: $username).textInputAutocapitalization(.never)
                         .autocorrectionDisabled().fieldStyle(false)
                     SecureField("Password", text: $password).privacySensitive().fieldStyle(false)
-                    if failedLogin {
-                        Text("Check your details. Use the deployment key in the Server console to create an account first.")
-                            .font(.footnote).foregroundStyle(Color.peerWarning)
+                    if let loginError {
+                        Text(loginError).font(.footnote).foregroundStyle(Color.peerWarning)
                     }
                     Button("Sign in") {
                         let secret = password
                         password = ""
                         let server = nextServer
+                        loginError = nil
                         signingIn = true
                         Task {
                             defer { signingIn = false }
@@ -338,8 +338,11 @@ struct SettingsScreen: View {
                                 let login = try await AccountAPI.loginCustom(server: server, address: address, username: username, password: secret)
                                 guard server == session.form.endpoint else { return }
                                 session.customLogin = login
-                                failedLogin = false
-                            } catch { failedLogin = true }
+                            } catch AccountError.secureConnection {
+                                loginError = AccountError.secureConnectionMessage
+                            } catch {
+                                loginError = String(localized: "Check your details. Use the deployment key in the Server console to create an account first.")
+                            }
                         }
                     }.buttonStyle(PeerActionStyle())
                         .disabled(signingIn || username.isEmpty || password.isEmpty || address.isEmpty)

@@ -194,7 +194,7 @@ internal fun CustomSignIn(server: String, vm: PeerDeskViewModel) {
     var address by remember(server) { mutableStateOf("") }
     var user by remember(server) { mutableStateOf("") }
     var password by remember(server) { mutableStateOf("") }
-    var failed by remember(server) { mutableStateOf(false) }
+    var error by remember(server) { mutableStateOf<Int?>(null) }
     var busy by remember(server) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(stringResource(R.string.account_custom), style = MaterialTheme.typography.titleMedium)
@@ -217,9 +217,10 @@ internal fun CustomSignIn(server: String, vm: PeerDeskViewModel) {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 visualTransformation = PasswordVisualTransformation(),
                 label = { Text(stringResource(R.string.account_custom_password)) })
-            if (failed) Text(stringResource(R.string.account_custom_failed), color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall)
+            error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall) }
             PhoneButton({
+                error = null
                 busy = true
                 val secret = password
                 password = ""
@@ -231,8 +232,10 @@ internal fun CustomSignIn(server: String, vm: PeerDeskViewModel) {
                         vm.customAccount(server, account)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
+                    } catch (_: SecureConnectionFailed) {
+                        error = R.string.account_secure_failed
                     } catch (_: Exception) {
-                        failed = true
+                        error = R.string.account_custom_failed
                     } finally {
                         busy = false
                     }

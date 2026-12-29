@@ -1,12 +1,17 @@
 package ai.peerdesk.app
 
 import android.view.Surface
+import androidx.annotation.Keep
 
 /** Rust 核心（libpeerdesk_mobile.so）的 JNI 入口。类名和函数签名必须和 crates/mobile/src/android/bridge.rs 一致。 */
+@Keep
 object Native {
     init {
         System.loadLibrary("peerdesk_mobile")
     }
+
+    // Worker only. The first two bytes are the big-endian HTTP status.
+    external fun accountRequest(custom: Boolean, method: String, url: String, bearer: String, body: String): ByteArray?
 
     external fun start(
         dataDir: String, server: String, code: String, password: String, relay: String, pin: String,

@@ -3,8 +3,8 @@
 #![allow(unsafe_code)]
 
 use crate::share::Host;
-use jni::objects::{JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
+use jni::objects::{JByteBuffer, JClass, JObject, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -20,6 +20,30 @@ fn read(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
 fn reply(env: &JNIEnv<'_>, s: Option<String>) -> jstring {
     s.and_then(|v| env.new_string(v).ok())
         .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+// Called once per request by the Android account worker. No JNI reference
+// escapes this invocation and network errors are returned as a null array.
+#[no_mangle]
+extern "system" fn Java_ai_peerdesk_app_Native_accountRequest<'a>(
+    mut env: JNIEnv<'a>,
+    _: JObject<'a>,
+    custom: jboolean,
+    method: JString<'a>,
+    url: JString<'a>,
+    bearer: JString<'a>,
+    body: JString<'a>,
+) -> jbyteArray {
+    let result = (|| {
+        let method = read(&mut env, &method)?;
+        let url = read(&mut env, &url)?;
+        let bearer = read(&mut env, &bearer)?;
+        let body = read(&mut env, &body)?;
+        let bytes =
+            crate::account_http::request(custom == JNI_TRUE, &method, &url, &bearer, &body)?;
+        env.byte_array_from_slice(&bytes).ok()
+    })();
+    result.map_or(std::ptr::null_mut(), jni::objects::JByteArray::into_raw)
 }
 
 #[no_mangle]

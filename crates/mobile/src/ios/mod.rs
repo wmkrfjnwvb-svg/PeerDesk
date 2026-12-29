@@ -1,4 +1,4 @@
-//! Main-thread C ABI for Swift. The session and decoder run on Rust workers. No worker borrows
+//! C ABI for Swift. Session handles belong to the main thread. The session and decoder run on Rust workers. No worker borrows
 //! the Swift session handle. The renderer is separately retained until the last decoder exits.
 #![allow(unsafe_code)]
 
@@ -47,6 +47,42 @@ fn response(value: Option<String>) -> *mut c_char {
     value
         .and_then(|v| CString::new(v).ok())
         .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+// Isolated from session handles. Swift calls this on an HTTP worker with
+// caller-owned output storage. No Rust allocation or reference crosses back.
+#[no_mangle]
+unsafe extern "C" fn pd_account_request(
+    custom: bool,
+    method: *const c_char,
+    url: *const c_char,
+    bearer: *const c_char,
+    body: *const c_char,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    // Reject invalid arguments before consuming a single-use refresh token.
+    if out.is_null() || capacity < crate::account_http::CAPACITY {
+        return 0;
+    }
+    // SAFETY: Swift holds all four NUL-terminated UTF-8 strings for this call.
+    let (Some(method), Some(url), Some(bearer), Some(body)) = (unsafe {
+        (
+            copy_string(method),
+            copy_string(url),
+            copy_string(bearer),
+            copy_string(body),
+        )
+    }) else {
+        return 0;
+    };
+    let Some(bytes) = crate::account_http::request(custom, &method, &url, &bearer, &body) else {
+        return 0;
+    };
+    // SAFETY: The caller owns a distinct writable buffer with at least CAPACITY
+    // bytes. account_http::request bounds each response to that size.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+    bytes.len()
 }
 
 #[no_mangle]

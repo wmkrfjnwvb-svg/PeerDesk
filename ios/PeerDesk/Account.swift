@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension AccountError {
+    static var secureConnectionMessage: String {
+        String(localized: "Could not connect securely. Check your network, the server certificate and support for TLS 1.3 with hybrid key exchange.")
+    }
+}
+
 /// All session operations enter through perform. A suspended request keeps the gate
 /// until publication, so logout and a subsequent login cannot overtake a book load.
 @MainActor
@@ -23,6 +29,8 @@ final class Account: ObservableObject {
             do { try await operation() }
             catch AccountError.storage {
                 message = String(localized: "Keychain unavailable. Unlock this device and retry.")
+            } catch AccountError.secureConnection {
+                message = AccountError.secureConnectionMessage
             } catch AccountError.unauthorized {
                 do {
                     try RefreshKey.clear()
@@ -77,6 +85,8 @@ final class Account: ObservableObject {
                 try await self.accept(tokens, previous: nil)
             } catch AccountError.storage {
                 throw AccountError.storage
+            } catch AccountError.secureConnection {
+                throw AccountError.secureConnection
             } catch {
                 self.message = String(localized: "Check the SMS code or request a new one.")
                 return

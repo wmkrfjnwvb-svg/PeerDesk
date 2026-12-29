@@ -164,6 +164,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
                 action()
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: SecureConnectionFailed) {
+                issue = if (error == R.string.account_logout_error) error else R.string.account_secure_failed
             } catch (_: Exception) {
                 issue = error
             } finally {
