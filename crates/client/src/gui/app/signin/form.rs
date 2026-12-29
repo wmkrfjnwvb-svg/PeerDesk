@@ -71,21 +71,216 @@ fn input(
     response
 }
 
+/// SMS inputs keep the dial prefix, challenge and resend action on the same
+/// baseline. Give the trailing action its own hit rectangle and focus target.
+enum Accessory<'a> {
+    Phone,
+    Picture(&'a egui::TextureHandle, &'a str),
+    Resend(u64),
+}
+impl Accessory<'_> {
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        zh: bool,
+        focus: &mut Option<Field>,
+        value: &mut String,
+    ) -> (egui::Response, bool) {
+        let (field, label, hint) = match (self, zh) {
+            (Self::Phone, true) => (Field::Phone, "手机号", "输入 11 位手机号"),
+            (Self::Phone, false) => (Field::Phone, "Mobile number", "11-digit number"),
+            (Self::Picture(..), true) => (Field::Picture, "图形验证码", "输入图中字符"),
+            (Self::Picture(..), false) => (Field::Picture, "Verification code", "5 characters"),
+            (Self::Resend(_), true) => (Field::Sms, "短信验证码", "输入 6 位数字"),
+            (Self::Resend(_), false) => (Field::Sms, "SMS code", "6 digits"),
+        };
+        let name = ui.label(text(label, font::BODY, Weight::Medium).color(p.ink));
+        let height = if field == Field::Picture {
+            54.
+        } else {
+            size::CONTROL_LARGE
+        };
+        let available = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
+        let mut editor = rect;
+        let mut clicked = false;
+        match self {
+            Self::Phone => {
+                let prefix = editor.split_left_right_at_x(rect.left() + 54.).0;
+                ui.painter().text(
+                    prefix.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "+86",
+                    theme::font_id(font::BODY, Weight::Medium),
+                    p.ink,
+                );
+                ui.painter().vline(
+                    prefix.right(),
+                    prefix.center().y - 9. ..=prefix.center().y + 9.,
+                    (1., p.line),
+                );
+                editor.min.x = prefix.right();
+            }
+            Self::Picture(texture, refresh) => {
+                let width = (available * 0.53).min(170.);
+                editor.max.x = rect.right() - width - 4.;
+                let mut image_box = rect.shrink(4.);
+                image_box.min.x = editor.max.x;
+                let change = ui
+                    .interact(
+                        image_box,
+                        ui.id().with("change-image"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(*refresh);
+                change.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, change.enabled(), *refresh)
+                });
+                clicked = change.clicked();
+                let paper = if p.dark {
+                    egui::Color32::from_rgb(36, 48, 64)
+                } else {
+                    egui::Color32::from_rgb(241, 245, 252)
+                };
+                ui.painter().rect_filled(image_box, 5., paper);
+                let (art, icon_box) = image_box.split_left_right_at_x(image_box.right() - 28.);
+                let w = art.width().min(art.height() * 190. / 64.);
+                let fit = egui::Rect::from_center_size(art.center(), egui::vec2(w, w * 64. / 190.));
+                egui::Image::new(*texture)
+                    .corner_radius(5.)
+                    .paint_at(ui, fit);
+                ui.painter().text(
+                    icon_box.center(),
+                    egui::Align2::CENTER_CENTER,
+                    icon::ARROWS_CLOCKWISE,
+                    theme::font_id(font::ICON, Weight::Regular),
+                    p.link(),
+                );
+                if change.hovered() || change.has_focus() {
+                    ui.painter()
+                        .rect_stroke(image_box, 5., (1., p.ring), egui::StrokeKind::Inside);
+                }
+            }
+            Self::Resend(remaining) => {
+                let label = match (remaining, zh) {
+                    (0, true) => "重新发送".to_owned(),
+                    (0, false) => "Resend".to_owned(),
+                    (_, true) => format!("{remaining} 秒后重发"),
+                    (_, false) => format!("Resend in {remaining}s"),
+                };
+                let font = theme::font_id(font::SMALL, Weight::Medium);
+                let ink = if *remaining == 0 { p.link() } else { p.muted };
+                let galley = ui.painter().layout_no_wrap(label.clone(), font, ink);
+                editor.max.x = rect.right() - galley.size().x - 22.;
+                let action = rect.split_left_right_at_x(editor.max.x).1;
+                ui.painter().vline(
+                    action.left(),
+                    action.center().y - 9. ..=action.center().y + 9.,
+                    (1., p.line),
+                );
+                if *remaining == 0 {
+                    let response = ui
+                        .interact(action, ui.id().with("resend"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            response.enabled(),
+                            &label,
+                        )
+                    });
+                    if response.has_focus() || response.hovered() {
+                        ui.painter().rect_filled(action.shrink(4.), 4., p.hover);
+                    }
+                    clicked = response.clicked();
+                }
+                ui.painter()
+                    .galley(action.center() - galley.size() * 0.5, galley, ink);
+            }
+        }
+        let response = ui
+            .put(
+                editor,
+                TextEdit::singleline(value)
+                    .id_salt(field)
+                    .frame(false)
+                    .margin(pad(space::S10, 0.))
+                    .font(theme::font_id(font::SUBTITLE, Weight::Medium))
+                    .hint_text(text(hint, font::BODY, Weight::Regular).color(p.muted))
+                    .min_size(editor.size())
+                    .desired_width(f32::INFINITY)
+                    .password(field == Field::Sms)
+                    .vertical_align(Align::Center),
+            )
+            .labelled_by(name.id);
+        if *focus == Some(field) && ui.is_enabled() {
+            response.request_focus();
+            *focus = None;
+        }
+        if response.gained_focus() {
+            response.scroll_to_me(Some(Align::Center));
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.5),
+                radius::CONTROL + 1.,
+                (3., p.ring.gamma_multiply(0.12)),
+                egui::StrokeKind::Middle,
+            );
+        }
+        ui.painter().rect_stroke(
+            rect,
+            radius::CONTROL,
+            (
+                1.,
+                if response.has_focus() {
+                    p.ring
+                } else {
+                    p.line_strong
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        (response, clicked)
+    }
+}
+
+fn themed_image(pic: &Picture, dark: bool) -> Arc<egui::ColorImage> {
+    if !dark {
+        return pic.image.clone();
+    }
+    let mut image = (*pic.image).clone();
+    for pixel in &mut image.pixels {
+        // 与手机端共用色阶。蓝通道在极深笔画处可能超过 255。
+        let level = u16::from(pixel.r());
+        let channel = |high: u16, gain: u16| {
+            u8::try_from((100 * high - gain * level) / 100).unwrap_or(u8::MAX)
+        };
+        *pixel = egui::Color32::from_rgb(channel(205, 70), channel(234, 77), channel(281, 90));
+    }
+    Arc::new(image)
+}
+
 fn enter(ui: &egui::Ui, field: &egui::Response) -> bool {
     field.lost_focus() && ui.is_enabled() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 fn submit(ui: &mut egui::Ui, p: &Palette, label: &str, allowed: bool) -> bool {
     ui.add_space(space::S8);
-    theme::primary_button_width(
-        ui,
-        p,
-        label,
-        ControlSize::Large,
-        allowed,
-        ui.available_width(),
-    )
-    .clicked()
+    ui.vertical_centered(|ui| {
+        theme::primary_button_width(
+            ui,
+            p,
+            label,
+            ControlSize::Large,
+            allowed,
+            ui.available_width(),
+        )
+        .clicked()
+    })
+    .inner
 }
 
 fn message(ui: &mut egui::Ui, p: &Palette, content: &str, problem: bool) {
@@ -179,6 +374,9 @@ impl Editor {
             }))
             .show(ctx, |ui| {
                 ui.set_width(width);
+                // set_max_height 会重置 egui 的纵向游标，必须先约束弹窗，再排标题和滚动区。
+                let max_height = (screen.height() - inset * 2. - 84.).max(85.);
+                ui.set_max_height(max_height + 84.);
                 ui.spacing_mut().item_spacing = egui::vec2(space::S8, space::S6);
                 let title = match (self.custom, zh) {
                     (None, true) => "登录 PeerDesk",
@@ -195,16 +393,22 @@ impl Editor {
                             ui.spinner();
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if width > 280. || zh {
+                                if let Some(logo) = installed_icon(ui.ctx()) {
+                                    ui.image((logo, egui::Vec2::splat(28.)));
+                                }
+                            }
                             ui.add(
                                 egui::Label::new(text(title, font::TITLE, Weight::Semibold)).wrap(),
                             );
                         });
                     });
                 });
-                ui.add_space(space::S4);
-                // egui::Modal 按上一帧定位，切到更高的表单时重新给滚动区可用高度。
-                let max_height = (screen.height() - inset * 2. - 84.).max(85.);
-                ui.set_max_height(ui.min_size().y + max_height + space::S8);
+                ui.add_space(if screen.height() < 380. {
+                    space::S4
+                } else {
+                    space::S12
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("sign-in-body")
                     .max_height(max_height)
@@ -263,23 +467,9 @@ impl Editor {
         if self.phone.is_empty() || matches!(&state.sms, SmsStep::Idle) {
             let phone = ui
                 .add_enabled_ui(!busy, |ui| {
-                    input(
-                        ui,
-                        p,
-                        &mut self.focus,
-                        Field::Phone,
-                        if zh {
-                            "手机号  +86"
-                        } else {
-                            "Mobile number  +86"
-                        },
-                        &mut self.phone,
-                        if zh {
-                            "11 位中国大陆手机号"
-                        } else {
-                            "11-digit mainland China number"
-                        },
-                    )
+                    Accessory::Phone
+                        .show(ui, p, zh, &mut self.focus, &mut self.phone)
+                        .0
                 })
                 .inner;
             if phone.changed() {
@@ -305,17 +495,6 @@ impl Editor {
                 );
             } else if let Some(error) = self.error {
                 message(ui, p, send_error(error, zh), true);
-            } else {
-                message(
-                    ui,
-                    p,
-                    if zh {
-                        "登录后，远程连接仍需设备授权。"
-                    } else {
-                        "Remote access still requires device permission."
-                    },
-                    false,
-                );
             }
             let label = if busy && self.pending == Some(Action::Send) {
                 if zh {
@@ -338,17 +517,21 @@ impl Editor {
         } else {
             "Change number"
         };
-        let changed = ui
-            .horizontal_wrapped(|ui| {
-                ui.label(text(
-                    format!("+86  {}", self.phone),
-                    font::BODY,
-                    Weight::Semibold,
-                ));
-                ui.add_enabled_ui(!busy, |ui| link_button(ui, p, destination).clicked())
-                    .inner
-            })
-            .inner;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            let masked = format!(
+                "+86 {} •••• {}",
+                self.phone.get(..3).unwrap_or_default(),
+                self.phone.get(7..11).unwrap_or_default()
+            );
+            ui.label(text(masked, font::BODY, Weight::Regular).color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                changed = ui
+                    .add_enabled_ui(!busy, |ui| link_button(ui, p, destination).clicked())
+                    .inner;
+            });
+        });
+        ui.add_space(space::S4);
         if changed {
             self.answer.clear();
             self.code.clear();
@@ -378,42 +561,6 @@ impl Editor {
             ui.ctx()
                 .request_repaint_after(Duration::from_secs(pic.expires_at - now));
         }
-        if let Some(error) = self.error {
-            message(ui, p, send_error(error, zh), true);
-        } else if expired {
-            message(
-                ui,
-                p,
-                if zh {
-                    "图片已过期，短信尚未发送。"
-                } else {
-                    "Image expired. No SMS sent yet."
-                },
-                true,
-            );
-        } else if pic.wrong {
-            message(
-                ui,
-                p,
-                if zh {
-                    "图形码错误或已过期，已更换图片。短信尚未发送。"
-                } else {
-                    "New image. The previous code was incorrect or expired. No SMS sent yet."
-                },
-                true,
-            );
-        } else {
-            message(
-                ui,
-                p,
-                if zh {
-                    "短信尚未发送，请先完成图形验证。"
-                } else {
-                    "No SMS sent yet. Enter the code in the image first."
-                },
-                false,
-            );
-        }
         let refresh = if busy && self.pending == Some(Action::Refresh) {
             if zh {
                 "正在换图…"
@@ -426,6 +573,16 @@ impl Editor {
             "New image"
         };
         if expired {
+            message(
+                ui,
+                p,
+                if zh {
+                    "图片已过期，短信尚未发送。"
+                } else {
+                    "Image expired. No SMS sent yet."
+                },
+                true,
+            );
             if submit(ui, p, refresh, !busy) {
                 return self.begin(Action::Refresh, Command::RefreshCaptcha);
             }
@@ -434,55 +591,59 @@ impl Editor {
         if self
             .image
             .as_ref()
-            .is_none_or(|(image, _)| !Arc::ptr_eq(image, &pic.image))
+            .is_none_or(|(image, dark, _)| *dark != p.dark || !Arc::ptr_eq(image, &pic.image))
         {
             let handle = ui.ctx().load_texture(
                 "sms-verification",
-                pic.image.clone(),
+                themed_image(pic, p.dark),
                 egui::TextureOptions::LINEAR,
             );
-            self.image = Some((pic.image.clone(), handle));
+            self.image = Some((pic.image.clone(), p.dark, handle));
         }
-        ui.add_space(space::S4);
-        if let Some((_, handle)) = &self.image {
-            let area = ui.available_width().min(190.);
-            let change = ui
-                .horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::Image::new(handle)
-                            .fit_to_exact_size(egui::vec2(area, area * 64. / 190.))
-                            .corner_radius(radius::CONTROL),
-                    );
-                    ui.add_enabled_ui(!busy, |ui| link_button(ui, p, refresh).clicked())
-                        .inner
-                })
-                .inner;
-            if change {
-                return self.begin(Action::Refresh, Command::RefreshCaptcha);
-            }
-        }
-        ui.add_space(space::S4);
-        let answer = ui
+        let (_, _, handle) = self.image.as_ref()?;
+        let (answer, change) = ui
             .add_enabled_ui(!busy, |ui| {
-                input(
+                Accessory::Picture(handle, refresh).show(
                     ui,
                     p,
+                    zh,
                     &mut self.focus,
-                    Field::Picture,
-                    if zh { "图形验证码" } else { "Image code" },
                     &mut self.answer,
-                    if zh {
-                        "5 位字母或数字，不区分大小写"
-                    } else {
-                        "5 letters or digits, any case"
-                    },
                 )
             })
             .inner;
+        if change {
+            return self.begin(Action::Refresh, Command::RefreshCaptcha);
+        }
         if answer.changed() {
             self.answer.retain(|c| c.is_ascii_alphanumeric());
             self.answer.truncate(5);
             self.error = None;
+        }
+        if let Some(error) = self.error {
+            message(ui, p, send_error(error, zh), true);
+        } else if pic.wrong && self.answer.is_empty() {
+            message(
+                ui,
+                p,
+                if zh {
+                    "已更换图片，请输入新图中的字符。"
+                } else {
+                    "New image. Enter the new code."
+                },
+                true,
+            );
+        } else {
+            message(
+                ui,
+                p,
+                if zh {
+                    "短信尚未发送，图形码不区分大小写。"
+                } else {
+                    "No SMS sent yet. The image code is case-insensitive."
+                },
+                false,
+            );
         }
         let valid = account::valid_answer(&self.answer);
         let label = if busy && self.pending == Some(Action::Send) {
@@ -492,7 +653,7 @@ impl Editor {
                 "Verifying…"
             }
         } else if zh {
-            "验证并发送短信"
+            "验证并发送"
         } else {
             "Verify and send"
         };
@@ -513,52 +674,37 @@ impl Editor {
         if remaining > 0 {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
-        let sent = match (self.resend_failed, zh) {
-            (true, true) => "未能重发短信",
-            (true, false) => "Resend failed",
-            (false, true) => "短信已发送",
-            (false, false) => "Code sent",
-        };
-        let again = ui
-            .horizontal_wrapped(|ui| {
-                if remaining > 0 {
-                    let status = if zh {
-                        format!("{sent}，{remaining} 秒后可重新发送。")
-                    } else {
-                        format!("{sent}. Resend in {remaining}s.")
-                    };
-                    message(ui, p, &status, false);
-                    false
-                } else {
-                    message(ui, p, sent, false);
-                    ui.add_enabled_ui(!busy, |ui| {
-                        link_button(ui, p, if zh { "重新发送" } else { "Resend code" }).clicked()
-                    })
-                    .inner
-                }
+        let (code, again) = ui
+            .add_enabled_ui(!busy, |ui| {
+                Accessory::Resend(remaining).show(ui, p, zh, &mut self.focus, &mut self.code)
             })
             .inner;
         if again {
             return self.begin(Action::Send, Command::Sms(self.phone.clone()));
         }
-        ui.add_space(space::S6);
-        let code = ui
-            .add_enabled_ui(!busy, |ui| {
-                input(
-                    ui,
-                    p,
-                    &mut self.focus,
-                    Field::Sms,
-                    if zh { "短信验证码" } else { "SMS code" },
-                    &mut self.code,
-                    if zh {
-                        "输入 6 位验证码"
-                    } else {
-                        "6-digit code"
-                    },
-                )
-            })
-            .inner;
+        if self.resend_failed {
+            message(
+                ui,
+                p,
+                if zh {
+                    "未能重发短信"
+                } else {
+                    "Resend failed"
+                },
+                true,
+            );
+        } else if self.error.is_none() {
+            message(
+                ui,
+                p,
+                if zh {
+                    "短信已发送，验证码 5 分钟内有效。"
+                } else {
+                    "Code sent. It expires in 5 minutes."
+                },
+                false,
+            );
+        }
         if code.changed() {
             self.code.retain(|c| c.is_ascii_digit());
             self.code.truncate(6);

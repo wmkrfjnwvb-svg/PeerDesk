@@ -67,7 +67,7 @@ fn visible_steps_distinguish_no_sms_from_sent_and_cover_each_theme() {
                     "No SMS sent yet"
                 },
                 if zh {
-                    "验证并发送短信"
+                    "验证并发送"
                 } else {
                     "Verify and send"
                 },
@@ -75,7 +75,7 @@ fn visible_steps_distinguish_no_sms_from_sent_and_cover_each_theme() {
             (
                 SmsStep::Picture(Picture::fixture(true, unix_now() + 120)),
                 if zh { "已更换图片" } else { "New image" },
-                if zh { "换一张" } else { "New image" },
+                icon::ARROWS_CLOCKWISE,
             ),
             (
                 SmsStep::Picture(Picture::fixture(false, 0)),
@@ -103,6 +103,13 @@ fn visible_steps_distinguish_no_sms_from_sent_and_cover_each_theme() {
                 labels.iter().any(|label| label == s.own_server),
                 "{labels:?}"
             );
+            if !matches!(state.sms, SmsStep::Idle) {
+                assert!(
+                    labels.iter().any(|label| label == "+86 139 •••• 1122"),
+                    "{labels:?}"
+                );
+                assert!(!labels.iter().any(|label| label.contains("13900001122")));
+            }
             let privacy = if zh { "隐私政策" } else { "Privacy policy" };
             assert!(labels.iter().any(|label| label == privacy), "{labels:?}");
         }
@@ -198,4 +205,61 @@ fn unsuccessful_resend_does_not_claim_delivery_or_restart_countdown() {
     assert!(labels.iter().any(|l| l == "重新发送"));
     assert!(labels.iter().any(|l| l.contains("频繁")));
     assert!(labels.iter().any(|l| l == "短信验证码"));
+}
+
+#[test]
+fn header_and_form_have_separate_rows_when_changing_steps() {
+    for (width, height) in [(302., 350.), (390., 480.), (720., 540.)] {
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        ctx.set_visuals(theme::visuals(&Palette::LIGHT));
+        let mut form = Editor::default();
+        form.open_cloud();
+        form.phone = "13800138000".into();
+        let mut state = State::default();
+        for step in [
+            SmsStep::Idle,
+            SmsStep::Picture(Picture::fixture(false, unix_now() + 120)),
+            SmsStep::Sent { at: unix_now() },
+        ] {
+            state.sms = step;
+            let frames = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let first = if matches!(state.sms, SmsStep::Idle) {
+                "手机号"
+            } else {
+                "+86 138 •••• 8000"
+            };
+            let mut render = || {
+                ctx.run(frames(), |ctx| {
+                    let _ = form.dialog(ctx, &Palette::LIGHT, &ZH, &state, false);
+                })
+            };
+            let _ = render();
+            let output = render();
+            let bounds = |needle: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|item| {
+                        let egui::Shape::Text(t) = &item.shape else {
+                            return None;
+                        };
+                        (t.galley.text() == needle).then(|| t.visual_bounding_rect())
+                    })
+                    .unwrap_or_else(|| panic!("missing {needle} at {width}"))
+            };
+            let header = bounds("登录 PeerDesk");
+            let body = bounds(first);
+            assert!(
+                body.top() >= header.bottom() + 4.,
+                "{width}: {header:?} {body:?}"
+            );
+        }
+    }
 }

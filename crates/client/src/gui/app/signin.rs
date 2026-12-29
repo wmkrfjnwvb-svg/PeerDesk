@@ -17,7 +17,7 @@ pub(super) struct Editor {
     pending: Option<form::Action>,
     resend_failed: bool,
     error: Option<Failure>,
-    image: Option<(Arc<egui::ColorImage>, egui::TextureHandle)>,
+    image: Option<(Arc<egui::ColorImage>, bool, egui::TextureHandle)>,
     code: String,
     url: String,
     user: String,
