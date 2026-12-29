@@ -223,6 +223,7 @@ struct Session {
     subject: [u8; 8],
     /// 免费额度用完，停止转发。
     blocked: bool,
+    probes: u8,
 }
 
 /// 一笔账：某个会话自上次记账以来新增的用量。
@@ -386,6 +387,7 @@ impl Relay {
                 vip: true,
                 subject: [0; 8],
                 blocked: false,
+                probes: 0,
             },
         );
         true
@@ -412,6 +414,19 @@ impl Relay {
     /// 登记发送方的地址（票据、保活包），不转发、不计费。
     pub fn touch(&mut self, now: Time, from: SocketAddr, packet: &[u8]) {
         let _ = self.route(now, from, packet);
+    }
+
+    /// 直连竞速的固定格式探测，不计入中继流量。每张票只允许有限次探测。
+    pub fn probe(&mut self, now: Time, from: SocketAddr, packet: &[u8]) -> Option<SocketAddr> {
+        let (_, _, payload) = unwrap(packet)?;
+        crate::paths::Ping::decode(payload)?;
+        let (id, to) = self.route(now, from, packet)?;
+        let session = self.sessions.get_mut(&id)?;
+        if session.blocked || session.probes >= 128 {
+            return None;
+        }
+        session.probes += 1;
+        Some(to)
     }
 
     /// 找到这个包要转给谁：会话号、方向、地址锁定都对，对端也已出现。
@@ -520,6 +535,28 @@ mod tests {
         assert_eq!(unwrap(&wrap(&ID, 0, b"")), Some((ID, 0, &b""[..])));
         assert_eq!(unwrap(&packet[..16]), None, "太短");
         assert_eq!(unwrap(&wrap(&ID, 2, b"x")), None, "方向只能是 0 或 1");
+    }
+
+    #[test]
+    fn racing_the_relay_against_a_direct_path_never_bills_probes() {
+        let (a, b) = (addr("1.1.1.1:1000"), addr("2.2.2.2:2000"));
+        let mut relay = Relay::new(30_000_000, 10);
+        assert!(relay.allocate(Time(0), ID, ACCOUNT));
+        let ping = crate::paths::Ping {
+            nonce: [1; 16],
+            seq: 1,
+            sent_us: 1,
+            pong: false,
+        }
+        .encode();
+        assert_eq!(relay.probe(Time(1), a, &wrap(&ID, 0, &ping)), None);
+        assert_eq!(relay.probe(Time(2), b, &wrap(&ID, 1, b"data")), None);
+        let packet = wrap(&ID, 1, &ping);
+        for _ in 0..128 {
+            assert_eq!(relay.probe(Time(2), b, &packet), Some(a));
+        }
+        assert_eq!(relay.probe(Time(2), b, &packet), None);
+        assert_eq!(relay.total().bytes, 0);
     }
 
     #[test]

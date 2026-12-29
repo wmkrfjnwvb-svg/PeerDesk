@@ -238,6 +238,11 @@ impl RelayService {
                             lock(&probes2).note(device, from, MAX_OBSERVED);
                             continue;
                         }
+                        if options.policy.is_some() && unwrap(packet).is_some_and(|(_,_,data)|peerdesk_core::paths::Ping::decode(data).is_some()){
+                            let dest=lock(&relay2).probe(now(),from,packet);
+                            if let Some(dest)=dest {let _=socket.send_to(packet,dest).await;}
+                            continue;
+                        }
                         let (to, notices) = {
                             let mut relay = lock(&relay2);
                             (handle(&mut relay, &key, now(), from, packet), relay.take_notices())
