@@ -122,7 +122,7 @@ internal fun RememberChoice(ui: UiState, vm: PeerDeskViewModel) {
         Checkbox(checked = ui.rememberPassword, onCheckedChange = null)
         Text(stringResource(R.string.remember_password), style = MaterialTheme.typography.bodyMedium)
     }
-    if (ui.saveFailed) Text(stringResource(R.string.device_save_failed),
+    if (ui.saveFailed || ui.readFailed) Text(stringResource(if (ui.saveFailed) R.string.device_save_failed else R.string.device_read_failed),
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
 }
 
@@ -149,7 +149,7 @@ internal fun DeviceAuthorization(
         val peer = ui.recent.firstOrNull { it.matches(ui.server, ui.code) }
             ?.takeIf { overlay && maxHeight >= 368.dp && scale <= 1.3f && it.name.isNotBlank() }
         val inline = short && maxWidth >= 420.dp * scale
-        val choiceInHeader = inline && maxWidth >= 500.dp * scale && scale <= 1.15f && !ui.saveFailed
+        val choiceInHeader = inline && maxWidth >= 500.dp * scale && scale <= 1.15f && !ui.saveFailed && !ui.readFailed
         val shallow = choiceInHeader && maxHeight < 144.dp && maxWidth >= 540.dp * scale
         val margin = when {
             shallow -> 0.dp

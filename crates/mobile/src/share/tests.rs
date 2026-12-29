@@ -80,15 +80,20 @@ fn until(host: &mut Host, kind: &str) -> String {
 
 #[test]
 fn registered_phone_accepts_one_authenticated_picture_and_stops_on_release() {
-    exercise_sharing(true);
+    exercise_sharing(true, false);
 }
 
 #[test]
 fn viewing_a_phone_never_grants_input_even_if_the_controller_requests_it() {
-    exercise_sharing(false);
+    exercise_sharing(false, false);
 }
 
-fn exercise_sharing(input: bool) {
+#[test]
+fn peer_access_pins_the_shared_screen_and_respects_view_only() {
+    exercise_sharing(false, true);
+    exercise_sharing(true, true);
+}
+fn exercise_sharing(input: bool, own: bool) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -106,9 +111,24 @@ fn exercise_sharing(input: bool) {
         let server = SignalService::start(node.clone(), None);
         (node, server)
     });
-    let dir = std::env::temp_dir().join(format!("peerdesk-assist-{input}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "peerdesk-assist-{input}-{own}-{}",
+        std::process::id()
+    ));
     let server = node.local_addr().unwrap().to_string();
-    let mut host = Host::start(dir.join("host"), server.clone(), 320, 240, input).unwrap();
+    let mut host = if own {
+        Host::start_on(
+            dir.join("host"),
+            server.clone(),
+            320,
+            240,
+            input,
+            resolve_server(&server).unwrap(),
+        )
+    } else {
+        Host::start(dir.join("host"), server.clone(), 320, 240, input)
+    }
+    .unwrap();
     let ready = until(&mut host, "ready");
     let field = |key: &str| {
         ready
@@ -120,18 +140,24 @@ fn exercise_sharing(input: bool) {
             .unwrap()
             .to_owned()
     };
-    let target = device_target(&server, &field("code")).unwrap();
+    let mut target = device_target(&server, &field("code")).unwrap();
+    let secret = if own {
+        let ticket = format!("p0.{}", "a".repeat(64));
+        if let crate::ViewTarget::Device { device, .. } = &mut target {
+            *device = crate::Lookup::Device(
+                peerdesk_net::identity::parse_hex(&field("fingerprint")).unwrap(),
+            );
+        }
+        host.set_lease(ticket.clone(), format!("p1.{}", "b".repeat(64)), 90);
+        ticket
+    } else {
+        field("password")
+    };
     assert!(host.frame(&vec![127; 320 * 240 * 4], 320 * 4, 4));
     let seen = Arc::new(AtomicUsize::default());
     let observe = seen.clone();
     let sink: SinkFactory = Arc::new(move || Box::new(Count(observe.clone())));
-    let client = Session::start(
-        dir.join("controller"),
-        target,
-        &field("password"),
-        sink,
-        None,
-    );
+    let client = Session::start(dir.join("controller"), target, &secret, sink, None);
     until(&mut host, "connected");
     let start = Instant::now();
     while seen.load(Ordering::Relaxed) == 0 {

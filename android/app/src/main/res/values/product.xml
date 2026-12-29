@@ -52,4 +52,9 @@
     <string name="server_address_invalid">Enter a self-hosted hostname or IP address, with an optional port.</string>
     <string name="server_custom_note">No PeerDesk account required. Your server may require its own credentials.</string>
     <string name="official_signal_host" translatable="false">signal.peerdesk.cn</string>
+    <string name="peer_verifying">Verifying your device…</string>
+    <string name="peer_unavailable">Unable to verify this device</string>
+    <string name="peer_check_host">Make sure the device is signed in to your account and ready to share its screen.</string>
+    <string name="peer_manual">Enter remote password</string>
+    <string name="device_read_failed">Could not read the saved password. Enter it manually to continue.</string>
 </resources>

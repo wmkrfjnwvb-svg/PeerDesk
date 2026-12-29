@@ -278,6 +278,50 @@ class AccountTest {
         assertFalse(officialServer("signal.peerdesk.cn.example"))
     }
 
+
+    @Test fun sameAccountUsesPinnedTicketAndKeepsItOutOfSavedPasswords() {
+        stored = "abc.0.tag"
+        val grant = "p0." + "a".repeat(64)
+        val other = "p1." + "b".repeat(64)
+        val pin = "ba".repeat(32)
+        val client = client { method, path, body, _ ->
+            when (path) {
+                "/auth/device/refresh" -> JSONObject("""{"access":"h.p.s","refresh":"abc.1.tag","session":"abc","expires_in":600}""")
+                "/device/me" -> JSONObject("""{"id":"a","name":"A","session":"abc","signal_pin":"$pin","relay_token":"r1.$token"}""")
+                "/device/peers" -> {
+                    assertEquals("PUT", method)
+                    assertEquals(pin, body?.get("fingerprint"))
+                    JSONObject("""{"devices":[],"host":{"tickets":["$grant","$other"],"remaining":30}}""")
+                }
+                "/device/peers/access" -> {
+                    assertEquals("POST", method)
+                    assertEquals(1, body?.length())
+                    assertEquals("123456789", body?.get("code"))
+                    JSONObject("""{"ticket":"$grant","fingerprint":"$pin"}""")
+                }
+                else -> error(path)
+            }
+        }
+        val owner = checkNotNull(client.restore())
+        var issued: PeerLease? = null
+        client.peers(owner, "Phone", "123456781", pin) { issued = it }
+        assertEquals(grant, issued?.current)
+        val access = client.peerAccess(owner, "123456789")
+        val state = UiState(code = access.code, peerAccess = access)
+        assertEquals("", state.password)
+        assertEquals(grant, state.connectionSecret)
+        assertEquals(pin, state.connectionPin)
+        assertFalse(state.toString().contains(grant))
+        assertEquals("", state.editTarget(code = "000000001").connectionSecret)
+        assertEquals("", state.editTarget(server = "private.local").connectionSecret)
+        assertEquals("", state.returnToForm(null, false).connectionSecret)
+        assertThrows(IllegalArgumentException::class.java) { CloudPassword(grant, pin) }
+        assertThrows(IllegalArgumentException::class.java) { PeerAccess(owner.session, access.code, grant, "0".repeat(64)) }
+        assertThrows(IllegalArgumentException::class.java) { PeerLease(grant, grant, 30) }
+        assertThrows(IllegalArgumentException::class.java) { PeerLease(grant, other, 121) }
+    }
+
+
     @Test fun peerUpdatesOnlySendNameAndOfficialCode() {
         stored = "abc.0.tag"
         val client = client { method, path, body, _ ->

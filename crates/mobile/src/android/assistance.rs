@@ -76,6 +76,26 @@ extern "system" fn Java_ai_peerdesk_app_HostNative_start<'a>(
     id
 }
 #[no_mangle]
+extern "system" fn Java_ai_peerdesk_app_HostNative_grant<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: jlong,
+    current: JString<'a>,
+    next: JString<'a>,
+    remaining: jint,
+) {
+    let current = read(&mut env, &current).unwrap_or_default();
+    let next = read(&mut env, &next).unwrap_or_default();
+    if let Some(host) = HOSTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+    {
+        host.set_lease(current, next, u64::try_from(remaining).unwrap_or_default());
+    }
+}
+
+#[no_mangle]
 extern "system" fn Java_ai_peerdesk_app_HostNative_frame<'a>(
     env: JNIEnv<'a>,
     _: JClass<'a>,

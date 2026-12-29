@@ -64,9 +64,9 @@ class MainActivity : ComponentActivity() {
             val host by ShareService.status.collectAsStateWithLifecycle()
             val owner = account.owner?.session
             val official = officialServer(ui.server)
-            LaunchedEffect(owner, official, host.code) {
+            LaunchedEffect(owner, official, host) {
                 if (owner != null) repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    account.refreshWhileActive(official, if (ShareService.officialHost) host.code else "")
+                    account.refreshWhileActive(official, host)
                 }
             }
             val dark = when (ui.appearance) {

@@ -48,6 +48,8 @@ data class UiState(
     val tool: ToolSession? = null,
     val nextTool: DeviceAction? = null,
     val saveFailed: Boolean = false,
+    val readFailed: Boolean = false,
+    val peerAccess: PeerAccess? = null,
     val passwordPin: String = "",
     val saveToCloud: Boolean = false,
     /** 自己的服务器；空着用官方服务器（核心里的 OFFICIAL_SERVER）。 */
@@ -102,6 +104,10 @@ data class UiState(
     val containerH: Float = 0f,
     val view: ViewState = ViewState(),
 ) {
+    private val grant get() = peerAccess?.takeIf { officialServer(server) && code == it.code }
+    internal val connectionSecret get() = grant?.ticket ?: password
+    internal val connectionPin get() = grant?.fingerprint ?: passwordPin
+
     // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
     val connected: Boolean get() = peer != null
     internal fun routeReady(path: Route) = copy(route = path, switchingRoute = null, switchFailure = null, authenticated = false, hostViewOnly = null).resetInput(0)
@@ -197,13 +203,13 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             val saved = withContext(Dispatchers.IO) { vault.read(target.code) } ?: return
             _ui.update { state ->
                 if (state.sameTarget(target) && state.password.isEmpty() && state.phase == Phase.Connect && state.tool == null)
-                    state.copy(password = saved.password, passwordPin = saved.fingerprint, rememberPassword = true, saveFailed = false)
+                    state.copy(password = saved.password, passwordPin = saved.fingerprint, rememberPassword = true, readFailed = false, saveFailed = false)
                 else state
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
-            _ui.update { if (it.sameTarget(target)) it.copy(saveFailed = true) else it }
+            _ui.update { if (it.sameTarget(target) && it.password.isEmpty() && it.peerAccess == null) it.copy(readFailed = true) else it }
         }
     }
 
@@ -268,7 +274,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val verifiedServer = store.getString(KEY_SERVER, "").orEmpty()
         val configured = store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
         _ui.value = credentials.restore(current.copy(
-            profile = profile, transfers = emptyList(), password = "", rememberPassword = false,
+            profile = profile, transfers = emptyList(), peerAccess = null, readFailed = false, password = "", rememberPassword = false,
             passwordPin = "", saveToCloud = false,
             saveFailed = false, notice = null, advancedOpen = false,
             server = configured,
@@ -332,13 +338,23 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             saveFailed = false, saveToCloud = false) }
     }
 
+    internal fun launchPeer(grant: PeerAccess, action: DeviceAction) {
+        val s = _ui.value
+        val profile = AccountService.get(getApplication()).currentProfile() ?: return
+        if (profile.session != grant.session || profileKey(profile.id) != s.profile || grant.code != s.code ||
+            !officialServer(s.server) || s.phase != Phase.Connect || s.tool != null || credential(s.server).isEmpty()) return
+        _ui.value = s.copy(peerAccess = grant, password = "", passwordPin = "", saveToCloud = false,
+            rememberPassword = false, saveFailed = false, readFailed = false)
+        launchAction(action)
+    }
+
     fun launchAction(action: DeviceAction) {
         if (action == DeviceAction.Control) {
             connect()
             return
         }
         _ui.update { s ->
-            if (s.phase == Phase.Connect && s.tool == null && canStartConnection(s.code, s.password)) {
+            if (s.phase == Phase.Connect && s.tool == null && canStartConnection(s.code, s.connectionSecret)) {
                 s.copy(tool = ToolSession(action), notice = null)
             } else s
         }
@@ -365,7 +381,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         state.copy(transfers = state.transfers.filterNot { it.id == record.id })
     }
 
-    fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null) else it }
+    fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null, peerAccess = null) else it }
 
     fun removeRecent(device: RecentDevice) {
         credentials.forget(device.server, device.code)
@@ -402,14 +418,14 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setPassword(v: String) = _ui.update {
-        if (it.password == v) it else it.copy(password = v)
+        if (it.password == v) it else it.copy(password = v, peerAccess = null, readFailed = false)
     }
 
     /** 点 Connect（或失败提示里的“重试”）：进会话页（真正连接在 SurfaceView 创建后）。
      *  服务器空着就用官方服务器；以前存过自己的服务器的用户照常用自己的。 */
     fun connect() {
         val s = _ui.value
-        if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.password)) return
+        if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.connectionSecret)) return
         _ui.update {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown, toolbarVisible = true, nextTool = null,
@@ -432,9 +448,9 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         stopRequestedAt = 0L
         backTracker.reset()
         val dataDir = getApplication<Application>().filesDir.absolutePath
-        val h = Native.start(dataDir, s.server.trim(), s.code, s.password, credential(s.server), s.passwordPin, surface, slopPx, notchPx)
+        val h = Native.start(dataDir, s.server.trim(), s.code, s.connectionSecret, credential(s.server), s.connectionPin, surface, slopPx, notchPx)
         if (h == 0L) {
-            _ui.update { it.copy(phase = Phase.Connect, notice = EndNotice.NoSurface) }
+            _ui.update { it.copy(peerAccess = null, phase = Phase.Connect, notice = EndNotice.NoSurface) }
             return
         }
         val ns = NativeSession(h)
@@ -560,7 +576,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     internal fun switchToTool(action: DeviceAction) {
         val current = _ui.value
         if (action == DeviceAction.Control || current.phase != Phase.Session || session == null ||
-            current.input == null || !canStartConnection(current.code, current.password) || stopRequestedAt != 0L) return
+            current.input == null || !canStartConnection(current.code, current.connectionSecret) || stopRequestedAt != 0L) return
         _ui.update { s -> if (s.input === current.input) s.copy(nextTool = action) else s }
         disconnect()
     }
@@ -568,7 +584,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     /** 用户点 Disconnect。 */
     fun disconnect() {
         if (session == null) {
-            _ui.update { it.copy(phase = Phase.Connect) }
+            _ui.update { it.copy(peerAccess = null, phase = Phase.Connect) }
             return
         }
         userDisconnect = true

@@ -85,8 +85,19 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    suspend fun peerAccess(code: String): PeerAccess {
+        val current = owner ?: throw Unauthorized()
+        require(peers.any { it.code == code })
+        val access = withContext(Dispatchers.IO) { client.peerAccess(current, code) }
+        if (owner?.session != current.session) throw Unauthorized()
+        return access
+    }
+
     // Lifecycle foreground checks share the same serialized operation as book edits.
-    suspend fun refreshWhileActive(official: Boolean, code: String) {
+    suspend fun refreshWhileActive(official: Boolean, host: HostStatus) {
+        val sharing = official && ShareService.officialHost && host.phase == HostPhase.Waiting
+        val code = if (sharing) host.code else ""
+        if (!sharing) ShareService.lease(host, null)
         var updateAt = 0L
         while (currentCoroutineContext().isActive) {
             val current = owner ?: return
@@ -105,11 +116,13 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             try {
                 withContext(Dispatchers.IO) { client.restore() }
                 if (report) {
+                    var lease: PeerLease? = null
                     val others = withContext(Dispatchers.IO) {
                         client.reloadProfile(current)
-                        client.peers(current, android.os.Build.MODEL, code)
+                        client.peers(current, android.os.Build.MODEL, code, if (sharing) host.fingerprint else "") { lease = it }
                     }
                     if (owner?.session != current.session) return
+                    if (sharing) ShareService.lease(host, lease)
                     peers = others
                     val devices = withContext(Dispatchers.IO) { client.book(current) }
                     if (!busy && owner?.session == current.session) {
@@ -133,6 +146,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     private fun forgetSession() {
         owner = null
         remote = null
+        ShareService.lease(ShareService.status.value, null)
         peers = emptyList()
         remoteLayout = DeviceOrganization()
         issue = R.string.account_expired
@@ -222,6 +236,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         if (busy) return
         owner = null
         remote = null
+        ShareService.lease(ShareService.status.value, null)
         peers = emptyList()
         remoteLayout = DeviceOrganization()
         runRequest(R.string.account_logout_error) {

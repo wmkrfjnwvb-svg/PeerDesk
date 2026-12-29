@@ -11,6 +11,7 @@ internal data class HostStatus(
     val code: String = "",
     val password: String = "",
     val notice: Int? = null,
+    val fingerprint: String = "",
 ) {
     val active get() = phase != HostPhase.Idle
     val acceptsInput get() = phase == HostPhase.Connected && controls

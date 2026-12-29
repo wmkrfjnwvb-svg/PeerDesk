@@ -68,6 +68,9 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     var settings by rememberSaveable { mutableStateOf(SettingsTab.General) }
     var pending by remember(ui.profile) { mutableStateOf<DeviceAction?>(null) }
     var prompt by rememberSaveable(ui.profile, ui.server, ui.code) { mutableStateOf<DeviceAction?>(null) }
+    var verifying by remember(account.owner?.session, ui.server) { mutableStateOf<Pair<String, DeviceAction>?>(null) }
+    var unavailable by remember(account.owner?.session, ui.server) { mutableStateOf<DeviceAction?>(null) }
+    fun own(s: UiState) = officialServer(s.server) && s.code.length == 9 && account.peers.any { it.code == s.code }
     val tool = ui.tool
     if (tool != null) {
         val model = androidx.lifecycle.viewmodel.compose.viewModel<MobileToolModel>()
@@ -76,12 +79,12 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
             onDispose { model.onCompleted = null }
         }
         MobileToolsScreen(
-            ui.server.trim(), ui.code, ui.password, tool.action == DeviceAction.Terminal,
-            relay = vm.credential(ui.server), pin = ui.passwordPin,
+            ui.server.trim(), ui.code, ui.connectionSecret, tool.action == DeviceAction.Terminal,
+            relay = vm.credential(ui.server), pin = ui.connectionPin,
             peerName = ui.recent.firstOrNull { it.matches(ui.server, ui.code) }?.name.orEmpty(),
             onSwitch = { action ->
                 vm.closeTool(tool)
-                pending = action
+                if (own(ui)) verifying = ui.code to action else pending = action
             },
             model = model, onAuthenticated = { vm.toolReady(tool, model.fingerprint) }, onClose = { vm.closeTool(tool) },
         )
@@ -98,7 +101,37 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         StartupLogin(account, vm)
         return
     }
-    LaunchedEffect(ui.profile, ui.server, ui.code, vm.customLogin) { vm.loadCloudPassword() }
+    LaunchedEffect(ui.profile, ui.server, ui.code, vm.customLogin, own(ui)) {
+        if (!own(ui)) vm.loadCloudPassword()
+    }
+    verifying?.let { request ->
+        LaunchedEffect(request) {
+            try {
+                val grant = account.peerAccess(request.first)
+                if (verifying == request) vm.launchPeer(grant, request.second)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (verifying == request) unavailable = request.second
+            } finally {
+                if (verifying == request) verifying = null
+            }
+        }
+        AlertDialog(onDismissRequest = { verifying = null }, text = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text(stringResource(R.string.peer_verifying))
+            }
+        }, confirmButton = { TextButton({ verifying = null }) { Text(stringResource(android.R.string.cancel)) } })
+    }
+    unavailable?.let { action ->
+        AlertDialog(onDismissRequest = { unavailable = null },
+            title = { Text(stringResource(R.string.peer_unavailable)) },
+            text = { Text(stringResource(R.string.peer_check_host)) },
+            confirmButton = { TextButton({ unavailable = null; pending = action }) { Text(stringResource(R.string.peer_manual)) } },
+            dismissButton = { TextButton({ unavailable = null }) { Text(stringResource(android.R.string.cancel)) } })
+    }
     fun begin(action: DeviceAction) {
         val selected = vm.ui.value
         if (officialServer(selected.server) && vm.credential(selected.server).isEmpty()) {
@@ -110,7 +143,8 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
     }
     fun launch(action: DeviceAction) {
         val selected = vm.ui.value
-        if (canStartConnection(selected.code, selected.password)) begin(action)
+        if (own(selected)) verifying = selected.code to action
+        else if (canStartConnection(selected.code, selected.password)) begin(action)
         else pending = action
     }
     BackHandler(page != Page.Connect && pending == null) { page = Page.Connect }
@@ -177,7 +211,7 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
                         Page.Connect -> ConnectScreen(ui, vm, mode = connectionMode,
                             onAccount = { settings = SettingsTab.General; page = Page.Settings },
                             onNetwork = { settings = SettingsTab.Network; page = Page.Settings },
-                            onAction = ::launch, onPrompt = { prompt = it }, host = { HostCard(ui.server) },
+                            onAction = ::launch, onPrompt = { if (own(ui)) launch(it) else prompt = it }, host = { HostCard(ui.server) },
                         )
                         Page.Transfers -> TransferHistory(ui.transfers, vm::removeTransfer) {
                             // Prepare the Files form only. The user still chooses a device and authenticates.

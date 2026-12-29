@@ -62,9 +62,29 @@ internal fun List<BookDevice>.edited(device: BookDevice, delete: Boolean): List<
 }
 
 internal class MissingPassword : IOException()
+private val peerTicket = Regex("p[01][.][0-9a-f]{64}")
+private fun validTicket(value: String) = peerTicket.matches(value) && value.drop(3).any { it != '0' }
+private fun validPin(value: String) = value.matches(Regex("[0-9A-Fa-f]{64}")) && value.any { it != '0' }
+
+// These are in-memory connection credentials. Never put them in the editable form or password store.
+class PeerAccess internal constructor(
+    internal val session: String, internal val code: String,
+    internal val ticket: String, internal val fingerprint: String,
+) {
+    init {
+        require(session.isNotBlank() && code.matches(Regex("[0-9]{9}")) && validTicket(ticket) && validPin(fingerprint))
+    }
+}
+
+internal class PeerLease(val current: String, val next: String, val remaining: Int) {
+    init {
+        require(validTicket(current) && validTicket(next) && current[1] != next[1] && remaining in 1..120)
+    }
+}
+
 internal class CloudPassword(val password: String, val fingerprint: String) {
     init {
-        require(fingerprint.matches(Regex("[0-9A-Fa-f]{64}")) && fingerprint.any { it != '0' })
+        require(validPin(fingerprint) && !peerTicket.matches(password))
         require(password.toByteArray().size in 1..1024 && !password.contains('\u0000') &&
             !password.matches(Regex("[abcdefghjkmnpqrstuvwxyz23456789]{8}|[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}")))
     }
@@ -344,11 +364,31 @@ internal class AccountClient(
         }
     }
 
-    @Synchronized fun peers(owner: Profile, name: String? = null, code: String = ""): List<AccountPeer> {
+    @Synchronized fun peerAccess(owner: Profile, code: String): PeerAccess {
+        if (profile?.session != owner.session || profile?.id != owner.id) throw Unauthorized()
+        require(code.matches(Regex("[0-9]{9}")))
+        val response = authorized("POST", "/device/peers/access", JSONObject().put("code", code))
+        if (profile?.session != owner.session || profile?.id != owner.id) throw Unauthorized()
+        return PeerAccess(owner.session, code, response.get("ticket") as String, response.get("fingerprint") as String)
+    }
+
+    @Synchronized fun peers(
+        owner: Profile, name: String? = null, code: String = "", fingerprint: String = "",
+        receive: (PeerLease) -> Unit = {},
+    ): List<AccountPeer> {
         if (profile?.session != owner.session || profile?.id != owner.id) throw Unauthorized()
         require(code.isEmpty() || code.matches(Regex("[0-9]{9}")))
         val body = name?.let { JSONObject().put("name", it.trim().take(40).ifBlank { "Android" }).put("code", code) }
-        val result = authorized(if (body == null) "GET" else "PUT", "/device/peers", body).getJSONArray("devices")
+        if (fingerprint.isNotEmpty()) {
+            require(body != null && code.isNotEmpty() && validPin(fingerprint))
+            body.put("fingerprint", fingerprint)
+        }
+        val response = authorized(if (body == null) "GET" else "PUT", "/device/peers", body)
+        if (fingerprint.isNotEmpty()) response.optJSONObject("host")?.let {
+            val tickets = it.getJSONArray("tickets")
+            receive(PeerLease(tickets.get(0) as String, tickets.get(1) as String, it.getInt("remaining")))
+        }
+        val result = response.getJSONArray("devices")
         return List(result.length()) {
             val d = result.getJSONObject(it)
             val peerCode = d.get("code") as String

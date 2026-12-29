@@ -97,7 +97,7 @@ fun ConnectScreen(
                 .padding(horizontal = PhoneGutter, vertical = if (low) 2.dp else 10.dp),
             verticalArrangement = Arrangement.spacedBy(if (low) 4.dp else 14.dp),
         ) {
-            if (ui.saveFailed) Text(stringResource(R.string.device_save_failed),
+            if (ui.saveFailed || ui.readFailed) Text(stringResource(if (ui.saveFailed) R.string.device_save_failed else R.string.device_read_failed),
                 color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             // 失败原因直接写在页面上，不弹窗
             ui.notice?.let { n ->
