@@ -1584,6 +1584,17 @@ impl App {
                     .color(p.muted),
                 );
                 ui.add_space(6.);
+                if self.checking_peer() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if s.lang == Lang::Zh {
+                            "正在验证同账号设备…"
+                        } else {
+                            "Verifying your device…"
+                        });
+                    });
+                    return false;
+                }
                 let enter = self.password_entry(ui, p);
                 self.cloud_remember(ui, p);
                 if self.connect_mode == Intent::Remote {
@@ -1609,6 +1620,7 @@ impl App {
             self.password_prompt = self.password_error.is_some();
         } else if modal.should_close() {
             self.password_prompt = false;
+            self.focus_password = false;
             self.form_password.clear();
             self.remember_password = false;
             self.cloud.lookup = None;

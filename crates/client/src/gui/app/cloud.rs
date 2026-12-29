@@ -10,6 +10,7 @@ pub(super) struct Controller {
     pub(super) host_official: bool,
 }
 pub(super) struct Lookup {
+    own: bool,
     scope: Scope,
     code: String,
     pending: Option<mpsc::Receiver<Result<Option<RemoteSecret>, Failure>>>,
@@ -51,10 +52,31 @@ impl App {
                 .map(|n| format!("{n:09}"))
                 .unwrap_or_default()
         });
-        self.account.context(code);
+        self.account
+            .context(code.clone(), self.fingerprint.as_deref().ok());
+        if let Some(host) = &self.host {
+            let (state, _) = self.account.snapshot();
+            host.peer_lease(
+                state
+                    .directory
+                    .hosting
+                    .as_ref()
+                    .filter(|(id, _)| {
+                        state.ready(unix_now()) && !id.is_empty() && code.as_ref() == Some(id)
+                    })
+                    .map(|(_, l)| l.clone()),
+            );
+        }
         while let Ok(password) = self.account.failures.try_recv() {
             self.cloud_error(password);
         }
+    }
+
+    pub(super) fn checking_peer(&self) -> bool {
+        self.cloud
+            .lookup
+            .as_ref()
+            .is_some_and(|l| l.own && l.pending.is_some())
     }
 
     fn form_scope(&self) -> Option<Scope> {
@@ -83,12 +105,23 @@ impl App {
             .is_none_or(|v| v.code != code || v.scope != scope)
         {
             let (reply, rx) = mpsc::channel();
+            let own = matches!(&scope, Scope::Official(_))
+                && self
+                    .account
+                    .snapshot()
+                    .0
+                    .directory
+                    .peers
+                    .iter()
+                    .any(|v| v.code == code);
             self.account.queue(Job::Read {
+                own,
                 scope: scope.clone(),
                 code: code.clone(),
                 reply,
             });
             self.cloud.lookup = Some(Lookup {
+                own,
                 scope,
                 code,
                 pending: Some(rx),
@@ -109,6 +142,17 @@ impl App {
         request.pending = None;
         let zh = self.s.lang == Lang::Zh;
         let secret = match result {
+            Ok(None) | Err(_) if request.own => {
+                self.password_error = Some(
+                    if zh {
+                        "暂时无法验证同账号设备。请确认对方已开启远控或共享，也可输入远控密码。"
+                    } else {
+                        "Check that your device is sharing its screen, or enter its password."
+                    }
+                    .into(),
+                );
+                return false;
+            }
             Ok(None) => return false,
             Err(_) => {
                 self.password_error = Some(

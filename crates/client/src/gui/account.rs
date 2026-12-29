@@ -238,6 +238,7 @@ struct Worker<A, V> {
     expires: u64,
     generation: u64,
     code: Option<String>,
+    host_pin: Option<String>,
 }
 
 impl<A: Transport, V: Store> Worker<A, V> {
@@ -253,6 +254,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
             expires: 0,
             generation: 0,
             code: None,
+            host_pin: None,
         }
     }
     fn restore(&mut self, now: u64) -> Result<(), Failure> {
@@ -541,6 +543,7 @@ pub(super) struct Account {
     tx: mpsc::Sender<Command>,
     pub tickets: Tickets,
     code: Option<String>,
+    host_pin: Option<String>,
     pub failures: mpsc::Receiver<bool>,
 }
 
@@ -567,6 +570,7 @@ impl Account {
             tx,
             tickets,
             code: None,
+            host_pin: None,
             failures,
         }
     }
@@ -642,7 +646,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
             };
             if let Command::Data(job) = cmd {
                 let password = matches!(job, Job::Write { .. });
-                let context = matches!(job, Job::Context(_));
+                let context = matches!(job, Job::Context(..));
                 let failed = self.run_job(job, unix_now()).is_err();
                 if !self.state.signed_in {
                     next = self.next_check(unix_now());

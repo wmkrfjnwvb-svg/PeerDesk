@@ -668,3 +668,47 @@ fn rate_limited_guess_can_only_recover_with_a_new_picture() -> Result<(), Failur
     assert!(matches!(a.state.sms, SmsStep::Picture(ref pic) if pic.expires_at == 1181));
     Ok(())
 }
+
+#[test]
+fn same_account_uses_a_short_lived_pin_bound_ticket_and_never_the_vault() -> Result<(), Failure> {
+    let grant = format!("p0.{}", "a".repeat(64));
+    let next = format!("p1.{}", "b".repeat(64));
+    let pin = "ab".repeat(32);
+    let mut a = worker([
+        Ok(tokens(1)),
+        Ok(me()),
+        Ok(json!({"devices":[],"host":{"tickets":[grant,next],"remaining":59}})),
+        Ok(json!({"devices":[]})),
+        Ok(json!({"ticket":grant,"fingerprint":pin})),
+        Err(Failure::Missing),
+        Ok(json!({"ticket":"password","fingerprint":pin})),
+    ]);
+    a.store.0 = Some("saved".into());
+    a.restore(1000)?;
+    a.host_pin = Some("12".repeat(32));
+    a.directory("Desktop", "123456781", 1000)?;
+    assert!(a.state.directory.hosting.is_some());
+    let scope = a
+        .state
+        .scope(OFFICIAL_SERVER, 1000)
+        .ok_or(Failure::Invalid)?;
+    let secret = a
+        .peer_access(&scope, "123456789", 1001)?
+        .ok_or(Failure::Invalid)?;
+    assert_eq!(secret.fingerprint, [0xab; 32]);
+    assert_eq!(secret.password, grant);
+    assert!(!persistent_password(&secret.password));
+    assert!(a.peer_access(&scope, "123456789", 1002)?.is_none());
+    assert!(a.peer_access(&scope, "123456789", 1002).is_err());
+    assert!(a
+        .peer_access(&Scope::Official("revoked".into()), "123456789", 1002)
+        .is_err());
+    assert!(a
+        .api
+        .calls
+        .iter()
+        .all(|(path, _, _)| !path.contains("passwords")));
+    assert_eq!(a.api.calls[4].0, format!("{API}/device/peers/access"));
+    assert_eq!(a.api.calls[4].2, Some(json!({"code":"123456789"})));
+    Ok(())
+}

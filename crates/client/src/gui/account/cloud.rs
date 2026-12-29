@@ -1,4 +1,4 @@
-//! 设备列表、同账号在线设备和按次读取的远控密码。只传设备码、名称和收藏状态。
+//! 设备列表、同账号在线设备和按次读取的远控密码。共享中的设备另上报公钥指纹。
 //! 密码单独请求，必须绑定原登录会话及远端 32 字节完整指纹。
 use super::*;
 
@@ -23,6 +23,7 @@ pub(in crate::gui) struct Contact {
 }
 #[derive(Default)]
 pub(in crate::gui) struct Directory {
+    pub hosting: Option<(String, peerdesk_net::host::PeerLease)>,
     pub peers: Vec<Peer>,
     pub contacts: Vec<Contact>,
 }
@@ -33,8 +34,9 @@ pub(in crate::gui) struct RemoteSecret {
 }
 
 pub(in crate::gui) enum Job {
-    Context(Option<String>),
+    Context(Option<String>, Option<String>),
     Read {
+        own: bool,
         scope: Scope,
         code: String,
         reply: mpsc::Sender<Result<Option<RemoteSecret>, Failure>>,
@@ -62,6 +64,7 @@ pub(in crate::gui) fn persistent_password(value: &str) -> bool {
         && !value.chars().any(char::is_control)
         && !crate::gui::password::is_valid(value)
         && !one_time_mobile
+        && peerdesk_core::auth::peer_slot(value).is_none()
 }
 
 pub(super) fn parse_pin(value: &str) -> Option<[u8; 32]> {
@@ -95,10 +98,13 @@ impl Account {
     pub fn queue(&self, job: Job) -> bool {
         self.tx.send(Command::Data(job)).is_ok()
     }
-    pub fn context(&mut self, code: Option<String>) {
-        if code != self.code {
+    pub fn context(&mut self, code: Option<String>, pin: Option<&str>) {
+        let pin =
+            pin.filter(|v| parse_pin(v).is_some() && code.as_ref().is_some_and(|c| !c.is_empty()));
+        if code != self.code || pin != self.host_pin.as_deref() {
+            self.host_pin = pin.map(str::to_owned);
             self.code = code.clone();
-            self.queue(Job::Context(code));
+            self.queue(Job::Context(code, self.host_pin.clone()));
         }
     }
 }
@@ -119,12 +125,21 @@ impl<A: Transport, V: Store> Worker<A, V> {
         } else {
             name.as_str()
         };
-        let peers = self.authorized(
-            "/device/peers",
-            Method::PUT,
-            Some(json!({"name":name,"code":code})),
-            now,
-        )?;
+        let mut report = json!({"name":name,"code":code});
+        if let Some(pin) = self.host_pin.as_ref().filter(|_| !code.is_empty()) {
+            report["fingerprint"] = json!(pin);
+        }
+        let peers = self.authorized("/device/peers", Method::PUT, Some(report), now)?;
+        let hosting = peers.get("host").and_then(|lease| {
+            self.host_pin.as_ref()?;
+            Some((
+                code.to_owned(),
+                peerdesk_net::host::PeerLease::new(
+                    serde_json::from_value(lease.get("tickets")?.clone()).ok()?,
+                    lease.get("remaining")?.as_u64()?,
+                )?,
+            ))
+        });
         let mut peers: Vec<Peer> =
             serde_json::from_value(peers.get("devices").cloned().ok_or(Failure::Protocol)?)
                 .map_err(|_| Failure::Protocol)?;
@@ -134,7 +149,11 @@ impl<A: Transport, V: Store> Worker<A, V> {
             serde_json::from_value(book.get("devices").cloned().ok_or(Failure::Protocol)?)
                 .map_err(|_| Failure::Protocol)?;
         contacts.retain(|p| valid_code9(&p.code));
-        self.state.directory = std::sync::Arc::new(Directory { peers, contacts });
+        self.state.directory = std::sync::Arc::new(Directory {
+            peers,
+            contacts,
+            hosting,
+        });
         Ok(())
     }
 
@@ -172,6 +191,41 @@ impl<A: Transport, V: Store> Worker<A, V> {
             Scope::Official(_) | Scope::Custom(_, _) => Err(Failure::Invalid),
         }
     }
+    pub(super) fn peer_access(
+        &mut self,
+        scope: &Scope,
+        code: &str,
+        now: u64,
+    ) -> Result<Option<RemoteSecret>, Failure> {
+        if !valid_code9(code) || self.state.scope(OFFICIAL_SERVER, now).as_ref() != Some(scope) {
+            return Err(Failure::Invalid);
+        }
+        let data = match self.authorized(
+            "/device/peers/access",
+            Method::POST,
+            Some(json!({"code":code})),
+            now,
+        ) {
+            Err(Failure::Missing) => return Ok(None),
+            result => result?,
+        };
+        let password = data
+            .get("ticket")
+            .and_then(Value::as_str)
+            .filter(|s| peerdesk_core::auth::peer_slot(s).is_some())
+            .ok_or(Failure::Protocol)?
+            .to_owned();
+        let fingerprint = data
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .and_then(parse_pin)
+            .ok_or(Failure::Protocol)?;
+        Ok(Some(RemoteSecret {
+            password,
+            fingerprint,
+        }))
+    }
+
     pub(super) fn read_password(
         &mut self,
         scope: &Scope,
@@ -226,12 +280,22 @@ impl<A: Transport, V: Store> Worker<A, V> {
 
     pub(super) fn run_job(&mut self, job: Job, now: u64) -> Result<(), Failure> {
         match job {
-            Job::Context(code) => {
+            Job::Context(code, pin) => {
+                self.host_pin = pin;
                 self.code = code;
                 self.state.directory = Default::default();
             }
-            Job::Read { scope, code, reply } => {
-                let _ = reply.send(self.read_password(&scope, &code, now));
+            Job::Read {
+                scope,
+                code,
+                reply,
+                own,
+            } => {
+                let _ = reply.send(if own {
+                    self.peer_access(&scope, &code, now)
+                } else {
+                    self.read_password(&scope, &code, now)
+                });
                 return Ok(());
             }
             Job::Write {

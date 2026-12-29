@@ -1996,6 +1996,7 @@ async fn aborted_picture_task_releases_the_host_for_another_controller() {
         data_dir: temp_dir("aborted-picture"),
         fps: 60,
         shared: Arc::new(HostShared {
+            peer_lease: Mutex::default(),
             view_only: true,
             changing_permissions: AtomicBool::new(false),
             auth: Mutex::new(Auth::Password("test-only".into())),

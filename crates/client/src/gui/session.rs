@@ -283,6 +283,7 @@ pub enum HostEvent {
 /// 界面和被控端线程共享的东西。
 #[derive(Debug)]
 struct HostShared {
+    peer_lease: Mutex<Option<host::PeerLease>>,
     view_only: bool,
     changing_permissions: AtomicBool,
     auth: Mutex<Auth>,
@@ -299,6 +300,13 @@ pub struct HostHandle {
 }
 
 impl HostHandle {
+    pub(super) fn peer_lease(&self, lease: Option<host::PeerLease>) {
+        *self
+            .shared
+            .peer_lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = lease;
+    }
     /// 取走到目前为止的事件。
     pub fn poll(&self) -> Vec<HostEvent> {
         self.events.try_iter().collect()
@@ -363,6 +371,7 @@ pub(super) fn start_host_with(
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let shared = Arc::new(HostShared {
+        peer_lease: Mutex::default(),
         view_only,
         changing_permissions: AtomicBool::new(false),
         auth: Mutex::new(auth),
@@ -694,6 +703,12 @@ impl Serving<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut opts = HostOptions {
+            peer_lease: self
+                .shared
+                .peer_lease
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             record: crate::diag_record::setup(&self.data_dir),
             on_picture: Some(crate::sessionlog::quality::picture_hook(
                 self.data_dir.clone(),
