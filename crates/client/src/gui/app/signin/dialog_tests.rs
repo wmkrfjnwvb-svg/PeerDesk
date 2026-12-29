@@ -1,0 +1,201 @@
+//! 在无窗口的 egui 帧中检查真实布局和键盘操作，不访问系统账号或短信服务。
+use super::*;
+use crate::gui::i18n::{EN, ZH};
+
+fn frame(
+    form: &mut Editor,
+    ctx: &egui::Context,
+    state: &State,
+    p: &Palette,
+    s: &Strings,
+    width: f32,
+    events: Vec<egui::Event>,
+) -> (Vec<String>, Option<Command>) {
+    let mut command = None;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 570.),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            command = form.dialog(ctx, p, s, state, false).command;
+        },
+    );
+    let mut labels = Vec::new();
+    for item in output.shapes {
+        if let egui::Shape::Text(t) = item.shape {
+            let center = t.visual_bounding_rect().center();
+            if item.clip_rect.contains(center) && (0.0..=width).contains(&center.x) {
+                labels.push(t.galley.text().to_owned());
+            }
+        }
+    }
+    (labels, command)
+}
+
+#[test]
+fn visible_steps_distinguish_no_sms_from_sent_and_cover_each_theme() {
+    for (s, p, width) in [
+        (&ZH, &Palette::LIGHT, 320.),
+        (&EN, &Palette::LIGHT, 302.),
+        (&EN, &Palette::DARK, 390.),
+        (&ZH, &Palette::DARK, 720.),
+    ] {
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        ctx.set_visuals(theme::visuals(p));
+        let mut form = Editor::default();
+        form.open_cloud();
+        form.phone = "13900001122".into();
+        let mut state = State::default();
+        let zh = s.lang == Lang::Zh;
+        for (step, title, action) in [
+            (
+                SmsStep::Idle,
+                if zh { "手机号" } else { "Mobile number" },
+                if zh { "获取验证码" } else { "Send code" },
+            ),
+            (
+                SmsStep::Picture(Picture::fixture(false, unix_now() + 120)),
+                if zh {
+                    "短信尚未发送"
+                } else {
+                    "No SMS sent yet"
+                },
+                if zh {
+                    "验证并发送短信"
+                } else {
+                    "Verify and send"
+                },
+            ),
+            (
+                SmsStep::Picture(Picture::fixture(true, unix_now() + 120)),
+                if zh { "已更换图片" } else { "New image" },
+                if zh { "换一张" } else { "New image" },
+            ),
+            (
+                SmsStep::Picture(Picture::fixture(false, 0)),
+                if zh { "已过期" } else { "expired" },
+                if zh { "换一张" } else { "New image" },
+            ),
+            (
+                SmsStep::Sent { at: unix_now() },
+                if zh { "短信已发送" } else { "Code sent" },
+                if zh { "登录" } else { "Sign in" },
+            ),
+        ] {
+            state.sms = step;
+            frame(&mut form, &ctx, &state, p, s, width, vec![]);
+            let (labels, _) = frame(&mut form, &ctx, &state, p, s, width, vec![]);
+            assert!(
+                labels.iter().any(|label| label.contains(title)),
+                "{title} @ {width} {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|label| label == action),
+                "{action} @ {width} {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|label| label == s.own_server),
+                "{labels:?}"
+            );
+            let privacy = if zh { "隐私政策" } else { "Privacy policy" };
+            assert!(labels.iter().any(|label| label == privacy), "{labels:?}");
+        }
+    }
+}
+
+#[test]
+fn keyboard_follows_each_step_and_does_not_submit_early() {
+    let ctx = egui::Context::default();
+    let _ = theme::install(&ctx);
+    let mut form = Editor::default();
+    form.open_cloud();
+    let mut state = State::default();
+    let draw = |form: &mut Editor, state: &State, events| {
+        frame(form, &ctx, state, &Palette::LIGHT, &ZH, 350., events).1
+    };
+    let enter = || vec![device_tests::press(egui::Key::Enter)];
+    draw(&mut form, &state, vec![]);
+    draw(&mut form, &state, vec![]);
+    draw(
+        &mut form,
+        &state,
+        vec![egui::Event::Paste("+86 139-0000-1122".into())],
+    );
+    assert_eq!(form.phone, "13900001122");
+    assert!(
+        matches!(draw(&mut form,&state,enter()),Some(Command::Sms(phone)) if phone=="13900001122")
+    );
+    state.sms = SmsStep::Picture(Picture::fixture(false, unix_now() + 120));
+    draw(&mut form, &state, vec![]);
+    draw(&mut form, &state, vec![egui::Event::Text("aB345".into())]);
+    assert!(
+        matches!(draw(&mut form,&state,enter()),Some(Command::VerifyCaptcha(value)) if value=="aB345")
+    );
+    state.sms = SmsStep::Picture(Picture::fixture(true, unix_now() + 120));
+    draw(&mut form, &state, vec![]);
+    assert!(form.answer.is_empty());
+    draw(&mut form, &state, vec![egui::Event::Text("A1234".into())]);
+    assert!(
+        matches!(draw(&mut form,&state,enter()),Some(Command::VerifyCaptcha(value)) if value=="A1234")
+    );
+    state.sms = SmsStep::Sent { at: unix_now() };
+    draw(&mut form, &state, vec![]);
+    draw(&mut form, &state, vec![egui::Event::Text("012345".into())]);
+    assert!(matches!(draw(&mut form,&state,enter()),Some(Command::Login(code)) if code=="012345"));
+    assert!(form.code.is_empty());
+}
+
+#[test]
+fn custom_console_fields_are_labeled_and_do_not_show_cloud_actions() {
+    let ctx = egui::Context::default();
+    let _ = theme::install(&ctx);
+    let server = Server {
+        addr: SocketAddr::from(([127, 0, 0, 1], 4433)).into(),
+        pin: None,
+    };
+    let mut form = Editor {
+        active: true,
+        custom: Some(server),
+        focus: Some(form::Field::Url),
+        ..Default::default()
+    };
+    let state = State::default();
+    frame(&mut form, &ctx, &state, &Palette::DARK, &ZH, 320., vec![]);
+    let (labels, _) = frame(&mut form, &ctx, &state, &Palette::DARK, &ZH, 320., vec![]);
+    for label in ["管理台地址", "用户名", "密码", "登录"] {
+        assert!(labels.iter().any(|l| l == label), "{label} {labels:?}");
+    }
+    assert!(!labels
+        .iter()
+        .any(|l| l == "获取验证码" || l == "隐私政策" || l == ZH.own_server));
+}
+
+#[test]
+fn unsuccessful_resend_does_not_claim_delivery_or_restart_countdown() {
+    let ctx = egui::Context::default();
+    let _ = theme::install(&ctx);
+    let mut form = Editor::default();
+    form.open_cloud();
+    form.phone = "13900001122".into();
+    form.pending = Some(form::Action::Send);
+    let mut state = State::default();
+    state.sms = SmsStep::Sent {
+        at: unix_now().saturating_sub(61),
+    };
+    state.error = Some(Failure::Limited);
+    frame(&mut form, &ctx, &state, &Palette::LIGHT, &ZH, 320., vec![]);
+    let (labels, _) = frame(&mut form, &ctx, &state, &Palette::LIGHT, &ZH, 320., vec![]);
+    assert!(labels.iter().any(|l| l.contains("未能重发")), "{labels:?}");
+    assert!(!labels
+        .iter()
+        .any(|l| l.contains("短信已发送") || l.contains("秒后")));
+    assert!(labels.iter().any(|l| l == "重新发送"));
+    assert!(labels.iter().any(|l| l.contains("频繁")));
+    assert!(labels.iter().any(|l| l == "短信验证码"));
+}

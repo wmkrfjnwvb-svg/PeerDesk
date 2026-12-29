@@ -515,3 +515,156 @@ fn desktop_and_phone_one_time_codes_never_enter_password_sync() {
         assert!(persistent_password(password));
     }
 }
+
+fn picture_fixture(id: &str, wrong: bool) -> Value {
+    use base64::Engine;
+    let mut bytes = Vec::new();
+    {
+        let mut image = png::Encoder::new(&mut bytes, 190, 64);
+        image.set_color(png::ColorType::Rgb);
+        let mut writer = image.write_header().unwrap();
+        writer.write_image_data(&vec![220; 190 * 64 * 3]).unwrap();
+    }
+    json!({"captcha_required":true,"captcha_id":id,"captcha_png":base64::engine::general_purpose::STANDARD.encode(&bytes),"captcha_error":wrong,"expires_in":120})
+}
+
+#[test]
+fn graphic_verification_issues_no_sms_until_server_confirms_and_tracks_each_replacement(
+) -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(picture_fixture("first", false)),
+        Ok(picture_fixture("second", false)),
+        Ok(picture_fixture("third", true)),
+        Ok(json!({"challenge":"approved"})),
+        Ok(tokens(1)),
+        Ok(me()),
+    ]);
+    a.apply(Command::Sms("13900001122".into()), 1000)?;
+    let SmsStep::Picture(first) = &a.state.sms else {
+        panic!("expected image gate")
+    };
+    assert_eq!(first.image.size, [190, 64]);
+    assert_eq!(first.expires_at, 1120);
+    assert!(!first.wrong);
+    assert!(a.challenge.is_none());
+    assert_eq!(
+        a.apply(Command::Login("123456".into()), 1001),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(
+        a.apply(Command::VerifyCaptcha("ABCD".into()), 1001),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(a.api.calls.len(), 1);
+    a.apply(Command::RefreshCaptcha, 1002)?;
+    assert_eq!(
+        a.api.calls[1].2,
+        Some(json!({"phone":"13900001122","captcha_refresh":true}))
+    );
+    assert!(a.challenge.is_none());
+    a.apply(Command::VerifyCaptcha("a2b3c".into()), 1003)?;
+    assert_eq!(
+        a.api.calls[2].2,
+        Some(json!({"phone":"13900001122","captcha_id":"second","captcha_answer":"A2B3C"}))
+    );
+    assert!(
+        matches!(a.state.sms,SmsStep::Picture(ref picture) if picture.wrong && picture.expires_at==1123)
+    );
+    a.apply(Command::VerifyCaptcha("Xyz45".into()), 1004)?;
+    assert_eq!(
+        a.api.calls[3].2,
+        Some(json!({"phone":"13900001122","captcha_id":"third","captcha_answer":"XYZ45"}))
+    );
+    assert!(matches!(a.state.sms, SmsStep::Sent { at: 1004 }));
+    assert_eq!(
+        a.apply(Command::Sms("13900001122".into()), 1063),
+        Err(Failure::Limited)
+    );
+    a.apply(Command::Login("001234".into()), 1064)?;
+    assert!(a.state.ready(1064));
+    assert!(matches!(a.state.sms, SmsStep::Idle));
+    Ok(())
+}
+
+#[test]
+fn changing_number_or_returning_forgets_captcha_and_sms_challenge() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(picture_fixture("old", false)),
+        Ok(json!({"challenge":"sms"})),
+    ]);
+    a.apply(Command::Sms("13900001122".into()), 1000)?;
+    a.apply(Command::ResetSms, 1001)?;
+    assert!(matches!(a.state.sms, SmsStep::Idle));
+    assert_eq!(
+        a.apply(Command::VerifyCaptcha("A1BC2".into()), 1002),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(
+        a.apply(Command::RefreshCaptcha, 1002),
+        Err(Failure::Invalid)
+    );
+    a.apply(Command::Sms("13800001122".into()), 1003)?;
+    assert_eq!(a.api.calls[1].2, Some(json!({"phone":"13800001122"})));
+    a.apply(Command::ResetSms, 1004)?;
+    assert_eq!(
+        a.apply(Command::Login("012345".into()), 1005),
+        Err(Failure::Invalid)
+    );
+    assert!(a.challenge.is_none());
+    Ok(())
+}
+
+#[test]
+fn expired_images_refresh_safely_and_bad_images_never_look_like_a_sent_sms() -> Result<(), Failure>
+{
+    let mut malformed = picture_fixture("broken", false);
+    malformed["captcha_png"] = json!("not png");
+    let mut a = worker([
+        Ok(picture_fixture("old", false)),
+        Ok(malformed),
+        Err(Failure::Limited),
+        Ok(picture_fixture("active", false)),
+    ]);
+    a.apply(Command::Sms("13900001122".into()), 1000)?;
+    assert_eq!(
+        a.apply(Command::VerifyCaptcha("A1BC2".into()), 1120),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(
+        a.apply(Command::RefreshCaptcha, 1121),
+        Err(Failure::Protocol)
+    );
+    assert!(matches!(a.state.sms, SmsStep::Picture(_)));
+    assert_eq!(
+        a.apply(Command::RefreshCaptcha, 1122),
+        Err(Failure::Limited)
+    );
+    assert!(a.challenge.is_none());
+    a.apply(Command::RefreshCaptcha, 1123)?;
+    assert!(
+        matches!(a.state.sms,SmsStep::Picture(ref picture) if !picture.wrong && picture.expires_at==1243)
+    );
+    Ok(())
+}
+
+#[test]
+fn rate_limited_guess_can_only_recover_with_a_new_picture() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(picture_fixture("old", false)),
+        Err(Failure::Limited),
+        Ok(picture_fixture("active", false)),
+    ]);
+    a.apply(Command::Sms("13900001122".into()), 1000)?;
+    assert_eq!(
+        a.apply(Command::VerifyCaptcha("A1BC2".into()), 1001),
+        Err(Failure::Limited)
+    );
+    assert_eq!(
+        a.apply(Command::VerifyCaptcha("B1BC2".into()), 1002),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(a.api.calls.len(), 2);
+    a.apply(Command::RefreshCaptcha, 1061)?;
+    assert!(matches!(a.state.sms, SmsStep::Picture(ref pic) if pic.expires_at == 1181));
+    Ok(())
+}

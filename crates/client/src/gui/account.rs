@@ -2,8 +2,10 @@
 //! 登录和重连只读取当前票据，直连/中继策略仍由原来的连接流程决定。
 mod cloud;
 mod http;
+mod sms;
 pub(super) use cloud::{persistent_password, valid_code9, Binding, Job, RemoteSecret, Scope};
 use reqwest::Method;
+pub(super) use sms::{valid_answer, Picture, SmsStep};
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +20,7 @@ const API: &str = "https://api.peerdesk.cn/api/v1";
 pub(super) fn valid_phone(value: &str) -> bool {
     value.len() == 11
         && value.starts_with('1')
-        && value.bytes().nth(1).is_some_and(|n| n >= b'3')
+        && value.as_bytes().get(1).is_some_and(|&n| n >= b'3')
         && value.bytes().all(|n| n.is_ascii_digit())
 }
 pub(super) fn valid_code(value: &str) -> bool {
@@ -62,6 +64,9 @@ pub(super) enum Failure {
 
 pub(super) enum Command {
     Sms(String),
+    VerifyCaptcha(String),
+    RefreshCaptcha,
+    ResetSms,
     Login(String),
     Reload,
     Logout,
@@ -122,7 +127,7 @@ pub(super) struct State {
     pub directory_failed: bool,
     pub signed_in: bool,
     pub persisted: bool,
-    pub sent_at: Option<u64>,
+    pub sms: SmsStep,
     pub error: Option<Failure>,
     valid_to: u64,
     custom: Option<CustomSession>,
@@ -227,6 +232,7 @@ struct Worker<A, V> {
     store: V,
     state: State,
     challenge: Option<String>,
+    sms_phone: String,
     refresh: Option<String>,
     grant: Option<Grant>,
     expires: u64,
@@ -241,6 +247,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
             store,
             state: State::default(),
             challenge: None,
+            sms_phone: String::new(),
             refresh: None,
             grant: None,
             expires: 0,
@@ -364,24 +371,11 @@ impl<A: Transport, V: Store> Worker<A, V> {
     }
     fn apply(&mut self, command: Command, now: u64) -> Result<(), Failure> {
         match command {
-            Command::Sms(phone) => {
-                if self.state.signed_in || !valid_phone(&phone) {
-                    return Err(Failure::Invalid);
-                }
-                self.challenge = None;
-                self.state.sent_at = None;
-                let data = self.api.request(
-                    &format!("{API}/auth/sms/send"),
-                    None,
-                    Some(json!({"phone":phone})),
-                )?;
-                let challenge = data
-                    .get("challenge")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .ok_or(Failure::Protocol)?;
-                self.challenge = Some(challenge.to_owned());
-                self.state.sent_at = Some(now);
+            Command::Sms(phone) => self.request_sms(phone, now),
+            Command::VerifyCaptcha(answer) => self.answer_picture(Some(answer), now),
+            Command::RefreshCaptcha => self.answer_picture(None, now),
+            Command::ResetSms => {
+                self.reset_sms();
                 Ok(())
             }
             Command::Login(code) => {
@@ -402,8 +396,7 @@ impl<A: Transport, V: Store> Worker<A, V> {
                         }
                     })?;
                 self.install(body, now)?;
-                self.challenge = None;
-                self.state.sent_at = None;
+                self.reset_sms();
                 self.sync(now)
             }
             Command::Reload => self.sync(now),
@@ -583,7 +576,7 @@ impl Account {
     }
     pub fn submit(&self, cmd: Command) {
         let mut out = self.tickets.lock();
-        if out.busy && !matches!(cmd, Command::ClearCustom) {
+        if out.busy && !matches!(cmd, Command::ClearCustom | Command::ResetSms) {
             return;
         }
         if matches!(cmd, Command::Logout) {

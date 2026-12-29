@@ -3602,6 +3602,7 @@ name = "peerdesk"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "base64 0.22.1",
  "chacha20poly1305",
  "eframe",
  "egui-phosphor",

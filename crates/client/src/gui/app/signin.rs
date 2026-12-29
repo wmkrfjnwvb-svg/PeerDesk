@@ -1,6 +1,9 @@
 //! 官方与自建使用独立的登录表单。设备的远控密码继续在下一步单独输入。
+#[cfg(test)]
+mod dialog_tests;
+mod form;
 use super::*;
-use crate::gui::account::{self, Command, Failure, Membership, State};
+use crate::gui::account::{self, Command, Failure, Membership, Picture, SmsStep, State};
 use peerdesk_net::rendezvous::{Server, OFFICIAL_SERVER};
 
 #[derive(Default)]
@@ -8,7 +11,13 @@ pub(super) struct Editor {
     active: bool,
     custom: Option<Server>,
     phone: String,
-    sent_to: String,
+    answer: String,
+    focus: Option<form::Field>,
+    origin: Option<egui::Id>,
+    pending: Option<form::Action>,
+    resend_failed: bool,
+    error: Option<Failure>,
+    image: Option<(Arc<egui::ColorImage>, egui::TextureHandle)>,
     code: String,
     url: String,
     user: String,
@@ -17,6 +26,9 @@ pub(super) struct Editor {
 }
 impl Editor {
     pub fn open_cloud(&mut self) {
+        if !self.active {
+            self.focus = Some(form::Field::Phone);
+        }
         self.custom = None;
         self.active = true;
     }
@@ -254,6 +266,7 @@ impl App {
             .clicked()
             {
                 self.signin.custom = Some(server);
+                self.signin.focus = Some(form::Field::Url);
                 self.signin.active = true;
             }
             let _ = muted(
@@ -292,7 +305,6 @@ impl App {
         }
         let (state, busy) = self.account.snapshot();
         let now = unix_now();
-        let zh = self.s.lang == Lang::Zh;
         let custom = self.signin.custom;
         if custom.map_or_else(
             || state.ready(now),
@@ -301,223 +313,31 @@ impl App {
             self.signin = Editor::default();
             return false;
         }
-        let mut jump = false;
-        let modal = egui::Modal::new(egui::Id::new("account-login"))
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(24., 24.)))
-            .backdrop_color(p.ink.gamma_multiply(0.26))
-            .show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() - 64.).clamp(200., 386.));
-                ui.spacing_mut().item_spacing.y = 8.;
-                let title = match (custom, zh) {
-                    (None, true) => "登录 PeerDesk",
-                    (None, false) => "Sign in to PeerDesk",
-                    (Some(_), true) => "登录自建服务器",
-                    (Some(_), false) => "Sign in to your server",
-                };
-                section_title(ui, title, |ui| {
-                    if theme::quiet_icon(ui, p, icon::X, self.s.cancel).clicked() {
-                        ui.close();
-                    }
-                    if busy {
-                        ui.spinner();
-                    }
-                });
-                if let Some(server) = custom {
-                    self.custom_fields(ui, p, server, busy);
-                } else if state.signed_in {
-                    let _ = muted(
-                        ui,
-                        p,
-                        if zh {
-                            "正在验证登录状态…"
-                        } else {
-                            "Checking your sign-in…"
-                        },
-                    );
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, p, self.s.refresh, ControlSize::Medium, !busy)
-                            .clicked()
-                        {
-                            self.account.submit(Command::Reload);
-                        }
-                        if secondary_button(
-                            ui,
-                            p,
-                            if zh { "退出登录" } else { "Sign out" },
-                            ControlSize::Medium,
-                            !busy,
-                        )
-                        .clicked()
-                        {
-                            self.account.submit(Command::Logout);
-                        }
-                    });
-                } else {
-                    self.sms_fields(ui, p, &state, busy);
-                }
-                if let Some(error) = state
-                    .error
-                    .filter(|e| custom.is_some() == matches!(e, Failure::Custom | Failure::Console))
-                {
-                    ui.colored_label(p.problem.text, error_text(error, zh));
-                }
-                if custom.is_none() {
-                    ui.separator();
-                    jump = link_button(ui, p, self.s.own_server).clicked();
-                }
-            });
-        if modal.should_close() || jump {
+        let result = self.signin.dialog(ctx, p, self.s, &state, busy);
+        if result.close || result.jump {
+            if let Some(origin) = self.signin.origin {
+                ctx.memory_mut(|mem| mem.request_focus(origin));
+            }
             self.signin = Editor::default();
             self.focus_password = false;
             self.password_prompt = false;
             self.form_password.clear();
             self.launch.clear();
             self.password_error = None;
-            if jump {
+            if custom.is_none()
+                && !state.signed_in
+                && (busy || !matches!(state.sms, SmsStep::Idle) || state.error.is_some())
+            {
+                self.account.submit(Command::ResetSms);
+            }
+            if result.jump {
                 self.signin.jump_to_server = true;
                 self.go_to_settings(SettingsGroup::Network);
             }
+        } else if let Some(command) = result.command {
+            self.account.submit(command);
         }
         true
-    }
-
-    fn sms_fields(&mut self, ui: &mut egui::Ui, p: &Palette, state: &State, busy: bool) {
-        let zh = self.s.lang == Lang::Zh;
-        let _ = muted(
-            ui,
-            p,
-            if zh {
-                "使用中国大陆手机号登录。远程连接仍需设备授权。"
-            } else {
-                "Use a mainland China number. Remote access still requires device permission."
-            },
-        );
-        let form = &mut self.signin;
-        let now = unix_now();
-        let cooldown = state
-            .sent_at
-            .map_or(0, |sent| sent.saturating_add(60).saturating_sub(now));
-        if cooldown > 0 {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        }
-        let send = if cooldown > 0 {
-            format!("{cooldown} s")
-        } else if zh {
-            "获取验证码".into()
-        } else {
-            "Send code".into()
-        };
-        ui.add_enabled_ui(!busy, |ui| {
-            let phone = big_input(
-                ui,
-                p,
-                &mut form.phone,
-                if zh {
-                    "手机号 (+86)"
-                } else {
-                    "Mobile number (+86)"
-                },
-                false,
-            );
-            if phone.changed() {
-                form.phone.retain(|c| c.is_ascii_digit());
-                form.phone.truncate(11);
-                form.code.clear();
-            }
-            ui.horizontal(|ui| {
-                let space = ui.available_width();
-                ui.allocate_ui(egui::vec2((space - 124.).max(86.), 44.), |ui| {
-                    if big_input(
-                        ui,
-                        p,
-                        &mut form.code,
-                        if zh { "6 位验证码" } else { "6-digit code" },
-                        true,
-                    )
-                    .changed()
-                    {
-                        form.code.retain(|c| c.is_ascii_digit());
-                        form.code.truncate(6);
-                    }
-                });
-                let enabled = account::valid_phone(&form.phone) && cooldown == 0;
-                if secondary_button(ui, p, &send, ControlSize::Medium, enabled).clicked() {
-                    form.sent_to.clone_from(&form.phone);
-                    form.code.clear();
-                    self.account.submit(Command::Sms(form.phone.clone()));
-                }
-            });
-            let enabled = state.sent_at.is_some()
-                && form.sent_to == form.phone
-                && account::valid_code(&form.code);
-            if primary_button(
-                ui,
-                p,
-                if zh { "登录" } else { "Sign in" },
-                ControlSize::Medium,
-                enabled,
-            )
-            .clicked()
-                || (enabled && !busy && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            {
-                self.account
-                    .submit(Command::Login(std::mem::take(&mut form.code)));
-            }
-        });
-    }
-
-    fn custom_fields(&mut self, ui: &mut egui::Ui, p: &Palette, server: Server, busy: bool) {
-        let zh = self.s.lang == Lang::Zh;
-        let form = &mut self.signin;
-        let _ = muted(
-            ui,
-            p,
-            &format!(
-                "{} · {}",
-                server.addr,
-                if zh {
-                    "仅本次使用，不保存密码"
-                } else {
-                    "Session only. Password is not saved."
-                }
-            ),
-        );
-        ui.add_enabled_ui(!busy, |ui| {
-            let _ = big_input(ui, p, &mut form.url, "https://console.example.com", false);
-            let _ = big_input(
-                ui,
-                p,
-                &mut form.user,
-                if zh { "用户名" } else { "Username" },
-                false,
-            );
-            let _ = big_input(
-                ui,
-                p,
-                &mut form.password,
-                if zh { "密码" } else { "Password" },
-                true,
-            );
-            let enabled = !form.url.trim().is_empty()
-                && !form.user.trim().is_empty()
-                && !form.password.is_empty();
-            if primary_button(
-                ui,
-                p,
-                if zh { "登录" } else { "Sign in" },
-                ControlSize::Medium,
-                enabled,
-            )
-            .clicked()
-            {
-                self.account.submit(Command::Custom {
-                    server,
-                    url: form.url.clone(),
-                    user: form.user.clone(),
-                    password: std::mem::take(&mut form.password),
-                });
-            }
-        });
     }
 }
 
