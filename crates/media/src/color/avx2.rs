@@ -27,7 +27,7 @@ fn channels(x: __m128i) -> ([u8; 8], [u8; 8]) {
 
 /// 不满足指令集或尺寸要求时，输出保持原状，由调用方执行通用实现。
 #[allow(unsafe_code)]
-pub(super) fn convert(
+pub(super) fn convert<const REUSE_ROWS: bool>(
     previous: Option<&[u32]>,
     pixels: &[u32],
     width: usize,
@@ -39,12 +39,12 @@ pub(super) fn convert(
         return false;
     }
     // SAFETY: 仅在检测到 AVX2 的 x86-64 处理器上进入。各平面均按完整行分块。
-    unsafe { blocks(previous, pixels, width, y, u, v) }
+    unsafe { blocks::<REUSE_ROWS>(previous, pixels, width, y, u, v) }
     true
 }
 
 #[target_feature(enable = "avx2")]
-fn blocks(
+fn blocks<const REUSE_ROWS: bool>(
     previous: Option<&[u32]>,
     pixels: &[u32],
     width: usize,
@@ -68,11 +68,21 @@ fn blocks(
     // 使上下行（或 U、V）各自连续，并保持每一行从左到右的像素顺序。
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     let order_lanes = |x| _mm256_permutevar8x32_epi32(x, order);
+    // 色度依赖一整对行。仅当这两行逐像素相同才可复用已写出的三块，
+    // 包括非整向量的行尾。各个 chunks_exact_mut 的目标互不重叠。
+    type Converted<'a> = (&'a [u32], &'a [u8], &'a [u8], &'a [u8]);
+    let mut saved: Option<Converted<'_>> = None;
     for ((row, ys), (us, vs)) in pixels.chunks_exact(pair).zip(y.chunks_exact_mut(pair)).zip(
         u.chunks_exact_mut(width / 2)
             .zip(v.chunks_exact_mut(width / 2)),
     ) {
         if old.next() == Some(row) {
+            continue;
+        }
+        if let Some((_, luma, cb, cr)) = saved.filter(|(prior, ..)| *prior == row) {
+            ys.copy_from_slice(luma);
+            us.copy_from_slice(cb);
+            vs.copy_from_slice(cr);
             continue;
         }
         let (top, bottom) = row.split_at(width);
@@ -122,5 +132,8 @@ fn blocks(
         super::luma(tr, y0r);
         super::luma(br, y1r);
         super::chroma_line(tr, br, ur, vr);
+        if REUSE_ROWS {
+            saved = Some((row, ys, us, vs));
+        }
     }
 }

@@ -292,19 +292,17 @@ impl Pacer {
         self.no_burst_until = now.plus(span);
     }
 
-    // 只看尚未开始交网的第一幅原片。补发仍保留在队首，不移动、不退费。
+    // 探测也会打断已发出前缀的画面。只要还有原片在等，就允许评估完整副本；
+    // 补发仍留在队首，原片全部交网后不再为校验包触发副本。
     #[cfg(feature = "h264-recovery-preview")]
     pub(crate) fn probe_candidate(&self) -> Option<u32> {
         let head = self
             .queue
             .iter()
             .find(|p| p.kind != PacketKind::Retransmit)?;
-        match (head.kind, head.fragment) {
-            (PacketKind::Media, Some((id, 0))) if head.flags & crate::media::FLAG_PARITY == 0 => {
-                Some(id)
-            }
-            _ => None,
-        }
+        let (frame, _) = head.fragment?;
+        (head.kind == PacketKind::Media && head.flags & crate::media::FLAG_PARITY == 0)
+            .then_some(frame)
     }
 
     pub(crate) fn starting_frame(&self) -> Option<u32> {
@@ -737,6 +735,43 @@ mod tests {
         let now = Time(1_000_000);
         let out = p.pop_ready(now, rate);
         assert_eq!(out.first().map(|o| o.flags), Some(250));
+    }
+
+    #[cfg(feature = "h264-recovery-preview")]
+    #[test]
+    fn interrupted_frame_remains_a_probe_copy_candidate_until_its_last_original() {
+        let mut p = Pacer::new(Time::ZERO);
+        let mut data = pkt(7);
+        for (packet, fragment) in data.iter_mut().zip(0u16..) {
+            packet.fragment = Some((7, fragment));
+            packet.flags = 0;
+        }
+        let mut parity = data[0].clone();
+        parity.flags = crate::media::FLAG_PARITY;
+        let mut retry = data[0].clone();
+        retry.kind = PacketKind::Retransmit;
+        retry.fragment = Some((6, 0));
+        p.push(data.clone());
+        p.push(vec![parity.clone()]);
+        let rate = 800_000;
+        assert_eq!(p.pop_ready(Time::ZERO, rate), data[..5]);
+        p.push_front(vec![retry.clone()]);
+        p.push_probe(ProbeCluster {
+            id: 8,
+            target_bps: 9_600_000,
+            packets: 32,
+        });
+        let probe = p.pop_ready(Time::ZERO, rate);
+        assert_eq!(probe[0].kind, PacketKind::Probe(8));
+        let waiting = p.queued_bytes();
+        assert_eq!(p.starting_frame(), None);
+        assert_eq!(p.probe_candidate(), Some(7));
+        assert_eq!(p.queued_bytes(), waiting);
+        let after = p.pop_ready(Time(31_000), rate);
+        assert_eq!(after[31], retry);
+        assert_eq!(&after[32..], &data[5..]);
+        assert_eq!(p.probe_candidate(), None);
+        assert_eq!(p.pop_ready(Time(50_000), rate), vec![parity]);
     }
 
     #[test]

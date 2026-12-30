@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# 仅供跨场景 QUIC 回放测试复用桌面生成器，常规测试不重复运行 e2e 内容检查。
+crossplay = []
 # 单会话回环诊断。按同一进程的单调时钟记录帧号、视频序号和执行阶段。
 input-trace = ["peerdesk-media?/input-trace"]
 # 会话调度试验。控制组合必须在会话开始时选定。

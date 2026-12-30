@@ -1339,6 +1339,8 @@ pub struct H264Encoder {
     planes: (Vec<u8>, Vec<u8>, Vec<u8>),
     /// 对应 planes 的原尺寸 CPU 画面。弱引用不妨碍采集线程收回旧缓冲。
     plane_source: std::sync::Weak<Screen>,
+    static_restore: bool,
+    restored_size: Option<(u16, u16)>,
     /// 限制只暂存一幅原尺寸画面，避免采集源在两次编码之间释放唯一强引用。
     #[cfg(feature = "retain-rgb")]
     plane_owner: Option<std::sync::Arc<Screen>>,
@@ -1521,6 +1523,8 @@ impl H264Encoder {
             changed_at: None,
             planes: (Vec::new(), Vec::new(), Vec::new()),
             plane_source: std::sync::Weak::new(),
+            static_restore: false,
+            restored_size: None,
             #[cfg(feature = "retain-rgb")]
             plane_owner: None,
             hw: None,
@@ -1611,6 +1615,12 @@ impl H264Encoder {
     pub fn with_policy(self, policy: &ContentPolicy) -> Self {
         self.with_max_qp(policy.max_qp)
             .with_big_frame_us(policy.big_frame_us)
+    }
+
+    /// 软件编码实验。静止预览升回原尺寸时，在本次额度内尝试一次补清。
+    /// 后续原尺寸共享画面在转换期间直接读取，避免复制整幅 RGB。
+    pub fn enable_static_restore(&mut self) {
+        self.static_restore = true;
     }
 
     /// 指定打开硬件编码器的函数（测试用假的编码器）。
@@ -2171,6 +2181,11 @@ impl H264Encoder {
                 }
                 return Ok(dimensions);
             }
+            if self.restored_size == Some(size) {
+                let width = usize::from(size.0);
+                color::capture_i420(current.pixels(), width, &mut self.planes);
+                return Ok((width, usize::from(size.1)));
+            }
         }
         let shrunk;
         let screen = if size == (screen.width(), screen.height()) {
@@ -2354,7 +2369,8 @@ impl H264Encoder {
             u16::try_from(w).unwrap_or(u16::MAX),
             u16::try_from(h).unwrap_or(u16::MAX),
         );
-        let fresh = self.soft.size() != Some(coded);
+        let previous_size = self.soft.size();
+        let fresh = previous_size != Some(coded);
         // 尺寸变了（或上一帧出错复位了）：重新配置，从关键帧开始；否则只告诉后端现在的码率、帧率。
         self.bps = self.encode_bps(budget);
         let rates = Rates {
@@ -2537,10 +2553,43 @@ impl H264Encoder {
             None
         };
         let refined = detail.is_some();
-        let qp = if refined { qp::MIN_QP } else { qp };
+        // 静止预览恢复原尺寸时，后续 P 帧可能一直跳过关键帧中的静止块。
+        // 只在原计划会受初始化默认值限制时试一次，不扩大本次额度。
+        let restore = self.static_restore
+            && !changed
+            && !direct
+            && source.is_none()
+            && self.scale_permille == peerdesk_core::scale::FULL_PERMILLE
+            && previous_size.is_some_and(|(w, h)| w < coded.0 && h < coded.1)
+            && default_qp == Some(qp)
+            && choice.qp < qp
+            && self.burst_limit.is_none()
+            && !self.rate_stale
+            && self.service.is_none_or(|s| !s.queue_full())
+            && self.planes.0.len() <= 1920 * 1080;
+        let mut retry_cost = 0;
+        let detail = if restore {
+            let started = std::time::Instant::now();
+            let trial = self
+                .submit_soft(None, budget, qp::MIN_QP, true)
+                .ok()
+                .filter(|out| out.key && self.restore_fits(out.data.len(), budget, key_allowed));
+            if trial.is_none() {
+                // 超额的关键帧已经改变后端参考，重建后才能按原计划发送。
+                self.soft
+                    .reconfigure(coded, rates)
+                    .map_err(|_| Error::Inconsistent("重置 H.264 编码器失败"))?;
+                retry_cost = micros_since(started);
+            }
+            trial
+        } else {
+            detail
+        };
+        let restored = restore && detail.is_some();
+        let qp = if refined || restored { qp::MIN_QP } else { qp };
         let asked = qp;
         let prime = fresh && default_qp.is_some_and(|q| q != asked);
-        let first = detail
+        let mut first = detail
             .map_or_else(
                 || self.submit_soft(source, budget, qp, self.force_key || fresh),
                 Ok,
@@ -2554,6 +2603,7 @@ impl H264Encoder {
             })?;
         // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
         // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。
+        first.timing.compute_us = first.timing.compute_us.saturating_add(retry_cost);
         let primed = first.timing.setup_us > 0;
         let mut computed = first.timing.compute_us;
         let (mut key, mut data) = (first.key, first.data);
@@ -2592,6 +2642,10 @@ impl H264Encoder {
         } else {
             micros_since(encoding)
         };
+        // 只有这次静止升档实际成功，才沿用共享图转换。后续关键帧重新判定。
+        if key {
+            self.restored_size = restored.then_some(size);
+        }
         let kind = if key { qp::Kind::Key } else { kind };
         // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道
         let coded = match (kind, area) {
@@ -2882,6 +2936,17 @@ impl H264Encoder {
         self.link_bps
             .filter(|_| self.big_frame_us != 0)
             .map(|bps| bps.saturating_mul(REFINE_STEP_US) / 8_000_000)
+    }
+
+    fn restore_fits(&self, bytes: usize, budget: usize, key_allowed: u64) -> bool {
+        bytes
+            .checked_add(peerdesk_core::video::FRAME_HEADER_LEN)
+            .is_some_and(|n| n <= budget)
+            && u64::try_from(bytes).is_ok_and(|n| n <= key_allowed)
+            && self.service.is_none_or(|s| {
+                s.wire_bytes(bytes)
+                    .is_some_and(|wire| wire <= s.available(REFINE_STEP_US))
+            })
     }
 
     /// 原尺寸首次静止。试编时间随本次编码一并计入，回退时也不扣掉。
@@ -3300,6 +3365,80 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+
+    #[test]
+    fn direct_capture_preserves_planes_across_source_lifetimes_and_scaling() {
+        let mut a = H264Encoder::new(30);
+        let mut b = H264Encoder::new(30);
+        b.enable_static_restore();
+        b.restored_size = Some((66, 48));
+        for (w, h, size) in [
+            (66, 48, (66, 48)),
+            (66, 48, (66, 48)),
+            (66, 48, (32, 24)),
+            (65, 47, (65, 47)),
+        ] {
+            let image = Arc::new(picture(w, h));
+            for shared in [Some(&image), Some(&image), None] {
+                assert_eq!(
+                    a.rgb_planes(&image, shared, size),
+                    b.rgb_planes(&image, shared, size)
+                );
+                assert_eq!(a.planes, b.planes);
+            }
+            assert_eq!(Arc::strong_count(&image), 1);
+        }
+    }
+
+    #[test]
+    fn static_restore_fits_or_rebuilds_the_original_reference() {
+        let run = |opt_in, changed, bytes| {
+            let office = ContentPolicy::OFFICE;
+            let mut enc = H264Encoder::with_max_bps(60, office.max_bps)
+                .with_policy(&office)
+                .with_hardware(fake_none);
+            if opt_in {
+                enc.enable_static_restore();
+            }
+            let mut image = Screen::new(640, 360, 0xffffff);
+            for row in 0..12u16 {
+                image.fill(23, 153 + row * 15, 180 + row * 193 % 400, 2, 0x4a4a4a);
+            }
+            let mut frames = Vec::new();
+            for id in 1..=3 {
+                if id == 3 {
+                    image.fill(0, 64, 64, 64, 0);
+                }
+                enc.set_scale(if id == 1 { 500 } else { 1000 });
+                enc.set_pace(Pace {
+                    at: Time(u64::from(id - 1) * 230_000),
+                    rate_bps: 630_000,
+                    link_bps: 700_000,
+                });
+                let out = enc
+                    .encode_frame(id, &Frame::rgb(image.clone()), id != 2 || changed, bytes)
+                    .unwrap()
+                    .unwrap();
+                if id == 2 {
+                    assert_eq!(
+                        enc.restored_size,
+                        (opt_in && !changed && bytes == 2000).then_some((640, 360))
+                    );
+                }
+                frames.push((out.qp, out.payload));
+            }
+            frames
+        };
+        let default = run(false, false, 2000);
+        let clear = run(true, false, 2000);
+        assert_eq!(default[0], clear[0]);
+        assert_eq!(default[1].0, Some(qp::DEFAULT_LAYER_QP));
+        assert_eq!(clear[1].0, Some(qp::MIN_QP));
+        assert!(clear[1].1.len() <= 2000);
+        assert_eq!(run(true, true, 2000), run(false, true, 2000));
+        // 试编结果装不下时，关键帧和后续依赖帧都必须与原实现逐字节相同。
+        assert_eq!(run(true, false, 1200), run(false, false, 1200));
+    }
 
     #[test]
     fn prepared_software_output_matches_regular_decode_and_preserves_held_pictures(

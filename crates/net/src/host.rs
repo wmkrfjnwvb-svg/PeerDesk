@@ -1152,6 +1152,12 @@ impl Accepted {
             let mut h264 =
                 H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy);
             let wake = Arc::clone(&frame_wake);
+            if trial == Some(true)
+                && !compact
+                && std::env::var_os("PEERDESK_STATIC_RESTORE").is_some_and(|v| v == "1")
+            {
+                h264.enable_static_restore();
+            }
             #[cfg(target_os = "macos")]
             if trial == Some(true) {
                 h264 = h264.with_hardware(peerdesk_media::open_foreground_vt);

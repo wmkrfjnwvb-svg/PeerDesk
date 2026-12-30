@@ -15,6 +15,22 @@ pub fn rgb_to_i420(
     u: &mut Vec<u8>,
     v: &mut Vec<u8>,
 ) {
+    convert_i420::<false>(pixels, width, y, u, v);
+}
+
+// 共享采集图已保证整齐的偶数尺寸。持有当前图的只读引用直到本次转换结束。
+pub(super) fn capture_i420(pixels: &[u32], width: usize, planes: &mut (Vec<u8>, Vec<u8>, Vec<u8>)) {
+    let (y, u, v) = planes;
+    convert_i420::<true>(pixels, width, y, u, v);
+}
+
+fn convert_i420<const REUSE_ROWS: bool>(
+    pixels: &[u32],
+    width: usize,
+    y: &mut Vec<u8>,
+    u: &mut Vec<u8>,
+    v: &mut Vec<u8>,
+) {
     let pair = width.saturating_mul(2);
     if pair == 0 {
         y.clear();
@@ -33,7 +49,7 @@ pub fn rgb_to_i420(
     v.resize_with(u.len(), u8::default);
 
     #[cfg(target_arch = "x86_64")]
-    if reuse && avx2::convert(None, pixels, width, y, u, v) {
+    if reuse && avx2::convert::<REUSE_ROWS>(None, pixels, width, y, u, v) {
         return;
     }
     luma(pixels, y);
@@ -74,7 +90,7 @@ pub(super) fn update_i420(
     debug_assert_eq!(u.len() * 4, y.len());
     debug_assert_eq!(v.len(), u.len());
     #[cfg(target_arch = "x86_64")]
-    if avx2::convert(Some(previous), pixels, width, y, u, v) {
+    if avx2::convert::<false>(Some(previous), pixels, width, y, u, v) {
         return;
     }
     for (((now, old), ys), (us, vs)) in pixels
@@ -190,6 +206,31 @@ mod conversion_tests {
                     super::chroma_line(top, bottom, u, v);
                 }
                 assert_eq!(planes, expected, "width={width} step={step}");
+            }
+        }
+    }
+
+    #[test]
+    fn capture_reuses_only_equal_full_row_pairs() {
+        let mut capture = (vec![], vec![], vec![]);
+        let mut regular = capture.clone();
+        for w in [2, 14, 16, 18, 64, 66, 1366] {
+            let pair: Vec<u32> = (0..w * 2)
+                .map(|i| {
+                    u32::try_from(i)
+                        .unwrap_or_default()
+                        .wrapping_mul(0x9e37_79b9)
+                })
+                .collect();
+            for changed in [0, w - 1, w, 2 * w - 1] {
+                let mut other = pair.clone();
+                if let Some(px) = other.get_mut(changed) {
+                    *px ^= 0x0055_ffff;
+                }
+                let rows = [pair.repeat(2), other.repeat(3), pair.clone()].concat();
+                super::capture_i420(&rows, w, &mut capture);
+                rgb_to_i420(&rows, w, &mut regular.0, &mut regular.1, &mut regular.2);
+                assert_eq!(capture, regular, "width={w}, changed={changed}");
             }
         }
     }
