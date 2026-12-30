@@ -2037,6 +2037,18 @@ impl MediaSender {
         self.refine_rate = None;
         self.refine_cancelled = false;
         #[cfg(feature = "network-trace")]
+        diag::event(
+            "frame.start",
+            TraceKey::Frame(self.last_frame.wrapping_add(1).max(1)),
+            || {
+                format!(
+                    "started_us={} retry_refine={} changed={} budget={} link_bps={} flight_bytes={} notes={}",
+                    now.micros(), retry_refine, job_changed_hint(job), plan.frame.bytes,
+                    plan.inputs.link_bps, self.in_flight(), self.notes.0.len()
+                )
+            },
+        );
+        #[cfg(feature = "network-trace")]
         if self.codec == Codec::H264 {
             diag::event(
                 "rate.budget",
@@ -2286,11 +2298,25 @@ impl MediaSender {
         };
         let encode_us = std::mem::take(&mut self.encode_us);
         let Some(encoded) = encoded else {
+            #[cfg(feature = "network-trace")]
+            diag::event("frame.finish", TraceKey::Frame(job.frame_id), || {
+                format!(
+                    "finished_us={} encoded=false status={status:?} retry_refine={} cancelled={} deferred={}",
+                    now.micros(), job.retry_refine, self.refine_cancelled, status == RefineStatus::Deferred
+                )
+            });
             if status == RefineStatus::Deferred {
                 self.deferred = true;
             }
             return Ok(Vec::new());
         };
+        #[cfg(feature = "network-trace")]
+        diag::event("frame.finish", TraceKey::Frame(job.frame_id), || {
+            format!(
+                "finished_us={} encoded=true status={status:?} retry_refine={} encode_us={} bytes={} q={}",
+                now.micros(), job.retry_refine, encode_us, encoded.payload.len(), encoded.qp
+            )
+        });
         if self.independent_tile && !encoded.key {
             return Err(Error::Inconsistent("delta after independent image"));
         }
