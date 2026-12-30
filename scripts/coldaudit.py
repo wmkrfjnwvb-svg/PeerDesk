@@ -122,6 +122,9 @@ def audit(path):
     enabled = pair["B"]["experimental"].get("PEERDESK_RECALL") == "1"
     if pair["B"]["trace"]:
         basis, first = "recall_hit", next(iter(confirmed), None)
+    elif enabled and first_rgb == 1:
+        # 首幅 H.264 也可能做无损区域叠加并转为 RGB，不能推断首个引用位置。
+        basis, first = "ambiguous_rgb", None
     elif enabled:
         basis, first = "rgb_proxy_only", first_rgb
     else:
