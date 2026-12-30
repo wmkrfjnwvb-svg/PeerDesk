@@ -60,6 +60,11 @@ def changes(z, case, result, original):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suffix", action="store_true", help="verify the separate within-key trial")
+    args = parser.parse_args()
+    pattern = "suffix-grid-*.zip" if args.suffix else "grid-*.zip"
     with zipfile.ZipFile(ROOT.parent / "non4k-comparison/desktop-59a6d4b.zip") as z:
         cases = {r["id"]: r for r in read(z, "59a6d4b-cases.csv")}
         old = collections.defaultdict(list)
@@ -68,7 +73,7 @@ def main():
                 old[r["id"]].append(int(r["wait_us"]) if r["wait_us"] else None)
     assert len(cases) == 5518
     results, new = {}, {}
-    for path in sorted(ROOT.glob("grid-*.zip")):
+    for path in sorted(ROOT.glob(pattern)):
         with zipfile.ZipFile(path) as z:
             for r in map(json.loads, z.open("results.jsonl")):
                 uid = r["id"]
