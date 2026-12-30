@@ -1,0 +1,13 @@
+pair,status,order,rtt_A_us,rtt_B_us,p95_A_us,p95_B_us,median_B_us,late_A,late_B,cold_late_B,cold_lower_ops,lower_ops,lower_aligned_frames,absent_frames,p10_A_db,p10_B_db,freezes_A,freezes_B,media_A,media_B,regressions_or_invalidity
+pair6,diagnostic,BA,43966,41172,126387,97085,53805.0,72,9,7,5,5,5,2,34.282508459,34.047250919,2,0,3071829,517132,p10_db | lower_ops | lost_frames | lower_frames
+pair16r,diagnostic,AB,44020,41019,141960,58919,52644.5,72,2,0,0,0,3,3,33.422102041,34.282508459,3,1,2803671,412908,lower_frames | lost_frames
+pair17,diagnostic,AB,44603,41906,132788,63143,52959.5,72,5,2,0,0,19,2,35.053411956,34.716233077,4,0,3312817,426151,p10_db | lower_frames | lost_frames
+pair18,invalid,,,,,,,,,,,,,,,,,,,,A: errors=['rtt_outside_35_45'] missing=[]
+pair18r,invalid,,,,,,,,,,,,,,,,,,,,"A: errors=['test_failed_or_incomplete', 'drawn_missing_or_reordered', 'reordered_frame_58'] missing=[]"
+pair19,invalid,,,,,,,,,,,,,,,,,,,,"B: errors=['test_failed_or_incomplete', 'drawn_missing_or_reordered', 'reordered_frame_92'] missing=[]"
+pair19r,invalid,,,,,,,,,,,,,,,,,,,,A: errors=['rtt_outside_35_45'] missing=[] | B: errors=['rtt_outside_35_45'] missing=[]
+pair20,invalid,,,,,,,,,,,,,,,,,,,,A: errors=['rtt_outside_35_45'] missing=[]
+pair20r,diagnostic,AB,44222,41591,136099,65992,53280.5,72,9,2,0,0,8,1,33.559293149,34.686407743,0,2,3295872,426457,op_gap_us | change_gap_us | op_freezes | change_freezes | lower_frames | lost_frames
+pair20c,diagnostic,BA,44589,41669,160613,60076,53427.5,72,4,0,0,0,5,2,35.128062828,34.686407743,4,0,3291125,424477,p10_db | lower_frames | lost_frames
+pair20d,invalid,,,,,,,,,,,,,,,,,,,,A: errors=['rtt_outside_35_45'] missing=[]
+pair20e,diagnostic,BA,44921,42453,113299,84530,53205.0,72,7,2,0,1,17,1,35.133628575,35.338862691,1,1,3326586,466382,lower_ops | lower_frames | lost_frames
