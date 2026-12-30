@@ -2313,7 +2313,7 @@ impl MediaSender {
         #[cfg(feature = "network-trace")]
         diag::event("frame.finish", TraceKey::Frame(job.frame_id), || {
             format!(
-                "finished_us={} encoded=true status={status:?} retry_refine={} encode_us={} bytes={} q={}",
+                "finished_us={} encoded=true status={status:?} retry_refine={} encode_us={} bytes={} q={:?}",
                 now.micros(), job.retry_refine, encode_us, encoded.payload.len(), encoded.qp
             )
         });
