@@ -1361,6 +1361,8 @@ pub struct H264Encoder {
     hw_open: HardwareOpener,
     pressure: Option<CapturePressure>,
     wake_enabled: bool,
+    /// 仅协商 B 的回调硬编可选。首幅同尺寸关键帧已就绪时避免重复提交。
+    collect_first: bool,
     /// 硬件编码器的输入（NV12），每帧复用。
     nv12: Vec<u8>,
     /// 上一次编出来的尺寸（不管用的哪个编码器）。
@@ -1485,6 +1487,9 @@ impl H264Encoder {
         trial: Option<bool>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Option<CapturePressure> {
+        self.collect_first = cfg!(target_os = "macos")
+            && trial == Some(true)
+            && std::env::var_os("PEERDESK_VT_COLLECT_FIRST").is_some_and(|v| v == "1");
         if cfg!(target_os = "macos")
             && trial
                 .unwrap_or_else(|| std::env::var("PEERDESK_VT_CALLBACK").is_ok_and(|s| s == "1"))
@@ -1537,6 +1542,7 @@ impl H264Encoder {
             hw_open: open_system_hardware,
             pressure: None,
             wake_enabled: false,
+            collect_first: false,
             nv12: Vec::new(),
             encoded_size: None,
             convert_us: 0,
@@ -2255,12 +2261,25 @@ impl H264Encoder {
                 self.key_reason = why;
             }
         }
+        // 已获正常准入。首图还没有成功输出时 encoded_size 仍旧，不能仅凭 fresh
+        // 就把同一画面再提交一遍。只试取一次，不等、不强制清空硬件队列。
+        // 没有结果则仍可正常提交，兼容确实需要下一幅输入才出图的硬件。
+        if self.collect_first && fresh && !changed && !self.force_key {
+            if let Some(id) = self.pending_first_key(size) {
+                if let Hw::Frame(data, key, _) = self.poll_hardware(Some(id)) {
+                    self.timing.hardware = true;
+                    self.still = self.still.saturating_add(1);
+                    return Ok((!data.is_empty())
+                        .then(|| self.finish(&data, key, size, false, true, None)));
+                }
+            }
+        }
         if !fresh && !changed && !self.force_key {
             // 画面停下了：先等一会儿，确认真的停了再补清晰。
             self.still = self.still.saturating_add(1);
             // 硬件编码器还攒着之前交的帧：先把它们取回来
             if !self.hw_sent.is_empty() {
-                return Ok(match self.poll_hardware() {
+                return Ok(match self.poll_hardware(None) {
                     Hw::Frame(data, key, fresh) if !data.is_empty() => {
                         Some(self.finish(&data, key, size, false, fresh, None))
                     }
@@ -2689,9 +2708,23 @@ impl H264Encoder {
         Ok(Some(frame))
     }
 
-    /// 画面没变时取硬件攒着的帧；停了一阵还取不到，让编码器交出来。
-    fn poll_hardware(&mut self) -> Hw {
-        let idle = self.stopped();
+    /// 只有单个在途请求时，最近提交号才一定是队首。用实际硬编尺寸核对，
+    /// 防止换尺寸时把旧会话的帧挂到新帧头上。
+    fn pending_first_key(&self, size: (u16, u16)) -> Option<u64> {
+        let enc = self.hw.as_ref()?;
+        if !self.wake_enabled
+            || self.hw_sent.len() != 1
+            || self.hw_sent.front() != Some(&true)
+            || enc.size() != (u32::from(size.0), u32::from(size.1))
+        {
+            return None;
+        }
+        enc.submission_ids().0.filter(|id| *id != 0)
+    }
+
+    /// 画面没变时取硬件攒着的帧。普通补清停了一阵可强制交出，首图试取不能强制。
+    fn poll_hardware(&mut self, first: Option<u64>) -> Hw {
+        let idle = first.is_none() && self.stopped();
         let Some(enc) = self.hw.as_mut() else {
             return Hw::Off;
         };
@@ -2700,6 +2733,12 @@ impl H264Encoder {
             got = enc.drain().and_then(|()| enc.poll());
         }
         self.timing.completed = enc.submission_ids().1;
+        if let (Some(id), Ok(Some((data, key)))) = (first, &got) {
+            if self.timing.completed != Some(id) || (!data.is_empty() && !*key) {
+                self.hardware_failed("首图与待取关键帧不符");
+                return Hw::Off;
+            }
+        }
         self.timing.awaiting_output =
             self.wake_enabled && self.hw_sent.len() > usize::from(matches!(got, Ok(Some(_))));
         match got {
@@ -4198,6 +4237,136 @@ mod tests {
         fn submission_ids(&self) -> (Option<u64>, Option<u64>) {
             (Some(self.id), Some(self.id + u64::from(self.mismatch)))
         }
+    }
+
+    /// 从「首个硬编任务已返回空，首幅回调刚到」继续，不靠线程睡眠模拟时序。
+    #[derive(Debug)]
+    struct LateKey {
+        ready: Option<(Vec<u8>, bool)>,
+        submitted: u64,
+        completed: Option<u64>,
+        mismatch: bool,
+        needs_submit: bool,
+    }
+
+    impl HardwareEncoder for LateKey {
+        fn name(&self) -> &str {
+            "首图迟到"
+        }
+        fn size(&self) -> (u32, u32) {
+            (320, 180)
+        }
+        fn submission_ids(&self) -> (Option<u64>, Option<u64>) {
+            (Some(self.submitted), self.completed)
+        }
+        fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+            if self.needs_submit && self.submitted == 7 {
+                return Ok(None);
+            }
+            let frame = self.ready.take();
+            self.completed = frame.as_ref().map(|_| 7 + u64::from(self.mismatch));
+            Ok(frame)
+        }
+        fn encode(&mut self, _: &[u8], _: u64, _: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
+            self.submitted += 1;
+            self.poll()
+        }
+    }
+
+    fn late_key(collect: bool, bytes: &[u8], mismatch: bool) -> H264Encoder {
+        let mut enc = H264Encoder::new(30).with_hardware(fake_ok);
+        enc.pressure = Some(CapturePressure::default());
+        enc.wake_enabled = true;
+        enc.collect_first = collect;
+        enc.hw = Some(Box::new(LateKey {
+            ready: Some((bytes.to_vec(), !bytes.is_empty())),
+            submitted: 7,
+            completed: None,
+            mismatch,
+            needs_submit: false,
+        }));
+        enc.force_key = false;
+        enc.hw_sent.push_back(true);
+        enc.hw_sent_qp.push_back(None);
+        enc
+    }
+
+    #[test]
+    fn late_first_key_avoids_only_the_duplicate_submission() {
+        let screen = picture(320, 180);
+        let mut source = H264Encoder::new(30).with_hardware(fake_none);
+        let first = source.encode(1, &screen, true, 100_000).unwrap().unwrap();
+        let (_, data) = FrameHeader::parse(&first.payload).unwrap();
+        for (collect, changed) in [(false, false), (true, false), (true, true)] {
+            let mut enc = late_key(collect, data, false);
+            let frame = enc.encode(1, &screen, changed, 100_000).unwrap().unwrap();
+            let t = enc.timing();
+            assert_eq!(frame.payload, first.payload);
+            assert!(t.hardware && frame.key);
+            assert_eq!(t.completed, Some(7));
+            let submitted = !collect || changed;
+            assert_eq!(t.submitted, submitted.then_some(8));
+            assert_eq!(t.awaiting_output, submitted);
+            assert_eq!(enc.hw_sent.len(), usize::from(submitted));
+            assert_eq!(enc.hw_sent_qp.len(), usize::from(submitted));
+            if !submitted {
+                assert_eq!(enc.convert_micros(), 0);
+                assert_eq!(enc.hw.as_ref().unwrap().submission_ids().0, Some(7));
+                assert!(decode(&mut H264Decoder::new().unwrap(), &frame).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn late_first_key_needing_more_input_keeps_the_normal_submission() {
+        let screen = picture(320, 180);
+        let mut source = H264Encoder::new(30).with_hardware(fake_none);
+        let first = source.encode(1, &screen, true, 100_000).unwrap().unwrap();
+        let (_, data) = FrameHeader::parse(&first.payload).unwrap();
+        let mut enc = late_key(true, data, false);
+        enc.hw = Some(Box::new(LateKey {
+            ready: Some((data.to_vec(), true)),
+            submitted: 7,
+            completed: None,
+            mismatch: false,
+            needs_submit: true,
+        }));
+        let frame = enc.encode(1, &screen, false, 100_000).unwrap().unwrap();
+        assert_eq!(frame.payload, first.payload);
+        let t = enc.timing();
+        assert_eq!((t.submitted, t.completed), (Some(8), Some(7)));
+        assert!(t.awaiting_output && t.hardware);
+        assert_eq!(enc.hw_sent.len(), 1);
+    }
+
+    #[test]
+    fn late_first_key_keeps_recovery_and_size_guards() {
+        let screen = picture(320, 180);
+        let mut dropped = late_key(true, &[], false);
+        assert!(dropped
+            .encode(1, &screen, false, 100_000)
+            .unwrap()
+            .is_none());
+        assert!(dropped.timing().dropped && dropped.force_key);
+        assert!(dropped.hw_sent.is_empty() && dropped.hw_sent_qp.is_empty());
+        assert_eq!(dropped.timing().submitted, None);
+        assert_eq!(dropped.timing().completed, Some(7));
+        let mut bad = late_key(true, &[1], true);
+        let recovered = bad.encode(1, &screen, false, 100_000).unwrap().unwrap();
+        assert!(recovered.key && !bad.timing().hardware);
+        assert_eq!(bad.timing().completed, None);
+        let mut guarded = late_key(true, &[], false);
+        assert_eq!(guarded.pending_first_key((640, 360)), None);
+        guarded.on_lost(1);
+        assert!(guarded
+            .encode(1, &screen, false, 100_000)
+            .unwrap()
+            .is_none());
+        assert_eq!(guarded.timing().submitted, Some(8));
+        let mut queued = late_key(true, &[], false);
+        queued.hw_sent.push_back(false);
+        queued.hw_sent_qp.push_back(None);
+        assert_eq!(queued.pending_first_key((320, 180)), None);
     }
 
     #[test]

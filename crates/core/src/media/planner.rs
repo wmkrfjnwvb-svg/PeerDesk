@@ -1333,6 +1333,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_hardware_submission_does_not_spend_a_display_slot() {
+        let mut tx = sender();
+        tx.governor = crate::governor::FpsGovernor::new(20);
+        let pacer = Pacer::new(Time::ZERO);
+        let first = tx.start_frame(Time::ZERO, 40_000);
+        tx.set_output_pending(true);
+        let empty = tx.finish_frame(Time(20_000), &first, None, true).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(tx.sent_start, None);
+        assert_eq!(tx.stats().frames, 0);
+        // 若空返回已经花掉 20 fps 的一拍，这里要等到 50 ms。
+        let at = Time(21_000);
+        let ready = tx.plan_frame(at, &pacer, true, Capture::OutputReady, false);
+        let poll = tx.start_frame(ready.into_start().unwrap(), 40_000);
+        assert_eq!(poll.frame_id, first.frame_id);
+        let key = crate::video::EncodedFrame {
+            payload: crate::video::FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 640,
+                height: 360,
+            }
+            .frame(&[0; 40]),
+            key: true,
+            qp: None,
+        };
+        tx.set_output_pending(false);
+        assert!(!tx
+            .finish_frame(Time(22_000), &poll, Some(key), false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(tx.stats().frames, 1);
+        assert_eq!(tx.sent_start, Some(at));
+        // 真正出图后，才有一拍必须尊重。后继通知不能让调度器再给一个机会。
+        tx.set_output_pending(true);
+        tx.refine = true;
+        let next = tx.plan_frame(Time(23_000), &pacer, true, Capture::OutputReady, false);
+        assert!(next.into_start().is_none());
+        assert!(!tx.due(Time(23_000)));
+    }
+
+    #[test]
     fn completed_output_keeps_its_wake_through_cadence_and_transport() {
         let mut tx = sender();
         tx.governor = crate::governor::FpsGovernor::new(20);
