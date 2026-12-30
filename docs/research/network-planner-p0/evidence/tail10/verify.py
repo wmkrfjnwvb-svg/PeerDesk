@@ -2,6 +2,7 @@
 import collections
 import csv
 import gzip
+import hashlib
 import io
 import zipfile
 from pathlib import Path
@@ -37,10 +38,54 @@ def archive(version):
         return result
 
 
+def verify_outages(tails):
+    """Only count forward outages already in progress when the source changes."""
+    sources = {}
+    with gzip.open(ROOT / "tails.csv.gz", "rt") as f:
+        for row in csv.DictReader(f):
+            sources[key(row)] = int(row["source_us"])
+    count = long = 0
+    seen = set()
+    with zipfile.ZipFile(ROOT / "outages.zip") as worlds, (ROOT / "availability.csv").open() as f:
+        for row in csv.DictReader(f):
+            k = key(dict(row, group="population"))
+            assert k not in seen
+            seen.add(k)
+            data = worlds.read(row["case"] + ".world")
+            wait, digest = tails[k]
+            assert hashlib.sha256(data).hexdigest() == digest
+            lines = data.decode().splitlines()
+            assert "seg_steps 0" in lines and "seg_routes 0" in lines
+            link, = (line for line in lines if line.startswith("seg.b-egress.fwd "))
+            trace = link.split("capacity=trace:repeat:")[1].split()[0]
+            start = sources[k]
+            assert start == int(row["source_us"]) and wait == int(row["wait_us"])
+            cursor = 0
+            for part in trace.split(","):
+                dt, rate = map(int, part.split("@"))
+                if dt and cursor + dt > start:
+                    if cursor <= start:
+                        assert rate == 0
+                    if rate:
+                        break
+                cursor += dt
+            else:
+                raise AssertionError(k)
+            outage = cursor - start
+            assert cursor == int(row["service_resumes_us"])
+            assert 0 < outage == int(row["outage_us"])
+            assert 0 <= wait - outage == int(row["remaining_us"]) < 1_000_000
+            count += 1
+            long += outage >= 1_000_000
+    assert (count, long) == (577, 570)
+    print("outage", count, "at_least_1s", long)
+
+
 def main():
     tails = archive("59a6d4b")
     assert tails == archive("1baa257")
     assert (len(tails), len({k[:2] for k in tails})) == (4021, 89)
+    verify_outages(tails)
     groups = collections.defaultdict(collections.Counter)
     with gzip.open(ROOT / "tails.csv.gz", "rt") as f:
         for r in csv.DictReader(f):

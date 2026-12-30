@@ -4,6 +4,8 @@
 
 [十小时计划、进度与验收](research/network-planner-p0/tail10.md) · 起点 `088d1365`。先在新连接启用 B 与 A 交替测量，核对 89 场秒级长尾，再按首次行为差异验证编码、调度和网络恢复。目标为 40 ms RTT 下 P95 ≤60 ms、画质不退步并单列 43 dB 达标率。单场无退步再扩大，未通过前保持默认关闭。
 
+**06:56 UTC 进度**　[逐笔档案与核验](research/network-planner-p0/evidence/tail10/)已核对 89 场、4,021 笔秒级等待，其中 570 笔仅等待链路恢复即达 1 秒。隔离 QUIC 4 对 A/B 均未过 60 ms。硬编首图回收仅为 Mac 显式试验，尚未实机验证。高运动保图、签收抵扣、额外纠错和缩小分片均有反例，未合入。下一步验证计费自然到期、回报及真实触发顺序。详见上方计划。
+
 ## 2026-12-30 UTC　非 4K 四版补测与归档
 
 **仅补数据和文档，代码截止 `59a6d4b4`。** [四版详细对照与分包下载](research/network-planner-p0/non4k-comparison.md) · [指标表](research/network-planner-p0/evidence/non4k-comparison/groups.csv) · [逐场变化](research/network-planner-p0/evidence/non4k-comparison/other4990.csv) · [QUIC 条件](research/network-planner-p0/evidence/non4k-comparison/quic.csv)
