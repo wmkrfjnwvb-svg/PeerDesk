@@ -785,6 +785,55 @@ impl Reassembler {
         self.fec == Fec::Rs && self.keyframe_grace
     }
 
+    // 只读重组，不提交片、进度、参考或交付。原有重组稍后逐字节核验预览。
+    #[cfg(feature = "h264-recovery-preview")]
+    pub(crate) fn try_key_preview(&self, now: Time, mut row: VideoPacket) -> Option<Frame> {
+        let h = row.header;
+        let id = h.frame_id;
+        let p = self.pending.get(&id)?;
+        let k = usize::from(h.frag_count);
+        let width = row.data.len();
+        if !self.accepts_preview()
+            || self.floor?.checked_add(1) != Some(id)
+            || !row.parity
+            || h.ref_frame != id
+            || h.frag_index != 0
+            || !(2..=128).contains(&k)
+            || p.ref_frame != id
+            || !p.parity.is_empty()
+            || p.parts.len() != k
+            || p.have.checked_add(1) != Some(k)
+            || !(1..=crate::proto::MAX_DATAGRAM).contains(&width)
+        {
+            return None;
+        }
+        let tail = p.parts.last()?.as_ref()?.len();
+        if !(1..=width).contains(&tail) {
+            return None;
+        }
+        for (i, part) in p.parts.iter().enumerate() {
+            if let Some(part) = part {
+                if i + 1 != k && part.len() != width {
+                    return None;
+                }
+                for (byte, src) in row.data.iter_mut().zip(part) {
+                    *byte ^= *src;
+                }
+            }
+        }
+        let mut data = Vec::with_capacity((k - 1) * width + tail);
+        for part in &p.parts {
+            data.extend_from_slice(part.as_deref().unwrap_or(&row.data));
+        }
+        Some(Frame {
+            frame_id: id,
+            ref_frame: id,
+            data,
+            first_seen: p.first_seen,
+            completed: now,
+        })
+    }
+
     // Work on one partial frame only, after checking that the extra row
     // can close the gap. The real reassembler remains the source of feedback.
     #[cfg(feature = "h264-recovery-preview")]

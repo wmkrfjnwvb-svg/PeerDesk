@@ -894,6 +894,8 @@ impl MediaSender {
             }
         }
         self.touch(now);
+        #[cfg(feature = "h264-recovery-preview")]
+        self.finish_key_row(out);
         self.submitted.add(out);
         // 发出的画面和重传都从“应用受限”的预算桶里扣
         let size = u64::try_from(out.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX);
@@ -1779,6 +1781,21 @@ impl MediaSender {
     /// 免得节奏器一直在发没用的包、把新画面挡在后面（会话在每份反馈之后清一次节奏器）。
     #[must_use]
     pub fn wanted(&self, out: &Outgoing) -> bool {
+        #[cfg(feature = "h264-recovery-preview")]
+        if let Some(id) = out.key_preview_id() {
+            return self
+                .preview
+                .as_ref()
+                .and_then(|p| p.diverted)
+                .is_some_and(|row| {
+                    self.plan_policy.key_preview
+                        && row.key == id
+                        && self.reference.anchor() == id
+                        && row.queued.is_some()
+                        && self.flight.contains(row.source.0)
+                        && self.flight.contains(id)
+                });
+        }
         out.fragment.is_none_or(|id| {
             self.flight.contains(id.0)
                 && (out.kind != PacketKind::Retransmit
@@ -2795,6 +2812,21 @@ impl MediaSender {
             );
             self.note_tail_requests(now, &requests);
         }
+        // 已断链的旧片不重复占用补发额度。请求仍如实记录在途活动。
+        #[cfg(feature = "h264-recovery-preview")]
+        let requests = {
+            let mut requests = requests;
+            if let Some(row) = self.preview.as_ref().and_then(|p| p.diverted) {
+                let before = requests.missing.len();
+                requests.missing.retain(|&id| id != row.source);
+                let removed = before.saturating_sub(requests.missing.len());
+                self.stats.nack_requests = self
+                    .stats
+                    .nack_requests
+                    .saturating_add(u32::try_from(removed).unwrap_or(u32::MAX));
+            }
+            requests
+        };
         Ok(self.plan_repairs(now, &requests, history, observe))
     }
 
@@ -2814,6 +2846,8 @@ impl MediaSender {
             }
         }
         let plan = round.plan(&requests.missing, &inventory, observe);
+        #[cfg(feature = "h264-recovery-preview")]
+        let plan = plan.key_preview(self, path.feedback);
         #[cfg(feature = "h264-plan-repair")]
         if plan.includes_scroll() {
             self.timing.scroll = planner::Scroll::Recovering {
@@ -3858,6 +3892,8 @@ mod tests {
     mod burst_tail;
     mod coordinator;
     mod idle_restore;
+    #[cfg(feature = "h264-recovery-preview")]
+    mod key_preview;
     mod large_frame;
     mod lifecycle;
     mod quiet_retry;

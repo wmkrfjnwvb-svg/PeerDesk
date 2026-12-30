@@ -31,6 +31,8 @@ pub struct Policy {
     /// 已获批的后续起步探测只借用空白载荷，携带首屏同源文字。
     pub probe_detail: bool,
     pub probe_copy: bool,
+    /// 双方均启用时，允许将已断链补片的同额预算用于关键帧预览。
+    pub key_preview: bool,
     pub clock: bool,
     pub reserve: Reserve,
     pub repair: bool,

@@ -521,6 +521,10 @@ impl<'a> Pair<'a> {
             tx.enable_recovery_preview();
             rx.enable_recovery_preview();
             #[cfg(feature = "h264-plan-clock")]
+            if policy.key_preview {
+                rx.enable_key_preview();
+            }
+            #[cfg(feature = "h264-plan-clock")]
             if policy.probe_copy {
                 rx.enable_probe_copy();
             }

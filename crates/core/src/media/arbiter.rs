@@ -38,7 +38,13 @@ impl FeedbackEffect {
         };
         // 已有预留保留原次序。重复投递的同一批审批不能再插队或重复占用额度。
         let mut queued = BTreeSet::new();
+        #[cfg(feature = "h264-recovery-preview")]
+        let mut queued_key = None;
         let mut unique = |packet: &Outgoing| {
+            #[cfg(feature = "h264-recovery-preview")]
+            if let Some(id) = packet.key_preview_id() {
+                return sender.wanted(packet) && queued_key.replace(id) != Some(id);
+            }
             sender.wanted(packet)
                 && (packet.kind != PacketKind::Retransmit
                     || packet.fragment.is_none_or(|id| queued.insert(id)))
@@ -93,12 +99,24 @@ impl MediaSender {
     }
 
     fn release(&mut self, packet: &Outgoing) {
+        #[cfg(feature = "h264-recovery-preview")]
+        self.finish_key_row(packet);
         if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
             self.network.attempts.cancel(id);
         }
     }
 
     fn dispatchable(&self, now: super::Time, packet: &Outgoing) -> bool {
+        #[cfg(feature = "h264-recovery-preview")]
+        if let Some(id) = packet.key_preview_id() {
+            return self
+                .preview
+                .as_ref()
+                .and_then(|p| p.diverted)
+                .filter(|row| row.key == id)
+                .and_then(|row| row.queued)
+                .is_some_and(|at| now.since(at) < self.cfg.deadline_us);
+        }
         if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
             // 本端的审批寿命不等于接收端的剩余重组时间。过期后仍可接受新请求。
             return self

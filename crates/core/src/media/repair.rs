@@ -439,6 +439,25 @@ impl Plan {
             .is_some_and(|p| p.flags == super::planner::SCROLL_FLAG)
     }
 
+    // 只转用原本确实获批的一笔等长补发。不能把预览记成旧片或新片的重传。
+    #[cfg(feature = "h264-recovery-preview")]
+    pub(super) fn key_preview(
+        mut self,
+        tx: &mut super::MediaSender,
+        feedback: Option<super::Feedback>,
+    ) -> Self {
+        if !tx.plan_policy.key_preview || self.capped != 0 || self.reserved.len() != 1 {
+            return self;
+        }
+        if let ([old], Some(feedback)) = (self.packets.as_mut_slice(), feedback) {
+            if let Some(row) = tx.reassign_for_key(old, feedback) {
+                *old = row;
+                self.reserved.clear();
+            }
+        }
+        self
+    }
+
     pub fn commit(self, attempts: &mut Attempts, stats: &mut SenderStats) -> Selection {
         let retries = count(self.reserved.len());
         for id in self.reserved {

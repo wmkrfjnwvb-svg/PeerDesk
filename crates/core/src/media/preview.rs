@@ -23,7 +23,85 @@ impl MediaSender {
         self.preview = Some(Encoder::default());
     }
 }
+impl MediaSender {
+    /// 旧增量的直接参考必须已明确作废。不能从一个 NACK、未确认或超时推断。
+    pub(super) fn reassign_for_key(
+        &mut self,
+        old: &super::Outgoing,
+        feedback: super::Feedback,
+    ) -> Option<super::Outgoing> {
+        use crate::wire::Reader;
+        let target = self.reference.anchor();
+        let original = old.fragment?;
+        if self.codec != super::Codec::H264
+            || self.fec != crate::transport::Fec::Rs
+            || !self.reports
+            || self.independent_tile
+            || self.rtt_us <= self.cfg.deadline_us
+            || original.0 >= target
+            || self.last_frame != target
+            || !self.key_pending()
+            || self.flight.protection(target) != 0
+            || self
+                .preview
+                .as_ref()?
+                .diverted
+                .is_some_and(|row| row.key == target)
+            || old.kind != super::PacketKind::Retransmit
+            || feedback.floor == 0
+            || feedback.floor.checked_add(1) != Some(original.0)
+            || feedback.confirms(feedback.floor)
+        {
+            return None;
+        }
+        let header = VideoHeader::decode(&mut Reader::new(&old.body)).ok()?;
+        if header.ref_frame != feedback.floor || header.frame_id != original.0 {
+            return None;
+        }
+        // 原片刚交网时仍可能在正常传播。只有整帧已发满一个重组期限，
+        // 尚未看到任何收片或缺片证据，才允许转用已失效旧链的额度。
+        let sent = self.network.attempts.last_complete(target)?;
+        if self.clock.since(sent) < self.cfg.deadline_us
+            || !self
+                .pending_frames()
+                .any(|p| p.id == target && p.progress.is_none() && p.requested.is_none())
+        {
+            return None;
+        }
+        let key = self.recent.back()?;
+        let parts = &key.packets;
+        let first = parts.first()?;
+        if key.frame != target
+            || !(2..=usize::from(MAX_DATA)).contains(&parts.len())
+            || first.body.len() != old.body.len()
+            || first.body.len() != WIDTH + VIDEO_HEADER_LEN
+        {
+            return None;
+        }
+        // 复用首片头，帧号等于参考号，片数字段仍是原片总数。只补有尾长证据的缺口。
+        let mut row = first.clone();
+        row.flags = FLAG | super::FLAG_PARITY;
+        let payload = row.body.get_mut(VIDEO_HEADER_LEN..)?;
+        for part in parts.iter().skip(1) {
+            combine(payload, part.body.get(VIDEO_HEADER_LEN..)?);
+        }
+        self.preview.as_mut()?.diverted = Some(Diversion {
+            key: target,
+            source: original,
+            queued: Some(self.clock),
+        });
+        Some(row)
+    }
+}
+
 impl MediaReceiver {
+    /// 双方显式试验开启才接受使用旧补片额度发送的紧凑关键帧行。
+    pub fn enable_key_preview(&mut self) {
+        if let Some(preview) = self.preview.as_mut() {
+            preview.allow_key = true;
+        }
+    }
+
     /// Requires matching wire format and ordered decode submission.
     pub fn enable_recovery_preview(&mut self) {
         if self.reassembler.accepts_preview() {
@@ -73,8 +151,39 @@ fn combine(out: &mut [u8], src: &[u8]) {
     }
 }
 
+// 单次转用持有自己的排队时钟，不能把它登记成任意原片的补发。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Diversion {
+    pub(super) key: u32,
+    pub(super) source: (u32, u16),
+    pub(super) queued: Option<Time>,
+}
+
+impl super::Outgoing {
+    pub(super) fn key_preview_id(&self) -> Option<u32> {
+        if self.flags != (FLAG | super::FLAG_PARITY) || self.kind != super::PacketKind::Media {
+            return None;
+        }
+        let h = VideoHeader::decode(&mut crate::wire::Reader::new(&self.body)).ok()?;
+        (h.frame_id == h.ref_frame && self.fragment == Some((h.frame_id, 0))).then_some(h.frame_id)
+    }
+}
+
+impl MediaSender {
+    pub(super) fn finish_key_row(&mut self, packet: &super::Outgoing) {
+        if let Some(id) = packet.key_preview_id() {
+            if let Some(state) = self.preview.as_mut().and_then(|p| p.diverted.as_mut()) {
+                if state.key == id {
+                    state.queued = None;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Encoder {
+    pub(super) diverted: Option<Diversion>,
     copy: probe::Copy,
     next: Option<(u32, Shape, Vec<u8>)>,
 }
@@ -211,6 +320,7 @@ struct Pending {
 
 #[derive(Default, Debug)]
 pub(super) struct Decoder {
+    allow_key: bool,
     collect: Option<probe::Collect>,
     records: BTreeMap<u32, Record>,
     early: BTreeMap<u32, Pending>,
@@ -312,6 +422,22 @@ impl Decoder {
         decoded: Option<u32>,
     ) -> Result<Vec<Frame>, Error> {
         let id = packet.header.frame_id;
+        if mixed && packet.header.ref_frame == id && self.allow_key {
+            if !self.early.is_empty() || decoded.is_some_and(|v| v >= id) {
+                return Ok(Vec::new());
+            }
+            let Some(frame) = rx.try_key_preview(now, packet) else {
+                return Ok(Vec::new());
+            };
+            self.early.insert(
+                id,
+                Pending {
+                    bytes: frame.data.clone(),
+                    decoded: false,
+                },
+            );
+            return Ok(vec![frame]);
+        }
         if rx.floor().is_some_and(|f| id <= f) {
             if mixed {
                 Mixed::parse(&mut packet)?;

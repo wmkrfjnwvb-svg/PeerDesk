@@ -26,6 +26,9 @@ impl Traffic {
         let entry = match packet.kind {
             PacketKind::Probe(_) => &mut self.probe,
             PacketKind::Retransmit => &mut self.repair,
+            // 恢复行在节奏器里仍和其他补片共享单份修复额度。
+            #[cfg(feature = "h264-recovery-preview")]
+            PacketKind::Media if packet.key_preview_id().is_some() => &mut self.repair,
             PacketKind::Media if packet.flags & FLAG_PARITY != 0 => &mut self.parity,
             PacketKind::Media => &mut self.original,
         };
