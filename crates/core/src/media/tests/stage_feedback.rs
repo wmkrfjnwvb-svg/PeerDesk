@@ -439,3 +439,56 @@ fn real_pending_frames_use_only_fresh_distinct_decoder_reports() {
     tx.delivery_path_changed(Time(137_000));
     assert!(tx.due(Time(137_000)));
 }
+
+#[test]
+fn mixed_video_and_tiles_preserve_bundled_feedback() {
+    let mut tx = MediaSender::detached(cfg(), Codec::H264);
+    tx.enable_stage_timing();
+    let mut latest = Latest::default();
+    for (frame, codec, key, expected) in [
+        (1, Codec::H264, true, 1),
+        (2, Codec::H264, false, 1),
+        (3, Codec::Tile, false, 3),
+        (4, Codec::H264, true, 4),
+    ] {
+        let now = Time(u64::from(frame) * 100_000);
+        let job = tx.start_frame(now, 40_000);
+        let header = FrameHeader {
+            width: 64,
+            height: 64,
+            codec,
+            key,
+        };
+        let image = EncodedFrame {
+            payload: header.frame(&[1, 2, 3]),
+            key,
+            qp: None,
+        };
+        let packets = tx.finish_frame(now, &job, Some(image), false).unwrap();
+        let packet = packets.first().unwrap();
+        tx.on_packet_sent(now, frame, packet);
+        let wire = VideoHeader::decode(&mut Reader::new(&packet.body)).unwrap();
+        let identity = Identity {
+            frame: wire.frame_id,
+            reference: wire.ref_frame,
+            header,
+        };
+        let feedback = Feedback {
+            floor: frame,
+            delivered: 1,
+            ..Default::default()
+        };
+        let body = envelope(
+            Some(encode_feedback(&feedback, &Extension::default(), &[])),
+            done(identity),
+        );
+        let report = tx
+            .on_control_feedback(now.plus(50_000), stage::CONTROL_FLAG, &body, &mut latest)
+            .unwrap();
+        assert_eq!(report.stage, StageDisposition::Accepted);
+        assert_eq!(wire.ref_frame, expected);
+        assert!(tx.oldest_unacked().is_none());
+    }
+    tx.expire_unacked(Time(5_000_000));
+    assert!(!tx.frame_demand(false).loss_notice);
+}

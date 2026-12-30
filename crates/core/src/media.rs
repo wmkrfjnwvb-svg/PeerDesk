@@ -2369,11 +2369,11 @@ impl MediaSender {
                 job.budget
             ));
         }
+        let frame_header = FrameHeader::parse(&encoded.payload).ok().map(|(h, _)| h);
         if encoded.key {
             self.key_sent = Some((job.frame_id, now));
             // 编出来的尺寸在帧头里（缩放、按控制端窗口适配之后的）：原尺寸要多少码率按它推算
-            let size =
-                FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
+            let size = frame_header.map_or((0, 0), |h| (h.width, h.height));
             // 节奏器发这一帧的速率：送达速度接近它时只说明链路“至少这么快”
             let paced = self.network.rates().pacing_bps.filter(|_| self.reports);
             self.scale.on_keyframe(
@@ -2384,8 +2384,12 @@ impl MediaSender {
             );
         }
         let frame_id = job.frame_id;
-        // 关键帧参考自己；其余参考上一帧（视频编码的增量帧依赖它）。
-        let ref_frame = if encoded.key || self.codec == Codec::Tile {
+        // 混合会话按实际帧头选择传输依赖。块图独立于前一个视频包，
+        // 其缓存底图由块图格式另行验证。与阶段反馈的身份校验保持一致。
+        let tile = frame_header
+            .as_ref()
+            .is_some_and(|h| h.codec == Codec::Tile);
+        let ref_frame = if encoded.key || self.codec == Codec::Tile || tile {
             frame_id
         } else {
             self.last_frame
@@ -2438,10 +2442,7 @@ impl MediaSender {
             hint.pack(&mut first.data);
         }
         let data_count = packets.len();
-        if let (Some(ring), Ok((header, _))) = (
-            &mut self.stage_identities,
-            FrameHeader::parse(&encoded.payload),
-        ) {
+        if let (Some(ring), Some(header)) = (&mut self.stage_identities, frame_header) {
             ring.register(crate::stage_feedback::Identity {
                 frame: frame_id,
                 reference: ref_frame,
@@ -2570,8 +2571,7 @@ impl MediaSender {
         self.last_frame = frame_id;
         self.independent_tile = self.codec == Codec::H264
             && encoded.key
-            && FrameHeader::parse(&encoded.payload)
-                .is_ok_and(|(h, _)| h.key && h.codec == Codec::Tile);
+            && frame_header.is_some_and(|h| h.key && h.codec == Codec::Tile);
         if encoded.key {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
