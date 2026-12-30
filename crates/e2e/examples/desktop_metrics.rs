@@ -12,7 +12,7 @@ use peerdesk_e2e::world::World;
 use peerdesk_e2e::{CodecKind, Outcome};
 
 const HEADER: &str =
-    "world_hash,name,seed,codec,width,height,phase,phase_count,action,requested_source_fps,\
+    "world_hash,backend,name,seed,codec,width,height,phase,phase_count,action,requested_source_fps,\
 source_frames,duration_us,frames_shown,displayed_fps,sent_datagram_bytes,sent_datagram_bps,\
 first_picture_ms,first_shown_psnr,sharp_ms,shown_psnr_p10,shown_psnr_p50,end_psnr,blurry_ms,\
 capture_to_display_p50_ms,capture_to_display_p95_ms,max_wait_ms,freezes,session_bad";
@@ -36,6 +36,7 @@ fn rows(world: &World, outcome: &Outcome) -> Vec<String> {
             let shown = |v| value((p.frames_shown > 0).then_some(v));
             [
                 world.hash.clone(),
+                "simulated-core".into(),
                 name.clone(),
                 s.seed.to_string(),
                 outcome.codec.name().into(),
