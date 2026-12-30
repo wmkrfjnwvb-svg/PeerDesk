@@ -4,6 +4,10 @@
 
 [十小时计划、进度与验收](research/network-planner-p0/tail10.md) · 起点 `088d1365`。先在新连接启用 B 与 A 交替测量，核对 89 场秒级长尾，再按首次行为差异验证编码、调度和网络恢复。10:09 UTC 更新，冻结当前逐笔画质，唯一优化目标为 40 ms RTT 下输入到首个正确画面 P95 ≤60 ms。43 dB 仅记录。单场无退步再扩大，未通过前保持默认关闭。
 
+**12:46 UTC 进度**　[第 16 轮结果、回退与复核](research/network-planner-p0/tail10.md) · [跨轮 CSV](research/network-planner-p0/evidence/tail10/cold-start.csv)。无追踪 pair16r 前七笔全部按时，72 笔首图无降质，P95 58.919 ms。启动 3 帧略低，末次少 3 次补清。完整验收未过，候选仅在证据包，默认关闭。
+
+**12:37 UTC 进度**　[第 15 轮回退](research/network-planner-p0/tail10.md)。分段补清未开始，P95 131.508 ms，9 笔首图降质。拒绝该轮，检查临时阻塞后的补清状态。
+
 **12:30 UTC 进度**　[接收端与缺帧核对](research/network-planner-p0/tail10.md)。pair14r P95 59.600 ms，首图无降质，零卡顿。仅缺第 72 笔第二次出图，候选首图已达 99 dB。冻结门禁保留原判，未验收。
 
 **12:21 UTC 进度**　[首个单对 P95 达标记录](research/network-planner-p0/tail10.md)。pair13 的 72 笔 P95 59.696 ms，前七笔仅第 1 笔超时，无首图降质。第 27 笔卡顿、末次少一次补清。尚未完整验收。
