@@ -2266,7 +2266,19 @@ impl H264Encoder {
         // 没有结果则仍可正常提交，兼容确实需要下一幅输入才出图的硬件。
         if self.collect_first && fresh && !changed && !self.force_key {
             if let Some(id) = self.pending_first_key(size) {
-                if let Hw::Frame(data, key, _) = self.poll_hardware(Some(id)) {
+                let polled = self.poll_hardware(Some(id));
+                // vt_ids,0,N 也会出现在原任务的等待窗口里。只在此处单列跨任务回收。
+                #[cfg(feature = "input-trace")]
+                {
+                    let event = match &polled {
+                        Hw::Frame(data, _, _) if !data.is_empty() => "vt_first_hit",
+                        Hw::Frame(..) => "vt_first_drop",
+                        Hw::Pending => "vt_first_wait",
+                        Hw::Off | Hw::Skipped => "vt_first_failed",
+                    };
+                    log::info!(target: "peerdesk::input_trace", "{event},{id},{}", self.frame_id);
+                }
+                if let Hw::Frame(data, key, _) = polled {
                     self.timing.hardware = true;
                     self.still = self.still.saturating_add(1);
                     return Ok((!data.is_empty())
@@ -4289,6 +4301,112 @@ mod tests {
         enc.hw_sent.push_back(true);
         enc.hw_sent_qp.push_back(None);
         enc
+    }
+
+    /// 最后一次非阻塞查询刚错过回调，回调先于 watch_late_output 登记到达。
+    /// 与手工构造在途队列的测试互补，走正常 GPU 首次提交、空回执及二次派发。
+    #[test]
+    fn late_first_key_reaches_gpu_collection_after_the_actual_empty_job() {
+        struct LateGpu {
+            hw: Box<dyn HardwareEncoder>,
+            wake: Option<Arc<dyn Fn() + Send + Sync>>,
+            output: Option<(Vec<u8>, bool)>,
+            completed: Option<u64>,
+        }
+        impl std::fmt::Debug for LateGpu {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_tuple("LateGpu").field(&self.completed).finish()
+            }
+        }
+        impl HardwareEncoder for LateGpu {
+            fn name(&self) -> &str {
+                "GPU 首图超时"
+            }
+            fn size(&self) -> (u32, u32) {
+                self.hw.size()
+            }
+            fn accepts(&self, handle: &GpuHandle) -> bool {
+                self.hw.accepts(handle)
+            }
+            fn enable_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+                self.wake = Some(wake);
+                true
+            }
+            fn submission_ids(&self) -> (Option<u64>, Option<u64>) {
+                (Some(7), self.completed)
+            }
+            fn encode(
+                &mut self,
+                _: &[u8],
+                _: u64,
+                _: bool,
+            ) -> Result<Option<(Vec<u8>, bool)>, String> {
+                Err("不能读回".to_owned())
+            }
+            fn encode_gpu(
+                &mut self,
+                frame: &dyn GpuFrame,
+                bps: u64,
+                key: bool,
+            ) -> Result<Option<(Vec<u8>, bool)>, String> {
+                assert!(key && self.output.is_none() && self.completed.is_none());
+                self.output = self.hw.encode_gpu(frame, bps, key)?;
+                Ok(None)
+            }
+            fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+                if let Some(wake) = self.wake.take() {
+                    // 等待超时，刚查过空队首时才有结果，留给下一次任务。
+                    wake();
+                    return Ok(None);
+                }
+                self.completed = Some(7);
+                Ok(self.output.take())
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = CapturePressure::new(move || {
+            let _ = tx.send(());
+        });
+        let mut enc = H264Encoder::new(60).with_hardware(|w, h, f, b| {
+            Ok(Box::new(LateGpu {
+                hw: fake_direct(w, h, f, b)?,
+                wake: None,
+                output: None,
+                completed: None,
+            }))
+        });
+        // 仅注入会话配置。实际待取状态、尺寸及关键帧标志由提交路径产生。
+        enc.pressure = Some(gate.clone());
+        enc.collect_first = true;
+        let gpu = gpu_frame(320, 180);
+        let image = Frame::Gpu(gpu.clone());
+        gate.set_newer(false);
+        assert!(enc
+            .encode_frame(1, &image, true, 100_000)
+            .unwrap()
+            .is_none());
+        let first = enc.timing();
+        assert_eq!((first.submitted, first.completed), (Some(7), None));
+        assert!(first.hardware && first.awaiting_output && enc.wants_refine());
+        assert_eq!(enc.encoded_size, None);
+        assert!(!enc.force_key);
+        assert_eq!(enc.pending_first_key(image.size()), Some(7));
+        gate.watch_late_output();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(gate.output_ready());
+        gate.set_newer(false);
+        assert!(!gate.output_ready());
+        let key = enc
+            .encode_frame(1, &image, false, 100_000)
+            .unwrap()
+            .unwrap();
+        let second = enc.timing();
+        assert_eq!((second.submitted, second.completed), (None, Some(7)));
+        assert!(key.key && second.hardware && !second.awaiting_output);
+        assert_eq!(enc.encoded_size, Some(image.size()));
+        assert!(enc.hw_sent.is_empty() && enc.hw_sent_qp.is_empty());
+        assert_eq!(gpu.reads(), 0);
+        assert!(decode(&mut H264Decoder::new().unwrap(), &key).is_some());
     }
 
     #[test]
