@@ -88,6 +88,25 @@ def diff_frame(fa, fb):
             return dict(source=key[0], occurrence=key[1], A=x, B=y)
 
 
+def missing_details(fa, fb, rows):
+    """只解释缺帧，保留冻结验收的 lost_frames 原判。序号和出现次数均来自原日志。"""
+    out = []
+    for (source, occurrence), frame in sorted(fa.items()):
+        if (source, occurrence) in fb:
+            continue
+        item = dict(source=source, occurrence=occurrence, A_frame=frame["frame"], A_db=frame["db"])
+        if source and occurrence and (source, 0) in fb:
+            # 换窗每次操作对应一个源。两端各自从输入时刻计时，不能直接减进程时钟。
+            other = fb[source, 0]
+            op = rows[source - 1]
+            a_us = op["A"]["to_pixel_us"] + frame["shown_us"] - fa[source, 0]["shown_us"]
+            item.update(A_elapsed_us=a_us, B_first_us=op["B"]["to_pixel_us"],
+                        B_first_db=other["db"], B_first_frame=other["frame"],
+                        same_size=gate.values(frame, "width height") == gate.values(other, "width height"))
+        out.append(item)
+    return out
+
+
 def summary(rows):
     result = dict(count=len(rows))
     if not rows:
@@ -142,6 +161,7 @@ def audit(path):
     pair.update(min_first7_rescues_with_fixed_tail=max(0, groups["all"]["B"]["late"] - 3)
                 if late_tail <= 3 else None,
                 first_db_or_presence_difference=diff_frame(fa, fb),
+                missing_details=missing_details(fa, fb, rows),
                 source0_frames={s: sum(src == 0 for src, _ in fs) for s, fs in zip("AB", (fa, fb))},
                 first_rgb_op=first_rgb, hit_basis=basis, first_hit_op=first,
                 confirmed_hit_ops=confirmed if pair["B"]["trace"] else None,
