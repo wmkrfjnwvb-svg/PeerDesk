@@ -1,5 +1,9 @@
 # PeerDesk 开发交接
 
+## 2026-12-30 UTC　低延迟与长尾专项
+
+[十小时计划、进度与验收](research/network-planner-p0/tail10.md) · 起点 `088d1365`。先在新连接启用 B 与 A 交替测量，核对 89 场秒级长尾，再按首次行为差异验证编码、调度和网络恢复。目标为 40 ms RTT 下 P95 ≤60 ms、画质不退步并单列 43 dB 达标率。单场无退步再扩大，未通过前保持默认关闭。
+
 ## 2026-12-30 UTC　非 4K 四版补测与归档
 
 **仅补数据和文档，代码截止 `59a6d4b4`。** [四版详细对照与分包下载](research/network-planner-p0/non4k-comparison.md) · [指标表](research/network-planner-p0/evidence/non4k-comparison/groups.csv) · [逐场变化](research/network-planner-p0/evidence/non4k-comparison/other4990.csv) · [QUIC 条件](research/network-planner-p0/evidence/non4k-comparison/quic.csv)
