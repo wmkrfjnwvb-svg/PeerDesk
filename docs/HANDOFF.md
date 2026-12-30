@@ -4,6 +4,8 @@
 
 [十小时计划、进度与验收](research/network-planner-p0/tail10.md) · 起点 `088d1365`。先在新连接启用 B 与 A 交替测量，核对 89 场秒级长尾，再按首次行为差异验证编码、调度和网络恢复。10:09 UTC 更新，冻结当前逐笔画质，唯一优化目标为 40 ms RTT 下输入到首个正确画面 P95 ≤60 ms。43 dB 仅记录。单场无退步再扩大，未通过前保持默认关闭。
 
+**13:53 UTC 进度**　[第 21 轮与下一步](research/network-planner-p0/tail10.md) · [指标](research/network-planner-p0/evidence/tail10/startup21.csv)。五对无追踪中两对有效，144 笔首图逐像素一致。启动原三帧改善，同轮另有两帧偏低。P95 63.158、62.171 ms，未过门禁。补丁仅存档。
+
 **13:35 UTC 进度**　[五对无追踪结果](research/network-planner-p0/tail10.md) · [跨轮指标](research/network-planner-p0/evidence/tail10/startup20.csv)。3 对有效，P95 60.076–84.530 ms，同轮启动画质仍波动，有一次操作回退。暂不扩场。
 
 **13:06 UTC 进度**　[第 17 轮双对照](research/network-planner-p0/tail10.md)。历史三帧改善，但同轮启动 19 帧偏低，拒绝。继续按同一场验证。
