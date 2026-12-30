@@ -1,5 +1,13 @@
 # PeerDesk 开发交接
 
+## 2026-12-30 UTC　非 4K 四版补测与归档
+
+**仅补数据和文档，代码截止 `59a6d4b4`。** [四版详细对照与分包下载](research/network-planner-p0/non4k-comparison.md) · [指标表](research/network-planner-p0/evidence/non4k-comparison/groups.csv) · [逐场变化](research/network-planner-p0/evidence/non4k-comparison/other4990.csv) · [QUIC 条件](research/network-planner-p0/evidence/non4k-comparison/quic.csv)
+
+排除 9 场 4K，四版各 5,518 条。补齐 `049576cd`，复用 `1baa257` 默认、`440522b` T10 和 `59a6d4b` 对应探测试验。前两版 5,517 条两表均相同，另 1 条为异步解码时钟差异。后两版开启试验策略，不代表默认路径。相对 `1baa257`，最新组合源变化 P95 从 289.329 降到 289.227 ms，超时减少 8 笔，冻结减少 48 次。仍有 5,281 场 P10 低于 43 dB，另 1 场无画面。
+
+真实 QUIC 旧版回环 59 个标签中 40 个有效，未有一轮 P95 过 60 ms。三版没有自动无损开关，auto 和 h264 按重复观测解读。未补同机 Windows / Mac 实测。后续优先检查降速高运动第 14 笔和切窗第 28、29 笔，保留失败记录。单场改善且无退步后再扩大验证。
+
 ## 2026-12-29 UTC　七小时统一调度、首图与跨场复核
 
 **没有达到 60 ms、43 dB 的联合目标。新实验保持默认关闭。** 分支 `perf/unified-network-planner`，可复现的 stamp 基线为 `1689379afd`，包含此前工作树的首包、编码忙时保图与线程交接修改。完整数据和复算说明见[七小时复测](research/network-planner-p0/seven-hour.md)。
