@@ -48,7 +48,7 @@ def timeline(path, loaded):
             if key in TRACE_KEYS:
                 gate.check(key not in traces[int(frame)], f"duplicate {key} {frame}")
                 traces[int(frame)][key] = int(base)
-            if key == "recall_hit":
+            if key in ("recall_hit", "seed_hit"):
                 frame, base = int(frame), int(base)
                 gate.check(frame not in hits and 0 < base < frame, f"bad hit {frame}")
                 hits[frame] = (int(t), base)
