@@ -50,6 +50,14 @@ impl CapturePressure {
         }
     }
 
+    /// 唤醒可能早于网络或帧率准入。重查只读提示，直到派发才由 set_newer(false)
+    /// 清除；真正取帧仍由编码线程按提交号核对。
+    #[must_use]
+    pub fn output_ready(&self) -> bool {
+        let (lock, _) = self.0.as_ref();
+        lock.lock().is_ok_and(|state| state.ready)
+    }
+
     /// 会话线程在派发新任务前清零。若该任务尚未结束时又收到新画面，则置位。
     pub fn set_newer(&self, newer: bool) {
         let (lock, wake) = self.0.as_ref();
@@ -138,6 +146,7 @@ mod tests {
         let callback = gate.notifier();
         for early in [true, false] {
             gate.set_newer(false);
+            assert!(!gate.output_ready());
             if early {
                 callback();
             }
@@ -146,6 +155,8 @@ mod tests {
             callback();
             assert_eq!(rx.try_recv(), Ok(()));
             assert!(rx.try_recv().is_err());
+            assert!(gate.output_ready());
+            assert!(gate.output_ready(), "重查不消费提示");
         }
         gate.set_newer(false);
         gate.watch_late_output();

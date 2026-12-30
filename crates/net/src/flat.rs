@@ -22,7 +22,7 @@ pub(crate) fn advertise(caps: Caps, trial: bool) -> Caps {
     let base = Caps(caps.0 & !Caps::YUV444.0);
     if trial
         && std::env::var_os("PEERDESK_DISABLE_OFFICE").is_none()
-        && std::env::var_os("PEERDESK_LOSSLESS_INPUT").is_some_and(|v| v == "1")
+        && std::env::var_os("PEERDESK_LOSSLESS_INPUT").is_some_and(|v| v == "1" || v == "auto")
     {
         base.with(Caps::YUV444)
     } else {

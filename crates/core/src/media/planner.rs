@@ -83,6 +83,17 @@ pub(super) struct Timing {
     last_content: bool,
     pub(super) output_pending: bool,
     pub(super) last_change: Option<Time>,
+    following: Option<Following>,
+    // 以实际开编时间记账，普通帧只计入，不因前台曾提前开编而被额外推迟。
+    occupied_until: Time,
+}
+
+// 只允许保留图的直接后继使用一次。切路清 Timing，新内容和下一次派发均作废。
+#[derive(Debug)]
+struct Following {
+    started: Time,
+    following: Time,
+    fps: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -521,10 +532,16 @@ impl MediaSender {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capture {
     Idle,
+    /// 画面未变化，异步编码器已通知队首可取。不是一次新的采集或输入。
+    OutputReady,
     Changed,
     Interactive,
     /// 最早一笔覆盖的离散操作，从注入到本次检查。只取本机时间差。
     Operation {
+        age_us: u64,
+    },
+    /// 编码忙时，采集端已持有两次不同离散操作的重绘。年龄取较早一笔。
+    RetainedPair {
         age_us: u64,
     },
 }
@@ -580,6 +597,7 @@ pub struct FramePlan {
     recheck: Recheck,
     grant: SendBudget,
     resources: Resources,
+    prefer_independent: bool,
 }
 
 impl FramePlan {
@@ -604,6 +622,25 @@ impl FramePlan {
     }
 
     #[must_use]
+    /// 离散操作按当前路径估计已容不下再等一个采集周期，或刚发过独立图。
+    /// 只给已放行的任务建议先试无损表示。协商、原尺寸、实际包长仍由编码端核实。
+    pub const fn prefer_independent(&self) -> bool {
+        self.prefer_independent
+    }
+
+    /// 编码忙期间只允许多留一幅离散操作的源图。普通动画、鼠标移动、
+    /// 静态补清和单纯的网络积压仍然按最新内容合并。此处不分配帧号或预算。
+    #[must_use]
+    pub fn retain_operation(&self) -> bool {
+        self.slot.encoding
+            && self.demand.changed
+            && self
+                .resources
+                .operation
+                .is_some_and(|op| op.age_us <= crate::reaction::REACTION_LIMIT_US)
+    }
+
+    #[must_use]
     pub const fn queue(&self) -> super::Traffic {
         self.grant.reserved
     }
@@ -616,6 +653,62 @@ impl FramePlan {
 }
 
 impl MediaSender {
+    // 单编码器最多积下两笔离散变化。统一计入实际开编的每一幅，
+    // 包括非操作、补清和提前的两幅。只有前次积压已还清才允许再提前。
+    // 既不积存空闲额度，也不让正常节拍的 10% 抖动余量累积成无界的债。
+    fn pair_available(&self, now: Time, period: u64) -> bool {
+        self.sent_start.is_some()
+            && self.fps() == self.cfg.fps
+            && period <= Deadline::TARGET_US
+            && self.timing.occupied_until <= now.plus(period)
+    }
+
+    pub(super) fn note_pair_start(&mut self, start: FrameStart) {
+        let fps = self.fps().max(1);
+        let period = 1_000_000_u64.div_ceil(u64::from(fps));
+        self.timing.following = start.following.and_then(|following| {
+            // 已经等满一拍且前序至今跨过两拍时，直接使用错过的机会。
+            let missed = start.at.since(self.sent_start?) >= 2 * period
+                && start.at.since(self.input_since?) >= period;
+            (missed || self.pair_available(start.at, period)).then_some(Following {
+                started: start.at,
+                following,
+                fps,
+            })
+        });
+        self.timing.occupied_until = self
+            .timing
+            .occupied_until
+            .max(start.at)
+            .plus(period)
+            .min(start.at.plus(3 * period));
+    }
+
+    // 只改变本地开编时机。网络、参考确认和在途额度仍由 admission 判断。
+    // 若把待确认参考记成节拍未到，收到确认也不会走 Recheck::Transport。
+    fn pair_due(&self, capture: Capture, grant: SendBudget, demand: Demand, now: Time) -> bool {
+        let eligible = match capture {
+            Capture::RetainedPair { .. } => {
+                self.pair_available(now, 1_000_000_u64.div_ceil(u64::from(self.fps().max(1))))
+            }
+            Capture::Operation { .. } => self.timing.following.as_ref().is_some_and(|slot| {
+                self.sent_start == Some(slot.started)
+                    && self.input_since == Some(slot.following)
+                    && self.timing.last_change.is_some_and(|at| at <= slot.started)
+                    && self.fps() >= slot.fps
+            }),
+            Capture::Idle | Capture::OutputReady | Capture::Changed | Capture::Interactive => false,
+        };
+        eligible
+            && !self.timing.output_pending
+            && !demand.loss_notice
+            && demand.refresh == super::Refresh::default()
+            && grant.reserved.wire_bytes() == 0
+            && self.decode_cadence.interval(now).is_none()
+            && self.network.recovery_drain(now).is_none()
+            && (self.reports || self.start_probe.is_none_or(|p| p.started.is_none()))
+    }
+
     /// 输入已注入，应用可能稍后才重绘。等待窗口与已观察到变化的 input_since 分开，
     /// 既不生成画面需求，也不借在途额度。没有观察到变化时，重复输入不能延长窗口。
     pub fn note_interaction(&mut self, now: Time) {
@@ -664,7 +757,14 @@ impl MediaSender {
         if !encoding {
             self.touch(now);
         }
-        let demand = self.frame_demand(capture != Capture::Idle);
+        let demand = self.frame_demand(!matches!(capture, Capture::Idle | Capture::OutputReady));
+        // 已经在途的成品与新画面共用准入，不能因它没有新的像素而失去解阻通知。
+        // 丢失、尺寸和恢复请求可能导致重新编码，沿用原有调度。
+        let pickup = capture == Capture::OutputReady
+            && self.timing.output_pending
+            && demand.encoder
+            && !demand.loss_notice
+            && demand.refresh == super::Refresh::default();
         let path = self.path_budget(self.clock);
         let grant = path.grant(pacer);
         let pacing_bps = self.pacing_bps(pacing);
@@ -672,7 +772,7 @@ impl MediaSender {
         let local_limit_us = self.queue_limit_us(grant);
         let mut slot = Opportunity {
             wanted: demand.wanted(),
-            due: self.due(now),
+            due: self.due(now) || (!encoding && self.pair_due(capture, grant, demand, now)),
             encoding,
             pacer_busy: local_queue_us > local_limit_us,
             admission: self.planned_admission(now, path, grant, demand.changed),
@@ -684,8 +784,10 @@ impl MediaSender {
             ..self.output_deadline(now)
         };
         let operation = match capture {
-            Capture::Operation { age_us } => Some(Deadline { age_us, ..deadline }),
-            Capture::Idle => self
+            Capture::Operation { age_us } | Capture::RetainedPair { age_us } => {
+                Some(Deadline { age_us, ..deadline })
+            }
+            Capture::Idle | Capture::OutputReady => self
                 .timing
                 .interaction
                 .filter(|i| i.discrete && !demand.changed)
@@ -749,17 +851,19 @@ impl MediaSender {
         let isolated = self.input_since.is_some()
             && self.timing.last_change == self.input_since
             && deadline.age_us >= period;
-        let interactive = matches!(capture, Capture::Interactive | Capture::Operation { .. })
-            || (capture == Capture::Changed
-                && self.plan_clock_enabled()
-                && self.codec == super::Codec::H264
-                && self.cfg.fps <= 60
-                && at_risk
-                && isolated);
+        let interactive = matches!(
+            capture,
+            Capture::Interactive | Capture::Operation { .. } | Capture::RetainedPair { .. }
+        ) || (capture == Capture::Changed
+            && self.plan_clock_enabled()
+            && self.codec == super::Codec::H264
+            && self.cfg.fps <= 60
+            && at_risk
+            && isolated);
         let recheck = match slot.decision() {
-            Decision::Network(_) if interactive => Recheck::Transport,
-            Decision::Cadence if demand.changed => {
-                let input = if interactive {
+            Decision::Network(_) if interactive || pickup => Recheck::Transport,
+            Decision::Cadence if demand.changed || pickup => {
+                let input = if interactive || pickup {
                     self.input_retry_at(now)
                 } else {
                     None
@@ -771,7 +875,19 @@ impl MediaSender {
                 Recheck::Normal
             }
         };
+        // 一旦切到独立图，不因下一次估计多出几毫秒就来回切换、强制视频关键帧。
+        // 普通画面、硬编成品和恢复仍沿用原路径，不能消耗尚未交付的参考。
+        let prefer_independent = matches!(
+            capture,
+            Capture::Operation { .. } | Capture::RetainedPair { .. }
+        ) && self.codec == super::Codec::H264
+            && slot.decision() == Decision::Start
+            && !self.timing.output_pending
+            && !demand.loss_notice
+            && demand.refresh == super::Refresh::default()
+            && (self.independent_tile || at_risk);
         FramePlan {
+            prefer_independent,
             at: now,
             demand,
             slot,
@@ -1015,6 +1131,267 @@ mod tests {
         assert!(can_start(43_000, true, false));
         assert!(!can_start(44_000, false, false));
         assert!(can_start(56_000, false, false));
+    }
+
+    #[test]
+    fn busy_operation_preserves_the_following_change_without_preallocating_it() {
+        let mut tx = sender();
+        let pacer = Pacer::new(Time::ZERO);
+        let first = Time(100_000);
+        let op = Capture::Operation { age_us: 2_000 };
+        tx.screen_changed(first);
+        for capture in [
+            Capture::Idle,
+            Capture::Changed,
+            Capture::Interactive,
+            Capture::OutputReady,
+            Capture::Operation {
+                age_us: crate::reaction::REACTION_LIMIT_US + 1,
+            },
+        ] {
+            assert!(!tx
+                .plan_frame(first, &pacer, true, capture, true)
+                .retain_operation());
+        }
+        let held = tx.plan_frame(first, &pacer, true, op, true);
+        assert!(held.retain_operation());
+        assert!(held.into_start().is_none());
+        let second = Time(230_000);
+        tx.screen_changed(second);
+        let now = Time(255_000);
+        let ready = tx.plan_frame(now, &pacer, true, op, false);
+        assert!(!ready.retain_operation());
+        let job = tx.start_frame(ready.into_start().unwrap().followed_by(second), 40_000);
+        assert_eq!(job.frame_id, 1);
+        assert_eq!(tx.input_since, Some(second));
+        let more = tx.plan_frame(now.plus(1_000), &pacer, true, op, true);
+        assert_eq!(more.resources().change_age_us, Some(26_000));
+        assert!(more.into_start().is_none());
+        assert_eq!(tx.timing.last_change, Some(second));
+    }
+
+    #[test]
+    fn only_a_real_missed_slot_can_advance_one_successor_under_reduced_fps() {
+        let pacer = Pacer::new(Time::ZERO);
+        let op = Capture::Operation { age_us: 20_000 };
+        let pair = |previous, first| {
+            let mut tx = sender();
+            tx.cfg.fps = 60;
+            tx.governor = crate::governor::FpsGovernor::new(50);
+            tx.sent_start = Some(Time(previous));
+            tx.screen_changed(Time(first));
+            tx.screen_changed(Time(99_000));
+            let now = Time(100_000);
+            tx.start_frame(FrameStart::from(now).followed_by(Time(99_000)), 40_000);
+            tx.governor.on_frame(now, 0, false, 120, 300, None);
+            tx
+        };
+        let ready = |tx: &mut MediaSender, capture| {
+            tx.plan_frame(Time(101_000), &pacer, true, capture, false)
+                .into_start()
+        };
+        for mut tx in [pair(60_001, 70_000), pair(50_000, 80_001)] {
+            tx.sent_start = Some(Time(100_000));
+            assert!(ready(&mut tx, op).is_none());
+        }
+        let mut tx = pair(60_000, 80_000);
+        assert!(ready(&mut tx, op).is_none(), "还未出图");
+        tx.sent_start = Some(Time(100_000));
+        assert!(ready(&mut tx, Capture::Changed).is_none());
+        tx.set_output_pending(true);
+        assert!(ready(&mut tx, op).is_none());
+        tx.set_output_pending(false);
+        let mut probe = Pacer::new(Time::ZERO);
+        probe.push_probe(ProbeCluster {
+            id: 1,
+            packets: 2,
+            target_bps: 200_000,
+        });
+        assert!(tx
+            .plan_frame(Time(101_000), &probe, true, op, false)
+            .into_start()
+            .is_none());
+        let start = ready(&mut tx, op).unwrap();
+        tx.start_frame(start, 40_000);
+        assert!(tx.timing.following.is_none());
+        assert!(ready(&mut tx, op).is_none());
+        let mut newer = pair(60_000, 80_000);
+        newer.sent_start = Some(Time(100_000));
+        newer.screen_changed(Time(100_500));
+        assert!(ready(&mut newer, op).is_none());
+    }
+
+    #[test]
+    fn a_short_pair_cannot_accelerate_a_third_frame_or_accumulate_idle_credit() {
+        let mut tx = sender();
+        tx.cfg.fps = 50;
+        tx.governor = crate::governor::FpsGovernor::new(50);
+        let mut pacer = Pacer::new(Time::ZERO);
+        let pair = Capture::RetainedPair { age_us: 1_000 };
+        let op = Capture::Operation { age_us: 1_000 };
+        let finish = |tx: &mut MediaSender, at: Time| {
+            tx.sent_start = Some(at);
+            tx.governor.on_frame(at, 0, false, 120, 300, None);
+        };
+        let busy = Time(500_000);
+        tx.screen_changed(busy);
+        tx.start_frame(busy, 40_000);
+        finish(&mut tx, busy);
+        tx.screen_changed(Time(501_000));
+        let next = Time(502_000);
+        tx.screen_changed(next);
+        assert!(tx
+            .plan_frame(next, &pacer, true, op, false)
+            .into_start()
+            .is_none());
+        assert!(tx
+            .plan_frame(next, &pacer, true, pair, true)
+            .into_start()
+            .is_none());
+        pacer.push_probe(ProbeCluster {
+            id: 1,
+            packets: 2,
+            target_bps: 200_000,
+        });
+        assert!(tx
+            .plan_frame(next, &pacer, true, pair, false)
+            .into_start()
+            .is_none());
+        let clear = Pacer::new(next);
+        let first = tx
+            .plan_frame(next, &clear, true, pair, false)
+            .into_start()
+            .unwrap();
+        tx.start_frame(first.followed_by(next), 40_000);
+        finish(&mut tx, next);
+        let now = Time(503_000);
+        let second = tx
+            .plan_frame(now, &clear, true, op, false)
+            .into_start()
+            .unwrap();
+        tx.start_frame(second, 40_000);
+        finish(&mut tx, now);
+        tx.screen_changed(Time(504_000));
+        for capture in [op, pair, Capture::Changed] {
+            assert!(tx
+                .plan_frame(Time(505_000), &clear, true, capture, false)
+                .into_start()
+                .is_none());
+        }
+        // 常规准入不受影响，但新的两笔提前必须等到编码余量恢复。
+        assert!(tx
+            .plan_frame(Time(523_000), &clear, true, op, false)
+            .into_start()
+            .is_some());
+        assert!(!tx.pair_available(Time(539_999), 20_000));
+        assert!(tx.pair_available(Time(540_000), 20_000));
+    }
+
+    #[test]
+    fn a_retained_key_must_wait_for_delivery_but_not_another_tick() {
+        let mut tx = sender();
+        tx.set_reports(true);
+        tx.sent_start = Some(Time::ZERO);
+        tx.screen_changed(Time(10_000));
+        tx.screen_changed(Time(70_000));
+        let start = FrameStart::from(Time(100_000)).followed_by(Time(70_000));
+        let job = tx.start_frame(start, 40_000);
+        let key = crate::video::EncodedFrame {
+            payload: crate::video::FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 640,
+                height: 360,
+            }
+            .frame(&[0; 40]),
+            key: true,
+            qp: None,
+        };
+        let sent = tx
+            .finish_frame(Time(101_000), &job, Some(key), false)
+            .unwrap();
+        tx.on_packet_sent(Time(101_500), 1, &sent[0]);
+        let pacer = Pacer::new(Time::ZERO);
+        let op = Capture::Operation { age_us: 33_000 };
+        let wait = tx.plan_frame(Time(102_000), &pacer, true, op, false);
+        assert_eq!(
+            wait.opportunity().decision(),
+            Decision::Network(Block::Reference)
+        );
+        assert_eq!(wait.recheck(), Recheck::Transport);
+        assert!(wait.into_start().is_none());
+        tx.on_feedback(
+            Time(103_000),
+            &crate::adaptive::Feedback {
+                floor: job.frame_id,
+                delivered: 1,
+                ..Default::default()
+            },
+        );
+        let ready = tx.plan_frame(Time(104_000), &pacer, true, op, false);
+        assert!(ready.into_start().is_some());
+    }
+
+    #[test]
+    fn completed_output_keeps_its_wake_through_cadence_and_transport() {
+        let mut tx = sender();
+        tx.governor = crate::governor::FpsGovernor::new(20);
+        tx.governor.on_frame(Time::ZERO, 0, true, 100, 100, None);
+        tx.refine = true;
+        let mut pacer = Pacer::new(Time::ZERO);
+        let early = Time(33_333);
+        let ready = Capture::OutputReady;
+        // 过期信号、普通补清、仍在等硬件，均不得占新机会。
+        let stale = tx.plan_frame(early, &pacer, true, ready, false);
+        assert_eq!(stale.recheck(), Recheck::Normal);
+        tx.set_output_pending(true);
+        let idle = tx.plan_frame(early, &pacer, true, Capture::Idle, false);
+        assert_eq!(idle.recheck(), Recheck::Normal);
+        let waiting = tx.plan_frame(early, &pacer, true, ready, false);
+        assert!(!waiting.demand().changed);
+        assert_eq!(waiting.recheck(), Recheck::Cadence(Time(50_000)));
+        assert!(waiting.into_start().is_none());
+        pacer.push_probe(ProbeCluster {
+            id: 1,
+            packets: 20,
+            target_bps: 200_000,
+        });
+        let blocked = tx.plan_frame(Time(50_000), &pacer, true, ready, false);
+        assert_eq!(blocked.recheck(), Recheck::Transport);
+        assert!(blocked.into_start().is_none());
+        let clear = Pacer::new(Time(51_000));
+        let busy = tx.plan_frame(Time(51_000), &clear, true, ready, true);
+        assert!(busy.into_start().is_none());
+        let next = tx.plan_frame(Time(51_001), &clear, true, ready, false);
+        assert_eq!(next.into_start().map(|s| s.at), Some(Time(51_001)));
+        assert_eq!(tx.input_since, None);
+    }
+
+    #[test]
+    fn only_an_admitted_operation_can_choose_an_independent_representation() {
+        let mut tx = sender();
+        let pacer = Pacer::new(Time::ZERO);
+        let now = Time(200_000);
+        tx.rtt_us = 40_000;
+        tx.cfg.fps = 60;
+        let short = Capture::Operation { age_us: 2_000 };
+        let long = Capture::Operation { age_us: 8_000 };
+        let prefer = |tx: &mut MediaSender, capture, busy| {
+            tx.plan_frame(now, &pacer, true, capture, busy)
+                .prefer_independent()
+        };
+        assert!(!prefer(&mut tx, short, false));
+        assert!(prefer(&mut tx, long, false));
+        assert!(!prefer(&mut tx, long, true));
+        tx.set_output_pending(true);
+        assert!(!prefer(&mut tx, long, false));
+        tx.set_output_pending(false);
+        tx.independent_tile = true;
+        assert!(prefer(&mut tx, short, false));
+        assert!(!prefer(&mut tx, Capture::Changed, false));
+        assert!(!prefer(&mut tx, Capture::Idle, false));
+        tx.notes.0.push(1);
+        assert!(!prefer(&mut tx, long, false));
     }
 
     #[test]

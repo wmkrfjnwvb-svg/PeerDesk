@@ -2077,9 +2077,10 @@ impl MediaSender {
                 planner::Scroll::Idle
             };
         }
-        let delayed_window = self
-            .input_since
-            .take()
+        self.note_pair_start(start);
+        // 同一编码任务只消费实际交给它的变化。后继已在采集时计过一次，
+        // 不能再触发 screen_changed、提前领取预算，或把它的年龄重置为零。
+        let delayed_window = std::mem::replace(&mut self.input_since, start.following)
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
         let tiles = self.tiles(

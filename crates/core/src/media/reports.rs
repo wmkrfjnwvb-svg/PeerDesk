@@ -92,6 +92,28 @@ impl Schedule {
         self.received = true;
     }
 
+    /// 关键帧的原始分片已验证，且异步解码队列已接收任务或已出图。
+    /// 与定期反馈相同，这里检查的是传输送达，不能据此报告解码成功或显示。
+    /// 只提前唤醒普通反馈检查，不构造确认或消耗到达记录。旧边界、丢帧和
+    /// 未经原始分片验证的预览都不能提前确认。
+    #[must_use]
+    pub fn delivered_key_ready(
+        &self,
+        rx: &MediaReceiver,
+        id: crate::stage_feedback::Identity,
+    ) -> bool {
+        if !rx.reports
+            || !id.header.key
+            || id.header.codec != super::Codec::H264
+            || id.frame == self.floor
+            || rx.decoded != Some(id.frame)
+        {
+            return false;
+        }
+        let (floor, delivered) = rx.log.snapshot();
+        floor == id.frame && delivered & 1 == 1
+    }
+
     /// 本地结算先于回报。边界进展可以来自重组超时，不能直接解释为帧已显示。
     #[must_use]
     pub fn poll(&mut self, rx: &mut MediaReceiver, now: Time) -> Check {
@@ -224,6 +246,43 @@ mod tests {
                 .reason,
             Reason::Idle
         );
+    }
+
+    #[test]
+    fn a_decoded_key_only_advances_a_real_unreported_delivery_once() {
+        let mut rx = MediaReceiver::detached(Time::ZERO, 20_000);
+        let mut schedule = Schedule::new(Time::ZERO);
+        let mut id = crate::stage_feedback::Identity {
+            frame: 2,
+            reference: 0,
+            header: crate::video::FrameHeader {
+                codec: crate::video::Codec::H264,
+                key: true,
+                width: 80,
+                height: 64,
+            },
+        };
+        rx.decoded = Some(2);
+        rx.set_reports(true);
+        schedule.received();
+        assert!(!schedule.delivered_key_ready(&rx, id));
+        rx.log.delivered(2);
+        assert!(schedule.delivered_key_ready(&rx, id));
+        id.header.key = false;
+        assert!(!schedule.delivered_key_ready(&rx, id));
+        id.header.key = true;
+        rx.set_reports(false);
+        assert!(!schedule.delivered_key_ready(&rx, id));
+        rx.set_reports(true);
+        let early = schedule.poll(&mut rx, Time(2_000)).report.unwrap();
+        assert_eq!(early.reason, Reason::Settled);
+        assert_eq!(early.control_flags(), 0);
+        assert!(!schedule.delivered_key_ready(&rx, id));
+        assert!(schedule.poll(&mut rx, Time(20_000)).report.is_none());
+        rx.decoded = Some(3);
+        rx.log.advance(3);
+        id.frame = 3;
+        assert!(!schedule.delivered_key_ready(&rx, id));
     }
 
     #[test]

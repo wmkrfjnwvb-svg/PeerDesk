@@ -217,6 +217,8 @@ pub struct HostStamper {
     inputs: u32,
     /// 尚未带来画面变化的输入。与控制端使用相同的数量和时间上限。
     uncovered: VecDeque<Time>,
+    /// 主机保留的首幅操作画面。它先于最新画面派发，后续变化不能推进它的输入序号。
+    retained: Option<Pending>,
     pending: Option<Pending>,
     flying: Option<Flying>,
     /// 异步编码可能连续多次空返回，帧号此时会复用，必须按真实提交号归属。
@@ -240,6 +242,35 @@ impl HostStamper {
             self.uncovered.pop_front();
         }
         self.uncovered.push_back(now);
+    }
+
+    /// 取到新变化时，在 [`Self::changed`] 之前用同一时刻调用。只有新变化能覆盖
+    /// 新输入，且上一幅操作画面还没派发时，才冻结上一幅的戳。返回 true 时主机
+    /// 应保留对应的画面并优先派发，放弃它时调用 [`Self::discard_retained`]。
+    #[must_use]
+    pub fn retain_pending(&mut self, now: Time) -> bool {
+        if self.retained.is_some()
+            || self.pending.is_none()
+            || !self
+                .uncovered
+                .iter()
+                .any(|at| now.since(*at) <= REACTION_LIMIT_US)
+        {
+            return false;
+        }
+        self.retained = self.pending.take();
+        true
+    }
+
+    /// 放弃保留图。最新画面已有独立的操作戳时沿用它，否则恢复原先的戳。
+    pub fn discard_retained(&mut self) {
+        self.pending = self.pending.or(self.retained.take());
+    }
+
+    /// 采集代号或尺寸切换使待派发的画面失效。未见画面变化的输入和已交给编码器的帧不受影响。
+    pub const fn drop_pending_changes(&mut self) {
+        self.retained = None;
+        self.pending = None;
     }
 
     /// 这一轮取到的画面和上一幅不一样。`busy` 是这时候编码器在干什么。
@@ -271,28 +302,36 @@ impl HostStamper {
     /// 按键或点击之后已经观察到画面变化，还没有交给编码器。
     #[must_use]
     pub const fn pending_change(&self) -> bool {
-        self.pending.is_some()
+        self.retained.is_some() || self.pending.is_some()
     }
 
     /// 从最早仍待派发的有效操作算起。变化后排队已包含在内，不能再加一遍。
     #[must_use]
     pub fn pending_age_us(&self, now: Time) -> Option<u64> {
-        self.pending.map(|p| {
+        self.retained.or(self.pending).map(|p| {
             p.inject_to_change_us
                 .saturating_add(now.since(p.changed_at))
         })
     }
 
+    const fn next_pending_mut(&mut self) -> &mut Option<Pending> {
+        if self.retained.is_some() {
+            &mut self.retained
+        } else {
+            &mut self.pending
+        }
+    }
+
     /// 这一轮想编但被网络挡住了（在途上限、发送节奏）。没有等着的带输入的变化时什么也不做。
     pub const fn gated(&mut self) {
-        if let Some(p) = self.pending.as_mut() {
+        if let Some(p) = self.next_pending_mut() {
             p.gated = true;
         }
     }
 
-    /// 第 `frame_id` 帧交给了编码器（编的是此刻最新的画面，所以等着的变化就在这一帧里）。
+    /// 第 `frame_id` 帧交给了编码器。若有保留图，本次只取走它的戳，最新画面仍待派发。
     pub fn dispatched(&mut self, now: Time, frame_id: u32) {
-        if let Some(pending) = self.pending.take() {
+        if let Some(pending) = self.next_pending_mut().take() {
             self.flying = Some(Flying {
                 frame_id,
                 pending,
@@ -504,6 +543,24 @@ impl ReactionTracker {
     #[must_use]
     pub fn waiting(&self) -> usize {
         self.inputs.len()
+    }
+
+    /// 这幅画面属于正在等待的操作，且有更新的一笔仍待出图。
+    /// 只认当前帧自己的戳。重发的旧戳、先于输入采集的图和一次覆盖
+    /// 全部操作的图都不能据此提前调度。查询不结算任何一次操作。
+    #[must_use]
+    pub fn has_waiting_successor(&self, frame_id: u32) -> bool {
+        let (Some(&(first, _)), Some(&(last, _))) = (self.inputs.front(), self.inputs.back())
+        else {
+            return false;
+        };
+        first != last
+            && self
+                .stamps
+                .iter()
+                .rev()
+                .find(|s| s.frame_id == frame_id)
+                .is_some_and(|s| includes(s.inputs, first) && !includes(s.inputs, last))
     }
 
     fn resolve(&mut self) -> Vec<Reaction> {
@@ -827,6 +884,40 @@ mod tests {
     }
 
     #[test]
+    fn retained_and_latest_async_pictures_follow_completion_even_if_first_drops() {
+        for dropped in [false, true] {
+            let mut h = HostStamper::new();
+            h.injected(t(1), 1);
+            h.changed(t(2), Busy::Changed);
+            h.injected(t(3), 2);
+            assert!(h.retain_pending(t(5)));
+            h.changed(t(5), Busy::Changed);
+            h.dispatched(t(6), 10);
+            let submit = crate::video::EncodeTiming {
+                submitted: Some(90),
+                ..Default::default()
+            };
+            assert_eq!(h.encoded_output(t(7), 10, &submit, false), None);
+            h.dispatched(t(8), 10);
+            let first = crate::video::EncodeTiming {
+                submitted: Some(91),
+                completed: Some(90),
+                dropped,
+                ..Default::default()
+            };
+            let stamp = h.encoded_output(t(9), 10, &first, !dropped);
+            assert_eq!(stamp.map(|s| s.inputs), (!dropped).then_some(1));
+            let poll = crate::video::EncodeTiming {
+                completed: Some(91),
+                ..Default::default()
+            };
+            let id = if dropped { 10 } else { 11 };
+            let last = h.encoded_output(t(12), id, &poll, true).unwrap();
+            assert_eq!((last.frame_id, last.inputs, last.encode_us), (id, 2, 4_000));
+        }
+    }
+
+    #[test]
     fn empty_and_dropped_results_do_not_send_stamps_before_recovery() {
         let mut h = HostStamper::new();
         h.injected(t(1), 8);
@@ -873,6 +964,137 @@ mod tests {
         assert_eq!(h.pending_age_us(t(51)), Some(50_000));
         h.dispatched(t(52), 1);
         assert_eq!(h.pending_age_us(t(53)), None);
+    }
+
+    #[test]
+    fn retained_picture_covers_only_the_input_seen_before_the_next_change() {
+        let mut h = HostStamper::new();
+        let mut c = ReactionTracker::new();
+        c.sent(t(0), 63);
+        h.injected(t(1), 64);
+        h.changed(t(3), Busy::Changed);
+        c.sent(t(144), 64);
+        h.injected(t(145), 65);
+        assert!(h.retain_pending(t(148)));
+        assert!(h.pending_change());
+        h.changed(t(148), Busy::Unchanged);
+        h.gated();
+        assert_eq!(h.pending_age_us(t(159)), Some(158_000));
+        h.dispatched(t(159), 68);
+        assert_eq!(h.pending_age_us(t(160)), Some(15_000));
+        let first = h.encoded(t(161), 68).unwrap();
+        assert_eq!(
+            first,
+            FrameStamp {
+                frame_id: 68,
+                inputs: 64,
+                busy: Busy::Changed,
+                gated: true,
+                inject_to_change_us: 2_000,
+                wait_us: 156_000,
+                encode_us: 2_000,
+            }
+        );
+        assert!(c.stamp(first).is_empty());
+        let done = c.shown(frame(68, 162, 163, 164));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].seq, 63);
+        assert_eq!(c.waiting(), 1);
+
+        h.dispatched(t(165), 69);
+        assert!(!h.pending_change());
+        let second = h.encoded(t(167), 69).unwrap();
+        assert_eq!(
+            second,
+            FrameStamp {
+                frame_id: 69,
+                inputs: 65,
+                busy: Busy::Unchanged,
+                gated: false,
+                inject_to_change_us: 3_000,
+                wait_us: 17_000,
+                encode_us: 2_000,
+            }
+        );
+        assert!(c.stamp(second).is_empty());
+        let done = c.shown(frame(69, 168, 169, 170));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].seq, 64);
+        assert_eq!(c.waiting(), 0);
+    }
+
+    #[test]
+    fn retaining_needs_a_new_live_input_and_never_builds_a_third_slot() {
+        let mut h = HostStamper::new();
+        h.injected(t(0), 1);
+        assert!(!h.retain_pending(t(1)));
+        h.changed(t(1), Busy::Changed);
+        assert!(!h.retain_pending(t(2)), "后台重绘");
+        h.changed(t(2), Busy::Changed);
+        h.injected(t(3), 2);
+        assert!(!h.retain_pending(t(2004)), "未覆盖的输入已过期");
+        h.injected(t(2005), 3);
+        assert!(h.retain_pending(t(2006)));
+        h.changed(t(2006), Busy::Changed);
+        h.injected(t(2007), 4);
+        assert!(!h.retain_pending(t(2008)));
+        h.changed(t(2008), Busy::Idle);
+        h.dispatched(t(2009), 10);
+        assert_eq!(h.encoded(t(2010), 10).unwrap().inputs, 1);
+        assert_eq!(h.pending_age_us(t(2011)), Some(6_000));
+        h.dispatched(t(2011), 11);
+        let latest = h.encoded(t(2012), 11).unwrap();
+        assert_eq!((latest.inputs, latest.wait_us), (4, 5_000));
+        assert!(!h.pending_change());
+    }
+
+    #[test]
+    fn discarding_a_retained_picture_keeps_the_latest_available_stamp() {
+        let mut h = HostStamper::new();
+        h.injected(t(1), 1);
+        h.changed(t(2), Busy::Changed);
+        h.gated();
+        h.injected(t(5), 2);
+        assert!(h.retain_pending(t(8)));
+        h.discard_retained();
+        assert_eq!(h.pending_age_us(t(8)), Some(7_000));
+        assert!(h.retain_pending(t(8)));
+        h.changed(t(8), Busy::Idle);
+        h.discard_retained();
+        assert_eq!(h.pending_age_us(t(9)), Some(4_000));
+        h.dispatched(t(9), 10);
+        let latest = h.encoded(t(11), 10).unwrap();
+        assert_eq!(
+            (latest.inputs, latest.busy, latest.gated),
+            (2, Busy::Idle, false)
+        );
+        assert!(!h.pending_change());
+    }
+
+    #[test]
+    fn capture_reset_only_drops_undispatched_pictures() {
+        let mut h = HostStamper::new();
+        h.injected(t(1), 1);
+        h.changed(t(2), Busy::Idle);
+        h.dispatched(t(3), 10);
+        h.injected(t(4), 2);
+        h.changed(t(5), Busy::Changed);
+        h.injected(t(6), 3);
+        assert!(h.retain_pending(t(7)));
+        h.changed(t(7), Busy::Changed);
+        h.injected(t(8), 4);
+        h.drop_pending_changes();
+        assert!(!h.pending_change());
+        assert_eq!(h.pending_age_us(t(9)), None);
+        let first = h.encoded(t(10), 10).unwrap();
+        assert_eq!(first.inputs, 1);
+        h.drop_pending_changes();
+        h.dispatched(t(11), 11);
+        assert_eq!(h.encoded(t(12), 11), Some(first));
+        h.changed(t(13), Busy::Idle);
+        h.dispatched(t(14), 12);
+        let next = h.encoded(t(15), 12).unwrap();
+        assert_eq!((next.inputs, next.inject_to_change_us), (4, 5_000));
     }
 
     #[test]
@@ -997,6 +1219,36 @@ mod tests {
                 && line.contains("挡住 1 次"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn early_report_requires_a_stamped_response_and_a_distinct_successor() {
+        let mut tracker = ReactionTracker::new();
+        let stamp = FrameStamp {
+            frame_id: 12,
+            inputs: 0,
+            ..FrameStamp::default()
+        };
+        tracker.sent(t(10), u32::MAX);
+        assert!(tracker.stamp(stamp).is_empty());
+        assert!(!tracker.has_waiting_successor(12));
+        tracker.sent(t(20), 0);
+        assert!(!tracker.has_waiting_successor(11));
+        assert!(!tracker.has_waiting_successor(13));
+        assert!(tracker.stamp(stamp).is_empty());
+        assert!(tracker.has_waiting_successor(12));
+        assert_eq!(tracker.waiting(), 2);
+        let both = FrameStamp {
+            frame_id: 13,
+            inputs: 1,
+            ..stamp
+        };
+        assert!(tracker.stamp(both).is_empty());
+        assert!(!tracker.has_waiting_successor(13));
+        assert_eq!(tracker.shown(frame(12, 22, 23, 24)).len(), 1);
+        assert!(!tracker.has_waiting_successor(12));
+        assert_eq!(tracker.shown(frame(13, 25, 26, 27)).len(), 1);
+        assert_eq!(tracker.waiting(), 0);
     }
 
     /// 控制端：画面没变的帧在流的时候，操作只在第一幅带上它的画面那里算。

@@ -51,11 +51,25 @@ struct Window {
 
 #[derive(Default)]
 pub(super) struct ChangeWait {
+    retained: Option<Pending>,
     pending: Option<Pending>,
     window: Window,
 }
 
 impl ChangeWait {
+    pub(super) fn retain_pending(&mut self) {
+        self.retained = self.pending.take();
+    }
+
+    pub(super) fn discard_retained(&mut self) {
+        self.retained = None;
+    }
+
+    pub(super) fn reset_pending(&mut self) {
+        self.retained = None;
+        self.pending = None;
+    }
+
     pub(super) fn pickup(&mut self, now: Time, generation: u64, changed: bool) {
         if self
             .pending
@@ -85,7 +99,8 @@ impl ChangeWait {
     }
 
     pub(super) fn gate(&mut self, now: Time, gate: Gate) {
-        if let Some(p) = &mut self.pending {
+        // 较早一幅未派发时，同一阻塞也挡住了后来可见的操作。
+        for p in self.retained.iter_mut().chain(&mut self.pending) {
             let s = &mut p.sample;
             let age = now.since(s.first).max(s.total);
             if let Some(part) = s.parts.get_mut(p.gate as usize) {
@@ -98,9 +113,11 @@ impl ChangeWait {
 
     pub(super) fn dispatched(&mut self, now: Time, frame: u32) {
         self.gate(now, Gate::Local);
-        let Some(mut p) = self.pending.take() else {
+        let Some(mut p) = self.retained.take().or_else(|| self.pending.take()) else {
             return;
         };
+        // 后继仍在等刚派发的前序，直到下一次检查或前序交回。
+        self.gate(now, Gate::Encoder);
         let w = &mut self.window;
         w.count = w.count.saturating_add(1);
         w.sum = w.sum.saturating_add(p.sample.total);

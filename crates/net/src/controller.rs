@@ -16,6 +16,7 @@ use peerdesk_core::reaction::{FrameStamp, ReactionTracker, ReactionWindow, Shown
 use peerdesk_core::record::ViewResult;
 use peerdesk_core::screen::Screen;
 use peerdesk_core::session::{Session, SessionConfig, State};
+use peerdesk_core::stage_feedback::Identity as FrameIdentity;
 use peerdesk_core::trace::{Stage, TraceId, Tracer};
 use peerdesk_core::video::{Codec, TileDecoder, VideoDecoder};
 use tokio::sync::mpsc;
@@ -44,6 +45,19 @@ fn network_feedback(
     }
     send(flags, &report.body)?;
     Ok(None)
+}
+
+// Link 把路径 MTU 缩小造成的 TooLarge 当作丢包，仍返回包号。
+// 仅在诊断构建中核对计数。提交给 QUIC 不代表已经发到线上。
+#[cfg(feature = "input-trace")]
+fn input_submission(
+    operation: Option<u32>,
+    send: impl FnOnce() -> Result<u32, NetError>,
+    too_large: impl Fn() -> u64,
+) -> Result<Option<(u32, u32)>, NetError> {
+    let before = operation.map(|seq| (seq, too_large()));
+    let packet = send()?;
+    Ok(before.and_then(|(seq, dropped)| (too_large() == dropped).then_some((seq, packet))))
 }
 
 /// 输入包的重发间隔：有未确认的事件时按这个间隔重发。
@@ -382,23 +396,60 @@ const DECODE_QUEUE_CAPACITY: usize = 16;
 
 struct DecodeQueue {
     jobs: mpsc::Sender<DecodeTask>,
+    // capacity 只反映排队任务。正在解码或等会话取回的帧也算积压。
+    latest: Option<u32>,
     recovering: bool,
     resume_at: Arc<AtomicU32>,
 }
 
 impl DecodeQueue {
+    fn completed(&mut self, frame: u32) {
+        if self.latest == Some(frame) {
+            self.latest = None;
+        }
+    }
+
     // 会话循环是唯一生产者，读取容量到入队期间可用槽只会增加。不能在此等解码，键鼠也走本循环。
-    fn submit(&mut self, jobs: Vec<DecodeJob>, overflow: bool) -> Result<(), ()> {
+    fn submit(
+        &mut self,
+        jobs: Vec<DecodeJob>,
+        overflow: bool,
+    ) -> Result<Option<FrameIdentity>, ()> {
+        // 若当前仅有一个新关键帧且队列尚空，成功入队后可并行处理传输反馈。
+        // 批量解阻、补链、溢出与排队中的任务仍由原反馈定时器或解码完成唤醒。
+        let delivery = match jobs.as_slice() {
+            [job]
+                if job.header.key
+                    && job.header.codec == Codec::H264
+                    && !overflow
+                    && !self.recovering
+                    && self.latest.is_none() =>
+            {
+                Some(FrameIdentity {
+                    frame: job.frame_id,
+                    reference: job.ref_frame,
+                    header: job.header,
+                })
+            }
+            _ => None,
+        };
         for job in jobs {
             let resume = self.recovering && job.header.codec == Codec::H264 && job.header.key;
             let frame = job.frame_id;
             input_step!("assembled", frame);
+            input_step!(
+                "decode_submit",
+                frame,
+                DECODE_QUEUE_CAPACITY - self.jobs.capacity()
+            );
             self.jobs
                 .try_send(DecodeTask {
                     job,
                     enqueued: std::time::Instant::now(),
                 })
                 .map_err(|_| ())?;
+            self.latest = Some(frame);
+            input_step!("decode_enqueued", frame);
             if resume {
                 // 直到独立帧确实入队才允许跳过旧链。普通补片、首屏切尺寸均不触发。
                 self.resume_at.store(frame, Ordering::Relaxed);
@@ -406,7 +457,35 @@ impl DecodeQueue {
             }
         }
         self.recovering |= overflow;
-        Ok(())
+        Ok(delivery)
+    }
+}
+
+/// 只有链路质量回调读取解码器名称。没有订阅时，不为每帧生成字符串或加锁。
+#[derive(Clone)]
+struct DecoderName(Option<Arc<std::sync::Mutex<String>>>);
+
+impl DecoderName {
+    fn new(hook: Option<&QualityHook>, read: impl FnOnce() -> String) -> Self {
+        Self(hook.map(|_| Arc::new(std::sync::Mutex::new(read()))))
+    }
+
+    fn update(&self, read: impl FnOnce() -> String) {
+        let Some(shared) = &self.0 else { return };
+        let name = read();
+        if let Ok(mut old) = shared.lock() {
+            if *old != name {
+                *old = name;
+            }
+        }
+    }
+
+    fn current(&self) -> String {
+        self.0
+            .as_ref()
+            .and_then(|shared| shared.lock().ok())
+            .map(|name| name.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -414,7 +493,7 @@ impl DecodeQueue {
 /// 任务通道关闭（会话结束）时线程退出。
 fn spawn_decoder(
     decoder: Box<dyn VideoDecoder>,
-    backend: Arc<std::sync::Mutex<String>>,
+    backend: DecoderName,
     clock: Arc<Link>,
     mut probe: Option<StartupProbe>,
     foreground: bool,
@@ -424,6 +503,7 @@ fn spawn_decoder(
     let resume_at = Arc::new(AtomicU32::new(0));
     let queue = DecodeQueue {
         jobs,
+        latest: None,
         recovering: false,
         resume_at: Arc::clone(&resume_at),
     };
@@ -439,6 +519,7 @@ fn spawn_decoder(
         let mut worker = DecodeWorker::new(decoder);
         let prepare = std::env::var_os("PEERDESK_PREPARE_NV12").is_some_and(|v| v == "1");
         while let Some(task) = job_rx.blocking_recv() {
+            input_step!("decode_dequeued", task.job.frame_id);
             if task.job.frame_id < resume_at.load(Ordering::Relaxed) {
                 continue;
             }
@@ -479,13 +560,8 @@ fn spawn_decoder(
                 Some(queued),
                 Some(took),
             );
-            // 解码器可能中途从硬件换成软件：每帧记下现在用的是哪个
-            let name = worker.backend();
-            if let Ok(mut b) = backend.lock() {
-                if *b != name {
-                    *b = name;
-                }
-            }
+            // 解码器可能在本帧从硬件换成软件。
+            backend.update(|| worker.backend());
             // 参数集可能在没有出图的任务里，仍然按解码顺序读取。
             if probe.as_mut().is_some_and(|check| check(&job)) && matches!(result, Ok(Some(_))) {
                 probe = None;
@@ -494,6 +570,8 @@ fn spawn_decoder(
             let overlay = office.as_ref().is_some_and(|state| state.overlay);
             #[cfg(not(feature = "soft"))]
             let overlay = false;
+            // 收尾和首屏检查已结束。到 handoff 仍含发送结果和会话线程调度。
+            input_step!("decode_ready", job.frame_id);
             if done_tx
                 .send((
                     job.frame_id,
@@ -711,7 +789,7 @@ pub async fn run(
     } else {
         Box::new(TileDecoder::new())
     };
-    let decoder_name = Arc::new(std::sync::Mutex::new(decoder.backend()));
+    let decoder_name = DecoderName::new(opts.on_quality.as_ref(), || decoder.backend());
     let fec_name = if caps.has(Caps::FEC_RS) { "RS" } else { "XOR" };
     let mut media = MediaReceiver::detached(link.now(), opts.deadline_us);
     media.set_keyframe_grace(caps.common(Caps::H264) == Caps::H264);
@@ -749,12 +827,14 @@ pub async fn run(
     } else {
         decoder
     };
+    let foreground =
+        opts.session.caps.hello_latency_trial() == Some(true) && caps.has(Caps::LATENCY_TRIAL);
     let (mut decode_jobs, mut decoded_rx) = spawn_decoder(
         decoder,
-        Arc::clone(&decoder_name),
+        decoder_name.clone(),
         Arc::clone(&link),
         sink.startup_probe(),
-        opts.session.caps.hello_latency_trial() == Some(true) && caps.has(Caps::LATENCY_TRIAL),
+        foreground,
         #[cfg(feature = "soft")]
         office,
     );
@@ -765,6 +845,7 @@ pub async fn run(
     let mut last_picture: Option<Picture> = None;
     // 反馈只在有新情况时发；什么都没发生时每秒一次，证明自己还在。
     let mut feedback_schedule = Schedule::new(link.now());
+    let mut report_key = None;
     let mut startup_history = (caps.has(Caps::TRANSPORT_CC)
         && caps.common(Caps::H264) == Caps::H264)
         .then(peerdesk_core::media::reports::StartupHistory::default);
@@ -814,12 +895,20 @@ pub async fn run(
             // 解码线程交回一帧：显示。
             done = decoded_rx.recv() => match done {
                 Some((frame_id, overlay, ready, Ok(Some(picture)), took, first_packet, stage, completed)) => {
+                    input_step!("decoded_rx", frame_id);
+                    decode_jobs.completed(frame_id);
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
                     window.decode_us = window.decode_us.max(took);
                     window.decode.add(took);
                     media.decode_succeeded();
+                    // 先把画面交给 sink。仅在明确协商的交互会话中唤醒同一个反馈出口。
+                    // 首屏和没有等候操作的连续视频继续合并到常规定时器。
+                    if foreground && ready && first_frame.is_some() && tracker.waiting() > 0
+                        && feedback_schedule.delivered_key_ready(&media, stage.identity()) {
+                        report_key = Some(stage.identity());
+                    }
                     let now = link.now();
                     if let peerdesk_core::stage_feedback::Record::ReceiveDone { queue, .. } = stage {
                         if let Some(us) = queue.get() {
@@ -877,6 +966,7 @@ pub async fn run(
                     last_picture = Some(picture);
                 }
                 Some((frame_id, _, _, Ok(None), took, first_packet, stage, completed)) => {
+                    decode_jobs.completed(frame_id);
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -886,6 +976,7 @@ pub async fn run(
                     }
                 }
                 Some((frame_id, _, _, Err(_), took, first_packet, stage, completed)) => {
+                    decode_jobs.completed(frame_id);
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -1009,9 +1100,20 @@ pub async fn run(
                                 if overflow {
                                     window.decode_overflows = window.decode_overflows.saturating_add(1);
                                 }
-                                if decode_jobs.submit(jobs, overflow).is_err() {
+                                let Ok(delivery) = decode_jobs.submit(jobs, overflow) else {
                                     failed = true;
                                     break "解码线程结束".to_owned();
+                                };
+                                // 戳确认当前帧已响应前一笔、后一笔仍待出图，才把
+                                // 传输反馈与解码并行。缺戳或戳晚到沿用原来的唤醒。
+                                if foreground && first_frame.is_some() {
+                                    if let Some(id) = delivery.filter(|&id| {
+                                        tracker.has_waiting_successor(id.frame)
+                                            && feedback_schedule.delivered_key_ready(&media, id)
+                                    }) {
+                                        input_step!("key_queued", id.frame);
+                                        report_key = Some(id);
+                                    }
                                 }
                             }
                             Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
@@ -1058,6 +1160,13 @@ pub async fn run(
                     // 两种算法从同一次入队前采样开始，排队耗时也属于操作。
                     // 取两次时钟会令同一帧的旧读数反而更大，尤其在毫秒边界。
                     let at = peerdesk_core::reaction::counts(&event).then(|| link.now());
+                    // 只有离散操作才取号，连续移动可能合并。后续包携带的未确认旧操作不再打点。
+                    #[cfg(feature = "input-trace")]
+                    let operation = at.map(|_| {
+                        let seq = sender.next_seq();
+                        input_step!("input_dequeued", seq);
+                        seq
+                    });
                     if press && waiting_input.is_none() {
                         waiting_input = at;
                     }
@@ -1067,8 +1176,21 @@ pub async fn run(
                         tracker.sent(at, sender.next_seq().wrapping_sub(1));
                     }
                     input_sent = input_sent.saturating_add(1);
+                    #[cfg(not(feature = "input-trace"))]
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
-             if let Some(e) = failed { break e.to_string(); }
+                    #[cfg(feature = "input-trace")]
+                    let failed = sender.packet()?.and_then(|p| {
+                        let result = input_submission(
+                            operation,
+                            || link.send_flags(Channel::Input, 0, &p),
+                            || link.oversized_datagrams(),
+                        );
+                        if let Ok(Some((seq, packet))) = result {
+                            input_step!("input_submitted", seq, packet);
+                        }
+                        result.err()
+                    });
+                    if let Some(e) = failed { break e.to_string(); }
                 }
                 None => input_open = false,
             },
@@ -1160,7 +1282,7 @@ pub async fn run(
                         width: shown_size.0,
                         height: shown_size.1,
                         router_ms: Some(router_ms.load(Ordering::Relaxed)).filter(|v| *v != u32::MAX),
-                        decoder: decoder_name.lock().map(|n| n.clone()).unwrap_or_default(),
+                        decoder: decoder_name.current(),
                         fec: fec_name,
                         host: host_stats.clone(),
                     });
@@ -1183,7 +1305,19 @@ pub async fn run(
                     ..StatsWindow::default()
                 };
             }
-            _ = resend.tick() => {
+            periodic = async {
+                if report_key.is_some() {
+                    false
+                } else {
+                    resend.tick().await;
+                    true
+                }
+            } => {
+                // 上次唤醒到实际执行之间可能已收到新帧、解码失败或完成常规反馈。
+                // 不允许用旧关键帧的信号提前上报后继。
+                if !periodic && !report_key.take().is_some_and(|id| feedback_schedule.delivered_key_ready(&media, id)) {
+                    continue;
+                }
                 let now = link.now();
                 let received = link.received_packets();
                 if received != last_received {
@@ -1195,6 +1329,10 @@ pub async fn run(
                 }
                 // 反馈：哪些帧到了、排队延迟、丢包率、接收速率。
                 let check = report_work.measure(|| feedback_schedule.poll(&mut media, now));
+                #[cfg(feature="input-trace")]
+                if check.report.is_some() {
+                    input_step!("feedback_ready", media.last_feedback().map_or(0, |f| f.floor), u8::from(periodic));
+                }
                 for frame_id in check.expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
@@ -1242,9 +1380,10 @@ pub async fn run(
                 } else if let Some(bytes) = feedback {
                     if let Err(e) = link.send(Channel::Control, &bytes) { break e.to_string(); }
                 }
-                if sender.pending() > 0 {
+                // 提前报告不能提前重发输入，也不移动常规重发时钟。
+                if periodic && sender.pending() > 0 {
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
-             if let Some(e) = failed { break e.to_string(); }
+                    if let Some(e) = failed { break e.to_string(); }
                 }
             }
             msg = ctrl_rx.recv() => match msg {
@@ -1488,6 +1627,116 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
 #[cfg(test)]
 mod tests {
     use super::reaction_summary;
+
+    #[test]
+    fn early_delivery_requires_an_idle_chain_and_successful_submission() {
+        use super::{Codec, DecodeJob, DecodeQueue, DECODE_QUEUE_CAPACITY};
+        let job = |frame_id, key| DecodeJob {
+            frame_id,
+            header: peerdesk_core::video::FrameHeader {
+                codec: Codec::H264,
+                key,
+                width: 320,
+                height: 192,
+            },
+            hint: None,
+            ref_frame: 0,
+            assembled_at: peerdesk_core::Time::ZERO,
+            first_seen: peerdesk_core::Time::ZERO,
+            data: vec![1],
+        };
+        let (jobs, mut worker) = tokio::sync::mpsc::channel(DECODE_QUEUE_CAPACITY);
+        let mut queue = DecodeQueue {
+            jobs,
+            latest: None,
+            recovering: false,
+            resume_at: std::sync::Arc::default(),
+        };
+        let first = queue.submit(vec![job(1, true)], false).unwrap().unwrap();
+        assert_eq!(first.frame, 1);
+        assert_eq!(worker.try_recv().unwrap().job.frame_id, first.frame);
+        // 队列已空，第一幅仍在解码。也不能用上一幅的完成信号放开下一幅。
+        assert!(queue.submit(vec![job(2, true)], false).unwrap().is_none());
+        queue.completed(1);
+        assert_eq!(queue.latest, Some(2));
+        assert_eq!(worker.try_recv().unwrap().job.frame_id, 2);
+        queue.completed(2);
+        for (jobs, overflow) in [
+            (vec![job(3, false)], false),
+            (vec![job(4, true), job(5, true)], false),
+            (vec![job(6, true)], true),
+            (vec![job(7, true)], false),
+        ] {
+            assert!(queue.submit(jobs, overflow).unwrap().is_none());
+            while let Ok(task) = worker.try_recv() {
+                queue.completed(task.job.frame_id);
+            }
+            assert!(queue.latest.is_none());
+        }
+        assert!(!queue.recovering);
+        assert_eq!(
+            queue
+                .submit(vec![job(8, true)], false)
+                .unwrap()
+                .unwrap()
+                .frame,
+            8
+        );
+        queue.completed(8);
+        drop(worker);
+        assert!(queue.submit(vec![job(9, true)], false).is_err());
+        assert!(queue.latest.is_none());
+    }
+
+    #[test]
+    fn decoder_name_is_lazy_without_quality_and_tracks_fallback_when_subscribed() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            "硬件".to_owned()
+        };
+        let absent = super::DecoderName::new(None, read);
+        absent.update(read);
+        assert_eq!(reads.get(), 0);
+        assert!(absent.current().is_empty());
+
+        let hook = super::QualityHook(std::sync::Arc::new(|_| {}));
+        let session = super::DecoderName::new(Some(&hook), read);
+        let worker = session.clone();
+        assert_eq!(session.current(), "硬件");
+        worker.update(read);
+        assert_eq!(reads.get(), 2);
+        worker.update(|| "软件".to_owned());
+        assert_eq!(session.current(), "软件");
+    }
+
+    #[cfg(feature = "input-trace")]
+    #[test]
+    fn input_submission_only_pairs_new_operations_with_accepted_datagrams() {
+        use std::cell::Cell;
+
+        let dropped = Cell::new(3);
+        let count = || dropped.get();
+        let accepted = || Ok(0);
+        assert_eq!(
+            super::input_submission(Some(u32::MAX), accepted, count).unwrap(),
+            Some((u32::MAX, 0))
+        );
+        assert_eq!(
+            super::input_submission(None, accepted, count).unwrap(),
+            None
+        );
+        let oversized = || {
+            dropped.set(4);
+            Ok(1)
+        };
+        assert_eq!(
+            super::input_submission(Some(0), oversized, count).unwrap(),
+            None
+        );
+        let closed = || Err(super::NetError::Closed("stopped".to_owned()));
+        assert!(super::input_submission(Some(1), closed, count).is_err());
+    }
 
     #[test]
     fn confirmations_keep_their_flag_and_cannot_become_stage_feedback() {

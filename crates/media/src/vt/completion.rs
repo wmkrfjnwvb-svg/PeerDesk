@@ -25,11 +25,21 @@ pub(super) struct Output<T> {
     pub callback: Duration,
     pub package: Duration,
     pub queued: Duration,
+    /// 封装完且已到队首之后，直到编码线程取走。仍可能含提交调用或网络准入。
+    pub head_wait: Duration,
+}
+
+impl<T> Output<T> {
+    pub(super) fn order_wait(&self) -> Duration {
+        self.queued.saturating_sub(self.head_wait)
+    }
 }
 
 struct Queue<T> {
     frames: VecDeque<Pending<T>>,
     wake: Option<Wake>,
+    /// 上一次队首出队或撤销的时刻。空队列重新登记时，封装一定更晚。
+    released_at: Instant,
 }
 
 impl<T> Queue<T> {
@@ -39,6 +49,33 @@ impl<T> Queue<T> {
 
     fn wake_if_ready(&self) -> Option<Wake> {
         self.wake.clone().filter(|_| self.ready())
+    }
+
+    // 只有撤销队首且下一个已经封装好时才需补通知。
+    fn cancel(&mut self, id: u64, now: Instant) -> bool {
+        let head = self.frames.front().is_some_and(|frame| frame.id == id);
+        if head {
+            self.released_at = now;
+        }
+        self.frames.retain(|f| f.id != id);
+        head && self.ready()
+    }
+
+    fn pop(&mut self, now: Instant) -> Result<Output<T>, &'static str> {
+        let frame = self.frames.pop_front().ok_or("硬编队首缺失")?;
+        let (result, callback, ready) = frame.result.ok_or("硬编结果缺失")?;
+        // 两帧共享一个交接时刻，乱序回调不能把等前序的时间记到队首。
+        let head_ready = ready.max(self.released_at);
+        self.released_at = now;
+        Ok(Output {
+            id: frame.id,
+            pts_us: frame.pts_us,
+            result,
+            callback: callback.saturating_duration_since(frame.submitted),
+            package: ready.saturating_duration_since(callback),
+            queued: now.saturating_duration_since(ready),
+            head_wait: now.saturating_duration_since(head_ready),
+        })
     }
 }
 
@@ -53,6 +90,7 @@ impl<T> Default for Completions<T> {
             queue: Mutex::new(Queue {
                 frames: VecDeque::new(),
                 wake: None,
+                released_at: Instant::now(),
             }),
             ready: Condvar::new(),
         }
@@ -98,7 +136,13 @@ impl<T> Completions<T> {
     /// 仅提交本身失败时撤销本次登记，不能出队别的帧。
     pub(super) fn cancel(&self, id: u64) {
         if let Ok(mut q) = self.queue.lock() {
-            q.frames.retain(|f| f.id != id);
+            if !q.cancel(id, Instant::now()) {
+                return;
+            }
+            let signal = q.wake.clone();
+            drop(q);
+            self.ready.notify_one();
+            notify(signal);
         }
     }
 
@@ -111,6 +155,11 @@ impl<T> Completions<T> {
             return;
         }
         frame.result = Some((result, callback, Instant::now()));
+        // 迟到回调的会话通知只能消费一次。后序先到时队首仍不可取，
+        // 留到真正可以按序取走时再通知，避免错用这一张票。
+        if q.frames.front().is_none_or(|f| f.id != id) {
+            return;
+        }
         let signal = q.wake.clone();
         drop(q);
         self.ready.notify_one();
@@ -129,16 +178,7 @@ impl<T> Completions<T> {
         if !q.ready() {
             return Ok(None);
         }
-        let frame = q.frames.pop_front().ok_or("硬编队首缺失")?;
-        let (result, callback, ready) = frame.result.ok_or("硬编结果缺失")?;
-        let output = Output {
-            id: frame.id,
-            pts_us: frame.pts_us,
-            result,
-            callback: callback.saturating_duration_since(frame.submitted),
-            package: ready.saturating_duration_since(callback),
-            queued: ready.elapsed(),
-        };
+        let output = q.pop(Instant::now())?;
         // 容量为一的通知可能合并多次回调。若下一帧已经就绪，重新通知一次。
         let signal = q.wake_if_ready();
         drop(q);
@@ -170,7 +210,46 @@ mod tests {
         assert!(frame.callback <= callback.duration_since(start));
         assert!(frame.package <= packaged.duration_since(callback));
         assert!(frame.callback + frame.package + frame.queued <= start.elapsed());
+        assert_eq!(frame.head_wait, frame.queued);
+        assert_eq!(frame.order_wait(), Duration::ZERO);
         assert!(c.take(Duration::ZERO)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_output_waits_for_its_turn_then_for_pickup() -> Result<(), &'static str> {
+        let c = Completions::default();
+        let a = c.register(10)?;
+        let b = c.register(20)?;
+        let rejected = c.register(30)?;
+        c.finish(b, Instant::now(), 2);
+        c.finish(a, Instant::now(), 1);
+        // 用同一单调时钟推进出队时刻，不依赖线程调度或真实睡眠。
+        let mut q = c.queue.lock().map_err(|_| "队列")?;
+        let first = Instant::now() + Duration::from_millis(7);
+        assert_eq!(q.pop(first)?.id, a);
+        assert!(!q.cancel(rejected, first + Duration::from_millis(1)));
+        let frame = q.pop(first + Duration::from_millis(3))?;
+        assert_eq!((frame.id, frame.result), (b, 2));
+        assert!(frame.order_wait() >= Duration::from_millis(7));
+        assert_eq!(frame.head_wait, Duration::from_millis(3));
+        assert_eq!(frame.queued, frame.order_wait() + frame.head_wait);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_the_head_releases_an_already_packaged_output() -> Result<(), &'static str> {
+        let c = Completions::default();
+        let rejected = c.register(10)?;
+        let b = c.register(20)?;
+        c.finish(b, Instant::now(), 2);
+        let mut q = c.queue.lock().map_err(|_| "队列")?;
+        let released = Instant::now() + Duration::from_millis(5);
+        assert!(q.cancel(rejected, released));
+        let frame = q.pop(released + Duration::from_millis(2))?;
+        assert_eq!(frame.id, b);
+        assert!(frame.order_wait() >= Duration::from_millis(5));
+        assert_eq!(frame.head_wait, Duration::from_millis(2));
         Ok(())
     }
 
@@ -185,9 +264,10 @@ mod tests {
         let b = c.register(20)?;
         let d = c.register(30)?;
         c.finish(b, Instant::now(), Some(2));
-        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err(), "后序不能消费队首的唤醒");
         assert!(c.take(Duration::ZERO)?.is_none());
         c.finish(d, Instant::now(), Some(3));
+        assert!(rx.try_recv().is_err());
         c.finish(a, Instant::now(), None);
         c.finish(a, Instant::now(), Some(99)); // 既收到同步丢帧，又收到回调
         for expected in [(a, None), (b, Some(2)), (d, Some(3))] {
@@ -198,6 +278,55 @@ mod tests {
         c.finish(b, Instant::now(), Some(22));
         assert!(rx.try_recv().is_err());
         assert!(c.take(Duration::ZERO)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_the_head_wakes_a_finished_successor() -> Result<(), &'static str> {
+        let c = Completions::default();
+        let (tx, rx) = sync_channel(1);
+        c.set_wake(Some(Arc::new(move || {
+            let _ = tx.try_send(());
+        })));
+        let first = c.register(10)?;
+        let second = c.register(20)?;
+        c.finish(second, Instant::now(), 2);
+        assert!(rx.try_recv().is_err());
+        c.cancel(first);
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(c.take(Duration::ZERO)?.map(|f| f.result), Some(2));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn late_wake_rearms_for_the_next_ready_head() -> Result<(), &'static str> {
+        let c = Completions::default();
+        let (tx, rx) = sync_channel(1);
+        let pressure = crate::CapturePressure::new(move || {
+            let _ = tx.try_send(());
+        });
+        c.set_wake(Some(pressure.notifier()));
+        let first = c.register(10)?;
+        let next = c.register(20)?;
+        pressure.watch_late_output();
+        c.finish(next, Instant::now(), 2);
+        assert!(!pressure.output_ready());
+        assert!(rx.try_recv().is_err());
+        c.finish(first, Instant::now(), 1);
+        for expected in [first, next] {
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert!(pressure.output_ready());
+            // 准入通过后才能消费提示。take 在已有下一幅成品时补发一次。
+            pressure.set_newer(false);
+            assert_eq!(
+                c.take(Duration::ZERO)?.map(|frame| frame.id),
+                Some(expected)
+            );
+            pressure.watch_late_output();
+        }
+        assert!(!pressure.output_ready());
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 

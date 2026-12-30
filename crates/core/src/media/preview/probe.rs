@@ -262,7 +262,7 @@ mod tests {
             32,
             u32::from_le_bytes(*TAG),
             2,
-            (frame.len() as u32) | (part << 16),
+            u32::try_from(frame.len()).unwrap() | (part << 16),
         ];
         for (word, value) in packet.chunks_mut(4).zip(words) {
             word.copy_from_slice(&value.to_le_bytes());

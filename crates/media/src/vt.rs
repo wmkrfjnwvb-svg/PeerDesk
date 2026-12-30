@@ -347,6 +347,8 @@ struct EncodeStats {
     callback: Span,
     package: Span,
     queued: Span,
+    order_wait: Span,
+    head_wait: Span,
     polled: u64,
     dropped: u64,
     over_wait: u64,
@@ -368,6 +370,18 @@ impl EncodeStats {
         self.package.add(micros(frame.package));
         self.queued.add(micros(frame.queued));
         self.over_wait += u64::from(frame.callback > OUTPUT_WAIT);
+        // 旧统计口径不变。只有非空码流能用来判断成品在队首等了多久。
+        if frame.result.is_ok() {
+            let order = micros(frame.order_wait());
+            let head = micros(frame.head_wait);
+            self.order_wait.add(order);
+            self.head_wait.add(head);
+            #[cfg(feature = "input-trace")]
+            {
+                log::info!(target: "peerdesk::input_trace", "vt_order_us,{},{order}", frame.id);
+                log::info!(target: "peerdesk::input_trace", "vt_head_us,{},{head}", frame.id);
+            }
+        }
     }
 
     fn report(&mut self) {
@@ -381,13 +395,15 @@ impl EncodeStats {
         }
         // 分段是提交→回调→封装→取走。提交调用本身和等待与这几段重叠，不能再相加。
         log::info!(
-            "VideoToolbox 编码分段（次数/平均/最长 us）vt_submit={}/{}/{} vt_wait={}/{}/{} vt_package={}/{}/{} vt_queue={}/{}/{} vt_empty={} vt_poll={} vt_submit_to_callback={}/{}/{} vt_callback_over_20ms={} vt_dropped={} vt_output_id={} vt_pts_us={}",
+            "VideoToolbox 编码分段（次数/平均/最长 us）vt_submit={}/{}/{} vt_wait={}/{}/{} vt_package={}/{}/{} vt_queue={}/{}/{} vt_empty={} vt_poll={} vt_submit_to_callback={}/{}/{} vt_callback_over_20ms={} vt_dropped={} vt_output_id={} vt_pts_us={} vt_order_wait={}/{}/{} vt_head_wait={}/{}/{}",
             self.submit.n, self.submit.avg(), self.submit.max,
             self.wait.n, self.wait.avg(), self.wait.max,
             self.package.n, self.package.avg(), self.package.max,
             self.queued.n, self.queued.avg(), self.queued.max, self.empty, self.polled,
             self.callback.n, self.callback.avg(), self.callback.max, self.over_wait, self.dropped,
             self.last_id, self.last_pts_us,
+            self.order_wait.n, self.order_wait.avg(), self.order_wait.max,
+            self.head_wait.n, self.head_wait.avg(), self.head_wait.max,
         );
         *self = Self::default();
     }
@@ -1200,6 +1216,17 @@ impl VtEncoder {
             self.output_id = Some(frame.id);
         }
         if !wait.is_zero() || got.is_some() {
+            // 任务帧号可能复用。按硬编提交号关联这次新提交和实际取回的画面，0 表示没有。
+            #[cfg(feature = "input-trace")]
+            {
+                let submitted = if wait.is_zero() {
+                    0
+                } else {
+                    self.submission_id
+                };
+                let completed = self.output_id.unwrap_or(0);
+                log::info!(target: "peerdesk::input_trace", "vt_ids,{submitted},{completed}");
+            }
             self.stats.report();
         }
         // None 是还没编好；Some(空) 是编码器丢帧，也要结算对应的提交号。

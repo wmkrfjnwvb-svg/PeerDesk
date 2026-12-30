@@ -2,6 +2,7 @@
 
 mod backlog;
 mod change_wait;
+mod pending;
 mod plan_log;
 
 use std::path::PathBuf;
@@ -140,6 +141,24 @@ impl PictureSource {
 #[must_use]
 pub fn foreground_enabled() -> bool {
     std::env::var_os("PEERDESK_FOREGROUND").is_some_and(|v| v == "1")
+}
+
+/// QUIC 可连续返回缓存报文。输入和反馈先走一次，有操作成品后才让路，
+/// 下一轮恢复原优先级。没有挂起任务时不单独唤醒会话。
+#[derive(Default)]
+struct IngressTurn {
+    served: bool,
+}
+
+impl IngressTurn {
+    fn received<T>(&mut self, item: T) -> T {
+        self.served = true;
+        item
+    }
+
+    fn yield_to_output(&mut self, interactive: bool, ready: impl FnOnce() -> bool) -> bool {
+        std::mem::take(&mut self.served) && interactive && ready()
+    }
 }
 
 fn deadline(now: Time, at: Time) -> tokio::time::Instant {
@@ -622,6 +641,14 @@ fn spawn_office_encoder(
 ) {
     let (jobs, job_rx) = std::sync::mpsc::channel::<EncodeJob>();
     let (done_tx, done_rx) = mpsc::unbounded_channel();
+    let complete = move |done: EncodeDone| {
+        #[cfg(feature = "input-trace")]
+        let id = done.job.frame_id;
+        input_step!("encode_ready", id);
+        let sent = done_tx.send(done).map_err(|_| ());
+        input_step!("encode_notified", id);
+        sent
+    };
     std::thread::spawn(move || {
         if foreground {
             crate::note!(
@@ -682,19 +709,18 @@ fn spawn_office_encoder(
                         image.payload.hash(&mut hash);
                         input_step!("encode_end", job.frame_id, hash.finish());
                     }
-                    if done_tx
-                        .send(EncodeDone {
-                            office_resync: false,
-                            job,
-                            result: Ok((Some(image), peerdesk_core::video::RefineStatus::Idle)),
-                            took,
-                            convert: 0,
-                            timing,
-                            changed,
-                            captured_at,
-                            hint: None,
-                        })
-                        .is_err()
+                    if complete(EncodeDone {
+                        office_resync: false,
+                        job,
+                        result: Ok((Some(image), peerdesk_core::video::RefineStatus::Idle)),
+                        took,
+                        convert: 0,
+                        timing,
+                        changed,
+                        captured_at,
+                        hint: None,
+                    })
+                    .is_err()
                     {
                         break;
                     }
@@ -758,19 +784,18 @@ fn spawn_office_encoder(
                 input_step!("encode_end", job.frame_id, hash.finish());
             }
             let convert = encoder.convert_micros();
-            if done_tx
-                .send(EncodeDone {
-                    office_resync,
-                    job,
-                    result,
-                    took,
-                    convert,
-                    timing,
-                    changed,
-                    captured_at,
-                    hint,
-                })
-                .is_err()
+            if complete(EncodeDone {
+                office_resync,
+                job,
+                result,
+                took,
+                convert,
+                timing,
+                changed,
+                captured_at,
+                hint,
+            })
+            .is_err()
             {
                 break;
             }
@@ -1087,6 +1112,9 @@ impl Accepted {
         // 看到真实回调后就停止备用取样，不让会话轮询与系统通知长期并行。
         let foreground = trial.unwrap_or_else(foreground_enabled);
         let compact = trial == Some(true) && crate::flat::enabled(caps);
+        // 1 保留原有逐笔试编对照。auto 只在双方已协商该无损格式时按本次规划选择。
+        let adaptive_compact =
+            compact && std::env::var_os("PEERDESK_LOSSLESS_INPUT").is_some_and(|v| v == "auto");
         let notified = Arc::new(AtomicBool::new(false));
         {
             let wake = Arc::clone(&frame_wake);
@@ -1218,9 +1246,12 @@ impl Accepted {
         let mut last_screen: Option<Frame> = None;
         // 告诉采集端的编码尺寸（变了才再告诉）
         let mut target_size: Option<(u16, u16)> = None;
-        // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
+        // 编码线程只接收一个任务。操作首图与后续最新变化在准入前分开保存。
         let mut encoding = false;
+        let mut encoding_input = false;
+        let mut ingress = IngressTurn::default();
         let mut pending_change = false;
+        let mut pending = pending::Pending::default();
         let mut change_wait = change_wait::ChangeWait::default();
         let mut planning = plan_log::PlanLog::default();
         let mut retry_at = None;
@@ -1278,18 +1309,23 @@ impl Accepted {
         let video_share = Arc::new(crate::side::VideoShare::default());
 
         let end = loop {
-            // 反馈释放了在途窗口或者大帧末片离队。只为已被网络挡下的变化
+            // 反馈释放了在途窗口或者大帧末片离队。只为已被网络挡下的变化或就绪成品
             // 补一次唤醒，仍从采集器取最新内容，再按正常准入和帧率处理。
             if blocked_change && media.transport_ready(link.now(), &pacer, pacing) {
                 blocked_change = false;
                 frame_wake.notify_one();
             }
             video_share.set(encoding || !pacer.is_empty());
+            // 仅暂停接收新的数据报和流。已有控制流的关闭消息始终先于成品。
+            let service_output = ingress.yield_to_output(
+                foreground && encoding && (encoding_input || stamper.pending_change()),
+                || !encoded_rx.is_empty() && !link.is_closed(),
+            );
             tokio::select! {
                 // 按顺序检查：先处理收到的数据报（输入、反馈）和控制消息，最后才采集、编码下一帧。
                 // 编码可能要好几毫秒；不这样排，编码期间到达的输入要排在后面。
                 biased;
-                datagram = link.recv() => match datagram {
+                datagram = link.recv(), if !service_output => match ingress.received(datagram) {
                     Ok((header, payload)) => match header.channel {
                         Channel::Input => match receiver.on_packet(&payload) {
                             Ok(events) => {
@@ -1297,6 +1333,15 @@ impl Accepted {
                                 if opts.permissions.input {
                                     if !events.is_empty() {
                                         media.end_startup_refinement();
+                                    }
+                                    // 只记录该包真正补齐的操作。重传可能由另一包先送达，
+                                    // 合成的 ReleaseAll 只会在批首，不改变从批尾倒推的编号。
+                                    #[cfg(feature = "input-trace")]
+                                    for (event, left) in events.iter().zip((1..=events.len()).rev()) {
+                                        if peerdesk_core::reaction::counts(event) {
+                                            let seq = receiver.next_expected().wrapping_sub(u32::try_from(left).unwrap_or_default());
+                                            input_step!("input_received", seq, header.seq);
+                                        }
                                     }
                                     let inject_start = link.now();
                                     let mut motion = false;
@@ -1376,7 +1421,7 @@ impl Accepted {
                     Err(NetError::Closed(why)) => break why,
                     Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                 },
-                stream = link.accept_stream() => match stream {
+                stream = link.accept_stream(), if !service_output => match ingress.received(stream) {
                     Ok((send, mut recv)) => {
                         let tools = ToolContext::new(&opts, &link, caps);
                         let view_only = opts.view_only;
@@ -1465,8 +1510,9 @@ impl Accepted {
                 },
                 // 编码线程交回一帧：切片发出。
                 done = encoded_rx.recv() => {
+                    input_step!("encode_received", done.as_ref().map_or(0, |d| d.job.frame_id), u8::from(service_output));
                     encoding = false;
-                    // 编的这段时间里画面又变了：马上去编最新的那一幅，不等下一个节拍
+                    // 编码期间有待派发的画面，立即重新准入，不等采集节拍
                     if pending_change {
                         frame_wake.notify_one();
                     }
@@ -1739,6 +1785,10 @@ impl Accepted {
                     retry_at = None;
                     blocked_change = false;
                     if changed && media.stats().frames>0 {send_work.office.cancel();}
+                    let sample = pending::Sample {
+                        frame, generation, time: pending::SampleTime { at: captured_at, unix_us: captured },
+                    };
+                    pending.observe(&sample, changed, &mut stamper, &mut change_wait);
                     change_wait.pickup(captured_at, generation, changed);
                     pending_change |= changed;
                     if changed {
@@ -1758,7 +1808,7 @@ impl Accepted {
                     // 编码尺寸告诉采集端：能在显卡上缩放的来源之后就按它采（变了才告诉）
                     let native = source.inner.native_size();
                     if target_size.is_none() {
-                        media.align_first_capture(&frame, native);
+                        media.align_first_capture(&sample.frame, native);
                     }
                     let target = peerdesk_core::scale::even_size(
                         media.encode_size(native.unwrap_or(screen_size)),
@@ -1770,9 +1820,18 @@ impl Accepted {
                     let now = link.now();
                     let age = stamper.pending_age_us(now);
                     let capture = if !pending_change {
-                        Capture::Idle
-                    } else if seq.is_some() && (age.is_some() || motion_change) {
-                        age.map_or(Capture::Interactive, |age_us| Capture::Operation {age_us})
+                        if !encoding && pressure.as_ref().is_some_and(|p| p.output_ready()) {
+                            Capture::OutputReady
+                        } else {
+                            Capture::Idle
+                        }
+                    } else if (seq.is_some() || (foreground && matches!(&sample.frame, Frame::Rgb(_))))
+                        && (age.is_some() || motion_change) {
+                        match age {
+                            Some(age_us) if pending.has_pair() => Capture::RetainedPair { age_us },
+                            Some(age_us) => Capture::Operation { age_us },
+                            None => Capture::Interactive,
+                        }
                     } else {
                         Capture::Changed
                     };
@@ -1782,7 +1841,10 @@ impl Accepted {
                         }
                     }
                     let plan = media.plan_frame(now, &pacer, pacing, capture, encoding);
-                    planning.observe(&plan);
+                    // 成品被帧率挡下时也会定时复查，不能记成静止补清向输入让位。
+                    if capture != Capture::OutputReady {
+                        planning.observe(&plan);
+                    }
                     if plan.opportunity().decision() == Decision::Start {
                         if let Some(age) = age {
                             planning.operation(plan.resources().deadline, age);
@@ -1793,7 +1855,12 @@ impl Accepted {
                         planning.blocked(now, &plan, media.pending_frames());
                     }
                     let recheck = plan.recheck();
+                    let try_compact = compact && (!adaptive_compact || plan.prefer_independent());
+                    let retain = foreground && changed && plan.retain_operation();
                     let Some(start) = plan.into_start() else {
+                        if retain {
+                            pending.remember(sample);
+                        }
                         match decision {
                             Decision::Encoding => change_wait.gate(captured_at, change_wait::Gate::Encoder),
                             Decision::Network(block) => {
@@ -1817,18 +1884,26 @@ impl Accepted {
                         continue;
                     };
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
+                    let (chosen, start, more) = pending.dispatch(sample, start);
+                    let pending::Sample { frame, generation, time } = chosen;
+                    let captured_at = time.at;
                     let job = media.start_frame(start, rtt);
-                    frame_log.encoded(job.frame_id, captured);
+                    frame_log.encoded(job.frame_id, time.unix_us);
                     let dispatched = link.now();
                     stamper.dispatched(dispatched, job.frame_id);
                     change_wait.dispatched(dispatched, job.frame_id);
                     motion_change = false;
-                    encoding_changed = std::mem::take(&mut pending_change);
+                    encoding_changed = std::mem::replace(&mut pending_change, more);
+                    encoding_input = age.is_some();
                     input_step!("dispatched", job.frame_id);
                     if let Some(p) = &pressure {
                         p.set_newer(false);
+                        if more {
+                            // 后继已到达，硬编等待也要看到这份压力。
+                            p.set_newer(true);
+                        }
                     }
-                    let operation = age.filter(|_| compact).map(|us| Time(now.micros().saturating_sub(us)));
+                    let operation = age.filter(|_| try_compact).map(|us| Time(now.micros().saturating_sub(us)));
                     if jobs.send((job, frame, encoding_changed, captured_at, generation, operation)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();
@@ -1841,6 +1916,7 @@ impl Accepted {
         // 先关闭编码线程的任务通道，避免在等待文件排空期间持有旧画面。
         drop(jobs);
         drop(encoded_rx);
+        drop(pending);
         drop(last_screen);
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
@@ -2209,6 +2285,31 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_datagrams_cannot_starve_a_completed_operation() {
+        let mut ingress = IngressTurn::default();
+        let (input, mut network) = mpsc::unbounded_channel();
+        let (worker, mut completed) = mpsc::unbounded_channel();
+        for n in 1..=4 {
+            input.send(n).unwrap();
+        }
+        worker.send(9).unwrap();
+        let mut served = Vec::new();
+        for _ in 0..3 {
+            let deliver = ingress.yield_to_output(true, || !completed.is_empty());
+            tokio::select! {
+                biased;
+                Some(n) = network.recv(), if !deliver => served.push(ingress.received(n)),
+                Some(frame) = completed.recv() => served.push(frame),
+            }
+        }
+        assert_eq!(served, [1, 9, 2]);
+        assert!(!ingress.yield_to_output(true, || !completed.is_empty()));
+        ingress.received(());
+        assert!(!ingress.yield_to_output(false, || true));
+        assert!(!ingress.yield_to_output(true, || true));
+    }
 
     #[test]
     fn motion_priority_requires_a_recent_scroll_or_drag_and_one_new_picture() {

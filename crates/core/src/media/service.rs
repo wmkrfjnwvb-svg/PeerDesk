@@ -9,7 +9,17 @@ use crate::video::FRAME_HEADER_LEN;
 #[derive(Debug, Clone, Copy)]
 pub struct FrameStart {
     pub(super) at: Time,
+    pub(super) following: Option<Time>,
     reserved_bytes: u64,
+}
+
+impl FrameStart {
+    /// 本次只消费较早的变化。后继从真实采集时刻计龄，仍须单独申请下一次开编。
+    #[must_use]
+    pub fn followed_by(mut self, at: Time) -> Self {
+        self.following = Some(at.min(self.at));
+        self
+    }
 }
 
 impl From<Time> for FrameStart {
@@ -17,6 +27,7 @@ impl From<Time> for FrameStart {
     fn from(at: Time) -> Self {
         Self {
             at,
+            following: None,
             reserved_bytes: 0,
         }
     }
@@ -28,6 +39,7 @@ impl SendBudget {
     pub fn at(self, at: Time) -> FrameStart {
         FrameStart {
             at,
+            following: None,
             reserved_bytes: self.reserved.wire_bytes(),
         }
     }

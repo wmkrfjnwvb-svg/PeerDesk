@@ -609,6 +609,12 @@ impl Link {
         (stats.udp_tx.bytes, stats.udp_rx.bytes)
     }
 
+    // 输入逐笔打点只需本地丢弃计数，不在输入热路径读取整份连接统计。
+    #[cfg(feature = "input-trace")]
+    pub(crate) fn oversized_datagrams(&self) -> u64 {
+        self.app_too_large.load(Ordering::Relaxed)
+    }
+
     /// QUIC 层统计（累计值，见 [`QuicStats`]）。
     #[must_use]
     pub fn quic_stats(&self) -> QuicStats {
