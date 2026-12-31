@@ -1510,6 +1510,21 @@ impl MediaSender {
         (slot > now).then_some(slot)
     }
 
+    /// 慢解码试验，默认关：控制端一帧要解 50 毫秒以上时，“解码排队限帧”也跟得上。
+    ///
+    /// 平时帧间隔最多放宽到 50 毫秒，这样的机器队列照样越积越长；回报晚过 650 毫秒又一律不认，
+    /// 限帧随即过期，回到满帧，再也恢复不了（仿真里一帧 65 毫秒，延迟涨到 13 秒）。打开后最多放宽到
+    /// 160 毫秒，回报是在对端排队才晚的照样算数。
+    pub const fn set_slow_decode(&mut self, on: bool) {
+        self.decode_cadence.set_wide(on);
+    }
+
+    /// 远端解码积压时放宽到的帧间隔（微秒），没限为 `None`。只读诊断。
+    #[must_use]
+    pub fn decode_interval_us(&self, now: Time) -> Option<u64> {
+        self.decode_cadence.interval(now)
+    }
+
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
@@ -2803,25 +2818,35 @@ impl MediaSender {
             .as_deref()
             .map(|body| self.on_feedback_datagram(now, body))
             .transpose()?;
-        let stage = if let Some(sent) = self.stage_identity(envelope.record.identity()) {
-            match latest.observe(now, envelope.record, envelope.report_age) {
-                Ok(true) => {
-                    if let Some(ring) = &mut self.stage_identities {
-                        ring.accepted(envelope.record, now);
-                    }
-                    self.note_decode(now, sent, &envelope);
-                    StageDisposition::Accepted
-                }
-                Ok(false) => StageDisposition::Ignored,
-                Err(_) => StageDisposition::Rejected,
-            }
-        } else {
-            StageDisposition::Ignored
-        };
+        let stage = self.on_stage_record(now, &envelope, latest);
         Ok(ControlFeedback {
             effect: network.map_or(FeedbackEffect::StageOnly, FeedbackEffect::Network),
             stage,
         })
+    }
+
+    /// 只处理外层里的阶段记录，不碰其中的网络反馈（[`Self::on_control_feedback`] 的后一半）。
+    /// 仿真要逐项观察网络反馈的处理，自己拆外层，再把记录交到这里。
+    pub fn on_stage_record(
+        &mut self,
+        now: Time,
+        envelope: &crate::stage_feedback::Envelope,
+        latest: &mut crate::stage_feedback::Latest,
+    ) -> StageDisposition {
+        let Some(sent) = self.stage_identity(envelope.record.identity()) else {
+            return StageDisposition::Ignored;
+        };
+        match latest.observe(now, envelope.record, envelope.report_age) {
+            Ok(true) => {
+                if let Some(ring) = &mut self.stage_identities {
+                    ring.accepted(envelope.record, now);
+                }
+                self.note_decode(now, sent, envelope);
+                StageDisposition::Accepted
+            }
+            Ok(false) => StageDisposition::Ignored,
+            Err(_) => StageDisposition::Rejected,
+        }
     }
 
     /// 收到一个反馈数据报。返回要重传的分片。

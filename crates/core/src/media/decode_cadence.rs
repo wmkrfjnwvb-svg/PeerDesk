@@ -3,6 +3,12 @@
 use crate::time::Time;
 
 const FRESH_US: u64 = 250_000;
+/// 回报离这帧提交最多隔多久还算数。
+const REPORT_US: u64 = 650_000;
+/// 最长放宽到的帧间隔。
+const SLOWEST_US: u64 = 50_000;
+/// 打开慢解码试验后的上限：比收得下的最长解码耗时（150 毫秒）略长，积压才消得掉。
+const SLOWEST_WIDE_US: u64 = 160_000;
 
 #[derive(Debug, Default)]
 pub(super) struct DecodeCadence {
@@ -12,6 +18,7 @@ pub(super) struct DecodeCadence {
     pressure: u8,
     prev_queue: u64,
     interval_us: u64,
+    wide: bool,
 }
 
 impl DecodeCadence {
@@ -23,8 +30,14 @@ impl DecodeCadence {
     pub(super) fn reset_path(&mut self, now: Time) {
         *self = Self {
             path_start: now,
+            wide: self.wide,
             ..Self::default()
         };
+    }
+
+    /// 一帧要解 50 毫秒以上的机器也限得住（见 [`super::MediaSender::set_slow_decode`]）。
+    pub(super) const fn set_wide(&mut self, on: bool) {
+        self.wide = on;
     }
 
     // 只由通过身份、顺序和去重校验的出图回报调用。时长均在各自一端作差。
@@ -38,11 +51,18 @@ impl DecodeCadence {
         nominal: u64,
     ) -> bool {
         let elapsed = now.since(submitted);
+        let remote = queue.saturating_add(service).saturating_add(age);
+        // 回报晚是因为它在对端排队时，正是积压的证据，只看排队以外的耗时新不新
+        let transit = if self.wide {
+            elapsed.saturating_sub(remote)
+        } else {
+            elapsed
+        };
         if submitted < self.path_start
-            || elapsed > 650_000
+            || transit > REPORT_US
             || age > 100_000
             || !(1..=150_000).contains(&service)
-            || queue.saturating_add(service).saturating_add(age) > elapsed
+            || remote > elapsed
         {
             return false;
         }
@@ -67,7 +87,12 @@ impl DecodeCadence {
         }
         // 积压时留出消化旧画面的时间；清空后平滑回到可持续帧率。
         let target = self.mean_us + (queue / 4).min(12_000);
-        let target = target.clamp(nominal.min(50_000), 50_000);
+        let slowest = if self.wide {
+            SLOWEST_WIDE_US
+        } else {
+            SLOWEST_US
+        };
+        let target = target.clamp(nominal.min(slowest), slowest);
         self.interval_us = if self.interval_us == 0 {
             target
         } else {
@@ -132,6 +157,29 @@ mod tests {
         sample(&mut c, 1040, 60_000, 40_000);
         sample(&mut c, 1080, 64_000, 40_000);
         assert!(c.interval(Time(1_080_000)).is_none());
+    }
+
+    #[test]
+    fn a_very_slow_decoder_stays_limited_only_with_the_wide_switch() {
+        // 一帧解 70 毫秒，队列已经到 700 毫秒
+        let limited = |wide| {
+            let mut c = DecodeCadence::default();
+            c.set_wide(wide);
+            for i in 0..20 {
+                let now = Time::from_millis(2_000 + i * 70);
+                let sent = Time(now.micros() - 800_000);
+                c.observe(now, sent, 1_000, 700_000, 70_000, 16_666);
+            }
+            c.interval(Time::from_millis(3_330))
+        };
+        assert_eq!(limited(false), None);
+        assert!(limited(true).is_some_and(|us| us > 75_000));
+        // 路上耽搁的旧回报照样不认；换路不丢开关
+        let mut c = DecodeCadence::default();
+        c.set_wide(true);
+        c.reset_path(Time(1_000));
+        assert!(c.wide);
+        assert!(!c.observe(Time(900_000), Time(100_000), 0, 60_000, 60_000, 16_666));
     }
 
     #[test]
