@@ -340,8 +340,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     if *light_slots {
         w.put_bool("light_slots", true)?;
     }
-    if *steady_slots {
-        w.put_bool("steady_slots", true)?;
+    // 产品默认打开，旧的世界文件没有这一项；关掉做对照时才写
+    if !*steady_slots {
+        w.put_bool("steady_slots", false)?;
     }
     if *arrival_jitter {
         w.put_bool("arrival_jitter", true)?;
@@ -464,7 +465,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let probe_ids = kv.take_bool("probe_ids")?;
     let band_samples = kv.has("band_samples") && kv.take_bool("band_samples")?;
     let light_slots = kv.has("light_slots") && kv.take_bool("light_slots")?;
-    let steady_slots = kv.has("steady_slots") && kv.take_bool("steady_slots")?;
+    let steady_slots = !kv.has("steady_slots") || kv.take_bool("steady_slots")?;
     let arrival_jitter = kv.has("arrival_jitter") && kv.take_bool("arrival_jitter")?;
     let session_fps = if kv.has("session_fps") {
         kv.take_u32("session_fps")?
@@ -897,6 +898,7 @@ mod tests {
             && std::env::var_os("PEERDESK_PACE").is_none()
             && std::env::var_os("PEERDESK_FEC").is_none()
             && std::env::var_os("PEERDESK_START_PROBE").is_none()
+            && std::env::var_os("PEERDESK_STEADY_SLOTS").is_none()
         {
             assert_eq!(to_text(&n).unwrap(), to_text(&f).unwrap());
         }
@@ -1280,12 +1282,13 @@ mod tests {
         let plain = to_text(&s).unwrap();
         assert!(!plain.contains("light_slots") && !plain.contains("arrival_jitter"));
         assert!(!plain.contains("session_fps") && !plain.contains("steady_slots"));
-        s.steady_slots = true;
+        assert!(from_text(&plain).unwrap().steady_slots);
+        s.steady_slots = false;
         (s.light_slots, s.arrival_jitter, s.session_fps) = (true, true, 60);
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
         assert!(
-            back.steady_slots && back.light_slots && back.arrival_jitter && back.max_fps() == 60
+            !back.steady_slots && back.light_slots && back.arrival_jitter && back.max_fps() == 60
         );
         assert_eq!(to_text(&back).unwrap(), text);
     }

@@ -422,7 +422,8 @@ pub struct Scenario {
     pub band_samples: bool,
     /// 小帧少付间隔试验（见 [`peerdesk_core::media::MediaSender::set_light_slots`]），默认关。
     pub light_slots: bool,
-    /// 迟到的帧不推迟后面的节拍（见 [`peerdesk_core::media::MediaSender::set_steady_slots`]），默认关。
+    /// 迟到的帧不推迟后面的节拍（见 [`peerdesk_core::media::MediaSender::set_steady_slots`]）。默认打开（和产品一样），
+    /// 环境变量 `PEERDESK_STEADY_SLOTS=0` 关掉做对照；世界文件里没写就是打开。
     pub steady_slots: bool,
     /// 画面变化不再正好落在帧拍上：源变化每次按种子推迟不到一个帧间隔（视频整段推迟同样多），
     /// 到下一次屏幕刷新（60 Hz）才被采到，采到就问调度。开不了编的变化照产品的被控端循环重查：
@@ -466,6 +467,7 @@ impl Scenario {
             withhold_confirmations: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
+            steady_slots: std::env::var("PEERDESK_STEADY_SLOTS").map_or(true, |v| v != "0"),
             ..Self::fixed(name, phases)
         }
     }
@@ -498,7 +500,7 @@ impl Scenario {
             probe_ids: true,
             band_samples: false,
             light_slots: false,
-            steady_slots: false,
+            steady_slots: true,
             arrival_jitter: false,
             session_fps: 0,
             byte_model: ByteModelKind::Default,
@@ -2074,8 +2076,8 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.light_slots {
         model.push_str(" light-slots");
     }
-    if s.steady_slots {
-        model.push_str(" steady-slots");
+    if !s.steady_slots {
+        model.push_str(" no-steady-slots");
     }
     if s.arrival_jitter {
         model.push_str(" arrival-jitter");

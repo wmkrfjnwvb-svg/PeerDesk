@@ -14,8 +14,10 @@ fn scenario(name: &str, phases: &[(Action, u32)], median_us: u32) -> Scenario {
 }
 
 /// 60 fps 源、26 ms 硬编：编码赶不上源，常有新变化在等而成品已经就绪。
+/// 节拍从迟到的帧重新计时才会这样；默认的节拍下，成品就绪时新变化已经能开编，单独取回没有机会发生。
 fn overlapping() -> Scenario {
     let mut s = scenario("overlap", &[(Action::Scrolling, 180)], 26_000);
+    s.steady_slots = false;
     s.fps = 60;
     s
 }

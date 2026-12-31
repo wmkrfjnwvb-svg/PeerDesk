@@ -6,7 +6,7 @@
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
 //! - `--frames 文件`：另写一张逐帧表；
 //! - `--light on`：打开小帧少付间隔试验，默认 `off`；
-//! - `--steady on`：打开节拍不随迟到帧推迟的试验，默认 `off`；
+//! - `--steady off`：关掉“节拍不随迟到的帧推迟”，默认 `on`（和产品一样）；
 //! - `--arrival on`：源变化不落在帧拍上，到下一次 60 Hz 刷新才被采到，被控端按产品的循环重查，默认 `off`；
 //! - `--session-fps N`：会话的帧率上限，0 是跟内容相同。`--arrival on` 时默认 60（产品的固定值）；
 //! - `--band on`：打开容量回落试验，默认 `off`；
@@ -291,7 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let (mut seeds, mut frames, mut measures) = (1u64, None, None);
     let (mut band, mut light, mut arrival) = (false, false, false);
-    let (mut steady, mut session_fps) = (false, None);
+    let (mut steady, mut session_fps) = (true, None);
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
