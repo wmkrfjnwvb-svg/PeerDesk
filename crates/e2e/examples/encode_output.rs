@@ -4,7 +4,11 @@
 //! - `--encode`：编码耗时，默认 `intel-mac`；还有 `field-hw`、`openh264-office/<微秒>`、`qsv-windows/<微秒>`；
 //! - `--view`：控制端解码耗时，默认 `zero`；还有 `readback`、`direct`；
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
+//! - `--decode-feedback off`：控制端不回报解码计时，默认 `on`（和产品一样）；
+//! - `--slow-decode on`：打开慢解码试验，默认 `off`；
+//! - `--decode-steps 微秒/百分比,…`：从某一刻起解码耗时变成原来的百分之几；
 //! - `--frames 文件`：另写一张逐帧表；
+//! - `--decodes 文件`：另写一张控制端逐帧的到齐、开始解码、解完时刻；
 //! - `--light on`：打开小帧少付间隔试验，默认 `off`；
 //! - `--steady off`：关掉“节拍不随迟到的帧推迟”，默认 `on`（和产品一样）；
 //! - `--arrival on`：源变化不落在帧拍上，到下一次 60 Hz 刷新才被采到，被控端按产品的循环重查，默认 `off`；
@@ -31,7 +35,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use peerdesk_e2e::decode_time::DecodeTime;
+use peerdesk_e2e::decode_time::{DecodeStep, DecodeTime};
 use peerdesk_e2e::encode_output::{EncodeOutput, Spread};
 use peerdesk_e2e::encode_time::EncodeTime;
 use peerdesk_e2e::stages::{FrameSend, Stages};
@@ -228,7 +232,7 @@ fn write_frames(out: &mut impl Write, mode: &str, t: &Trial) -> std::io::Result<
             .map_or("NA", |(name, _)| *name);
         writeln!(
             out,
-            "\"{}\",{mode},{},{name},{},{},{},{},{},{},{},{},{}",
+            "\"{}\",{mode},{},{name},{},{},{},{},{},{},{},{},{},{}",
             t.scenario.name.replace('"', "\"\""),
             t.scenario.seed,
             f.taken_us,
@@ -239,7 +243,24 @@ fn write_frames(out: &mut impl Write, mode: &str, t: &Trial) -> std::io::Result<
             f.pace_bps,
             or_na(f.sent_us),
             or_na(f.depart_us),
-            f.fps
+            f.fps,
+            or_na(f.decode_interval_us)
+        )?;
+    }
+    Ok(())
+}
+
+/// 一场里控制端逐帧的解码。
+fn write_decodes(out: &mut impl Write, mode: &str, t: &Trial) -> std::io::Result<()> {
+    let (world, seed) = (t.scenario.name.replace('"', "\"\""), t.scenario.seed);
+    for r in &t.outcome.decode.records {
+        writeln!(
+            out,
+            "\"{world}\",{mode},{seed},{},{},{},{}",
+            r.frame_id,
+            r.enqueued.micros(),
+            r.started.micros(),
+            r.ready.micros()
         )?;
     }
     Ok(())
@@ -292,6 +313,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut seeds, mut frames, mut measures) = (1u64, None, None);
     let (mut band, mut light, mut arrival) = (false, false, false);
     let (mut steady, mut session_fps) = (true, None);
+    let (mut reporting, mut steps, mut decodes) = (true, Vec::new(), None);
+    let mut slow_decode = false;
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
@@ -300,6 +323,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--view") => views = list(&value, DecodeTime::parse)?,
             Some("--output") => outputs = list(&value, EncodeOutput::parse)?,
             Some("--frames") => frames = Some(std::fs::File::create(&value)?),
+            Some("--decode-feedback") => reporting = switch(&value)?,
+            Some("--slow-decode") => slow_decode = switch(&value)?,
+            Some("--decode-steps") => {
+                steps = DecodeStep::parse_list(&value).ok_or("--decode-steps 认不出")?;
+            }
+            Some("--decodes") => decodes = Some(std::fs::File::create(&value)?),
             Some("--measures") => measures = Some(std::fs::File::create(&value)?),
             Some("--band") => band = switch(&value)?,
             Some("--light") => light = switch(&value)?,
@@ -309,14 +338,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
             Some(_) | None => {
                 return Err(
-                    "选项只有 --encode、--view、--output、--band、--light、--steady、--arrival、--session-fps、--frames、--measures、--seeds"
+                    "选项只有 --encode、--view、--output、--band、--light、--steady、--arrival、--session-fps、--decode-feedback、--slow-decode、--decode-steps、--frames、--decodes、--measures、--seeds"
                         .into(),
                 )
             }
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--steady on|off] [--arrival on|off] [--session-fps N] [--frames 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--steady on|off] [--arrival on|off] [--session-fps N] [--decode-feedback on|off] [--slow-decode on|off] [--decode-steps 列表] [--frames 文件] [--decodes 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -334,7 +363,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         FRAMES.map(|(n, _)| group(n)).join(",")
     )?;
     if let Some(file) = &mut frames {
-        writeln!(file, "world,mode,seed,action,taken_us,key,bytes,wire_bytes,target_bps,pace_bps,sent_us,depart_us,fps")?;
+        writeln!(file, "world,mode,seed,action,taken_us,key,bytes,wire_bytes,target_bps,pace_bps,sent_us,depart_us,fps,decode_interval_us")?;
+    }
+    if let Some(file) = &mut decodes {
+        writeln!(
+            file,
+            "world,mode,seed,frame,enqueued_us,started_us,ready_us"
+        )?;
     }
     let mut header = true;
     for path in args {
@@ -350,6 +385,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scenario.seed = file.seed.saturating_add(i);
                 scenario.encode_time = encode;
                 scenario.decode_time = view;
+                scenario.decode_steps.clone_from(&steps);
+                scenario.decode_feedback = reporting;
+                scenario.slow_decode = slow_decode;
                 scenario.encode_output = output;
                 scenario.band_samples = band;
                 scenario.light_slots = light;
@@ -367,6 +405,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(file) = &mut frames {
                 for t in &trials {
                     write_frames(file, &mode, t)?;
+                }
+            }
+            if let Some(file) = &mut decodes {
+                for t in &trials {
+                    write_decodes(file, &mode, t)?;
                 }
             }
             if let Some(file) = &mut measures {

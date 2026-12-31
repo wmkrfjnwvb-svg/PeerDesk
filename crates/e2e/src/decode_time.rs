@@ -2,7 +2,8 @@
 //! - `fixed/<微秒>`：CPU 压力模型，按 max(floor, 本机墙钟) 计费，不代表设备实测，结果随本机负载变；
 //! - `readback`、`direct`：真机记录的耗时，不看本机墙钟，结果是确定的。
 //!
-//! 和产品不同：控制端的解码耗时不回报给被控端，所以没有“解码排队限帧”；解码完就算显示，不等屏幕刷新。
+//! 排队和解码耗时照产品回报给被控端（[`crate::Scenario::decode_feedback`]），“解码排队限帧”会起作用。
+//! 和产品不同：解码完就算显示，不等屏幕刷新。
 use crate::field_time::{DIRECT_DECODE_US, READBACK_DECODE};
 use peerdesk_core::path::rng::{stream_seed, Dir};
 use peerdesk_core::sim::Rng;
@@ -39,6 +40,42 @@ impl DecodeTime {
             "direct" => Some(Self::Direct),
             other => Self::fixed(other.strip_prefix("fixed/")?.parse().ok()?),
         }
+    }
+}
+
+/// 从会话的某一刻起，解码耗时变成原来的百分之几：机器忙起来、降频或者恢复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeStep {
+    pub from_us: u64,
+    pub percent: u32,
+}
+impl DecodeStep {
+    /// `微秒/百分比`，逗号隔开。时刻要递增，百分比不能是 0。
+    pub fn parse_list(text: &str) -> Option<Vec<Self>> {
+        let one = |s: &str| {
+            let (from, percent) = s.split_once('/')?;
+            Some(Self {
+                from_us: from.parse().ok()?,
+                percent: percent.parse().ok().filter(|p| *p > 0)?,
+            })
+        };
+        let steps: Vec<Self> = text.split(',').map(one).collect::<Option<_>>()?;
+        steps
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.from_us < b.from_us))
+            .then_some(steps)
+    }
+    pub fn list_name(steps: &[Self]) -> String {
+        let names: Vec<_> = steps
+            .iter()
+            .map(|s| format!("{}/{}", s.from_us, s.percent))
+            .collect();
+        names.join(",")
+    }
+    /// 这一刻的百分比，第一步之前是 100。
+    pub(crate) fn percent_at(steps: &[Self], now: Time) -> u64 {
+        let past = steps.iter().take_while(|s| s.from_us <= now.micros());
+        past.last().map_or(100, |s| u64::from(s.percent))
     }
 }
 
@@ -95,6 +132,17 @@ pub struct DecodeSummary {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn steps_scale_from_their_start() {
+        let steps = DecodeStep::parse_list("5000/200,9000/50").unwrap();
+        assert_eq!(DecodeStep::list_name(&steps), "5000/200,9000/50");
+        let at = |us| DecodeStep::percent_at(&steps, Time(us));
+        assert_eq!((at(4_999), at(5_000), at(9_000)), (100, 200, 50));
+        for bad in ["", "5000", "5000/0", "9/100,9/200"] {
+            assert_eq!(DecodeStep::parse_list(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn names_round_trip_and_profiles_ignore_the_wall_clock() {

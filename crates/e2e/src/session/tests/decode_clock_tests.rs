@@ -131,7 +131,14 @@ fn frame(
         let delivery = net.pop().unwrap();
         let (header, body) = decode_datagram(&delivery.payload.bytes).unwrap();
         assert_eq!(header.channel, Channel::Control);
-        let (ack, nacks, report) = decode_feedback_v2(body).unwrap();
+        // 有解码计时时，网络反馈装在外层里
+        let network = if header.flags == stage_feedback::CONTROL_FLAG {
+            let envelope = stage_feedback::Envelope::decode(body).unwrap();
+            envelope.feedback.unwrap()
+        } else {
+            body.to_vec()
+        };
+        let (ack, nacks, report) = decode_feedback_v2(&network).unwrap();
         assert_eq!(ack.floor, id);
         assert_ne!(ack.delivered & 1, 0);
         assert!(nacks.is_empty());
@@ -427,6 +434,7 @@ fn failed_and_no_picture_decode_jobs_keep_service_time_without_ready() {
             calls: Arc::clone(&calls),
         }),
         decode_time::Charge::Floor(FLOOR_US),
+        Vec::new(),
     ));
     let source = source(&mut pair);
     let mut seq = 0;

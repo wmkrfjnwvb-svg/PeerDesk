@@ -19,7 +19,7 @@
 mod layout2;
 
 use crate::content::Action;
-use crate::decode_time::DecodeTime;
+use crate::decode_time::{DecodeStep, DecodeTime};
 use crate::encode_output::EncodeOutput;
 use crate::encode_time::EncodeTime;
 use crate::{
@@ -272,6 +272,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         encode_time,
         encode_output,
         decode_time,
+        decode_steps,
+        decode_feedback,
+        slow_decode,
     } = s;
     if *withhold_confirmations {
         return Err(WorldError::Format(
@@ -312,6 +315,16 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     }
     if *decode_time != DecodeTime::Zero {
         w.put("decode_time", &decode_time.name())?;
+    }
+    if !decode_steps.is_empty() {
+        w.put("decode_steps", &DecodeStep::list_name(decode_steps))?;
+    }
+    // 产品默认回报，关掉做对照时才写
+    if !*decode_feedback {
+        w.put_bool("decode_feedback", false)?;
+    }
+    if *slow_decode {
+        w.put_bool("slow_decode", true)?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -447,6 +460,15 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     } else {
         DecodeTime::Zero
     };
+    let decode_steps = if kv.has("decode_steps") {
+        let text = kv.take("decode_steps")?;
+        DecodeStep::parse_list(&text)
+            .ok_or_else(|| WorldError::Format(format!("decode_steps 认不出：{text}")))?
+    } else {
+        Vec::new()
+    };
+    let decode_feedback = !kv.has("decode_feedback") || kv.take_bool("decode_feedback")?;
+    let slow_decode = kv.has("slow_decode") && kv.take_bool("slow_decode")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
         return bad(format!(
@@ -556,6 +578,9 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.encode_time = encode_time;
     s.encode_output = encode_output;
     s.decode_time = decode_time;
+    s.decode_steps = decode_steps;
+    s.decode_feedback = decode_feedback;
+    s.slow_decode = slow_decode;
     Ok(s)
 }
 
@@ -1291,6 +1316,24 @@ mod tests {
             !back.steady_slots && back.light_slots && back.arrival_jitter && back.max_fps() == 60
         );
         assert_eq!(to_text(&back).unwrap(), text);
+    }
+
+    #[test]
+    fn decode_steps_and_feedback_are_written_only_when_changed() {
+        let mut s = Scenario::fixed("viewer", phases());
+        let plain = to_text(&s).unwrap();
+        assert!(!plain.contains("decode_steps") && !plain.contains("decode_feedback"));
+        assert!(!plain.contains("slow_decode"));
+        assert!(from_text(&plain).unwrap().decode_feedback);
+        s.decode_time = DecodeTime::Readback;
+        s.decode_steps = DecodeStep::parse_list("5000000/200").unwrap();
+        (s.decode_feedback, s.slow_decode) = (false, true);
+        let text = to_text(&s).unwrap();
+        let back = from_text(&text).unwrap();
+        assert_eq!(back.decode_steps, s.decode_steps);
+        assert!(!back.decode_feedback && back.slow_decode);
+        assert_eq!(to_text(&back).unwrap(), text);
+        assert!(from_text(&text.replace("5000000/200", "5000000")).is_err());
     }
 
     #[test]

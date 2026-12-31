@@ -290,6 +290,34 @@ fn viewer_decode_time_is_part_of_the_wait_and_repeats_exactly() {
     assert_eq!(readback.stages, again.stages);
 }
 
+/// 控制端解不过来：回报解码计时后，被控端按“解码排队限帧”放宽，队列不再越积越长；不回报就没有限。
+#[test]
+fn reported_decode_times_let_the_host_slow_down_for_a_busy_viewer() {
+    let mut s = scenario("busy-viewer", &[(Action::Scrolling, 180)], 8_000);
+    s.fps = 60;
+    s.encode_time = encode_time::EncodeTime::FieldHw;
+    s.decode_time = decode_time::DecodeTime::Direct;
+    // 一秒后每帧要 26 ms
+    s.decode_steps = decode_time::DecodeStep::parse_list("1000000/2000").unwrap();
+    let run = |feedback: bool| {
+        let mut s = s.clone();
+        s.decode_feedback = feedback;
+        let (o, _) = simulate(&s);
+        let limited = o.sends.iter().filter(|f| f.decode_interval_us.is_some());
+        let first = limited.map(|f| f.taken_us).min();
+        let longest = o.decode.records.iter().map(|r| r.started.since(r.enqueued));
+        (first, longest.max().unwrap())
+    };
+    let (never, growing) = run(false);
+    let (first, bounded) = run(true);
+    assert_eq!(never, None);
+    assert!(
+        first.is_some_and(|at| (1_000_000..1_600_000).contains(&at)),
+        "{first:?}"
+    );
+    assert!(bounded * 2 < growing, "{bounded} {growing}");
+}
+
 /// 变化不落在帧拍上：源头随机，采到的时刻落在屏幕刷新上，被挡下的变化不等下一次变化就重查。
 #[test]
 fn an_off_beat_change_is_captured_at_the_next_refresh() {

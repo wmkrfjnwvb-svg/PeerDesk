@@ -35,8 +35,9 @@ const HOST_TICK_US: u64 = 1_000_000 / 60;
 use super::*;
 #[cfg(feature = "h264-plan-clock")]
 use peerdesk_core::media::planner::Recheck;
-use peerdesk_core::media::FeedbackEffect;
+use peerdesk_core::media::{reports::Report, FeedbackEffect};
 use peerdesk_core::sim::Delivery;
+use peerdesk_core::stage_feedback;
 use peerdesk_core::trace::network::{self as diag, Key as TraceKey};
 
 /// 共享网络里的一个数据报：属于哪一对，内容。
@@ -358,6 +359,10 @@ struct Pair<'a> {
     profile: Stopwatch,
     decode_summary: decode_time::DecodeSummary,
     decoding: Option<decode_clock::Decoder>,
+    /// 控制端待回报的解码计时，只留最新一帧（和产品一样）；不回报为 `None`。
+    stage_outbox: Option<stage_feedback::Outbox>,
+    /// 被控端收到的最新一条。
+    peer_stage: stage_feedback::Latest,
     stage: Box<dyn Stage>,
     tx: MediaSender,
     rx: MediaReceiver,
@@ -555,7 +560,11 @@ impl<'a> Pair<'a> {
         let (mut rx, decoding) = match (inline, charge) {
             (Some(decoder), Some(charge)) => (
                 MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
-                Some(decode_clock::Decoder::new(decoder, charge)),
+                Some(decode_clock::Decoder::new(
+                    decoder,
+                    charge,
+                    s.decode_steps.clone(),
+                )),
             ),
             (Some(decoder), None) => (
                 MediaReceiver::new(Time::ZERO, cfg.deadline_us, decoder),
@@ -591,6 +600,10 @@ impl<'a> Pair<'a> {
             }
         }
 
+        let reporting = decoding.is_some() && s.decode_feedback;
+        if reporting {
+            tx.enable_stage_timing();
+        }
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
         if s.trace && s.codec == CodecKind::H264 {
@@ -604,6 +617,7 @@ impl<'a> Pair<'a> {
         tx.set_band_samples(s.band_samples);
         tx.set_light_slots(s.light_slots);
         tx.set_steady_slots(s.steady_slots);
+        tx.set_slow_decode(s.slow_decode);
         #[cfg(all(feature = "h264-plan-clock", feature = "h264-scroll-strip"))]
         let policy = peerdesk_core::media::planner::Policy {
             scroll: policy.scroll && strip_enabled,
@@ -629,6 +643,8 @@ impl<'a> Pair<'a> {
             profile,
             decode_summary: decode_time::DecodeSummary::default(),
             decoding,
+            stage_outbox: reporting.then(stage_feedback::Outbox::default),
+            peer_stage: stage_feedback::Latest::default(),
             stage,
             tx,
             rx,
@@ -1308,6 +1324,7 @@ impl<'a> Pair<'a> {
                     after.keyframes != before.keyframes,
                     after.video_bytes.saturating_sub(before.video_bytes),
                     (self.tx.rate_bps(), self.tx.fps()),
+                    self.tx.decode_interval_us(self.now),
                 );
             }
             if let Some(input) = pending.input {
@@ -1413,50 +1430,106 @@ impl<'a> Pair<'a> {
                 )
             });
         }
-        if let Some(report) = feedback.and_then(|check| check.report) {
-            let _feedback = diag::enter(
-                "receiver.feedback_send",
-                TraceKey::Feedback(self.fb_seq),
-                || format!("reason={:?} bytes={}", report.reason, report.body.len()),
-            );
-
-            let flags = report.control_flags();
-            let fb = report.body;
-            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
-                trace
-                    .receipts
-                    .generated(now, self.fb_seq, &fb, self.s.probe_ids, report.reason);
-            }
-            let header = Header {
-                channel: Channel::Control,
-                flags,
-                conn_id: 0,
-                seq: self.fb_seq,
-                send_time: now,
-            };
-            self.fb_seq = self.fb_seq.wrapping_add(1);
-            let datagram = encode_datagram(&header, &fb)?;
-            self.flow
-                .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
-            let before = net.stats();
-            net.send(
-                self.viewer,
-                self.host,
-                datagram.len(),
-                Packet {
-                    pair: self.index,
-                    bytes: datagram,
-                },
-            );
-            diag::event("link.reverse", TraceKey::None, || {
-                format!(
-                    "lost_delta={} queue_drop_delta={}",
-                    net.stats().lost - before.lost,
-                    net.stats().queue_dropped - before.queue_dropped
-                )
-            });
+        if let Some(check) = feedback {
+            self.send_feedback(net, now, check.report)?;
         }
         self.profile.stop(Part::Control, controlling);
+        Ok(())
+    }
+
+    /// 控制端发这一拍的反馈。有新的解码计时就和网络反馈合成一个包；放不下、或者这一拍只有送达确认、
+    /// 没有网络反馈时单独发，和产品的控制端一样。
+    fn send_feedback(
+        &mut self,
+        net: &mut impl Network<Packet>,
+        now: Time,
+        report: Option<Report>,
+    ) -> Result<(), Error> {
+        let limit = peerdesk_core::proto::MAX_DATAGRAM - peerdesk_core::proto::HEADER_LEN;
+        let stage = |outbox: &Option<stage_feedback::Outbox>, network: Option<Vec<u8>>| {
+            let envelope = outbox.as_ref()?.envelope(now, network)?;
+            envelope.encode(limit)
+        };
+        let network = report.as_ref().filter(|r| r.control_flags() == 0);
+        let combined = network
+            .map(|r| r.body.clone())
+            .and_then(|body| stage(&self.stage_outbox, Some(body)));
+        let mut sent = combined.is_some();
+        if let Some(report) = report {
+            let packet = match combined {
+                Some(bytes) => (stage_feedback::CONTROL_FLAG, bytes),
+                None => (report.control_flags(), report.body.clone()),
+            };
+            self.send_report(net, now, packet, Some(&report))?;
+        }
+        if !sent {
+            if let Some(bytes) = stage(&self.stage_outbox, None) {
+                self.send_report(net, now, (stage_feedback::CONTROL_FLAG, bytes), None)?;
+                sent = true;
+            }
+        }
+        if let Some(outbox) = self.stage_outbox.as_mut().filter(|_| sent) {
+            outbox.submitted();
+        }
+        Ok(())
+    }
+
+    /// 发一个控制通道的数据报；`report` 是里面的网络反馈或送达确认，只有解码计时时为 `None`。
+    fn send_report(
+        &mut self,
+        net: &mut impl Network<Packet>,
+        now: Time,
+        (flags, body): (u8, Vec<u8>),
+        report: Option<&Report>,
+    ) -> Result<(), Error> {
+        let _feedback = diag::enter(
+            "receiver.feedback_send",
+            TraceKey::Feedback(self.fb_seq),
+            || {
+                let reason = report.map(|r| r.reason);
+                format!("reason={reason:?} bytes={}", body.len())
+            },
+        );
+        if let (Some(trace), Some(report)) = (
+            self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
+            report,
+        ) {
+            trace.receipts.generated(
+                now,
+                self.fb_seq,
+                &report.body,
+                self.s.probe_ids,
+                report.reason,
+            );
+        }
+        let header = Header {
+            channel: Channel::Control,
+            flags,
+            conn_id: 0,
+            seq: self.fb_seq,
+            send_time: now,
+        };
+        self.fb_seq = self.fb_seq.wrapping_add(1);
+        let datagram = encode_datagram(&header, &body)?;
+        self.flow
+            .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
+        let before = net.stats();
+        net.send(
+            self.viewer,
+            self.host,
+            datagram.len(),
+            Packet {
+                pair: self.index,
+                bytes: datagram,
+            },
+        );
+        diag::event("link.reverse", TraceKey::None, || {
+            format!(
+                "lost_delta={} queue_drop_delta={}",
+                net.stats().lost - before.lost,
+                net.stats().queue_dropped - before.queue_dropped
+            )
+        });
         Ok(())
     }
 
@@ -1494,6 +1567,25 @@ impl<'a> Pair<'a> {
             {
                 return Ok(());
             }
+            // 产品的控制通道：先处理外层里的网络反馈，再处理解码计时
+            let envelope = if header.flags == stage_feedback::CONTROL_FLAG {
+                match stage_feedback::Envelope::decode(body) {
+                    Ok(envelope) => Some(envelope),
+                    Err(_) => return Ok(()),
+                }
+            } else {
+                None
+            };
+            let body = match &envelope {
+                None => body,
+                Some(envelope) => match envelope.feedback.as_deref() {
+                    Some(network) => network,
+                    None => {
+                        self.tx.on_stage_record(now, envelope, &mut self.peer_stage);
+                        return Ok(());
+                    }
+                },
+            };
             // 反馈；顺便按请求重传丢了的分片。
             let controlling = self.profile.start();
             let confirmation = header.flags == peerdesk_core::media::reports::DELIVERY_ONLY;
@@ -1574,6 +1666,9 @@ impl<'a> Pair<'a> {
                 self.profile.stop(Part::Control, controlling);
                 return Ok(());
             };
+            if let Some(envelope) = &envelope {
+                self.tx.on_stage_record(now, envelope, &mut self.peer_stage);
+            }
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             effect.apply(&mut self.tx, &mut self.pacer);
             diag::event("arbiter.applied", TraceKey::None, || {
@@ -1762,7 +1857,10 @@ impl<'a> Pair<'a> {
 
     fn release_decoded(&mut self) -> Result<(), Error> {
         let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
-        if let Some((frame_id, result)) = completion {
+        if let Some((frame_id, result, record)) = completion {
+            if let Some(outbox) = &mut self.stage_outbox {
+                outbox.offer(record, self.now);
+            }
             if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
                 log.debug.completed(
                     self.now,

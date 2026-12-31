@@ -74,6 +74,8 @@ pub struct FrameSend {
     pub bytes: u64,
     /// 交给节奏器时的帧率上限。
     pub fps: u32,
+    /// 那时因为控制端解码积压放宽到的帧间隔，没限为 `None`。
+    pub decode_interval_us: Option<u64>,
     /// 交给节奏器时控制器的目标码率。
     pub target_bps: u64,
     /// 第一个包出队时的节奏速率。
@@ -169,6 +171,7 @@ impl Tracker {
         key: bool,
         bytes: u64,
         (target_bps, fps): (u64, u32),
+        decode_interval_us: Option<u64>,
     ) {
         self.frames.insert(
             frame,
@@ -177,6 +180,7 @@ impl Tracker {
                 key,
                 bytes,
                 fps,
+                decode_interval_us,
                 target_bps,
                 pace_bps: 0,
                 wire_bytes: 0,

@@ -1,9 +1,10 @@
 //! 单个接收端解码 worker。RGB 适配器保留 L1 观察像素；耗时按 [`crate::decode_time`] 计费。
-use crate::decode_time::{Charge, DecodeRecord};
+use crate::decode_time::{Charge, DecodeRecord, DecodeStep};
 use peerdesk_core::{
     frame::Picture,
     media::{DecodeJob, DecodeWorker},
     screen::Screen,
+    stage_feedback::{DecodeResult, Identity, Record},
     video::{FrameHeader, VideoDecoder},
     Error, Time,
 };
@@ -37,19 +38,30 @@ struct Waiting {
 struct Pending {
     frame_id: u32,
     ready: Time,
+    /// 产品的解码线程交回这一帧时附带的计时。
+    stage: Record,
     result: Result<Option<Picture>, Error>,
 }
+/// 解完的一帧：帧号、结果、计时记录。
+pub(crate) type Completed = (u32, Result<Option<Picture>, Error>, Record);
+
 pub(crate) struct Decoder {
     worker: DecodeWorker,
     charge: Charge,
+    steps: Vec<DecodeStep>,
     waiting: VecDeque<Waiting>,
     pending: Option<Pending>,
 }
 impl Decoder {
-    pub(crate) fn new(decoder: Box<dyn VideoDecoder>, charge: Charge) -> Self {
+    pub(crate) fn new(
+        decoder: Box<dyn VideoDecoder>,
+        charge: Charge,
+        steps: Vec<DecodeStep>,
+    ) -> Self {
         Self {
             worker: DecodeWorker::new(Box::new(L1Rgb(decoder))),
             charge,
+            steps,
             waiting: VecDeque::new(),
             pending: None,
         }
@@ -66,11 +78,29 @@ impl Decoder {
         let wall = std::time::Instant::now();
         let result = self.worker.decode(&job);
         let wall_us = u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let charged_us = self.charge.next_us(wall_us);
+        let percent = DecodeStep::percent_at(&self.steps, now);
+        let charged_us = self.charge.next_us(wall_us).saturating_mul(percent) / 100;
+        let outcome = match &result {
+            Ok(Some(_)) => DecodeResult::Picture,
+            Ok(None) => DecodeResult::NoPicture,
+            Err(_) => DecodeResult::Failed,
+        };
+        let stage = Record::receive_done(
+            Identity {
+                frame: job.frame_id,
+                reference: job.ref_frame,
+                header: job.header,
+            },
+            outcome,
+            Some(job.assembled_at.since(job.first_seen)),
+            Some(now.since(enqueued)),
+            Some(charged_us),
+        );
         let ready = now.plus(charged_us);
         self.pending = Some(Pending {
             frame_id: job.frame_id,
             ready,
+            stage,
             result,
         });
         Some(DecodeRecord {
@@ -87,12 +117,12 @@ impl Decoder {
     pub(crate) fn ready(&self) -> Option<Time> {
         self.pending.as_ref().map(|p| p.ready)
     }
-    pub(crate) fn complete(&mut self, now: Time) -> Option<(u32, Result<Option<Picture>, Error>)> {
+    pub(crate) fn complete(&mut self, now: Time) -> Option<Completed> {
         if !self.pending.as_ref().is_some_and(|p| p.ready <= now) {
             return None;
         }
         let pending = self.pending.take()?;
-        Some((pending.frame_id, pending.result))
+        Some((pending.frame_id, pending.result, pending.stage))
     }
     pub(crate) fn unfinished(&self) -> Vec<u32> {
         self.pending

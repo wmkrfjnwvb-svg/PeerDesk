@@ -441,6 +441,13 @@ pub struct Scenario {
     pub encode_output: encode_output::EncodeOutput,
     /// 接收端服务时钟；Zero 保持原有 L1 同步解码路径。
     pub decode_time: decode_time::DecodeTime,
+    /// 解码耗时中途变化，默认没有。
+    pub decode_steps: Vec<decode_time::DecodeStep>,
+    /// 控制端每帧的排队和解码耗时随反馈回报给被控端（产品里由握手的 `STAGE_TIMING` 决定，新版本之间都打开），
+    /// 默认打开。`decode_time` 是 Zero 时没有解码线程，也就没有回报。
+    pub decode_feedback: bool,
+    /// 慢解码试验（见 [`peerdesk_core::media::MediaSender::set_slow_decode`]），默认关。
+    pub slow_decode: bool,
 }
 
 impl Scenario {
@@ -508,6 +515,9 @@ impl Scenario {
             encode_time: encode_time::EncodeTime::Zero,
             encode_output: encode_output::EncodeOutput::Blocking,
             decode_time: decode_time::DecodeTime::Zero,
+            decode_steps: Vec::new(),
+            decode_feedback: true,
+            slow_decode: false,
         }
     }
 }
@@ -2092,6 +2102,16 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     ) {
         model.push_str(" dec-");
         model.push_str(&s.decode_time.name());
+        if !s.decode_steps.is_empty() {
+            model.push_str(" dec-steps-");
+            model.push_str(&decode_time::DecodeStep::list_name(&s.decode_steps));
+        }
+        if !s.decode_feedback {
+            model.push_str(" no-decode-feedback");
+        }
+        if s.slow_decode {
+            model.push_str(" slow-decode");
+        }
     }
     format!(
         "{} {}x{} fps{} {} {} seed{} max{} start{} pace{} probe{}{}{model} {:?} {:016x}\n",
