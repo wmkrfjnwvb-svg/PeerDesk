@@ -685,7 +685,12 @@ impl<'a> Pair<'a> {
             flow: flow::FlowLog::default(),
             waits_us: Vec::new(),
             waits_end_us: Vec::new(),
-            stages: vt_async.then(stages::Tracker::default),
+            stages: vt_async.then(|| {
+                stages::Tracker::new(match &s.network {
+                    NetworkPlan::Layout1(links) => Some(links.clone()),
+                    NetworkPlan::Layout2(_) | NetworkPlan::Segmented(_) => None,
+                })
+            }),
         })
     }
 
@@ -1137,6 +1142,8 @@ impl<'a> Pair<'a> {
             #[cfg(feature = "h264-probe-text")]
             patch: &mut self.patch,
             path: self.frame_path.as_mut(),
+            stages: self.stages.as_mut(),
+            pace_bps: 0,
             net,
             pair: self.index,
             host: self.host,
@@ -1235,6 +1242,14 @@ impl<'a> Pair<'a> {
             }
             if let (Some(stages), Some(ready)) = (&mut self.stages, pending.output_ready) {
                 stages.taken(pending.job.frame_id, pending.captured, ready, self.now);
+                let after = self.tx.stats();
+                stages.queued(
+                    pending.job.frame_id,
+                    self.now,
+                    after.keyframes != before.keyframes,
+                    after.video_bytes.saturating_sub(before.video_bytes),
+                    self.tx.rate_bps(),
+                );
             }
             if let Some(input) = pending.input {
                 self.stage.remember_input(pending.job.frame_id, input)?;
@@ -1585,7 +1600,7 @@ impl<'a> Pair<'a> {
             {
                 if let Some(stages) = &mut self.stages {
                     for job in &jobs {
-                        stages.arrived(job.frame_id, header.send_time, now);
+                        stages.arrived(job.frame_id, header.seq, header.send_time, now);
                     }
                 }
                 decoding.enqueue(now, jobs);
@@ -1633,7 +1648,7 @@ impl<'a> Pair<'a> {
             return Ok(());
         };
         if let Some(stages) = &mut self.stages {
-            stages.arrived(frame_id, header.send_time, now);
+            stages.arrived(frame_id, header.seq, header.send_time, now);
         }
         let trigger = self
             .frame_path
@@ -1970,6 +1985,11 @@ impl<'a> Pair<'a> {
         if let Some(decoding) = &self.decoding {
             self.decode_summary.unfinished = decoding.unfinished();
         }
+        let (stages, sends) = self
+            .stages
+            .as_mut()
+            .map(stages::Tracker::finish)
+            .unwrap_or_default();
         let outcome = Outcome {
             decode: std::mem::take(&mut self.decode_summary),
             name: s.name.clone(),
@@ -2016,11 +2036,8 @@ impl<'a> Pair<'a> {
             flow: std::mem::take(&mut self.flow),
             waits_us: std::mem::take(&mut self.waits_us),
             waits_end_us: std::mem::take(&mut self.waits_end_us),
-            stages: self
-                .stages
-                .as_mut()
-                .map(stages::Tracker::finish)
-                .unwrap_or_default(),
+            stages,
+            sends,
             encode_output: self.encoding.hw_mut().map(async_output::HwOutput::take_log),
         };
         if self.profile.on {
@@ -2074,6 +2091,9 @@ pub(crate) struct Tagged<'n, N> {
     patch: &'n mut probe_text::Sender,
     net: &'n mut N,
     path: Option<&'n mut frame_path::FramePath>,
+    stages: Option<&'n mut stages::Tracker>,
+    /// 这一批的节奏速率。
+    pace_bps: u64,
     pair: usize,
     host: usize,
     viewer: usize,
@@ -2088,6 +2108,7 @@ impl<N: Network<Packet>> Tagged<'_, N> {
         bps: u64,
         credit: peerdesk_core::pacer::Credit,
     ) {
+        self.pace_bps = bps;
         if let Some(log) = self.path.as_mut().and_then(|p| p.departures.as_mut()) {
             log.begin(now, bps, credit);
         }
@@ -2116,7 +2137,7 @@ impl<N: Network<Packet>> Tagged<'_, N> {
             bytes
         };
         let size_bytes = bytes.len();
-        let before = self.path.as_ref().map(|_| self.net.stats());
+        let before = (self.path.is_some() || self.stages.is_some()).then(|| self.net.stats());
         self.packets += 1;
         self.net.send(
             self.host,
@@ -2127,6 +2148,19 @@ impl<N: Network<Packet>> Tagged<'_, N> {
                 bytes,
             },
         );
+        if let (Some(stages), Some(stats)) = (&mut self.stages, before) {
+            let after = self.net.stats();
+            stages.sent(
+                now,
+                &stages::Sent {
+                    seq,
+                    packet,
+                    wire_bytes: size_bytes,
+                    pace_bps: self.pace_bps,
+                    dropped: after.lost != stats.lost || after.queue_dropped != stats.queue_dropped,
+                },
+            );
+        }
         if let (Some(path), Some(stats)) = (&mut self.path, before) {
             let after = self.net.stats();
             let wire_bytes = u64::try_from(size_bytes).unwrap_or(u64::MAX);

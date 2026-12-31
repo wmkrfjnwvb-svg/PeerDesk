@@ -784,6 +784,8 @@ pub struct Outcome {
     pub encode_output: Option<encode_output::OutputLog>,
     /// 异步硬编模型里每次画面变化的等待花在哪几段（和 [`Self::waits_us`] 一一对应）；没打开时为空。**不进指纹**。
     pub stages: Vec<stages::Stages>,
+    /// 异步硬编模型里每一帧怎么发出去的，按帧号；没打开时为空。**不进指纹**。
+    pub sends: Vec<stages::FrameSend>,
 }
 
 /// 两秒一个窗口（对账时比每个窗口发了多少字节，见 `a1-plan.md` 第 4 节）。

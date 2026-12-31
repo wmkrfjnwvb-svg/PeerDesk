@@ -1,0 +1,47 @@
+# 办公阶段取自 ms144 的 ms-02703（种子 1），链路不丢包。
+# 用来量编码成品交回方式：cargo run --release -p peerdesk-e2e --example encode_output -- <本文件>
+# 源和发送端都按 60 帧，各阶段时长不变。
+# 和 healthy-office-60 只差链路：100 Mbps、来回 20 ms。
+world 1
+name healthy-office-60-100m-rtt20
+width 1280
+height 720
+fps 60
+codec h264
+byte_model default
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 22
+phase.0 action=idle frames=60
+phase.1 action=typing frames=180
+phase.2 action=idle frames=60
+phase.3 action=scrolling frames=120
+phase.4 action=idle frames=60
+phase.5 action=dragging frames=120
+phase.6 action=idle frames=60
+phase.7 action=switching frames=30
+phase.8 action=idle frames=60
+phase.9 action=video frames=180
+phase.10 action=idle frames=60
+phase.11 action=idle frames=60
+phase.12 action=typing frames=180
+phase.13 action=idle frames=60
+phase.14 action=scrolling frames=120
+phase.15 action=idle frames=60
+phase.16 action=dragging frames=120
+phase.17 action=idle frames=60
+phase.18 action=switching frames=30
+phase.19 action=idle frames=60
+phase.20 action=video frames=180
+phase.21 action=idle frames=60
+links 1
+link.0 at=0 delay_us=10000 jitter_us=3838 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=100000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

@@ -4,14 +4,18 @@
 //! - `--encode`：编码耗时，默认 `intel-mac`；还有 `field-hw`、`openh264-office/<微秒>`、`qsv-windows/<微秒>`；
 //! - `--view`：控制端解码耗时，默认 `zero`；还有 `readback`、`direct`；
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
+//! - `--frames 文件`：另写一张逐帧表；
 //! - `--seeds N`：从世界自己的种子起连跑 N 个，样本合在一起统计，计数相加。
 //!
 //! 每种组合按操作分行，另有合计一行 `all`。单位 µs，没有样本为 NA。
 //! - `change_*` 是源画面变化到包含它的画面显示出来（按变化时刻归到阶段，第一幅画面不算；连续变化只从第一次还没显示的算起）。
 //! - `ready_*`、`taken_*` 是所有成品的提交到就绪、就绪到取走（按提交时刻归到阶段）。
 //! - 其余分段（见 `peerdesk_e2e::stages`）只算 `change_*` 里那些画面，平均值加起来等于 `change_mean`，P95 不能相加。
-//!   `network` 拆成 `delay`（链路设定的单程传播延迟）和 `link`（串行发送、链路排队、抖动）。
-//!   `local` 是 `change` 去掉 `delay`。分段只有异步交回时才有；布局 2 的世界拆不出 `delay`，后三项为 NA。
+//!   `network` 拆成 `delay`（链路设定的单程传播延迟）、`link`（瓶颈排队和串行发送）和 `jitter`（抖动，含不乱序时被前面的包挡住）。
+//!   `local` 是 `change` 去掉 `delay`。分段只有异步交回时才有；布局 2 的世界拆不出这些，为 NA。
+//! - `frame_*` 按每一个发出的帧算（按交给节奏器的时刻归到阶段）：`frame_bytes` 编码字节，`frame_target`、`frame_pace` 是那一刻的
+//!   目标码率和节奏速率（kbps），`frame_pacer` 是交给节奏器到最后一个原片交给链路，`frame_link` 是再到它离开瓶颈。
+//! - `net_lost`、`net_dropped` 是整场两个方向丢的包和瓶颈排队太长丢的包。
 //! - `shown`、`bytes` 是这些阶段显示的帧数和发出的数据报字节；`psnr_*` 是各阶段显示画面亮度 PSNR 分位按显示帧数加权的平均（dB），
 //!   `end_psnr` 是各阶段末的平均，`blurry_ms` 是发糊时间合计。
 //!
@@ -23,7 +27,7 @@ use std::path::Path;
 use peerdesk_e2e::decode_time::DecodeTime;
 use peerdesk_e2e::encode_output::{EncodeOutput, Spread};
 use peerdesk_e2e::encode_time::EncodeTime;
-use peerdesk_e2e::stages::Stages;
+use peerdesk_e2e::stages::{FrameSend, Stages};
 use peerdesk_e2e::world::World;
 use peerdesk_e2e::{run, Action, NetworkPlan, Outcome, Scenario};
 
@@ -57,17 +61,34 @@ struct Trial {
 
 /// 分段的列名和取法；第二个参数是那一刻链路的单程传播延迟。
 type Stage = (&'static str, fn(&Stages, Option<u64>) -> Option<u64>);
-const STAGES: [Stage; 9] = [
+const STAGES: [Stage; 10] = [
     ("gate", |s, _| Some(s.gate)),
     ("encode", |s, _| Some(s.encode)),
     ("pickup", |s, _| Some(s.taken)),
     ("send", |s, _| Some(s.send)),
     ("decode_queue", |s, _| Some(s.decode_queue)),
     ("decode", |s, _| Some(s.decode)),
-    ("link", |s, delay| Some(s.network.saturating_sub(delay?))),
+    ("link", |s, _| s.link),
+    ("jitter", |s, delay| {
+        Some(s.network.saturating_sub(s.link?).saturating_sub(delay?))
+    }),
     ("delay", |s, delay| Some(s.network.min(delay?))),
     ("local", |s, delay| {
         Some(s.total().saturating_sub(s.network.min(delay?)))
+    }),
+];
+
+/// 逐帧的列名和取法。
+type Field = (&'static str, fn(&FrameSend) -> Option<u64>);
+const FRAMES: [Field; 5] = [
+    ("frame_bytes", |f| Some(f.bytes)),
+    ("frame_target", |f| Some(f.target_bps / 1_000)),
+    ("frame_pace", |f| Some(f.pace_bps / 1_000)),
+    ("frame_pacer", |f| {
+        Some(f.sent_us?.saturating_sub(f.taken_us))
+    }),
+    ("frame_link", |f| {
+        Some(f.depart_us?.saturating_sub(f.sent_us?))
     }),
 ];
 
@@ -85,6 +106,8 @@ fn row(trials: &[Trial], mode: &str, name: &str, only: Option<Action>) -> String
     let keep = |a: Option<Action>| only.is_none() || a == only;
     let (mut change, mut ready, mut taken) = (Vec::new(), Vec::new(), Vec::new());
     let mut parts: [Vec<u64>; STAGES.len()] = Default::default();
+    let mut sends: [Vec<u64>; FRAMES.len()] = Default::default();
+    let (mut lost, mut dropped) = (0, 0);
     let (mut shown, mut bytes, mut blurry) = (0u32, 0u64, 0.0);
     let (mut p10, mut p50, mut weight) = (0.0, 0.0, 0.0);
     let mut ends = Vec::new();
@@ -110,6 +133,15 @@ fn row(trials: &[Trial], mode: &str, name: &str, only: Option<Action>) -> String
                 }
             }
         }
+        for f in &o.sends {
+            if keep(action_at(s, f.taken_us)) {
+                for (values, (_, read)) in sends.iter_mut().zip(&FRAMES) {
+                    values.extend(read(f));
+                }
+            }
+        }
+        lost += o.net.lost;
+        dropped += o.net.queue_dropped;
         for p in o.phases.iter().filter(|p| keep(Some(p.action))) {
             shown += p.frames_shown;
             bytes += p.bytes;
@@ -142,12 +174,13 @@ fn row(trials: &[Trial], mode: &str, name: &str, only: Option<Action>) -> String
     };
     let world = trials.first().map_or("", |t| &t.scenario.name);
     format!(
-        "\"{}\",{mode},{name},{},{},{},{},{shown},{bytes},{},{},{},{blurry:.0},{frames},{freezes},{empty},{earlier}",
+        "\"{}\",{mode},{name},{},{},{},{},{},{shown},{bytes},{},{},{},{blurry:.0},{frames},{freezes},{empty},{earlier},{lost},{dropped}",
         world.replace('"', "\"\""),
         columns(Spread::of(change)),
         columns(Spread::of(ready)),
         columns(Spread::of(taken)),
         parts.map(|v| columns(Spread::of(v))).join(","),
+        sends.map(|v| columns(Spread::of(v))).join(","),
         ratio(p10, weight),
         ratio(p50, weight),
         ratio(ends.iter().sum(), ends.len() as f64),
@@ -170,6 +203,33 @@ fn rows(trials: &[Trial], mode: &str) -> Vec<String> {
         .collect()
 }
 
+/// 一场的逐帧表。
+fn write_frames(out: &mut impl Write, mode: &str, t: &Trial) -> std::io::Result<()> {
+    let or_na = |v: Option<u64>| v.map_or_else(|| "NA".to_owned(), |v| v.to_string());
+    for f in &t.outcome.sends {
+        let action = action_at(&t.scenario, f.taken_us);
+        let mut names = Action::ALL.iter();
+        let name = names
+            .find(|(_, a)| Some(*a) == action)
+            .map_or("NA", |(name, _)| *name);
+        writeln!(
+            out,
+            "\"{}\",{mode},{},{name},{},{},{},{},{},{},{},{}",
+            t.scenario.name.replace('"', "\"\""),
+            t.scenario.seed,
+            f.taken_us,
+            u8::from(f.key),
+            f.bytes,
+            f.wire_bytes,
+            f.target_bps,
+            f.pace_bps,
+            or_na(f.sent_us),
+            or_na(f.depart_us)
+        )?;
+    }
+    Ok(())
+}
+
 /// 逗号隔开的一列值。
 fn list<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, String> {
     text.split(',')
@@ -186,7 +246,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         EncodeOutput::VtAsyncNoCollect,
         EncodeOutput::VtAsync,
     ];
-    let mut seeds = 1u64;
+    let (mut seeds, mut frames) = (1u64, None);
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
@@ -194,12 +254,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--encode") => encodes = list(&value, EncodeTime::profile)?,
             Some("--view") => views = list(&value, DecodeTime::parse)?,
             Some("--output") => outputs = list(&value, EncodeOutput::parse)?,
+            Some("--frames") => frames = Some(std::fs::File::create(&value)?),
             Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
-            Some(_) | None => return Err("选项只有 --encode、--view、--output、--seeds".into()),
+            Some(_) | None => {
+                return Err("选项只有 --encode、--view、--output、--frames、--seeds".into())
+            }
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--seeds N] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--frames 文件] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -209,12 +272,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     writeln!(
         out,
-        "world,mode,action,{},{},{},{},shown,bytes,psnr_p10,psnr_p50,end_psnr,blurry_ms,session_frames,session_freezes,session_empty_jobs,session_earlier_outputs",
+        "world,mode,action,{},{},{},{},{},shown,bytes,psnr_p10,psnr_p50,end_psnr,blurry_ms,session_frames,session_freezes,session_empty_jobs,session_earlier_outputs,net_lost,net_dropped",
         group("change"),
         group("ready"),
         group("taken"),
-        STAGES.map(|(n, _)| group(n)).join(",")
+        STAGES.map(|(n, _)| group(n)).join(","),
+        FRAMES.map(|(n, _)| group(n)).join(",")
     )?;
+    if let Some(file) = &mut frames {
+        writeln!(file, "world,mode,seed,action,taken_us,key,bytes,wire_bytes,target_bps,pace_bps,sent_us,depart_us")?;
+    }
     for path in args {
         let file = World::load(Path::new(&path))?.scenario;
         for (&encode, &view, &output) in encodes
@@ -233,6 +300,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 trials.push(Trial { scenario, outcome });
             }
             let mode = format!("{}+{}+{}", encode.name(), view.name(), output.name());
+            if let Some(file) = &mut frames {
+                for t in &trials {
+                    write_frames(file, &mode, t)?;
+                }
+            }
             for row in rows(&trials, &mode) {
                 writeln!(out, "{row}")?;
             }
