@@ -1271,6 +1271,8 @@ impl Accepted {
         let send_stamps = caps.has(Caps::INPUT_STAMP);
         let mut stamper = HostStamper::new();
         let mut encoding_changed = false;
+        // 最近一次交给硬编的变化画面。成品晚到且又有新变化在等时，凭它单独取回成品。
+        let mut submitted: Option<(Frame, Time, u64)> = None;
 
         // 每秒一行统计写进日志，用户发日志就能看到真实效果。
         let mut stats_tick = tokio::time::interval(STATS_EVERY);
@@ -1824,6 +1826,34 @@ impl Accepted {
                     }
                     use peerdesk_core::media::{admission::Decision, planner::{Capture, Recheck}};
                     let now = link.now();
+                    // 已编好的成品不跟着下一次开编走。新变化仍在等，输入戳和等待记账都不动，
+                    // 取回后由 encoded_rx 分支立即为它重新准入。
+                    if foreground && pending_change && !encoding
+                        && pressure.as_ref().is_some_and(|p| p.output_ready())
+                    {
+                        if let Some((held, held_at, held_generation)) = submitted.clone() {
+                            let pickup = media
+                                .plan_frame(now, &pacer, pacing, Capture::OutputReady, false)
+                                .into_start();
+                            if let Some(start) = pickup {
+                                let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
+                                let job = media.start_frame(start, rtt);
+                                input_step!("dispatched", job.frame_id);
+                                if let Some(p) = &pressure {
+                                    p.set_newer(false);
+                                    p.set_newer(true);
+                                }
+                                encoding_changed = false;
+                                encoding_input = false;
+                                if jobs.send((job, held, false, held_at, held_generation, None)).is_err() {
+                                    failed = true;
+                                    break "编码线程结束".to_owned();
+                                }
+                                encoding = true;
+                                continue;
+                            }
+                        }
+                    }
                     let age = stamper.pending_age_us(now);
                     let capture = if !pending_change {
                         if !encoding && pressure.as_ref().is_some_and(|p| p.output_ready()) {
@@ -1901,6 +1931,9 @@ impl Accepted {
                     motion_change = false;
                     encoding_changed = std::mem::replace(&mut pending_change, more);
                     encoding_input = age.is_some();
+                    if foreground && encoding_changed {
+                        submitted = Some((frame.clone(), captured_at, generation));
+                    }
                     input_step!("dispatched", job.frame_id);
                     if let Some(p) = &pressure {
                         p.set_newer(false);

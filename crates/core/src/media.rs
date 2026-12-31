@@ -2108,12 +2108,17 @@ impl MediaSender {
                 planner::Scroll::Idle
             };
         }
-        self.note_pair_start(start);
-        // 同一编码任务只消费实际交给它的变化。后继已在采集时计过一次，
-        // 不能再触发 screen_changed、提前领取预算，或把它的年龄重置为零。
-        let delayed_window = std::mem::replace(&mut self.input_since, start.following)
-            .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
-            .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
+        // 取回成品不提交新画面：还在等的变化保留原有计龄，也不占成对开编的额度。
+        let delayed_window = if start.pickup {
+            None
+        } else {
+            self.note_pair_start(start);
+            // 同一编码任务只消费实际交给它的变化。后继已在采集时计过一次，
+            // 不能再触发 screen_changed、提前领取预算，或把它的年龄重置为零。
+            std::mem::replace(&mut self.input_since, start.following)
+                .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
+                .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps))
+        };
         let tiles = self.tiles(
             now,
             service.filter(|_| delayed_window.is_none() && !plan.rate_stale()),
