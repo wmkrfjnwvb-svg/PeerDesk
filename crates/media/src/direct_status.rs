@@ -69,8 +69,10 @@ impl DirectStatus {
 
     #[cfg(windows)]
     pub(crate) fn request(&self, direct: Option<bool>) {
+        // 读回一帧约 12 ms，直显约 1 ms（12-25 实机）。逐字节校验和自动回退都在，默认打开；
+        // `PEERDESK_D3D11_DIRECT=0` 关掉。
         self.configure(direct, || {
-            std::env::var("PEERDESK_D3D11_DIRECT").is_ok_and(|v| v.trim() == "1")
+            !std::env::var("PEERDESK_D3D11_DIRECT").is_ok_and(|v| v.trim() == "0")
         });
     }
 
