@@ -18,7 +18,7 @@ pub(super) fn policy() -> Result<Policy, crate::Error> {
             "bridge" => policy.bridge = true,
             #[cfg(feature = "h264-scroll-strip")]
             "probe-detail" => policy.probe_detail = true,
-            #[cfg(all(feature="h264-plan-clock",feature="h264-recovery-preview"))]
+            #[cfg(all(feature = "h264-plan-clock", feature = "h264-recovery-preview"))]
             "probe-copy" => policy.probe_copy = true,
             #[cfg(feature = "h264-recovery-preview")]
             "key-preview" => policy.key_preview = true,

@@ -1826,34 +1826,6 @@ impl Accepted {
                     }
                     use peerdesk_core::media::{admission::Decision, planner::{Capture, Recheck}};
                     let now = link.now();
-                    // 已编好的成品不跟着下一次开编走。新变化仍在等，输入戳和等待记账都不动，
-                    // 取回后由 encoded_rx 分支立即为它重新准入。
-                    if foreground && pending_change && !encoding
-                        && pressure.as_ref().is_some_and(|p| p.output_ready())
-                    {
-                        if let Some((held, held_at, held_generation)) = submitted.clone() {
-                            let pickup = media
-                                .plan_frame(now, &pacer, pacing, Capture::OutputReady, false)
-                                .into_start();
-                            if let Some(start) = pickup {
-                                let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
-                                let job = media.start_frame(start, rtt);
-                                input_step!("dispatched", job.frame_id);
-                                if let Some(p) = &pressure {
-                                    p.set_newer(false);
-                                    p.set_newer(true);
-                                }
-                                encoding_changed = false;
-                                encoding_input = false;
-                                if jobs.send((job, held, false, held_at, held_generation, None)).is_err() {
-                                    failed = true;
-                                    break "编码线程结束".to_owned();
-                                }
-                                encoding = true;
-                                continue;
-                            }
-                        }
-                    }
                     let age = stamper.pending_age_us(now);
                     let capture = if !pending_change {
                         if !encoding && pressure.as_ref().is_some_and(|p| p.output_ready()) {
@@ -1916,6 +1888,35 @@ impl Accepted {
                         }
                         if let Recheck::Decoder(at) | Recheck::Cadence(at) = recheck {
                             retry_at = Some(deadline(link.now(), at));
+                        }
+                        // 新变化这一刻开不了编时，已编好的成品不陪它等。输入戳和等待记账都不动，
+                        // 取回后由 encoded_rx 分支立即为它重新准入。能开编时成品随新任务取回，
+                        // 先单独取走反而让新任务空等自己的输出（仿真 60 帧场景少 5% 的帧）。
+                        if foreground && pending_change && !encoding
+                            && pressure.as_ref().is_some_and(|p| p.output_ready())
+                        {
+                            if let Some((held, held_at, held_generation)) = submitted.clone() {
+                                let pickup = media
+                                    .plan_frame(now, &pacer, pacing, Capture::OutputReady, false)
+                                    .into_start();
+                                if let Some(start) = pickup {
+                                    let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
+                                    let job = media.start_frame(start, rtt);
+                                    input_step!("dispatched", job.frame_id);
+                                    if let Some(p) = &pressure {
+                                        p.set_newer(false);
+                                        p.set_newer(true);
+                                    }
+                                    encoding_changed = false;
+                                    encoding_input = false;
+                                    if jobs.send((job, held, false, held_at, held_generation, None)).is_err() {
+                                        failed = true;
+                                        break "编码线程结束".to_owned();
+                                    }
+                                    encoding = true;
+                                    continue;
+                                }
+                            }
                         }
                         continue;
                     };
