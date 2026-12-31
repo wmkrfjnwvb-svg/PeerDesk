@@ -867,17 +867,20 @@ impl MediaSender {
         let interactive = matches!(
             capture,
             Capture::Interactive | Capture::Operation { .. } | Capture::RetainedPair { .. }
-        ) || (capture == Capture::Changed && self.governor.steady())
-            || (capture == Capture::Changed
-                && self.plan_clock_enabled()
-                && self.codec == super::Codec::H264
-                && self.cfg.fps <= 60
-                && at_risk
-                && isolated);
+        ) || (capture == Capture::Changed
+            && self.plan_clock_enabled()
+            && self.codec == super::Codec::H264
+            && self.cfg.fps <= 60
+            && at_risk
+            && isolated);
+        // 普通变化只按约好的节拍重查。网络放行时不为它单独唤醒：放行的时刻和画面无关，
+        // 常常赶在下一次采集前几毫秒把旧画面发出去，新画面要等这一帧走完。W18 起步的关键帧
+        // 早发 2 ms，后一次变化就从 163 ms 拖到 207 ms。
+        let on_slot = interactive || (capture == Capture::Changed && self.governor.steady());
         let recheck = match slot.decision() {
             Decision::Network(_) if interactive || pickup => Recheck::Transport,
             Decision::Cadence if demand.changed || pickup => {
-                let input = if interactive || pickup {
+                let input = if on_slot || pickup {
                     self.input_retry_at(now)
                 } else {
                     None
@@ -1430,6 +1433,22 @@ mod tests {
         assert_eq!(recheck(false).0, Recheck::Normal);
         let (at, slot) = recheck(true);
         assert_eq!(Some(at), slot);
+        // 被网络挡下时不约放行唤醒，等下一次采集带来的画面；真实交互照旧
+        let mut tx = sender();
+        tx.set_steady_slots(true);
+        let mut pacer = Pacer::new(Time::ZERO);
+        pacer.push_probe(ProbeCluster {
+            id: 1,
+            packets: 20,
+            target_bps: 200_000,
+        });
+        let mut blocked = |capture| {
+            let plan = tx.plan_frame(Time(33_333), &pacer, true, capture, false);
+            assert!(matches!(plan.slot.decision(), Decision::Network(_)));
+            plan.recheck()
+        };
+        assert_eq!(blocked(Capture::Changed), Recheck::Normal);
+        assert_eq!(blocked(Capture::Interactive), Recheck::Transport);
     }
 
     #[test]

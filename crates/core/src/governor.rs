@@ -182,8 +182,10 @@ impl FpsGovernor {
         self.steady_slots && self.fps() == self.max_fps
     }
 
-    const fn slot_start(&self) -> Option<Time> {
-        if self.steady_slots {
+    /// 满帧时攒下的迟到不带进降了档的帧率。装不进才降的档，第一拍就因此提前的话，
+    /// 紧接着又发一帧，在途更早占满（`ms-05729` 48 个种子平均冻结 5.90 → 6.54 次）。
+    fn slot_start(&self) -> Option<Time> {
+        if self.steady() {
             self.slot
         } else {
             self.last_frame
@@ -579,6 +581,23 @@ mod tests {
         assert!(g.early_due(Time(3_000)));
         g.on_submit(Time(3_000));
         assert!(!g.early_due(Time(900_000)) && g.early_due(Time(1_003_000)));
+    }
+
+    #[test]
+    fn lateness_at_the_full_rate_does_not_shorten_a_lowered_slot() {
+        let next = |on: bool| {
+            let mut g = FpsGovernor::new(60);
+            g.set_steady_slots(on);
+            // 每一帧都等网络等了很久，第三帧起降到 30 帧
+            for i in 0..3 {
+                g.on_start(Time(i * 100_000));
+                g.on_frame(Time(i * 100_000 + 5_000), 5_000, true, 30_000, 10_000, None);
+            }
+            assert_eq!(g.fps(), 30);
+            (g.next_slot(), g.due(Time(229_000)))
+        };
+        assert_eq!(next(true), (Some(Time(233_333)), false));
+        assert_eq!(next(true), next(false));
     }
 
     #[test]

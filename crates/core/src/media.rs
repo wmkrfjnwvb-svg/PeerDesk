@@ -1486,8 +1486,8 @@ impl MediaSender {
         self.light_slots = on;
     }
 
-    /// 节拍不随迟到的帧推迟（见 [`FpsGovernor::set_steady_slots`]），被挡下的画面变化也和真实输入一样
-    /// 在约好的时刻、传输放行时重查，不等下一次采集或定时节拍；画面和节拍错开时每秒最多提前开编一次对齐；
+    /// 节拍不随迟到的帧推迟（见 [`FpsGovernor::set_steady_slots`]），没到节拍的画面变化也和真实输入一样
+    /// 在约好的时刻重查，不等下一次采集或定时节拍；画面和节拍错开时每秒最多提前开编一次对齐；
     /// 攒着两帧成品时，第二次取回不再占一拍。这里默认关，产品的会话默认打开。
     pub const fn set_steady_slots(&mut self, on: bool) {
         self.steady_slots = on;
