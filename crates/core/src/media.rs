@@ -2045,8 +2045,12 @@ impl MediaSender {
             || {
                 format!(
                     "started_us={} retry_refine={} budget={} link_bps={} flight_bytes={} notes={}",
-                    now.micros(), retry_refine, plan.frame.bytes,
-                    plan.inputs.link_bps, self.in_flight(), self.notes.0.len()
+                    now.micros(),
+                    retry_refine,
+                    plan.frame.bytes,
+                    plan.inputs.link_bps,
+                    self.in_flight(),
+                    self.notes.0.len()
                 )
             },
         );
