@@ -430,7 +430,7 @@ impl<'a> Pair<'a> {
         if s.fps == 0 || s.phases.is_empty() {
             return Err(Error::InvalidArgument("帧率和阶段都不能为空"));
         }
-        let vt_async = s.encode_output == encode_output::EncodeOutput::VtAsync;
+        let vt_async = s.encode_output != encode_output::EncodeOutput::Blocking;
         if vt_async && (s.encode_time == encode_time::EncodeTime::Zero || !s.codec.is_h264()) {
             return Err(Error::InvalidArgument(
                 "异步硬编模型需要 H.264 和不为零的编码耗时",
@@ -529,7 +529,7 @@ impl<'a> Pair<'a> {
                     clock,
                     pending: None,
                     captures: BTreeMap::new(),
-                    hw: vt_async.then(Box::default),
+                    hw: vt_async.then(|| Box::new(async_output::HwOutput::new(s.encode_output))),
                 },
             ),
             None => (MediaSender::new(cfg, encoder), Encoding::Inline),
@@ -827,6 +827,24 @@ impl<'a> Pair<'a> {
         self.attempt_frame(net, changed, video)
     }
 
+    /// 逐帧诊断打开时，开编前那一刻的预算快照。
+    fn budget_trace(&self) -> Option<frame_path::BudgetTrace> {
+        self.frame_path.as_ref().map(|_| {
+            let plan = self.tx.frame_budget_at(self.now);
+            frame_path::BudgetTrace {
+                original: self.tx.original_delivery(self.now, plan.interval_us),
+                plan,
+                queued_bytes: self.pacer.queued_bytes(),
+            }
+        })
+    }
+
+    fn nominal_rtt_us<N: Wire>(&self, net: &Shared<N>) -> u64 {
+        net.inner
+            .nominal_rtt_us()
+            .saturating_add(self.extra.saturating_mul(2))
+    }
+
     /// 只有普通帧边界会渲染下一张图。这里始终读取当前桌面，重新报价并按实际开编时刻采集。
     fn attempt_frame<N: Wire>(
         &mut self,
@@ -856,6 +874,9 @@ impl<'a> Pair<'a> {
         };
         if let Some(hw) = self.encoding.hw_mut().filter(|_| changed) {
             hw.newer(now);
+        }
+        if self.pending && self.collect_first(net)? {
+            return Ok(());
         }
         let plan = self
             .tx
@@ -910,18 +931,8 @@ impl<'a> Pair<'a> {
             }
         }
         if let Some(start) = plan.into_start() {
-            let budget = self.frame_path.as_ref().map(|_| {
-                let plan = self.tx.frame_budget_at(now);
-                frame_path::BudgetTrace {
-                    original: self.tx.original_delivery(now, plan.interval_us),
-                    plan,
-                    queued_bytes: self.pacer.queued_bytes(),
-                }
-            });
-            let rtt = net
-                .inner
-                .nominal_rtt_us()
-                .saturating_add(self.extra.saturating_mul(2));
+            let budget = self.budget_trace();
+            let rtt = self.nominal_rtt_us(net);
             if let Encoding::Delayed {
                 encoder,
                 clock,
@@ -933,7 +944,17 @@ impl<'a> Pair<'a> {
                 let changed = std::mem::take(&mut self.pending);
                 let input = self.stage.capture_input()?;
                 let encoding = self.profile.start();
-                hw.start(encoder.as_mut(), clock, job, input, changed, budget)?;
+                hw.start(
+                    encoder.as_mut(),
+                    clock,
+                    async_output::Task {
+                        captured: job.started,
+                        job,
+                        changed,
+                        budget,
+                    },
+                    input,
+                )?;
                 self.profile.stop(Part::Encode, encoding);
             } else if let Encoding::Delayed {
                 encoder,

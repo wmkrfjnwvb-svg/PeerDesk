@@ -409,7 +409,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
         let text = kv.take("encode_output")?;
         EncodeOutput::parse(&text).ok_or_else(|| {
             WorldError::Format(format!(
-                "encode_output 认不出：{text}（只能是 blocking 或 vt-async）"
+                "encode_output 认不出：{text}（只能是 blocking、vt-async 或 vt-async/collect-first）"
             ))
         })?
     } else {

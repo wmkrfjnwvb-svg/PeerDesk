@@ -13,6 +13,63 @@ fn scenario(name: &str, phases: &[(Action, u32)], median_us: u32) -> Scenario {
     s
 }
 
+/// 60 fps 源、26 ms 硬编：编码赶不上源，常有新变化在等而成品已经就绪。
+fn overlapping() -> Scenario {
+    let mut s = scenario("overlap", &[(Action::Scrolling, 180)], 26_000);
+    s.fps = 60;
+    s
+}
+
+#[test]
+fn a_ready_output_is_collected_before_the_pending_change() {
+    let mut s = overlapping();
+    s.encode_output = EncodeOutput::VtAsyncCollectFirst;
+    let mut rig = Rig::new(&s);
+    let (mut seen, mut admitted) = (0, 0);
+    let collecting = |p: &Pair| p.pending && p.encoding.hw().unwrap().collecting();
+    for _ in 0..20_000 {
+        rig.step();
+        if !collecting(&rig.p) {
+            continue;
+        }
+        let now = rig.p.now;
+        // 只取回的任务派出去了，变化还留在手上；成品当场取走、发出。就绪的不止一个就接着取
+        while collecting(&rig.p) {
+            let frames = rig.p.tx.stats().frames;
+            assert_eq!(rig.p.encoding.hw().unwrap().due(), Some(now));
+            rig.step();
+            assert_eq!(rig.p.now, now, "取回不花时间");
+            assert_eq!(rig.p.tx.stats().frames, frames + 1, "成品立即发出");
+        }
+        // 同一刻已经为变化重新问过调度：放行时变化离手、开编；不放行时留在手上，等重查或下一个帧边界
+        seen += 1;
+        let hw = rig.p.encoding.hw().unwrap();
+        assert_eq!(hw.busy(), !rig.p.pending, "{now:?}");
+        assert!(!hw.wants_attempt(now, || false), "{now:?}");
+        admitted += u32::from(hw.busy());
+        if seen == 10 {
+            break;
+        }
+    }
+    assert_eq!(seen, 10);
+    assert!(admitted >= 5, "{admitted}");
+}
+
+#[test]
+fn collect_first_removes_the_wait_for_the_next_submission() {
+    let mut s = overlapping();
+    let (_, late) = simulate(&s);
+    s.encode_output = EncodeOutput::VtAsyncCollectFirst;
+    let (_, soon) = simulate(&s);
+    // 首图很大，开头的成品要等网络腾空，两种做法都一样，不算
+    let worst = |l: &OutputLog| {
+        let after = l.waits.iter().filter(|w| w.submitted_us > 300_000);
+        after.map(|w| w.ready_to_taken_us).max().unwrap()
+    };
+    assert!(worst(&late) > 10_000, "{}", worst(&late));
+    assert_eq!(worst(&soon), 0);
+}
+
 fn simulate(s: &Scenario) -> (Outcome, OutputLog) {
     let o = run(s).unwrap();
     assert_eq!(o.bad, 0, "真实 H.264 必须都能解");

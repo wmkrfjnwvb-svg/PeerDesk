@@ -3,8 +3,11 @@
 //! 和 `peerdesk_media` 的 `encode_input`、`hardware_result`、`poll_hardware`。
 
 use super::*;
-use encode_output::{OutputLog, Pipeline};
-use peerdesk_core::media::{planner::Recheck, FrameJob};
+use encode_output::{EncodeOutput, OutputLog, Pipeline};
+use peerdesk_core::media::{
+    planner::{Capture, Recheck},
+    FrameJob,
+};
 use peerdesk_core::scale::encode_size;
 use peerdesk_core::video::{EncodeTiming, EncodedFrame, RefineStatus};
 
@@ -18,23 +21,29 @@ const DRAIN_AFTER_US: u64 = 200_000;
 
 /// 提交时就定下来的东西，跟着成品走。取回它的任务可能是后来的。
 struct Submitted {
+    captured: Time,
     input: CapturedInput,
     encoded: EncodedFrame,
     size: (u16, u16),
     timing: EncodeTiming,
 }
 
-/// 编码线程正在做的任务。
-struct Current {
-    job: FrameJob,
-    changed: bool,
-    budget: Option<frame_path::BudgetTrace>,
+/// 交给编码线程的任务。
+pub(super) struct Task {
+    pub(super) job: FrameJob,
+    pub(super) changed: bool,
+    /// 交进去的画面是什么时候采集的。
+    pub(super) captured: Time,
+    pub(super) budget: Option<frame_path::BudgetTrace>,
 }
 
-#[derive(Default)]
 pub(super) struct HwOutput {
     pipe: Pipeline<Submitted>,
-    current: Option<Current>,
+    current: Option<Task>,
+    /// 有新变化在等时也先取回就绪的成品。
+    collect_first: bool,
+    /// 最近一次交给编码线程的变化画面和采集时刻，只取回的任务交这一幅（只在 `collect_first` 时记）。
+    held: Option<(CapturedInput, Time)>,
     /// 最近一次取回的成品的编码尺寸。首图取回之前是 `None`，这时画面没变的任务也会再提交一遍（和产品一样）。
     output_size: Option<(u16, u16)>,
     /// 编码会话打开时的尺寸。
@@ -50,8 +59,36 @@ pub(super) struct HwOutput {
 }
 
 impl HwOutput {
+    pub(super) fn new(mode: EncodeOutput) -> Self {
+        Self {
+            pipe: Pipeline::default(),
+            current: None,
+            collect_first: mode == EncodeOutput::VtAsyncCollectFirst,
+            held: None,
+            output_size: None,
+            session_size: None,
+            changed_at: Time::ZERO,
+            retry: None,
+            kick: false,
+            notified: false,
+        }
+    }
+
+    /// 该先单独取回成品时，交回那次任务要带的画面。
+    pub(super) fn collectable(&self, now: Time) -> Option<(CapturedInput, Time)> {
+        self.held
+            .clone()
+            .filter(|_| self.collect_first && self.output_ready(now))
+    }
+
     pub(super) const fn busy(&self) -> bool {
         self.pipe.busy()
+    }
+
+    /// 编码线程正在做一次画面没变的任务。
+    #[cfg(test)]
+    pub(super) fn collecting(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| !c.changed)
     }
 
     pub(super) fn due(&self) -> Option<Time> {
@@ -104,12 +141,14 @@ impl HwOutput {
         &mut self,
         encoder: &mut dyn VideoEncoder,
         clock: &mut encode_time::Sampler,
-        job: FrameJob,
+        task: Task,
         input: CapturedInput,
-        changed: bool,
-        budget: Option<frame_path::BudgetTrace>,
     ) -> Result<(), Error> {
+        let (job, changed) = (&task.job, task.changed);
         let now = job.started;
+        if self.collect_first && changed {
+            self.held = Some((input.clone(), task.captured));
+        }
         let size = encode_size(input.size(), job.scale_permille, job.view);
         let submit = changed || !job.lost.is_empty() || self.output_size != Some(size);
         if !submit && self.pipe.awaiting() {
@@ -120,7 +159,7 @@ impl HwOutput {
             if submit {
                 self.changed_at = now;
             }
-            let (encoded, _) = input.encode(encoder, &job, submit)?;
+            let (encoded, _) = input.encode(encoder, job, submit)?;
             let mut timing = encoder.timing();
             timing.hardware = true;
             match encoded {
@@ -132,6 +171,7 @@ impl HwOutput {
                         now,
                         clock.next_us(),
                         Submitted {
+                            captured: task.captured,
                             input,
                             encoded,
                             size,
@@ -143,11 +183,7 @@ impl HwOutput {
                 None => self.pipe.poll(now, false),
             }
         }
-        self.current = Some(Current {
-            job,
-            changed,
-            budget,
-        });
+        self.current = Some(task);
         Ok(())
     }
 
@@ -171,7 +207,7 @@ impl HwOutput {
         let captured = done
             .output
             .as_ref()
-            .map_or(current.job.started, |s| s.started);
+            .map_or(current.captured, |s| s.item.captured);
         let (input, encoded, timing) = match done.output {
             Some(s) => {
                 self.output_size = Some(s.item.size);
@@ -206,6 +242,43 @@ impl HwOutput {
 }
 
 impl Pair<'_> {
+    /// 有新变化在等、又有成品就绪：先派一次只取回的任务。变化留在手上，任务一结束就重新准入。
+    /// 返回派了没有；网络不放行时没派，照常为变化问调度。
+    pub(super) fn collect_first<N: Wire>(&mut self, net: &mut Shared<N>) -> Result<bool, Error> {
+        let now = self.now;
+        let Some((input, captured)) = self.encoding.hw().and_then(|hw| hw.collectable(now)) else {
+            return Ok(false);
+        };
+        let plan = self
+            .tx
+            .plan_frame(now, &self.pacer, self.pacing, Capture::OutputReady, false);
+        let Some(start) = plan.into_start() else {
+            return Ok(false);
+        };
+        let budget = self.budget_trace();
+        let rtt = self.nominal_rtt_us(net);
+        if let Encoding::Delayed {
+            encoder,
+            clock,
+            hw: Some(hw),
+            ..
+        } = &mut self.encoding
+        {
+            hw.asked(now, Recheck::Normal);
+            let task = Task {
+                job: self.tx.start_frame(start, rtt),
+                changed: false,
+                captured,
+                budget,
+            };
+            hw.start(encoder.as_mut(), clock, task, input)?;
+            // 后继已经在等，硬编等待也要看到这份压力
+            hw.newer(now);
+        }
+        self.send(net)?;
+        Ok(true)
+    }
+
     /// 这一轮的反馈和出队都处理完以后：成品就绪、任务刚结束、约好的重查到点，都再问一次调度。
     /// 只取当前画面，不推进源；普通帧边界照常问。
     pub(super) fn serve_output<N: Wire>(&mut self, net: &mut Shared<N>) -> Result<(), Error> {

@@ -33,24 +33,29 @@ pub enum EncodeOutput {
     Blocking,
     /// VideoToolbox 回调唤醒：有限等待，迟到的成品另找机会取。
     VtAsync,
+    /// 同上，而且手上有新变化时，先派一次只取回的任务拿走就绪的成品，再给新变化开编
+    /// （产品低延迟协商组的做法，见 `peerdesk_net::host` 的 `submitted`）。
+    VtAsyncCollectFirst,
 }
 
 impl EncodeOutput {
+    /// 全部写法，测试和对照用。
+    pub const ALL: [Self; 3] = [Self::Blocking, Self::VtAsync, Self::VtAsyncCollectFirst];
+
     /// 世界文件里的写法。
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Blocking => "blocking",
             Self::VtAsync => "vt-async",
+            Self::VtAsyncCollectFirst => "vt-async/collect-first",
         }
     }
 
     /// 从世界文件的写法读回；认不出时为 `None`。
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Blocking, Self::VtAsync]
-            .into_iter()
-            .find(|v| v.name() == text)
+        Self::ALL.into_iter().find(|v| v.name() == text)
     }
 }
 
@@ -386,7 +391,7 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_empty_spread_is_not_zero() {
-        for v in [EncodeOutput::Blocking, EncodeOutput::VtAsync] {
+        for v in EncodeOutput::ALL {
             assert_eq!(EncodeOutput::parse(v.name()), Some(v));
         }
         assert_eq!(EncodeOutput::parse("async"), None);

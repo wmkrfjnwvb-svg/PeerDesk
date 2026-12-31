@@ -1123,6 +1123,7 @@ impl PhaseAcc {
 }
 
 /// 编码任务提交时的源；同时留作完成后显示画质的参照，不能在完成时改采最新画面。
+#[derive(Clone)]
 enum CapturedInput {
     Pixels(Arc<Screen>),
     Described(Arc<peerdesk_core::frame::ContentDesc>),
