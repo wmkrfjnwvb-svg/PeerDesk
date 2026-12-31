@@ -252,6 +252,8 @@ pub struct FrameCc {
     guard_bursts: bool,
     link_evidence: bool,
     confirm_batches: bool,
+    /// 容量回落试验（见 [`RateEstimator::set_band_samples`]）。
+    band_samples: bool,
     service: service::Service,
     paired: corroboration::Corroboration,
     proof_after: Option<Time>,
@@ -294,6 +296,7 @@ impl FrameCc {
             guard_bursts: false,
             link_evidence: false,
             confirm_batches: false,
+            band_samples: false,
             service: service::Service::default(),
             paired: corroboration::Corroboration::Unknown,
             proof_after: None,
@@ -461,7 +464,8 @@ impl FrameCc {
             Ok(Sample::AtLeast(rate.min(limit)))
         } else if recv >= MIN_SPAN_US
             && rates.stretch() >= self.jitter_us.saturating_mul(JITTER_TIMES)
-            && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
+            && (self.band_samples
+                || rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE))
             && limit >= estimate
         {
             Ok(Sample::Capacity(rate, rates.stretch()))
@@ -843,6 +847,10 @@ impl RateEstimator for FrameCc {
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
         self.probe_results.pop()
+    }
+
+    fn set_band_samples(&mut self, on: bool) {
+        self.band_samples = on;
     }
 
     fn take_measures(&mut self) -> Vec<FrameMeasure> {
@@ -1713,6 +1721,27 @@ mod tests {
         assert_eq!(m[1].verdict, MeasureVerdict::Unused(UnusedWhy::TooFew));
         assert_eq!(m[1].capacity_before_bps, m[1].capacity_after_bps);
         assert!(c.take_measures().is_empty(), "取走就清空");
+    }
+
+    #[test]
+    fn band_samples_pull_a_high_estimate_back_to_the_link() {
+        // 链路 16 Mbps，估计停在 20 Mbps：默认一直不动，打开试验后回到链路速率
+        let after = |on: bool| {
+            let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+            c.set_band_samples(on);
+            for id in 1..=20 {
+                frame(&mut c, id, 20, 20, 600, None);
+            }
+            assert!(!c.descent.direct(), "这不是带宽突降");
+            c.capacity_bps()
+        };
+        assert_eq!(after(false), 20_000_000);
+        assert_eq!(after(true), 16_000_000);
+        // 收包跨度不到门槛时仍不作数
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        c.set_band_samples(true);
+        frame(&mut c, 1, 5, 20, 600, None);
+        assert_eq!(c.capacity_bps(), 20_000_000);
     }
 
     #[test]

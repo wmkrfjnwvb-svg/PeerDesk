@@ -451,6 +451,10 @@ impl Network {
         self.estimator.take_notes()
     }
 
+    pub fn set_band_samples(&mut self, on: bool) {
+        self.estimator.set_band_samples(on);
+    }
+
     pub fn take_measures(&mut self) -> Vec<FrameMeasure> {
         self.estimator.take_measures()
     }

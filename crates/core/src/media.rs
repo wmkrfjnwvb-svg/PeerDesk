@@ -1378,6 +1378,11 @@ impl MediaSender {
         self.idle_probe = on && self.network.wants_idle_probe();
     }
 
+    /// 容量回落试验（见 [`crate::estimator::RateEstimator::set_band_samples`]），默认关。
+    pub fn set_band_samples(&mut self, on: bool) {
+        self.network.set_band_samples(on);
+    }
+
     /// 取走要发的探测组（交给节奏器）。
     pub fn take_probes(&mut self) -> Vec<ProbeCluster> {
         self.pending_probe.take().into_iter().collect()
