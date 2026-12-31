@@ -16,8 +16,12 @@ pub struct Stages {
     pub changed_us: u64,
     /// 凑齐这幅画面的那个包发出的时刻。
     pub sent_us: u64,
-    /// 变化到交给编码器：等帧率节拍、网络准入、编码线程空闲。
+    /// 源变化到被采到（等屏幕刷新）；不算在 [`Self::total`] 里，`changed_us` 是采到的时刻。
+    pub capture: u64,
+    /// 采到变化到交给编码器：等帧率节拍、网络准入、编码线程空闲。
     pub gate: u64,
+    /// `gate` 按当时挡住它的原因拆开。
+    pub blocked: Blocked,
     /// 提交到成品就绪。
     pub encode: u64,
     /// 成品就绪到会话取走。
@@ -48,6 +52,17 @@ impl Stages {
     }
 }
 
+/// 一次变化等着交给编码器时被什么挡住（微秒）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Blocked {
+    /// 帧率节拍没到，含等下一次重查。
+    pub cadence: u64,
+    /// 编码线程还没空。
+    pub encoder: u64,
+    /// 参考链、在途上限或节奏器。
+    pub network: u64,
+}
+
 /// 一帧怎么发出去的（时刻都是微秒，会话本地时间）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameSend {
@@ -57,6 +72,8 @@ pub struct FrameSend {
     pub key: bool,
     /// 编码后的字节数。
     pub bytes: u64,
+    /// 交给节奏器时的帧率上限。
+    pub fps: u32,
     /// 交给节奏器时控制器的目标码率。
     pub target_bps: u64,
     /// 第一个包出队时的节奏速率。
@@ -106,6 +123,8 @@ pub(crate) struct Tracker {
     outputs: BTreeMap<u32, Output>,
     arrivals: BTreeMap<u32, Arrival>,
     done: Vec<Stages>,
+    /// 每次提交之前手上的变化等在哪，按提交时刻。
+    blocked: BTreeMap<Time, Blocked>,
     frames: BTreeMap<u32, FrameSend>,
     bottleneck: Option<Bottleneck>,
     /// 在路上的包离开瓶颈的时刻，按包序号。
@@ -143,13 +162,21 @@ impl Tracker {
     }
 
     /// 一帧交给节奏器。
-    pub(crate) fn queued(&mut self, frame: u32, now: Time, key: bool, bytes: u64, target_bps: u64) {
+    pub(crate) fn queued(
+        &mut self,
+        frame: u32,
+        now: Time,
+        key: bool,
+        bytes: u64,
+        (target_bps, fps): (u64, u32),
+    ) {
         self.frames.insert(
             frame,
             FrameSend {
                 taken_us: now.micros(),
                 key,
                 bytes,
+                fps,
                 target_bps,
                 pace_bps: 0,
                 wire_bytes: 0,
@@ -203,8 +230,19 @@ impl Tracker {
         self.departs = self.departs.split_off(&seq.saturating_sub(4_096));
     }
 
-    /// `since` 起的变化随这一帧显示了；`decoding` 是解码开始的时刻，收包当场解码时没有。
-    pub(crate) fn shown(&mut self, frame: u32, since: Time, decoding: Option<Time>, now: Time) {
+    /// `submitted` 提交的变化之前等在哪。
+    pub(crate) fn waited(&mut self, submitted: Time, blocked: Blocked) {
+        self.blocked.insert(submitted, blocked);
+    }
+
+    /// `since` 起采到、源变化还要早 `capture` 的变化随这一帧显示了；`decoding` 是解码开始的时刻，收包当场解码时没有。
+    pub(crate) fn shown(
+        &mut self,
+        frame: u32,
+        (since, capture): (Time, u64),
+        decoding: Option<Time>,
+        now: Time,
+    ) {
         let (Some(o), Some(arrival)) = (self.outputs.get(&frame), self.arrivals.get(&frame)) else {
             return;
         };
@@ -215,7 +253,9 @@ impl Tracker {
         self.done.push(Stages {
             changed_us: since.micros(),
             sent_us: sent.micros(),
+            capture,
             gate: o.submitted.since(since),
+            blocked: self.blocked.get(&o.submitted).copied().unwrap_or_default(),
             encode: o.ready.since(o.submitted),
             taken: o.taken.since(o.ready),
             send: sent.since(o.taken),
@@ -229,6 +269,9 @@ impl Tracker {
     /// 比这一帧早的都不会再显示了。
     pub(crate) fn forget_before(&mut self, frame: u32) {
         self.outputs = self.outputs.split_off(&frame);
+        if let Some(o) = self.outputs.values().next() {
+            self.blocked = self.blocked.split_off(&o.submitted);
+        }
         self.arrivals = self.arrivals.split_off(&frame);
     }
 

@@ -287,3 +287,39 @@ fn viewer_decode_time_is_part_of_the_wait_and_repeats_exactly() {
     );
     assert_eq!(readback.stages, again.stages);
 }
+
+/// 变化不落在帧拍上：源头随机，采到的时刻落在屏幕刷新上，被挡下的变化不等下一次变化就重查。
+#[test]
+fn an_off_beat_change_is_captured_at_the_next_refresh() {
+    let phases = [(Action::Typing, 60), (Action::Scrolling, 90)];
+    let mut s = scenario("off-beat", &phases, 14_000);
+    s.fps = 30;
+    s.arrival_jitter = true;
+    s.session_fps = 60;
+    let (o, _) = simulate(&s);
+    assert!(o.stages.len() > 60);
+    let seen = |keep: fn(&stages::Stages) -> bool| o.stages.iter().any(keep);
+    assert!(o.stages.iter().all(|w| w.changed_us % HOST_TICK_US == 0));
+    assert!(o.stages.iter().all(|w| w.capture <= HOST_TICK_US));
+    assert!(seen(|w| w.capture < 4_000) && seen(|w| w.capture > 12_000));
+    let again = simulate(&s).0;
+    assert_eq!(again.waits_us, o.waits_us);
+}
+
+/// 60 帧的连续滚动，编码偶尔拖过一拍。节拍不随迟到的帧推迟时，采到的画面几乎不用等。
+#[test]
+fn steady_slots_stop_continuous_motion_from_waiting_out_of_phase() {
+    let mut s = scenario("steady", &[(Action::Scrolling, 240)], 11_000);
+    s.fps = 60;
+    s.arrival_jitter = true;
+    let mut cadence = |on: bool| {
+        s.steady_slots = on;
+        let (o, _) = simulate(&s);
+        let sum: u64 = o.stages.iter().map(|w| w.blocked.cadence).sum();
+        (sum, o.frames)
+    };
+    let (before, frames) = cadence(false);
+    let (after, more) = cadence(true);
+    assert!(after * 4 < before, "{before} {after}");
+    assert!(more >= frames, "{frames} {more}");
+}

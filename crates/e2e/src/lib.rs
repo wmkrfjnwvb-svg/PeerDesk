@@ -276,7 +276,7 @@ impl CodecKind {
 
     /// 造一对编码器和解码器。`tag` 是源画面的内容版本，只有 L0.5 用（假后端每交一帧读一次）。
     fn make(self, s: &Scenario, tag: &Arc<AtomicU64>, feed: &ChangeFeed) -> Result<Codecs, Error> {
-        let (fps, max_bps, policy) = (s.fps, s.max_bps, &s.policy);
+        let (fps, max_bps, policy) = (s.max_fps(), s.max_bps, &s.policy);
         let (byte_model, byte_noise) = (s.byte_model, s.byte_noise);
         Ok(match self {
             CodecKind::H264L0 => {
@@ -422,9 +422,14 @@ pub struct Scenario {
     pub band_samples: bool,
     /// 小帧少付间隔试验（见 [`peerdesk_core::media::MediaSender::set_light_slots`]），默认关。
     pub light_slots: bool,
-    /// 画面变化不再正好落在帧拍上：每次按种子推迟不到一个帧间隔，视频整段推迟同样多。
-    /// 节拍没到的变化在下一个帧拍重查，和被控端的采集循环一样。默认关，只对异步硬编模型有重查。
+    /// 迟到的帧不推迟后面的节拍（见 [`peerdesk_core::media::MediaSender::set_steady_slots`]），默认关。
+    pub steady_slots: bool,
+    /// 画面变化不再正好落在帧拍上：源变化每次按种子推迟不到一个帧间隔（视频整段推迟同样多），
+    /// 到下一次屏幕刷新（60 Hz）才被采到，采到就问调度。开不了编的变化照产品的被控端循环重查：
+    /// 约好的时刻、编码线程空出来，或者自走的 60 Hz 节拍。默认关，只对异步硬编模型有重查。
     pub arrival_jitter: bool,
+    /// 会话的帧率上限，0 是跟内容帧率 `fps` 相同。产品固定按 60 帧开会话，不知道内容是多少帧。
+    pub session_fps: u32,
     /// 假后端的字节模型（只对 [`CodecKind::H264L05`]、[`CodecKind::H264L0`] 有意义）。默认是占位模型。
     pub byte_model: ByteModelKind,
     /// 字节模型的扰动（默认是模型自己的做法；占位模型只能是默认）。
@@ -438,6 +443,16 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    /// 会话的帧率上限（见 [`Self::session_fps`]）。
+    #[must_use]
+    pub const fn max_fps(&self) -> u32 {
+        if self.session_fps == 0 {
+            self.fps
+        } else {
+            self.session_fps
+        }
+    }
+
     /// 一个默认的场景：720p、30 帧、H.264、局域网。编码种类、节奏器、纠错、起步探测、调试输出的默认值
     /// 看环境变量（测试和对照用）；要“结果不受环境变量影响”的场景用 [`Self::fixed`]，世界文件读出来的就是它。
     #[must_use]
@@ -483,7 +498,9 @@ impl Scenario {
             probe_ids: true,
             band_samples: false,
             light_slots: false,
+            steady_slots: false,
             arrival_jitter: false,
+            session_fps: 0,
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
@@ -2057,8 +2074,14 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.light_slots {
         model.push_str(" light-slots");
     }
+    if s.steady_slots {
+        model.push_str(" steady-slots");
+    }
     if s.arrival_jitter {
         model.push_str(" arrival-jitter");
+    }
+    if s.session_fps != 0 {
+        model.push_str(&format!(" session-fps-{}", s.session_fps));
     }
     // 真机解码耗时同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(

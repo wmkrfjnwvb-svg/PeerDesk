@@ -6,7 +6,9 @@
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
 //! - `--frames 文件`：另写一张逐帧表；
 //! - `--light on`：打开小帧少付间隔试验，默认 `off`；
-//! - `--arrival on`：画面变化不落在帧拍上，默认 `off`；
+//! - `--steady on`：打开节拍不随迟到帧推迟的试验，默认 `off`；
+//! - `--arrival on`：源变化不落在帧拍上，到下一次 60 Hz 刷新才被采到，被控端按产品的循环重查，默认 `off`；
+//! - `--session-fps N`：会话的帧率上限，0 是跟内容相同。`--arrival on` 时默认 60（产品的固定值）；
 //! - `--band on`：打开容量回落试验，默认 `off`；
 //! - `--measures 文件`：另写一张容量估计的逐次测量表；
 //! - `--seeds N`：从世界自己的种子起连跑 N 个，样本合在一起统计，计数相加。
@@ -16,7 +18,8 @@
 //! - `ready_*`、`taken_*` 是所有成品的提交到就绪、就绪到取走（按提交时刻归到阶段）。
 //! - 其余分段（见 `peerdesk_e2e::stages`）只算 `change_*` 里那些画面，平均值加起来等于 `change_mean`，P95 不能相加。
 //!   `network` 拆成 `delay`（链路设定的单程传播延迟）、`link`（瓶颈排队和串行发送）和 `jitter`（抖动，含不乱序时被前面的包挡住）。
-//!   `local` 是 `change` 去掉 `delay`。分段只有异步交回时才有；布局 2 的世界拆不出这些，为 NA。
+//!   `gate` 拆成 `gate_cadence`、`gate_encoder`、`gate_network`；变化不是随第一次提交的帧显示的，拆不全。
+//!   `local` 是 `change` 去掉 `delay`，`source` 再加上 `capture`（源变化到被采到）。分段只有异步交回时才有；布局 2 的世界拆不出这些，为 NA。
 //! - `frame_*` 按每一个发出的帧算（按交给节奏器的时刻归到阶段）：`frame_bytes` 编码字节，`frame_target`、`frame_pace` 是那一刻的
 //!   目标码率和节奏速率（kbps），`frame_pacer` 是交给节奏器到最后一个原片交给链路，`frame_link` 是再到它离开瓶颈。
 //! - `net_lost`、`net_dropped` 是整场两个方向丢的包和瓶颈排队太长丢的包。
@@ -65,8 +68,12 @@ struct Trial {
 
 /// 分段的列名和取法；第二个参数是那一刻链路的单程传播延迟。
 type Stage = (&'static str, fn(&Stages, Option<u64>) -> Option<u64>);
-const STAGES: [Stage; 10] = [
+const STAGES: [Stage; 15] = [
+    ("capture", |s, _| Some(s.capture)),
     ("gate", |s, _| Some(s.gate)),
+    ("gate_cadence", |s, _| Some(s.blocked.cadence)),
+    ("gate_encoder", |s, _| Some(s.blocked.encoder)),
+    ("gate_network", |s, _| Some(s.blocked.network)),
     ("encode", |s, _| Some(s.encode)),
     ("pickup", |s, _| Some(s.taken)),
     ("send", |s, _| Some(s.send)),
@@ -79,6 +86,9 @@ const STAGES: [Stage; 10] = [
     ("delay", |s, delay| Some(s.network.min(delay?))),
     ("local", |s, delay| {
         Some(s.total().saturating_sub(s.network.min(delay?)))
+    }),
+    ("source", |s, delay| {
+        Some(s.capture + s.total().saturating_sub(s.network.min(delay?)))
     }),
 ];
 
@@ -218,7 +228,7 @@ fn write_frames(out: &mut impl Write, mode: &str, t: &Trial) -> std::io::Result<
             .map_or("NA", |(name, _)| *name);
         writeln!(
             out,
-            "\"{}\",{mode},{},{name},{},{},{},{},{},{},{},{}",
+            "\"{}\",{mode},{},{name},{},{},{},{},{},{},{},{},{}",
             t.scenario.name.replace('"', "\"\""),
             t.scenario.seed,
             f.taken_us,
@@ -228,7 +238,8 @@ fn write_frames(out: &mut impl Write, mode: &str, t: &Trial) -> std::io::Result<
             f.target_bps,
             f.pace_bps,
             or_na(f.sent_us),
-            or_na(f.depart_us)
+            or_na(f.depart_us),
+            f.fps
         )?;
     }
     Ok(())
@@ -280,6 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let (mut seeds, mut frames, mut measures) = (1u64, None, None);
     let (mut band, mut light, mut arrival) = (false, false, false);
+    let (mut steady, mut session_fps) = (false, None);
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
@@ -291,18 +303,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--measures") => measures = Some(std::fs::File::create(&value)?),
             Some("--band") => band = switch(&value)?,
             Some("--light") => light = switch(&value)?,
+            Some("--steady") => steady = switch(&value)?,
             Some("--arrival") => arrival = switch(&value)?,
+            Some("--session-fps") => session_fps = Some(value.parse::<u32>()?),
             Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
             Some(_) | None => {
                 return Err(
-                    "选项只有 --encode、--view、--output、--band、--light、--arrival、--frames、--measures、--seeds"
+                    "选项只有 --encode、--view、--output、--band、--light、--steady、--arrival、--session-fps、--frames、--measures、--seeds"
                         .into(),
                 )
             }
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--arrival on|off] [--frames 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--steady on|off] [--arrival on|off] [--session-fps N] [--frames 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -320,7 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         FRAMES.map(|(n, _)| group(n)).join(",")
     )?;
     if let Some(file) = &mut frames {
-        writeln!(file, "world,mode,seed,action,taken_us,key,bytes,wire_bytes,target_bps,pace_bps,sent_us,depart_us")?;
+        writeln!(file, "world,mode,seed,action,taken_us,key,bytes,wire_bytes,target_bps,pace_bps,sent_us,depart_us,fps")?;
     }
     let mut header = true;
     for path in args {
@@ -339,7 +353,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scenario.encode_output = output;
                 scenario.band_samples = band;
                 scenario.light_slots = light;
+                scenario.steady_slots = steady;
                 scenario.arrival_jitter = arrival;
+                scenario.session_fps =
+                    session_fps.unwrap_or(if arrival { 60 } else { file.session_fps });
                 if measures.is_some() {
                     (scenario.trace, scenario.trace_departures) = (true, true);
                 }

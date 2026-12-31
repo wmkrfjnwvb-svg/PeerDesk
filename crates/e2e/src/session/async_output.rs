@@ -286,12 +286,18 @@ impl Pair<'_> {
         if !self.active() {
             return Ok(());
         }
+        let ticked = self.host_tick.is_some_and(|at| at <= self.now);
+        if let Some(at) = self.host_tick.as_mut().filter(|_| ticked) {
+            // 错过的节拍不补
+            let missed = self.now.since(*at) / HOST_TICK_US;
+            *at = at.plus((missed + 1) * HOST_TICK_US);
+        }
         let wanted = self.encoding.hw().is_some_and(|hw| {
             hw.wants_attempt(self.now, || {
                 self.tx.transport_ready(self.now, &self.pacer, self.pacing)
             })
         });
-        if wanted {
+        if wanted || ticked {
             self.attempt_frame(net, false, None)?;
         }
         Ok(())

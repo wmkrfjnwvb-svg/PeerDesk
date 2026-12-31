@@ -27,8 +27,13 @@
 use std::collections::BTreeMap;
 
 mod async_output;
+mod gate;
+
+/// 被控端循环的节拍，也是屏幕刷新的间隔（微秒）。产品按 60 帧开会话，采集也按 60 帧要画面。
+const HOST_TICK_US: u64 = 1_000_000 / 60;
 
 use super::*;
+#[cfg(feature = "h264-plan-clock")]
 use peerdesk_core::media::planner::Recheck;
 use peerdesk_core::media::FeedbackEffect;
 use peerdesk_core::sim::Delivery;
@@ -348,6 +353,8 @@ struct Pair<'a> {
     interval: u64,
     /// 当前帧拍的标称时刻。只在画面变化不落在帧拍上时和采集时刻不同。
     beat: Time,
+    /// 下一次源变化的时刻，帧拍到了才采到它。
+    source_at: Time,
     profile: Stopwatch,
     decode_summary: decode_time::DecodeSummary,
     decoding: Option<decode_clock::Decoder>,
@@ -382,6 +389,11 @@ struct Pair<'a> {
     trace: Vec<String>,
     gate: (u32, u32, u32),
     waiting_since: Option<Time>,
+    /// `waiting_since` 那次变化从源头发生到被采到等了多久。
+    capture_wait: u64,
+    /// 被控端循环自走的节拍，变化不落在帧拍上时才有。
+    host_tick: Option<Time>,
+    blocked: gate::Gate,
     first_picture: Option<u64>,
     first_shown_psnr: Option<f64>,
     first: bool,
@@ -518,7 +530,7 @@ impl<'a> Pair<'a> {
         };
         let wall = std::time::Instant::now();
         let cfg = SenderConfig {
-            fps: s.fps,
+            fps: s.max_fps(),
             start_bps: s.start_bps,
             max_bps: s.max_bps,
             profile: s.profile,
@@ -591,6 +603,7 @@ impl<'a> Pair<'a> {
         tx.set_probe_ids(s.probe_ids);
         tx.set_band_samples(s.band_samples);
         tx.set_light_slots(s.light_slots);
+        tx.set_steady_slots(s.steady_slots);
         #[cfg(all(feature = "h264-plan-clock", feature = "h264-scroll-strip"))]
         let policy = peerdesk_core::media::planner::Policy {
             scroll: policy.scroll && strip_enabled,
@@ -612,6 +625,7 @@ impl<'a> Pair<'a> {
             extra: spec.extra,
             interval,
             beat: Time::ZERO,
+            source_at: Time::ZERO,
             profile,
             decode_summary: decode_time::DecodeSummary::default(),
             decoding,
@@ -651,6 +665,12 @@ impl<'a> Pair<'a> {
             gate: (0, 0, 0),
             // 源画面变了、控制端还没看到新画面：从哪个时刻开始等的。
             waiting_since: None,
+            capture_wait: 0,
+            // 节拍和屏幕刷新各走各的，相位按种子定
+            host_tick: s
+                .arrival_jitter
+                .then(|| Time(gate::mix(s.seed, 1 << 63) % HOST_TICK_US)),
+            blocked: gate::Gate::default(),
             // 会话开始到看到第一幅画面用了多久。
             first_picture: None,
             first_shown_psnr: None,
@@ -735,6 +755,7 @@ impl<'a> Pair<'a> {
             ),
             self.encoding.ready(),
             self.encoding.hw().and_then(async_output::HwOutput::wake_at),
+            self.host_tick,
             #[cfg(feature = "h264-plan-clock")]
             match self.retry {
                 Recheck::Cadence(at) | Recheck::Decoder(at) => Some(at),
@@ -807,6 +828,8 @@ impl<'a> Pair<'a> {
             return Ok(());
         };
         let now = self.now;
+        let source_wait = now.since(self.source_at);
+        let mut next_source = None;
         let video = self.motion.map(|clock| {
             let i = phase.frames - self.frames_left;
             self.interval = clock.time(i + 1) - clock.time(i);
@@ -815,10 +838,15 @@ impl<'a> Pair<'a> {
         if self.s.arrival_jitter && video.is_none() {
             let period = 1_000_000 / u64::from(self.s.fps);
             self.beat = self.beat.plus(period);
-            let next = self.beat.plus(self.arrival_offset(phase.action, period));
+            let source = self.beat.plus(self.arrival_offset(phase.action, period));
+            // 屏幕到下一次刷新才拿出新画面。内容比刷新快时跟着内容走
+            let refresh = HOST_TICK_US.min(period);
+            let next = Time((source.micros() / refresh + 1) * refresh);
             self.interval = next.since(now).max(1);
+            next_source = Some(source);
         }
         self.clock = Clock::InFrame(now.plus(self.interval));
+        self.source_at = next_source.unwrap_or_else(|| now.plus(self.interval));
         // 上一帧的编码耗时超过一个帧间隔时，到这里才编完
         self.release_encoded()?;
         self.frames_left = self.frames_left.saturating_sub(1);
@@ -837,6 +865,7 @@ impl<'a> Pair<'a> {
         let changed = moved || std::mem::take(&mut self.first);
         if changed && self.waiting_since.is_none() {
             self.waiting_since = Some(now);
+            self.capture_wait = source_wait;
         }
         self.pending |= changed;
         // 和产品一样：画面变了就告诉发送端（编不编这一帧另说），判断画面是不是停下了
@@ -844,6 +873,10 @@ impl<'a> Pair<'a> {
             #[cfg(feature = "h264-probe-text")]
             self.patch.changed();
             self.tx.screen_changed(now);
+        }
+        // 画面没变就没有采集回调，静止时靠自走的节拍问调度
+        if self.s.arrival_jitter && !changed {
+            return Ok(());
         }
         self.attempt_frame(net, changed, video)
     }
@@ -855,32 +888,7 @@ impl<'a> Pair<'a> {
         } else {
             self.beat.micros()
         };
-        let mut x = self
-            .s
-            .seed
-            .wrapping_add(step)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (x ^ (x >> 31)) % period.max(1)
-    }
-
-    /// 变化落在帧拍之间时，被控端的采集循环在下一拍重查没到节拍的变化。
-    fn beat_recheck(&self, plan: &peerdesk_core::media::planner::FramePlan) -> Recheck {
-        let waiting = self.s.arrival_jitter
-            && self.pending
-            && plan.recheck() == Recheck::Normal
-            && plan.opportunity().decision() == peerdesk_core::media::admission::Decision::Cadence;
-        if !waiting {
-            return plan.recheck();
-        }
-        let period = 1_000_000 / u64::from(self.s.fps);
-        let next = if self.beat > self.now {
-            self.beat
-        } else {
-            self.beat.plus(period)
-        };
-        Recheck::Cadence(next)
+        gate::mix(self.s.seed, step) % period.max(1)
     }
 
     /// 逐帧诊断打开时，开编前那一刻的预算快照。
@@ -936,12 +944,13 @@ impl<'a> Pair<'a> {
             .plan_frame(now, &self.pacer, self.pacing, capture, self.encoding.busy());
         #[cfg(feature = "h264-plan-clock")]
         self.arm_retry(plan.recheck());
-        let recheck = self.beat_recheck(&plan);
+        let recheck = plan.recheck();
         if let Some(hw) = self.encoding.hw_mut() {
             hw.asked(now, recheck);
         }
         let slot = plan.opportunity();
         let demand = plan.demand();
+        self.blocked.asked(now, self.pending, slot.decision());
         diag::event("admission", TraceKey::None, || {
             format!("changed={changed} demand={demand:?} slot={slot:?} queued_bytes={} flight_bytes={} fps={}",self.pacer.queued_bytes(),self.tx.in_flight(),self.tx.fps())
         });
@@ -985,6 +994,10 @@ impl<'a> Pair<'a> {
             }
         }
         if let Some(start) = plan.into_start() {
+            let blocked = self.blocked.start(now);
+            if let Some(stages) = self.stages.as_mut().filter(|_| self.pending) {
+                stages.waited(now, blocked);
+            }
             let budget = self.budget_trace();
             let rtt = self.nominal_rtt_us(net);
             if let Encoding::Delayed {
@@ -1294,7 +1307,7 @@ impl<'a> Pair<'a> {
                     self.now,
                     after.keyframes != before.keyframes,
                     after.video_bytes.saturating_sub(before.video_bytes),
-                    self.tx.rate_bps(),
+                    (self.tx.rate_bps(), self.tx.fps()),
                 );
             }
             if let Some(input) = pending.input {
@@ -1833,7 +1846,7 @@ impl<'a> Pair<'a> {
                 if let Some(stages) = &mut self.stages {
                     let mut records = self.decode_summary.records.iter().rev();
                     let decoding = records.find(|r| r.frame_id == frame_id).map(|r| r.started);
-                    stages.shown(frame_id, since, decoding, now);
+                    stages.shown(frame_id, (since, self.capture_wait), decoding, now);
                 }
                 if wait > FREEZE_US {
                     acc.freezes += 1;
