@@ -644,6 +644,8 @@ const OVERFLOW_DOWN_US: u64 = 2_000_000;
 ///   编码器线程用 [`encode_job`] 执行，结果交回 [`MediaSender::finish_frame`]。编码期间会话循环照常处理输入。
 pub struct MediaSender {
     plan_policy: planner::Policy,
+    /// 小帧少付间隔试验（见 [`Self::set_light_slots`]）。
+    light_slots: bool,
     timing: planner::Timing,
     cfg: SenderConfig,
     /// 编码器在这里时为 `Some`；放在别的线程时为 `None`，对它的通知攒在 `notes` 里随下一个任务带过去。
@@ -791,6 +793,7 @@ impl MediaSender {
             events: Vec::new(),
             clock: Time::ZERO,
             reports: false,
+            light_slots: false,
             idle_probe: false,
             next_probe: None,
             probe_gap: IDLE_PROBE_FIRST_US.saturating_mul(2),
@@ -1468,7 +1471,24 @@ impl MediaSender {
         if self.codec() != Codec::H264 || self.cfg.fps > 60 || self.governor.due(now) {
             return None;
         }
+        if self.light_slots {
+            return self.governor.content_slot().filter(|at| *at > now);
+        }
         self.governor.next_slot()
+    }
+
+    /// 小帧少付间隔试验，默认关。因内容装不进预算降了帧率之后，新变化只等上一帧实际用掉的那部分间隔
+    /// （见 [`FpsGovernor::content_slot`]）。静止补清仍按整拍，CPU 和远端解码的限制不变。
+    pub const fn set_light_slots(&mut self, on: bool) {
+        self.light_slots = on;
+    }
+
+    pub(super) fn light_due(&self, now: Time) -> bool {
+        self.light_slots
+            && self.governor.fit_limited()
+            && (self.reports || self.start_probe.is_none_or(|p| p.started.is_none()))
+            && self.governor.content_due(now)
+            && self.decode_retry_at(now).is_none()
     }
 
     /// 远端持续解码积压时，再取最新画面的最早时刻。没有计时回报时不加限制。

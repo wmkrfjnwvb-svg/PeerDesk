@@ -74,6 +74,8 @@ pub struct FpsGovernor {
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
     last_frame: Option<Time>,
+    /// 上一帧用掉了预算的多少（‰，封顶 1000）。大小还不知道时按用满算。
+    spent_permille: u32,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -103,6 +105,7 @@ impl FpsGovernor {
             recovery: Recovery::default(),
             calm_since: None,
             last_frame: None,
+            spent_permille: 1000,
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -138,6 +141,24 @@ impl FpsGovernor {
             .map(|at| at.plus(1_000_000 / u64::from(self.fps())))
     }
 
+    /// 内容变化的下一拍，按上一帧实际用掉的字节付间隔。
+    ///
+    /// 内容装不进预算才降的帧率是为了管住字节：上一帧只用了预算的百分之几，就只欠这一档间隔的百分之几。
+    /// 大帧照旧欠满一拍，所以每秒字节不超过原来的上限。间隔不短于 CPU 允许的帧率，CPU 降的档不放宽。
+    pub(crate) fn content_slot(&self) -> Option<Time> {
+        let full = 1_000_000 / u64::from(self.fps());
+        let floor = 1_000_000 / u64::from(self.cpu_fps.min(self.max_fps).max(1));
+        let owed = full.saturating_mul(u64::from(self.spent_permille)) / 1000;
+        self.last_frame.map(|at| at.plus(owed.max(floor).min(full)))
+    }
+
+    /// 内容变化到时间了吗，留的余量和 [`Self::due`] 相同。
+    pub(crate) fn content_due(&self, now: Time) -> bool {
+        self.last_frame
+            .zip(self.content_slot())
+            .is_none_or(|(at, slot)| now.since(at) >= slot.since(at).saturating_mul(9) / 10)
+    }
+
     /// 开始编一帧（帧间隔从这里算）。
     pub const fn on_start(&mut self, now: Time) {
         self.frame_start = Some(now);
@@ -147,6 +168,7 @@ impl FpsGovernor {
     /// 取回成品不再另占一拍，否则编好的画面要白等一个帧间隔。
     pub fn on_submit(&mut self, start: Time) {
         self.last_frame = Some(self.last_frame.map_or(start, |last| last.max(start)));
+        self.spent_permille = 1000;
     }
 
     /// 编完一帧：`encode_us` 是编码用的时间（不知道时给 0），`hardware` 是不是硬件编码，
@@ -170,6 +192,11 @@ impl FpsGovernor {
         let start = self.frame_start.take().unwrap_or(now);
         // 硬编成品稍后取回时，节拍已在提交时记过，不能被更早的时刻拉回去。
         self.last_frame = Some(self.last_frame.map_or(start, |last| last.max(start)));
+        self.spent_permille = size
+            .saturating_mul(1000)
+            .checked_div(budget)
+            .and_then(|spent| u32::try_from(spent).ok())
+            .map_or(1000, |spent| spent.min(1000));
         self.on_cpu(now, start, encode_us, hardware);
         self.on_fit(now, size, budget, qp);
         self.fps()
@@ -404,6 +431,67 @@ mod tests {
         g.on_frame(Time(8_000), 7_000, false, 100, 100, Some(30));
         assert!(g.due(Time(32_000)));
         assert_eq!(g.next_slot(), Some(Time(34_333)));
+    }
+
+    /// 连着三帧装不进预算，60 → 30。
+    fn lowered() -> FpsGovernor {
+        let mut g = FpsGovernor::new(60);
+        for i in 0..3 {
+            g.on_start(Time(i * 20_000));
+            g.on_frame(Time(i * 20_000 + 5_000), 5_000, true, 30_000, 10_000, None);
+        }
+        assert_eq!(g.fps(), 30);
+        g
+    }
+
+    #[test]
+    fn a_small_frame_owes_only_its_share_of_a_lowered_slot() {
+        let mut g = lowered();
+        // 刚发的是大帧：内容也要等满一拍
+        assert_eq!(g.content_slot(), Some(Time(73_333)));
+        assert!(!g.content_due(Time(60_000)));
+        g.on_start(Time(100_000));
+        g.on_frame(Time(105_000), 5_000, true, 1_000, 10_000, None);
+        // 只用了一成预算，但不短于 60 帧的一拍；补清仍按 30 帧
+        assert_eq!(g.content_slot(), Some(Time(116_666)));
+        assert!(g.content_due(Time(116_000)) && !g.due(Time(116_000)));
+        g.on_start(Time(200_000));
+        g.on_frame(Time(205_000), 5_000, true, 8_000, 10_000, None);
+        assert_eq!(g.content_slot(), Some(Time(226_666)));
+        // 新提交的大小还不知道，按用满算
+        g.on_submit(Time(230_000));
+        assert_eq!(g.content_slot(), Some(Time(263_333)));
+        // 没降档时两种节拍相同
+        let mut full = FpsGovernor::new(60);
+        full.on_start(Time::ZERO);
+        full.on_frame(Time(5_000), 5_000, true, 1, 10_000, None);
+        assert_eq!(full.content_slot(), full.next_slot());
+    }
+
+    #[test]
+    fn paying_by_bytes_never_exceeds_the_lowered_byte_rate() {
+        let budget = 10_000usize;
+        let mut g = lowered();
+        let (mut now, mut x, mut sent) = (1_000_000u64, 7u64, 0u64);
+        let from = now;
+        for _ in 0..2_000 {
+            while !g.content_due(Time(now)) {
+                now += 250;
+            }
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let size = usize::try_from((x >> 33) % 10_001).unwrap();
+            g.on_start(Time(now));
+            g.fit_fps = 30;
+            g.on_frame(Time(now), 0, true, size, budget, None);
+            g.fit_fps = 30;
+            sent += u64::try_from(size).unwrap();
+        }
+        // 原来的上限：每拍一份预算，含既有的 10% 提前量
+        let slots = (now - from) / 30_000 + 1;
+        assert!(
+            sent <= slots * u64::try_from(budget).unwrap(),
+            "{sent} {slots}"
+        );
     }
 
     #[test]

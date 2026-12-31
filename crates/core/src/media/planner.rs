@@ -784,6 +784,7 @@ impl MediaSender {
             // 成品在提交时已占过一拍。取回只受网络准入约束，不再等帧率节拍。
             due: self.due(now)
                 || pickup
+                || (demand.changed && self.light_due(now))
                 || (!encoding && self.pair_due(capture, grant, demand, now)),
             encoding,
             pacer_busy: local_queue_us > local_limit_us,
@@ -1385,6 +1386,28 @@ mod tests {
         let next = tx.plan_frame(Time(23_000), &pacer, true, Capture::OutputReady, false);
         assert!(next.into_start().is_none());
         assert!(!tx.due(Time(23_000)));
+    }
+
+    #[test]
+    fn a_light_slot_admits_a_change_but_never_static_refinement() {
+        let plan = |on: bool, capture: Capture| {
+            let mut tx = sender();
+            tx.set_reports(true);
+            tx.set_light_slots(on);
+            for i in 0..4 {
+                let (at, size) = (Time(i * 20_000), if i < 3 { 30_000 } else { 100 });
+                tx.governor.on_start(at);
+                tx.governor.on_frame(at, 0, true, size, 10_000, None);
+            }
+            assert!(tx.governor.fit_limited());
+            let pacer = Pacer::new(Time::ZERO);
+            tx.plan_frame(Time(92_000), &pacer, true, capture, false)
+                .opportunity()
+                .due
+        };
+        assert!(!plan(false, Capture::Changed));
+        assert!(plan(true, Capture::Changed));
+        assert!(!plan(true, Capture::Idle));
     }
 
     #[test]
