@@ -26,6 +26,8 @@
 
 use std::collections::BTreeMap;
 
+mod async_output;
+
 use super::*;
 #[cfg(feature = "h264-plan-clock")]
 use peerdesk_core::media::planner::Recheck;
@@ -265,6 +267,8 @@ enum Encoding {
         clock: encode_time::Sampler,
         pending: Option<Box<PendingEncode>>,
         captures: BTreeMap<u32, Time>,
+        /// 异步硬编模型；打开时任务走它，不用 `pending`。
+        hw: Option<Box<async_output::HwOutput>>,
     },
 }
 
@@ -272,31 +276,59 @@ struct PendingEncode {
     budget: Option<frame_path::BudgetTrace>,
     ready: Time,
     job: peerdesk_core::media::FrameJob,
-    input: CapturedInput,
+    /// 成品对应的源图；空手结束的异步任务没有。
+    input: Option<CapturedInput>,
+    /// 成品的采集时刻。阻塞模型就是任务开始；异步模型取回更早的提交时是那一次提交的时刻。
+    captured: Time,
     encoded: Option<peerdesk_core::video::EncodedFrame>,
     refine: peerdesk_core::video::RefineStatus,
     changed: bool,
     timing: peerdesk_core::video::EncodeTiming,
+    /// 异步硬编：硬件里还有没有没取走的提交。阻塞模型为 `None`。
+    awaiting: Option<bool>,
 }
 
 impl Encoding {
     fn busy(&self) -> bool {
         match self {
             Self::Inline => false,
-            Self::Delayed { pending, .. } => pending.is_some(),
+            Self::Delayed { pending, hw, .. } => {
+                pending.is_some() || hw.as_ref().is_some_and(|hw| hw.busy())
+            }
         }
     }
 
     fn ready(&self) -> Option<Time> {
         match self {
             Self::Inline => None,
+            Self::Delayed { hw: Some(hw), .. } => hw.due(),
             Self::Delayed { pending, .. } => pending.as_ref().map(|p| p.ready),
         }
     }
 
-    fn take_ready(&mut self, now: Time) -> Option<PendingEncode> {
+    fn hw(&self) -> Option<&async_output::HwOutput> {
         match self {
             Self::Inline => None,
+            Self::Delayed { hw, .. } => hw.as_deref(),
+        }
+    }
+
+    fn hw_mut(&mut self) -> Option<&mut async_output::HwOutput> {
+        match self {
+            Self::Inline => None,
+            Self::Delayed { hw, .. } => hw.as_deref_mut(),
+        }
+    }
+
+    /// `changed` 是会话手上还有没派发的变化（只有异步模型用）。
+    fn take_ready(&mut self, now: Time, changed: bool) -> Option<PendingEncode> {
+        match self {
+            Self::Inline => None,
+            Self::Delayed {
+                encoder,
+                hw: Some(hw),
+                ..
+            } => hw.finish(now, encoder.as_ref(), changed),
             Self::Delayed { pending, .. } => pending.take_if(|p| p.ready <= now).map(|p| *p),
         }
     }
@@ -381,6 +413,8 @@ struct Pair<'a> {
     encoding: Encoding,
     /// 每次画面变化到显示的等待（见 `Outcome::waits_us`）。
     waits_us: Vec<u64>,
+    /// 上面每次等待结束（显示出来）的时刻。
+    waits_end_us: Vec<u64>,
 }
 
 impl<'a> Pair<'a> {
@@ -396,6 +430,12 @@ impl<'a> Pair<'a> {
         if s.fps == 0 || s.phases.is_empty() {
             return Err(Error::InvalidArgument("帧率和阶段都不能为空"));
         }
+        let vt_async = s.encode_output == encode_output::EncodeOutput::VtAsync;
+        if vt_async && (s.encode_time == encode_time::EncodeTime::Zero || !s.codec.is_h264()) {
+            return Err(Error::InvalidArgument(
+                "异步硬编模型需要 H.264 和不为零的编码耗时",
+            ));
+        }
         let interval = 1_000_000 / u64::from(s.fps);
         let mut profile = Stopwatch::from_env();
         let tag = Arc::new(AtomicU64::new(0));
@@ -404,7 +444,9 @@ impl<'a> Pair<'a> {
         #[cfg(feature = "h264-scroll-strip")]
         let display = probe_text::delta::Display::default();
         #[cfg(feature = "h264-scroll-strip")]
+        // 产品的硬编成品没有同源证明，不走单包增量；异步模型照办
         let strip_enabled = s.temporal
+            && !vt_async
             && s.codec == CodecKind::H264
             && !matches!(s.encode_time, encode_time::EncodeTime::Zero)
             && s.decode_time == decode_time::DecodeTime::Zero;
@@ -487,6 +529,7 @@ impl<'a> Pair<'a> {
                     clock,
                     pending: None,
                     captures: BTreeMap::new(),
+                    hw: vt_async.then(Box::default),
                 },
             ),
             None => (MediaSender::new(cfg, encoder), Encoding::Inline),
@@ -582,7 +625,7 @@ impl<'a> Pair<'a> {
             #[cfg(feature = "h264-scroll-strip")]
             strip_enabled,
             #[cfg(feature = "h264-probe-text")]
-            patch: probe_text::Sender::new(s.temporal && s.codec == CodecKind::H264),
+            patch: probe_text::Sender::new(s.temporal && s.codec == CodecKind::H264 && !vt_async),
             seq: 0,
             fb_seq: 0,
             overall_wait: 0,
@@ -636,6 +679,7 @@ impl<'a> Pair<'a> {
             first_received: None,
             flow: flow::FlowLog::default(),
             waits_us: Vec::new(),
+            waits_end_us: Vec::new(),
         })
     }
 
@@ -675,6 +719,7 @@ impl<'a> Pair<'a> {
                 self.tx.dispatch_bps(self.now, &self.pacer, self.pacing),
             ),
             self.encoding.ready(),
+            self.encoding.hw().and_then(async_output::HwOutput::wake_at),
             #[cfg(feature = "h264-plan-clock")]
             match self.retry {
                 Recheck::Cadence(at) | Recheck::Decoder(at) => Some(at),
@@ -804,14 +849,22 @@ impl<'a> Pair<'a> {
         // 仿真只有源变化，没有真实输入序号，不能假装是 Interactive。
         let capture = if self.pending {
             Capture::Changed
+        } else if self.encoding.hw().is_some_and(|hw| hw.output_ready(now)) {
+            Capture::OutputReady
         } else {
             Capture::Idle
         };
+        if let Some(hw) = self.encoding.hw_mut().filter(|_| changed) {
+            hw.newer(now);
+        }
         let plan = self
             .tx
             .plan_frame(now, &self.pacer, self.pacing, capture, self.encoding.busy());
         #[cfg(feature = "h264-plan-clock")]
         self.arm_retry(plan.recheck());
+        if let Some(hw) = self.encoding.hw_mut() {
+            hw.asked(now, plan.recheck());
+        }
         let slot = plan.opportunity();
         let demand = plan.demand();
         diag::event("admission", TraceKey::None, || {
@@ -872,6 +925,19 @@ impl<'a> Pair<'a> {
             if let Encoding::Delayed {
                 encoder,
                 clock,
+                hw: Some(hw),
+                ..
+            } = &mut self.encoding
+            {
+                let job = self.tx.start_frame(start, rtt);
+                let changed = std::mem::take(&mut self.pending);
+                let input = self.stage.capture_input()?;
+                let encoding = self.profile.start();
+                hw.start(encoder.as_mut(), clock, job, input, changed, budget)?;
+                self.profile.stop(Part::Encode, encoding);
+            } else if let Encoding::Delayed {
+                encoder,
+                clock,
                 pending,
                 ..
             } = &mut self.encoding
@@ -925,12 +991,14 @@ impl<'a> Pair<'a> {
                 *pending = Some(Box::new(PendingEncode {
                     budget,
                     ready: now.plus(clock.next_us()),
+                    captured: job.started,
                     job,
-                    input,
+                    input: Some(input),
                     encoded,
                     refine,
                     changed,
                     timing,
+                    awaiting: None,
                 }));
             } else {
                 let before = self.tx.stats();
@@ -1007,7 +1075,7 @@ impl<'a> Pair<'a> {
             && self.s.temporal
             && self.s.codec == CodecKind::H264
             && self.motion.is_none()
-            && matches!(self.encoding, Encoding::Delayed { .. })
+            && matches!(self.encoding, Encoding::Delayed { hw: None, .. })
         {
             self.retry = match retry {
                 Recheck::Cadence(at) | Recheck::Decoder(at) if at > self.now && at < end => retry,
@@ -1079,37 +1147,44 @@ impl<'a> Pair<'a> {
 
     /// 到模型完成时刻才登记关键帧、在途字节、ACK 计时和下一次静止探测。
     fn release_encoded(&mut self) -> Result<bool, Error> {
-        let Some(pending) = self.encoding.take_ready(self.now) else {
+        let Some(pending) = self.encoding.take_ready(self.now, self.pending) else {
             return Ok(false);
         };
-        // 使用任务预定服务时间，不计入晚唤醒额外造成的调度延迟。
-        // 压力模型的服务时间是假设，不代表硬件 CPU 实测。
-        let service_us = pending.ready.since(pending.job.started);
-        self.tx
-            .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
+        if let Some(awaiting) = pending.awaiting {
+            self.tx.set_output_pending(awaiting);
+            self.tx.set_encode_time(async_output::BUSY_US, true);
+        } else {
+            // 使用任务预定服务时间，不计入晚唤醒额外造成的调度延迟。
+            // 压力模型的服务时间是假设，不代表硬件 CPU 实测。
+            let service_us = pending.ready.since(pending.job.started);
+            self.tx
+                .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
+        }
         let before = self.tx.stats();
         let refinement = pending.budget.as_ref().and_then(|b| b.plan.refinement);
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {
-            path.encoded(
-                self.now,
-                &pending.job,
-                encoded,
-                pending.timing,
-                pending.budget,
-            );
+            // 逐帧表的采集时刻跟着成品走；阻塞模型两者相等
+            let job = peerdesk_core::media::FrameJob {
+                started: pending.captured,
+                ..pending.job.clone()
+            };
+            path.encoded(self.now, &job, encoded, pending.timing, pending.budget);
         }
         let hint = match (&mut self.source_history, &pending.input) {
-            (Some(history), CapturedInput::Pixels(rgb)) => {
+            // 产品不给硬编成品做同源证明
+            (Some(history), Some(CapturedInput::Pixels(rgb))) if pending.awaiting.is_none() => {
                 history.for_frame(pending.job.frame_id, rgb, pending.encoded.as_ref())
             }
             _ => None,
         };
-        let out = self.tx.finish_with_hint(
+        // 异步模型和产品一样附上任务看到的变化；阻塞模型保持原样
+        let out = self.tx.finish_capture(
             self.now,
             &pending.job,
             pending.encoded,
             pending.refine,
             hint,
+            pending.awaiting.is_some() && pending.changed,
         )?;
 
         self.counter.after(self.tx.rate_bps(), self.tx.fps());
@@ -1129,10 +1204,11 @@ impl<'a> Pair<'a> {
                     .publish(self.now, pending.job.frame_id, &self.tx, &out, refinement);
             }
             if let Encoding::Delayed { captures, .. } = &mut self.encoding {
-                captures.insert(pending.job.frame_id, pending.job.started);
+                captures.insert(pending.job.frame_id, pending.captured);
             }
-            self.stage
-                .remember_input(pending.job.frame_id, pending.input)?;
+            if let Some(input) = pending.input {
+                self.stage.remember_input(pending.job.frame_id, input)?;
+            }
             if self.trace_events {
                 let bytes: usize = out.iter().map(|o| o.body.len()).sum();
                 if bytes > 4_000 {
@@ -1655,6 +1731,7 @@ impl<'a> Pair<'a> {
             } else {
                 acc.max_wait = acc.max_wait.max(wait);
                 self.waits_us.push(wait);
+                self.waits_end_us.push(now.micros());
                 if wait > FREEZE_US {
                     acc.freezes += 1;
                     if self.trace_events {
@@ -1893,6 +1970,8 @@ impl<'a> Pair<'a> {
             first_received_us: self.first_received.map(Time::micros),
             flow: std::mem::take(&mut self.flow),
             waits_us: std::mem::take(&mut self.waits_us),
+            waits_end_us: std::mem::take(&mut self.waits_end_us),
+            encode_output: self.encoding.hw_mut().map(async_output::HwOutput::take_log),
         };
         if self.profile.on {
             use std::io::Write as _;
@@ -2088,9 +2167,10 @@ fn drive<N: Wire>(
                 p.deliver(&mut net, d.to, size, &header, body)?;
             }
         }
-        #[cfg(feature = "h264-plan-clock")]
         for p in &mut pairs {
+            #[cfg(feature = "h264-plan-clock")]
             p.retry_pending(&mut net)?;
+            p.serve_output(&mut net)?;
         }
     }
     Ok(pairs
@@ -3115,4 +3195,6 @@ mod tests {
     mod decode_clock_tests;
 
     mod encode_governor_tests;
+
+    mod async_output_tests;
 }

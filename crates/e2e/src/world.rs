@@ -20,6 +20,7 @@ mod layout2;
 
 use crate::content::Action;
 use crate::decode_time::DecodeTime;
+use crate::encode_output::EncodeOutput;
 use crate::encode_time::EncodeTime;
 use crate::{
     ByteModelKind, ByteNoise, CodecKind, EstimatorKind, NetworkPlan, Outcome, Phase, Scenario,
@@ -264,6 +265,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         byte_model,
         byte_noise,
         encode_time,
+        encode_output,
         decode_time,
     } = s;
     if *withhold_confirmations {
@@ -298,6 +300,10 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     // 编码耗时也是后来加的键，同样只在不是默认（按 0 算）时写
     if *encode_time != EncodeTime::Zero {
         w.put("encode_time", &encode_time.name())?;
+    }
+    // 成品交回方式同样只在不是默认（阻塞）时写
+    if *encode_output != EncodeOutput::Blocking {
+        w.put("encode_output", encode_output.name())?;
     }
     if *decode_time != DecodeTime::Zero {
         w.put("decode_time", &decode_time.name())?;
@@ -399,6 +405,16 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     } else {
         EncodeTime::Zero
     };
+    let encode_output = if kv.has("encode_output") {
+        let text = kv.take("encode_output")?;
+        EncodeOutput::parse(&text).ok_or_else(|| {
+            WorldError::Format(format!(
+                "encode_output 认不出：{text}（只能是 blocking 或 vt-async）"
+            ))
+        })?
+    } else {
+        EncodeOutput::Blocking
+    };
     let decode_time = if kv.has("decode_time") {
         let text = kv.take("decode_time")?;
         DecodeTime::parse(&text)
@@ -499,6 +515,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.byte_model = byte_model;
     s.byte_noise = byte_noise;
     s.encode_time = encode_time;
+    s.encode_output = encode_output;
     s.decode_time = decode_time;
     Ok(s)
 }
@@ -1200,6 +1217,23 @@ mod tests {
         assert_ne!(hash(&text), hash(&plain));
         let bad = text.replace("openh264-office/7000", "lognormal");
         assert!(from_text(&bad).is_err());
+    }
+
+    /// 成品交回方式的键：默认时不写，哈希不变；打开时能读回；认不出的写法拒绝。
+    #[test]
+    fn encode_output_is_written_only_when_it_is_on() {
+        let mut s = Scenario::fixed("enc", phases());
+        s.encode_time = EncodeTime::Openh264Office { median_us: 26_000 };
+        let plain = to_text(&s).unwrap();
+        assert!(!plain.contains("encode_output"), "{plain}");
+        s.encode_output = EncodeOutput::VtAsync;
+        let text = to_text(&s).unwrap();
+        assert!(text.contains("\nencode_output vt-async\n"), "{text}");
+        let back = from_text(&text).unwrap();
+        assert_eq!(back.encode_output, EncodeOutput::VtAsync);
+        assert_eq!(to_text(&back).unwrap(), text);
+        assert_ne!(hash(&text), hash(&plain));
+        assert!(from_text(&text.replace("vt-async", "async")).is_err());
     }
 
     /// 扰动的键：默认时不写（老的世界文件、默认场景的哈希都不变），不是默认时写出来能读回；

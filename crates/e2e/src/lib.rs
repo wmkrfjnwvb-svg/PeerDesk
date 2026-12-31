@@ -13,6 +13,7 @@ pub mod content;
 mod decode_clock;
 pub mod decode_time;
 mod departures;
+pub mod encode_output;
 pub mod encode_time;
 pub mod flow;
 pub mod frame_path;
@@ -421,6 +422,8 @@ pub struct Scenario {
     pub byte_noise: ByteNoise,
     /// 编码耗时（帧出发时刻）模型，默认按 0 算（见 [`encode_time`]）。
     pub encode_time: encode_time::EncodeTime,
+    /// 编码成品怎么交回会话，默认阻塞到编完（见 [`encode_output`]）。
+    pub encode_output: encode_output::EncodeOutput,
     /// 接收端服务时钟；Zero 保持原有 L1 同步解码路径。
     pub decode_time: decode_time::DecodeTime,
 }
@@ -472,6 +475,7 @@ impl Scenario {
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
+            encode_output: encode_output::EncodeOutput::Blocking,
             decode_time: decode_time::DecodeTime::Zero,
         }
     }
@@ -771,6 +775,11 @@ pub struct Outcome {
     /// 每次画面变化到显示出来等了多久（微秒，按显示的先后；第一幅画面不算）。A3 的“卡顿”和“画面延迟”从它算
     /// （`docs/research/Q-redesign/a3-plan.md` 第 15 节）。**不进指纹**。
     pub waits_us: Vec<u64>,
+    /// 和 [`Self::waits_us`] 一一对应：显示出来的时刻（微秒），减去等待就是画面变化的时刻。**不进指纹**。
+    pub waits_end_us: Vec<u64>,
+    /// 异步硬编模型（[`Scenario::encode_output`]）里每个成品“提交到就绪”“就绪到取走”的时间；没打开时为 `None`。
+    /// **不进指纹**。
+    pub encode_output: Option<encode_output::OutputLog>,
 }
 
 /// 两秒一个窗口（对账时比每个窗口发了多少字节，见 `a1-plan.md` 第 4 节）。
@@ -1120,6 +1129,14 @@ enum CapturedInput {
 }
 
 impl CapturedInput {
+    /// 源画面的尺寸。
+    fn size(&self) -> (u16, u16) {
+        match self {
+            Self::Pixels(screen) => (screen.width(), screen.height()),
+            Self::Described(content) => content.size,
+        }
+    }
+
     fn encode(
         &self,
         encoder: &mut dyn VideoEncoder,
@@ -2011,6 +2028,11 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.encode_time != encode_time::EncodeTime::Zero {
         model.push_str(" enc-");
         model.push_str(&s.encode_time.name());
+    }
+    // 成品交回方式同理
+    if s.encode_output != encode_output::EncodeOutput::Blocking {
+        model.push_str(" out-");
+        model.push_str(s.encode_output.name());
     }
     format!(
         "{} {}x{} fps{} {} {} seed{} max{} start{} pace{} probe{}{}{model} {:?} {:016x}\n",

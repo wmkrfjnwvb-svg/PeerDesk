@@ -1,0 +1,201 @@
+//! 异步硬编接进会话循环：驱动真实的 `MediaSender` 和真实的 H.264，用固定的耗时核对每一次派发。
+
+use super::*;
+use encode_output::{EncodeOutput, OutputLog, LIMIT_US, NORMAL_US};
+
+fn scenario(name: &str, phases: &[(Action, u32)], median_us: u32) -> Scenario {
+    let phases = phases
+        .iter()
+        .map(|&(action, frames)| Phase { action, frames })
+        .collect();
+    let mut s = completion_scenario(name, phases, median_us);
+    s.encode_output = EncodeOutput::VtAsync;
+    s
+}
+
+fn simulate(s: &Scenario) -> (Outcome, OutputLog) {
+    let o = run(s).unwrap();
+    assert_eq!(o.bad, 0, "真实 H.264 必须都能解");
+    let log = o.encode_output.clone().unwrap();
+    // 每个成品恰好发成一帧，按提交顺序取走
+    assert_eq!(log.waits.len(), usize::try_from(o.frames).unwrap());
+    assert!(log
+        .waits
+        .windows(2)
+        .all(|w| w[0].submitted_us < w[1].submitted_us));
+    (o, log)
+}
+
+#[test]
+fn short_encodes_return_with_their_own_job() {
+    // 形状的最大值约 2.06 倍中位：8 ms 时最多 16.5 ms，窗口内都出得来
+    let (o, log) = simulate(&scenario("fast", &[(Action::Scrolling, 60)], 8_000));
+    assert!(o.frames >= 50, "{}", o.frames);
+    assert!(log.waits.iter().all(|w| w.submit_to_ready_us <= NORMAL_US));
+    assert!(log.waits.iter().all(|w| w.ready_to_taken_us == 0));
+    assert_eq!(
+        (log.empty_jobs, log.earlier_outputs, log.untaken),
+        (0, 0, 0)
+    );
+}
+
+/// 逐步推进一对端点，在每次任务结束、成品就绪附近检查状态。
+struct Rig<'a> {
+    p: Pair<'a>,
+    net: Shared<Net<Packet>>,
+    steps: Steps<Link>,
+}
+
+impl<'a> Rig<'a> {
+    fn new(s: &'a Scenario) -> Self {
+        let spec = Spec {
+            motion: None,
+            s,
+            start: Time::ZERO,
+            reverse: false,
+            extra: 0,
+        };
+        let NetworkPlan::Layout1(links) = &s.network else {
+            panic!("布局 1");
+        };
+        Self {
+            p: Pair::new(&spec, 0, false).unwrap(),
+            net: Shared::new(Net::new(s.seed), vec![0]),
+            steps: Steps::new(links.clone()),
+        }
+    }
+
+    /// 和 `drive` 同样的先后，走一轮。
+    fn step(&mut self) {
+        let boundary = self.p.boundary().unwrap();
+        let when = [self.p.next_timer(), self.net.peek_time()]
+            .into_iter()
+            .flatten()
+            .fold(boundary, Time::min);
+        self.net.advance_to(when);
+        self.p.arrive_at(when);
+        if when == boundary {
+            self.p.on_boundary(&mut self.net, &mut self.steps).unwrap();
+            return;
+        }
+        self.p.wake(&mut self.net).unwrap();
+        while self.net.peek_time().is_some_and(|t| t <= when) {
+            let d = self.net.pop().unwrap();
+            let (header, body) = decode_datagram(&d.payload.bytes).unwrap();
+            let size = d.payload.bytes.len();
+            self.p
+                .deliver(&mut self.net, d.to, size, &header, body)
+                .unwrap();
+        }
+        self.p.serve_output(&mut self.net).unwrap();
+    }
+
+    fn until(&mut self, mut stop: impl FnMut(&Pair<'_>) -> bool) {
+        for _ in 0..10_000 {
+            self.step();
+            if stop(&self.p) {
+                return;
+            }
+        }
+        panic!("没有等到");
+    }
+}
+
+#[test]
+fn late_output_wakes_an_idle_session() {
+    // 只有首图有变化。帧间隔 1 秒，常规节拍不会来帮忙取
+    let mut s = scenario("late", &[(Action::Idle, 2)], 80_000);
+    s.fps = 1;
+    let delay = encode_time::Sampler::new(s.encode_time, s.seed, 0)
+        .unwrap()
+        .next_us();
+    assert!(delay > LIMIT_US);
+    let mut rig = Rig::new(&s);
+    rig.step();
+    assert!(rig.p.encoding.busy());
+    rig.until(|p| !p.encoding.busy());
+    assert_eq!(rig.p.now, Time(LIMIT_US), "没有新画面，等满上限后空手结束");
+    assert_eq!(rig.p.tx.stats().frames, 0);
+    assert!(!rig.p.pending);
+    rig.until(|p| p.now >= Time(delay));
+    assert_eq!(rig.p.now, Time(delay), "就绪的那一刻被唤醒");
+    // 首图取回之前，没变的画面也会再提交一遍（产品没开“首图试取”时如此），带回的是第一次的成品
+    rig.until(|p| p.tx.stats().frames == 1);
+    assert_eq!(rig.p.now, Time(delay));
+    let log = rig.p.encoding.hw_mut().unwrap().take_log();
+    assert_eq!(log.waits.len(), 1);
+    assert_eq!(log.waits[0].submitted_us, 0);
+    assert_eq!(log.waits[0].submit_to_ready_us, delay);
+    assert_eq!((log.empty_jobs, log.earlier_outputs), (1, 1));
+}
+
+#[test]
+fn pending_changes_take_the_previous_output_one_behind() {
+    // 每帧都变，每次都等不到：手上总有下一个变化，任务带回的是上一次提交
+    let s = scenario("behind", &[(Action::Scrolling, 90)], 45_000);
+    let (o, log) = simulate(&s);
+    assert!(log.empty_jobs > 0 && log.earlier_outputs > 20, "{log:?}");
+    assert!(log.waits.iter().any(|w| w.ready_to_taken_us > 0));
+    // 采集到显示从成品自己的提交算起，不能短于它的“提交到就绪”
+    let least = log
+        .waits
+        .iter()
+        .map(|w| w.submit_to_ready_us)
+        .min()
+        .unwrap();
+    assert!(o.phases[0].latency_ms.0 >= least as f64 / 1_000.0);
+    assert_eq!(o.waits_us.len(), o.waits_end_us.len());
+}
+
+#[test]
+fn a_change_during_the_wait_ends_the_job_at_the_normal_window() {
+    let mut s = scenario("newer", &[(Action::Scrolling, 60)], 200_000);
+    // 帧间隔 10 ms：等待期间一定有更新的画面
+    s.fps = 100;
+    let mut rig = Rig::new(&s);
+    rig.step();
+    rig.until(|p| p.now > Time::ZERO && p.encoding.ready() != Some(Time(LIMIT_US)));
+    assert_eq!(rig.p.now, Time(10_000));
+    assert_eq!(rig.p.encoding.ready(), Some(Time(NORMAL_US)));
+}
+
+#[test]
+fn everything_submitted_is_taken_once_the_screen_stops() {
+    let s = scenario(
+        "settle",
+        &[(Action::Scrolling, 30), (Action::Idle, 60)],
+        45_000,
+    );
+    let (o, log) = simulate(&s);
+    assert_eq!(log.untaken, 0, "{log:?}");
+    // 首图以后从低尺寸升回原尺寸时重开编码会话，旧会话里的那一帧作废
+    assert!(log.discarded <= 1, "{log:?}");
+    assert!(o.phases[1].sharp_ms.is_some(), "停下后仍要补清晰");
+}
+
+#[test]
+fn model_needs_a_real_encode_time() {
+    let mut s = scenario("bad", &[(Action::Idle, 1)], 26_000);
+    s.encode_time = encode_time::EncodeTime::Zero;
+    assert!(run(&s).is_err());
+}
+
+/// 关着的时候和写死的旧基准一致：W18 前两个阶段（指针、滚动）各取 1 秒。
+#[test]
+fn off_is_the_default_and_leaves_no_trace() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/office-1223/W18.world");
+    let mut s = world::World::load(std::path::Path::new(path))
+        .unwrap()
+        .scenario;
+    assert_eq!(s.encode_output, EncodeOutput::Blocking);
+    s.phases.truncate(2);
+    for p in &mut s.phases {
+        p.frames = 30;
+    }
+    let o = run(&s).unwrap();
+    assert!(o.encode_output.is_none());
+    assert_eq!(fingerprint(&o), W18_HEAD_FINGERPRINT);
+}
+
+/// 加异步模型之前的提交（a7895fd0）上算出来的指纹。
+const W18_HEAD_FINGERPRINT: u64 = 0xd328_9b19_66a1_5ced;

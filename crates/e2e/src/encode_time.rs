@@ -72,6 +72,15 @@ impl EncodeTime {
         }
     }
 
+    /// 形状不变，把中位换成 `median_us`（微秒）；没有形状的（按 0 算）用 openh264 办公内容的形状。
+    #[must_use]
+    pub const fn with_median(self, median_us: u32) -> Self {
+        match self {
+            Self::Zero | Self::Openh264Office { .. } => Self::Openh264Office { median_us },
+            Self::QsvWindows { .. } => Self::QsvWindows { median_us },
+        }
+    }
+
     /// 从世界文件的写法读回；认不出时为 `None`。
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
@@ -156,6 +165,14 @@ mod tests {
         assert_eq!(EncodeTime::parse("qsv-windows/x"), None);
         assert_eq!(EncodeTime::parse("lognormal"), None);
         assert_eq!(EncodeTime::default(), EncodeTime::Zero);
+        for (from, to) in [
+            ("zero", "openh264-office/26000"),
+            ("openh264-office/7000", "openh264-office/26000"),
+            ("qsv-windows/17107", "qsv-windows/26000"),
+        ] {
+            let scaled = EncodeTime::parse(from).unwrap().with_median(26_000);
+            assert_eq!(scaled.name(), to);
+        }
     }
 
     #[test]

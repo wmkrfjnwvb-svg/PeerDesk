@@ -2,11 +2,14 @@
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
+//! 只要有一个世界打开异步硬编（`encode_output vt-async`），每行末尾就多出 vt_ 开头的列：成品“提交到就绪”
+//! “就绪到取走”的分布，单位 µs，是会话值，各行重复；没打开的世界填 NA。都没打开时表头和各行与以前相同。
 //! 没有新显示时仍保留等待和冻结记录，不能用上阶段的画质或空样本的零延迟判达标。
 
 use std::io::{self, Write};
 use std::path::Path;
 
+use peerdesk_e2e::encode_output::{EncodeOutput, Spread};
 use peerdesk_e2e::quality::Event;
 use peerdesk_e2e::world::World;
 use peerdesk_e2e::{CodecKind, Outcome};
@@ -16,6 +19,27 @@ const HEADER: &str =
 source_frames,duration_us,frames_shown,displayed_fps,sent_datagram_bytes,sent_datagram_bps,\
 first_picture_ms,first_shown_psnr,sharp_ms,shown_psnr_p10,shown_psnr_p50,end_psnr,blurry_ms,\
 capture_to_display_p50_ms,capture_to_display_p95_ms,max_wait_ms,freezes,session_bad";
+
+const ASYNC_HEADER: &str = ",vt_outputs,vt_submit_to_ready_mean_us,vt_submit_to_ready_p50_us,\
+vt_submit_to_ready_p95_us,vt_submit_to_ready_max_us,vt_ready_to_taken_mean_us,\
+vt_ready_to_taken_p50_us,vt_ready_to_taken_p95_us,vt_ready_to_taken_max_us";
+
+/// 异步硬编的附加列，带前导逗号。没有成品时个数为 0、时间为 NA。
+fn async_columns(outcome: &Outcome) -> String {
+    let log = outcome.encode_output.as_ref();
+    let count = log.map_or_else(|| "NA".into(), |l| l.waits.len().to_string());
+    let spread = |s: Option<Spread>| {
+        s.map_or_else(
+            || "NA,NA,NA,NA".into(),
+            |s| format!("{},{},{},{}", s.mean_us, s.p50_us, s.p95_us, s.max_us),
+        )
+    };
+    format!(
+        ",{count},{},{}",
+        spread(log.and_then(|l| l.submit_to_ready())),
+        spread(log.and_then(|l| l.ready_to_taken()))
+    )
+}
 
 fn value(x: Option<f64>) -> String {
     x.filter(|v| v.is_finite())
@@ -148,7 +172,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let mut output = io::stdout().lock();
-    writeln!(output, "{HEADER}")?;
+    let paths: Vec<_> = paths.collect();
+    // 读不进来的文件留给下面按顺序报错
+    let has_async = paths.iter().any(|path| {
+        World::load(Path::new(path))
+            .is_ok_and(|w| w.scenario.encode_output != EncodeOutput::Blocking)
+    });
+    let extra = if has_async { ASYNC_HEADER } else { "" };
+    writeln!(output, "{HEADER}{extra}")?;
     for path in paths {
         let mut world = World::load(Path::new(&path))?;
         if world.scenario.codec != CodecKind::H264 {
@@ -177,8 +208,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(writer) = &mut decode {
             write_decode(writer, &world, &outcome)?;
         }
+        let extra = if has_async {
+            async_columns(&outcome)
+        } else {
+            String::new()
+        };
         for row in rows(&world, &outcome) {
-            writeln!(output, "{row}")?;
+            writeln!(output, "{row}{extra}")?;
         }
     }
     if let Some(mut writer) = frames {
@@ -241,6 +277,25 @@ mod tests {
         });
         write_decode(&mut bytes, &world, &outcome)?;
         assert_eq!(bytes, b"abc,3,1,6,106,70,100,false,false\n");
+        Ok(())
+    }
+
+    #[test]
+    fn async_columns_match_their_header() -> Result<(), Box<dyn std::error::Error>> {
+        use peerdesk_e2e::encode_time::EncodeTime;
+        let columns = |s: &str| s.split(',').count();
+        let mut world = fixture();
+        let off = async_columns(&world.run()?);
+        assert_eq!(columns(&off), columns(ASYNC_HEADER));
+        assert!(off.split(',').skip(1).all(|v| v == "NA"));
+        world.scenario.encode_time = EncodeTime::Openh264Office { median_us: 26_000 };
+        world.scenario.encode_output = EncodeOutput::VtAsync;
+        let outcome = world.run()?;
+        let on = async_columns(&outcome);
+        assert_eq!(columns(&on), columns(ASYNC_HEADER));
+        let log = outcome.encode_output.ok_or("没有观测")?;
+        assert!(!log.waits.is_empty());
+        assert!(on.starts_with(&format!(",{},", log.waits.len())));
         Ok(())
     }
 
