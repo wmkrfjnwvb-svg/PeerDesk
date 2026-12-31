@@ -420,6 +420,11 @@ pub struct Scenario {
     pub probe_ids: bool,
     /// 容量回落试验（见 [`peerdesk_core::media::MediaSender::set_band_samples`]），默认关。
     pub band_samples: bool,
+    /// 小帧少付间隔试验（见 [`peerdesk_core::media::MediaSender::set_light_slots`]），默认关。
+    pub light_slots: bool,
+    /// 画面变化不再正好落在帧拍上：每次按种子推迟不到一个帧间隔，视频整段推迟同样多。
+    /// 节拍没到的变化在下一个帧拍重查，和被控端的采集循环一样。默认关，只对异步硬编模型有重查。
+    pub arrival_jitter: bool,
     /// 假后端的字节模型（只对 [`CodecKind::H264L05`]、[`CodecKind::H264L0`] 有意义）。默认是占位模型。
     pub byte_model: ByteModelKind,
     /// 字节模型的扰动（默认是模型自己的做法；占位模型只能是默认）。
@@ -477,6 +482,8 @@ impl Scenario {
             policy: ContentPolicy::OFFICE,
             probe_ids: true,
             band_samples: false,
+            light_slots: false,
+            arrival_jitter: false,
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
@@ -2046,6 +2053,12 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if s.band_samples {
         model.push_str(" band-samples");
+    }
+    if s.light_slots {
+        model.push_str(" light-slots");
+    }
+    if s.arrival_jitter {
+        model.push_str(" arrival-jitter");
     }
     // 真机解码耗时同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(

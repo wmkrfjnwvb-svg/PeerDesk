@@ -5,6 +5,8 @@
 //! - `--view`：控制端解码耗时，默认 `zero`；还有 `readback`、`direct`；
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
 //! - `--frames 文件`：另写一张逐帧表；
+//! - `--light on`：打开小帧少付间隔试验，默认 `off`；
+//! - `--arrival on`：画面变化不落在帧拍上，默认 `off`；
 //! - `--band on`：打开容量回落试验，默认 `off`；
 //! - `--measures 文件`：另写一张容量估计的逐次测量表；
 //! - `--seeds N`：从世界自己的种子起连跑 N 个，样本合在一起统计，计数相加。
@@ -252,6 +254,14 @@ fn write_measures(out: &mut impl Write, header: &mut bool, t: &Trial) -> std::io
     Ok(())
 }
 
+fn switch(value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("只能是 on 或 off：{value}")),
+    }
+}
+
 /// 逗号隔开的一列值。
 fn list<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, String> {
     text.split(',')
@@ -268,7 +278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         EncodeOutput::VtAsyncNoCollect,
         EncodeOutput::VtAsync,
     ];
-    let (mut seeds, mut frames, mut measures, mut band) = (1u64, None, None, false);
+    let (mut seeds, mut frames, mut measures) = (1u64, None, None);
+    let (mut band, mut light, mut arrival) = (false, false, false);
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
@@ -278,24 +289,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--output") => outputs = list(&value, EncodeOutput::parse)?,
             Some("--frames") => frames = Some(std::fs::File::create(&value)?),
             Some("--measures") => measures = Some(std::fs::File::create(&value)?),
-            Some("--band") => {
-                band = match value.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err("--band 只能是 on 或 off".into()),
-                }
-            }
+            Some("--band") => band = switch(&value)?,
+            Some("--light") => light = switch(&value)?,
+            Some("--arrival") => arrival = switch(&value)?,
             Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
             Some(_) | None => {
                 return Err(
-                    "选项只有 --encode、--view、--output、--band、--frames、--measures、--seeds"
+                    "选项只有 --encode、--view、--output、--band、--light、--arrival、--frames、--measures、--seeds"
                         .into(),
                 )
             }
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--frames 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--arrival on|off] [--frames 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -331,6 +338,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scenario.decode_time = view;
                 scenario.encode_output = output;
                 scenario.band_samples = band;
+                scenario.light_slots = light;
+                scenario.arrival_jitter = arrival;
                 if measures.is_some() {
                     (scenario.trace, scenario.trace_departures) = (true, true);
                 }

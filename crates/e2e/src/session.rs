@@ -29,7 +29,6 @@ use std::collections::BTreeMap;
 mod async_output;
 
 use super::*;
-#[cfg(feature = "h264-plan-clock")]
 use peerdesk_core::media::planner::Recheck;
 use peerdesk_core::media::FeedbackEffect;
 use peerdesk_core::sim::Delivery;
@@ -347,6 +346,8 @@ struct Pair<'a> {
     start: Time,
     extra: u64,
     interval: u64,
+    /// 当前帧拍的标称时刻。只在画面变化不落在帧拍上时和采集时刻不同。
+    beat: Time,
     profile: Stopwatch,
     decode_summary: decode_time::DecodeSummary,
     decoding: Option<decode_clock::Decoder>,
@@ -589,6 +590,7 @@ impl<'a> Pair<'a> {
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
         tx.set_band_samples(s.band_samples);
+        tx.set_light_slots(s.light_slots);
         #[cfg(all(feature = "h264-plan-clock", feature = "h264-scroll-strip"))]
         let policy = peerdesk_core::media::planner::Policy {
             scroll: policy.scroll && strip_enabled,
@@ -609,6 +611,7 @@ impl<'a> Pair<'a> {
             opportunities: Vec::new(),
             extra: spec.extra,
             interval,
+            beat: Time::ZERO,
             profile,
             decode_summary: decode_time::DecodeSummary::default(),
             decoding,
@@ -809,6 +812,12 @@ impl<'a> Pair<'a> {
             self.interval = clock.time(i + 1) - clock.time(i);
             clock.video_frame(i)
         });
+        if self.s.arrival_jitter && video.is_none() {
+            let period = 1_000_000 / u64::from(self.s.fps);
+            self.beat = self.beat.plus(period);
+            let next = self.beat.plus(self.arrival_offset(phase.action, period));
+            self.interval = next.since(now).max(1);
+        }
         self.clock = Clock::InFrame(now.plus(self.interval));
         // 上一帧的编码耗时超过一个帧间隔时，到这里才编完
         self.release_encoded()?;
@@ -837,6 +846,41 @@ impl<'a> Pair<'a> {
             self.tx.screen_changed(now);
         }
         self.attempt_frame(net, changed, video)
+    }
+
+    /// 下一次画面变化比帧拍晚多少。视频源自己有稳定的节拍，整段只错开一个相位。
+    fn arrival_offset(&self, action: Action, period: u64) -> u64 {
+        let step = if action == Action::Video {
+            u64::try_from(self.phase).unwrap_or(0) << 32
+        } else {
+            self.beat.micros()
+        };
+        let mut x = self
+            .s
+            .seed
+            .wrapping_add(step)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (x ^ (x >> 31)) % period.max(1)
+    }
+
+    /// 变化落在帧拍之间时，被控端的采集循环在下一拍重查没到节拍的变化。
+    fn beat_recheck(&self, plan: &peerdesk_core::media::planner::FramePlan) -> Recheck {
+        let waiting = self.s.arrival_jitter
+            && self.pending
+            && plan.recheck() == Recheck::Normal
+            && plan.opportunity().decision() == peerdesk_core::media::admission::Decision::Cadence;
+        if !waiting {
+            return plan.recheck();
+        }
+        let period = 1_000_000 / u64::from(self.s.fps);
+        let next = if self.beat > self.now {
+            self.beat
+        } else {
+            self.beat.plus(period)
+        };
+        Recheck::Cadence(next)
     }
 
     /// 逐帧诊断打开时，开编前那一刻的预算快照。
@@ -892,8 +936,9 @@ impl<'a> Pair<'a> {
             .plan_frame(now, &self.pacer, self.pacing, capture, self.encoding.busy());
         #[cfg(feature = "h264-plan-clock")]
         self.arm_retry(plan.recheck());
+        let recheck = self.beat_recheck(&plan);
         if let Some(hw) = self.encoding.hw_mut() {
-            hw.asked(now, plan.recheck());
+            hw.asked(now, recheck);
         }
         let slot = plan.opportunity();
         let demand = plan.demand();

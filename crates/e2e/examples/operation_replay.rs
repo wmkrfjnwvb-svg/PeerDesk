@@ -1,8 +1,10 @@
 //! cargo run -p peerdesk-e2e --example operation_replay -- [N1]
+//! cargo run -p peerdesk-e2e --example operation_replay -- --wait
 //! 同一交付保留每笔输入。按帧做准入实验的结果只输出在最早的一笔输入上。
+use peerdesk_core::media::admission::Decision;
 use peerdesk_core::media::planner::Deadline;
 use peerdesk_core::{governor::FpsGovernor, Time};
-use peerdesk_e2e::operation::{Flight, History, Previous, Publication, Report};
+use peerdesk_e2e::operation::{Flight, History, Previous, Publication, Report, Run};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -142,6 +144,8 @@ fn histories(filter: Option<&str>) -> Result<BTreeMap<Key, History>> {
                 flight: None,
                 before,
                 start,
+                end,
+                bytes: size,
                 budget,
                 encode_us,
                 fps_after,
@@ -348,7 +352,7 @@ fn replay(data: &str, session: Option<&str>, mut out: impl Write) -> Result<()> 
                 (old.checks.len() != new.checks.len())
                     .then_some(old.checks.len().min(new.checks.len()))
             });
-        let grant = |run: &peerdesk_e2e::operation::Run| {
+        let grant = |run: &Run| {
             run.checks
                 .last()
                 .and_then(|c| c.grant)
@@ -373,9 +377,136 @@ fn replay(data: &str, session: Option<&str>, mut out: impl Write) -> Result<()> 
     Ok(())
 }
 
+/// 被控端把取回成品单算之前，一项任务交回成品只要零点几毫秒，说明画面早已提交。实测硬编最短 5.7 ms。
+const PICKUP_US: u64 = 3_500;
+
+/// 每笔操作“变化到派发”的等待：实测、按记录复原、按现在的取回口径、再加小帧少付间隔试验。
+///
+/// 没有配对历史的操作，由输出时刻减编码戳得到派发时刻，再减实测等待得到变化时刻，
+/// 上一帧取派发之前最近一项出了成品的任务。没有出成品的任务不在记录里，复原不出来的留空。
+fn waits(data: &str, mut out: impl Write) -> Result<()> {
+    let frames = histories(None)?;
+    let end = |key: &Key| frames.get(key).map(|h| h.start.plus(cost(h)));
+    writeln!(out, "session,frame,dispatch,source,prior,fps,pickup,size,budget,first,encoding,cadence,network,recorded,current,light,recorded_light")?;
+    for line in data.lines().skip(1) {
+        let r = response(line)?;
+        let fields = line.split(',').collect::<Vec<_>>();
+        let stamp: u64 = fields.get(9).ok_or("missing stamp")?.parse()?;
+        let session = SESSIONS
+            .into_iter()
+            .find(|s| *s == r.key.0)
+            .ok_or("unknown session")?;
+        let sent = end(&(session, r.key.1)).ok_or("missing frame")?;
+        let paired = r.history.is_some();
+        let (prior, change) = match r.history {
+            Some(prev) => {
+                let id = r.key.1 - 1;
+                let start = frames.get(&(session, id)).ok_or("missing prior")?.start;
+                (id, start.plus(prev.change_at_us))
+            }
+            None => {
+                let start = sent.micros().saturating_sub(stamp);
+                let change = start.saturating_sub(r.dispatch);
+                let id = frames
+                    .range((session, 1)..(session, r.key.1))
+                    .rev()
+                    .find(|(_, h)| h.start.micros() + 1_000 < start)
+                    .map_or(0, |((_, id), _)| *id);
+                (id, Time(change))
+            }
+        };
+        write!(out, "{session},{},{},", r.key.1, r.dispatch)?;
+        let Some(history) = frames.get(&(session, prior)).filter(|h| h.start < change) else {
+            writeln!(out, "none,{prior},,,,,,,,,,,,")?;
+            continue;
+        };
+        let pickup = cost(history) < PICKUP_US;
+        let prev = r.history.unwrap_or(Previous {
+            change_at_us: change.since(history.start),
+            injection_to_change_us: r.change,
+            cost_us: cost(history),
+            bytes: history.bytes,
+            key: false,
+            // 预算由目标码率乘一帧间隔得来，封顶 66.7 ms，反推即可。
+            link_bps: u64::try_from(history.budget)?.max(1)
+                * 8
+                * u64::from(history.fps_after.max(15)),
+            rtt_us: r.rtt,
+        });
+        let recorded = prev.replay(history, false)?;
+        let recorded_light = prev.replay(history, true)?;
+        // 现在取回成品不占拍，节拍从提交时刻算：把上一帧的起点挪到更早的那次提交。
+        let (current, light) = if pickup {
+            let period = 1_000_000 / u64::from(history.before.fps().max(1));
+            let back = frames
+                .get(&(session, prior.saturating_sub(1)))
+                .map(|h| history.start.since(h.start))
+                .filter(|gap| *gap <= 2 * period)
+                .unwrap_or(period)
+                .min(history.start.micros());
+            let mut moved = history.clone();
+            moved.start = Time(history.start.micros() - back);
+            moved.receipt_us = history.receipt_us.map(|at| at + back);
+            moved.flight = None;
+            for (a, b) in &mut moved.refinements {
+                *a += back;
+                *b += back;
+            }
+            let prev = Previous {
+                change_at_us: prev.change_at_us + back,
+                cost_us: prev.cost_us + back,
+                ..prev
+            };
+            (prev.replay(&moved, false)?, prev.replay(&moved, true)?)
+        } else {
+            (recorded.clone(), recorded_light.clone())
+        };
+        let mut spent = [0u64; 3];
+        for pair in recorded.checks.windows(2) {
+            if let [a, b] = pair {
+                let slot = match a.decision {
+                    Decision::Encoding => &mut spent[0],
+                    Decision::Network(_) => &mut spent[2],
+                    Decision::Cadence | Decision::Start | Decision::Unchanged => &mut spent[1],
+                };
+                *slot += b.at_us - a.at_us;
+            }
+        }
+        let wait = |run: &Run| run.wait_us.map(|n| n.to_string()).unwrap_or_default();
+        writeln!(
+            out,
+            "{},{prior},{},{},{},{},{:?},{},{},{},{},{},{},{}",
+            if paired { "paired" } else { "derived" },
+            history.fps_after,
+            u8::from(pickup),
+            history.bytes,
+            history.budget,
+            recorded.checks.first().ok_or("empty trace")?.decision,
+            spent[0],
+            spent[1],
+            spent[2],
+            wait(&recorded),
+            wait(&current),
+            wait(&light),
+            wait(&recorded_light)
+        )?;
+    }
+    Ok(())
+}
+
+const SESSIONS: [&str; 7] = ["A1", "A2", "A3", "B1", "B2", "N1", "N2"];
+
+/// 采集到输出的耗时。
+fn cost(h: &History) -> u64 {
+    h.end.since(h.start)
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let session = args.next();
+    if session.as_deref() == Some("--wait") {
+        return waits(DATA, io::stdout().lock());
+    }
     if args.next().is_some() {
         return Err("usage: operation_replay [session]".into());
     }
@@ -451,9 +582,7 @@ mod tests {
         let initial = new.checks.first().ok_or("missing decision")?;
         assert_eq!(
             initial.decision,
-            peerdesk_core::media::admission::Decision::Network(
-                peerdesk_core::media::admission::Block::InFlight
-            )
+            Decision::Network(peerdesk_core::media::admission::Block::InFlight)
         );
         assert_eq!(
             (initial.queued, initial.recent_bytes, initial.window_bytes),

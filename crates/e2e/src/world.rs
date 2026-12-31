@@ -263,6 +263,8 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         policy,
         probe_ids,
         band_samples,
+        light_slots,
+        arrival_jitter,
         byte_model,
         byte_noise,
         encode_time,
@@ -332,6 +334,12 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     // 容量回落试验只在打开时写
     if *band_samples {
         w.put_bool("band_samples", true)?;
+    }
+    if *light_slots {
+        w.put_bool("light_slots", true)?;
+    }
+    if *arrival_jitter {
+        w.put_bool("arrival_jitter", true)?;
     }
     w.put_display("phases", phases.len())?;
     for (i, p) in phases.iter().enumerate() {
@@ -447,6 +455,8 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let start_probe = kv.take_bool("start_probe")?;
     let probe_ids = kv.take_bool("probe_ids")?;
     let band_samples = kv.has("band_samples") && kv.take_bool("band_samples")?;
+    let light_slots = kv.has("light_slots") && kv.take_bool("light_slots")?;
+    let arrival_jitter = kv.has("arrival_jitter") && kv.take_bool("arrival_jitter")?;
     if width == 0 || height == 0 {
         return bad("width、height 不能为 0".to_owned());
     }
@@ -522,6 +532,8 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.policy = policy;
     s.probe_ids = probe_ids;
     s.band_samples = band_samples;
+    s.light_slots = light_slots;
+    s.arrival_jitter = arrival_jitter;
     s.byte_model = byte_model;
     s.byte_noise = byte_noise;
     s.encode_time = encode_time;
@@ -1244,6 +1256,18 @@ mod tests {
         assert_eq!(to_text(&back).unwrap(), text);
         assert_ne!(hash(&text), hash(&plain));
         assert!(from_text(&text.replace("vt-async", "async")).is_err());
+    }
+
+    #[test]
+    fn slot_switches_are_written_only_when_on() {
+        let mut s = Scenario::fixed("slots", phases());
+        let plain = to_text(&s).unwrap();
+        assert!(!plain.contains("light_slots") && !plain.contains("arrival_jitter"));
+        (s.light_slots, s.arrival_jitter) = (true, true);
+        let text = to_text(&s).unwrap();
+        let back = from_text(&text).unwrap();
+        assert!(back.light_slots && back.arrival_jitter);
+        assert_eq!(to_text(&back).unwrap(), text);
     }
 
     #[test]

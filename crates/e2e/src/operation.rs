@@ -71,6 +71,9 @@ pub struct History {
     pub flight: Option<Flight>,
     pub before: FpsGovernor,
     pub start: Time,
+    /// 交回成品的时刻和字节数，供没有配对历史的操作续接。
+    pub end: Time,
+    pub bytes: usize,
     pub budget: usize,
     pub encode_us: u64,
     pub fps_after: u32,
@@ -91,10 +94,18 @@ impl Previous {
         {
             return Err(Error::InvalidArgument("bad operation history"));
         }
-        Ok((self.run(false, history)?, self.run(true, history)?))
+        Ok((
+            self.run(false, history, false)?,
+            self.run(true, history, false)?,
+        ))
     }
 
-    fn run(self, unified: bool, history: Option<&History>) -> Result<Run, Error> {
+    /// 只跑统一入口，`light` 打开小帧少付间隔试验（见 [`MediaSender::set_light_slots`]）。
+    pub fn replay(self, history: &History, light: bool) -> Result<Run, Error> {
+        self.run(true, Some(history), light)
+    }
+
+    fn run(self, unified: bool, history: Option<&History>, light: bool) -> Result<Run, Error> {
         const TICK: u64 = 1_000_000 / 60;
         let flight = history.and_then(|h| h.flight.as_ref());
         let cfg = SenderConfig {
@@ -119,6 +130,7 @@ impl Previous {
         };
         let mut tx = MediaSender::detached(cfg, Codec::H264);
         tx.set_reports(true);
+        tx.set_light_slots(light);
         tx.set_fec(peerdesk_core::transport::Fec::Rs);
         let origin = history.map_or(Time::ZERO, |h| h.start);
         let mut seq = 0;
