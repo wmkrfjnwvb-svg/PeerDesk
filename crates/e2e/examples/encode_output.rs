@@ -5,6 +5,7 @@
 //! - `--view`：控制端解码耗时，默认 `zero`；还有 `readback`、`direct`；
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
 //! - `--decode-feedback off`：控制端不回报解码计时，默认 `on`（和产品一样）；
+//! - `--decode-pacing on`：打开解码耗时预留试验，默认 `off`；
 //! - `--slow-decode on`：打开慢解码试验，默认 `off`；
 //! - `--decode-steps 微秒/百分比,…`：从某一刻起解码耗时变成原来的百分之几；
 //! - `--frames 文件`：另写一张逐帧表；
@@ -314,7 +315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut band, mut light, mut arrival) = (false, false, false);
     let (mut steady, mut session_fps) = (true, None);
     let (mut reporting, mut steps, mut decodes) = (true, Vec::new(), None);
-    let mut slow_decode = false;
+    let (mut slow_decode, mut decode_pacing) = (false, false);
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
@@ -324,6 +325,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--output") => outputs = list(&value, EncodeOutput::parse)?,
             Some("--frames") => frames = Some(std::fs::File::create(&value)?),
             Some("--decode-feedback") => reporting = switch(&value)?,
+            Some("--decode-pacing") => decode_pacing = switch(&value)?,
             Some("--slow-decode") => slow_decode = switch(&value)?,
             Some("--decode-steps") => {
                 steps = DecodeStep::parse_list(&value).ok_or("--decode-steps 认不出")?;
@@ -338,14 +340,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
             Some(_) | None => {
                 return Err(
-                    "选项只有 --encode、--view、--output、--band、--light、--steady、--arrival、--session-fps、--decode-feedback、--slow-decode、--decode-steps、--frames、--decodes、--measures、--seeds"
+                    "选项只有 --encode、--view、--output、--band、--light、--steady、--arrival、--session-fps、--decode-feedback、--decode-pacing、--slow-decode、--decode-steps、--frames、--decodes、--measures、--seeds"
                         .into(),
                 )
             }
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--steady on|off] [--arrival on|off] [--session-fps N] [--decode-feedback on|off] [--slow-decode on|off] [--decode-steps 列表] [--frames 文件] [--decodes 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--steady on|off] [--arrival on|off] [--session-fps N] [--decode-feedback on|off] [--decode-pacing on|off] [--slow-decode on|off] [--decode-steps 列表] [--frames 文件] [--decodes 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -388,6 +390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scenario.decode_steps.clone_from(&steps);
                 scenario.decode_feedback = reporting;
                 scenario.slow_decode = slow_decode;
+                scenario.decode_pacing = decode_pacing;
                 scenario.encode_output = output;
                 scenario.band_samples = band;
                 scenario.light_slots = light;

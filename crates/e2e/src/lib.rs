@@ -448,6 +448,8 @@ pub struct Scenario {
     pub decode_feedback: bool,
     /// 慢解码试验（见 [`peerdesk_core::media::MediaSender::set_slow_decode`]），默认关。
     pub slow_decode: bool,
+    /// 解码耗时预留试验（见 [`peerdesk_core::media::MediaSender::set_decode_pacing`]），默认关。
+    pub decode_pacing: bool,
 }
 
 impl Scenario {
@@ -518,6 +520,7 @@ impl Scenario {
             decode_steps: Vec::new(),
             decode_feedback: true,
             slow_decode: false,
+            decode_pacing: false,
         }
     }
 }
@@ -2111,6 +2114,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
         }
         if s.slow_decode {
             model.push_str(" slow-decode");
+        }
+        if s.decode_pacing {
+            model.push_str(" decode-pacing");
         }
     }
     format!(
