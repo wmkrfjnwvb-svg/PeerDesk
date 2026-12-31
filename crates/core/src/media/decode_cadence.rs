@@ -10,6 +10,61 @@ const SLOWEST_US: u64 = 50_000;
 /// 打开慢解码试验后的上限：比收得下的最长解码耗时（150 毫秒）略长，积压才消得掉。
 const SLOWEST_WIDE_US: u64 = 160_000;
 
+/// 攒够这么多次回报才用耗时估计。
+const SERVICE_MIN: u32 = 8;
+/// 会话开头的耗时读数偏低（真机前 30 帧约是后面的 0.74 倍）：这么多次以内，间隔只升不降。
+const SERVICE_SETTLED: u32 = 30;
+/// 估计按最近这么多次回报平均。
+const SERVICE_WINDOW: u32 = 16;
+/// 停下来以后，每过这么久把超出满帧的部分减半。
+const SERVICE_HALF_LIFE_US: u64 = 20_000_000;
+
+/// 控制端解一帧要多久的估计。队列还没积压就按它留够间隔，画面静止时不忘。
+#[derive(Debug, Default)]
+struct Service {
+    samples: u32,
+    last: Option<Time>,
+    mean_us: u64,
+    /// 平均绝对偏差。
+    dev_us: u64,
+    interval_us: u64,
+}
+
+impl Service {
+    fn observe(&mut self, now: Time, service: u64) {
+        self.last = Some(now);
+        self.samples = self.samples.saturating_add(1);
+        let n = u64::from(self.samples.min(SERVICE_WINDOW));
+        if self.samples > 1 {
+            let off = service.abs_diff(self.mean_us);
+            self.dev_us = (self.dev_us * (n - 1) + off) / n;
+        }
+        self.mean_us = (self.mean_us * (n - 1) + service) / n;
+        if self.samples < SERVICE_MIN {
+            return;
+        }
+        // 余量取平均耗时的二十分之一和半个波动里大的。再大排队更短，但帧数掉得更多：读回显存的机器
+        // 余量取一个波动，P95 几乎不变，帧数少一成
+        let target = self.mean_us + (self.mean_us / 20).max(self.dev_us / 2);
+        let target = target.min(SLOWEST_WIDE_US);
+        self.interval_us = if self.samples < SERVICE_SETTLED {
+            self.interval_us.max(target)
+        } else {
+            target
+        };
+    }
+
+    /// 比满帧还短就不用限。
+    fn interval(&self, now: Time, nominal: u64) -> Option<u64> {
+        let halvings = now.since(self.last?) / SERVICE_HALF_LIFE_US;
+        let excess = self.interval_us.checked_sub(nominal)?;
+        let excess = excess
+            .checked_shr(u32::try_from(halvings).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        (excess > 0).then_some(nominal + excess)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DecodeCadence {
     path_start: Time,
@@ -19,18 +74,26 @@ pub(super) struct DecodeCadence {
     prev_queue: u64,
     interval_us: u64,
     wide: bool,
+    learns: bool,
+    service: Service,
+    nominal: u64,
 }
 
 impl DecodeCadence {
-    pub(super) const fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.last = None;
         self.interval_us = 0;
+        self.service = Service::default();
     }
 
     pub(super) fn reset_path(&mut self, now: Time) {
         *self = Self {
             path_start: now,
             wide: self.wide,
+            learns: self.learns,
+            // 换路不换机器，解码要多久还算数
+            service: std::mem::take(&mut self.service),
+            nominal: self.nominal,
             ..Self::default()
         };
     }
@@ -38,6 +101,11 @@ impl DecodeCadence {
     /// 一帧要解 50 毫秒以上的机器也限得住（见 [`super::MediaSender::set_slow_decode`]）。
     pub(super) const fn set_wide(&mut self, on: bool) {
         self.wide = on;
+    }
+
+    /// 按测到的解码耗时提前留够间隔（见 [`super::MediaSender::set_decode_pacing`]）。
+    pub(super) const fn set_learns(&mut self, on: bool) {
+        self.learns = on;
     }
 
     // 只由通过身份、顺序和去重校验的出图回报调用。时长均在各自一端作差。
@@ -71,6 +139,10 @@ impl DecodeCadence {
             self.mean_us = service;
             self.interval_us = 0;
         }
+        if self.learns {
+            self.service.observe(now, service);
+        }
+        self.nominal = nominal;
         self.last = Some(now);
         // 慢帧的尾部会影响整个队列，平均服务时间要包括这些帧。
         self.mean_us = (self.mean_us * 7 + service) / 8;
@@ -105,7 +177,9 @@ impl DecodeCadence {
     }
 
     pub(super) fn interval(&self, now: Time) -> Option<u64> {
-        (self.interval_us != 0 && now.since(self.last?) <= FRESH_US).then_some(self.interval_us)
+        let queued = (self.interval_us != 0 && now.since(self.last?) <= FRESH_US)
+            .then_some(self.interval_us);
+        queued.max(self.service.interval(now, self.nominal))
     }
 }
 
@@ -180,6 +254,54 @@ mod tests {
         c.reset_path(Time(1_000));
         assert!(c.wide);
         assert!(!c.observe(Time(900_000), Time(100_000), 0, 60_000, 60_000, 16_666));
+    }
+
+    fn learned(service: impl Fn(u64) -> u64, n: u64) -> (DecodeCadence, u64) {
+        let mut c = DecodeCadence::default();
+        c.set_learns(true);
+        for i in 0..n {
+            sample(&mut c, 200 + i * 20, 0, service(i));
+        }
+        (c, 200 + (n - 1) * 20)
+    }
+
+    #[test]
+    fn a_learned_decode_time_holds_through_idle_and_ignores_fast_decoders() {
+        let (c, end) = learned(|_| 26_000, 40);
+        let at = |s: u64| c.interval(Time::from_millis(end + s * 1_000));
+        // 从没积压过，间隔也留够；停 15 秒照旧，之后慢慢放开
+        assert_eq!((at(0), at(15)), (Some(27_300), Some(27_300)));
+        assert_eq!(at(25), Some(16_666 + (27_300 - 16_666) / 2));
+        assert_eq!(at(20 * 80), None);
+        for fast in [1_300, 10_000, 15_000] {
+            let (c, end) = learned(|_| fast, 40);
+            assert_eq!(c.interval(Time::from_millis(end)), None);
+        }
+        // 样本太少不算；关着不学
+        let (few, end) = learned(|_| 26_000, 7);
+        assert_eq!(few.interval(Time::from_millis(end)), None);
+        let mut off = DecodeCadence::default();
+        (0..40).for_each(|i| sample(&mut off, 200 + i * 20, 0, 26_000));
+        assert_eq!(off.interval(Time(980_000)), None);
+    }
+
+    #[test]
+    fn low_early_readings_only_raise_the_interval_and_recovery_takes_a_second() {
+        // 开头高低交替，前 30 次以内不往下放
+        let (mut c, _) = learned(|i| if i < 10 { 26_000 } else { 19_000 }, 29);
+        assert!(c.interval(Time(760_000)).is_some_and(|us| us >= 27_300));
+        // 稳定以后机器变快，一秒内放开
+        for i in 0..50 {
+            sample(&mut c, 780 + i * 20, 0, 10_000);
+        }
+        assert_eq!(c.interval(Time(1_760_000)), None);
+        // 换路保留估计，关掉到达报告就清空
+        let (mut c, end) = learned(|_| 26_000, 40);
+        let now = Time::from_millis(end + 10);
+        c.reset_path(now);
+        assert_eq!(c.interval(now), Some(27_300));
+        c.clear();
+        assert_eq!(c.interval(now), None);
     }
 
     #[test]
