@@ -84,6 +84,8 @@ pub(super) struct Timing {
     interaction: Option<Interaction>,
     last_content: bool,
     pub(super) output_pending: bool,
+    /// 最早一笔已提交、成品尚未取回的任务的开编时刻。取回时沿用它记节拍。
+    pub(super) awaited: Option<Time>,
     pub(super) last_change: Option<Time>,
     following: Option<Following>,
     // 以实际开编时间记账，普通帧只计入，不因前台曾提前开编而被额外推迟。
@@ -600,6 +602,7 @@ pub struct FramePlan {
     grant: SendBudget,
     resources: Resources,
     prefer_independent: bool,
+    pickup: bool,
 }
 
 impl FramePlan {
@@ -650,7 +653,11 @@ impl FramePlan {
     /// 只给放行的任务交付一次原始预留。拒绝时不能消费丢失通知、输入归属和尺寸请求。
     #[must_use]
     pub fn into_start(self) -> Option<FrameStart> {
-        (self.slot.decision() == Decision::Start).then(|| self.grant.at(self.at))
+        (self.slot.decision() == Decision::Start).then(|| {
+            let mut start = self.grant.at(self.at);
+            start.pickup = self.pickup;
+            start
+        })
     }
 }
 
@@ -774,7 +781,10 @@ impl MediaSender {
         let local_limit_us = self.queue_limit_us(grant);
         let mut slot = Opportunity {
             wanted: demand.wanted(),
-            due: self.due(now) || (!encoding && self.pair_due(capture, grant, demand, now)),
+            // 成品在提交时已占过一拍。取回只受网络准入约束，不再等帧率节拍。
+            due: self.due(now)
+                || pickup
+                || (!encoding && self.pair_due(capture, grant, demand, now)),
             encoding,
             pacer_busy: local_queue_us > local_limit_us,
             admission: self.planned_admission(now, path, grant, demand.changed),
@@ -890,6 +900,7 @@ impl MediaSender {
             && (self.independent_tile || at_risk);
         FramePlan {
             prefer_independent,
+            pickup,
             at: now,
             demand,
             slot,
@@ -1377,38 +1388,84 @@ mod tests {
     }
 
     #[test]
-    fn completed_output_keeps_its_wake_through_cadence_and_transport() {
+    fn completed_output_skips_cadence_but_not_transport() {
         let mut tx = sender();
         tx.governor = crate::governor::FpsGovernor::new(20);
         tx.governor.on_frame(Time::ZERO, 0, true, 100, 100, None);
         tx.refine = true;
         let mut pacer = Pacer::new(Time::ZERO);
+        // 20 fps 的下一拍在 50 ms。成品在 33 ms 就绪。
         let early = Time(33_333);
         let ready = Capture::OutputReady;
-        // 过期信号、普通补清、仍在等硬件，均不得占新机会。
+        // 过期信号、普通补清，均不得占新机会。
         let stale = tx.plan_frame(early, &pacer, true, ready, false);
         assert_eq!(stale.recheck(), Recheck::Normal);
+        assert!(stale.into_start().is_none());
         tx.set_output_pending(true);
         let idle = tx.plan_frame(early, &pacer, true, Capture::Idle, false);
         assert_eq!(idle.recheck(), Recheck::Normal);
-        let waiting = tx.plan_frame(early, &pacer, true, ready, false);
-        assert!(!waiting.demand().changed);
-        assert_eq!(waiting.recheck(), Recheck::Cadence(Time(50_000)));
-        assert!(waiting.into_start().is_none());
+        assert!(idle.into_start().is_none());
+        // 网络挡下时仍要等，并保留解阻通知。
         pacer.push_probe(ProbeCluster {
             id: 1,
             packets: 20,
             target_bps: 200_000,
         });
-        let blocked = tx.plan_frame(Time(50_000), &pacer, true, ready, false);
+        let blocked = tx.plan_frame(early, &pacer, true, ready, false);
         assert_eq!(blocked.recheck(), Recheck::Transport);
         assert!(blocked.into_start().is_none());
-        let clear = Pacer::new(Time(51_000));
-        let busy = tx.plan_frame(Time(51_000), &clear, true, ready, true);
+        // 编码线程忙时不派发。
+        let clear = Pacer::new(early);
+        let busy = tx.plan_frame(early, &clear, true, ready, true);
         assert!(busy.into_start().is_none());
-        let next = tx.plan_frame(Time(51_001), &clear, true, ready, false);
-        assert_eq!(next.into_start().map(|s| s.at), Some(Time(51_001)));
+        // 网络放行后立即取回，不等 50 ms 那一拍。
+        let taken = tx.plan_frame(early, &clear, true, ready, false);
+        assert!(!taken.demand().changed);
+        let start = taken.into_start().unwrap();
+        assert_eq!(start.at, early);
+        assert!(start.pickup);
         assert_eq!(tx.input_since, None);
+    }
+
+    #[test]
+    fn hardware_submission_spends_the_slot_and_pickup_does_not() {
+        let mut tx = sender();
+        tx.governor = crate::governor::FpsGovernor::new(20);
+        let pacer = Pacer::new(Time::ZERO);
+        // 提交后硬件 20 ms 内没出图，任务空返回。
+        let first = tx.start_frame(Time::ZERO, 40_000);
+        assert!(!first.pickup);
+        tx.set_output_pending(true);
+        assert!(tx
+            .finish_frame(Time(20_000), &first, None, true)
+            .unwrap()
+            .is_empty());
+        // 这一拍从提交时刻算。
+        assert!(!tx.due(Time(30_000)));
+        assert!(tx.due(Time(50_000)));
+        // 成品在 26 ms 就绪，立即取回。
+        let ready = tx.plan_frame(Time(26_000), &pacer, true, Capture::OutputReady, false);
+        let poll = tx.start_frame(ready.into_start().unwrap(), 40_000);
+        assert!(poll.pickup);
+        let key = crate::video::EncodedFrame {
+            payload: crate::video::FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 640,
+                height: 360,
+            }
+            .frame(&[0; 40]),
+            key: true,
+            qp: None,
+        };
+        tx.set_output_pending(false);
+        assert!(!tx
+            .finish_frame(Time(27_000), &poll, Some(key), false)
+            .unwrap()
+            .is_empty());
+        // 取回不另占一拍：下一幅新画面仍在 50 ms 可以开编，而不是 26 + 50 ms。
+        assert!(!tx.due(Time(40_000)));
+        assert!(tx.due(Time(50_000)));
     }
 
     #[test]

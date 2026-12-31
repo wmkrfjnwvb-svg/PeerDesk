@@ -11,6 +11,8 @@ pub struct FrameStart {
     pub(super) at: Time,
     pub(super) following: Option<Time>,
     reserved_bytes: u64,
+    /// 只取回硬件已编好的成品，不提交新画面。
+    pub(super) pickup: bool,
 }
 
 impl FrameStart {
@@ -29,6 +31,7 @@ impl From<Time> for FrameStart {
             at,
             following: None,
             reserved_bytes: 0,
+            pickup: false,
         }
     }
 }
@@ -41,6 +44,7 @@ impl SendBudget {
             at,
             following: None,
             reserved_bytes: self.reserved.wire_bytes(),
+            pickup: false,
         }
     }
 }

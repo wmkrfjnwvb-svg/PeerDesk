@@ -304,6 +304,7 @@ mod tests {
             link_bps: 6_000_000,
             started: Time::ZERO,
             interval_us: 16_666,
+            pickup: false,
         }
     }
 

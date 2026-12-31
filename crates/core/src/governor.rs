@@ -143,6 +143,12 @@ impl FpsGovernor {
         self.frame_start = Some(now);
     }
 
+    /// 硬件已收下一帧，成品稍后才取回：这一拍从提交时刻算。
+    /// 取回成品不再另占一拍，否则编好的画面要白等一个帧间隔。
+    pub fn on_submit(&mut self, start: Time) {
+        self.last_frame = Some(self.last_frame.map_or(start, |last| last.max(start)));
+    }
+
     /// 编完一帧：`encode_us` 是编码用的时间（不知道时给 0），`hardware` 是不是硬件编码，
     /// `size` 和 `budget` 是这帧的字节数和预算。返回新的帧率。
     ///
@@ -162,7 +168,8 @@ impl FpsGovernor {
         qp: Option<u8>,
     ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
-        self.last_frame = Some(start);
+        // 硬编成品稍后取回时，节拍已在提交时记过，不能被更早的时刻拉回去。
+        self.last_frame = Some(self.last_frame.map_or(start, |last| last.max(start)));
         self.on_cpu(now, start, encode_us, hardware);
         self.on_fit(now, size, budget, qp);
         self.fps()

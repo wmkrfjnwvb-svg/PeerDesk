@@ -500,6 +500,8 @@ pub struct FrameJob {
     pub started: Time,
     /// 见 `started`。
     pub interval_us: u64,
+    /// 只取回硬件已编好的成品。它的节拍在提交时已经记过。
+    pub pickup: bool,
 }
 
 impl FrameJob {
@@ -2139,6 +2141,7 @@ impl MediaSender {
             link_bps: plan.inputs.link_bps,
             started: now,
             interval_us: plan.interval_us,
+            pickup: start.pickup,
         }
     }
 
@@ -2308,6 +2311,14 @@ impl MediaSender {
             if status == RefineStatus::Deferred {
                 self.deferred = true;
             }
+            // 硬件收下了这一帧，成品稍后取回：这一拍从提交时刻算。
+            // 会话先登记待取状态再结算任务，所以清理放在这里而不是登记处。
+            if !self.timing.output_pending {
+                self.timing.awaited = None;
+            } else if !job.pickup {
+                self.governor.on_submit(job.started);
+                self.timing.awaited.get_or_insert(job.started);
+            }
             return Ok(Vec::new());
         };
         #[cfg(feature = "network-trace")]
@@ -2337,6 +2348,15 @@ impl MediaSender {
         }
         if self.codec == Codec::H264 && hint.is_some() {
             self.inter_cost.observe(encoded.key, encode_us);
+        }
+        // 取回的成品沿用提交时刻；带新提交的任务把自己记为下一笔待取。
+        let awaited = self.timing.awaited.take();
+        if job.pickup {
+            if let Some(at) = awaited {
+                self.governor.on_start(at);
+            }
+        } else if self.timing.output_pending {
+            self.timing.awaited = Some(job.started);
         }
         self.governor.on_frame(
             now,
