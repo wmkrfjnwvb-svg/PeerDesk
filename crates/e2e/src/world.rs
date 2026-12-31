@@ -262,6 +262,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         start_probe,
         policy,
         probe_ids,
+        band_samples,
         byte_model,
         byte_noise,
         encode_time,
@@ -328,6 +329,10 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     w.put("fec", named("纠错方式", name_of(&FECS, *fec))?.as_str())?;
     w.put_bool("start_probe", *start_probe)?;
     w.put_bool("probe_ids", *probe_ids)?;
+    // 容量回落试验只在打开时写
+    if *band_samples {
+        w.put_bool("band_samples", true)?;
+    }
     w.put_display("phases", phases.len())?;
     for (i, p) in phases.iter().enumerate() {
         let fields = join_fields(&[
@@ -441,6 +446,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let fec = kv.take_choice("fec", &FECS)?;
     let start_probe = kv.take_bool("start_probe")?;
     let probe_ids = kv.take_bool("probe_ids")?;
+    let band_samples = kv.has("band_samples") && kv.take_bool("band_samples")?;
     if width == 0 || height == 0 {
         return bad("width、height 不能为 0".to_owned());
     }
@@ -515,6 +521,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.start_probe = start_probe;
     s.policy = policy;
     s.probe_ids = probe_ids;
+    s.band_samples = band_samples;
     s.byte_model = byte_model;
     s.byte_noise = byte_noise;
     s.encode_time = encode_time;
@@ -1237,6 +1244,17 @@ mod tests {
         assert_eq!(to_text(&back).unwrap(), text);
         assert_ne!(hash(&text), hash(&plain));
         assert!(from_text(&text.replace("vt-async", "async")).is_err());
+    }
+
+    #[test]
+    fn band_samples_are_written_only_when_on() {
+        let mut s = Scenario::fixed("band", phases());
+        assert!(!to_text(&s).unwrap().contains("band_samples"));
+        s.band_samples = true;
+        let text = to_text(&s).unwrap();
+        let back = from_text(&text).unwrap();
+        assert!(back.band_samples);
+        assert_eq!(to_text(&back).unwrap(), text);
     }
 
     /// 真机耗时分布的写法能读回；命令行的别名不能写进世界文件。

@@ -5,6 +5,8 @@
 //! - `--view`：控制端解码耗时，默认 `zero`；还有 `readback`、`direct`；
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
 //! - `--frames 文件`：另写一张逐帧表；
+//! - `--band on`：打开容量回落试验，默认 `off`；
+//! - `--measures 文件`：另写一张容量估计的逐次测量表；
 //! - `--seeds N`：从世界自己的种子起连跑 N 个，样本合在一起统计，计数相加。
 //!
 //! 每种组合按操作分行，另有合计一行 `all`。单位 µs，没有样本为 NA。
@@ -230,6 +232,26 @@ fn write_frames(out: &mut impl Write, mode: &str, t: &Trial) -> std::io::Result<
     Ok(())
 }
 
+/// 一场里容量估计的逐次测量，前面加上世界和种子。只写第一次的表头。
+fn write_measures(out: &mut impl Write, header: &mut bool, t: &Trial) -> std::io::Result<()> {
+    let path = t.outcome.frame_path.as_ref();
+    let Some(log) = path.and_then(|p| p.departures.as_ref()) else {
+        return Ok(());
+    };
+    let mut table = Vec::new();
+    log.write_measures(&mut table)?;
+    let table = String::from_utf8_lossy(&table);
+    let mut lines = table.lines();
+    if let Some(names) = lines.next().filter(|_| std::mem::take(header)) {
+        writeln!(out, "world,seed,{names}")?;
+    }
+    let (world, seed) = (t.scenario.name.replace('"', "\"\""), t.scenario.seed);
+    for line in lines {
+        writeln!(out, "\"{world}\",{seed},{line}")?;
+    }
+    Ok(())
+}
+
 /// 逗号隔开的一列值。
 fn list<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, String> {
     text.split(',')
@@ -246,7 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         EncodeOutput::VtAsyncNoCollect,
         EncodeOutput::VtAsync,
     ];
-    let (mut seeds, mut frames) = (1u64, None);
+    let (mut seeds, mut frames, mut measures, mut band) = (1u64, None, None, false);
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
@@ -255,14 +277,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--view") => views = list(&value, DecodeTime::parse)?,
             Some("--output") => outputs = list(&value, EncodeOutput::parse)?,
             Some("--frames") => frames = Some(std::fs::File::create(&value)?),
+            Some("--measures") => measures = Some(std::fs::File::create(&value)?),
+            Some("--band") => {
+                band = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--band 只能是 on 或 off".into()),
+                }
+            }
             Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
             Some(_) | None => {
-                return Err("选项只有 --encode、--view、--output、--frames、--seeds".into())
+                return Err(
+                    "选项只有 --encode、--view、--output、--band、--frames、--measures、--seeds"
+                        .into(),
+                )
             }
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--frames 文件] [--seeds N] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--frames 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -282,6 +315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(file) = &mut frames {
         writeln!(file, "world,mode,seed,action,taken_us,key,bytes,wire_bytes,target_bps,pace_bps,sent_us,depart_us")?;
     }
+    let mut header = true;
     for path in args {
         let file = World::load(Path::new(&path))?.scenario;
         for (&encode, &view, &output) in encodes
@@ -296,6 +330,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scenario.encode_time = encode;
                 scenario.decode_time = view;
                 scenario.encode_output = output;
+                scenario.band_samples = band;
+                if measures.is_some() {
+                    (scenario.trace, scenario.trace_departures) = (true, true);
+                }
                 let outcome = run(&scenario)?;
                 trials.push(Trial { scenario, outcome });
             }
@@ -303,6 +341,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(file) = &mut frames {
                 for t in &trials {
                     write_frames(file, &mode, t)?;
+                }
+            }
+            if let Some(file) = &mut measures {
+                for t in &trials {
+                    write_measures(file, &mut header, t)?;
                 }
             }
             for row in rows(&trials, &mode) {

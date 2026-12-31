@@ -418,6 +418,8 @@ pub struct Scenario {
     /// 反馈里的探测结果带组号（产品里由握手的 `PROBE_ID` 决定；新版本之间都打开）。关掉是模拟对端是老版本：
     /// 反馈格式和探测行为照旧，没有运行中探测。
     pub probe_ids: bool,
+    /// 容量回落试验（见 [`peerdesk_core::media::MediaSender::set_band_samples`]），默认关。
+    pub band_samples: bool,
     /// 假后端的字节模型（只对 [`CodecKind::H264L05`]、[`CodecKind::H264L0`] 有意义）。默认是占位模型。
     pub byte_model: ByteModelKind,
     /// 字节模型的扰动（默认是模型自己的做法；占位模型只能是默认）。
@@ -474,6 +476,7 @@ impl Scenario {
             start_probe: true,
             policy: ContentPolicy::OFFICE,
             probe_ids: true,
+            band_samples: false,
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
@@ -2040,6 +2043,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.encode_output != encode_output::EncodeOutput::Blocking {
         model.push_str(" out-");
         model.push_str(s.encode_output.name());
+    }
+    if s.band_samples {
+        model.push_str(" band-samples");
     }
     // 真机解码耗时同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(

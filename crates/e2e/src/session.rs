@@ -588,6 +588,7 @@ impl<'a> Pair<'a> {
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
+        tx.set_band_samples(s.band_samples);
         #[cfg(all(feature = "h264-plan-clock", feature = "h264-scroll-strip"))]
         let policy = peerdesk_core::media::planner::Policy {
             scroll: policy.scroll && strip_enabled,
