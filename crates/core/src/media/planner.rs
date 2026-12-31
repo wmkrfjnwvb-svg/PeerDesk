@@ -784,7 +784,7 @@ impl MediaSender {
             // 成品在提交时已占过一拍。取回只受网络准入约束，不再等帧率节拍。
             due: self.due(now)
                 || pickup
-                || (demand.changed && self.light_due(now))
+                || (demand.changed && self.change_due(now))
                 || (!encoding && self.pair_due(capture, grant, demand, now)),
             encoding,
             pacer_busy: local_queue_us > local_limit_us,
@@ -867,12 +867,13 @@ impl MediaSender {
         let interactive = matches!(
             capture,
             Capture::Interactive | Capture::Operation { .. } | Capture::RetainedPair { .. }
-        ) || (capture == Capture::Changed
-            && self.plan_clock_enabled()
-            && self.codec == super::Codec::H264
-            && self.cfg.fps <= 60
-            && at_risk
-            && isolated);
+        ) || (capture == Capture::Changed && self.governor.steady())
+            || (capture == Capture::Changed
+                && self.plan_clock_enabled()
+                && self.codec == super::Codec::H264
+                && self.cfg.fps <= 60
+                && at_risk
+                && isolated);
         let recheck = match slot.decision() {
             Decision::Network(_) if interactive || pickup => Recheck::Transport,
             Decision::Cadence if demand.changed || pickup => {
@@ -1395,19 +1396,40 @@ mod tests {
             tx.set_reports(true);
             tx.set_light_slots(on);
             for i in 0..4 {
-                let (at, size) = (Time(i * 20_000), if i < 3 { 30_000 } else { 100 });
+                let (at, size) = (
+                    Time([0, 20_000, 40_000, 200_000][i]),
+                    [30_000, 30_000, 30_000, 100][i],
+                );
                 tx.governor.on_start(at);
                 tx.governor.on_frame(at, 0, true, size, 10_000, None);
             }
             assert!(tx.governor.fit_limited());
             let pacer = Pacer::new(Time::ZERO);
-            tx.plan_frame(Time(92_000), &pacer, true, capture, false)
+            tx.plan_frame(Time(232_000), &pacer, true, capture, false)
                 .opportunity()
                 .due
         };
         assert!(!plan(false, Capture::Changed));
         assert!(plan(true, Capture::Changed));
         assert!(!plan(true, Capture::Idle));
+    }
+
+    #[test]
+    fn steady_slots_recheck_a_plain_change_at_its_slot() {
+        let recheck = |on: bool| {
+            let mut tx = sender();
+            tx.set_steady_slots(on);
+            // 第二帧把这一秒的提前机会用掉
+            tx.governor.on_submit(Time(1_000));
+            tx.governor.on_submit(Time(3_000));
+            let slot = tx.governor.next_slot();
+            let pacer = Pacer::new(Time::ZERO);
+            let plan = tx.plan_frame(Time(6_000), &pacer, true, Capture::Changed, false);
+            (plan.recheck(), slot.map(Recheck::Cadence))
+        };
+        assert_eq!(recheck(false).0, Recheck::Normal);
+        let (at, slot) = recheck(true);
+        assert_eq!(Some(at), slot);
     }
 
     #[test]
@@ -1489,6 +1511,44 @@ mod tests {
         // 取回不另占一拍：下一幅新画面仍在 50 ms 可以开编，而不是 26 + 50 ms。
         assert!(!tx.due(Time(40_000)));
         assert!(tx.due(Time(50_000)));
+    }
+
+    #[test]
+    fn the_second_of_two_waiting_outputs_does_not_spend_a_slot_either() {
+        let due = |on: bool| {
+            let mut tx = sender();
+            tx.governor = crate::governor::FpsGovernor::new(20);
+            tx.set_steady_slots(on);
+            let pacer = Pacer::new(Time::ZERO);
+            // 连着两次提交都没等到成品
+            for at in [Time::ZERO, Time(50_000)] {
+                let job = tx.start_frame(at, 40_000);
+                tx.set_output_pending(true);
+                tx.finish_frame(at.plus(20_000), &job, None, true).unwrap();
+            }
+            // 前后脚取回来
+            for (at, left) in [(Time(72_000), true), (Time(76_000), false)] {
+                let ready = tx.plan_frame(at, &pacer, true, Capture::OutputReady, false);
+                let poll = tx.start_frame(ready.into_start().unwrap(), 40_000);
+                assert!(poll.pickup);
+                tx.set_output_pending(left);
+                let frame = crate::video::EncodedFrame {
+                    payload: crate::video::FrameHeader {
+                        codec: Codec::H264,
+                        key: false,
+                        width: 640,
+                        height: 360,
+                    }
+                    .frame(&[0; 40]),
+                    key: false,
+                    qp: None,
+                };
+                tx.finish_frame(at, &poll, Some(frame), left).unwrap();
+            }
+            tx.due(Time(100_000))
+        };
+        assert!(!due(false));
+        assert!(due(true));
     }
 
     #[test]

@@ -32,6 +32,12 @@ const OVER_BUDGET_TIMES: usize = 2;
 /// M3（清晰度底线 QP_text）量出我们自己的数以后换掉。
 pub const QP_QUALITY_SPENT: u8 = 37;
 
+/// 小帧最多连着提前几帧，见 [`FpsGovernor::content_slot`]。
+const LIGHT_RUN: u32 = 2;
+
+/// 画面变化多久可以提前开编一次（微秒），见 [`FpsGovernor::early_due`]。每秒最多多编一帧。
+const EARLY_EVERY_US: u64 = 1_000_000;
+
 /// 当前两路帧率上限。即使有效帧率没有变化，两项也可能各自换档。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FpsLimits {
@@ -74,8 +80,15 @@ pub struct FpsGovernor {
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
     last_frame: Option<Time>,
+    /// 上一拍的计时起点，不晚于 `last_frame`（见 [`Self::set_steady_slots`]）。
+    slot: Option<Time>,
+    steady_slots: bool,
+    /// 上一次提前开编。
+    early: Option<Time>,
     /// 上一帧用掉了预算的多少（‰，封顶 1000）。大小还不知道时按用满算。
     spent_permille: u32,
+    /// 连着几帧没等满一拍就开编了，停顿过才清零。
+    light_run: u32,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -105,7 +118,11 @@ impl FpsGovernor {
             recovery: Recovery::default(),
             calm_since: None,
             last_frame: None,
+            slot: None,
+            steady_slots: false,
+            early: None,
             spent_permille: 1000,
+            light_run: 0,
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -131,30 +148,102 @@ impl FpsGovernor {
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
         let interval = 1_000_000 / u64::from(self.fps());
-        self.last_frame
+        self.slot_start()
             .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
+    }
+
+    /// 迟到的一帧不把后面的节拍一起推迟，默认关。
+    ///
+    /// 等编码线程、等网络而晚开编的一帧，下一拍仍从它本该开编的时刻算，最多让半个间隔。
+    /// 屏幕按固定的刷新出画面，从迟到的时刻重新计时的话，下一幅准点到的画面会被判成没到节拍。
+    /// 每一拍仍然至少隔一个间隔，长期帧率不超过上限。
+    ///
+    /// 只在帧率没降的时候起作用。降了档就是网络或者 CPU 跟不上，等待是有意的：窄带照样放宽，
+    /// 冻结反而变多（`ms-05729` 5 个种子平均 6.2 → 9.6 次）。
+    pub(crate) const fn set_steady_slots(&mut self, on: bool) {
+        self.steady_slots = on;
+    }
+
+    /// 新变化能不能不等节拍，提前开编一次。
+    ///
+    /// 画面和节拍一样快时，两者错开的相位会一直保持：一帧补清占了拍子，后面连续滚动的每一帧都要等同样久。
+    /// 提前一次就对齐了，之后每幅画面到的时候正好到节拍。降了档的时候等待来自上限本身，不提前。
+    pub(crate) fn early_due(&self, now: Time) -> bool {
+        self.steady() && self.early.is_none_or(|at| now.since(at) >= EARLY_EVERY_US)
+    }
+
+    /// 上一帧什么时候开编的。
+    pub(crate) const fn last_start(&self) -> Option<Time> {
+        self.last_frame
+    }
+
+    /// 节拍不推迟这条规则此刻起不起作用。
+    pub(crate) fn steady(&self) -> bool {
+        self.steady_slots && self.fps() == self.max_fps
+    }
+
+    const fn slot_start(&self) -> Option<Time> {
+        if self.steady_slots {
+            self.slot
+        } else {
+            self.last_frame
+        }
+    }
+
+    /// 记下一帧的开编时刻。同一帧提交和取回各报一次，第二次不动节拍。
+    fn started(&mut self, start: Time) {
+        if self.last_frame.is_some_and(|last| start <= last) {
+            return;
+        }
+        if self.steady() && !self.due(start) {
+            self.early = Some(start);
+        }
+        let interval = 1_000_000 / u64::from(self.fps());
+        let gap = self.last_frame.map_or(u64::MAX, |last| start.since(last));
+        if gap >= interval.saturating_mul(3) / 2 {
+            self.light_run = 0;
+        } else if gap < interval.saturating_mul(9) / 10 {
+            self.light_run = self.light_run.saturating_add(1);
+        }
+        let late = self
+            .slot
+            .filter(|_| self.steady())
+            .map_or(0, |slot| start.since(slot.plus(interval)))
+            .min(interval / 2);
+        self.slot = Some(Time(start.micros().saturating_sub(late)));
+        self.last_frame = Some(start);
     }
 
     /// 当前档位下一拍的标称时刻。定时唤醒不用 due() 为采集抖动保留的提前量。
     pub(crate) fn next_slot(&self) -> Option<Time> {
-        self.last_frame
+        self.slot_start()
             .map(|at| at.plus(1_000_000 / u64::from(self.fps())))
     }
 
     /// 内容变化的下一拍，按上一帧实际用掉的字节付间隔。
     ///
     /// 内容装不进预算才降的帧率是为了管住字节：上一帧只用了预算的百分之几，就只欠这一档间隔的百分之几。
-    /// 大帧照旧欠满一拍，所以每秒字节不超过原来的上限。间隔不短于 CPU 允许的帧率，CPU 降的档不放宽。
+    /// 大帧照旧欠满一拍。只给零散的变化：连着提前 [`LIGHT_RUN`] 帧以后回到整拍，画面停过一拍半才重新给。
+    /// 连续的视频一直提前，编码器按降了档的帧率分码率，攒几个小帧就发一个大帧：1 Mbps 上 13 KB 以上的帧
+    /// 从 73 个多到 113 个（40 场），冻结跟着从 52 次多到 72 次。
+    /// 间隔不短于 CPU 允许的帧率，CPU 降的档不放宽。
     pub(crate) fn content_slot(&self) -> Option<Time> {
         let full = 1_000_000 / u64::from(self.fps());
         let floor = 1_000_000 / u64::from(self.cpu_fps.min(self.max_fps).max(1));
-        let owed = full.saturating_mul(u64::from(self.spent_permille)) / 1000;
-        self.last_frame.map(|at| at.plus(owed.max(floor).min(full)))
+        self.slot_start().map(|at| {
+            let spent = if self.light_run < LIGHT_RUN {
+                self.spent_permille
+            } else {
+                1000
+            };
+            let owed = full.saturating_mul(u64::from(spent)) / 1000;
+            at.plus(owed.max(floor).min(full))
+        })
     }
 
     /// 内容变化到时间了吗，留的余量和 [`Self::due`] 相同。
     pub(crate) fn content_due(&self, now: Time) -> bool {
-        self.last_frame
+        self.slot_start()
             .zip(self.content_slot())
             .is_none_or(|(at, slot)| now.since(at) >= slot.since(at).saturating_mul(9) / 10)
     }
@@ -167,7 +256,7 @@ impl FpsGovernor {
     /// 硬件已收下一帧，成品稍后才取回：这一拍从提交时刻算。
     /// 取回成品不再另占一拍，否则编好的画面要白等一个帧间隔。
     pub fn on_submit(&mut self, start: Time) {
-        self.last_frame = Some(self.last_frame.map_or(start, |last| last.max(start)));
+        self.started(start);
         self.spent_permille = 1000;
     }
 
@@ -191,7 +280,7 @@ impl FpsGovernor {
     ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
         // 硬编成品稍后取回时，节拍已在提交时记过，不能被更早的时刻拉回去。
-        self.last_frame = Some(self.last_frame.map_or(start, |last| last.max(start)));
+        self.started(start);
         self.spent_permille = size
             .saturating_mul(1000)
             .checked_div(budget)
@@ -431,6 +520,85 @@ mod tests {
         g.on_frame(Time(8_000), 7_000, false, 100, 100, Some(30));
         assert!(g.due(Time(32_000)));
         assert_eq!(g.next_slot(), Some(Time(34_333)));
+    }
+
+    #[test]
+    fn small_frames_go_early_only_until_the_motion_is_sustained() {
+        let mut g = lowered();
+        let mut frame = |at| {
+            g.on_start(Time(at));
+            g.on_frame(Time(at + 5_000), 5_000, true, 1_000, 10_000, None);
+            g.content_slot().unwrap().since(Time(at))
+        };
+        // 停过之后连着两帧提前，再往后等满一拍；等满一拍不算停过
+        let waits = [200_000, 216_666, 233_332, 266_666, 300_000].map(&mut frame);
+        assert_eq!(waits, [16_666, 16_666, 33_333, 33_333, 33_333]);
+        assert_eq!(frame(360_000), 16_666);
+    }
+
+    #[test]
+    fn a_late_start_does_not_push_the_next_slot() {
+        let admitted = |on: bool| {
+            let mut g = FpsGovernor::new(60);
+            g.set_steady_slots(on);
+            // 屏幕每 16.667 ms 出一幅，第二幅等编码线程晚了 5 ms 才开编
+            g.on_submit(Time::ZERO);
+            g.on_submit(Time(21_667));
+            g.due(Time(33_333))
+        };
+        assert!(!admitted(false));
+        assert!(admitted(true));
+    }
+
+    #[test]
+    fn one_early_start_realigns_the_slots_with_the_screen() {
+        let waits = |on: bool| {
+            let mut g = FpsGovernor::new(60);
+            g.set_steady_slots(on);
+            // 画面开始连续变化前 5 ms，一帧补清占了拍子
+            g.on_submit(Time(95_000));
+            let mut waited = Vec::new();
+            for i in 0..30 {
+                let shown = Time(100_000 + i * 16_667);
+                let at = if g.due(shown) || g.early_due(shown) {
+                    shown
+                } else {
+                    g.next_slot().unwrap()
+                };
+                g.on_submit(at);
+                waited.push(at.since(shown));
+            }
+            waited
+        };
+        assert!(waits(false).iter().all(|w| *w > 11_000));
+        assert!(waits(true).iter().all(|w| *w == 0));
+        // 每秒只有一次
+        let mut g = FpsGovernor::new(60);
+        g.set_steady_slots(true);
+        g.on_submit(Time(1_000));
+        assert!(g.early_due(Time(3_000)));
+        g.on_submit(Time(3_000));
+        assert!(!g.early_due(Time(900_000)) && g.early_due(Time(1_003_000)));
+    }
+
+    #[test]
+    fn steady_slots_keep_the_rate_under_the_cap() {
+        let mut g = FpsGovernor::new(60);
+        g.set_steady_slots(true);
+        let mut starts = Vec::new();
+        // 每毫秒都有新画面，中间停过几次
+        for ms in (0..2_000).filter(|ms| ms % 500 > 90) {
+            let now = Time::from_millis(ms);
+            if g.next_slot().is_none_or(|at| at <= now) {
+                g.on_submit(now);
+                starts.push(now);
+            }
+        }
+        // 停顿之后最多早半拍，不攒更多
+        assert!(starts.windows(2).all(|w| w[1].since(w[0]) >= 8_000));
+        for w in starts.windows(12) {
+            assert!(w[11].since(w[0]) >= 10 * 16_666, "{w:?}");
+        }
     }
 
     /// 连着三帧装不进预算，60 → 30。

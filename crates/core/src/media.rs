@@ -646,6 +646,8 @@ pub struct MediaSender {
     plan_policy: planner::Policy,
     /// 小帧少付间隔试验（见 [`Self::set_light_slots`]）。
     light_slots: bool,
+    /// 节拍不随迟到帧推迟的试验（见 [`Self::set_steady_slots`]）。
+    steady_slots: bool,
     timing: planner::Timing,
     cfg: SenderConfig,
     /// 编码器在这里时为 `Some`；放在别的线程时为 `None`，对它的通知攒在 `notes` 里随下一个任务带过去。
@@ -794,6 +796,7 @@ impl MediaSender {
             clock: Time::ZERO,
             reports: false,
             light_slots: false,
+            steady_slots: false,
             idle_probe: false,
             next_probe: None,
             probe_gap: IDLE_PROBE_FIRST_US.saturating_mul(2),
@@ -1483,11 +1486,19 @@ impl MediaSender {
         self.light_slots = on;
     }
 
-    pub(super) fn light_due(&self, now: Time) -> bool {
-        self.light_slots
-            && self.governor.fit_limited()
+    /// 节拍不随迟到的帧推迟（见 [`FpsGovernor::set_steady_slots`]），被挡下的画面变化也和真实输入一样
+    /// 在约好的时刻、传输放行时重查，不等下一次采集或定时节拍；画面和节拍错开时每秒最多提前开编一次对齐；
+    /// 攒着两帧成品时，第二次取回不再占一拍。试验，默认关。
+    pub const fn set_steady_slots(&mut self, on: bool) {
+        self.steady_slots = on;
+        self.governor.set_steady_slots(on);
+    }
+
+    pub(super) fn change_due(&self, now: Time) -> bool {
+        let light =
+            self.light_slots && self.governor.fit_limited() && self.governor.content_due(now);
+        (light || self.governor.early_due(now))
             && (self.reports || self.start_probe.is_none_or(|p| p.started.is_none()))
-            && self.governor.content_due(now)
             && self.decode_retry_at(now).is_none()
     }
 
@@ -2386,7 +2397,13 @@ impl MediaSender {
         // 取回的成品沿用提交时刻；带新提交的任务把自己记为下一笔待取。
         let awaited = self.timing.awaited.take();
         if job.pickup {
-            if let Some(at) = awaited {
+            // 手上攒着两帧时只记得一个提交时刻。第二次取回也没有新提交，不能占一拍
+            let submitted = if self.steady_slots {
+                awaited.or(self.governor.last_start())
+            } else {
+                awaited
+            };
+            if let Some(at) = submitted {
                 self.governor.on_start(at);
             }
         } else if self.timing.output_pending {
