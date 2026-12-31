@@ -399,7 +399,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
         let text = kv.take("encode_time")?;
         EncodeTime::parse(&text).ok_or_else(|| {
             WorldError::Format(format!(
-                "encode_time 认不出：{text}（只能是 zero 或 openh264-office/<中位微秒>）"
+                "encode_time 认不出：{text}（只能是 zero、openh264-office/<中位微秒>、qsv-windows/<中位微秒> 或 field-hw）"
             ))
         })?
     } else {
@@ -409,7 +409,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
         let text = kv.take("encode_output")?;
         EncodeOutput::parse(&text).ok_or_else(|| {
             WorldError::Format(format!(
-                "encode_output 认不出：{text}（只能是 blocking、vt-async 或 vt-async/collect-first）"
+                "encode_output 认不出：{text}（只能是 blocking、vt-async 或 vt-async/no-collect）"
             ))
         })?
     } else {
@@ -417,8 +417,11 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     };
     let decode_time = if kv.has("decode_time") {
         let text = kv.take("decode_time")?;
-        DecodeTime::parse(&text)
-            .ok_or_else(|| WorldError::Format(format!("decode_time invalid: {text}")))?
+        DecodeTime::parse(&text).ok_or_else(|| {
+            WorldError::Format(format!(
+                "decode_time 认不出：{text}（只能是 zero、fixed/<微秒>、readback 或 direct）"
+            ))
+        })?
     } else {
         DecodeTime::Zero
     };
@@ -1234,6 +1237,25 @@ mod tests {
         assert_eq!(to_text(&back).unwrap(), text);
         assert_ne!(hash(&text), hash(&plain));
         assert!(from_text(&text.replace("vt-async", "async")).is_err());
+    }
+
+    /// 真机耗时分布的写法能读回；命令行的别名不能写进世界文件。
+    #[test]
+    fn field_time_profiles_round_trip() {
+        let mut s = Scenario::fixed("field", phases());
+        s.encode_time = EncodeTime::FieldHw;
+        for decode in [DecodeTime::Readback, DecodeTime::Direct] {
+            s.decode_time = decode;
+            let text = to_text(&s).unwrap();
+            assert!(text.contains("\nencode_time field-hw\n"), "{text}");
+            let back = from_text(&text).unwrap();
+            assert_eq!(
+                (back.encode_time, back.decode_time),
+                (s.encode_time, decode)
+            );
+            assert_eq!(to_text(&back).unwrap(), text);
+            assert!(from_text(&text.replace("field-hw", "intel-mac")).is_err());
+        }
     }
 
     /// 扰动的键：默认时不写（老的世界文件、默认场景的哈希都不变），不是默认时写出来能读回；

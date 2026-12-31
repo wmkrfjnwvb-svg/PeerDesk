@@ -31,16 +31,16 @@ pub enum EncodeOutput {
     /// 任务阻塞到编完（默认，和以前逐字节相同）。
     #[default]
     Blocking,
-    /// VideoToolbox 回调唤醒：有限等待，迟到的成品另找机会取。
+    /// VideoToolbox 回调唤醒：有限等待，迟到的成品另找机会取。手上的新变化这一刻开不了编时，
+    /// 先派一次只取回的任务拿走就绪的成品（产品低延迟协商组的做法，见 `peerdesk_net::host` 的 `submitted`）。
     VtAsync,
-    /// 同上，而且手上有新变化时，先派一次只取回的任务拿走就绪的成品，再给新变化开编
-    /// （产品低延迟协商组的做法，见 `peerdesk_net::host` 的 `submitted`）。
-    VtAsyncCollectFirst,
+    /// 同上，但有新变化在等时不单独取回，成品跟着下一次开编走。只用来对照。
+    VtAsyncNoCollect,
 }
 
 impl EncodeOutput {
     /// 全部写法，测试和对照用。
-    pub const ALL: [Self; 3] = [Self::Blocking, Self::VtAsync, Self::VtAsyncCollectFirst];
+    pub const ALL: [Self; 3] = [Self::Blocking, Self::VtAsync, Self::VtAsyncNoCollect];
 
     /// 世界文件里的写法。
     #[must_use]
@@ -48,7 +48,7 @@ impl EncodeOutput {
         match self {
             Self::Blocking => "blocking",
             Self::VtAsync => "vt-async",
-            Self::VtAsyncCollectFirst => "vt-async/collect-first",
+            Self::VtAsyncNoCollect => "vt-async/no-collect",
         }
     }
 

@@ -21,46 +21,52 @@ fn overlapping() -> Scenario {
 }
 
 #[test]
-fn a_ready_output_is_collected_before_the_pending_change() {
-    let mut s = overlapping();
-    s.encode_output = EncodeOutput::VtAsyncCollectFirst;
+fn a_ready_output_is_collected_when_the_pending_change_cannot_start() {
+    let s = overlapping();
     let mut rig = Rig::new(&s);
-    let (mut seen, mut admitted) = (0, 0);
+    let mut seen = 0;
     let collecting = |p: &Pair| p.pending && p.encoding.hw().unwrap().collecting();
-    for _ in 0..20_000 {
+    while rig.p.boundary().is_some() {
         rig.step();
         if !collecting(&rig.p) {
             continue;
         }
         let now = rig.p.now;
-        // 只取回的任务派出去了，变化还留在手上；成品当场取走、发出。就绪的不止一个就接着取
-        while collecting(&rig.p) {
-            let frames = rig.p.tx.stats().frames;
-            assert_eq!(rig.p.encoding.hw().unwrap().due(), Some(now));
-            rig.step();
-            assert_eq!(rig.p.now, now, "取回不花时间");
-            assert_eq!(rig.p.tx.stats().frames, frames + 1, "成品立即发出");
-        }
-        // 同一刻已经为变化重新问过调度：放行时变化离手、开编；不放行时留在手上，等重查或下一个帧边界
-        seen += 1;
+        // 变化开不了编才单独取：只取回的任务派出去了，变化还留在手上，成品当场取走、发出
+        let frames = rig.p.tx.stats().frames;
+        assert_eq!(rig.p.encoding.hw().unwrap().due(), Some(now));
+        rig.step();
+        assert_eq!(rig.p.now, now, "取回不花时间");
+        assert_eq!(rig.p.tx.stats().frames, frames + 1, "成品立即发出");
+        // 同一刻已经为变化重新问过调度
         let hw = rig.p.encoding.hw().unwrap();
-        assert_eq!(hw.busy(), !rig.p.pending, "{now:?}");
         assert!(!hw.wants_attempt(now, || false), "{now:?}");
-        admitted += u32::from(hw.busy());
-        if seen == 10 {
-            break;
-        }
+        seen += 1;
     }
-    assert_eq!(seen, 10);
-    assert!(admitted >= 5, "{admitted}");
+    assert!(seen > 0);
+}
+
+/// 变化能开编时不单独取回：成品随新任务一起回来，新任务不用空等自己的输出。
+#[test]
+fn an_admitted_change_brings_the_ready_output_back_itself() {
+    let s = overlapping();
+    let mut rig = Rig::new(&s);
+    let mut seen = 0;
+    while rig.p.boundary().is_some() {
+        rig.step();
+        // 编码不会不花时间：带着新变化的任务刚派出去就到点，只能是队首早已就绪
+        let hw = rig.p.encoding.hw().unwrap();
+        seen += u32::from(hw.busy() && !hw.collecting() && hw.due() == Some(rig.p.now));
+    }
+    assert!(seen > 0);
 }
 
 #[test]
-fn collect_first_removes_the_wait_for_the_next_submission() {
+fn collecting_removes_the_wait_for_the_next_submission() {
     let mut s = overlapping();
-    let (_, late) = simulate(&s);
-    s.encode_output = EncodeOutput::VtAsyncCollectFirst;
     let (_, soon) = simulate(&s);
+    s.encode_output = EncodeOutput::VtAsyncNoCollect;
+    let (_, late) = simulate(&s);
     // 首图很大，开头的成品要等网络腾空，两种做法都一样，不算
     let worst = |l: &OutputLog| {
         let after = l.waits.iter().filter(|w| w.submitted_us > 300_000);
@@ -73,6 +79,9 @@ fn collect_first_removes_the_wait_for_the_next_submission() {
 fn simulate(s: &Scenario) -> (Outcome, OutputLog) {
     let o = run(s).unwrap();
     assert_eq!(o.bad, 0, "真实 H.264 必须都能解");
+    // 每次等待都拆得开，各段加起来正好是它
+    let totals: Vec<u64> = o.stages.iter().map(stages::Stages::total).collect();
+    assert_eq!(totals, o.waits_us);
     let log = o.encode_output.clone().unwrap();
     // 每个成品恰好发成一帧，按提交顺序取走
     assert_eq!(log.waits.len(), usize::try_from(o.frames).unwrap());
@@ -256,3 +265,25 @@ fn off_is_the_default_and_leaves_no_trace() {
 
 /// 加异步模型之前的提交（a7895fd0）上算出来的指纹。
 const W18_HEAD_FINGERPRINT: u64 = 0xd328_9b19_66a1_5ced;
+
+#[test]
+fn viewer_decode_time_is_part_of_the_wait_and_repeats_exactly() {
+    let mut s = scenario("viewer", &[(Action::Scrolling, 60)], 8_000);
+    s.encode_time = encode_time::EncodeTime::FieldHw;
+    let (none, _) = simulate(&s);
+    assert!(none.stages.iter().all(|w| w.decode + w.decode_queue == 0));
+    s.decode_time = decode_time::DecodeTime::Direct;
+    let (direct, _) = simulate(&s);
+    assert!(!direct.stages.is_empty());
+    assert!(direct.stages.iter().all(|w| w.decode == 1_300));
+    s.decode_time = decode_time::DecodeTime::Readback;
+    let (readback, log) = simulate(&s);
+    let least = readback.stages.iter().map(|w| w.decode).min().unwrap();
+    assert!(least >= 5_245, "{least}");
+    let (again, log_again) = simulate(&s);
+    assert_eq!(
+        (fingerprint(&readback), log),
+        (fingerprint(&again), log_again)
+    );
+    assert_eq!(readback.stages, again.stages);
+}

@@ -15,6 +15,7 @@ pub mod decode_time;
 mod departures;
 pub mod encode_output;
 pub mod encode_time;
+pub mod field_time;
 pub mod flow;
 pub mod frame_path;
 pub mod gate_stats;
@@ -33,6 +34,7 @@ pub mod quality;
 pub mod report;
 pub mod rfc8867;
 mod session;
+pub mod stages;
 pub use session::{run_multi, MultiScenario, Packet, PairSpec};
 pub mod timeline;
 pub mod traces;
@@ -780,6 +782,8 @@ pub struct Outcome {
     /// 异步硬编模型（[`Scenario::encode_output`]）里每个成品“提交到就绪”“就绪到取走”的时间；没打开时为 `None`。
     /// **不进指纹**。
     pub encode_output: Option<encode_output::OutputLog>,
+    /// 异步硬编模型里每次画面变化的等待花在哪几段（和 [`Self::waits_us`] 一一对应）；没打开时为空。**不进指纹**。
+    pub stages: Vec<stages::Stages>,
 }
 
 /// 两秒一个窗口（对账时比每个窗口发了多少字节，见 `a1-plan.md` 第 4 节）。
@@ -2034,6 +2038,14 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.encode_output != encode_output::EncodeOutput::Blocking {
         model.push_str(" out-");
         model.push_str(s.encode_output.name());
+    }
+    // 真机解码耗时同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
+    if matches!(
+        s.decode_time,
+        decode_time::DecodeTime::Readback | decode_time::DecodeTime::Direct
+    ) {
+        model.push_str(" dec-");
+        model.push_str(&s.decode_time.name());
     }
     format!(
         "{} {}x{} fps{} {} {} seed{} max{} start{} pace{} probe{}{}{model} {:?} {:016x}\n",

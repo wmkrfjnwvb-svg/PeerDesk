@@ -40,9 +40,9 @@ pub(super) struct Task {
 pub(super) struct HwOutput {
     pipe: Pipeline<Submitted>,
     current: Option<Task>,
-    /// 有新变化在等时也先取回就绪的成品。
-    collect_first: bool,
-    /// 最近一次交给编码线程的变化画面和采集时刻，只取回的任务交这一幅（只在 `collect_first` 时记）。
+    /// 新变化开不了编时单独取回就绪的成品。
+    collect: bool,
+    /// 最近一次交给编码线程的变化画面和采集时刻，只取回的任务交这一幅（只在 `collect` 时记）。
     held: Option<(CapturedInput, Time)>,
     /// 最近一次取回的成品的编码尺寸。首图取回之前是 `None`，这时画面没变的任务也会再提交一遍（和产品一样）。
     output_size: Option<(u16, u16)>,
@@ -63,7 +63,7 @@ impl HwOutput {
         Self {
             pipe: Pipeline::default(),
             current: None,
-            collect_first: mode == EncodeOutput::VtAsyncCollectFirst,
+            collect: mode == EncodeOutput::VtAsync,
             held: None,
             output_size: None,
             session_size: None,
@@ -78,7 +78,7 @@ impl HwOutput {
     pub(super) fn collectable(&self, now: Time) -> Option<(CapturedInput, Time)> {
         self.held
             .clone()
-            .filter(|_| self.collect_first && self.output_ready(now))
+            .filter(|_| self.collect && self.output_ready(now))
     }
 
     pub(super) const fn busy(&self) -> bool {
@@ -146,7 +146,7 @@ impl HwOutput {
     ) -> Result<(), Error> {
         let (job, changed) = (&task.job, task.changed);
         let now = job.started;
-        if self.collect_first && changed {
+        if self.collect && changed {
             self.held = Some((input.clone(), task.captured));
         }
         let size = encode_size(input.size(), job.scale_permille, job.view);
@@ -204,6 +204,7 @@ impl HwOutput {
         } else {
             encoder.refine_status()
         };
+        let output_ready = done.output.as_ref().map(|s| s.ready);
         let captured = done
             .output
             .as_ref()
@@ -233,6 +234,7 @@ impl HwOutput {
             changed: current.changed,
             timing,
             awaiting: Some(done.awaiting),
+            output_ready,
         })
     }
 
@@ -242,18 +244,18 @@ impl HwOutput {
 }
 
 impl Pair<'_> {
-    /// 有新变化在等、又有成品就绪：先派一次只取回的任务。变化留在手上，任务一结束就重新准入。
-    /// 返回派了没有；网络不放行时没派，照常为变化问调度。
-    pub(super) fn collect_first<N: Wire>(&mut self, net: &mut Shared<N>) -> Result<bool, Error> {
+    /// 手上的新变化这一刻开不了编，又有成品就绪：派一次只取回的任务。变化留在手上，任务一结束就重新准入。
+    /// 能开编时不走这里：成品随新任务取回，先取走反而让新任务空等自己的输出。
+    pub(super) fn collect_ready<N: Wire>(&mut self, net: &mut Shared<N>) -> Result<(), Error> {
         let now = self.now;
         let Some((input, captured)) = self.encoding.hw().and_then(|hw| hw.collectable(now)) else {
-            return Ok(false);
+            return Ok(());
         };
         let plan = self
             .tx
             .plan_frame(now, &self.pacer, self.pacing, Capture::OutputReady, false);
         let Some(start) = plan.into_start() else {
-            return Ok(false);
+            return Ok(());
         };
         let budget = self.budget_trace();
         let rtt = self.nominal_rtt_us(net);
@@ -275,8 +277,7 @@ impl Pair<'_> {
             // 后继已经在等，硬编等待也要看到这份压力
             hw.newer(now);
         }
-        self.send(net)?;
-        Ok(true)
+        self.send(net)
     }
 
     /// 这一轮的反馈和出队都处理完以后：成品就绪、任务刚结束、约好的重查到点，都再问一次调度。

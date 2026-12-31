@@ -286,6 +286,8 @@ struct PendingEncode {
     timing: peerdesk_core::video::EncodeTiming,
     /// 异步硬编：硬件里还有没有没取走的提交。阻塞模型为 `None`。
     awaiting: Option<bool>,
+    /// 异步硬编的成品什么时候就绪；阻塞模型和空手结束的任务没有。
+    output_ready: Option<Time>,
 }
 
 impl Encoding {
@@ -415,6 +417,8 @@ struct Pair<'a> {
     waits_us: Vec<u64>,
     /// 上面每次等待结束（显示出来）的时刻。
     waits_end_us: Vec<u64>,
+    /// 每次等待花在哪几段；只在异步硬编模型打开时记。
+    stages: Option<stages::Tracker>,
 }
 
 impl<'a> Pair<'a> {
@@ -534,12 +538,13 @@ impl<'a> Pair<'a> {
             ),
             None => (MediaSender::new(cfg, encoder), Encoding::Inline),
         };
-        let (mut rx, decoding) = match (inline, s.decode_time) {
-            (Some(decoder), decode_time::DecodeTime::Fixed { floor_us }) => (
+        let charge = decode_time::Charge::new(s.decode_time, s.seed, index);
+        let (mut rx, decoding) = match (inline, charge) {
+            (Some(decoder), Some(charge)) => (
                 MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
-                Some(decode_clock::Decoder::new(decoder, floor_us)),
+                Some(decode_clock::Decoder::new(decoder, charge)),
             ),
-            (Some(decoder), decode_time::DecodeTime::Zero) => (
+            (Some(decoder), None) => (
                 MediaReceiver::new(Time::ZERO, cfg.deadline_us, decoder),
                 None,
             ),
@@ -680,6 +685,7 @@ impl<'a> Pair<'a> {
             flow: flow::FlowLog::default(),
             waits_us: Vec::new(),
             waits_end_us: Vec::new(),
+            stages: vt_async.then(stages::Tracker::default),
         })
     }
 
@@ -875,9 +881,6 @@ impl<'a> Pair<'a> {
         if let Some(hw) = self.encoding.hw_mut().filter(|_| changed) {
             hw.newer(now);
         }
-        if self.pending && self.collect_first(net)? {
-            return Ok(());
-        }
         let plan = self
             .tx
             .plan_frame(now, &self.pacer, self.pacing, capture, self.encoding.busy());
@@ -1020,6 +1023,7 @@ impl<'a> Pair<'a> {
                     changed,
                     timing,
                     awaiting: None,
+                    output_ready: None,
                 }));
             } else {
                 let before = self.tx.stats();
@@ -1080,6 +1084,8 @@ impl<'a> Pair<'a> {
                 self.tx.enqueue_frame(self.now, &mut self.pacer, out);
             }
             self.send(net)?;
+        } else if self.pending {
+            self.collect_ready(net)?;
         }
         Ok(())
     }
@@ -1226,6 +1232,9 @@ impl<'a> Pair<'a> {
             }
             if let Encoding::Delayed { captures, .. } = &mut self.encoding {
                 captures.insert(pending.job.frame_id, pending.captured);
+            }
+            if let (Some(stages), Some(ready)) = (&mut self.stages, pending.output_ready) {
+                stages.taken(pending.job.frame_id, pending.captured, ready, self.now);
             }
             if let Some(input) = pending.input {
                 self.stage.remember_input(pending.job.frame_id, input)?;
@@ -1574,6 +1583,11 @@ impl<'a> Pair<'a> {
                 self.rx
                     .on_datagram_deferred(now, header.send_time, header.seq, header.flags, body)
             {
+                if let Some(stages) = &mut self.stages {
+                    for job in &jobs {
+                        stages.arrived(job.frame_id, header.send_time, now);
+                    }
+                }
                 decoding.enqueue(now, jobs);
             }
             None
@@ -1618,6 +1632,9 @@ impl<'a> Pair<'a> {
         let Some(frame_id) = got else {
             return Ok(());
         };
+        if let Some(stages) = &mut self.stages {
+            stages.arrived(frame_id, header.send_time, now);
+        }
         let trigger = self
             .frame_path
             .as_ref()
@@ -1646,11 +1663,10 @@ impl<'a> Pair<'a> {
         let Some(data) = self.delta.scroll(rgb, 1100) else {
             return Ok(());
         };
-        let delay = match self.s.encode_time {
-            encode_time::EncodeTime::Openh264Office { median_us }
-            | encode_time::EncodeTime::QsvWindows { median_us } => u64::from(median_us),
-            encode_time::EncodeTime::Zero => return Ok(()),
-        };
+        if self.s.encode_time == encode_time::EncodeTime::Zero {
+            return Ok(());
+        }
+        let delay = self.s.encode_time.median_us();
         if self.tx.prepare_scroll(now, now.plus(delay), &data) {
             captures.insert(SCROLL_ID, now);
             self.stage.remember_input(SCROLL_ID, input)?;
@@ -1753,6 +1769,11 @@ impl<'a> Pair<'a> {
                 acc.max_wait = acc.max_wait.max(wait);
                 self.waits_us.push(wait);
                 self.waits_end_us.push(now.micros());
+                if let Some(stages) = &mut self.stages {
+                    let mut records = self.decode_summary.records.iter().rev();
+                    let decoding = records.find(|r| r.frame_id == frame_id).map(|r| r.started);
+                    stages.shown(frame_id, since, decoding, now);
+                }
                 if wait > FREEZE_US {
                     acc.freezes += 1;
                     if self.trace_events {
@@ -1765,6 +1786,9 @@ impl<'a> Pair<'a> {
                     }
                 }
             }
+        }
+        if let Some(stages) = &mut self.stages {
+            stages.forget_before(frame_id);
         }
         let gauging = self.profile.start();
         if acc.sharp_at.is_none() && self.stage.sharp() {
@@ -1992,6 +2016,11 @@ impl<'a> Pair<'a> {
             flow: std::mem::take(&mut self.flow),
             waits_us: std::mem::take(&mut self.waits_us),
             waits_end_us: std::mem::take(&mut self.waits_end_us),
+            stages: self
+                .stages
+                .as_mut()
+                .map(stages::Tracker::finish)
+                .unwrap_or_default(),
             encode_output: self.encoding.hw_mut().map(async_output::HwOutput::take_log),
         };
         if self.profile.on {

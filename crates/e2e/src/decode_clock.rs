@@ -1,6 +1,5 @@
-//! 单个接收端解码 worker。RGB 适配器保留 L1 观察像素；不代表产品 NV12 性能
-//! 或经过校准的设备耗时分布。
-use crate::decode_time::DecodeRecord;
+//! 单个接收端解码 worker。RGB 适配器保留 L1 观察像素；耗时按 [`crate::decode_time`] 计费。
+use crate::decode_time::{Charge, DecodeRecord};
 use peerdesk_core::{
     frame::Picture,
     media::{DecodeJob, DecodeWorker},
@@ -42,15 +41,15 @@ struct Pending {
 }
 pub(crate) struct Decoder {
     worker: DecodeWorker,
-    floor_us: std::num::NonZeroU64,
+    charge: Charge,
     waiting: VecDeque<Waiting>,
     pending: Option<Pending>,
 }
 impl Decoder {
-    pub(crate) fn new(decoder: Box<dyn VideoDecoder>, floor_us: std::num::NonZeroU64) -> Self {
+    pub(crate) fn new(decoder: Box<dyn VideoDecoder>, charge: Charge) -> Self {
         Self {
             worker: DecodeWorker::new(Box::new(L1Rgb(decoder))),
-            floor_us,
+            charge,
             waiting: VecDeque::new(),
             pending: None,
         }
@@ -67,7 +66,7 @@ impl Decoder {
         let wall = std::time::Instant::now();
         let result = self.worker.decode(&job);
         let wall_us = u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let charged_us = self.floor_us.get().max(wall_us);
+        let charged_us = self.charge.next_us(wall_us);
         let ready = now.plus(charged_us);
         self.pending = Some(Pending {
             frame_id: job.frame_id,

@@ -79,7 +79,10 @@ pub fn replay(template: &Scenario, target: u32, mode: Mode) -> Result<Replay, wo
         || !RATES.contains(&template.fps)
         || !RATES.contains(&target)
         || template.decode_time != crate::decode_time::DecodeTime::Zero
-        || matches!(template.encode_time, EncodeTime::QsvWindows { .. })
+        || matches!(
+            template.encode_time,
+            EncodeTime::QsvWindows { .. } | EncodeTime::FieldHw
+        )
         || template.encode_output != crate::encode_output::EncodeOutput::Blocking
     {
         return Err(world::WorldError::Format(

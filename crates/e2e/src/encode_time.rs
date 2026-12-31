@@ -16,6 +16,8 @@
 use peerdesk_core::path::rng::{stream_seed, Dir};
 use peerdesk_core::sim::Rng;
 
+use crate::field_time::{Quantiles, HARDWARE_ENCODE};
+
 /// 逐帧编码耗时 ÷ 中位（千分比），分位 0%, 5%, …, 100%（21 档，档间线性插值）。来源见模块文档。
 pub const SHAPE_PERMILLE: [u32; 21] = [
     423, 504, 526, 594, 679, 742, 754, 784, 945, 970, 1000, 1025, 1041, 1057, 1101, 1176, 1229,
@@ -59,25 +61,44 @@ pub enum EncodeTime {
         /// 中位（微秒）。
         median_us: u32,
     },
+    /// 279 场真机硬件编码会话合起来的逐帧分布（[`crate::field_time::HARDWARE_ENCODE`]），不缩放。
+    FieldHw,
 }
 
 impl EncodeTime {
-    /// 世界文件里的写法：`zero`、`openh264-office/<中位微秒>` 或 `qsv-windows/<中位微秒>`。
+    /// 一台 Intel Mac 在 2880x1800 下的硬件编码：中位 26 ms，形状借用 openh264 办公内容的。
+    pub const INTEL_MAC: Self = Self::Openh264Office { median_us: 26_000 };
+
+    /// 世界文件里的写法：`zero`、`openh264-office/<中位微秒>`、`qsv-windows/<中位微秒>` 或 `field-hw`。
     #[must_use]
     pub fn name(self) -> String {
         match self {
             Self::Zero => "zero".to_owned(),
             Self::Openh264Office { median_us } => format!("openh264-office/{median_us}"),
             Self::QsvWindows { median_us } => format!("qsv-windows/{median_us}"),
+            Self::FieldHw => "field-hw".to_owned(),
         }
     }
 
-    /// 形状不变，把中位换成 `median_us`（微秒）；没有形状的（按 0 算）用 openh264 办公内容的形状。
+    /// 命令行里的写法：除了世界文件的写法，还认 `intel-mac`（[`Self::INTEL_MAC`]）。
+    /// 世界文件不认别名，免得同一场会话有两个哈希。
     #[must_use]
-    pub const fn with_median(self, median_us: u32) -> Self {
+    pub fn profile(text: &str) -> Option<Self> {
+        if text == "intel-mac" {
+            return Some(Self::INTEL_MAC);
+        }
+        Self::parse(text)
+    }
+
+    /// 中位（微秒）。
+    #[must_use]
+    pub fn median_us(self) -> u64 {
         match self {
-            Self::Zero | Self::Openh264Office { .. } => Self::Openh264Office { median_us },
-            Self::QsvWindows { .. } => Self::QsvWindows { median_us },
+            Self::Zero => 0,
+            Self::Openh264Office { median_us } | Self::QsvWindows { median_us } => {
+                u64::from(median_us)
+            }
+            Self::FieldHw => HARDWARE_ENCODE.at(500_000),
         }
     }
 
@@ -86,6 +107,9 @@ impl EncodeTime {
     pub fn parse(text: &str) -> Option<Self> {
         if text == "zero" {
             return Some(Self::Zero);
+        }
+        if text == "field-hw" {
+            return Some(Self::FieldHw);
         }
         if let Some(m) = text.strip_prefix("openh264-office/") {
             return Some(Self::Openh264Office {
@@ -101,47 +125,57 @@ impl EncodeTime {
 #[derive(Debug, Clone)]
 pub struct Sampler {
     rng: Rng,
-    median_us: u32,
-    shape: &'static [u32; 21],
+    curve: Curve,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Curve {
+    /// 形状乘中位。
+    Shape {
+        median_us: u32,
+        shape: &'static [u32; 21],
+    },
+    /// 直接是微秒的分位表。
+    Table(&'static Quantiles),
 }
 
 impl Sampler {
     /// `model` 是 [`EncodeTime::Zero`] 时为 `None`（不抽，不占随机数）。
     #[must_use]
     pub fn new(model: EncodeTime, seed: u64, pair: usize) -> Option<Self> {
-        match model {
-            EncodeTime::Zero => None,
-            EncodeTime::Openh264Office { median_us } => Some(Self {
-                rng: Rng::new(stream_seed(
-                    seed,
-                    Dir::Forward,
-                    &format!("encode-time/{pair}"),
-                )),
+        let curve = match model {
+            EncodeTime::Zero => return None,
+            EncodeTime::Openh264Office { median_us } => Curve::Shape {
                 median_us,
                 shape: &SHAPE_PERMILLE,
-            }),
-            EncodeTime::QsvWindows { median_us } => Some(Self {
-                rng: Rng::new(stream_seed(
-                    seed,
-                    Dir::Forward,
-                    &format!("encode-time/{pair}"),
-                )),
+            },
+            EncodeTime::QsvWindows { median_us } => Curve::Shape {
                 median_us,
                 shape: &QSV_SHAPE_PERMILLE,
-            }),
-        }
+            },
+            EncodeTime::FieldHw => Curve::Table(&HARDWARE_ENCODE),
+        };
+        let stream = stream_seed(seed, Dir::Forward, &format!("encode-time/{pair}"));
+        Some(Self {
+            rng: Rng::new(stream),
+            curve,
+        })
     }
 
     /// 抽一帧的编码耗时（微秒）：均匀抽分位，在表里线性插值，乘中位。只用整数，跨平台逐位相同。
     pub fn next_us(&mut self) -> u64 {
         // 分位按 1/1_000_000 的精度抽：落在第 i 档和第 i+1 档之间（每档 50_000）
         let u = self.rng.below(1_000_000);
+        let (median_us, shape) = match self.curve {
+            Curve::Shape { median_us, shape } => (median_us, shape),
+            Curve::Table(table) => return table.at(u),
+        };
         let i = usize::try_from(u / 50_000).unwrap_or(0);
         let frac = u % 50_000;
-        let lo = self.shape.get(i).copied().unwrap_or(0);
-        let hi = self.shape.get(i + 1).copied().unwrap_or(lo);
+        let lo = shape.get(i).copied().unwrap_or(0);
+        let hi = shape.get(i + 1).copied().unwrap_or(lo);
         let permille = (u64::from(lo) * (50_000 - frac) + u64::from(hi) * frac) / 50_000;
-        permille * u64::from(self.median_us) / 1000
+        permille * u64::from(median_us) / 1000
     }
 }
 
@@ -158,6 +192,7 @@ mod tests {
             EncodeTime::QsvWindows {
                 median_us: QSV_MEDIAN_US,
             },
+            EncodeTime::FieldHw,
         ] {
             assert_eq!(EncodeTime::parse(&m.name()), Some(m));
         }
@@ -165,13 +200,34 @@ mod tests {
         assert_eq!(EncodeTime::parse("qsv-windows/x"), None);
         assert_eq!(EncodeTime::parse("lognormal"), None);
         assert_eq!(EncodeTime::default(), EncodeTime::Zero);
-        for (from, to) in [
-            ("zero", "openh264-office/26000"),
-            ("openh264-office/7000", "openh264-office/26000"),
-            ("qsv-windows/17107", "qsv-windows/26000"),
+        assert_eq!(EncodeTime::parse("intel-mac"), None, "世界文件不认别名");
+        assert_eq!(
+            EncodeTime::profile("intel-mac"),
+            Some(EncodeTime::INTEL_MAC)
+        );
+        assert_eq!(EncodeTime::profile("field-hw"), Some(EncodeTime::FieldHw));
+        assert_eq!(EncodeTime::FieldHw.median_us(), 8_210);
+    }
+
+    #[test]
+    fn field_samples_follow_the_measured_quantiles() {
+        let draw = |seed| -> Vec<u64> {
+            let mut s = Sampler::new(EncodeTime::FieldHw, seed, 0).unwrap();
+            (0..20_000).map(|_| s.next_us()).collect()
+        };
+        let mut v = draw(1);
+        assert_eq!(v, draw(1));
+        assert_ne!(v, draw(2));
+        v.sort_unstable();
+        for (pct, want) in [
+            (10, 6_190),
+            (50, 8_210),
+            (90, 12_930),
+            (95, 16_320),
+            (99, 24_210),
         ] {
-            let scaled = EncodeTime::parse(from).unwrap().with_median(26_000);
-            assert_eq!(scaled.name(), to);
+            let got = v[pct * (v.len() - 1) / 100];
+            assert!(got.abs_diff(want) * 20 < want, "p{pct} {got}");
         }
     }
 

@@ -426,7 +426,7 @@ fn failed_and_no_picture_decode_jobs_keep_service_time_without_ready() {
         Box::new(ErrorThenNoPicture {
             calls: Arc::clone(&calls),
         }),
-        std::num::NonZeroU64::new(FLOOR_US).unwrap(),
+        decode_time::Charge::Floor(FLOOR_US),
     ));
     let source = source(&mut pair);
     let mut seq = 0;

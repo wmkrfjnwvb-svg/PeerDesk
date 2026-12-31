@@ -1,22 +1,31 @@
-//! encode_output [--median-us 26000] [--seeds 1] <文件.world>...：同一个世界跑四遍，对照编码成品的交回方式。
-//! - `file`：世界文件原样；
-//! - `blocking`：编码耗时换成给定中位，阻塞到编完；
-//! - `vt-async`：同样的耗时抽样，按 VideoToolbox 回调唤醒取成品（见 `peerdesk_e2e::encode_output`）；
-//! - `vt-async/collect-first`：再加上有新变化在等时先取回成品。
+//! encode_output [选项] <文件.world>...：同一个世界换着编码耗时、控制端解码耗时、成品交回方式跑，对照延迟花在哪。
 //!
-//! `--seeds N` 从世界自己的种子起连跑 N 个，所有样本合在一起统计，计数相加。每遍按操作分行，另有合计一行 `all`。单位 µs，没有样本为 NA。
-//! `change_*` 是源画面变化到包含它的画面显示出来（按变化时刻归到阶段，第一幅画面不算；连续变化只从第一次还没显示的算起）；
-//! `ready_*`、`taken_*` 是提交到就绪、就绪到取走（按提交时刻归到阶段）。
-//! `shown`、`bytes` 是这些阶段显示的帧数和发出的数据报字节；`psnr_*` 是各阶段显示画面亮度 PSNR 分位按显示帧数加权的平均（dB），
-//! `end_psnr` 是各阶段末的平均，`blurry_ms` 是发糊时间合计。
-//! 两遍的帧数不同，抽到的耗时也就不是逐帧配对的。
+//! 选项的值用逗号隔开，各项全组合：
+//! - `--encode`：编码耗时，默认 `intel-mac`；还有 `field-hw`、`openh264-office/<微秒>`、`qsv-windows/<微秒>`；
+//! - `--view`：控制端解码耗时，默认 `zero`；还有 `readback`、`direct`；
+//! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
+//! - `--seeds N`：从世界自己的种子起连跑 N 个，样本合在一起统计，计数相加。
+//!
+//! 每种组合按操作分行，另有合计一行 `all`。单位 µs，没有样本为 NA。
+//! - `change_*` 是源画面变化到包含它的画面显示出来（按变化时刻归到阶段，第一幅画面不算；连续变化只从第一次还没显示的算起）。
+//! - `ready_*`、`taken_*` 是所有成品的提交到就绪、就绪到取走（按提交时刻归到阶段）。
+//! - 其余分段（见 `peerdesk_e2e::stages`）只算 `change_*` 里那些画面，平均值加起来等于 `change_mean`，P95 不能相加。
+//!   `network` 拆成 `delay`（链路设定的单程传播延迟）和 `link`（串行发送、链路排队、抖动）。
+//!   `local` 是 `change` 去掉 `delay`。分段只有异步交回时才有；布局 2 的世界拆不出 `delay`，后三项为 NA。
+//! - `shown`、`bytes` 是这些阶段显示的帧数和发出的数据报字节；`psnr_*` 是各阶段显示画面亮度 PSNR 分位按显示帧数加权的平均（dB），
+//!   `end_psnr` 是各阶段末的平均，`blurry_ms` 是发糊时间合计。
+//!
+//! 不同组合的帧数不同，抽到的耗时也就不是逐帧配对的。没有模拟采集回调、屏幕刷新和输入到画面变化的时间。
 
 use std::io::Write;
 use std::path::Path;
 
+use peerdesk_e2e::decode_time::DecodeTime;
 use peerdesk_e2e::encode_output::{EncodeOutput, Spread};
+use peerdesk_e2e::encode_time::EncodeTime;
+use peerdesk_e2e::stages::Stages;
 use peerdesk_e2e::world::World;
-use peerdesk_e2e::{run, Action, Outcome, Scenario};
+use peerdesk_e2e::{run, Action, NetworkPlan, Outcome, Scenario};
 
 /// 某个时刻属于哪种操作。
 fn action_at(s: &Scenario, at_us: u64) -> Option<Action> {
@@ -46,10 +55,36 @@ struct Trial {
     outcome: Outcome,
 }
 
+/// 分段的列名和取法；第二个参数是那一刻链路的单程传播延迟。
+type Stage = (&'static str, fn(&Stages, Option<u64>) -> Option<u64>);
+const STAGES: [Stage; 9] = [
+    ("gate", |s, _| Some(s.gate)),
+    ("encode", |s, _| Some(s.encode)),
+    ("pickup", |s, _| Some(s.taken)),
+    ("send", |s, _| Some(s.send)),
+    ("decode_queue", |s, _| Some(s.decode_queue)),
+    ("decode", |s, _| Some(s.decode)),
+    ("link", |s, delay| Some(s.network.saturating_sub(delay?))),
+    ("delay", |s, delay| Some(s.network.min(delay?))),
+    ("local", |s, delay| {
+        Some(s.total().saturating_sub(s.network.min(delay?)))
+    }),
+];
+
+/// 某个时刻链路设定的单程传播延迟。
+fn delay_at(s: &Scenario, at_us: u64) -> Option<u64> {
+    let NetworkPlan::Layout1(links) = &s.network else {
+        return None;
+    };
+    let past = links.iter().take_while(|(from, _)| *from <= at_us);
+    past.last().map(|(_, link)| link.delay_us)
+}
+
 /// 某种操作（`None` 是全部）的一行。
 fn row(trials: &[Trial], mode: &str, name: &str, only: Option<Action>) -> String {
     let keep = |a: Option<Action>| only.is_none() || a == only;
     let (mut change, mut ready, mut taken) = (Vec::new(), Vec::new(), Vec::new());
+    let mut parts: [Vec<u64>; STAGES.len()] = Default::default();
     let (mut shown, mut bytes, mut blurry) = (0u32, 0u64, 0.0);
     let (mut p10, mut p50, mut weight) = (0.0, 0.0, 0.0);
     let mut ends = Vec::new();
@@ -65,6 +100,14 @@ fn row(trials: &[Trial], mode: &str, name: &str, only: Option<Action>) -> String
             if keep(action_at(s, w.submitted_us)) {
                 ready.push(w.submit_to_ready_us);
                 taken.push(w.ready_to_taken_us);
+            }
+        }
+        for w in &o.stages {
+            if keep(action_at(s, w.changed_us)) {
+                let delay = delay_at(s, w.sent_us);
+                for (values, (_, read)) in parts.iter_mut().zip(&STAGES) {
+                    values.extend(read(w, delay));
+                }
             }
         }
         for p in o.phases.iter().filter(|p| keep(Some(p.action))) {
@@ -99,11 +142,12 @@ fn row(trials: &[Trial], mode: &str, name: &str, only: Option<Action>) -> String
     };
     let world = trials.first().map_or("", |t| &t.scenario.name);
     format!(
-        "\"{}\",{mode},{name},{},{},{},{shown},{bytes},{},{},{},{blurry:.0},{frames},{freezes},{empty},{earlier}",
+        "\"{}\",{mode},{name},{},{},{},{},{shown},{bytes},{},{},{},{blurry:.0},{frames},{freezes},{empty},{earlier}",
         world.replace('"', "\"\""),
         columns(Spread::of(change)),
         columns(Spread::of(ready)),
         columns(Spread::of(taken)),
+        parts.map(|v| columns(Spread::of(v))).join(","),
         ratio(p10, weight),
         ratio(p50, weight),
         ratio(ends.iter().sum(), ends.len() as f64),
@@ -126,22 +170,36 @@ fn rows(trials: &[Trial], mode: &str) -> Vec<String> {
         .collect()
 }
 
+/// 逗号隔开的一列值。
+fn list<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, String> {
+    text.split(',')
+        .map(|one| parse(one).ok_or_else(|| format!("认不出：{one}")))
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
-    let (mut median_us, mut seeds) = (26_000, 1);
+    let mut encodes = vec![EncodeTime::INTEL_MAC];
+    let mut views = vec![DecodeTime::Zero];
+    let mut outputs = vec![
+        EncodeOutput::Blocking,
+        EncodeOutput::VtAsyncNoCollect,
+        EncodeOutput::VtAsync,
+    ];
+    let mut seeds = 1u64;
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
-        let value = args
-            .next()
-            .and_then(|v| v.to_str()?.parse::<u32>().ok())
-            .ok_or("选项后面要一个整数")?;
+        let value = args.next().and_then(|v| v.into_string().ok());
+        let value = value.ok_or("选项后面要一个值")?;
         match name.to_str() {
-            Some("--median-us") => median_us = value,
-            Some("--seeds") => seeds = value.max(1),
-            Some(_) | None => return Err("只有 --median-us 和 --seeds 两个选项".into()),
+            Some("--encode") => encodes = list(&value, EncodeTime::profile)?,
+            Some("--view") => views = list(&value, DecodeTime::parse)?,
+            Some("--output") => outputs = list(&value, EncodeOutput::parse)?,
+            Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
+            Some(_) | None => return Err("选项只有 --encode、--view、--output、--seeds".into()),
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--median-us 26000] [--seeds 1] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -151,34 +209,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     writeln!(
         out,
-        "world,mode,action,{},{},{},shown,bytes,psnr_p10,psnr_p50,end_psnr,blurry_ms,session_frames,session_freezes,session_empty_jobs,session_earlier_outputs",
+        "world,mode,action,{},{},{},{},shown,bytes,psnr_p10,psnr_p50,end_psnr,blurry_ms,session_frames,session_freezes,session_empty_jobs,session_earlier_outputs",
         group("change"),
         group("ready"),
-        group("taken")
+        group("taken"),
+        STAGES.map(|(n, _)| group(n)).join(",")
     )?;
     for path in args {
         let file = World::load(Path::new(&path))?.scenario;
-        for (mode, output) in [
-            ("file", None),
-            ("blocking", Some(EncodeOutput::Blocking)),
-            ("vt-async", Some(EncodeOutput::VtAsync)),
-            (
-                "vt-async/collect-first",
-                Some(EncodeOutput::VtAsyncCollectFirst),
-            ),
-        ] {
+        for (&encode, &view, &output) in encodes
+            .iter()
+            .flat_map(|e| views.iter().map(move |v| (e, v)))
+            .flat_map(|(e, v)| outputs.iter().map(move |o| (e, v, o)))
+        {
             let mut trials = Vec::new();
-            for i in 0..u64::from(seeds) {
+            for i in 0..seeds {
                 let mut scenario = file.clone();
                 scenario.seed = file.seed.saturating_add(i);
-                if let Some(output) = output {
-                    scenario.encode_time = file.encode_time.with_median(median_us);
-                    scenario.encode_output = output;
-                }
+                scenario.encode_time = encode;
+                scenario.decode_time = view;
+                scenario.encode_output = output;
                 let outcome = run(&scenario)?;
                 trials.push(Trial { scenario, outcome });
             }
-            for row in rows(&trials, mode) {
+            let mode = format!("{}+{}+{}", encode.name(), view.name(), output.name());
+            for row in rows(&trials, &mode) {
                 writeln!(out, "{row}")?;
             }
         }
