@@ -54,8 +54,11 @@ impl Service {
         };
     }
 
-    /// 比满帧还短就不用限。
+    /// 平均耗时不到满帧的一拍就不限：队列自己消得掉，提前放宽只会少出帧、多等几毫秒，偶尔的积压归排队限帧管。
     fn interval(&self, now: Time, nominal: u64) -> Option<u64> {
+        if self.mean_us < nominal {
+            return None;
+        }
         let halvings = now.since(self.last?) / SERVICE_HALF_LIFE_US;
         let excess = self.interval_us.checked_sub(nominal)?;
         let excess = excess
@@ -273,7 +276,7 @@ mod tests {
         assert_eq!((at(0), at(15)), (Some(27_300), Some(27_300)));
         assert_eq!(at(25), Some(16_666 + (27_300 - 16_666) / 2));
         assert_eq!(at(20 * 80), None);
-        for fast in [1_300, 10_000, 15_000] {
+        for fast in [1_300, 10_000, 16_500] {
             let (c, end) = learned(|_| fast, 40);
             assert_eq!(c.interval(Time::from_millis(end)), None);
         }
