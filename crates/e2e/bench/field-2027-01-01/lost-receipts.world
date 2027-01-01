@@ -19,6 +19,7 @@ max_bps 30000000
 pacing 0
 fec rs
 start_probe 1
+sharp_start 0
 probe_ids 1
 arrival_jitter 1
 phases 8
