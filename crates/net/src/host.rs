@@ -2336,8 +2336,8 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
     }
 }
 
-/// 没设环境变量 `PEERDESK_DECODE_ADAPT` 时，要不要按控制端的解码耗时留帧间隔。
-const DECODE_ADAPT_DEFAULT: bool = false;
+/// 没设环境变量 `PEERDESK_DECODE_ADAPT` 时，要不要按控制端的解码耗时留帧间隔。数据见 docs/research/latency-phase1.md。
+const DECODE_ADAPT_DEFAULT: bool = true;
 
 /// 环境变量 `PEERDESK_DECODE_ADAPT` 的值：`0` 关，别的值开，没设按默认。
 fn decode_adapt(value: Option<&str>) -> bool {
@@ -2352,7 +2352,7 @@ mod tests {
     fn decode_adapt_follows_the_variable_then_the_default() {
         assert!(!decode_adapt(Some("0")));
         assert!(decode_adapt(Some("1")));
-        assert_eq!(decode_adapt(None), DECODE_ADAPT_DEFAULT);
+        assert!(decode_adapt(None), "产品默认开");
     }
 
     #[tokio::test]
