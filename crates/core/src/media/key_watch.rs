@@ -63,12 +63,14 @@ pub(super) struct Forecast {
 pub(super) struct KeyWatch {
     pub frame: u32,
     first: Time,
-    total: usize,
+    originals: usize,
     parity: usize,
     /// 见过的最靠后的位置加一。
     next: usize,
     /// 跳过去没收到的位置，和跳过的时刻。
     gaps: Vec<(usize, Time)>,
+    /// 一共到了几个包，补发的和重复的也算。
+    arrived: u64,
     repaired: u64,
     /// 补上一个包用了多久，取见过最短的：长的是补发的包自己又丢了。
     repair_us: Option<u64>,
@@ -79,18 +81,20 @@ impl KeyWatch {
         Self {
             frame,
             first: now,
-            total: 0,
+            originals: 0,
             parity: 0,
             next: 0,
             gaps: Vec::new(),
+            arrived: 0,
             repaired: 0,
             repair_us: None,
         }
     }
 
     pub fn on_packet(&mut self, now: Time, place: Place) {
+        self.arrived = self.arrived.saturating_add(1);
         self.parity = self.parity.max(place.parity);
-        self.total = place.originals.saturating_add(self.parity);
+        self.originals = place.originals;
         if place.index >= self.next {
             // 分片号来自网络，最大 65535，记得下
             self.gaps
@@ -116,8 +120,13 @@ impl KeyWatch {
         if seen < LEAST_PACKETS || span < LEAST_SPAN_US {
             return None;
         }
-        let remaining = u64::try_from(self.total.saturating_sub(self.next)).unwrap_or(u64::MAX);
-        let rest_us = remaining.saturating_mul(span) / seen;
+        // 校验包只在补缺时才用等：原片齐了就收齐了
+        let needed = self
+            .originals
+            .saturating_add(self.parity.min(self.gaps.len()));
+        let remaining = u64::try_from(needed.saturating_sub(self.next)).unwrap_or(u64::MAX);
+        // 补发和重复的包也占了链路，按一共到的包算每个包多久；窄链路上重复的能有一半
+        let rest_us = remaining.saturating_mul(span) / seen.max(self.arrived);
         let open = self.gaps.iter().filter(|g| now.since(g.1) > REORDER_US);
         let (missing, oldest) = open.fold((0u64, 0u64), |(n, age), g| {
             (n.saturating_add(1), age.max(now.since(g.1)))
@@ -209,6 +218,43 @@ mod tests {
         let heavy = halfway(3).filter(|f| f.rounds >= 2);
         assert!(light.is_some() && heavy.is_some(), "{light:?} {heavy:?}");
         assert!(heavy.map(|f| f.done) > light.map(|f| f.done.plus(RTT_US / 2)));
+    }
+
+    #[test]
+    fn a_clean_key_does_not_wait_for_its_parity() {
+        let mut watch = KeyWatch::new(Time(0), 2);
+        for (index, parity) in (0..30).map(|i| (i, 0)).chain([(31, 8)]) {
+            let at = Time(u64::try_from(index).unwrap_or(0) * 10_000);
+            watch.on_packet(
+                at,
+                Place {
+                    index,
+                    originals: 31,
+                    parity,
+                },
+            );
+        }
+        // 最后一个原片比第一个校验包晚 1 ms：差的就是它，不是后面 7 个校验包
+        let f = watch.forecast(Time(311_000));
+        assert_eq!(f.map(|f| (f.done, f.rounds)), Some((Time(311_000), 0)));
+    }
+
+    #[test]
+    fn repeated_packets_do_not_make_the_link_look_slower() {
+        let mut watch = KeyWatch::new(Time(0), 2);
+        // 前 20 个每个到两遍，每 5 ms 到一个包：剩下 10 个不重复的话再要 50 ms
+        for i in 0..40usize {
+            watch.on_packet(
+                Time(u64::try_from(i).unwrap_or(0) * 5_000),
+                Place {
+                    index: i / 2,
+                    originals: 30,
+                    parity: 0,
+                },
+            );
+        }
+        let done = watch.forecast(Time(200_000)).map(|f| f.done);
+        assert_eq!(done, Some(Time(250_000)));
     }
 
     #[test]

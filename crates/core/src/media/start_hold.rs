@@ -10,7 +10,7 @@
 //! - 看包（`Watching`）→ 带预告的首帧收齐 → 掂量；
 //! - 掂量（`Weighing`）：到够 [`TRAIN_PACKETS`] 个包，或等了 [`WEIGH_US`]，就下结论。再乐观也赶不上的立刻显示；
 //! - 等（`Holding`）：更新的画面来了 → 显示它；清晰帧的包丢得多、到得慢，推算到时限还收不齐
-//!   （[`super::key_watch`]）→ 不等了，显示手上的；到了时限（不超过 [`HOLD_LIMIT_US`]）或用户在操作 → 显示手上的；
+//!   （[`super::key_watch`]）→ 不等了，显示手上的；没丢包、只差一点的，时限延后一次（[`NEAR_US`]）；到了时限（不超过 [`HOLD_LIMIT_US`]）或用户在操作 → 显示手上的；
 //! - 完（`Done`）。
 //!
 //! 显示由调用方做：出图后问 [`super::MediaReceiver::start_display`]，到点问
@@ -30,6 +30,8 @@ pub const HOLD_LIMIT_US: u64 = 600_000;
 const HOLD_MARGIN_US: u64 = 100_000;
 /// 清晰帧已经收齐、只差解码时，最多再让出这么久（微秒）。
 const DECODE_GRACE_US: u64 = 100_000;
+/// 清晰帧没丢包、预计只比时限晚这么一点（微秒）：时限延后这么多，只延一次。
+const NEAR_US: u64 = 50_000;
 /// 结论最多等这么久才随反馈发出（微秒）：反馈间隔。发送端算预告用。
 pub(super) const REPORT_US: u64 = 20_000;
 /// 清晰帧的编码时间是首帧的多少倍（千分比）：OpenH264 新开编码器只认 QP 26，按 QP 25 编要先拿黑帧初始化一次，
@@ -192,6 +194,8 @@ pub(super) struct StartHold {
     coarse: Option<u32>,
     /// 等的那个清晰帧的包。
     watch: Option<KeyWatch>,
+    /// 因为只差一点延过时限了。
+    near: bool,
     notes: Vec<String>,
 }
 
@@ -208,6 +212,7 @@ impl StartHold {
             kept: None,
             coarse: None,
             watch: None,
+            near: false,
             notes: Vec::new(),
         }
     }
@@ -250,6 +255,17 @@ impl StartHold {
         let Some(f) = watch.forecast(now).filter(|f| f.done > until) else {
             return;
         };
+        // 没丢包、只差一点：再等这一点，好过先闪一下粗的。只让一次，也不超过总时限
+        if f.rounds == 0 && !self.near && f.done <= until.plus(NEAR_US) {
+            self.near = true;
+            let longer = until.plus(NEAR_US).min(at.plus(HOLD_LIMIT_US));
+            self.state = State::Holding {
+                frame: first,
+                at,
+                until: longer.max(until),
+            };
+            return;
+        }
         self.notes.push(format!(
             "清晰起步：清晰帧赶不上，丢包 {}‰、还要补 {} 轮、每轮 {} ms，预计再等 {} ms 才收齐，时限只剩 {} ms；等了 {} ms，显示首帧",
             f.loss_permille,
@@ -582,6 +598,31 @@ mod tests {
             if let Some((frame, at)) = released {
                 assert!(frame == 1 && at > start && at < until, "{at:?}");
                 assert!(h.take_notes().iter().any(|n| n.contains("清晰帧赶不上")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_key_a_little_late_gets_the_little_it_needs_once() {
+        // 100 个原片，每 `gap` 到一个，头一个在约 203 ms，时限约 410 ms
+        for (gap, held) in [(2_300, true), (4_500, false)] {
+            let (mut h, now) = fed(8, 480);
+            assert_eq!(h.display(now, 1), Display::Hold);
+            let (until, start) = (h.next_at().unwrap(), now.plus(200_000));
+            let mut released = None;
+            for i in 0..100u64 {
+                let at = start.plus(i * gap);
+                let place = Place {
+                    index: usize::try_from(i).unwrap(),
+                    originals: 100,
+                    parity: 0,
+                };
+                h.on_key_packet(at, 2, place);
+                released = released.or_else(|| h.release(at));
+            }
+            assert_eq!(released.is_none(), held, "{gap} {until:?}");
+            if held {
+                assert_eq!(h.next_at(), Some(until.plus(NEAR_US)));
             }
         }
     }
