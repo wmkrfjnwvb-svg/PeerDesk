@@ -2127,7 +2127,7 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.session_fps != 0 {
         model.push_str(&format!(" session-fps-{}", s.session_fps));
     }
-    // 真机解码耗时同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
+    // 真机解码耗时、exact 同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(
         s.decode_time,
         decode_time::DecodeTime::Readback

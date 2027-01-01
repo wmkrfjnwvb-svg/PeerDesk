@@ -326,12 +326,12 @@ fn main() -> Result<()> {
         };
         let (scenario, outcome) = run(&case)?;
         for line in &outcome.trace {
-            println!("{line}");
+            writeln!(io::stdout(), "{line}")?;
         }
         if let Some(path) = &outcome.frame_path {
             path.write(&mut io::stdout())?;
         }
-        println!("{}", row(&case, &scenario, &outcome)?);
+        writeln!(io::stdout(), "{}", row(&case, &scenario, &outcome)?)?;
         return Ok(());
     }
     let jobs = std::env::args().nth(1).map_or(Ok(4), |v| v.parse())?;
