@@ -420,6 +420,9 @@ pub struct Scenario {
     pub probe_ids: bool,
     /// 容量回落试验（见 [`peerdesk_core::media::MediaSender::set_band_samples`]），默认关。
     pub band_samples: bool,
+    /// 对照试验：首帧按原尺寸编，不从半分辨率起步
+    /// （见 [`peerdesk_core::media::MediaSender::start_at_native_size`]），默认关。
+    pub native_start: bool,
     /// 小帧少付间隔试验（见 [`peerdesk_core::media::MediaSender::set_light_slots`]），默认关。
     pub light_slots: bool,
     /// 迟到的帧不推迟后面的节拍（见 [`peerdesk_core::media::MediaSender::set_steady_slots`]）。默认打开（和产品一样），
@@ -512,6 +515,7 @@ impl Scenario {
             policy: ContentPolicy::OFFICE,
             probe_ids: true,
             band_samples: false,
+            native_start: false,
             light_slots: false,
             steady_slots: true,
             arrival_jitter: false,
@@ -2089,6 +2093,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if s.band_samples {
         model.push_str(" band-samples");
+    }
+    if s.native_start {
+        model.push_str(" native-start");
     }
     if s.light_slots {
         model.push_str(" light-slots");

@@ -615,6 +615,9 @@ impl<'a> Pair<'a> {
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
         tx.set_band_samples(s.band_samples);
+        if s.native_start {
+            tx.start_at_native_size();
+        }
         tx.set_light_slots(s.light_slots);
         tx.set_steady_slots(s.steady_slots);
         tx.set_slow_decode(s.slow_decode);

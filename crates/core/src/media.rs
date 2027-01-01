@@ -1814,6 +1814,14 @@ impl MediaSender {
         }
     }
 
+    /// 仅供仿真做对照：软件编码也从原尺寸起步（显卡首帧走 [`Self::align_first_capture`]，本来就是原尺寸）。
+    /// 已经编过帧之后不起作用。产品代码不调用。
+    pub fn start_at_native_size(&mut self) {
+        if self.codec == Codec::H264 && self.last_frame == 0 {
+            self.scale.start_native();
+        }
+    }
+
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
     #[must_use]
     pub fn encode_size(&self, native: (u16, u16)) -> (u16, u16) {
