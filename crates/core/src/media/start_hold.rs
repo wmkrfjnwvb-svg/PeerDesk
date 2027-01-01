@@ -63,6 +63,16 @@ const OFFER_MARK: [u8; 4] = *b"PDSS";
 const OFFER_LEN: usize = 10;
 /// 首帧是原尺寸：只有最前 [`NATIVE_TRAIN`] 个包是背靠背发的，量速率只看它们。
 const NATIVE_MARK: [u8; 4] = *b"PDSN";
+/// 首帧之后、清晰帧之前的增量帧末尾带这个：还是粗的，接着等。异步硬编在首帧发布前后已经又交了一两帧，
+/// 它们紧跟着首帧到，不带记号的话接收端会以为清晰帧来了。用户操作之后的帧不带。
+const COARSE_MARK: [u8; 4] = *b"PDSC";
+/// 首帧之后这么多帧以内才认 [`COARSE_MARK`]，再往后的帧不看末尾。
+const COARSE_FRAMES: u32 = 64;
+
+/// 给清晰帧之前的粗帧带上记号。
+pub(super) fn mark_coarse(payload: &mut Vec<u8>) {
+    payload.extend(COARSE_MARK);
+}
 
 impl Offer {
     /// 按半分辨率帧的大小和 QP 推算清晰帧：QP 每差 6.7，字节翻一倍；像素多 4 倍，字节多约 3.5 倍。
@@ -180,6 +190,8 @@ pub(super) struct StartHold {
     decode_us: u64,
     /// 调用方手上留着没显示的帧。
     kept: Option<u32>,
+    /// 首帧之后收齐的最新一个粗帧。
+    coarse: Option<u32>,
     notes: Vec<String>,
 }
 
@@ -193,6 +205,7 @@ impl StartHold {
             repeats: 0,
             decode_us: 0,
             kept: None,
+            coarse: None,
             notes: Vec::new(),
         }
     }
@@ -212,6 +225,14 @@ impl StartHold {
 
     /// 一帧收齐了：取下预告。没有预告的第一帧说明发送端没打开，不等。
     pub fn on_frame(&mut self, now: Time, frame: u32, payload: &mut Vec<u8>) {
+        let near = self
+            .first
+            .is_some_and(|first| first != frame && frame.wrapping_sub(first) <= COARSE_FRAMES);
+        if near && payload.ends_with(&COARSE_MARK) {
+            payload.truncate(payload.len().saturating_sub(COARSE_MARK.len()));
+            self.coarse = Some(frame);
+            return;
+        }
         if let State::Holding {
             frame: first,
             until,
@@ -296,6 +317,10 @@ impl StartHold {
                 if let State::Weighing { at, .. } | State::Holding { at, .. } = self.state {
                     self.decode_us = now.since(at);
                 }
+                self.kept = Some(frame);
+                return Display::Hold;
+            }
+            State::Weighing { .. } | State::Holding { .. } if self.coarse == Some(frame) => {
                 self.kept = Some(frame);
                 return Display::Hold;
             }
@@ -455,6 +480,29 @@ mod tests {
         let (mut h, now) = fed(5, 480);
         assert_eq!(h.display(now, 1), Display::Hold);
         assert_eq!(h.next_at(), Some(now.plus(WEIGH_US)));
+    }
+
+    #[test]
+    fn coarse_followers_replace_what_is_kept_but_do_not_end_the_hold() {
+        let (mut h, now) = fed(8, 480);
+        assert_eq!(h.display(now, 1), Display::Hold);
+        let until = h.next_at();
+        let mut payload = vec![7; 20];
+        mark_coarse(&mut payload);
+        h.on_frame(now, 2, &mut payload);
+        assert_eq!(payload, vec![7; 20], "记号不交给解码器");
+        assert_eq!(h.next_at(), until, "不多给时间");
+        assert_eq!(h.display(now, 2), Display::Hold);
+        assert_eq!(h.release(until.unwrap()), Some(2), "到时限显示最新的");
+        // 已经在显示了：照样去掉记号，照常显示
+        mark_coarse(&mut payload);
+        h.on_frame(now, 3, &mut payload);
+        assert_eq!((payload.len(), h.display(now, 3)), (20, Display::Show));
+        // 清晰帧不带记号，来了就显示
+        let (mut h, now) = fed(8, 480);
+        h.display(now, 1);
+        h.on_frame(now, 2, &mut vec![7; 20]);
+        assert_eq!(h.display(now, 2), Display::Show);
     }
 
     #[test]

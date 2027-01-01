@@ -107,15 +107,6 @@ const HW_RETRY_MAX: u32 = 3;
 /// （`docs/research/P-fps-bitrate.md` M2）。链路窄时该让的是帧率（帧大、发得慢，由发送端的在途上限和帧率调节管），
 /// 不是“一帧也不出”。这个数是按日志里放不下、放得下的帧大小定的，真机上还要按分辨率核对。
 const HW_FRAME_FLOOR_PIXELS_PER_BYTE: u64 = 400;
-/// 会整帧丢弃的硬件编码器（[`HardwareEncoder::drops_over_budget`]）出了关键帧之后，码率下限至少能在这么久里
-/// 发完同样大的一帧（微秒）。
-///
-/// 为什么：2027-01-01 真机日志里 20 场 Mac 被控会话，按 1036 kbps 打开，首个关键帧照样约 105 KB，
-/// 紧接着每场都连丢 5 帧，下限 2、4、8、16 Mbps 一路翻到 30 Mbps 才再出帧，第一次到最后一次丢帧中位 95 ms、
-/// 最长 405 ms。16.6 Mbps 时每场都还丢，30 Mbps 都不丢；最小的一个首帧 61 KB，在 16.6 Mbps 上要 29 ms，
-/// 在 30 Mbps 上 16 ms。所以取 60 帧的一拍：日志里的每一场都落在不丢的那一边。
-/// 最后停在哪里和今天一样（都到 30 Mbps），省掉的是中间丢的几帧。
-const KEY_REPAY_US: u64 = 16_667;
 /// 码率上限的默认值。
 pub const DEFAULT_MAX_BPS: u64 = 50_000_000;
 /// 大帧规则默认的时限（微秒）：关键帧、大面积变化要在这么久里按目标码率发得完，发不完就粗编、之后补清晰
@@ -278,7 +269,7 @@ pub use output_wait::CapturePressure;
 
 #[cfg(target_os = "macos")]
 impl HardwareEncoder for vt::VtEncoder {
-    /// 真机日志见 [`KEY_REPAY_US`]。
+    /// 真机日志见 [`H264Encoder::overshot_key`]。
     fn drops_over_budget(&self) -> bool {
         true
     }
@@ -906,7 +897,7 @@ pub trait HardwareEncoder: Send + std::fmt::Debug {
     }
 
     /// 码控放不下就把整帧丢掉、不是编得更粗（VideoToolbox 低延迟码控）。首个关键帧远超码率时，
-    /// 后面几帧都会被丢，要按关键帧的实际大小抬码率下限（见 [`KEY_REPAY_US`]）。
+    /// 后面几帧都会被丢，要马上抬码率下限（见 [`H264Encoder::overshot_key`]）。
     fn drops_over_budget(&self) -> bool {
         false
     }
@@ -1682,18 +1673,23 @@ impl H264Encoder {
         bps.max(hw_floor_bps(w, h)).max(self.hw_floor)
     }
 
-    /// 出了一个 `bytes` 字节的关键帧：码率下限直接抬到放得下它的地方，不等后面的帧一个个被丢。
-    fn repay_key(&mut self, bytes: usize) {
+    /// 会整帧丢弃的硬件编码器（[`HardwareEncoder::drops_over_budget`]）出了一个 `bytes` 字节的关键帧：
+    /// 它超出码控窗口（[`BIG_FRAME_US`]）的量，后面的帧就会被整个丢掉，码率下限直接抬到最高码率。
+    ///
+    /// 为什么是最高码率：2027-01-01 真机日志里 20 场 Mac 被控会话，按 1036 kbps 打开，首个关键帧照样 61–143 KB，
+    /// 每场都紧接着连丢 5 帧，下限 2、4、8、16 Mbps 一路翻到 30 Mbps（最高码率）才再出帧；和首帧多大、
+    /// 隔了多久（0.35–1.4 秒）都没有关系。第一次到最后一次丢帧中位 96 ms、最长 405 ms。
+    /// 停下来的地方和今天一样，省掉的是中间丢的几帧。首帧没有超出时什么也不做。
+    fn overshot_key(&mut self, bytes: usize) {
         let bits = u64::try_from(bytes).unwrap_or(u64::MAX).saturating_mul(8);
-        let need = bits.saturating_mul(1_000_000) / KEY_REPAY_US;
-        let raised = need.min(self.max_bps);
-        if raised > self.hw_floor.max(self.hw_last_bps) {
+        let window = self.hw_last_bps.saturating_mul(BIG_FRAME_US) / 1_000_000;
+        if bits > window && self.max_bps > self.hw_floor.max(self.hw_last_bps) {
             log::info!(
-                "视频编码：硬件关键帧 {bytes} B，按 {} kbps 编的；码率下限直接抬到 {} kbps，免得后面的帧被码控丢掉",
+                "视频编码：硬件关键帧 {bytes} B 超出 {} kbps 的码控窗口；码率下限直接抬到 {} kbps，免得后面的帧被丢掉",
                 self.hw_last_bps / 1000,
-                raised / 1000
+                self.max_bps / 1000
             );
-            self.hw_floor = raised;
+            self.hw_floor = self.max_bps;
         }
     }
 
@@ -1790,7 +1786,7 @@ impl H264Encoder {
             }
         }
         if key && self.hw.as_ref().is_some_and(|e| e.drops_over_budget()) {
-            self.repay_key(data.len());
+            self.overshot_key(data.len());
         }
         // 要了关键帧、编码器却交出空帧（码率控制把它丢了：2026-11-25 CI 实测 VideoToolbox 低延迟码控
         // 300 kbps 时丢掉了强制要的关键帧）：要求还没满足，下一帧接着要；否则接收端一直等不到关键帧。
@@ -5414,7 +5410,7 @@ mod tests {
         assert!(sharp.key && sharp.qp == Some(25), "{:?}", sharp.qp);
     }
 
-    /// 2027-01-01 真机日志：VideoToolbox 首个关键帧远超码率，之后连丢 5 帧。下限按关键帧的大小一次抬够；
+    /// 2027-01-01 真机日志：VideoToolbox 首个关键帧远超码率，之后连丢 5 帧。下限一次抬够；
     /// 不丢帧的编码器不抬。
     #[test]
     fn a_dropping_encoder_gets_room_for_its_key_at_once() {
@@ -5433,13 +5429,7 @@ mod tests {
             assert!(enc.encode(1, &screen, true, 500).unwrap().unwrap().key);
             assert!(enc.encode(2, &screen, true, 500).unwrap().is_some());
             let bps = script(|s| std::mem::take(&mut s.bps));
-            let size = u64::try_from(slice_qp::tests::frame(38, true, 20_000, 0).len()).unwrap();
-            let want = if drops {
-                size * 8 * 1_000_000 / KEY_REPAY_US
-            } else {
-                bps[0]
-            };
-            assert_eq!(bps[1], want);
+            assert_eq!(bps[1], if drops { enc.max_bps } else { bps[0] });
             assert!(bps[0] < 2_000_000);
         }
     }

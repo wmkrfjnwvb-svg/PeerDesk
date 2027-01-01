@@ -110,6 +110,44 @@ fn a_wide_link_defers_the_half_picture_and_shows_the_native_key_first() {
     assert_eq!((p.shown[0].1, p.shown[0].2), (2, NATIVE));
 }
 
+/// 原尺寸首帧（显卡采集、硬件编码）：只有最前 16 个包当包串，夹在中间的粗帧不算清晰帧。
+#[test]
+fn a_native_first_key_is_held_and_coarse_followers_do_not_replace_it() {
+    let mut p = Pair::new(false);
+    p.tx.start_at_native_size();
+    p.tx.screen_changed(Time::ZERO);
+    let job = p.tx.start_frame(Time::ZERO, 2 * OW);
+    assert_eq!((job.scale_permille, job.key_qp), (1000, None));
+    let first =
+        p.tx.finish_frame(Time(5_000), &job, Some(key_frame(40_000, NATIVE, 38)), true)
+            .unwrap();
+    let at = p.carry(Time(5_000), &first, 480);
+    assert!(p.shown.is_empty(), "粗的首帧先不显示");
+    // 异步硬编在首帧发布时手上还有一帧：照发，控制端接着等
+    let coarse = p.tx.start_frame(Time(20_000), 2 * OW);
+    let mut delta = key_frame(1_000, NATIVE, 36);
+    delta.key = false;
+    let plain = delta.payload.len();
+    let out =
+        p.tx.finish_frame(Time(20_000), &coarse, Some(delta), true)
+            .unwrap();
+    assert!(out.iter().map(|o| o.body.len()).sum::<usize>() > plain);
+    p.carry(at, &out, 480);
+    assert!(p.shown.is_empty(), "粗帧不算清晰帧");
+    p.report(at.plus(1_000));
+    let now = at.plus(OW + 2_000);
+    let job = p.tx.start_frame(now, 2 * OW);
+    assert_eq!((job.scale_permille, job.key_qp), (1000, Some(25)));
+    let out =
+        p.tx.finish_frame(now, &job, Some(key_frame(150_000, NATIVE, 25)), true)
+            .unwrap();
+    p.carry(now, &out, 480);
+    assert_eq!(
+        p.shown.iter().map(|s| s.1).collect::<Vec<_>>(),
+        vec![job.frame_id]
+    );
+}
+
 #[test]
 fn a_narrow_link_shows_the_half_picture_on_arrival() {
     let mut p = Pair::new(true);

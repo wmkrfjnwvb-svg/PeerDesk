@@ -2880,6 +2880,12 @@ impl MediaSender {
                 service.refine_width(encoded.payload.len(), max, job)
             });
         let offered = self.offer_sharp_key(now, job, &mut encoded);
+        if offered.is_none()
+            && !encoded.key
+            && self.sharp.as_ref().is_some_and(|s| s.before_sharp())
+        {
+            start_hold::mark_coarse(&mut encoded.payload);
+        }
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {

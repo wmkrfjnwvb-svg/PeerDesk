@@ -249,6 +249,12 @@ impl SharpStart {
         matches!(self.state, State::Granted { .. })
     }
 
+    /// 首帧发过了、清晰帧还没发：这期间的增量帧都是粗的。
+    pub const fn before_sharp(&self) -> bool {
+        matches!(self.state, State::Offered { .. } | State::Granted { .. })
+            && !matches!(self.first, First::Sharp)
+    }
+
     pub const fn rehearsing(&self) -> bool {
         self.rehearsing
     }
@@ -379,8 +385,14 @@ impl SharpStart {
     pub fn pace_bps(&self) -> Option<u64> {
         match self.state {
             State::Offered { left, .. } if left > 0 => {
-                // 节奏器一批最多放 10 ms 的量，按略小于一个包长折算，正好放出整串
-                Some(u64::from(left).saturating_mul(1_100 * 8_000_000) / crate::pacer::BURST_US)
+                // 节奏器一批最多放 10 ms 的量。半分辨率整帧都是包串，按略小于一个包长折算，正好放出整串。
+                // 原尺寸后面还有包，多放一两个不要紧；额度没攒满时分几批放，节奏不能随剩下的个数变慢，
+                // 否则最后几个隔很久才发，量到的是自己的节奏
+                let bytes = match self.first {
+                    First::Half => u64::from(left) * 1_100,
+                    First::Native | First::Sharp => u64::from(NATIVE_TRAIN) * 1_500,
+                };
+                Some(bytes.saturating_mul(8_000_000) / crate::pacer::BURST_US)
             }
             State::Stream { pace, .. } => Some(pace),
             State::Offered { .. } | State::Granted { .. } | State::Armed | State::Done => None,
@@ -444,8 +456,9 @@ impl SharpStart {
             self.state = State::Done;
         }
         Some(format!(
-            "清晰起步：首帧最前 {} 个包跨 {} µs，链路约 {} kbps，剩下的按它送，用时 {} ms",
+            "清晰起步：首帧最前 {} 个包发 {} µs、收 {} µs，链路约 {} kbps，剩下的按它送，用时 {} ms",
             span.packets,
+            span.send_us,
             span.recv_us,
             self.train_bps / 1000,
             now.since(self.origin) / 1000
