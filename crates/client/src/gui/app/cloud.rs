@@ -13,12 +13,37 @@ pub(super) struct Controller {
     access_request: Option<AccessRequest>,
     pub(super) lookup: Option<Lookup>,
     pub(super) host_server: Option<Server>,
+    /// 本机最近一次登记到的设备码（没登记过时为空）。没开被控、采集不了、刚重装登录时也要知道，
+    /// 否则本机旧的登录会话还没过期，就会把自己当成“别的设备”列出来。
+    own_code: String,
 }
+/// 存 `own_code` 的文件，在数据目录里。
+const OWN_CODE_FILE: &str = "own-code.txt";
 struct AccessRequest {
     saving: bool,
     reply: mpsc::Receiver<Result<Option<String>, Failure>>,
 }
 impl Controller {
+    pub(super) fn load(dir: &std::path::Path) -> Self {
+        let own_code = std::fs::read_to_string(dir.join(OWN_CODE_FILE)).unwrap_or_default();
+        Self {
+            own_code: own_code.trim().to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn registered(&mut self, dir: &std::path::Path, code: u32) {
+        let code = format!("{code:09}");
+        if self.own_code != code {
+            if let Err(e) = std::fs::write(dir.join(OWN_CODE_FILE), &code) {
+                log::warn!("记不住本机设备码：{e}");
+            }
+            self.own_code = code;
+            // 重新过滤一遍设备列表
+            self.displayed = None;
+        }
+    }
+
     fn change_access_scope(&mut self, scope: Option<Scope>) -> bool {
         if self.access_scope == scope {
             return false;
@@ -409,7 +434,7 @@ impl App {
                 return;
             }
         }
-        self.book.apply_directory(dir);
+        self.book.apply_directory(dir, &self.cloud.own_code);
         self.cloud.displayed = Some(dir.clone());
     }
 

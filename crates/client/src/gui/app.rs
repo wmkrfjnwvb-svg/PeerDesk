@@ -2231,6 +2231,7 @@ impl App {
         let (bg, tray_status) = Background::new(ctx, s, &data_dir, lock);
         let status = tray_status.unwrap_or(status);
         let auto_host = !data_dir.join(HOST_OFF_FILE).exists();
+        let cloud = cloud::Controller::load(&data_dir);
         let diag_records = crate::diag_record::enabled(&data_dir);
         let log_upload = crate::sessionlog::enabled(&data_dir);
         // PEERDESK_GUI_PREVIEW_MAC=15：在任何系统上预览 macOS 15 的授权引导（截图、设计评审用）
@@ -2325,7 +2326,7 @@ impl App {
             },
             signin: signin::Editor::default(),
             entry: signin::Entry::new(destination),
-            cloud: cloud::Controller::default(),
+            cloud,
             repaint: Arc::new(move || ctx2.request_repaint()),
             page: match std::env::var(PAGE_ENV).as_deref() {
                 Ok("devices") => Page::Devices,
@@ -2740,6 +2741,7 @@ impl App {
         for event in events {
             if let HostEvent::Registered { code, .. } = event {
                 self.device_code = Some(code);
+                self.cloud.registered(&self.data_dir, code);
                 self.register_failed = false;
             }
             if let HostEvent::RegisterFailed(_) = &event {

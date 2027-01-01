@@ -414,11 +414,18 @@ impl Book {
 
     // Project one scoped snapshot into the existing book. No synthetic connection
     // times, fingerprints or pins. Local history remains independent of presence.
-    pub(super) fn apply_directory(&mut self, dir: &super::account::Directory) {
+    // `own` is this computer's code (empty when it never registered): the server only hides it while
+    // this session reports it, so an older session of the same computer would show up as a peer.
+    pub(super) fn apply_directory(&mut self, dir: &super::account::Directory, own: &str) {
         use std::collections::{HashMap, HashSet};
         let contacts: HashMap<_, _> = dir.contacts.iter().map(|d| (d.code.as_str(), d)).collect();
         let peers: HashMap<_, _> = dir.peers.iter().map(|p| (p.code.as_str(), p)).collect();
-        let incoming: HashSet<_> = contacts.keys().chain(peers.keys()).copied().collect();
+        let incoming: HashSet<_> = contacts
+            .keys()
+            .chain(peers.keys())
+            .copied()
+            .filter(|c| *c != own)
+            .collect();
         let prior = std::mem::take(&mut self.synced);
         self.devices.retain_mut(|d| {
             if !prior.contains(&d.id) || incoming.contains(d.addr.as_str()) {
@@ -455,6 +462,9 @@ impl Book {
         }
         let mut active_groups = HashSet::new();
         for d in &mut self.devices {
+            if d.addr == own {
+                continue;
+            }
             let contact = contacts.get(d.addr.as_str());
             let peer = peers.get(d.addr.as_str());
             if contact.is_none() && peer.is_none() {

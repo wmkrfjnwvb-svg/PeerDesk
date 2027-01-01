@@ -1203,8 +1203,8 @@ fn synced_devices_join_one_book_without_creating_connection_history() -> Result<
     let mut book = super::super::book::Book::empty();
     let dir = &a.state.directory;
     assert_eq!(dir.peers.len(), 2);
-    book.apply_directory(dir);
-    book.apply_directory(dir);
+    book.apply_directory(dir, "");
+    book.apply_directory(dir, "");
     assert_eq!(book.devices().len(), 2);
     assert_eq!(book.favorites().len(), 1);
     let d = book.device_at("000000001").ok_or(Failure::Invalid)?;
@@ -1212,8 +1212,41 @@ fn synced_devices_join_one_book_without_creating_connection_history() -> Result<
     assert_eq!(book.group_path(d.group), ["Work", "Desktop"]);
     assert!(book.recent(10).is_empty());
     a.poll_peers(1002)?;
-    book.apply_directory(&a.state.directory);
+    book.apply_directory(&a.state.directory, "");
     assert!(book.devices().is_empty());
+    Ok(())
+}
+
+/// 实机问题：设备列表里出现的是自己，不是对方。本机没在被控时服务器不知道哪台是自己，
+/// 同一台电脑旧的登录会话会被当成别的设备，客户端要自己滤掉。
+#[test]
+fn this_computer_is_never_listed_as_a_peer() -> Result<(), Failure> {
+    let mut a = worker([
+        Ok(tokens(1)),
+        Ok(me()),
+        Ok(json!({
+            "devices":[
+                {"code":"000000001","name":"This Mac","platform":"macOS","last_seen":3},
+                {"code":"000000002","name":"Other Mac","platform":"macOS","last_seen":3}
+            ],"book_version":"a".repeat(64),
+            "book":[{"code":"000000001","name":"This Mac","favorite":true,"group":[]}]
+        })),
+    ]);
+    a.store.saved = Some("saved".into());
+    a.restore(1000)?;
+    a.poll_peers(1000)?;
+    let listed = |b: &super::super::book::Book| -> Vec<String> {
+        b.devices().iter().map(|d| d.addr.clone()).collect()
+    };
+    let mut book = super::super::book::Book::empty();
+    book.apply_directory(&a.state.directory, "000000001");
+    assert_eq!(listed(&book), ["000000002"]);
+    // 先列了出来、随后才登记到设备码：重新过滤时拿掉
+    let mut book = super::super::book::Book::empty();
+    book.apply_directory(&a.state.directory, "");
+    assert_eq!(listed(&book).len(), 2);
+    book.apply_directory(&a.state.directory, "000000001");
+    assert_eq!(listed(&book), ["000000002"]);
     Ok(())
 }
 
