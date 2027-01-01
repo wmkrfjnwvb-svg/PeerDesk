@@ -2461,13 +2461,13 @@ fn decode_adapt(value: Option<&str>) -> bool {
 const TAIL_LOSS_DEFAULT: bool = true;
 
 /// 没设环境变量 `PEERDESK_ACK_PROBE` 时，最后一帧或者关键帧没有回音催不催确认。
-const ACK_PROBE_DEFAULT: bool = false;
+const ACK_PROBE_DEFAULT: bool = true;
 
 /// 没设环境变量 `PEERDESK_SIZE_PROOF` 时，宽网上的小帧能不能往下降容量。
-const SIZE_PROOF_DEFAULT: bool = false;
+const SIZE_PROOF_DEFAULT: bool = true;
 
 /// 没设环境变量 `PEERDESK_KEY_LOSS_PROOF` 时，丢过包的关键帧能不能当成链路慢的证据。
-const KEY_LOSS_PROOF_DEFAULT: bool = false;
+const KEY_LOSS_PROOF_DEFAULT: bool = true;
 
 /// 没设环境变量 `PEERDESK_LIMITER_PROOF` 时，给大帧限速之前要不要先排除随机丢包。
 const LIMITER_PROOF_DEFAULT: bool = true;

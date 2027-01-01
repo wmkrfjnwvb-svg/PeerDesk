@@ -46,6 +46,9 @@
 | 节拍固定在网格上，迟到的帧不推迟后面的节拍 | 100 / 300 Mbps 本机延迟 P95 约 30 → 22 ms | `PEERDESK_STEADY_SLOTS=0` |
 | 最后一帧没有回音就重发一片；丢包多时小帧多发一份 | 丢 20% 时打字 P95 99 → 58 ms | `PEERDESK_TAIL_PROBE=0`、`PEERDESK_SMALL_COPY=0` |
 | 随机丢包不再当限速器 | 丢 20% 时大帧最慢 6.1 s → 0.12 s | `PEERDESK_LIMITER_PROOF=0` |
+| 关键帧或最后一帧的确认丢了就催，不再干等最长一秒多 | 回程丢 40% 时最长等待均值 433 → 228 ms | `PEERDESK_ACK_PROBE=0` |
+| 宽网上的小帧不把带宽估计往下降 | 局域网带宽估计最低点 14 → 24 Mbps | `PEERDESK_SIZE_PROOF=0` |
+| 首个关键帧丢过包时不再整场停在半分辨率 | ms-09235 的 PSNR P10 均值 33 → 42 dB，冻结 0 → 0.25 次 | `PEERDESK_KEY_LOSS_PROOF=0` |
 | 视频这样的大片变化每帧占线 10 ms（只对软件编码有效） | 20 Mbps 本机延迟 P95 31.5 → 28.0 ms | `PEERDESK_SHORT_CHANGES=0` |
 
 **低延迟路径默认全开**（2027-01-01，产品负责人决定；以前要勾“低延迟测试”，界面开关已去掉）
