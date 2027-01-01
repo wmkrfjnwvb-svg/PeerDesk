@@ -2254,6 +2254,7 @@ impl App {
         let (bg, tray_status) = Background::new(ctx, s, &data_dir, lock);
         let status = tray_status.unwrap_or(status);
         let auto_host = !data_dir.join(HOST_OFF_FILE).exists();
+        let cloud = cloud::Controller::load(&data_dir);
         let diag_records = crate::diag_record::enabled(&data_dir);
         let log_upload = crate::sessionlog::enabled(&data_dir);
         // PEERDESK_GUI_PREVIEW_MAC=15：在任何系统上预览 macOS 15 的授权引导（截图、设计评审用）
@@ -2308,8 +2309,8 @@ impl App {
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             register_failed: false,
-            net: None,
             capture_problem: None,
+            net: None,
             os,
             guide: guide(os, perms),
             guide_checked: Instant::now(),
@@ -2349,7 +2350,7 @@ impl App {
             },
             signin: signin::Editor::default(),
             entry: signin::Entry::new(destination),
-            cloud: cloud::Controller::default(),
+            cloud,
             repaint: Arc::new(move || ctx2.request_repaint()),
             page: match std::env::var(PAGE_ENV).as_deref() {
                 Ok("devices") => Page::Devices,
@@ -2449,8 +2450,8 @@ impl App {
         self.device_code = None;
         self.cloud.host_server = server;
         self.register_failed = false;
-        let config = HostConfig {
         self.capture_problem = None;
+        let config = HostConfig {
             port,
             data_dir: self.data_dir.clone(),
             server,
@@ -2519,11 +2520,11 @@ impl App {
                 intent.purpose(),
             );
             let binding = origin.binding.clone();
-            let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let login = super::session::Login {
                 issued: origin.issued,
                 renewer: self.account.renewer(&origin),
             };
+            let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let relay = self.relay_policy;
             // 当前会话和重连固定使用同一选择。已有窗口、终端和文件连接不受影响。
             let mode = match intent {
@@ -2548,8 +2549,8 @@ impl App {
                     relay,
                     Arc::clone(&repaint),
                     mode.clone(),
-                ))
                     login.clone(),
+                ))
             })
         };
         let handle = match again() {
@@ -2684,8 +2685,8 @@ impl App {
                         target,
                         password,
                         binding: None,
-                    },
                         issued: Instant::now(),
+                    },
                     remember,
                 );
             }
@@ -2762,16 +2763,17 @@ impl App {
         for event in events {
             if let HostEvent::Registered { code, .. } = event {
                 self.device_code = Some(code);
+                self.cloud.registered(&self.data_dir, code);
                 self.register_failed = false;
             }
             if let HostEvent::RegisterFailed(_) = &event {
                 self.register_failed = true;
             }
-            if let HostEvent::Network(report) = &event {
-                self.net = Some(report.clone());
             if let HostEvent::CaptureProblem(why) = &event {
                 self.capture_problem.clone_from(why);
             }
+            if let HostEvent::Network(report) = &event {
+                self.net = Some(report.clone());
             }
             // 对方要重启、关闭这台电脑：让电脑前的人看到（窗口里的提示，加系统通知——窗口可能收在托盘里）
             if let HostEvent::PowerRequested { action, peer } = &event {
@@ -2793,9 +2795,9 @@ impl App {
             if self.phase == HostPhase::Off {
                 self.host = None;
                 self.device_code = None;
+                self.capture_problem = None;
             }
             if self.selftest {
-                self.capture_problem = None;
                 if let HostPhase::Listening { port, .. } = self.phase {
                     self.selftest = false;
                     if !self.selftest_connect {
@@ -2811,9 +2813,9 @@ impl App {
                                 target,
                                 password: access.self_password().to_owned(),
                                 binding: None,
+                                issued: Instant::now(),
                             },
                             Intent::Remote,
-                                issued: Instant::now(),
                             None,
                             true,
                         );
@@ -4308,9 +4310,9 @@ impl App {
                                 target,
                                 password: access.self_password().to_owned(),
                                 binding: None,
+                                issued: Instant::now(),
                             },
                             Intent::Remote,
-                                issued: Instant::now(),
                             None,
                             true,
                         );
