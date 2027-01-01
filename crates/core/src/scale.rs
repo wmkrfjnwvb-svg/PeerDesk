@@ -85,6 +85,10 @@ pub struct ScalePolicy {
     confirmed_until: Option<Time>,
     /// 关键帧在途期间出现损失，借用后继下界时只准在静止窗口后台补清晰。
     loss_during_key: bool,
+    /// 见 [`Self::set_key_loss_proof`]。
+    key_loss_proof: bool,
+    /// 最近一个关键帧的送达时间含补发，只看码率估计。
+    resent: bool,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
     last_change: Option<Time>,
@@ -111,6 +115,8 @@ impl ScalePolicy {
             link_limited: false,
             confirmed_until: None,
             loss_during_key: false,
+            key_loss_proof: false,
+            resent: false,
             since: None,
             last_change: None,
             held: false,
@@ -140,6 +146,7 @@ impl ScalePolicy {
     pub(crate) fn restart(&mut self) {
         *self = Self {
             last_change: self.last_change,
+            key_loss_proof: self.key_loss_proof,
             ..Self::new()
         };
     }
@@ -165,8 +172,22 @@ impl ScalePolicy {
         self.key_paced_bps = paced_bps;
         self.delivered_bps = None;
         self.link_limited = false;
+        self.resent = false;
         self.confirmed_until = None;
         self.loss_during_key = false;
+    }
+
+    /// 关键帧在途期间丢过包或者补发过时，送达时间含补发，慢不能算链路慢，不拿它封住原尺寸，只看码率估计。默认关。
+    ///
+    /// 以前 5 KB 的首个关键帧丢一两个包，算出 200–560 kbps，离 720p 要的 599 kbps 差一点；
+    /// 之后码率估计涨到 6 Mbps，画面仍然整场停在半分辨率（仿真 ms-09235，8 个种子里 2 个）。
+    pub(crate) const fn set_key_loss_proof(&mut self, on: bool) {
+        self.key_loss_proof = on;
+    }
+
+    /// 关键帧确认之前补发过它的分片：回报里的丢包率可能还是零。
+    pub(crate) const fn note_key_resent(&mut self) {
+        self.loss_during_key |= self.key_loss_proof;
     }
 
     pub(crate) fn note_key_loss(&mut self) {
@@ -200,7 +221,9 @@ impl ScalePolicy {
             // 太小的帧量不出链路速度（见 KEY_MEASURE_MIN_PACKETS）；够大时，不限速的送达速度就是链路的，
             // 限速时还要按节奏发得够久，并且明显慢于节奏才是
             let packets = bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64);
-            self.link_limited = packets >= KEY_MEASURE_MIN_PACKETS
+            self.resent = self.key_loss_proof && self.loss_during_key;
+            self.link_limited = !self.resent
+                && packets >= KEY_MEASURE_MIN_PACKETS
                 && self.key_paced_bps.is_none_or(|paced| {
                     bytes.saturating_mul(8_000_000) / paced.max(1) >= KEY_MEASURE_MIN_US
                         && delivered.saturating_mul(1000)
@@ -355,7 +378,12 @@ impl ScalePolicy {
         // 要等这个比例的关键帧送到、测出链路实际多快
         let delivered = self.delivered_bps?;
         let full_bytes = bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000;
-        Some(full_bytes.saturating_mul(8_000_000) / rate_bps.min(delivered).max(1))
+        let link = if self.resent {
+            rate_bps
+        } else {
+            rate_bps.min(delivered)
+        };
+        Some(full_bytes.saturating_mul(8_000_000) / link.max(1))
     }
 
     fn confirmed(&self, now: Time) -> bool {
@@ -634,6 +662,26 @@ mod tests {
         assert!(p.on_idle(Time(LONG_IDLE_US), 400_000, false));
         assert_eq!(p.permille(), FULL_PERMILLE);
         assert!(!p.on_idle(Time(4_000_000), 400_000, false), "已经是原尺寸");
+    }
+
+    /// 仿真 ms-09235 种子 6：5167 字节的首个关键帧丢了包，125 毫秒才确认，往返 51 毫秒，算出 559 kbps。
+    #[test]
+    fn a_key_frame_that_lost_packets_does_not_cap_the_link() {
+        let scale = |on: bool, lost: bool, took_us: u64| {
+            let mut p = ScalePolicy::new();
+            p.set_key_loss_proof(on);
+            p.on_keyframe(START_PERMILLE, 5_167, (640, 360), Some(1_750_000));
+            if lost {
+                p.note_key_loss();
+            }
+            p.on_key_delivered(took_us, 51_000);
+            p.decide(Time(400_000), 6_000_000, false)
+        };
+        assert_eq!(scale(false, true, 125_000), START_PERMILLE, "以前整场停住");
+        assert_eq!(scale(true, true, 125_000), FULL_PERMILLE);
+        assert_eq!(scale(true, true, 275_000), FULL_PERMILLE, "种子 4");
+        // 没丢包还这么慢，是链路慢
+        assert_eq!(scale(true, false, 125_000), START_PERMILLE);
     }
 
     #[test]

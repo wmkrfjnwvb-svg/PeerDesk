@@ -1297,6 +1297,11 @@ impl Accepted {
             std::env::var("PEERDESK_SIZE_PROOF").ok().as_deref(),
             SIZE_PROOF_DEFAULT,
         ));
+        // 关键帧丢过包才送得慢，不因此停在半分辨率
+        media.set_key_loss_proof(switched(
+            std::env::var("PEERDESK_KEY_LOSS_PROOF").ok().as_deref(),
+            KEY_LOSS_PROOF_DEFAULT,
+        ));
         // 随机丢包不当限速器，大帧不因此慢发
         media.set_limiter_proof(switched(
             std::env::var("PEERDESK_LIMITER_PROOF").ok().as_deref(),
@@ -2460,6 +2465,9 @@ const ACK_PROBE_DEFAULT: bool = false;
 
 /// 没设环境变量 `PEERDESK_SIZE_PROOF` 时，宽网上的小帧能不能往下降容量。
 const SIZE_PROOF_DEFAULT: bool = false;
+
+/// 没设环境变量 `PEERDESK_KEY_LOSS_PROOF` 时，丢过包的关键帧能不能当成链路慢的证据。
+const KEY_LOSS_PROOF_DEFAULT: bool = false;
 
 /// 没设环境变量 `PEERDESK_LIMITER_PROOF` 时，给大帧限速之前要不要先排除随机丢包。
 const LIMITER_PROOF_DEFAULT: bool = true;

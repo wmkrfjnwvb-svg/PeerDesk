@@ -1570,6 +1570,11 @@ impl MediaSender {
         self.network.set_size_proof(on);
     }
 
+    /// 丢过包的关键帧送得慢，不能当成链路慢、把画面留在半分辨率，核心库默认关。
+    pub const fn set_key_loss_proof(&mut self, on: bool) {
+        self.scale.set_key_loss_proof(on);
+    }
+
     /// 大片变化（视频、拖动）的帧按占线 10 毫秒定大小，不占满一个帧间隔，核心库默认关。
     ///
     /// 20 Mbps 上 60 帧的视频每帧都按一个帧间隔（约 16 毫秒）定大小，画面出来得晚在排线上。打开后变化占到画面
@@ -3698,6 +3703,9 @@ impl MediaSender {
         if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == event.id) {
             if event.result == Outcome::Delivered {
                 let took = self.delivery_us(now, event.id, sent);
+                if self.network.attempts.retries(event.id).next().is_some() {
+                    self.scale.note_key_resent();
+                }
                 self.scale.on_key_delivered(took, self.rtt_us);
             }
             self.key_sent = None;

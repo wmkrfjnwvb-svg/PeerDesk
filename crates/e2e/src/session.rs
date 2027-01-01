@@ -641,6 +641,7 @@ impl<'a> Pair<'a> {
         tx.set_tail_probe(s.tail_probe);
         tx.set_ack_probe(s.ack_probe);
         tx.set_size_proof(s.size_proof);
+        tx.set_key_loss_proof(s.key_loss_proof);
         tx.set_short_changes(s.short_changes);
         tx.set_limiter_proof(s.limiter_proof);
         tx.set_decode_pacing(s.decode_pacing);
