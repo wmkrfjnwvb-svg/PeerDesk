@@ -180,6 +180,7 @@ pub(super) struct StartHold {
     first: Option<u32>,
     packets: Vec<(Time, Time, u32)>,
     decision: Option<Decision>,
+    held: Option<bool>,
     repeats: u8,
     /// 首帧从收齐到解出来用了多久。清晰帧也要解码，到时限时按它让出时间。
     decode_us: u64,
@@ -197,6 +198,7 @@ impl StartHold {
             first: None,
             packets: Vec::new(),
             decision: None,
+            held: None,
             repeats: 0,
             decode_us: 0,
             kept: None,
@@ -260,6 +262,11 @@ impl StartHold {
         self.weigh(now);
     }
 
+    /// 让没让首帧等清晰帧，没下过结论是 `None`。
+    pub const fn held(&self) -> Option<bool> {
+        self.held
+    }
+
     fn weigh(&mut self, now: Time) {
         let State::Weighing { frame, offer, at } = self.state else {
             return;
@@ -280,6 +287,7 @@ impl StartHold {
         }
         let hold = wait <= HOLD_LIMIT_US && span.packets > 1;
         self.decision = Some(Decision { hold, bps });
+        self.held = Some(hold);
         self.repeats = REPEATS;
         self.notes.push(format!(
             "清晰起步：首帧 {} 个包、跨 {} µs，链路约 {} kbps；清晰帧约 {} 字节，预计再等 {} ms，{}",
@@ -426,6 +434,7 @@ mod tests {
         assert_eq!(h.display(now, 1), Display::Hold);
         let (kbps, code) = h.entry().unwrap();
         assert!(code == HOLD && kbps > 10_000, "{kbps}");
+        assert_eq!(h.held(), Some(true));
         assert_eq!(h.release(Time(200_000)), None);
         assert_eq!(h.display(Time(330_000), 2), Display::Show);
         assert_eq!(h.release(Time(900_000)), None, "留着的已经被替换");
@@ -438,6 +447,7 @@ mod tests {
             let (mut h, now) = fed(5, gap);
             assert_eq!(h.display(now, 1), Display::Show, "{gap}");
             assert_eq!(h.entry().unwrap().1, SHOW);
+            assert_eq!(h.held(), Some(false));
         }
     }
 

@@ -3911,6 +3911,14 @@ impl MediaReceiver {
         }
     }
 
+    /// 让没让首帧等清晰帧：等了是 `Some(true)`，立刻显示是 `Some(false)`，没协商或者没下过结论是 `None`。
+    #[must_use]
+    pub fn start_held(&self) -> Option<bool> {
+        self.start_hold
+            .as_ref()
+            .and_then(start_hold::StartHold::held)
+    }
+
     /// 清晰起步接收端的结论，写日志用。
     pub fn take_start_notes(&mut self) -> Vec<String> {
         self.start_hold

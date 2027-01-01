@@ -827,6 +827,8 @@ pub struct Outcome {
     /// 第一幅实际显示画面与其采集源的亮度 PSNR。没有显示为 None，无法比较像素为 NaN。
     /// 不用此后到达的清晰画面替换首图。
     pub first_shown_psnr: Option<f64>,
+    /// 清晰起步有没有让首帧等清晰帧（见 [`peerdesk_core::media::MediaReceiver::start_held`]）。不进指纹。
+    pub start_held: Option<bool>,
     /// 全程卡顿次数。
     pub freezes: u32,
     /// 发送端重传的分片数（和 `net.lost` 比：重传远多于丢包说明接收端在要还在路上的分片）。

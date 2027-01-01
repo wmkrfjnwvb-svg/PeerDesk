@@ -125,6 +125,10 @@ struct Sample {
     freezes: u32,
     max_wait_ms: f64,
     first_ms: f64,
+    /// 第一幅显示画面的亮度 PSNR。
+    first_db: f64,
+    /// 清晰起步让首帧等了清晰帧。
+    held: bool,
     idle_psnr: f64,
     unsharp: bool,
     states: StateShare,
@@ -165,6 +169,8 @@ fn one(name: &str, csv: &str, seed: u64) -> Sample {
         freezes: o.freezes,
         max_wait_ms: o.max_wait_ms,
         first_ms: o.first_picture_ms.unwrap_or(f64::INFINITY),
+        first_db: o.first_shown_psnr.unwrap_or(0.0),
+        held: o.start_held == Some(true),
         idle_psnr: idle_psnr(&o),
         unsharp: row.contains("未清晰"),
         states: o.states,
@@ -326,6 +332,17 @@ struct Baseline {
     wait_ms: (f64, f64),
     /// 首帧最慢不超过多少毫秒（硬上限，不带统计余量：首帧时间几乎不随种子变）。
     first_ms: f64,
+    /// 清晰起步让首帧等清晰帧的那些运行，第一幅画面毫秒数的（均值, 样本标准差），判断见 [`held_first_limit`]。
+    /// `None`：这条轨迹上没有等的，等了也照 `first_ms` 判。
+    held_ms: Option<(f64, f64)>,
+}
+
+/// 清晰起步等清晰帧的运行，第一幅画面至少这么清晰（dB，和“变清晰”同一条线）。以前第一幅是 17.2 dB，不设下限。
+const HELD_FIRST_DB: f64 = peerdesk_e2e::SHARP_DB;
+
+/// 等清晰帧的运行，第一幅画面的均值不许超过的线：实测均值 + 2 倍标准误。比 [`limit`] 窄：不加新一轮的标准误。
+fn held_first_limit((mean, sd): (f64, f64)) -> f64 {
+    mean + GATE_Z * sd / (BASE_SEEDS as f64).sqrt()
 }
 
 /// 新版本 `n` 个种子的均值不许超过的线：基线均值 + [`GATE_Z`] × 标准差 × √(1/基线种子数 + 1/n)。
@@ -378,24 +395,28 @@ fn microsoft_traces_do_not_regress() {
                 freezes: (0.0, 0.0),
                 wait_ms: (135.3, 17.2), // 11-28；11-26 是 (127.1, 27.6)，线 163 → 158
                 first_ms: 83.0,         // 11-28 实测 82.14；以前 98
+                held_ms: None,
             },
             Baseline {
                 name: "ms-02560",        // 8 Mbps、12% 丢包
                 freezes: (0.833, 1.030), // 11-26（11-28 实测 1.17 ± 1.12，按它定线会放宽）
                 wait_ms: (226.2, 124.6), // 11-26（11-28 实测 237 ± 117，同上）
                 first_ms: 35.0,          // 11-28 实测 34.20；以前 41
+                held_ms: None,
             },
             Baseline {
                 name: "ms-05729",        // 1 Mbps、20% 丢包
                 freezes: (3.917, 1.730), // 11-28；11-26 是 (4.0, 2.132)，线 6.75 → 6.47
                 wait_ms: (335.3, 96.8),  // 11-28；11-26 是 (327.7, 106.8)，线 466 → 460
                 first_ms: 85.0,          // 11-28 实测 84.27；以前 101
+                held_ms: None,
             },
             Baseline {
                 name: "ms-02651", // 0.9–1.3 Mbps 稳定、不丢包
                 freezes: (0.0, 0.0),
                 wait_ms: (109.8, 19.5),
                 first_ms: 90.0, // 11-28 实测 89.58
+                held_ms: None,
             },
         ]
     } else {
@@ -405,24 +426,33 @@ fn microsoft_traces_do_not_regress() {
                 freezes: (1.167, 0.718), // 12-05；11-28 是 (1.167, 1.193)，线 2.14 → 2.05
                 wait_ms: (265.6, 58.5),  // 12-05；11-26 是 (320.9, 130.4)，线 427 → 313
                 first_ms: 70.0,          // 12-05 实测 69.62；以前 110
+                held_ms: None,
             },
             Baseline {
                 name: "ms-02560",
                 freezes: (0.167, 0.389), // 11-28；11-26 是 (0.5, 0.798)，线 1.15 → 0.50（12-05 实测 0.25 ± 0.62，按它定线会放宽）
                 wait_ms: (174.7, 38.6),  // 12-05；11-28 是 (182.0, 65.0)，线 235 → 206
                 first_ms: 34.0,          // 12-05 实测 33.09；以前 39
+                // 2027-01-01 清晰起步默认打开，首帧门槛的含义变了（唯一改了含义的一条）。以前：第一幅 ≤ 34 ms，
+                // 多清晰不管，12 个种子实测 30.5–33.1 ms、17.2 dB，平均 1023 ms 才到 38 dB。
+                // 现在：没等的运行照旧 ≤ 34 ms；等了清晰帧的每次第一幅都要 ≥ 38 dB，均值 ≤ 306.9 ms，
+                // 单次 ≤ 34 + 600 ms（等待上限）。实测 12 个种子都等了：266–319 ms、38.6–38.7 dB。
+                // 试过“包串自己丢了包就不等”：8 个种子改成先显示 17.2 dB（31–38 ms），12 个种子平均 651 ms 才清晰，没采用。
+                held_ms: Some((298.18, 15.12)),
             },
             Baseline {
                 name: "ms-05729",
                 freezes: (5.833, 2.082), // 12-05；11-26 是 (6.5, 2.646)，线 8.66 → 7.81
                 wait_ms: (363.0, 106.9), // 12-05；11-26 是 (411.2, 136.4)，线 523 → 450
                 first_ms: 72.0,          // 12-05 实测 71.26；以前 113
+                held_ms: None,
             },
             Baseline {
                 name: "ms-02651",      // 0.9–1.3 Mbps 稳定、不丢包（#71 修帧率码率不稳时的主要对象）
                 freezes: (1.083, 1.0), // 11-28（12-05 实测 1.50 ± 0.91，按它定线会放宽）
                 wait_ms: (270.5, 62.5), // 12-05；11-28 是 (265.0, 123.0)，线 365 → 322
                 first_ms: 76.0,        // 12-05 实测 75.35；以前 121
+                held_ms: None,
             },
         ]
     };
@@ -453,7 +483,9 @@ fn microsoft_traces_do_not_regress() {
         let f: Vec<f64> = samples.iter().map(|s| f64::from(s.freezes)).collect();
         let w: Vec<f64> = samples.iter().map(|s| s.max_wait_ms).collect();
         let (freezes, wait) = (mean_sd(&f).0, mean_sd(&w).0);
-        let first = samples.iter().map(|s| s.first_ms).fold(0.0, f64::max);
+        let (held, shown): (Vec<&Sample>, Vec<&Sample>) =
+            samples.iter().partition(|s| s.held && b.held_ms.is_some());
+        let first = shown.iter().map(|s| s.first_ms).fold(0.0, f64::max);
         let name = b.name;
         let n = GATE_SEEDS;
         let freeze_limit = limit(b.freezes, n, true);
@@ -471,6 +503,25 @@ fn microsoft_traces_do_not_regress() {
             wait_limit,
         );
         check(format!("{name} 首帧最慢 ms"), first, b.first_ms, b.first_ms);
+        if let Some(base) = b.held_ms.filter(|_| !held.is_empty()) {
+            let ms: Vec<f64> = held.iter().map(|s| s.first_ms).collect();
+            check(
+                format!("{name} 等清晰帧的首幅 ms（{} 次均值）", held.len()),
+                mean_sd(&ms).0,
+                base.0,
+                held_first_limit(base),
+            );
+            let most = b.first_ms + peerdesk_core::media::HOLD_LIMIT_US as f64 / 1000.0;
+            let worst = ms.iter().copied().fold(0.0, f64::max);
+            check(format!("{name} 等清晰帧的首幅最慢 ms"), worst, most, most);
+            let blurred = held.iter().filter(|s| s.first_db < HELD_FIRST_DB).count();
+            check(
+                format!("{name} 等了还不到 {HELD_FIRST_DB} dB 的次数"),
+                blurred as f64,
+                0.0,
+                0.0,
+            );
+        }
         // 合计的余量：各条余量的平方和再开方（方差相加）
         all_freezes.0 += freezes;
         all_freezes.1 += b.freezes.0;
