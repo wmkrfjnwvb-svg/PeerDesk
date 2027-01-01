@@ -48,6 +48,23 @@ pub use credential::{Renewal, Renewed, ACCOUNT_GRANT, PASSWORD_CHANGED};
 
 /// 网络断开后最多自动重连几次。
 pub const RECONNECT_TRIES: u32 = 3;
+/// 断线后至少这么久内，只要原因还是网络不通就继续重连，不受 [`RECONNECT_TRIES`] 限制。
+/// 实测（2027-01-01）被控端的网络整个断 10–20 秒又恢复（直连、信令、中继同时没有回应）：
+/// 三次重连只撑约 15 秒，还没恢复就放弃了。
+const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
+/// 会话撑过这么久之后再断，按新的一次断线算，重连次数从头数。
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// 断线之后还要不要再连：`attempt` 是已经重连过几次，`lost` 是断线多久了。
+fn may_retry(attempt: u32, lost: Duration, reason: Reason) -> bool {
+    // 网络恢复之前，服务器、对方、中继都可能连不上；对方的登记也可能暂时掉了
+    let network = matches!(
+        reason,
+        Reason::NetworkLost | Reason::NoRoute | Reason::ServerUnreachable | Reason::DeviceOffline
+    );
+    attempt < RECONNECT_TRIES || (network && lost < RECONNECT_WINDOW)
+}
+
 /// 两次重连之间等多久。
 const RECONNECT_GAP: Duration = Duration::from_secs(1);
 /// 会话中多久量一次往返和中继字节（给工具条和汇总），顺便看一次中继有没有发来通知。
@@ -663,9 +680,12 @@ pub async fn drive_with(
         established: Arc::new(AtomicBool::new(false)),
     };
     let mut rejected = false;
+    // 这一轮断线从什么时候开始
+    let mut lost_at = Instant::now();
     let result = loop {
         let (tx, rx) = mpsc::channel(256);
         *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        let session_started = Instant::now();
         let outcome = one_session(
             node,
             identity,
@@ -709,7 +729,14 @@ pub async fn drive_with(
                     started.elapsed(),
                 ));
             }
-            Ok(Outcome::Lost(why)) if attempt < RECONNECT_TRIES => {
+            Ok(Outcome::Lost(why)) => {
+                if attempt == 0 || session_started.elapsed() >= STABLE_AFTER {
+                    attempt = 0;
+                    lost_at = Instant::now();
+                }
+                if !may_retry(attempt, lost_at.elapsed(), Reason::NetworkLost) {
+                    break Err(NetError::Closed(why));
+                }
                 attempt += 1;
                 state
                     .visit
@@ -724,7 +751,6 @@ pub async fn drive_with(
                 });
                 tokio::time::sleep(RECONNECT_GAP).await;
             }
-            Ok(Outcome::Lost(why)) => break Err(NetError::Closed(why)),
             // 对方不认这次的凭证
             Err(e) if Reason::of_error(&e) == Reason::WrongPassword => {
                 let established = state.established.load(Ordering::Relaxed);
@@ -748,7 +774,7 @@ pub async fn drive_with(
             // 用完次数再报错。用户没同意用中继也直接结束：再试只会再问一遍。
             Err(e)
                 if (attempt > 0 || state.established.load(Ordering::Relaxed))
-                    && attempt < RECONNECT_TRIES
+                    && may_retry(attempt, lost_at.elapsed(), Reason::of_error(&e))
                     && !matches!(e, NetError::RelayDeclined(_)) =>
             {
                 attempt += 1;
@@ -841,6 +867,16 @@ async fn one_session(
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
+                    let consent = match consent {
+                        // 连上过之后再拨都是断线重连：中继也不通时先别问
+                        RelayConsent::Ask(ask) if state.established.load(Ordering::Relaxed) => {
+                            RelayConsent::AskWhenReachable(ask)
+                        }
+                        other @ (RelayConsent::Ask(_)
+                        | RelayConsent::AskWhenReachable(_)
+                        | RelayConsent::Allow
+                        | RelayConsent::Deny(_)) => other,
+                    };
                     let policy = reconnect_policy(*policy, relay_chosen);
                     let account = state.credential.account_or(account);
                     // 换凭证和拨号同时进行，不多等；拨号失败就不必换了
@@ -1025,6 +1061,23 @@ mod tests {
             program_version: None,
             commit: None,
         })
+    }
+
+    /// 网络断十几秒又恢复：重连要撑得过去；不是网络的原因（对方忙、拒绝）仍只试三次。
+    #[test]
+    fn reconnecting_outlasts_a_short_network_outage() {
+        let s = Duration::from_secs;
+        for reason in [
+            Reason::NoRoute,
+            Reason::ServerUnreachable,
+            Reason::DeviceOffline,
+        ] {
+            assert!(may_retry(8, s(40), reason), "{reason:?}");
+            assert!(!may_retry(8, s(61), reason), "{reason:?}");
+        }
+        assert!(may_retry(2, s(100), Reason::NoRoute));
+        assert!(!may_retry(RECONNECT_TRIES, s(5), Reason::Busy));
+        assert!(!may_retry(RECONNECT_TRIES, s(5), Reason::HostPermission));
     }
 
     /// 用户主动改用了中继：断线重连也只走中继；没改过的照原来的要求（包括先中继后升级）。

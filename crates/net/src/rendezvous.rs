@@ -138,6 +138,9 @@ pub enum RelayConsent {
     Allow,
     /// 问用户：调用回调，最多等 [`RELAY_ASK_WAIT`]。拒绝、不答都结束这次连接（[`NetError::RelayDeclined`]）。
     Ask(AskRelay),
+    /// 断线重连时问用户：同 [`Self::Ask`]，但中继也没回应时不问——网络还没恢复，同意了也连不上；
+    /// 照直连失败报错，由调用方过一会儿再拨。
+    AskWhenReachable(AskRelay),
     /// 没人能回答（命令行、MCP 这类连接，而设置是“每次询问”）：等于拒绝，不碰中继。
     /// 服务器提供了中继时报 [`NetError::RelayDeclined`]，原因里带上这句说明（怎么打开中继）。
     Deny(String),
@@ -854,7 +857,10 @@ fn without_relay(
         RelayConsent::Deny(hint) if offered => {
             NetError::RelayDeclined(format!("{hint}；直连不通：{direct}"))
         }
-        RelayConsent::Deny(_) | RelayConsent::Allow | RelayConsent::Ask(_) => direct,
+        RelayConsent::Deny(_)
+        | RelayConsent::Allow
+        | RelayConsent::Ask(_)
+        | RelayConsent::AskWhenReachable(_) => direct,
     }
 }
 
@@ -1138,7 +1144,17 @@ async fn dial_on(
         .as_ref()
         .map_or_else(|| "要求只走中继".to_owned(), ToString::to_string);
     // 直连都不通：用户要求只走中继时直接用；否则（Auto）按设置，要问时问用户
-    if let (PathPolicy::Auto, RelayConsent::Ask(asker)) = (policy, consent) {
+    if let (None, PathPolicy::Auto, RelayConsent::AskWhenReachable(_)) = (relay_us, policy, consent)
+    {
+        crate::note!(
+            info,
+            "直连不通（{why}），中继也没有回应：网络还没恢复，稍后再试"
+        );
+        return Err(NetError::Timeout("网络还没恢复，直连和中继都没有回应"));
+    }
+    if let (PathPolicy::Auto, RelayConsent::Ask(asker) | RelayConsent::AskWhenReachable(asker)) =
+        (policy, consent)
+    {
         let question = RelayQuestion {
             device,
             direct_error: why.clone(),

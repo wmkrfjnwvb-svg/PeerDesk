@@ -259,6 +259,34 @@ async fn a_faster_relay_does_not_win_over_direct() {
     echo(&dialed, &host_link).await;
 }
 
+/// 实机问题：断线重连时网络还没恢复，直连、中继都没有回应，却弹窗问用户要不要用中继（同意了也连不上，
+/// 不理它 60 秒后整个会话结束）。中继没回应时不问，报一个可以重试的错；中继有回应时照常问。
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnecting_does_not_ask_for_an_unreachable_relay() {
+    for (relay_dead, nonce) in [(true, 41), (false, 42)] {
+        let mut lab = lab([nonce; 16]).await;
+        let dead = UdpSocket::bind(any()).await.unwrap();
+        if relay_dead {
+            lab.grant.addr = dead.local_addr().unwrap();
+        }
+        let (server, _silent) = lab.blocked().await;
+        let (consent, asked) = asker(Some(RelayAnswer::Use));
+        let RelayConsent::Ask(ask) = consent else {
+            panic!("{consent:?}");
+        };
+        let consent = RelayConsent::AskWhenReachable(ask);
+        let dialed = lab.dial(&server, PathPolicy::Auto, &consent).await;
+        if relay_dead {
+            let e = dialed.unwrap_err();
+            assert_eq!(Reason::of_error(&e), Reason::NoRoute, "{e}");
+            assert!(asked.lock().unwrap().is_empty(), "中继不通，不问");
+        } else {
+            assert_eq!(dialed.unwrap().path, Path::Relay);
+            assert_eq!(asked.lock().unwrap().len(), 1);
+        }
+    }
+}
+
 /// 打不通时问用户：同意就走中继。问题里带着设备、直连失败的原因、中继往返和服务器的说明。
 #[tokio::test(flavor = "multi_thread")]
 async fn blocked_then_asked_and_agreed_uses_the_relay() {
