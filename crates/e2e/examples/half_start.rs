@@ -3,6 +3,7 @@
 //! 用法：`cargo run --release -p peerdesk-e2e --example half_start -- [线程数] [why|half|native|sharp|ladder|both|native-sharp [场景]] > half-start.csv`
 //! 加 `why` 参数改跑拆因对照：种子 1、单程 90 ms、20 Mbps，逐项去掉起步码率、编码耗时、链路时延和半分辨率。
 //! `one 场景 kbps 单程毫秒 种子 起步方式`：只跑一场，打印事件和逐帧表。
+//! `world 世界文件 种子 起步方式`：跑一个现成的世界，只换起步方式，打印同样的内容。
 //! `export 源目录 新目录 起步方式`：把一批世界改成这种起步另存，给 `batch` 跑（例如 144 场微软轨迹）。
 //! 世界取自 `bench/user-startup-2026-12-10`，改链路速率、单程时延和种子；其余输入不动。
 //! 局限：编码耗时模型不看分辨率，真机上半分辨率首帧编得更快，这里没算进去。
@@ -308,13 +309,42 @@ fn export(from: &Path, to: &Path, arm: Start) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if let [_, mode, from, to, arm] = args.as_slice() {
-        if mode != "export" {
+    if let Some([_, from, to, arm]) = args
+        .get(1..)
+        .filter(|a| a.first().is_some_and(|m| m == "export"))
+    {
+        let arm = Start::named(arm)
+            .ok_or("起步方式是 half、native、sharp、ladder、both、native-sharp")?;
+        return export(Path::new(from), Path::new(to), arm);
+    }
+    if let [_, mode, path, seed, arm] = args.as_slice() {
+        if mode != "world" {
             return Err("用法见文件开头".into());
         }
         let arm = Start::named(arm)
             .ok_or("起步方式是 half、native、sharp、ladder、both、native-sharp")?;
-        return export(Path::new(from), Path::new(to), arm);
+        let mut world = World::load(Path::new(path)).map_err(|e| e.to_string())?;
+        world.scenario.seed = seed.parse()?;
+        world.scenario.trace = true;
+        arm.apply(&mut world.scenario);
+        let outcome = world.run().map_err(|e| e.to_string())?;
+        for line in &outcome.trace {
+            writeln!(io::stdout(), "{line}")?;
+        }
+        if let Some(path) = &outcome.frame_path {
+            path.write(&mut io::stdout())?;
+        }
+        let case = Case {
+            workload: "world",
+            file: "",
+            kbps: 0,
+            delay_ms: 0,
+            seed: world.scenario.seed,
+            arm,
+            start_kbps: world.scenario.start_bps / 1000,
+        };
+        writeln!(io::stdout(), "{}", row(&case, &world.scenario, &outcome)?)?;
+        return Ok(());
     }
     if let [_, mode, workload, kbps, delay, seed, arm] = args.as_slice() {
         if mode != "one" {

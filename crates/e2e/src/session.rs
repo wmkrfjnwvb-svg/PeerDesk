@@ -1321,6 +1321,12 @@ impl<'a> Pair<'a> {
             self.tx
                 .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
         }
+        // 硬件编码器把这一帧丢了（只有 `hw_drops` 的世界会）：和产品一样告诉发送端是预算不够
+        if pending.timing.dropped {
+            self.tx.encoder_dropped(self.now);
+        }
+        self.tx
+            .note_stream_qp(pending.timing.qp.filter(|_| pending.encoded.is_some()));
         let before = self.tx.stats();
         let refinement = pending.budget.as_ref().and_then(|b| b.plan.refinement);
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {

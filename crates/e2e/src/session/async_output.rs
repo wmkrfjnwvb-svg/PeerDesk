@@ -23,7 +23,8 @@ const DRAIN_AFTER_US: u64 = 200_000;
 struct Submitted {
     captured: Time,
     input: CapturedInput,
-    encoded: EncodedFrame,
+    /// 编码器把这一帧丢了时是空的，丢了的消息也要排队取回。
+    encoded: Option<EncodedFrame>,
     size: (u16, u16),
     timing: EncodeTiming,
 }
@@ -58,6 +59,8 @@ pub(super) struct HwOutput {
     kick: bool,
     /// 队首就绪已经通知过会话。
     notified: bool,
+    /// 清晰起步的关键帧已经交给编码器了。
+    sharp_asked: bool,
 }
 
 impl HwOutput {
@@ -74,6 +77,7 @@ impl HwOutput {
             retry: None,
             kick: false,
             notified: false,
+            sharp_asked: false,
         }
     }
 
@@ -156,7 +160,12 @@ impl HwOutput {
             self.held = Some((input.clone(), task.captured));
         }
         let size = encode_size(input.size(), job.scale_permille, job.view);
-        let submit = changed || !job.lost.is_empty() || self.output_size != Some(size);
+        if job.key_qp.is_none() {
+            self.sharp_asked = false;
+        }
+        // 清晰起步要的关键帧：画面没变也要交，交一次就等它出来
+        let sharp = job.key_qp.is_some() && !self.sharp_asked;
+        let submit = changed || sharp || !job.lost.is_empty() || self.output_size != Some(size);
         if !submit && self.pipe.awaiting() {
             // 画面没变，成品还攒着：先取回来，停够了就强制交出
             self.pipe
@@ -168,8 +177,12 @@ impl HwOutput {
             let (encoded, _) = input.encode(encoder, job, submit)?;
             let mut timing = encoder.timing();
             timing.hardware = true;
+            if job.key_qp.is_some() && encoded.is_some() {
+                self.sharp_asked = true;
+            }
+            let dropped = timing.dropped;
             match encoded {
-                Some(encoded) => {
+                encoded if encoded.is_some() || dropped => {
                     if self.session_size.replace(size).is_some_and(|s| s != size) {
                         self.pipe.reopen();
                     }
@@ -186,7 +199,7 @@ impl HwOutput {
                     );
                 }
                 // 编码器决定不编（补清晰还没到时候或已经补完）：没有提交，任务当场结束
-                None => self.pipe.poll(now, false),
+                _ => self.pipe.poll(now, false),
             }
         }
         self.current = Some(task);
@@ -217,8 +230,10 @@ impl HwOutput {
             .map_or(current.captured, |s| s.item.captured);
         let (input, encoded, timing) = match done.output {
             Some(s) => {
-                self.output_size = Some(s.item.size);
-                (Some(s.item.input), Some(s.item.encoded), s.item.timing)
+                if s.item.encoded.is_some() {
+                    self.output_size = Some(s.item.size);
+                }
+                (Some(s.item.input), s.item.encoded, s.item.timing)
             }
             None => (
                 None,

@@ -13,6 +13,7 @@ pub mod content;
 mod decode_clock;
 pub mod decode_time;
 mod departures;
+pub mod dropping_hw;
 pub mod encode_output;
 pub mod encode_time;
 pub mod field_time;
@@ -323,7 +324,11 @@ impl CodecKind {
                 Box::new(
                     H264Encoder::with_max_bps(fps, max_bps)
                         .with_policy(policy)
-                        .with_hardware(software_only),
+                        .with_hardware(if s.hw_drops {
+                            dropping_hw::open
+                        } else {
+                            software_only
+                        }),
                 ),
                 Box::new(H264Decoder::new()?),
             ),
@@ -423,6 +428,8 @@ pub struct Scenario {
     pub native_start: bool,
     /// 清晰起步试验（见 [`peerdesk_core::media::MediaSender::set_sharp_start`]），默认关。
     pub sharp_start: bool,
+    /// 编码器换成自己管码控、放不下就丢整帧的硬件模型（见 [`dropping_hw`]），默认关。
+    pub hw_drops: bool,
     /// 换窗是用户点出来的：两端都按一次操作处理（产品里由输入序号决定）。默认关，只当源变化。
     pub switch_input: bool,
     /// 补清晰一步到位试验（见 [`peerdesk_core::media::MediaSender::set_direct_refine`]），默认关。
@@ -536,6 +543,7 @@ impl Scenario {
             probe_ids: true,
             native_start: false,
             sharp_start: false,
+            hw_drops: false,
             switch_input: false,
             direct_refine: false,
             light_slots: false,
@@ -2122,6 +2130,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if s.sharp_start {
         model.push_str(" sharp-start");
+    }
+    if s.hw_drops {
+        model.push_str(" hw-drops");
     }
     if s.switch_input {
         model.push_str(" switch-input");

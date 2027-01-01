@@ -1,4 +1,4 @@
-//! 2027-01-01 实机反馈的两个复现：Mac 被控端打字慢、丢包网络上窗口最大化卡。世界和来源见 `bench/field-2027-01-01/`。
+//! 2027-01-01 实机反馈的三个复现：Mac 被控端打字慢、丢包网络上窗口最大化卡、Mac 会话开头。世界和来源见 `bench/field-2027-01-01/`。
 //!
 //! 复现用的世界写死了当时产品的做法，所以量到的数要和日志对得上；还达不到的目标标了 `#[ignore]`，修好后打开。
 //! 手动看每个种子：`cargo test -p peerdesk-e2e --release --test field_0101 -- --include-ignored --nocapture`
@@ -94,4 +94,53 @@ fn sparse_typing_leaves_the_mac_encoder_within_30_ms() {
 fn random_loss_does_not_throttle_large_frames() {
     let got = slowest_large_send_ms();
     assert!(got <= 150.0, "最慢的大帧发了 {got} ms");
+}
+
+/// Mac 会话开头：第一幅画面和第一幅清晰画面显示的时刻（毫秒），各种子最慢的。
+fn mac_start_ms(sharp_start: bool) -> (f64, f64) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/field-2027-01-01");
+    let file = World::load(&dir.join("mac-start.world")).unwrap();
+    let mut worst = (0.0_f64, 0.0_f64);
+    for seed in 1..=3 {
+        let mut s = file.scenario.clone();
+        s.seed = seed;
+        s.sharp_start = sharp_start;
+        s.trace = true;
+        let o = peerdesk_e2e::run(&s).unwrap();
+        let mut csv = Vec::new();
+        o.frame_path.as_ref().unwrap().write(&mut csv).unwrap();
+        let text = String::from_utf8(csv).unwrap();
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let col = |name: &str| head.iter().position(|h| *h == name).unwrap();
+        let (shown, db) = (col("shown_us"), col("luma_psnr_db"));
+        let pictures: Vec<(u64, f64)> = lines
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                Some((f[shown].parse().ok()?, f[db].parse().ok()?))
+            })
+            .collect();
+        let first = ms(pictures[0].0);
+        let clear = pictures.iter().find(|p| p.1 >= peerdesk_e2e::SHARP_DB);
+        let clear = ms(clear.unwrap().0);
+        println!("种子 {seed} 清晰起步 {sharp_start}：首幅 {first} ms，清晰 {clear} ms");
+        worst = (worst.0.max(first), worst.1.max(clear));
+    }
+    worst
+}
+
+/// 日志里首个关键帧按 1750 kbps 放行，发了 451–918 ms，之后再补清晰；真正的链路有 20–30 Mbps。
+#[test]
+fn a_mac_session_opens_slowly_like_the_field_log() {
+    let (first, clear) = mac_start_ms(false);
+    assert!((450.0..950.0).contains(&first), "首幅 {first} ms");
+    assert!(clear > 1_000.0, "清晰 {clear} ms");
+}
+
+/// 清晰起步：首帧最前 16 个包量出链路，第一幅显示出来的就是清晰的。
+#[test]
+fn a_sharp_start_opens_a_mac_session_with_a_clear_picture() {
+    let (first, clear) = mac_start_ms(true);
+    assert!(clear <= 400.0, "清晰 {clear} ms");
+    assert!(first >= clear, "先显示了粗的：{first} ms");
 }
