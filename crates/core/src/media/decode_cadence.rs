@@ -64,9 +64,10 @@ impl Service {
         } else {
             self.faster = Faster::default();
         }
-        // 余量取平均耗时的二十分之一和半个波动里大的。再大排队更短，但帧数掉得更多：读回显存的机器
-        // 余量取一个波动，P95 几乎不变，帧数少一成
-        let target = self.mean_us + (self.mean_us / 20).max(self.dev_us / 2);
+        // 余量取平均耗时的五十分之一和半个波动里大的。耗时稳定时留二十分之一，排队 P95 一样，只多掉帧。
+        // 波动大时（读回显存的机器）只留四分之一个波动，每秒多出约一帧，排队 P95 多 3 到 11 毫秒，不值；
+        // 留一个波动，P95 几乎不变，帧数少一成
+        let target = self.mean_us + (self.mean_us / 50).max(self.dev_us / 2);
         let target = target.min(SLOWEST_WIDE_US);
         self.interval_us = if self.samples < SERVICE_SETTLED {
             self.interval_us.max(target)
@@ -339,8 +340,8 @@ mod tests {
         let (c, end) = learned(|_| 26_000, 40);
         let at = |s: u64| c.interval(Time::from_millis(end + s * 1_000));
         // 从没积压过，间隔也留够；停 15 秒照旧，之后慢慢放开
-        assert_eq!((at(0), at(15)), (Some(27_300), Some(27_300)));
-        assert_eq!(at(25), Some(16_666 + (27_300 - 16_666) / 2));
+        assert_eq!((at(0), at(15)), (Some(26_520), Some(26_520)));
+        assert_eq!(at(25), Some(16_666 + (26_520 - 16_666) / 2));
         assert_eq!(at(20 * 80), None);
         for fast in [1_300, 10_000, 16_500] {
             let (c, end) = learned(|_| fast, 40);
@@ -358,7 +359,7 @@ mod tests {
     fn low_early_readings_only_raise_the_interval_and_recovery_takes_a_second() {
         // 开头高低交替，前 30 次以内不往下放
         let (mut c, _) = learned(|i| if i < 10 { 26_000 } else { 19_000 }, 29);
-        assert!(c.interval(Time(760_000)).is_some_and(|us| us >= 27_300));
+        assert!(c.interval(Time(760_000)).is_some_and(|us| us >= 26_520));
         // 稳定以后机器变快，一秒内放开
         for i in 0..50 {
             sample(&mut c, 780 + i * 20, 0, 10_000);
@@ -368,7 +369,7 @@ mod tests {
         let (mut c, end) = learned(|_| 26_000, 40);
         let now = Time::from_millis(end + 10);
         c.reset_path(now);
-        assert_eq!(c.interval(now), Some(27_300));
+        assert_eq!(c.interval(now), Some(26_520));
         c.clear();
         assert_eq!(c.interval(now), None);
     }
@@ -384,7 +385,7 @@ mod tests {
         // 还是比满帧慢，就降到新的耗时
         let (mut c, end) = learned(|_| 66_000, 40);
         (1..=8).for_each(|i| sample(&mut c, end + i * 20, 0, 33_000));
-        assert_eq!(c.interval(Time::from_millis(end + 160)), Some(34_650));
+        assert_eq!(c.interval(Time::from_millis(end + 160)), Some(33_660));
         // 中间夹着慢帧是平常的波动，不重算
         let (mut c, end) = learned(|_| 26_000, 40);
         for i in 1..=14 {
@@ -400,7 +401,7 @@ mod tests {
     fn a_close_pair_passes_but_a_steady_stream_keeps_the_interval() {
         let (mut c, end) = learned(|_| 26_000, 40);
         let now = Time::from_millis(end);
-        let interval = 27_300;
+        let interval = 26_520;
         // 闲了一阵以后，紧挨着的第二帧最多早半拍；没用掉的时刻不攒着
         c.started(now);
         assert_eq!(
