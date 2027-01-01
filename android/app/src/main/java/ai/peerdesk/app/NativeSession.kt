@@ -24,6 +24,7 @@ class NativeSession(private val handle: Long) {
         use(null) { Native.moves(it, ids, xs, ys, tMs) }
     fun tick(tMs: Long): String? = use(null) { Native.tick(it, tMs) }
     fun switchRoute(relay: Boolean): Boolean = use(false) { Native.switchRoute(it, relay) }
+    fun credential(ticket: String) = use(Unit) { Native.credential(it, ticket) }
     fun viewOnly(enabled: Boolean): Boolean = use(false) { Native.viewOnly(it, enabled) }
     fun setView(rect: ViewRect, viewW: Int, viewH: Int) = use(Unit) {
         Native.setView(it, rect.left, rect.top, rect.width, rect.height, viewW, viewH)

@@ -115,6 +115,8 @@ pub struct Origin {
     pub password: String,
     /// 从云端取回的密码仅限原账户与原设备指纹。
     pub(super) binding: Option<super::account::Binding>,
+    /// 密码（同账号连接时是短期票据）什么时候拿到的。重连、从画面窗口另开终端和文件时据此换新票据。
+    pub(super) issued: std::time::Instant,
 }
 
 impl std::fmt::Debug for Origin {
@@ -349,6 +351,7 @@ mod tests {
             },
             password: "secret".into(),
             binding: None,
+            issued: std::time::Instant::now(),
         };
         assert!(!format!("{origin:?}").contains("secret"));
     }

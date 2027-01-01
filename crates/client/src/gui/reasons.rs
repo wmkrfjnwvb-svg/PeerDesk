@@ -48,6 +48,14 @@ const fn zh(reason: Reason) -> ReasonText {
             "密码不对。",
             "向对方要现在的密码（对方换过密码后旧的就失效了），重新输入后再试。",
         ),
+        Reason::PasswordChanged => t(
+            "对方在会话期间换了密码，没法自动重连。",
+            "向对方要新密码，输入后重新连接。",
+        ),
+        Reason::AccountGrant => t(
+            "没能更新同一账号的连接授权，密码没有问题。",
+            "确认本机能上网、账号还登录着，然后重试。",
+        ),
         Reason::Locked => t(
             "密码错的次数太多，对方暂时不接受连接。",
             "过几分钟、核对密码后再试。",
@@ -109,6 +117,14 @@ const fn en(reason: Reason) -> ReasonText {
         Reason::WrongPassword => t(
             "The password is wrong.",
             "Ask for the current password (an old one stops working once it is changed), enter it and try again.",
+        ),
+        Reason::PasswordChanged => t(
+            "The other device changed its password during the session, so it could not reconnect.",
+            "Ask for the new password, enter it and connect again.",
+        ),
+        Reason::AccountGrant => t(
+            "Could not renew your account’s permission to connect. The password is not the problem.",
+            "Check that you are online and signed in, then try again.",
         ),
         Reason::Locked => t(
             "Too many wrong passwords, so the other device is not accepting connections for now.",

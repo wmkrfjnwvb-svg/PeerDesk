@@ -25,6 +25,8 @@ sealed interface CoreEvent {
     ) : CoreEvent
     /** 正在重连：第几次，核心的原文（详情），为什么在重连。 */
     data class Reconnecting(val attempt: Int, val why: String, val reason: Reason = Reason.NetworkLost) : CoreEvent
+    /** 重连要重新认证，同账号的短期授权已过期：再取一张，用 [NativeSession.credential] 交回去。 */
+    data object CredentialNeeded : CoreEvent
     /** 服务器的通知（例如免费中继额度用完）：原文和原因。 */
     data class Notice(val text: String, val reason: Reason = Reason.Other) : CoreEvent
     /** 会话结束。之后不再有事件。`text` 是核心的原文（放进详情），界面按 [reason] 说人话。 */
@@ -83,6 +85,7 @@ fun parseEvent(line: String?): CoreEvent? {
             "reconnecting" -> CoreEvent.Reconnecting(
                 o.optInt("attempt"), o.optString("why"), Reason.of(o.optString("reason", Reason.NetworkLost.code)),
             )
+            "credential_needed" -> CoreEvent.CredentialNeeded
             "notice" -> CoreEvent.Notice(o.optString("text"), Reason.of(o.optString("reason")))
             "ended" -> CoreEvent.Ended(o.optBoolean("ok"), o.optString("text"), Reason.of(o.optString("reason")))
             else -> null

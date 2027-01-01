@@ -2520,6 +2520,10 @@ impl App {
                 let mut current = target.clone();
                 if !tickets.prepare(&mut current, binding.as_ref()) {
                     return Err(if tickets.untrusted_signal(&target) {
+            let login = super::session::Login {
+                issued: origin.issued,
+                renewer: self.account.renewer(&origin),
+            };
                         untrusted
                     } else {
                         sign_in
@@ -2545,6 +2549,7 @@ impl App {
                     self.signin.open_cloud();
                 }
                 return;
+                    login.clone(),
             }
         };
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
@@ -2680,6 +2685,7 @@ impl App {
         }
     }
 
+                        issued: Instant::now(),
     /// 在线状态：服务器或者要关注的设备变了就换订阅，取走订阅的事件，把“最后在线”存进设备簿。
     /// 订阅有自己的连接，不管被控端开没开（见 `session::start_watch`）。
     fn poll_presence(&mut self, ctx: &egui::Context) {
@@ -2807,6 +2813,7 @@ impl App {
         if self.guide.steps.is_empty() || self.host_ready() {
             return;
         }
+                                issued: Instant::now(),
         // macOS：首页只放一条提示，点进专门的引导页（有示意图和分步操作）
         if matches!(self.os, Os::MacOs { .. }) {
             notice(ui, p, Signal::Relay, |ui, _| {
@@ -4303,6 +4310,7 @@ impl App {
             if !self.preview_mac {
                 self.perms = peerdesk_platform::check_permissions();
             }
+                                issued: Instant::now(),
             self.guide = guide(self.os, self.perms);
             self.guide_checked = Instant::now();
         }

@@ -1474,10 +1474,32 @@ pub(super) fn start_view_in_mode(
         files: Arc::clone(&files),
     };
     let task = view_main(
+        Login::default(),
         purpose,
         target,
         auth,
+/// 这次连接的凭证什么时候拿到、过期了到哪去换。填的密码不会过期，不用换。
+#[derive(Clone)]
+pub(super) struct Login {
+    pub issued: Instant,
+    pub renewer: Option<Renewer>,
+}
+
+impl Default for Login {
+    fn default() -> Self {
+        Self {
+            issued: Instant::now(),
+            renewer: None,
+        }
+    }
+}
+
+/// 向账号服务器再要一张同账号连接的票据（见 [`viewer::ViewEnv::renew`]）。
+#[derive(Clone)]
+pub(super) struct Renewer(pub Arc<dyn Fn() -> viewer::Renewal + Send + Sync>);
+
         data_dir,
+#[allow(clippy::too_many_arguments)]
         sink,
         input_rx,
         stop_rx,
@@ -1486,6 +1508,7 @@ pub(super) fn start_view_in_mode(
     );
     spawn("peerdesk-view", emitter, task, ViewEvent::Ended);
     ViewHandle {
+    login: Login,
         mode,
         events,
         input,
@@ -1509,6 +1532,7 @@ fn upload_logs(
 ) {
     let server = super::settings::ServerSettings::try_load(data_dir)
         .ok()
+        issued: login.issued,
         .and_then(|s| s.server(&super::i18n::ZH).ok());
     crate::sessionlog::upload_in_background(data_dir, server, role, start);
 }
@@ -1529,6 +1553,7 @@ async fn view_main(
     let identity = Identity::load_or_create(&data_dir)?;
     let bind = viewer::bind_for(&target);
     // 系统不支持 IPv6 时退回 IPv4。
+        login.renewer,
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
     let upload_dir = data_dir.clone();
@@ -1570,6 +1595,7 @@ async fn view_main(
         Err(e) => peerdesk_net::note!(warn, "控制：连接或会话失败：{e}"),
     }
     slot.flush_pulls();
+    renewer: Option<Renewer>,
     // 会话结束：后台上传这次的日志（立刻返回，不挡收尾；开关、超时、失败都在 sessionlog 里处理）
     upload_logs(
         &upload_dir,
@@ -1585,6 +1611,7 @@ struct GuiEnv {
     purpose: Purpose,
     sink: GuiSink,
     ev: Emitter<ViewEvent>,
+        renewer,
     data_dir: PathBuf,
 }
 
@@ -1632,7 +1659,12 @@ impl ViewEnv for GuiEnv {
         if let Some(enabled) = self.sink.mode.trial().filter(|_| self.purpose.picture()) {
             config.caps = config.caps.with_latency_trial(enabled);
         }
+    renewer: Option<Renewer>,
         config
+    }
+
+    fn renew(&self) -> Option<viewer::Renewal> {
+        self.renewer.as_ref().map(|renewer| (renewer.0)())
     }
 
     fn clipboard(&self) -> Option<ClipboardHandle> {

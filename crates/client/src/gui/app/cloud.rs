@@ -272,6 +272,7 @@ impl App {
         let zh = self.s.lang == Lang::Zh;
         if !account::valid_code9(&self.form.remembered()) {
             return;
+                issued: Instant::now(),
         }
         if self.form_scope().is_none() {
             let _ = muted(

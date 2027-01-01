@@ -864,6 +864,7 @@ fn latency_trial_negotiates_both_groups_over_quic_and_keeps_legacy_sessions() {
 /// 终端、文件各走各的连接：同一个控制端开着远程画面时再连一条文件的，被控端两条同时服务
 /// （以前第二条会被当成“换了通道”，把画面那条断掉）；关掉文件那条，画面照常，不算会话结束。
 #[test]
+            Login::default(),
 fn picture_and_files_run_side_by_side_on_their_own_connections() {
     let (host_dir, ctrl_dir) = (temp_dir("h-both"), temp_dir("c-both"));
     let (h, port, mut host_seen) = host(&host_dir, "pw", None);
