@@ -66,6 +66,10 @@ scripts         检查与发布脚本
 提交信息带 `[pkg]` 时 CI 会产出可下载的测试包：`peerdesk-<提交>-windows-x64`（ZIP，及 Inno Setup 安装程序）和
 `peerdesk-<提交>-macos-universal`（DMG），包里的 `测试说明.txt` 说明了安装和首次运行的步骤。
 
+在桌面端或手机端的网络设置里留空服务器地址，即可使用官方信令服务 `signal.peerdesk.cn`（UDP 443）。
+如需中继，节点会下发 `relay.peerdesk.cn` 解析得到的地址（UDP 3478）。使用自建服务时，客户端保留手动填写的地址。
+[官网](https://peerdesk.cn) 和浏览器授权使用 `peerdesk.cn`，手机端的账号与设备簿请求使用 `api.peerdesk.cn`。
+
 两台机器之间用命令行试连（被控端共享本机屏幕，屏幕或键鼠打不开就报错退出；测试时可用 `--source demo`；
 `--snapshot` 把看到的画面存成图片；`peerdesk screen-check --out a.bmp` 只测本机能不能截屏）：
 

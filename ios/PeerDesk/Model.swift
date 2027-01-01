@@ -1,5 +1,68 @@
 import Foundation
 
+// Normalize pasted separators before validating the signal endpoint.
+private func normalizedServer(_ input: String) -> String {
+    let cleaned = input.filter { !"\u{200b}\u{200e}\u{200f}\u{2060}\u{feff}".contains($0) }
+    return cleaned.folding(options: .widthInsensitive, locale: nil)
+        .replacingOccurrences(of: "。", with: ".")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+}
+
+func officialServer(_ server: String) -> Bool {
+    let raw = normalizedServer(server)
+    if raw.isEmpty { return true }
+    let parts = raw.components(separatedBy: ":")
+    guard parts.count <= 2 else { return false }
+    var host = parts[0].trimmingCharacters(in: .whitespaces)
+    if host.hasSuffix(".") { host.removeLast() }
+    let port = parts.count == 2 ? Int(parts[1].trimmingCharacters(in: .whitespaces)) : nil
+    return host == "signal.peerdesk.cn" && (parts.count == 1 || port == 443)
+}
+
+func invalidCustomAddress(_ server: String) -> Bool {
+    let raw = normalizedServer(server)
+    guard !officialServer(raw), !raw.contains(where: { $0.isWhitespace }),
+          !raw.contains(where: { "/@?#%\\".contains($0) }) else { return true }
+    let bareV6 = !raw.hasPrefix("[") && raw.filter({ $0 == ":" }).count > 1
+    let authority = bareV6 ? "[\(raw)]" : raw
+    guard !authority.hasSuffix(":"), let url = URLComponents(string: "tcp://\(authority)"),
+          let host = url.host, !host.isEmpty, (1...65535).contains(url.port ?? 4433) else { return true }
+    if host == "peerdesk.cn" || host.hasSuffix(".peerdesk.cn") { return true }
+    if host.contains(":") {
+        var address = in6_addr()
+        return inet_pton(AF_INET6, host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), &address) != 1
+    }
+    if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+        var address = in_addr()
+        return inet_pton(AF_INET, host, &address) != 1
+    }
+    return host.split(separator: ".", omittingEmptySubsequences: false).contains { label in
+        label.isEmpty || label.first == "-" || label.last == "-" ||
+            !label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+    }
+}
+
+// A missing choice means official. An empty custom endpoint is a saved choice
+// of the password form, never permission to use phone sign-in.
+enum LoginDestination: Equatable {
+    case official
+    case selfHosted(String)
+
+    var address: String {
+        if case .selfHosted(let endpoint) = self { return endpoint }
+        return ""
+    }
+    init(_ defaults: UserDefaults) {
+        self = defaults.string(forKey: "login-server").map(Self.selfHosted) ?? .official
+    }
+    func save(to defaults: UserDefaults) {
+        switch self {
+        case .official: defaults.removeObject(forKey: "login-server")
+        case .selfHosted(let endpoint): defaults.set(endpoint, forKey: "login-server")
+        }
+    }
+}
+
 struct ConnectionForm {
     private var digits = ""
     var password = ""
@@ -41,34 +104,32 @@ extension String {
     }
 }
 
-enum AssistantPlacement {
-    // Use bottom letterboxing on tall screens and the trailing edge on wide
-    // screens. Clamping never modifies the video or its touch coordinates.
-    static func center(canvas: CGSize, video: CGSize, toolbar: CGSize, vertical: Bool,
-                       collapsed: Bool, anchor: CGPoint?) -> CGPoint {
-        let aspect: CGFloat = video.width > 0 && video.height > 0 ? video.width / video.height : 16.0 / 9.0
-        let bottom = (canvas.height + min(canvas.height, canvas.width / aspect)) / 2
-        let defaultY = bottom + 64 < canvas.height ? bottom + 34 : canvas.height - 34
-        let initial = vertical ? CGPoint(x: canvas.width - 32, y: canvas.height / 2) :
-            CGPoint(x: canvas.width / 2, y: defaultY)
-        let point = anchor.map { CGPoint(x: $0.x * canvas.width, y: $0.y * canvas.height) } ?? initial
-        let halfWidth = min(canvas.width, max(44, toolbar.width)) / 2
-        let halfHeight = min(canvas.height, max(44, toolbar.height)) / 2
-        let edge = point.x < canvas.width / 2 ? halfWidth : canvas.width - halfWidth
-        return CGPoint(x: collapsed ? edge : min(canvas.width - halfWidth, max(halfWidth, point.x)),
-                       y: min(canvas.height - halfHeight, max(halfHeight, point.y)))
-    }
-}
-
 struct DesktopGeometry {
+    enum ZoomRange { case minimum, adjustable, maximum }
+    enum ZoomChange { case smaller, larger, fit }
+    private static let maximumZoom: CGFloat = 5
     private(set) var rect: CGRect = .zero
     private var canvas: CGSize = .zero
     private var video: CGSize = .zero
     private var magnification: CGFloat = 1
+    private var focus = CGPoint(x: 0.5, y: 0.5)
+    var zoomRange: ZoomRange {
+        if magnification <= 1 { return .minimum }
+        return magnification >= Self.maximumZoom ? .maximum : .adjustable
+    }
+
+    mutating func apply(_ change: ZoomChange) {
+        let center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+        switch change {
+        case .smaller: zoom(1 / 1.5, around: center)
+        case .larger: zoom(1.5, around: center)
+        case .fit: fit()
+        }
+    }
 
     mutating func resize(canvas: CGSize, video: CGSize) {
         guard self.canvas != canvas || self.video != video else { return }
-        let previous = self.canvas
+        let sameCanvas = self.canvas == canvas
         let oldAspect = self.video.width / max(1, self.video.height)
         self.canvas = canvas
         self.video = video
@@ -77,20 +138,34 @@ struct DesktopGeometry {
             return
         }
         let aspect = video.width / video.height
-        if !rect.isEmpty && abs(oldAspect - aspect) < 0.001 {
-            guard previous != canvas else { return }
-            // 键盘和快捷栏会改变可用高度。尽量让原先屏幕中央的远端位置留在中央。
-            let x = (previous.width / 2 - rect.minX) / rect.width
-            let y = (previous.height / 2 - rect.minY) / rect.height
-            let width = fitSize.width * magnification
-            let height = fitSize.height * magnification
-            rect = CGRect(x: canvas.width / 2 - x * width, y: canvas.height / 2 - y * height,
-                          width: width, height: height)
-        } else {
-            magnification = 1
-            rect = CGRect(origin: .zero, size: fitSize)
+        guard abs(oldAspect - aspect) < 0.001 else { fit(); return }
+        if sameCanvas && !rect.isEmpty { return }
+        place()
+    }
+
+    mutating func fit() {
+        magnification = 1
+        focus = CGPoint(x: 0.5, y: 0.5)
+        place()
+    }
+
+    // Preserve the user's last focus across transient keyboard and rotation
+    // frames. A temporary centered letterbox must not overwrite it.
+    private mutating func place() {
+        guard canvas.width > 0, canvas.height > 0, video.width > 0, video.height > 0 else {
+            rect = .zero
+            return
         }
+        let width = fitSize.width * magnification
+        let height = fitSize.height * magnification
+        rect = CGRect(x: canvas.width / 2 - focus.x * width,
+                      y: canvas.height / 2 - focus.y * height, width: width, height: height)
         constrain()
+    }
+
+    private mutating func rememberFocus() {
+        if rect.width > canvas.width { focus.x = (canvas.width / 2 - rect.minX) / rect.width }
+        if rect.height > canvas.height { focus.y = (canvas.height / 2 - rect.minY) / rect.height }
     }
 
     private var fitSize: CGSize {
@@ -100,19 +175,22 @@ struct DesktopGeometry {
 
     mutating func zoom(_ factor: CGFloat, around anchor: CGPoint) {
         guard !rect.isEmpty, factor.isFinite, factor > 0 else { return }
-        let next = min(5, max(1, magnification * factor))
+        let next = min(Self.maximumZoom, max(1, magnification * factor))
+        if next == 1 { fit(); return }
         let scale = next / magnification
         magnification = next
         rect = CGRect(x: anchor.x + (rect.minX - anchor.x) * scale,
                       y: anchor.y + (rect.minY - anchor.y) * scale,
                       width: rect.width * scale, height: rect.height * scale)
         constrain()
+        rememberFocus()
     }
 
     mutating func pan(_ x: CGFloat, _ y: CGFloat) {
         guard !rect.isEmpty, x.isFinite, y.isFinite else { return }
         rect = rect.offsetBy(dx: x, dy: y)
         constrain()
+        rememberFocus()
     }
 
     private mutating func constrain() {

@@ -1,8 +1,8 @@
 package ai.peerdesk.app
 
-import android.app.Activity
-import android.content.Context
+import androidx.activity.compose.LocalActivity
 import android.view.KeyEvent
+import android.view.Window
 import android.os.SystemClock
 import android.widget.Toast
 import android.view.HapticFeedbackConstants
@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
@@ -34,17 +37,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconToggleButton
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Button
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -59,8 +59,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,20 +68,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
@@ -105,17 +99,38 @@ import kotlin.math.roundToInt
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** 手指按着时每隔多久调一次 tick（长按拖拽靠它）。 */
 private const val TICK_MS = 50L
 
+/** Only the foreground remote display can claim hardware keys. Retain normal window dispatch
+ * for system shortcuts and keys that the current input grant does not accept. */
+internal class RemoteKeyCallback(
+    private val original: Window.Callback,
+    private val send: (Int, Boolean, Long) -> Boolean,
+) : Window.Callback by original {
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode !in SYSTEM_KEYS &&
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
+            send(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.downTime)
+        ) return true
+        return original.dispatchKeyEvent(event)
+    }
+
+    private companion object {
+        val SYSTEM_KEYS = setOf(
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_HOME,
+            KeyEvent.KEYCODE_APP_SWITCH, KeyEvent.KEYCODE_SLEEP, KeyEvent.KEYCODE_WAKEUP,
+        )
+    }
+}
+
 @Composable
 fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     val ctx = LocalContext.current
+    val activity = LocalActivity.current
     val density = LocalDensity.current
     val slopPx = remember(ctx) { ViewConfiguration.get(ctx).scaledTouchSlop.toFloat() }
     val notchPx = with(density) { 40.dp.toPx() }
@@ -128,11 +143,20 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     // 快捷键栏在键盘上方，可见区域的下沿是它的顶
     var barH by remember(grant) { mutableIntStateOf(0) }
     LaunchedEffect(density) { vm.density = density.density }
-    LaunchedEffect(grant, imeBottom, barH, ui.containerH) {
+    LaunchedEffect(grant, imeBottom, barH, ui.containerH, ui.containerW, ui.aspect) {
         if (grant != null) vm.onImeChanged(grant, if (imeVisible && ui.containerH > 0f) ui.containerH - imeBottom - barH else null)
     }
     fun hideKeyboard() {
-        (ctx as? Activity)?.window?.let { WindowCompat.getInsetsController(it, hostView).hide(WindowInsetsCompat.Type.ime()) }
+        activity?.window?.let { WindowCompat.getInsetsController(it, hostView).hide(WindowInsetsCompat.Type.ime()) }
+    }
+    DisposableEffect(activity, grant, vm) {
+        val window = activity?.window
+        val original = window?.callback
+        val remote = if (grant != null && original != null) RemoteKeyCallback(original, vm::hardwareKey) else null
+        if (remote != null) window?.callback = remote
+        onDispose {
+            if (remote != null && window?.callback === remote) window.callback = original
+        }
     }
     DisposableEffect(grant) {
         onDispose {
@@ -154,7 +178,10 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
         }
     }
     val vmouse = ui.vmouse
-    val miniBox = ui.miniBox
+    // Touch mode leaves the desktop clear. The miniature mouse appears only when
+    // the user explicitly minimizes an open virtual mouse, and remains draggable.
+    var minimizedMouse by remember(grant) { mutableStateOf(false) }
+    val miniBox = ui.miniBox.takeIf { minimizedMouse }
     // 长按到点了：震一下（HapticFeedbackConstants.LONG_PRESS 不需要 VIBRATE 权限）
     LaunchedEffect(vm) {
         vm.haptics.collect { hostView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
@@ -162,11 +189,16 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
 
     // 沉浸式：会话中隐藏状态栏和导航栏（从边缘滑一下临时露出），离开会话页或 Activity 销毁时恢复
     DisposableEffect(hostView) {
-        val window = (ctx as? Activity)?.window
+        val original = activity?.requestedOrientation
+        val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, hostView) }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
-        onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+            if (activity != null && original != null && !activity.isChangingConfigurations &&
+                activity.requestedOrientation != original) activity.requestedOrientation = original
+        }
     }
 
     // 浮动助手不改变远程画面可用空间，只避开系统切口。
@@ -198,7 +230,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(Color(0xFF111318))) {
         // 裁剪容器：画面放大后超出的部分被裁掉
         Box(
             Modifier
@@ -243,7 +275,10 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                             onTouches = { ops, mv, t -> vm.forwardTouch(grant, ops, mv, t) },
                             onRaw = vm::recordMotion,
                             onPressed = { pressed = it },
-                            onMouse = { e -> vm.onMouseEvent(grant, e) },
+                            onMouse = { event ->
+                                if (event == MouseEvent.Collapse) minimizedMouse = true
+                                vm.onMouseEvent(grant, event)
+                            },
                         )
                     },
                     update = {
@@ -270,23 +305,22 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
 
         fun showKeyboard() {
             val v = keyCatcher ?: return
-            val window = (ctx as? Activity)?.window ?: return
+            val window = activity?.window ?: return
             v.requestFocus()
             WindowCompat.getInsetsController(window, v).show(WindowInsetsCompat.Type.ime())
+        }
+        fun toggleKeyboard() {
+            if (imeVisible) hideKeyboard() else showKeyboard()
         }
 
         var switchTo by remember(grant) { mutableStateOf<DeviceAction?>(null) }
         switchTo?.let { action ->
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { switchTo = null },
-                title = { Text(stringResource(action.title)) },
-                text = { Text(stringResource(R.string.toolbar_reconnect)) },
-                confirmButton = { TextButton(onClick = {
-                    switchTo = null
-                    vm.switchToTool(action)
-                }) { Text(stringResource(R.string.connect_button)) } },
-                dismissButton = { TextButton(onClick = { switchTo = null }) { Text(stringResource(R.string.session_cancel)) } },
-            )
+            WorkspaceDialog(
+                title = stringResource(action.title),
+                confirmLabel = stringResource(R.string.connect_button),
+                onDismiss = { switchTo = null },
+                onConfirm = { switchTo = null; vm.switchToTool(action) },
+            ) { Text(stringResource(R.string.toolbar_reconnect)) }
         }
         var disconnect by remember { mutableStateOf(false) }
         var restoreKeyboard by remember(grant) { mutableStateOf(false) }
@@ -302,15 +336,36 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
         )
         SessionToolbar(
             ui, imeVisible, onBottom = { toolbarBottom = it },
-            onKeyboard = { if (imeVisible) hideKeyboard() else showKeyboard() }, onToggle = vm::toggleToolbar,
+            shortcutHeight = with(density) { barH.toDp() }.coerceAtLeast(56.dp),
+            onKeyboard = ::toggleKeyboard, onToggle = vm::toggleToolbar,
+            onZoom = vm::zoomDesktop, onRoute = vm::requestRoute,
+            onMouse = grant?.let { token ->
+                {
+                    minimizedMouse = false
+                    vm.onMouseEvent(token, if (ui.mouseExpanded) MouseEvent.Collapse else MouseEvent.Expand)
+                }
+            },
+            onFit = {
+                if (imeVisible) toggleKeyboard()
+                vm.fitDesktop()
+            },
             onTool = { vm.resetBackHint(); switchTo = it }, onViewOnly = vm::changeViewOnly,
             onDisconnect = {
                 vm.resetBackHint()
                 restoreKeyboard = imeVisible
                 disconnect = true
             },
-            onOpenMore = vm::resetBackHint,
-            shortcutBarHeight = with(density) { barH.toDp() },
+            onOpenPanel = vm::resetBackHint,
+            keyboardTray = { expand ->
+                if (grant != null) key(grant) {
+                    SessionShortcutBar(
+                        ui, Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { barH = it.height },
+                        onKey = { vm.pressKey(grant, it) }, onModifier = { vm.toggleModifier(grant, it) },
+                        onShortcut = { vm.shortcut(grant, it) }, onHide = ::toggleKeyboard,
+                        onTool = { vm.resetBackHint(); switchTo = it }, onExpand = expand,
+                    )
+                }
+            },
         )
         if (grant == null) return@Box
         key(grant) {
@@ -322,22 +377,12 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                         .also { keyCatcher = it }
                 },
             )
-            if (imeVisible) {
-                SessionShortcutBar(
-                    ui, Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { barH = it.height },
-                    onKey = { vm.pressKey(grant, it) },
-                    onModifier = { vm.toggleModifier(grant, it) },
-                    onShortcut = { vm.shortcut(grant, it) },
-                    onHide = ::hideKeyboard,
-                )
-            }
         }
     }
 }
 
 @Composable
 internal fun SessionDisconnectDialog(peerName: String?, onCancel: () -> Unit, onConfirm: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
     val name = remember(peerName) { disconnectPeerLabel(peerName) }
     var stopping by remember { mutableStateOf(false) }
     fun cancel() {
@@ -348,26 +393,18 @@ internal fun SessionDisconnectDialog(peerName: String?, onCancel: () -> Unit, on
         stopping = true
         onConfirm()
     }
-    androidx.compose.material3.AlertDialog(
-        onDismissRequest = ::cancel,
-        title = { Text(stringResource(R.string.toolbar_confirm)) },
-        text = {
-            val message = if (name == null) stringResource(R.string.toolbar_disconnect_unknown)
-            else stringResource(R.string.toolbar_disconnect_peer, name)
-            Text(message)
-        },
-        confirmButton = {
-            Button(
-                onClick = ::confirm, enabled = !stopping,
-                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
-            ) {
-                Text(stringResource(if (stopping) R.string.toolbar_disconnecting else R.string.toolbar_disconnect))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = ::cancel, enabled = !stopping) { Text(stringResource(R.string.mt_cancel)) }
-        },
-    )
+    WorkspaceDialog(
+        title = stringResource(R.string.toolbar_confirm),
+        confirmLabel = stringResource(if (stopping) R.string.toolbar_disconnecting else R.string.toolbar_disconnect),
+        onDismiss = ::cancel,
+        onConfirm = ::confirm,
+        confirmEnabled = !stopping,
+        secondaryEnabled = !stopping,
+        destructive = true,
+    ) {
+        Text(if (name == null) stringResource(R.string.toolbar_disconnect_unknown)
+            else stringResource(R.string.toolbar_disconnect_peer, name))
+    }
 }
 
 @Composable
@@ -417,215 +454,50 @@ internal fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
     }
 }
 
+/** Keep the reason readable and cancellation reachable even on a shallow split. */
 @Composable
-internal fun SessionToolbar(
-    ui: UiState,
-    imeVisible: Boolean,
-    onBottom: (Float) -> Unit,
-    onKeyboard: () -> Unit,
-    onToggle: () -> Unit,
-    onViewOnly: (Boolean) -> Boolean,
-    onDisconnect: () -> Unit,
-    onTool: ((DeviceAction) -> Unit)? = null,
-    onOpenMore: () -> Unit = {},
-    shortcutBarHeight: Dp = 56.dp,
-) {
-    // The assistant floats over the existing projection, never changes its input transform.
-    LaunchedEffect(Unit) { onBottom(0f) }
-    val colors = MaterialTheme.colorScheme
-    val retry = ui.reconnecting != null
-    var axis by remember { mutableStateOf<Boolean?>(null) }
-    var dragging by remember { mutableStateOf(false) }
-    var anchor by remember { mutableStateOf<Offset?>(null) }
-    val expanded = ui.toolbarVisible || retry
-    val readonly = ui.verified && ui.input == null
-    var more by remember(expanded, readonly, retry) { mutableStateOf(false) }
-    var showInfo by remember(more) { mutableStateOf(false) }
-    // 系统返回和工具栏箭头逐层退出，不能把查看统计当成第一次断开请求。
-    fun backInToolbar() {
-        if (showInfo) showInfo = false else more = false
-    }
-    BackHandler(enabled = more && !imeVisible, onBack = ::backInToolbar)
-    val detail = expanded && (showInfo || retry || readonly || ui.coreNotice != null || ui.quality?.let(::diagnoseNetwork) != null)
-    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
-        // 56 dp covers the first layout pass. Large text can increase the measured key row.
-        .padding(bottom = if (imeVisible) maxOf(56.dp, shortcutBarHeight) else 0.dp)) {
-        val width = constraints.maxWidth
-        val height = constraints.maxHeight
-        val toolCount = if (onTool != null && ui.input != null) 2 else 0
-        val (fitW, fitH) = fitSize(width.toFloat(), height.toFloat(), ui.aspect)
-        val side = (width - fitW) / 2
-        val bottom = (height - fitH) / 2
-        val vertical = expanded && !detail && (axis ?: (side > bottom)) && maxHeight >= 288.dp
-        var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-        val w = (width - size.width).coerceAtLeast(0)
-        val h = (height - size.height).coerceAtLeast(0)
-        // Place the assistant just outside the fitted desktop if the letterbox allows.
-        // Keep the user's anchor normalized across rotations and viewport resizes.
-        val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 10.dp.toPx() }
-        val pos = anchor ?: when {
-            !expanded -> Offset(1f, .5f)
-            vertical -> Offset(((width - maxOf(side - gap, size.width + gap)) / w.coerceAtLeast(1)).coerceIn(.5f, 1f), .5f)
-            else -> Offset(.5f, ((height - maxOf(bottom - gap, size.height + gap)) / h.coerceAtLeast(1)).coerceIn(.5f, 1f))
-        }
-        val x = if (expanded || dragging) pos.x else if (pos.x < .5f) 0f else 1f
-        val y = pos.y
-        val drag = Modifier.pointerInput(w, h, vertical, expanded) {
-            detectDragGestures(
-                onDragStart = { dragging = true },
-                onDragCancel = { dragging = false },
-                onDragEnd = { dragging = false },
-            ) { change, delta ->
-                change.consume()
-                val from = anchor ?: pos
-                anchor = Offset(
-                    (from.x + delta.x / w.coerceAtLeast(1)).coerceIn(0f, 1f),
-                    (from.y + delta.y / h.coerceAtLeast(1)).coerceIn(0f, 1f),
-                )
+internal fun ReconnectStatus(ui: UiState, disconnect: () -> Unit) {
+    BoxWithConstraints(Modifier.widthIn(max = 396.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
+        val shallow = maxHeight < 112.dp
+        val label = stringResource(R.string.toolbar_disconnect)
+        val error = MaterialTheme.colorScheme.error
+        @Composable fun action() {
+            if (shallow) IconButton(disconnect, Modifier.size(48.dp)) {
+                Icon(painterResource(R.drawable.ic_power_session), label, tint = error)
+            } else TextButton(disconnect, Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = error)) {
+                Text(label)
             }
         }
-        androidx.compose.material3.Surface(
-            modifier = Modifier.offset { IntOffset((x * w).roundToInt(), (y * h).roundToInt()) }
-                .onSizeChanged { size = it }.widthIn(max = if (detail) 410.dp else 480.dp),
-            shape = RoundedCornerShape(14.dp), shadowElevation = if (expanded) 5.dp else 0.dp,
-            color = if (expanded) colors.surface.copy(alpha = .98f) else colors.primaryContainer.copy(alpha = .95f),
-            contentColor = colors.onSurface,
-        ) {
-            if (!expanded) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (readonly) {
-                        val label = when (ui.hostViewOnly) {
-                            true -> R.string.view_only_host
-                            false -> R.string.view_only
-                            null -> R.string.view_only_pending
-                        }
-                        Text(stringResource(label), Modifier.weight(1f, fill = false).padding(start = 10.dp),
-                            style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    IconButton(onClick = onToggle, modifier = drag.size(48.dp, 72.dp)) {
-                        Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show),
-                            Modifier.rotate(if (x < .5f) -90f else 90f), tint = colors.primary)
-                    }
-                }
-            } else {
-                @Composable fun actions() {
-                    if (more && !retry && !readonly) {
-                        IconButton(onClick = ::backInToolbar, modifier = drag.size(48.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(if (showInfo) R.string.workspace_back_more else R.string.workspace_back),
-                                tint = colors.primary)
-                        }
-                        @Composable fun option(caption: Int, onClick: () -> Unit, icon: @Composable () -> Unit) {
-                            val labels = LocalDensity.current.fontScale <= 1.25f
-                            Column(Modifier.size(56.dp, 48.dp).clickable(onClick = onClick),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally) {
-                                icon()
-                                if (labels) Text(stringResource(caption), Modifier.clearAndSetSemantics {},
-                                    fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        if (onTool != null && ui.input != null) {
-                            for (tool in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
-                                option(tool.title, { onTool(tool) }) {
-                                    Icon(painterResource(tool.icon), stringResource(tool.title), Modifier.size(20.dp))
-                                }
-                            }
-                        }
-                        option(R.string.workspace_stats, { showInfo = !showInfo }) {
-                            Icon(Icons.Filled.Info, stringResource(R.string.toolbar_info), Modifier.size(20.dp),
-                                tint = if (showInfo) colors.primary else colors.onSurface)
-                        }
-                        if (maxHeight >= 288.dp && maxWidth >= 290.dp) {
-                            option(R.string.workspace_axis, { axis = !vertical; more = false }) {
-                                Icon(Icons.Filled.Refresh, stringResource(R.string.toolbar_axis), Modifier.size(20.dp))
-                            }
-                        }
-                        IconButton(onDisconnect, modifier = Modifier.size(48.dp)) {
-                            Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.toolbar_disconnect),
-                                tint = colors.error)
-                        }
-                        return
-                    }
-                    val collapse = stringResource(R.string.toolbar_hide)
-                    if (!retry) IconButton(onClick = onToggle, modifier = drag.size(48.dp)
-                        .semantics { contentDescription = collapse }) {
-                        Box(contentAlignment = Alignment.Center) {
-                            androidx.compose.foundation.Canvas(Modifier.size(18.dp, 22.dp)) {
-                                for (i in 0..1) for (j in 0..2) {
-                                    drawCircle(colors.onSurfaceVariant, 1.5.dp.toPx(),
-                                        Offset(this.size.width * (.30f + .40f * i), this.size.height * (.17f + .33f * j)))
-                                }
-                            }
-                        }
-                    }
-                    if (ui.verified) WatchControl(ui, onViewOnly)
-                    if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }, modifier = Modifier.size(48.dp)) {
-                        ToolIcon(R.drawable.ic_keys, R.string.toolbar_keyboard, imeVisible)
-                    }
-                    if (onTool != null && ui.input != null && (showInfo || (if (vertical) maxHeight else maxWidth) >= 384.dp)) {
-                        for (action in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
-                            IconButton(onClick = { onTool(action) }, modifier = Modifier.size(48.dp)) {
-                                Icon(painterResource(action.icon), stringResource(action.title))
-                            }
-                        }
-                    }
-                    if (!retry && !readonly) {
-                        IconButton(onClick = { onOpenMore(); more = true }, modifier = Modifier.size(48.dp)) {
-                            Icon(painterResource(R.drawable.ic_settings_outline), stringResource(R.string.workspace_more))
-                        }
-                        if (maxHeight >= 288.dp && maxWidth >= 290.dp) {
-                            IconButton(onClick = { axis = !vertical; showInfo = false }, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.Filled.Refresh, stringResource(R.string.toolbar_axis))
-                            }
-                        }
-                    }
-                    if (detail && toolCount == 0 && maxWidth >= 320.dp || retry) {
-                        TextButton(onClick = onDisconnect, colors = ButtonDefaults.textButtonColors(contentColor = colors.error)) {
-                            Text(stringResource(R.string.toolbar_disconnect), maxLines = 1)
-                        }
-                    } else {
-                        IconButton(onClick = onDisconnect, modifier = Modifier.size(48.dp)) {
-                            Icon(painterResource(R.drawable.ic_power_session), stringResource(R.string.toolbar_disconnect), tint = colors.error)
-                        }
-                    }
-                }
-                if (vertical) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) { actions() }
-                } else {
-                    Column {
-                        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) { actions() }
-                        if (detail) {
-                            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp)) {
-                                if (showInfo) Text(ui.peer?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1,
-                                    overflow = TextOverflow.MiddleEllipsis)
-                                StatusLine(ui)
-                                if (showInfo) ui.quality?.let { q ->
-                                    Text(stringResource(R.string.workspace_performance, q.width, q.height,
-                                        q.decodeMs, q.queueMs), style = MaterialTheme.typography.bodySmall,
-                                        color = colors.onSurfaceVariant)
-                                }
-                            }
-                        }
-                    }
-                }
+        if (shallow || maxWidth >= 330.dp * LocalDensity.current.fontScale) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { StatusLine(ui) }
+                action()
+            }
+        } else {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                Column(Modifier.fillMaxWidth().weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()).padding(top = 6.dp)) { StatusLine(ui) }
+                action()
             }
         }
     }
 }
 
 @Composable
-private fun ToolIcon(icon: Int, label: Int, active: Boolean) {
+internal fun ToolIcon(icon: Int, label: Int, active: Boolean) {
     Icon(
         painterResource(icon), stringResource(label),
-        Modifier.size(38.dp).background(feedbackColor(if (active) PeerBlue else Color.Transparent), ControlShape)
-            .padding(7.dp),
-        tint = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+        Modifier.size(38.dp).background(feedbackColor(if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent), ControlShape)
+            .padding(8.dp),
+        tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
     )
 }
 
 /** 主机只允许观看时只读，权限尚未确认时不呈现可操作的开关。 */
 @Composable
-private fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
+internal fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
     val restricted = ui.hostViewOnly ?: return
     if (restricted) {
         Icon(Icons.Filled.Lock, stringResource(R.string.view_only_host),
@@ -635,20 +507,15 @@ private fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
     val watching = ui.localViewOnly
     val context = LocalContext.current
     val label = if (watching) R.string.view_only_resume else R.string.view_only
-    IconToggleButton(
-        modifier = Modifier.size(48.dp),
-        checked = watching,
-        onCheckedChange = { enabled ->
-            if (!change(enabled)) Toast.makeText(context, R.string.view_only_failed, Toast.LENGTH_SHORT).show()
-        },
-    ) {
-        ToolIcon(R.drawable.ic_eye, label, watching)
+    AssistantAction(R.drawable.ic_eye, label, caption = if (watching) R.string.cloud_resume else R.string.cloud_watch,
+        active = watching, checked = watching) {
+        if (!change(!watching)) Toast.makeText(context, R.string.view_only_failed, Toast.LENGTH_SHORT).show()
     }
 }
 
 /** 一行状态；网络变差时再加一行原因和建议。不弹窗。 */
 @Composable
-private fun StatusLine(ui: UiState) {
+internal fun StatusLine(ui: UiState) {
     val r = ui.reconnecting
     val q = ui.quality
     val line: String = when {
@@ -717,19 +584,15 @@ internal fun SessionShortcutBar(
     onModifier: (ModKey) -> Unit,
     onShortcut: (Int) -> Unit,
     onHide: () -> Unit,
+    onTool: ((DeviceAction) -> Unit)? = null,
+    onExpand: (() -> Unit)? = null,
 ) {
     if (ui.input == null) return
     val cmd = metaLabelIsCmd(ui.peerOs)
     val metaLabel = stringResource(if (cmd) R.string.key_cmd else R.string.key_win)
     val colors = MaterialTheme.colorScheme
-    Row(
-        modifier.fillMaxWidth().background(colors.surface)
-            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
-            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        // 快捷键可以横向滑动，收起键盘操作留在原位。
+    @Composable fun RowScope.shortcuts() {
+        // Keep the tools and keyboard dismissal fixed while shortcuts scroll.
         Row(
             Modifier.weight(1f).padding(horizontal = 4.dp).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -747,7 +610,9 @@ internal fun SessionShortcutBar(
             KeyButton((if (cmd) "⌘" else "Ctrl") + "+C") { onShortcut(KeyEvent.KEYCODE_C) }
             KeyButton((if (cmd) "⌘" else "Ctrl") + "+V") { onShortcut(KeyEvent.KEYCODE_V) }
         }
-        IconButton(onClick = onHide, modifier = Modifier.size(48.dp)) {
+    }
+    @Composable fun hideKeyboard(hide: () -> Unit) {
+        IconButton(onClick = hide, modifier = Modifier.size(48.dp)) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(painterResource(R.drawable.ic_keys), null, tint = colors.primary)
                 Icon(
@@ -755,6 +620,52 @@ internal fun SessionShortcutBar(
                     Modifier.size(16.dp), tint = colors.primary,
                 )
             }
+        }
+    }
+    BoxWithConstraints(
+        modifier.fillMaxWidth().background(colors.surface)
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .padding(vertical = 4.dp),
+    ) {
+        // A narrow split can be just four touch targets wide. Keep the two
+        // frequently used tools and keyboard dismissal visible in either layout.
+        val folded = maxWidth < 264.dp && onExpand != null && onTool != null
+        val tiny = folded && maxWidth < 192.dp
+        Row(Modifier.fillMaxWidth().padding(horizontal = if (maxWidth < 200.dp) 0.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (onExpand != null && onTool != null) {
+                for (tool in listOf(DeviceAction.Files, DeviceAction.Terminal)) {
+                    IconButton({ onTool(tool) }, Modifier.size(48.dp)) {
+                        Icon(painterResource(tool.icon), stringResource(tool.title), tint = colors.primary)
+                    }
+                }
+            }
+            if (folded) {
+                var open by remember { mutableStateOf(false) }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    IconButton({ open = true }, Modifier.size(48.dp)) {
+                        Icon(painterResource(R.drawable.ic_workspace_tools), stringResource(R.string.workspace_shortcuts),
+                            tint = colors.primary)
+                    }
+                    DropdownMenu(open, onDismissRequest = { open = false }, shape = ControlShape) {
+                        Row(Modifier.width(248.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween) {
+                            IconButton({ open = false; onExpand() }, Modifier.size(48.dp)) {
+                                Icon(Icons.Default.MoreVert, stringResource(R.string.workspace_more), tint = colors.primary)
+                            }
+                            if (tiny) hideKeyboard { open = false; onHide() } else shortcuts()
+                        }
+                        if (tiny) Row(Modifier.width(248.dp)) { shortcuts() }
+                    }
+                }
+            } else {
+                shortcuts()
+                if (onExpand != null) IconButton(onExpand, Modifier.size(48.dp)) {
+                    Icon(Icons.Default.MoreVert, stringResource(R.string.workspace_more), tint = colors.primary)
+                }
+            }
+            if (!tiny) hideKeyboard(onHide)
         }
     }
 }
@@ -772,11 +683,11 @@ private fun KeyButton(
         onClick = onClick,
         modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .semantics { if (locked != null) this.selected = locked },
-        shape = RoundedCornerShape(8.dp),
+        shape = ControlShape,
         contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = feedbackColor(if (selected) PeerBlue else colors.surfaceVariant),
-            contentColor = if (selected) Color.White else colors.onSurface,
+            containerColor = feedbackColor(if (selected) colors.primary else colors.surfaceVariant),
+            contentColor = if (selected) colors.onPrimary else colors.onSurface,
         ),
     ) {
         if (description == null) {
@@ -880,8 +791,8 @@ private fun VirtualMouse(m: VMouse, down: Set<Int>) {
 @Composable
 private fun RippleLayer(ripples: List<Ripple>, onIdle: () -> Unit) {
     val context = LocalContext.current
-    val reduced = remember(context, ripples) { context.reducedMotion() }
-    var now by remember { mutableStateOf(SystemClock.uptimeMillis()) }
+    val reduced = LocalReduceMotion.current || remember(context, ripples) { context.reducedMotion() }
+    var now by remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
     LaunchedEffect(ripples, reduced) {
         if (reduced) {
             // Keep a stationary click mark, with one wakeup per expiry instead of one per frame.

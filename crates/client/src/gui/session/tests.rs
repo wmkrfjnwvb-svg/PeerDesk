@@ -477,7 +477,7 @@ impl TestServer {
 
     fn server(&self, pin: Option<Fingerprint>) -> Server {
         Server {
-            addr: self.node.local_addr().unwrap(),
+            addr: self.node.local_addr().unwrap().into(),
             pin,
         }
     }
@@ -589,7 +589,7 @@ fn host_retries_an_initial_server_registration_after_the_server_returns() {
     let server_addr = reserved.local_addr().unwrap();
     drop(reserved);
     let server = Server {
-        addr: server_addr,
+        addr: server_addr.into(),
         pin: Some(server_identity.fingerprint()),
     };
 
@@ -1584,7 +1584,7 @@ fn reconnect_helpers() {
     assert!(free_limit_text(0).contains("约 1 分钟"));
     assert!(free_limit_text(61).contains("约 2 分钟"));
     let server = |port: u16| Server {
-        addr: (Ipv4Addr::LOCALHOST, port).into(),
+        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into(),
         pin: None,
     };
     let order = server_order(server(1), vec![server(2), server(1), server(3), server(2)]);
@@ -1692,6 +1692,49 @@ fn watch_thread_says_why_it_could_not_start() {
         matches!(&lost, WatchEvent::Lost(why) if !why.is_empty()),
         "{lost:?}"
     );
+}
+
+/// 从服务器记录切换访问方式，逐一验证新连接实际能否通过认证。
+#[test]
+fn confirmed_access_modes_control_new_quic_sessions() {
+    use crate::gui::access::Access;
+
+    let host_dir = temp_dir("policy-host");
+    let ctrl_dir = temp_dir("policy-controller");
+    let initial = Access::from_server(None).unwrap();
+    let (h, port, mut events) = host(&host_dir, initial.self_password(), None);
+    let mut check = |password: &str, allowed: bool| {
+        let v = start_view(local(port, None), password, ctrl_dir.clone(), counter().0);
+        if !allowed {
+            let failure = ended(&v, &mut Log::new()).unwrap_err();
+            assert_eq!(Reason::of_error(&failure), Reason::WrongPassword);
+            return;
+        }
+        wait_for(|| h.poll(), &mut events, |e| *e == HostEvent::Established);
+        h.kick();
+        ended(&v, &mut Log::new()).unwrap();
+        wait_for(
+            || h.poll(),
+            &mut events,
+            |e| matches!(e, HostEvent::SessionEnded(_)),
+        );
+    };
+    check(initial.self_password(), true);
+    let security = Access::from_server(Some("security\nsynthetic-permanent")).unwrap();
+    h.set_auth(security.auth());
+    check(initial.self_password(), false);
+    check("synthetic-permanent", true);
+    let both = Access::from_server(Some("both\nsynthetic-permanent")).unwrap();
+    h.set_auth(both.auth());
+    check(both.temporary().unwrap(), true);
+    check("synthetic-permanent", true);
+    let restored = Access::from_server(Some("temporary")).unwrap();
+    h.set_auth(restored.auth());
+    check("synthetic-permanent", false);
+    check(restored.self_password(), true);
+    drop(h);
+    let _ = std::fs::remove_dir_all(host_dir);
+    let _ = std::fs::remove_dir_all(ctrl_dir);
 }
 
 #[test]
@@ -1996,6 +2039,7 @@ async fn aborted_picture_task_releases_the_host_for_another_controller() {
         data_dir: temp_dir("aborted-picture"),
         fps: 60,
         shared: Arc::new(HostShared {
+            peer_lease: Mutex::default(),
             view_only: true,
             changing_permissions: AtomicBool::new(false),
             auth: Mutex::new(Auth::Password("test-only".into())),
@@ -2104,9 +2148,8 @@ fn server_receives_matching_real_records_after_viewer_closes() {
     let host_dir = root.join("host");
     let ctrl_dir = root.join("controller");
     let settings = ServerSettings {
-        addr: server.addr.to_string(),
+        addr: Some(server.addr.to_string()),
         pin: to_hex(&server.pin.unwrap()),
-        account: String::new(),
     };
     settings.save(&host_dir).unwrap();
     settings.save(&ctrl_dir).unwrap();

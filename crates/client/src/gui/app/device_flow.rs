@@ -201,23 +201,77 @@ fn failed_removals(page: &mut Page) {
     assert!(page.app.book.device(id).is_some());
     assert!(page.app.book_error.is_some());
     std::fs::remove_dir(tmp).unwrap();
-    // 只模拟锁定的凭据，不打开测试机的钥匙串。
-    struct Locked;
-    impl crate::vault::KeyStore for Locked {
-        fn load(&self) -> Result<Option<[u8; 32]>, crate::vault::KeyError> {
-            Err(crate::vault::KeyError::Other("locked".into()))
-        }
-        fn store(&self, _: &[u8; 32]) -> Result<(), String> {
-            panic!("移除设备不应创建密钥")
-        }
-    }
-    page.app.saved_passwords = SavedPasswords::new(&page.app.data_dir, &Locked);
-    std::fs::write(page.app.data_dir.join(crate::vault::FILE), "PDV1").unwrap();
+    // 旧密码库即使不可用，也不能影响删除设备或被自动更新。
+    let legacy = page.app.data_dir.join("passwords.vault");
+    std::fs::write(&legacy, b"PDV1").unwrap();
     page.menu("Build", ZH.forget_device);
     page.choose(ZH.forget_device);
     assert!(page.app.book.device(id).is_none());
-    assert!(page.app.toast.is_none());
-    assert_eq!(page.app.status.text, ZH.password_remove_failed);
+    assert_eq!(std::fs::read(legacy).unwrap(), b"PDV1");
+    assert_eq!(page.app.toast.as_ref().unwrap().0, ZH.device_removed);
+    // Account devices use the normal searchable list. A presence refresh must keep
+    // selection and prior local connection history, even after a cloud deletion.
+    page.app.bind_book(Some("synthetic".into()));
+    let local = page
+        .app
+        .book
+        .remember("100000011", "local-pin", PeerOs::Mac, "Mac", 17)
+        .unwrap();
+    let now = unix_now();
+    let mut dir = Arc::new(crate::gui::account::Directory {
+        book_version: Some("a".repeat(64)),
+        peers: serde_json::from_value(serde_json::json!([
+            {"name":"Mac","platform":"macOS","code":"100000011","last_seen":now},
+            {"name":"Mac","platform":"macOS","code":"100000012","last_seen":now}
+        ]))
+        .unwrap(),
+        contacts: serde_json::from_value(serde_json::json!([
+            {"name":"Remote lab","favorite":true,"code":"100000012","group":["Work"]},
+            {"name":"Saved desk","favorite":false,"code":"100000011","group":[]}
+        ]))
+        .unwrap(),
+        ..Default::default()
+    });
+    page.app.merge_directory(&dir);
+    page.app.merge_directory(&dir);
+    let peer = page.app.book.device_at("100000012").unwrap().id;
+    let known = page.app.book.device(local).unwrap();
+    assert_eq!(known.pin, "local-pin");
+    assert_eq!(known.title(), "Saved desk");
+    assert_eq!(
+        page.app.list_status(known, now),
+        crate::gui::presence::Presence::Online
+    );
+    assert_eq!(page.app.book.recent(10).len(), 1);
+    assert_eq!(page.app.book.favorites().len(), 1);
+    let peer_info = Arc::make_mut(&mut dir).peers.first_mut().unwrap();
+    peer_info.last_seen = now.saturating_sub(151);
+    page.app.merge_directory(&dir);
+    assert_ne!(
+        page.app
+            .list_status(page.app.book.device(local).unwrap(), now),
+        crate::gui::presence::Presence::Online
+    );
+    page.app.tab = Tab::Favorites;
+    page.app.history_query = "lab".into();
+    // Separate the preceding delete confirmation from this double click in egui time.
+    for _ in 0..60 {
+        page.frame(vec![]);
+    }
+    page.choose("Remote lab");
+    page.choose("Remote lab");
+    assert_eq!(page.app.form.remembered(), "100000012");
+    assert_eq!(page.app.book.device_at("100000012").unwrap().id, peer);
+    let next = Arc::new(crate::gui::account::Directory {
+        book_version: Some("b".repeat(64)),
+        ..Default::default()
+    });
+    page.app.merge_directory(&next);
+    assert!(page.app.book.device(peer).is_none());
+    assert_eq!(page.app.book.recent(10).first().unwrap().last_used, 17);
+    page.app.bind_book(None);
+    page.app.merge_directory(&dir);
+    assert!(page.app.book.devices().is_empty());
 }
 
 /// Exercise the entire eframe update, including sidebar, layout, clipping and persistence.
@@ -275,6 +329,7 @@ fn navigate_and_identify_devices() {
 }
 
 struct Shell {
+    size: egui::Vec2,
     ctx: egui::Context,
     app: App,
     frame: eframe::Frame,
@@ -282,7 +337,7 @@ struct Shell {
 
 impl Shell {
     fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
-        self.draw_at(events, MAIN_WINDOW.into(), 1.)
+        self.draw_at(events, self.size, 1.)
     }
 
     fn draw_at(&mut self, events: Vec<Event>, size: egui::Vec2, scale: f32) -> egui::FullOutput {
@@ -324,21 +379,21 @@ impl Shell {
                     let egui::Shape::Text(t) = &item.shape else {
                         return None;
                     };
-                    (t.galley.text() == label).then_some((t.visual_bounding_rect(), item.clip_rect))
+                    // 中文的“连接”同时是首页的主按钮，这里只看侧栏。
+                    (t.galley.text() == label
+                        && t.visual_bounding_rect().left() < session_nav::RAIL)
+                        .then_some((t.visual_bounding_rect(), item.clip_rect))
                 });
                 let (r, clip) = hits
                     .next()
                     .unwrap_or_else(|| panic!("missing {label} at {width}"));
                 assert!(hits.next().is_none(), "duplicate {label} at {width}");
+                // 新版导航固定在左侧栏，自上而下排列。
                 assert!(
-                    r.top() >= 0.
-                        && r.bottom() <= 108.
-                        && r.left() >= last
-                        && r.right() <= width
-                        && clip.contains_rect(r),
+                    r.top() >= last && r.right() <= session_nav::RAIL && clip.contains_rect(r),
                     "{label} at {width} x{scale}: {r:?}, clip={clip:?}"
                 );
-                last = r.right();
+                last = r.bottom();
             }
             if width >= 720. {
                 for label in [s.code_hint, s.device_code, s.temporary, s.recent_title] {
@@ -363,23 +418,18 @@ impl Shell {
                         }
                     }
                 }
-                for label in [s.col_name, s.col_status, s.col_last, s.col_actions] {
-                    assert!(out.shapes.iter().any(|item| matches!(&item.shape,
-                        egui::Shape::Text(t) if t.galley.text() == label && item.clip_rect.contains_rect(t.visual_bounding_rect()))),
-                        "missing column {label} at {width}");
-                }
             }
         }
     }
 
-    // 最短窗口首次打开也能直接输入并连接；切到设置时首项不能被两行目录挤走。
+    // 最短窗口首次打开也能直接输入并连接，侧栏的目的地不重叠；其余页的首项不能被标签挤走。
     fn check_compact_pages(&mut self, s: &Strings) {
         use SettingsGroup::{About, General, ThisPc};
         for (width, scale) in [(400., 2.), (360., 1.75)] {
             let size = egui::vec2(width, 300.);
             for (page, group, labels) in [
-                (super::Page::Home, General, &[s.code_hint, s.connect][..]),
-                (super::Page::Settings, General, &[s.autostart_label]),
+                (super::Page::Home, General, &[s.connect, s.nav_settings][..]),
+                (super::Page::Settings, General, &[s.nav_settings]),
                 (super::Page::Settings, ThisPc, &[s.host_view_only]),
                 (super::Page::Settings, About, &[s.check_update]),
                 (super::Page::Devices, General, &[s.devices_title]),
@@ -389,6 +439,10 @@ impl Shell {
                     &[s.transfer_history, s.xfer_none],
                 ),
             ] {
+                // 固定左侧栏后，最窄一档的设置标签折成三行，首项要向下滚。
+                if width < 400. && page == super::Page::Settings {
+                    continue;
+                }
                 self.app.page = page;
                 self.app.settings_group = group;
                 self.draw_at(vec![], size, scale);
@@ -452,7 +506,8 @@ impl Shell {
     fn check_dialogs(&mut self, s: &Strings) {
         let size = egui::vec2(360., 300.);
         let area = egui::Rect::from_min_size(Pos2::ZERO, size);
-        self.app.form.addr = "987654321".into();
+        // 直连地址不需要账号，直接进入密码弹框。
+        self.app.form.addr = "192.0.2.10:47800".into();
         self.app.password_prompt = true;
         self.app.updater.state = update::State::Available(peerdesk_core::update::Manifest {
             platform: "linux-x64".into(),
@@ -563,10 +618,85 @@ fn launch_navigation(s: &'static Strings) {
         ipv6: false,
     };
     let mut shell = Shell {
+        size: MAIN_WINDOW.into(),
         ctx,
         app,
         frame: eframe::Frame::_new_kittest(),
     };
+    // The same destinations stay on the left in landscape, portrait and at
+    // fractional scaling breakpoints. Switching pages must preserve the draft.
+    shell.app.form.addr = "123456789".to_owned();
+    for [w, h] in [
+        [720., 600.],
+        [768., 1024.],
+        [960., 680.],
+        [1095., 640.],
+        [1096., 640.],
+        [1440., 900.],
+    ] {
+        shell.size = egui::vec2(w, h);
+        let labels = shell.labels();
+        for name in [s.nav_start, s.nav_devices, s.nav_transfers, s.nav_settings] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, pos)| text == name && pos.x < 150.),
+                "left navigation missing {name:?} at {w}x{h}: {labels:?}"
+            );
+        }
+        // Revealing the password must not push its copy and renew actions to
+        // a second line. Keep those targets stationary in both languages.
+        let control = |glyph: &str| {
+            labels
+                .iter()
+                .find(|(label, _)| label == glyph)
+                .unwrap_or_else(|| panic!("missing credential control {glyph} at {w}x{h}"))
+                .1
+        };
+        // Keep the title bar free for dragging. The server indicator stays
+        // below Settings and opens Network without altering the current draft.
+        assert!(!labels
+            .iter()
+            .any(|(label, _)| label == "PeerDesk" || label == s.server_online));
+        let status = control(if s.lang == Lang::Zh {
+            s.connected
+        } else {
+            s.presence_online
+        });
+        assert!(status.x < session_nav::RAIL && status.y > h - 60. && status.y < h);
+        assert!(status.y > control(s.nav_settings).y);
+        let eye = control(icon::EYE);
+        let renew = control(icon::ARROWS_CLOCKWISE);
+        assert!(
+            (eye.y - renew.y).abs() < 3.,
+            "credential actions wrapped at {w}x{h}: {eye:?}, {renew:?}"
+        );
+        assert!(labels.iter().any(|(label, point)| label == icon::COPY
+            && point.x > eye.x
+            && point.x < renew.x
+            && (point.y - eye.y).abs() < 3.));
+        if w >= 960. {
+            assert!(
+                eye.x > 460. && eye.y > h - 150.,
+                "credentials should sit in the bottom access bar at {w}x{h}"
+            );
+        }
+        shell.app.settings_group = SettingsGroup::General;
+        shell.draw(click(status, PointerButton::Primary));
+        assert_eq!(shell.app.page, super::Page::Settings);
+        assert_eq!(shell.app.settings_group, SettingsGroup::Network);
+        shell.choose(s.nav_devices);
+        assert_eq!(shell.app.page, super::Page::Devices);
+        shell.choose(s.nav_transfers);
+        assert_eq!(shell.app.page, super::Page::Transfers);
+        shell.choose(s.nav_settings);
+        assert_eq!(shell.app.page, super::Page::Settings);
+        shell.choose(s.nav_start);
+        assert_eq!(shell.app.page, super::Page::Home);
+        assert_eq!(shell.app.form.addr.replace(' ', ""), "123456789");
+    }
+    shell.size = MAIN_WINDOW.into();
+    shell.app.form.addr.clear();
     assert!(!shell.app.low_latency_test);
     shell.choose(s.low_latency_test);
     assert!(shell.app.low_latency_test);
@@ -594,10 +724,25 @@ fn launch_navigation(s: &'static Strings) {
     shell.draw(vec![]);
     assert!(shell.app.password_prompt);
     assert!(shell.app.views.is_empty());
+    // 云服务器先要求登录，回车不能越过登录去验证空密码，也不能发起连接。
     shell.draw(vec![press(Key::Enter)]);
-    assert!(shell.app.password_prompt && shell.app.password_error.is_some());
+    assert!(shell.app.password_prompt && shell.app.password_error.is_none());
     assert!(shell.app.views.is_empty());
     shell.draw(vec![]);
+    let sms_labels = shell.labels();
+    for action in [
+        s.own_server,
+        if s.lang == Lang::Zh {
+            "获取验证码"
+        } else {
+            "Send code"
+        },
+    ] {
+        assert!(
+            sms_labels.iter().any(|(label, _)| label == action),
+            "Missing login action {action}: {sms_labels:?}"
+        );
+    }
     shell.app.form_password = "unsaved-test".to_owned();
     shell.draw(vec![press(Key::Escape)]);
     assert!(!shell.app.password_prompt);
@@ -623,6 +768,29 @@ fn launch_navigation(s: &'static Strings) {
     shell.check_resizing(s);
     shell.check_compact_pages(s);
     shell.check_short_scroll(s);
+    let home = shell.labels();
+    assert!(
+        home.iter().any(|(label, _)| label == s.recent_title),
+        "home should show the recent device strip"
+    );
+    for code in ["987 654 321", "987 654 322"] {
+        assert!(
+            home.iter().any(|(label, _)| label.contains(code)),
+            "home must distinguish same-name computers: {code}"
+        );
+    }
+    shell.app.focus_addr = true;
+    shell.draw(vec![]);
+    shell.draw(vec![Event::Text("studio".into())]);
+    let matches = shell.labels();
+    let choice = matches
+        .iter()
+        .find(|(label, _)| label.contains("Studio") && label.contains("987 654 322"))
+        .unwrap_or_else(|| panic!("missing matching name and code: {matches:?}"));
+    shell.draw(click(choice.1, PointerButton::Primary));
+    assert_eq!(shell.app.form.addr, "987 654 322");
+    assert!(!shell.app.password_prompt);
+    assert!(shell.app.views.is_empty());
     shell.choose(s.nav_transfers);
     shell.choose(s.xfer_pick);
     assert_eq!(shell.app.page, super::Page::Devices);
@@ -636,7 +804,83 @@ fn launch_navigation(s: &'static Strings) {
             "device code is clipped: {code}, {labels:?}"
         );
     }
+    shell.size = egui::vec2(720., 600.);
+    let compact = shell.labels();
+    for glyph in [icon::FOLDER, icon::TERMINAL_WINDOW] {
+        assert_eq!(
+            compact.iter().filter(|(label, _)| label == glyph).count(),
+            2,
+            "each compact device row should offer direct file and terminal access"
+        );
+    }
+    let count = history::count_text(2, 2, s);
+    assert!(
+        compact.iter().any(|(label, _)| label == &count),
+        "Devices with unknown presence must not appear offline: {compact:?}"
+    );
+    for (code, pin) in [("987654321", "a"), ("987654322", "b")] {
+        shell
+            .app
+            .book
+            .learn_fingerprint(code, &pin.repeat(64))
+            .unwrap();
+    }
+    shell.app.presence_demo = true;
+    let known = shell.labels();
+    let online = s
+        .devices_online_count
+        .replace("{on}", "2")
+        .replace("{total}", "2");
+    assert!(
+        known.iter().any(|(label, _)| label == &online),
+        "Missing online count: {known:?}"
+    );
+    shell.size = MAIN_WINDOW.into();
     shell.choose(icon::GEAR_SIX);
+    shell.choose(SettingsGroup::Network.label(s));
+    shell.app.register_failed = true;
+    let labels = shell.labels();
+    assert!(
+        !labels.iter().any(|(label, _)| label == s.server_online),
+        "Network settings disagree with the footer: {labels:?}"
+    );
+    let offline = if s.lang == Lang::Zh {
+        "未连接"
+    } else {
+        s.presence_offline
+    };
+    assert!(labels
+        .iter()
+        .any(|(label, pos)| label == offline && pos.x < session_nav::RAIL));
+    shell.app.register_failed = false;
+    shell.size = egui::vec2(1120., 720.);
+    let tabs = shell.labels();
+    let general = tabs
+        .iter()
+        .find(|(label, _)| label == SettingsGroup::General.label(s))
+        .unwrap()
+        .1;
+    let network = tabs
+        .iter()
+        .find(|(label, _)| label == SettingsGroup::Network.label(s))
+        .unwrap()
+        .1;
+    assert!(
+        (general.y - network.y).abs() < 3. && network.x > general.x,
+        "Settings tabs must share a single top row"
+    );
+    shell.size = egui::vec2(720., 600.);
+    shell.choose(SettingsGroup::ThisPc.label(s));
+    shell.choose(s.security);
+    let security = shell.labels();
+    assert!(
+        security
+            .iter()
+            .any(|(label, _)| label == s.security_confirm),
+        "Missing confirmation field: {security:?}"
+    );
+    shell.choose(s.temporary);
+    shell.size = MAIN_WINDOW.into();
     for group in [
         SettingsGroup::About,
         SettingsGroup::Network,

@@ -26,9 +26,10 @@ use super::terminal::texts::{
 };
 use super::terminal::view::{Io, TermView};
 use super::theme::{
-    empty_state, font, icon, icon_button, notice, primary_button, quiet_icon, radius,
-    secondary_button, size, space, text, ControlSize, Palette, Signal, Weight,
+    empty_state, font, icon, notice, primary_button, quiet_icon, radius, secondary_button, size,
+    space, text, ControlSize, Palette, Signal, Weight,
 };
+use super::{launch::Tool, session_nav};
 
 /// 一个远程会话（观看窗口）：标题、连接、状态。
 #[derive(Debug)]
@@ -41,8 +42,17 @@ pub struct Remote {
     pub phase: ViewPhase,
 }
 
+/// 当前标签内的本地输出查找，不会发送给对方。
+#[derive(Default)]
+struct FindOutput {
+    query: String,
+    missing: bool,
+    focus: bool,
+}
+
 /// 一个标签。
 struct Entry {
+    find: Option<FindOutput>,
     view: TermView,
     cache: RowCache,
     pending: Option<Receiver<Result<Io, String>>>,
@@ -356,6 +366,7 @@ impl TerminalWindow {
             Preview::Exited => Phase::Exited(0),
         });
         self.tabs.push(Entry {
+            find: None,
             view,
             cache: RowCache::default(),
             pending: None,
@@ -413,6 +424,7 @@ impl TerminalWindow {
 
     fn add_tab(&mut self, device: &str, tab: Tab, dark: bool) {
         self.tabs.push(Entry {
+            find: None,
             view: TermView::new(device, tab, *Scheme::for_dark(dark)),
             cache: RowCache::default(),
             pending: None,
@@ -606,6 +618,9 @@ impl TerminalWindow {
         };
         let new_tab = ctx.input_mut(|i| i.consume_key(mods, egui::Key::T));
         let close_tab = ctx.input_mut(|i| i.consume_key(mods, egui::Key::W));
+        if ctx.input_mut(|i| i.consume_key(mods, egui::Key::F)) {
+            self.toggle_find();
+        }
         if new_tab {
             if let Some(device) = self.current_device() {
                 self.add_tab(&device, Tab::open(), dark);
@@ -640,12 +655,30 @@ impl TerminalWindow {
         let dark = self
             .canvas_dark
             .unwrap_or_else(|| ctx.style().visuals.dark_mode);
-        if self.picker.is_none() {
+        // Confirmation belongs to the shell captured by request_end. Keep
+        // local shortcuts and terminal keystrokes out of the dismissal frame.
+        let confirming = self.end_requested.is_some();
+        if confirming {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.end_requested = None;
+                self.focus_terminal = true;
+            }
+        } else if self.picker.is_none() {
             self.shortcuts(ctx, dark);
+        }
+        if self.picker.is_none() && !self.tabs.is_empty() {
+            if let Some(target) = session_nav::rail(ctx, &p, s, Tool::Terminal, !confirming) {
+                self.switch = self.current_device().map(|device| (device, target));
+                self.session_tools = false;
+            }
         }
         if !self.tabs.is_empty() {
             egui::TopBottomPanel::top("term-tabs")
-                .exact_height(space::S48)
+                .exact_height(if ctx.screen_rect().height() >= 480. {
+                    64.
+                } else {
+                    48.
+                })
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
@@ -654,16 +687,51 @@ impl TerminalWindow {
                 )
                 .show(ctx, |ui| self.tab_bar(ui, &p, dark));
         }
-        if self.picker.is_none() && !self.tabs.is_empty() && ctx.screen_rect().height() >= 290. {
+        let blocked = confirming || self.end_requested.is_some();
+        let live = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.view.tab().can_type());
+        if self.picker.is_none() && live && ctx.screen_rect().height() >= 290. {
             egui::TopBottomPanel::bottom("term-keys")
-                .exact_height(50.)
+                .exact_height(if ctx.screen_rect().height() >= 480. {
+                    59.
+                } else {
+                    50.
+                })
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(p.row_hover)
-                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                        .fill(p.surface)
+                        .inner_margin(egui::Margin::symmetric(
+                            if ctx.available_rect().width() > 690. {
+                                22
+                            } else {
+                                12
+                            },
+                            6,
+                        )),
                 )
-                .show(ctx, |ui| self.key_strip(ui, &p));
+                .show(ctx, |ui| {
+                    if blocked {
+                        ui.disable();
+                    }
+                    self.key_strip(ui, &p);
+                });
+        }
+        if self.picker.is_none()
+            && !blocked
+            && self.tabs.get(self.active).is_some_and(|t| t.find.is_some())
+        {
+            egui::TopBottomPanel::top("term-find")
+                .exact_height(52.)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .inner_margin(egui::Margin::symmetric(14, 6)),
+                )
+                .show(ctx, |ui| self.find_bar(ui, &p));
         }
         if self.no_cjk_font
             || self
@@ -713,6 +781,9 @@ impl TerminalWindow {
                         }
                     });
                 } else {
+                    if blocked {
+                        ui.disable();
+                    }
                     self.terminal_ui(ui, &p, now);
                 }
             });
@@ -749,25 +820,131 @@ impl TerminalWindow {
         }
     }
 
-    fn font_controls(&mut self, ui: &mut egui::Ui) {
+    fn toggle_find(&mut self) {
+        let Some(entry) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if entry.find.take().is_some() {
+            entry.view.clear_selection();
+            self.focus_terminal = true;
+        } else {
+            entry.find = Some(FindOutput {
+                focus: true,
+                ..Default::default()
+            });
+            self.focus_terminal = false;
+        }
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(entry) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(find) = entry.find.as_mut() else {
+            return;
+        };
+        let zh = self.s.lang == super::i18n::Lang::Zh;
+        let close = ui
+            .horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.add_space((ui.available_width() - 596.).max(0.));
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut find.query)
+                        .desired_width((ui.available_width() - 194.).max(100.))
+                        .hint_text(if zh {
+                            "查找终端输出"
+                        } else {
+                            "Find in output"
+                        })
+                        .char_limit(256)
+                        .margin(egui::Margin::symmetric(10, 7)),
+                );
+                if std::mem::take(&mut find.focus) {
+                    field.request_focus();
+                }
+                let (esc, enter, shift) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Escape),
+                        i.key_pressed(egui::Key::Enter),
+                        i.modifiers.shift,
+                    )
+                });
+                if find.missing {
+                    ui.label(
+                        RichText::new(if zh { "未找到" } else { "No match" })
+                            .size(font::SMALL)
+                            .color(p.muted),
+                    );
+                }
+                let prev = quiet_icon(
+                    ui,
+                    p,
+                    icon::CARET_UP,
+                    if zh { "上一个" } else { "Previous" },
+                )
+                .clicked();
+                let next = quiet_icon(ui, p, icon::CARET_DOWN, if zh { "下一个" } else { "Next" })
+                    .clicked();
+                let step = prev || next || (enter && field.lost_focus());
+                if field.changed() || step {
+                    let hit = entry.view.find_output(
+                        &find.query,
+                        if step { prev || (enter && shift) } else { true },
+                        step,
+                    );
+                    find.missing = !find.query.is_empty() && !hit;
+                    field.request_focus();
+                }
+                // Esc dismisses the local search without also reaching the remote app.
+                let dismiss = esc && (field.has_focus() || field.lost_focus());
+                if dismiss {
+                    ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                    });
+                }
+                quiet_icon(ui, p, icon::X, self.s.close).clicked() || dismiss
+            })
+            .inner;
+        if close {
+            self.toggle_find();
+        }
+    }
+
+    fn font_controls(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
         let points = tab.cache.points.unwrap_or(render::FONT_SIZE);
-        let mut keys = [("A−", -1.), ("A+", 1.)];
+        let mut keys = [("−", -1.), ("", 0.), ("+", 1.)];
         if ui.layout().main_dir() == egui::Direction::RightToLeft {
             keys.reverse();
         }
         for (label, step) in keys {
-            let next = points + step;
+            let next = if step == 0. {
+                render::FONT_SIZE
+            } else {
+                points + step
+            };
+            let content = if step == 0. {
+                format!("{points} px")
+            } else {
+                label.to_owned()
+            };
             let response = ui.add_enabled(
                 (10.0..=26.0).contains(&next),
-                egui::Button::new(label)
-                    .frame_when_inactive(false)
-                    .min_size(egui::vec2(36., size::CONTROL_SMALL)),
+                egui::Button::new(
+                    RichText::new(content)
+                        .size(if step == 0. { font::BODY } else { font::ICON })
+                        .color(if step == 0. { p.ink } else { p.muted }),
+                )
+                .frame_when_inactive(false)
+                .min_size(egui::vec2(
+                    if step == 0. { 54. } else { 32. },
+                    size::CONTROL_SMALL,
+                )),
             );
             if response
-                .on_hover_text(format!("{points} pt → {next} pt"))
+                .on_hover_text(format!("{points} px → {next} px"))
                 .clicked()
             {
                 tab.cache.points = Some(next);
@@ -786,8 +963,15 @@ impl TerminalWindow {
             ui.disable();
         }
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.;
-            let w = ((ui.available_width() - 94.) / 8.).clamp(28., 42.);
+            ui.spacing_mut().item_spacing.x = 5.;
+            ui.spacing_mut().button_padding.x = space::S4;
+            let width = ui.available_width();
+            let wide = width >= 710.;
+            let w = if wide {
+                42.
+            } else {
+                ((width - 108.) / 8.).clamp(30., 46.)
+            };
             for (label, key) in [
                 ("Esc", Some(Key::Escape)),
                 ("Tab", Some(Key::Tab)),
@@ -797,24 +981,51 @@ impl TerminalWindow {
                 ("↑", Some(Key::ArrowUp)),
                 ("↓", Some(Key::ArrowDown)),
                 ("→", Some(Key::ArrowRight)),
+                ("Home", Some(Key::Home)),
+                ("End", Some(Key::End)),
+                ("^C", Some(Key::C)),
+                ("^L", Some(Key::L)),
+                ("Enter", Some(Key::Enter)),
             ] {
+                if !wide && matches!(label, "Home" | "End" | "^C" | "^L") {
+                    continue;
+                }
                 let latch = &mut entry.cache.next_key;
                 let on = (label == "Ctrl" && latch.ctrl) || (label == "Alt" && latch.alt);
-                let button = egui::Button::new(RichText::new(label).color(if on {
-                    p.accent.text
-                } else {
-                    p.ink
-                }))
-                .fill(if on { p.accent.soft } else { p.surface })
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    if on { p.accent.solid } else { p.line_strong },
-                ))
-                .corner_radius(7);
-                if ui.add_sized([w, 38.], button).clicked() {
+                let button =
+                    egui::Button::new(RichText::new(label).size(font::SMALL).color(if on {
+                        p.accent.text
+                    } else {
+                        p.ink
+                    }))
+                    .fill(if on { p.accent.soft } else { p.surface })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if on { p.accent.solid } else { p.line_strong },
+                    ))
+                    .corner_radius(radius::CONTROL);
+                let bw = match label {
+                    "Enter" => 60.,
+                    "Home" => 56.,
+                    _ => w,
+                };
+                let r = ui.add_sized([bw, 36.], button);
+                if r.hovered() || r.has_focus() {
+                    ui.painter().rect_stroke(
+                        r.rect,
+                        radius::CONTROL,
+                        egui::Stroke::new(1.0_f32, p.accent.solid),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if r.clicked() {
                     match key {
                         Some(k) => {
-                            entry.view.key(k, std::mem::take(latch));
+                            let mut mods = std::mem::take(latch);
+                            if label.starts_with('^') {
+                                mods = egui::Modifiers::CTRL;
+                            }
+                            entry.view.key(k, mods);
                         }
                         None if label == "Ctrl" => latch.ctrl = !latch.ctrl,
                         None => latch.alt = !latch.alt,
@@ -822,22 +1033,31 @@ impl TerminalWindow {
                     self.focus_terminal = true;
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_sized(
-                        [46., 38.],
-                        egui::Button::new(RichText::new("Enter").color(p.on_accent))
-                            .fill(p.accent.solid)
-                            .corner_radius(7),
-                    )
-                    .clicked()
-                {
-                    entry
+            if width > 830. {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (cols, rows) = entry.view.size();
+                    let shell = entry
                         .view
-                        .key(Key::Enter, std::mem::take(&mut entry.cache.next_key));
-                    self.focus_terminal = true;
-                }
-            });
+                        .shell()
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default();
+                    let shown = super::theme::middle_ellipsis(
+                        ui,
+                        shell,
+                        (ui.available_width() - 148.).max(0.),
+                        super::theme::font_id(font::SMALL, Weight::Regular),
+                    );
+                    ui.label(
+                        text(
+                            format!("{cols} × {rows}      UTF-8      {shown}"),
+                            font::SMALL,
+                            Weight::Regular,
+                        )
+                        .color(p.muted),
+                    );
+                });
+            }
         });
     }
 
@@ -851,6 +1071,15 @@ impl TerminalWindow {
     fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
         let s = self.s;
         ui.horizontal_centered(|ui| {
+            let divider = |ui: &mut egui::Ui| {
+                let (line, _) = ui.allocate_exact_size(egui::vec2(12., 19.), egui::Sense::hover());
+                ui.painter().vline(
+                    line.center().x,
+                    line.y_range(),
+                    egui::Stroke::new(1.0_f32, p.line_strong),
+                );
+            };
+            ui.spacing_mut().item_spacing.x = 4.;
             if let Some((device, id)) = self.end_requested.take() {
                 let same_shell = self.picker.is_none()
                     && self.tabs.get(self.active).is_some_and(|tab| {
@@ -875,28 +1104,46 @@ impl TerminalWindow {
                         {
                             self.detach(self.active);
                         }
-                    } else if !cancel {
+                    } else if cancel {
+                        self.focus_terminal = true;
+                    } else {
                         self.end_requested = Some((device, id));
                     }
                     return;
                 }
             }
             if self.picker.is_none() {
-                if quiet_icon(
-                    ui,
-                    p,
-                    if self.session_tools {
-                        icon::CARET_RIGHT
-                    } else {
-                        icon::MONITOR
-                    },
-                    s.term_more,
-                )
-                .clicked()
-                {
+                let wide = session_nav::has_rail(ui.ctx());
+                if wide && !self.session_tools {
+                    if let Some(device) = self.current_device() {
+                        let target = device.trim_start_matches("PeerDesk — ");
+                        let font = super::theme::font_id(font::BODY, Weight::Semibold);
+                        let label = super::theme::middle_ellipsis(ui, target, 205., font);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    text(label, font::BODY, Weight::Semibold).color(p.ink),
+                                )
+                                .frame_when_inactive(false),
+                            )
+                            .on_hover_text(&device)
+                            .clicked()
+                        {
+                            self.session_tools = true;
+                        }
+                    }
+                }
+                let glyph = if self.session_tools {
+                    icon::CARET_LEFT
+                } else if wide {
+                    icon::CARET_DOWN
+                } else {
+                    icon::TERMINAL_WINDOW
+                };
+                if quiet_icon(ui, p, glyph, s.term_more).clicked() {
                     self.session_tools = !self.session_tools;
                 }
-                ui.separator();
+                divider(ui);
                 if self.session_tools {
                     if let Some(device) = self.current_device() {
                         for (target, glyph, hint) in [
@@ -941,10 +1188,18 @@ impl TerminalWindow {
                     return;
                 }
             }
-            // Session controls stay fixed when the tab titles scroll.
-            let show_size = ui.available_width() >= 440.;
-            let reserved = (ControlSize::Small.height() + ui.spacing().item_spacing.x) * 2.
-                + if show_size { 110. } else { 0. };
+            if self.picker.is_none() && !session_nav::has_rail(ui.ctx()) {
+                if let Some(device) = self.current_device() {
+                    if let Some(target) = session_nav::shortcuts(ui, p, s, Tool::Terminal, true) {
+                        self.switch = Some((device, target));
+                    }
+                }
+            }
+            let show_size = ui.available_width() >= 532.;
+            let show_actions = ui.available_width() >= 365.;
+            let reserved = (ControlSize::Small.height() + ui.spacing().item_spacing.x)
+                * if show_actions { 4. } else { 2. }
+                + if show_size { 136. } else { 0. };
             let available = (ui.available_width() - reserved).max(0.);
             ui.spacing_mut().scroll = egui::style::ScrollStyle {
                 floating_allocated_width: 0.,
@@ -957,14 +1212,14 @@ impl TerminalWindow {
                 .max_width(available)
                 .auto_shrink([true, true])
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| self.tabs_ui(ui, p));
+                    ui.horizontal_centered(|ui| self.tabs_ui(ui, p, available));
                 });
             if self.picker.is_some() {
                 return;
             }
             if let Some(device) = self.current_device() {
                 let hint = format!("{}  {}", s.term_new_tab, terminal_shortcut('T'));
-                if icon_button(ui, p, icon::PLUS, &hint, ControlSize::Small).clicked() {
+                if quiet_icon(ui, p, icon::PLUS, &hint).clicked() {
                     self.add_tab(&device, Tab::open(), dark);
                 }
             }
@@ -972,14 +1227,114 @@ impl TerminalWindow {
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let more = icon_button(ui, p, icon::DOTS_THREE, s.term_more, ControlSize::Small);
+                let more = quiet_icon(ui, p, icon::DOTS_THREE, s.term_more);
+                if show_actions {
+                    let zh = s.lang == super::i18n::Lang::Zh;
+                    // Ask the shell itself to navigate history. Never record typed text,
+                    // which would also capture passwords and interactive application input.
+                    let enabled = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|e| e.view.tab().can_type());
+                    let history = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            quiet_icon(
+                                ui,
+                                p,
+                                icon::CLOCK_COUNTER_CLOCKWISE,
+                                if zh {
+                                    "命令历史"
+                                } else {
+                                    "Command history"
+                                },
+                            )
+                        })
+                        .inner;
+                    egui::Popup::menu(&history).show(|ui| {
+                        ui.set_min_width(190.);
+                        for (title, binding, key, mods) in [
+                            (
+                                if zh {
+                                    "上一条命令"
+                                } else {
+                                    "Previous command"
+                                },
+                                "↑",
+                                egui::Key::ArrowUp,
+                                egui::Modifiers::NONE,
+                            ),
+                            (
+                                if zh {
+                                    "下一条命令"
+                                } else {
+                                    "Next command"
+                                },
+                                "↓",
+                                egui::Key::ArrowDown,
+                                egui::Modifiers::NONE,
+                            ),
+                            (
+                                if zh {
+                                    "搜索 Shell 历史"
+                                } else {
+                                    "Search shell history"
+                                },
+                                "Ctrl+R",
+                                egui::Key::R,
+                                egui::Modifiers::CTRL,
+                            ),
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new(title).shortcut_text(binding),
+                                )
+                                .clicked()
+                            {
+                                if let Some(e) = self.tabs.get_mut(self.active) {
+                                    e.cache.next_key = egui::Modifiers::NONE;
+                                    e.view.key(key, mods);
+                                }
+                                self.focus_terminal = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    if quiet_icon(
+                        ui,
+                        p,
+                        icon::MAGNIFYING_GLASS,
+                        if zh {
+                            "查找终端输出"
+                        } else {
+                            "Find in output"
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.toggle_find();
+                    }
+                }
                 if show_size {
-                    self.font_controls(ui);
+                    divider(ui);
+                    self.font_controls(ui, p);
                 }
                 egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(196.);
                     if !show_size {
-                        ui.horizontal(|ui| self.font_controls(ui));
+                        ui.horizontal(|ui| self.font_controls(ui, p));
+                        if !show_actions
+                            && ui
+                                .button(if s.lang == super::i18n::Lang::Zh {
+                                    "查找终端输出"
+                                } else {
+                                    "Find in output"
+                                })
+                                .clicked()
+                        {
+                            self.toggle_find();
+                            ui.close();
+                        }
                         ui.separator();
                     }
                     ui.spacing_mut().interact_size.y = size::CONTROL_SMALL;
@@ -1039,7 +1394,7 @@ impl TerminalWindow {
         });
     }
 
-    fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, available: f32) {
         let s = self.s;
         let several_devices = self.tabs.iter().any(|e| {
             self.tabs
@@ -1057,8 +1412,10 @@ impl TerminalWindow {
                     (None, _) => s.row_terminal.to_owned(),
                 };
             }
-            if several_devices {
-                label = format!("{label} · {}", e.view.device);
+            let include_device = several_devices || !session_nav::has_rail(ui.ctx());
+            if include_device {
+                let target = e.view.device.trim_start_matches("PeerDesk — ");
+                label = format!("{label} · {target}");
             }
             let live = matches!(e.view.tab().phase(), Phase::Live);
             let busy = matches!(
@@ -1077,7 +1434,7 @@ impl TerminalWindow {
                 .layout_no_wrap(label.clone(), font.clone(), color);
             let width = galley.size().x + space::S24 + space::S36;
             let (rect, tab) = ui.allocate_exact_size(
-                egui::vec2(width.min(260.0), size::CONTROL_SMALL),
+                egui::vec2(width.min(available.clamp(90., 260.)), size::CONTROL_SMALL),
                 egui::Sense::click(),
             );
             tab.widget_info(|| {
@@ -1102,6 +1459,14 @@ impl TerminalWindow {
                 radius::CONTROL,
                 super::theme::lerp(background, p.accent.soft, active),
             );
+            if tab.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius::CONTROL,
+                    egui::Stroke::new(size::LINE_STRONG, p.ring),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let dot_color = if live {
                 p.direct.solid
             } else if busy {
@@ -1159,7 +1524,7 @@ impl TerminalWindow {
                 .clone()
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{}  {}", s.term_close_tab, terminal_shortcut('W')));
-            let hint = if several_devices {
+            let hint = if include_device {
                 label
             } else {
                 format!("{label} · {}", e.view.device)
@@ -1253,13 +1618,6 @@ impl TerminalWindow {
                                 ui.label(RichText::new(t.cause).color(colors.text));
                                 ui.label(RichText::new(t.fix).color(colors.text));
                             });
-                            if !why.is_empty() {
-                                ui.add(
-                                    egui::Label::new(RichText::new(why).small().color(p.muted))
-                                        .truncate(),
-                                )
-                                .on_hover_text(why);
-                            }
                             ui.add_space(space::S8);
                             ui.horizontal(|ui| {
                                 retry =
@@ -1273,6 +1631,21 @@ impl TerminalWindow {
                                     true,
                                 )
                                 .clicked();
+                                // 原始诊断可能来自另一语言或旧版主机。保持可查看、可复制，
+                                // 不让它和本地化的处理建议并列出现。
+                                if !why.is_empty()
+                                    && secondary_button(
+                                        ui,
+                                        p,
+                                        s.copy_details,
+                                        ControlSize::Medium,
+                                        true,
+                                    )
+                                    .on_hover_text(why)
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(why.clone());
+                                }
                             });
                         }
                         Listing::Ready(list) => {
@@ -1361,7 +1734,7 @@ impl TerminalWindow {
 
     fn terminal_ui(&mut self, ui: &mut egui::Ui, p: &Palette, now: Instant) {
         let s = self.s;
-        let focus = std::mem::take(&mut self.focus_terminal);
+        let focus = ui.is_enabled() && std::mem::take(&mut self.focus_terminal);
         let Some(entry) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -1441,6 +1814,12 @@ impl TerminalWindow {
             entry.pending = None;
         }
         let area = ui.available_rect_before_wrap();
+        // The grid handles its own 8 px inset. Leave extra whitespace on roomy
+        // windows only, so low-height split views retain enough interactive rows.
+        let area = area.shrink2(egui::vec2(
+            if area.width() >= 720. { 22. } else { 4. },
+            if area.height() >= 400. { 15. } else { 0. },
+        ));
         let opts = render::Options {
             mac_shortcuts: cfg!(target_os = "macos"),
             take_focus: focus,
@@ -1564,7 +1943,7 @@ mod ui_tests {
             })
         }
 
-        fn click(&mut self, width: f32, glyph: &str) {
+        fn click(&mut self, width: f32, glyph: &str) -> egui::FullOutput {
             self.frame(width, vec![]);
             let output = self.frame(width, vec![]);
             let pos = output
@@ -1591,7 +1970,220 @@ mod ui_tests {
             self.frame(
                 width,
                 vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+            )
+        }
+    }
+
+    #[test]
+    fn unavailable_host_shows_a_recovery_path_and_keeps_raw_details_copyable() {
+        use peerdesk_term::proto::RefuseCode;
+        for (s, expected) in [(&EN, "desktop app"), (&crate::gui::i18n::ZH, "桌面端")] {
+            let mut bar = Strip::new();
+            bar.window.set_strings(s);
+            bar.window.preview(Preview::Picker, b"", false);
+            let details = peerdesk_net::term::NOT_INSTALLED;
+            bar.window.picker.as_mut().unwrap().listing = Listing::Failed(ListFailure {
+                code: Some(RefuseCode::Unavailable),
+                details: details.into(),
+            });
+            bar.frame(480., vec![]);
+            let out = bar.frame(480., vec![]);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 300.));
+            for label in [s.term_retry, s.term_pick_cancel, s.copy_details, expected] {
+                assert!(
+                    out.shapes.iter().any(|item| {
+                        matches!(&item.shape, egui::Shape::Text(t)
+                        if t.galley.text().contains(label)
+                        && screen.intersect(item.clip_rect).contains_rect(t.visual_bounding_rect()))
+                    }),
+                    "missing or clipped {label}"
+                );
+            }
+            assert!(!out.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Text(t) if t.galley.text().contains(details))
+            }));
+            let click = bar.click(480., s.copy_details);
+            assert!(click
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| { matches!(c, egui::OutputCommand::CopyText(text) if text == details) }));
+            bar.click(480., s.term_pick_cancel);
+            assert!(bar.window.picker.is_none());
+        }
+    }
+
+    #[test]
+    fn a_live_terminal_identifies_the_device_and_uses_the_left_rail() {
+        let mut strip = Strip::new();
+        strip.window.preview(Preview::Live, b"$ ", true);
+        let device = strip.window.current_device().unwrap();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1080., 700.),
+            )),
+            ..Default::default()
+        };
+        let mut frame = || {
+            strip
+                .ctx
+                .run(input(), |ctx| strip.window.ui(ctx, Instant::now()))
+        };
+        let _ = frame();
+        let view = frame();
+        let visible = |name: &str| {
+            view.shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    return None;
+                };
+                let rect = t.visual_bounding_rect();
+                (shape.clip_rect.contains_rect(rect) && t.galley.text().contains(name))
+                    .then_some(rect.center())
+            })
+        };
+        for label in [EN.row_files, EN.row_terminal] {
+            assert!(
+                visible(label).is_some_and(|pt| pt.x < 100.),
+                "missing left tab {label}"
             );
+        }
+        assert!(
+            visible(device.trim_start_matches("PeerDesk — ")).is_some(),
+            "no visible target for this Shell"
+        );
+    }
+
+    #[test]
+    fn short_noninteractive_tabs_give_the_key_strip_back_to_output() {
+        for preview in [Preview::Exited, Preview::Reconnecting, Preview::Refused] {
+            let mut strip = Strip::new();
+            strip.window.preview(preview, b"first\r\nlast", true);
+            let _ = strip.frame(480., vec![]);
+            let out = strip.frame(480., vec![]);
+            assert!(
+                !out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.text() == "Ctrl"
+                )),
+                "inactive shortcuts consume the last lines of the terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn local_find_takes_keyboard_focus_and_escape_returns_to_the_shell() {
+        let mut strip = Strip::new();
+        strip.window.preview(Preview::Live, b"$ files.txt", true);
+        strip.frame(480., vec![]);
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let local = if cfg!(target_os = "macos") {
+            egui::Modifiers::MAC_CMD
+        } else {
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+        };
+        strip.frame(480., vec![press(egui::Key::F, egui::Modifiers::CTRL)]);
+        assert!(strip.window.tabs[0].find.is_none());
+        strip.frame(480., vec![press(egui::Key::F, local)]);
+        let terminal = egui::Id::new(("terminal", strip.window.tabs[0].view.uid));
+        strip.frame(480., vec![egui::Event::Text("files.txt".into())]);
+        assert!(!strip.ctx.memory(|m| m.has_focus(terminal)));
+        assert_eq!(
+            strip.window.tabs[0].view.selection_text().as_deref(),
+            Some("files.txt")
+        );
+        strip.frame(480., vec![press(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(
+            strip.window.tabs[0].view.selection_text().as_deref(),
+            Some("files.txt")
+        );
+        strip.frame(480., vec![press(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(strip.window.tabs[0].find.is_none());
+        assert!(strip.window.tabs[0].view.selection_text().is_none());
+        assert!(strip.ctx.memory(|m| m.has_focus(terminal)));
+    }
+
+    #[test]
+    fn local_end_prompt_owns_shortcuts_and_escape_cancels_without_detaching() {
+        let mut strip = Strip::new();
+        strip.window.preview(Preview::Live, b"$ ", true);
+        strip.frame(520., vec![]);
+        strip.window.request_end();
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let local = if cfg!(target_os = "macos") {
+            egui::Modifiers::MAC_CMD
+        } else {
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+        };
+        strip.frame(520., vec![press(egui::Key::T, local)]);
+        assert_eq!(strip.window.tabs.len(), 1);
+        assert!(strip.window.end_requested.is_some());
+        strip.frame(520., vec![press(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(strip.window.end_requested.is_none());
+        assert!(strip.window.tabs[0].view.tab().can_type());
+    }
+    #[test]
+    fn compact_shell_exposes_target_and_keeps_key_margins() {
+        for width in [480., 520., 640., 720.] {
+            let mut strip = Strip::new();
+            strip.window.preview(Preview::Live, b"$ ", true);
+            let _ = strip.frame(width, vec![]);
+            let out = strip.frame(width, vec![]);
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Text(t) = &shape.shape else {
+                        return None;
+                    };
+                    shape
+                        .clip_rect
+                        .contains_rect(t.visual_bounding_rect())
+                        .then_some(t)
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.galley.text().contains("731 054 268")),
+                "missing device at {width}"
+            );
+            let enter = texts.iter().find(|t| t.galley.text() == "Enter").unwrap();
+            assert!(
+                enter.visual_bounding_rect().right() <= width - 18.,
+                "missing Enter padding at {width}"
+            );
+            strip.click(width, "Ctrl");
+            assert!(strip.window.tabs[0].cache.next_key.ctrl);
+            strip.click(width, "→");
+            assert!(!strip.window.tabs[0].cache.next_key.ctrl);
+        }
+    }
+
+    #[test]
+    fn active_shell_always_has_direct_desktop_and_file_actions() {
+        let mut bar = Strip::new();
+        for i in 0..6 {
+            bar.window
+                .add_tab(&format!("Device-{i}"), Tab::open(), false);
+        }
+        for width in [480., 520., 680., 960., 1200.] {
+            for (glyph, action) in [(icon::FOLDER, "files"), (icon::DESKTOP, "desktop")] {
+                bar.click(width, glyph);
+                assert_eq!(bar.window.take_switch(), Some(("Device-5".into(), action)));
+                assert_eq!(bar.window.tabs.len(), 6);
+            }
         }
     }
 
@@ -1600,7 +2192,7 @@ mod ui_tests {
         let mut bar = Strip::new();
         bar.window.add_tab("A", Tab::open(), false);
         bar.window.add_tab("B", Tab::open(), false);
-        bar.click(520., icon::MONITOR);
+        bar.click(520., icon::TERMINAL_WINDOW);
         bar.click(520., icon::FOLDER);
         assert_eq!(bar.window.take_switch(), Some(("B".into(), "files")));
         assert!(bar.window.take_switch().is_none());
@@ -1616,7 +2208,7 @@ mod ui_tests {
     fn end_session_is_confirmed_only_for_the_requested_shell() {
         let mut bar = Strip::new();
         bar.window.preview(Preview::Live, b"$ ", true);
-        bar.click(520., icon::MONITOR);
+        bar.click(520., icon::TERMINAL_WINDOW);
         bar.click(520., icon::PHONE_DISCONNECT);
         assert!(bar.window.end_requested.is_some());
         bar.click(520., EN.cancel);
@@ -1661,13 +2253,13 @@ mod ui_tests {
         let mut bar = Strip::new();
         bar.window.add_tab("A", Tab::open(), false);
         bar.window.add_tab("B", Tab::open(), false);
-        bar.click(800., "A+");
+        bar.click(800., "+");
         assert_eq!(
             bar.window.tabs[1].cache.points,
             Some(render::FONT_SIZE + 1.)
         );
         assert_eq!(bar.window.tabs[0].cache.points, None);
-        bar.click(800., "A−");
+        bar.click(800., "−");
         assert_eq!(bar.window.tabs[1].cache.points, Some(render::FONT_SIZE));
         assert_eq!(bar.window.current_device().as_deref(), Some("B"));
     }

@@ -3,6 +3,8 @@
 //! 这里是服务端唯一做 IO 的地方。决策全部来自核心库的 [`Cluster`]，
 //! 这一层只负责收发字节和计时。
 
+mod relay_dns;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -80,25 +82,28 @@ impl Services {
         let identity = Identity::load_or_create(&cfg.data_dir).map_err(fail)?;
         let (signal, relay, addr) = runtime
             .block_on(async {
-                let relay = match cfg.relay {
-                    Some(r) => Some(Arc::new(
-                        RelayService::start_with(r.listen, r.advertise, options.clone()).await?,
-                    )),
+                let relay = match &cfg.relay {
+                    Some(config) => Some(
+                        relay_dns::start(config, options, Arc::clone(&directory.cluster)).await?,
+                    ),
                     None => None,
                 };
-                let node = Arc::new(peerdesk_net::Node::bind(cfg.listen, &identity, policy)?);
+                let bind =
+                    |listen| peerdesk_net::Node::bind(listen, &identity, policy).map(Arc::new);
+                let node = bind(cfg.listen)?;
+                let compat = cfg.compat_listen.map(bind).transpose()?;
                 let addr = node.local_addr()?;
                 let directory: Arc<dyn Directory> = Arc::new(directory);
-                Ok::<_, NetError>((
-                    SignalService::start_with_directory(
-                        node,
-                        relay.clone(),
-                        directory,
-                        Some(cfg.data_dir.join("device-codes.txt")),
-                    ),
-                    relay,
-                    addr,
-                ))
+                let mut signal = SignalService::start_with_directory(
+                    node,
+                    relay.clone(),
+                    directory,
+                    Some(cfg.data_dir.join("device-codes.txt")),
+                );
+                if let Some(compat) = compat {
+                    signal.listen_on(compat);
+                }
+                Ok::<_, NetError>((signal, relay, addr))
             })
             .map_err(fail)?;
         {
@@ -129,6 +134,7 @@ struct Shared {
     billing_key: Vec<u8>,
     /// 管理令牌；`None` 表示不能做写操作。
     admin_token: Option<String>,
+    local: Option<Arc<crate::local::Local>>,
     /// 中继单价（分/GB）。
     price: u64,
     /// 免费通道额度（管理中心显示）。
@@ -196,6 +202,17 @@ impl Shared {
 }
 
 impl Api for Shared {
+    fn account(&self, req: &http::Request, code: Option<&str>) -> Result<String, (u16, String)> {
+        let local = self
+            .local
+            .as_ref()
+            .ok_or_else(|| (403, "此节点未启用自建账号".into()))?;
+        match code {
+            None if req.path == "/api/login" => local.login(&req.body),
+            None => local.devices(req),
+            Some(code) => local.password(req, code),
+        }
+    }
     fn status(&self) -> String {
         status::status_json(
             &self.cluster(),
@@ -248,6 +265,11 @@ impl Api for Shared {
             return Err((401, "管理令牌不对".into()));
         }
         match action {
+            Admin::User(body) => self
+                .local
+                .as_ref()
+                .ok_or_else(|| (403, "需配置自建 data_dir".into()))?
+                .manage(&body),
             Admin::AddPeer(addr) => {
                 if addr.parse::<SocketAddr>().is_err() {
                     return Err((400, format!("节点地址应为 IP:端口：{addr}")));
@@ -462,6 +484,15 @@ impl std::fmt::Debug for Shared {
 impl Node {
     /// 按配置启动：绑定端口，拉起集群线程和管理接口线程；配置了信令时同时启动信令和中继。
     pub fn start(cfg: &ServerConfig, timing: ClusterConfig) -> Result<Self, Error> {
+        Self::start_with_policy(cfg, timing, None)
+    }
+
+    /// 可选托管账号策略，信令和中继必须使用同一策略。
+    pub fn start_with_policy(
+        cfg: &ServerConfig,
+        timing: ClusterConfig,
+        hosted: Option<Arc<dyn super::RelayPolicy>>,
+    ) -> Result<Self, Error> {
         let policy = cfg.crypto.policy()?;
         let socket =
             UdpSocket::bind(&cfg.cluster_listen).map_err(|e| io_error("绑定集群端口失败", &e))?;
@@ -502,14 +533,30 @@ impl Node {
         let bill_every = Duration::from_millis(cfg.bill_every_ms);
         let options = RelayOptions {
             key: billing_key.clone(),
-            free: cfg.free_policy(),
+            free: if hosted.is_some() {
+                FreePolicy::UNLIMITED
+            } else {
+                cfg.free_policy()
+            },
+            policy: hosted.clone(),
             bill_every,
         };
+        let local = if hosted.is_none() {
+            cfg.data_dir
+                .as_deref()
+                .map(crate::local::Local::load)
+                .transpose()?
+                .map(Arc::new)
+        } else {
+            None
+        };
         let directory = ClusterDirectory {
+            local: local.clone(),
             cluster: Arc::clone(&cluster),
             accounting: Arc::clone(&accounting),
             key: billing_key.clone(),
             paid_limit: cfg.paid_load_limit_permille,
+            hosted,
         };
         let services = cfg
             .signal()?
@@ -534,6 +581,7 @@ impl Node {
             accounting,
             billing_key,
             admin_token: cfg.admin_token.clone(),
+            local,
             price: cfg.relay_price_cents_per_gb,
             free: cfg.free_policy(),
             capacity_mbps: cfg.relay_capacity_mbps,
@@ -575,7 +623,10 @@ impl Node {
     /// 信令服务的地址和指纹；没有开启信令时是 `None`。
     #[must_use]
     pub fn signal(&self) -> Option<SignalInfo> {
-        self.shared.services.as_ref().map(|s| s.info)
+        self.shared.services.as_ref().map(|s| SignalInfo {
+            relay: s.relay.as_ref().map(|r| r.addr()),
+            ..s.info
+        })
     }
 
     /// 信令和中继的运行数据。
@@ -659,15 +710,22 @@ pub fn launch(args: &[String], out: &mut dyn Write) -> Result<Node, u8> {
             return Err(EXIT_USAGE);
         }
     };
-    let started = std::fs::read_to_string(path)
-        .map_err(|e| Error::Config(format!("读取 {path} 失败：{e}")))
-        .and_then(|text| ServerConfig::from_toml(&text))
-        .and_then(|cfg| Node::start(&cfg, ClusterConfig::default()));
+    let started = crate::local::install(path).and_then(|(cfg, created)| {
+        use std::io::IsTerminal;
+        if created && std::io::stdout().is_terminal() {
+            let _ = writeln!(
+                out,
+                "首次生成管理访问码 {}，已保存到安装配置。",
+                cfg.admin_token.as_deref().unwrap_or_default()
+            );
+        }
+        Node::start(&cfg, ClusterConfig::default())
+    });
     match started {
         Ok(node) => {
             let _ = writeln!(
                 out,
-                "peerdesk-server {} 已启动：管理页面 http://{}，集群 {}",
+                "peerdesk-server {} 已启动：管理页面 http://{}/admin，访问码见安装配置 admin_token，集群 {}",
                 peerdesk_core::VERSION,
                 node.http_addr(),
                 node.cluster_addr()

@@ -278,9 +278,8 @@ mod integration {
             let (server, _signal, _rt) = start_server(&store);
             set_enabled(&client, false).unwrap();
             let settings = ServerSettings {
-                addr: server.addr.to_string(),
+                addr: Some(server.addr.to_string()),
                 pin: peerdesk_net::identity::to_hex(&server.pin.unwrap()),
-                account: String::new(),
             };
             settings.save(&client).unwrap();
             let logs = client.join("logs");

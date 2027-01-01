@@ -139,6 +139,8 @@ impl ScreenSource for Source {
 
 type Events = mpsc::SyncSender<String>;
 struct Controls {
+    grant_server: Server,
+    lease: Arc<Mutex<Option<host::PeerLease>>>,
     input: bool,
     events: Events,
     projection: Arc<Projection>,
@@ -171,6 +173,7 @@ impl InputSink for Controls {
 }
 
 pub(super) struct Host {
+    lease: Arc<Mutex<Option<host::PeerLease>>>,
     projection: Arc<Projection>,
     events: mpsc::Receiver<String>,
     stop: watch::Sender<bool>,
@@ -185,13 +188,33 @@ impl Host {
         height: u16,
         input: bool,
     ) -> Option<Self> {
+        Self::start_on(
+            dir,
+            server,
+            width,
+            height,
+            input,
+            peerdesk_net::rendezvous::OFFICIAL_SERVER,
+        )
+    }
+    fn start_on(
+        dir: PathBuf,
+        server: String,
+        width: u16,
+        height: u16,
+        input: bool,
+        grant_server: Server,
+    ) -> Option<Self> {
         if dir.as_os_str().is_empty() {
             return None;
         }
         let projection = Projection::new(width, height)?;
         let (tx, events) = mpsc::sync_channel(512);
         let (stop, mut cancel) = watch::channel(false);
+        let lease = Arc::new(Mutex::new(None));
         let controls = Controls {
+            grant_server,
+            lease: lease.clone(),
             input,
             events: tx.clone(),
             projection: projection.clone(),
@@ -225,11 +248,16 @@ impl Host {
             })
             .ok()?;
         Some(Self {
+            lease,
             projection,
             events,
             stop,
             finished: false,
         })
+    }
+    pub(super) fn set_lease(&self, current: String, next: String, remaining: u64) {
+        *self.lease.lock().unwrap_or_else(PoisonError::into_inner) =
+            host::PeerLease::new([current, next], remaining);
     }
     pub(super) fn frame(&self, data: &[u8], row: usize, pixel: usize) -> bool {
         self.projection.submit(data, row, pixel)
@@ -307,8 +335,9 @@ async fn serve(dir: PathBuf, server: Server, controls: Controls) -> Result<(), N
     controls
         .events
         .try_send(format!(
-            r#"{{"type":"ready","code":"{:09}","password":"{password}"}}"#,
-            registration.code
+            r#"{{"type":"ready","code":"{:09}","password":"{password}","fingerprint":"{}"}}"#,
+            registration.code,
+            peerdesk_net::identity::to_hex(&identity.fingerprint())
         ))
         .map_err(|_| NetError::Closed("手机已停止共享".into()))?;
     let mut shims = VecDeque::new();
@@ -326,6 +355,9 @@ async fn serve(dir: PathBuf, server: Server, controls: Controls) -> Result<(), N
                     let Ok(link)=link else{continue;};
                     let mut opts=options(&identity,dir.clone(),&password,controls.input);
                     opts.limiter=limiter.clone();
+                    if server.addr == controls.grant_server.addr {
+                        opts.peer_lease=controls.lease.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    }
                     let result=host::admit(link,opts,|purpose|async move{
                         if matches!(purpose,Purpose::PICTURE|Purpose::VIEW_ONLY){Ok(())}
                         else{Err("手机仅允许本次屏幕协助".into())}

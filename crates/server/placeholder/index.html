@@ -1,11 +1,89 @@
 <!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<title>PeerDesk Server</title>
-<body style="font-family: system-ui; max-width: 40rem; margin: 4rem auto; padding: 0 1rem">
-<h1>PeerDesk Server</h1>
-<p>The admin console was not built into this binary. Run <code>npm ci &amp;&amp; npm run build</code>
-in <code>web/</code> and rebuild the server.</p>
-<p>The API is available: <a href="/api/status">/api/status</a></p>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PeerDesk Server · 管理中心</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --surface: #fff;
+      --ink: #152629;
+      --muted: #526469;
+      --line: #dce5e5;
+      --inset: #f3f6f6;
+      --action: #006572;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --surface: #172326;
+        --ink: #ecf4f4;
+        --muted: #afc4c6;
+        --line: #304346;
+        --inset: #10191b;
+        --action: #8be1e4;
+      }
+    }
+    body {
+      margin: auto;
+      max-width: 42rem;
+      padding: 0 clamp(1.25rem, 4vw, 2.5rem) 3rem;
+      font: 1rem/1.65 system-ui, sans-serif;
+      color: var(--ink);
+      background: var(--surface);
+      overflow-wrap: anywhere;
+    }
+    header {
+      padding: 2rem 0 1.5rem;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      gap: .75rem;
+      font-weight: 650;
+    }
+    svg { color: var(--action); flex: none; }
+    h1 { font-size: clamp(1.5rem, 4vw, 2rem); margin: 2.5rem 0 .5rem; line-height: 1.3; }
+    h2 { font-size: 1.125rem; margin: 2rem 0 0; }
+    p { color: var(--muted); margin: .375rem 0; }
+    a, summary { color: var(--action); cursor: pointer; font-weight: 600; padding: .65rem 0; }
+    a { display: inline-block; text-underline-offset: .25em; }
+    pre {
+      margin: 1rem 0 1.5rem;
+      background: var(--inset);
+      padding: 1rem;
+      border-radius: .375rem;
+      white-space: pre-wrap;
+      font: .875rem/1.85 ui-monospace, monospace;
+    }
+    details { border-top: 1px solid var(--line); }
+    :focus-visible { outline: 2px solid var(--action); outline-offset: .25rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+      <rect x="2" y="3" width="20" height="7" rx="2"/>
+      <rect x="2" y="14" width="20" height="7" rx="2"/>
+      <path stroke-linecap="round" d="M6 6.5h.1M10 6.5h.1M6 17.5h.1M10 17.5h.1"/>
+    </svg>
+    PeerDesk Server
+  </header>
+  <main>
+    <h1>此版本未包含管理中心</h1>
+    <p>你仍可通过状态接口查看本节点的运行信息。</p>
+    <a href="/api/status">查看节点状态（JSON）</a>
+    <h2>构建带管理中心的服务端</h2>
+    <p>在 PeerDesk 仓库根目录运行以下命令，先构建前端，再将页面嵌入服务端。部署新版本后刷新本页。</p>
+    <pre><code>cd web
+npm ci
+npm run build
+cd ..
+cargo build --release --locked -p peerdesk-server</code></pre>
+    <details lang="en">
+      <summary>English instructions</summary>
+      <p>This build does not include the admin console. Read node status at <a href="/api/status">/api/status</a>.</p>
+      <p>Run the commands above from the repository root. Deploy the rebuilt server, then reload this page.</p>
+    </details>
+  </main>
 </body>
 </html>

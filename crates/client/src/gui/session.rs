@@ -197,7 +197,7 @@ async fn watch_main(
     ev: Emitter<peerdesk_net::watch::WatchEvent>,
 ) -> Result<(), NetError> {
     let identity = Identity::load_or_create(&data_dir)?;
-    let bind = if server.addr.is_ipv6() {
+    let bind = if server.addr.prefers_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -283,6 +283,7 @@ pub enum HostEvent {
 /// 界面和被控端线程共享的东西。
 #[derive(Debug)]
 struct HostShared {
+    peer_lease: Mutex<Option<host::PeerLease>>,
     view_only: bool,
     changing_permissions: AtomicBool,
     auth: Mutex<Auth>,
@@ -299,6 +300,13 @@ pub struct HostHandle {
 }
 
 impl HostHandle {
+    pub(super) fn peer_lease(&self, lease: Option<host::PeerLease>) {
+        *self
+            .shared
+            .peer_lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = lease;
+    }
     /// 取走到目前为止的事件。
     pub fn poll(&self) -> Vec<HostEvent> {
         self.events.try_iter().collect()
@@ -363,6 +371,7 @@ pub(super) fn start_host_with(
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let shared = Arc::new(HostShared {
+        peer_lease: Mutex::default(),
         view_only,
         changing_permissions: AtomicBool::new(false),
         auth: Mutex::new(auth),
@@ -482,7 +491,7 @@ async fn host_main(
         // 与服务器同一地址族的端点优先（Windows 上 IPv6 套接字不收 IPv4）。
         let same_family = nodes.iter().find(|n| {
             n.local_addr()
-                .is_ok_and(|a| a.is_ipv4() == server.addr.is_ipv4())
+                .is_ok_and(|a| a.is_ipv6() == server.addr.prefers_ipv6())
         });
         if let Some(node) = same_family.or(nodes.first()) {
             // 先体检、请路由器映射端口（映射出来的地址也报告给服务器），结果给界面显示。
@@ -698,6 +707,12 @@ impl Serving<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut opts = HostOptions {
+            peer_lease: self
+                .shared
+                .peer_lease
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             record: crate::diag_record::setup(&self.data_dir),
             on_picture: Some(crate::sessionlog::quality::picture_hook(
                 self.data_dir.clone(),

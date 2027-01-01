@@ -49,28 +49,28 @@ impl Scheme {
     /// 深色：底色接近界面的深色窗口，16 色取 One Dark 一类的柔和色（数值是我们自己定的）。
     pub const DARK: Self = Self {
         dark: true,
-        fg: rgb(0xDF_E8_F2),
-        bg: rgb(0x14_20_31),
-        cursor: rgb(0x3C_C5_B8),
-        cursor_text: rgb(0x14_20_31),
-        // 界面的直连青绿，约 35% 不透明（预乘）
-        selection: Color32::from_rgba_premultiplied(0x15, 0x45, 0x40, 0x59),
+        fg: rgb(0xE8_ED_F6),
+        bg: rgb(0x14_17_1E),
+        cursor: rgb(0xE8_ED_F6),
+        cursor_text: rgb(0x14_17_1E),
+        // 选中文字与工作区共用蓝色强调，颜色值预乘。
+        selection: Color32::from_rgba_premultiplied(0x2C, 0x44, 0x6E, 0x80),
         ansi: [
             rgb(0x3A_3F_4B),
-            rgb(0xE0_6C_75),
-            rgb(0x98_C3_79),
-            rgb(0xE5_C0_7B),
-            rgb(0x61_AF_EF),
+            rgb(0xFF_9B_97),
+            rgb(0x9A_DA_99),
+            rgb(0xED_C7_80),
+            rgb(0x94_BB_FF),
             rgb(0xC6_78_DD),
-            rgb(0x56_B6_C2),
+            rgb(0x88_C3_E9),
             rgb(0xAB_B2_BF),
-            rgb(0x5C_63_70),
+            rgb(0x9B_A7_BB),
             rgb(0xEF_7F_88),
             rgb(0xA9_D4_8A),
             rgb(0xF0_CF_8E),
             rgb(0x7C_C0_F5),
             rgb(0xD4_9A_E8),
-            rgb(0x6F_C8_D3),
+            rgb(0xA5_D4_F1),
             rgb(0xE6_E9_EE),
         ],
     };
@@ -78,28 +78,28 @@ impl Scheme {
     /// 浅色：近白的底，16 色偏深（白底上的“白色”是灰色，黄色是深黄，都看得清）。
     pub const LIGHT: Self = Self {
         dark: false,
-        fg: rgb(0x24_29_2F),
-        bg: rgb(0xFB_FB_FC),
-        cursor: rgb(0x0B_7A_75),
+        fg: rgb(0x20_27_35),
+        bg: rgb(0xF8_F9_FC),
+        cursor: rgb(0x26_5A_CB),
         cursor_text: rgb(0xFF_FF_FF),
-        selection: Color32::from_rgba_premultiplied(0x03, 0x29, 0x27, 0x40),
+        selection: Color32::from_rgba_premultiplied(0x16, 0x22, 0x37, 0x40),
         ansi: [
-            rgb(0x24_29_2F),
-            rgb(0xCF_22_2E),
-            rgb(0x11_63_29),
-            rgb(0x8A_5A_00),
-            rgb(0x09_69_DA),
+            rgb(0x20_27_35),
+            rgb(0xB4_27_27),
+            rgb(0x22_70_39),
+            rgb(0x96_58_09),
+            rgb(0x26_5A_CB),
             rgb(0x82_50_DF),
             rgb(0x1B_7C_83),
-            rgb(0x6E_77_81),
+            rgb(0x6B_73_7D),
             rgb(0x57_60_6A),
             rgb(0xA4_0E_26),
             rgb(0x1A_7F_37),
             rgb(0x6B_45_00),
-            rgb(0x21_8B_FF),
-            rgb(0xA4_75_F9),
-            rgb(0x31_92_AA),
-            rgb(0x8C_95_9F),
+            rgb(0x1B_72_D1),
+            rgb(0x83_5E_C7),
+            rgb(0x2A_7C_90),
+            rgb(0x61_6E_80),
         ],
     };
 
@@ -361,15 +361,15 @@ mod tests {
             assert!(contrast(s.cursor, s.bg) >= 3.0);
             // 普通色和亮色在默认背景上都至少看得清（最小对比度兜底之前）
             for (i, c) in s.ansi.iter().enumerate().skip(1) {
-                assert!(contrast(*c, s.bg) >= 2.5, "{} 色 {i}", s.dark);
+                assert!(contrast(*c, s.bg) >= 4.5, "{} 色 {i}", s.dark);
             }
         }
         assert_eq!(*Scheme::for_dark(true), Scheme::DARK);
         assert_eq!(*Scheme::for_dark(false), Scheme::LIGHT);
         let t = Scheme::DARK.to_theme();
-        assert_eq!(t.bg, [0x14, 0x20, 0x31]);
-        assert_eq!(t.palette[1], [0xe0, 0x6c, 0x75]);
-        assert_eq!(t.cursor, [0x3c, 0xc5, 0xb8]);
+        assert_eq!(t.bg, [0x14, 0x17, 0x1E]);
+        assert_eq!(t.palette[1], [0xff, 0x9b, 0x97]);
+        assert_eq!(t.cursor, [0xe8, 0xed, 0xf6]);
     }
 
     #[test]

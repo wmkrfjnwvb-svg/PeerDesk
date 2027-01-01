@@ -296,8 +296,8 @@ pub const fn term_refusal_text(kind: RefuseCode, lang: Lang) -> ReasonText {
                 "请对方在“设置 → 这台电脑”里打开“允许远程终端”，再点重试。",
             ),
             RefuseCode::Unavailable => t(
-                "对方的 PeerDesk 没有终端功能。",
-                "请对方把 PeerDesk 升级到最新版本。",
+                "对方当前使用的程序不支持远程终端。",
+                "请对方用最新版 PeerDesk 桌面端接收连接，然后重试。",
             ),
             RefuseCode::Revoked => t(
                 "对方关掉了终端权限，这个会话已经结束。",
@@ -327,8 +327,8 @@ pub const fn term_refusal_text(kind: RefuseCode, lang: Lang) -> ReasonText {
                 "Ask them to turn on “Allow remote terminal” under Settings → This computer, then retry.",
             ),
             RefuseCode::Unavailable => t(
-                "PeerDesk on the other computer has no terminal support.",
-                "Ask them to update PeerDesk to the latest version.",
+                "The current host does not support remote terminals.",
+                "Ask them to accept connections in the latest PeerDesk desktop app, then retry.",
             ),
             RefuseCode::Revoked => t(
                 "The other computer turned off the terminal, so this session has ended.",

@@ -9,24 +9,19 @@ class DeviceActionsTest {
 
     @Test fun selectingTheSameTargetPreservesThePasswordIncludingUnsavedEdits() {
         val form = UiState(code = one, server = "relay:9000", password = " revised ")
-        val selected = form.selectTarget("123-456-789", " relay:9000 ") { error("do not reload") }
+        val selected = form.editTarget("123-456-789", " relay:9000 ")
         assertEquals(form.password, selected.password)
         assertFalse(selected.rememberPassword)
     }
 
-    @Test fun selectingADifferentTargetCanOnlyReadThatDevicesPassword() {
-        val slots = mapOf(passwordSlot("", one) to "home", passwordSlot("", two) to "studio",
-            passwordSlot("other:9000", one) to "same number on a different server")
-        val first = UiState().selectTarget(one, load = slots::get)
-        assertEquals("home", first.password)
-        val second = first.selectTarget(two, load = slots::get)
-        assertEquals("studio", second.password)
-        assertTrue(second.rememberPassword)
-        val other = second.selectTarget(one, "other:9000 ", slots::get)
-        assertEquals("same number on a different server", other.password)
-        val absent = other.selectTarget(two, load = slots::get)
-        assertEquals("", absent.password)
-        assertFalse(absent.rememberPassword)
+    @Test fun switchingTargetsClearsCredentialsAndNeverRestoresLegacyValues() {
+        val first = UiState(code=one, password="draft", passwordPin="pin", rememberPassword=true)
+        val second = first.editTarget(two)
+        for (target in listOf(second, second.editTarget(one), first.editTarget(one, "other:9000"))) {
+            assertEquals("", target.password)
+            assertEquals("", target.passwordPin)
+            assertFalse(target.rememberPassword)
+        }
         assertNull(passwordSlot("", "1234"))
         assertNull(passwordSlot("", "12345678z"))
         assertFalse(passwordSlot("relay:9000", one)!!.contains(one))
@@ -47,10 +42,10 @@ class DeviceActionsTest {
     @Test fun savedPasswordsAreIsolatedAcrossAccountsAndLocalMode() {
         val owner = profileKey("owner")
         val other = profileKey("another")
-        val slots = mapOf(passwordSlot("", one, owner) to "private")
-        assertEquals("private", UiState(profile = owner).selectTarget(one, load = slots::get).password)
-        assertEquals("", UiState(profile = other).selectTarget(one, load = slots::get).password)
-        assertEquals("", UiState().selectTarget(one, load = slots::get).password)
+        assertNotEquals(passwordSlot("", one, owner), passwordSlot("", one, other))
+        for (profile in listOf(owner, other, profileKey(null))) {
+            assertEquals("", UiState(profile = profile).editTarget(one).password)
+        }
     }
 
     @Test fun browserTripOnlyKeepsTheSameOwnerServerAndDevice() {

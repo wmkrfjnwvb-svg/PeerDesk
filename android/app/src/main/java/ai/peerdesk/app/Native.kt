@@ -1,15 +1,20 @@
 package ai.peerdesk.app
 
 import android.view.Surface
+import androidx.annotation.Keep
 
 /** Rust 核心（libpeerdesk_mobile.so）的 JNI 入口。类名和函数签名必须和 crates/mobile/src/android/bridge.rs 一致。 */
+@Keep
 object Native {
     init {
         System.loadLibrary("peerdesk_mobile")
     }
 
+    // Worker only. The first two bytes are the big-endian HTTP status.
+    external fun accountRequest(custom: Boolean, method: String, url: String, bearer: String, body: String): ByteArray?
+
     external fun start(
-        dataDir: String, server: String, code: String, password: String,
+        dataDir: String, server: String, code: String, password: String, relay: String, pin: String,
         surface: Surface, slopPx: Float, notchPx: Float,
     ): Long
 
@@ -18,6 +23,7 @@ object Native {
     /** 一个 ACTION_MOVE 里所有手指的新位置，一起交（逐根交会让捏合抖）。返回同 touch。 */
     external fun moves(h: Long, ids: IntArray, xs: FloatArray, ys: FloatArray, tMs: Long): String?
     external fun tick(h: Long, tMs: Long): String?
+    external fun switchRoute(handle: Long, relay: Boolean): Boolean
     external fun viewOnly(handle: Long, enabled: Boolean): Boolean
     external fun setView(
         h: Long, left: Float, top: Float, width: Float, height: Float,

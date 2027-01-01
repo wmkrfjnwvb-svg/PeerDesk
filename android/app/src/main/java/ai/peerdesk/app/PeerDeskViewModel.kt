@@ -2,8 +2,12 @@ package ai.peerdesk.app
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import android.os.SystemClock
 import android.view.Surface
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class Phase { Connect, Session }
 
@@ -31,15 +36,22 @@ sealed interface EndNotice {
     data object NoSurface : EndNotice
 }
 
-data class CompletedTransfer(val name: String, val code: String, val upload: Boolean)
+class CompletedTransfer(val name: String, val code: String, val upload: Boolean, val document: Uri? = null) {
+    val id = java.util.UUID.randomUUID()
+}
 
 data class UiState(
     val phase: Phase = Phase.Connect,
     val profile: String = profileKey(null),
     val appearance: Appearance = Appearance.System,
+    val reduceMotion: Boolean = false,
     val tool: ToolSession? = null,
     val nextTool: DeviceAction? = null,
     val saveFailed: Boolean = false,
+    val readFailed: Boolean = false,
+    val peerAccess: PeerAccess? = null,
+    val passwordPin: String = "",
+    val saveToCloud: Boolean = false,
     /** 自己的服务器；空着用官方服务器（核心里的 OFFICIAL_SERVER）。 */
     val server: String = "",
     val code: String = "",
@@ -57,6 +69,8 @@ data class UiState(
     val authenticated: Boolean = false,
     val input: InputGrant? = null,
     val route: Route = Route.Unknown,
+    val switchingRoute: Route? = null,
+    val switchFailure: Reason? = null,
     val peer: CoreEvent.Peer? = null,
     val quality: CoreEvent.Quality? = null,
     val reconnecting: CoreEvent.Reconnecting? = null,
@@ -90,11 +104,15 @@ data class UiState(
     val containerH: Float = 0f,
     val view: ViewState = ViewState(),
 ) {
+    private val grant get() = peerAccess?.takeIf { code == it.code }
+    internal val connectionSecret get() = grant?.ticket ?: password
+    internal val connectionPin get() = grant?.fingerprint ?: passwordPin
+
     // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
     val connected: Boolean get() = peer != null
-    internal fun routeReady(path: Route) = copy(route = path, authenticated = false, hostViewOnly = null).resetInput(0)
+    internal fun routeReady(path: Route) = copy(route = path, switchingRoute = null, switchFailure = null, authenticated = false, hostViewOnly = null).resetInput(0)
     internal fun retrying(event: CoreEvent.Reconnecting) =
-        copy(reconnecting = event, authenticated = false, hostViewOnly = null).resetInput(0)
+        copy(reconnecting = event, switchingRoute = null, switchFailure = null, authenticated = false, hostViewOnly = null).resetInput(0)
 
     internal fun acceptPeer(verified: CoreEvent.Peer, now: Long = 0L) = copy(
         authenticated = true,
@@ -112,6 +130,21 @@ data class UiState(
     val rect: ViewRect get() = rectOf(view, containerW, containerH, aspect)
     /** 实际显示的矩形：向上顶起 [imeShift]。SurfaceView 的位置和 setView 都用它。 */
     val shownRect: ViewRect get() = rect.copy(top = rect.top - imeShift)
+
+    /** Preserve the remote point under the center while rotating or resizing a split. */
+    internal fun inContainer(width: Float, height: Float): UiState {
+        if (width <= 0f || height <= 0f || width == containerW && height == containerH) return this
+        val previous = rect
+        val resized = rectOf(view, width, height, aspect)
+        val adjusted = if (previous.width > 0f && previous.height > 0f) view.copy(
+            panX = view.panX * (resized.width / previous.width),
+            panY = view.panY * (resized.height / previous.height),
+        ) else view
+        return copy(containerW = width, containerH = height,
+            view = clampState(adjusted, width, height, aspect, insets))
+    }
+
+
     fun hitsDesktop(x: Float, y: Float): Boolean {
         val box = shownRect
         val safe = insets
@@ -133,11 +166,65 @@ data class UiState(
  */
 class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("peerdesk", Context.MODE_PRIVATE)
-    private var credentials = DeviceCredentials(prefs, profileKey(null))
+    private var credentials = DeviceCredentials(prefs)
+    internal fun credential(server: String): String {
+        val endpoint = server.trim()
+        val owner = AccountService.get(getApplication()).currentProfile() ?: return ""
+        if (profileKey(owner.id) != _ui.value.profile) return ""
+        if (!officialServer(endpoint)) return owner.custom?.credential(endpoint, SystemClock.elapsedRealtime()).orEmpty()
+        return owner.signalCredential()
+    }
+
+    private var verifiedFingerprint = ""
+    private fun vault(state: UiState): PasswordVault? {
+        val account = AccountService.get(getApplication())
+        val owner = account.currentProfile() ?: return null
+        if (profileKey(owner.id) != state.profile) return null
+        if (!officialServer(state.server)) return owner.custom?.vault(state.server.trim(), SystemClock.elapsedRealtime())
+        return if (owner.custom == null) account.vault(owner) else null
+    }
+
+    private fun UiState.sameTarget(other: UiState) =
+        profile == other.profile && server.trim() == other.server.trim() && code == other.code
+
+    suspend fun loadCloudPassword() {
+        val target = _ui.value
+        if (target.code.length != 9 || target.password.isNotEmpty() || target.tool != null || target.phase != Phase.Connect) return
+        val vault = vault(target) ?: return
+        delay(250)
+        try {
+            val saved = withContext(Dispatchers.IO) { vault.read(target.code) } ?: return
+            _ui.update { state ->
+                if (state.sameTarget(target) && state.password.isEmpty() && state.phase == Phase.Connect && state.tool == null)
+                    state.copy(password = saved.password, passwordPin = saved.fingerprint, rememberPassword = true, readFailed = false, saveFailed = false)
+                else state
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            _ui.update { if (it.sameTarget(target) && it.password.isEmpty() && it.peerAccess == null) it.copy(readFailed = true) else it }
+        }
+    }
+
+    private fun updatePassword(state: UiState, fingerprint: String?) {
+        val vault = vault(state)
+        viewModelScope.launch {
+            val success = runCatching {
+                val saved = fingerprint?.let { CloudPassword(state.password, it) }
+                withContext(Dispatchers.IO) { checkNotNull(vault).write(state.code, saved) }
+            }.isSuccess
+            _ui.update {
+                if (it.sameTarget(state)) it.copy(saveFailed = !success, saveToCloud = false)
+                else it
+            }
+        }
+    }
+
     private var browserReturn: BrowserReturn? = null
     private val _ui = MutableStateFlow(
         UiState(profile = "",
             appearance = Appearance.entries.find { it.name == prefs.getString(KEY_THEME, null) } ?: Appearance.System,
+            reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false),
             mouseExpanded = prefs.getBoolean(KEY_MOUSE_EXPANDED, false),
             mouseFx = prefs.getFloat(KEY_MOUSE_FX, MOUSE_DEFAULT_FX),
             mouseFy = prefs.getFloat(KEY_MOUSE_FY, MOUSE_DEFAULT_FY),
@@ -168,23 +255,30 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // —— 连接页 ——
 
-    internal fun bindProfile(profile: String) {
+    internal fun bindProfile(profile: String, endpoint: String? = null) {
         val current = _ui.value
-        if (current.phase != Phase.Connect || current.tool != null || current.profile == profile) return
+        if (current.phase != Phase.Connect || current.tool != null || (current.profile == profile && (endpoint == null || current.server == endpoint))) return
         browserReturn = null
         val store = if (profile == profileKey(null)) prefs else getApplication<Application>()
             .getSharedPreferences("peerdesk-profile-$profile", Context.MODE_PRIVATE)
-        credentials = DeviceCredentials(store, profile)
+        credentials = DeviceCredentials(store)
         // 兼容旧版的已验证目标。手填服务器可能尚未连通过，不能给它配上旧设备码和凭据。
+        val signedOut = endpoint != null && profile == profileKey(null)
         val verifiedServer = store.getString(KEY_SERVER, "").orEmpty()
-        val configured = store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
-        _ui.value = credentials.restore(current.copy(
-            profile = profile, transfers = emptyList(), password = "", rememberPassword = false,
+        val configured = endpoint ?: store.getString(KEY_CONFIGURED_SERVER, verifiedServer).orEmpty()
+        _ui.value = current.copy(
+            profile = profile, transfers = emptyList(), peerAccess = null, readFailed = false, password = "", rememberPassword = false,
+            passwordPin = "", saveToCloud = false,
             saveFailed = false, notice = null, advancedOpen = false,
             server = configured,
-            code = if (configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
-            recent = RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
-        ))
+            code = if (!signedOut && configured == verifiedServer) store.getString(KEY_CODE, "").orEmpty() else "",
+            recent = if (signedOut) emptyList() else RecentDevices.decode(store.getString(KEY_RECENT, null).orEmpty()),
+        )
+    }
+
+    fun setReduceMotion(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REDUCE_MOTION, enabled).apply()
+        _ui.update { it.copy(reduceMotion = enabled) }
     }
 
     fun theme(mode: Appearance) {
@@ -196,31 +290,53 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         // 两个输入框和“恢复官方”都在这里保存。显式保存空串，避免重启后回到旧的自建服务器。
         val server = cleanServerInput(v)
         credentials.prefs.edit().putString(KEY_CONFIGURED_SERVER, server.trim()).apply()
-        _ui.update { it.selectTarget(server = server, load = credentials::read).copy(saveFailed = false) }
+        _ui.update { it.editTarget(server = server).copy(saveFailed = false) }
     }
     fun toggleAdvanced() = _ui.update { it.copy(advancedOpen = !it.advancedOpen) }
     fun openAdvanced() = _ui.update { it.copy(advancedOpen = true) }
-    fun setCode(v: String) = _ui.update { it.selectTarget(code = v, load = credentials::read).copy(saveFailed = false) }
+    fun setCode(v: String) = _ui.update { it.editTarget(code = v).copy(saveFailed = false) }
     fun rememberPassword(enabled: Boolean) {
         val current = _ui.value
-        if (!enabled) credentials.forget(current.server, current.code)
-        _ui.update { it.copy(rememberPassword = enabled, saveFailed = false) }
+        if (enabled && vault(current) == null) {
+            _ui.update { it.copy(saveFailed = true) }
+            return
+        }
+        if (!enabled) {
+            if (vault(current) != null) updatePassword(current, null)
+        }
+        _ui.update {
+            val clear = !enabled && it.passwordPin.isNotEmpty()
+            it.copy(rememberPassword = enabled, saveToCloud = enabled, saveFailed = false,
+                passwordPin = if (clear) "" else it.passwordPin, password = if (clear) "" else it.password)
+        }
     }
 
     fun chooseBookDevice(code: String) = _ui.update {
-        it.selectTarget(code = code, load = credentials::read).copy(notice = null, saveFailed = false)
+        it.editTarget(code = code).copy(notice = null, saveFailed = false)
     }
 
-    fun chooseRecent(device: RecentDevice) = _ui.update {
-        it.selectTarget(device.code, device.server, credentials::read)
-            .copy(notice = null, advancedOpen = false, saveFailed = false)
+    fun chooseRecent(device: RecentDevice) {
+        if (_ui.value.server.trim() != device.server.trim() && AccountService.get(getApplication()).currentProfile() != null) return
+        _ui.update { it.editTarget(device.code, device.server)
+            .copy(notice = null, advancedOpen = false, saveFailed = false) }
     }
 
     fun savedCount(): Int = credentials.count()
 
     fun clearSavedPasswords() {
         credentials.clear()
-        _ui.update { it.copy(password = "", rememberPassword = false, saveFailed = false) }
+        _ui.update { if (it.passwordPin.isNotEmpty()) it else it.copy(password = "", rememberPassword = false,
+            saveFailed = false, saveToCloud = false) }
+    }
+
+    internal fun launchPeer(grant: PeerAccess, action: DeviceAction) {
+        val s = _ui.value
+        val profile = AccountService.get(getApplication()).currentProfile() ?: return
+        if (profile.session != grant.session || profileKey(profile.id) != s.profile || grant.code != s.code ||
+            s.phase != Phase.Connect || s.tool != null || credential(s.server).isEmpty()) return
+        _ui.value = s.copy(peerAccess = grant, password = "", passwordPin = "", saveToCloud = false,
+            rememberPassword = false, saveFailed = false, readFailed = false)
+        launchAction(action)
     }
 
     fun launchAction(action: DeviceAction) {
@@ -229,32 +345,36 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _ui.update { s ->
-            if (s.phase == Phase.Connect && s.tool == null && canStartConnection(s.code, s.password)) {
+            if (s.phase == Phase.Connect && s.tool == null && canStartConnection(s.code, s.connectionSecret)) {
                 s.copy(tool = ToolSession(action), notice = null)
             } else s
         }
     }
 
-    fun toolReady(tool: ToolSession) {
+    fun toolReady(tool: ToolSession, fingerprint: String = "") {
         val state = _ui.value
         if (state.tool !== tool) return
         val prior = state.recent.find { it.matches(state.server, state.code) }
         val peer = CoreEvent.Peer(prior?.os ?: PeerOs.Unknown, prior?.name.orEmpty())
         val updated = state.copy(recent = RecentDevices.record(state.recent, state, peer))
         _ui.value = updated
-        rememberVerified(updated)
+        rememberVerified(updated, fingerprint)
     }
 
-    // Keep only completed operations in memory. Never retain a URI, a path or credentials.
-    fun completed(tool: ToolSession, name: String, upload: Boolean) = _ui.update { state ->
-        if (state.tool !== tool) state else state.copy(
-            transfers = (listOf(CompletedTransfer(name, state.code, upload)) + state.transfers).take(40))
+    // Only the user's picked document, never a staging file or a persistent storage grant.
+    fun completed(tool: ToolSession, name: String, upload: Boolean, document: Uri? = null) = _ui.update { state ->
+        if (state.tool !== tool) return@update state
+        val record = CompletedTransfer(name, state.code, upload, document?.takeIf { it.scheme == "content" })
+        state.copy(transfers = (listOf(record) + state.transfers).take(40))
     }
 
-    fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null) else it }
+    fun removeTransfer(record: CompletedTransfer) = _ui.update { state ->
+        state.copy(transfers = state.transfers.filterNot { it.id == record.id })
+    }
+
+    fun closeTool(tool: ToolSession) = _ui.update { if (it.tool === tool) it.copy(tool = null, peerAccess = null) else it }
 
     fun removeRecent(device: RecentDevice) {
-        credentials.forget(device.server, device.code)
         val store = credentials.prefs
         val editor = store.edit()
         if (device.matches(store.getString(KEY_SERVER, "").orEmpty(), store.getString(KEY_CODE, "").orEmpty())) {
@@ -274,29 +394,33 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         inputBoundary { it.acceptPeer(peer, SystemClock.uptimeMillis()) }
         // 中继升级到直连、断线重连时也会再次收到 Peer。
         if (established) return
-        rememberVerified(_ui.value)
+        rememberVerified(_ui.value, verifiedFingerprint)
     }
 
-    private fun rememberVerified(state: UiState) {
+    private fun rememberVerified(state: UiState, fingerprint: String) {
         val editor = credentials.prefs.edit().putString(KEY_CONFIGURED_SERVER, state.server.trim())
             .putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
             .putString(KEY_RECENT, RecentDevices.encode(state.recent))
-        val saved = credentials.save(editor, state)
         editor.apply()
-        _ui.update { it.copy(saveFailed = !saved) }
+        if (state.saveToCloud && state.rememberPassword && state.passwordPin.isEmpty()) {
+            updatePassword(state, fingerprint)
+        }
     }
 
-    fun setPassword(v: String) = _ui.update { it.copy(password = v) }
+    fun setPassword(v: String) = _ui.update {
+        if (it.password == v) it else it.copy(password = v, peerAccess = null, readFailed = false)
+    }
 
     /** 点 Connect（或失败提示里的“重试”）：进会话页（真正连接在 SurfaceView 创建后）。
      *  服务器空着就用官方服务器；以前存过自己的服务器的用户照常用自己的。 */
     fun connect() {
         val s = _ui.value
-        if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.password)) return
+        if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.connectionSecret)) return
         _ui.update {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown, toolbarVisible = true, nextTool = null,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
+                switchingRoute = null, switchFailure = null,
                 view = ViewState(),
             ).endInput()
         }
@@ -314,9 +438,9 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         stopRequestedAt = 0L
         backTracker.reset()
         val dataDir = getApplication<Application>().filesDir.absolutePath
-        val h = Native.start(dataDir, s.server.trim(), s.code, s.password, surface, slopPx, notchPx)
+        val h = Native.start(dataDir, s.server.trim(), s.code, s.connectionSecret, credential(s.server), s.connectionPin, surface, slopPx, notchPx)
         if (h == 0L) {
-            _ui.update { it.copy(phase = Phase.Connect, notice = EndNotice.NoSurface) }
+            _ui.update { it.copy(peerAccess = null, phase = Phase.Connect, notice = EndNotice.NoSurface) }
             return
         }
         val ns = NativeSession(h)
@@ -365,8 +489,16 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun handleEvent(ev: CoreEvent) {
         when (ev) {
-            is CoreEvent.Connected ->
+            is CoreEvent.SwitchFailed -> synchronized(this) {
+                _ui.update {
+                    if (it.switchingRoute == ev.to) it.copy(switchingRoute = null, switchFailure = ev.reason)
+                    else it
+                }
+            }
+            is CoreEvent.Connected -> {
+                verifiedFingerprint = ev.fingerprint
                 inputBoundary { it.routeReady(ev.route) }
+            }
             is CoreEvent.ViewOnly -> inputBoundary { it.hostRestriction(ev.restricted, SystemClock.uptimeMillis()) }
             is CoreEvent.Peer -> authenticated(ev)
             is CoreEvent.Quality -> {
@@ -394,6 +526,21 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         pushView()
     }
 
+    /** Only the driver confirms a new route. The old transport carries input during dialing. */
+    @Synchronized
+    internal fun requestRoute(path: Route) {
+        val ns = session ?: return
+        val s = _ui.value
+        if (!s.verified || path == Route.Unknown || s.route == Route.Unknown || path == s.route ||
+            s.switchingRoute != null || stopRequestedAt != 0L) return
+        val queued = ns.switchRoute(path == Route.Relay)
+        _ui.update {
+            if (session !== ns) it
+            else if (queued) it.copy(switchingRoute = path, switchFailure = null)
+            else it.copy(switchFailure = Reason.Other)
+        }
+    }
+
     @Synchronized
     fun changeViewOnly(enabled: Boolean): Boolean {
         val ns = session ?: return false
@@ -419,7 +566,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     internal fun switchToTool(action: DeviceAction) {
         val current = _ui.value
         if (action == DeviceAction.Control || current.phase != Phase.Session || session == null ||
-            current.input == null || !canStartConnection(current.code, current.password) || stopRequestedAt != 0L) return
+            current.input == null || !canStartConnection(current.code, current.connectionSecret) || stopRequestedAt != 0L) return
         _ui.update { s -> if (s.input === current.input) s.copy(nextTool = action) else s }
         disconnect()
     }
@@ -427,7 +574,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     /** 用户点 Disconnect。 */
     fun disconnect() {
         if (session == null) {
-            _ui.update { it.copy(phase = Phase.Connect) }
+            _ui.update { it.copy(peerAccess = null, phase = Phase.Connect) }
             return
         }
         userDisconnect = true
@@ -480,7 +627,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onContainerSize(w: Float, h: Float) {
         if (w != _ui.value.containerW || h != _ui.value.containerH) trace.addContainer(SystemClock.uptimeMillis(), w, h)
-        _ui.update { it.copy(containerW = w, containerH = h, view = clampState(it.view, w, h, it.aspect, it.insets)) }
+        _ui.update { it.inContainer(w, h) }
         pushView()
     }
 
@@ -712,6 +859,16 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         pushView()
     }
 
+    fun zoomDesktop(increase: Boolean) {
+        _ui.update { it.zoomStep(increase) }
+        pushView()
+    }
+
+    fun fitDesktop() {
+        _ui.update { reclamp(it.copy(view = ViewState())) }
+        pushView()
+    }
+
     private fun reclamp(s: UiState): UiState =
         s.copy(view = clampState(s.view, s.containerW, s.containerH, s.aspect, s.insets))
 
@@ -772,8 +929,6 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         return session?.key(keycode, down) ?: false
     }
 
-    val sessionActive: Boolean get() = session != null
-
     companion object {
         private const val KEY_CONFIGURED_SERVER = "configured-server"
         private const val KEY_SERVER = "server" // 和 KEY_CODE 同属上一次通过认证的目标
@@ -785,6 +940,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_CODE = "code"
         private const val KEY_RECENT = "recent-devices"
         private const val KEY_THEME = "appearance"
+        private const val KEY_REDUCE_MOTION = "reduce_motion"
         private const val STOP_GRACE_MS = 3000L
         /** 编码尺寸提示在最后一次变化后等这么久才更新。 */
         const val HINT_DELAY_MS = 300L

@@ -20,9 +20,11 @@ internal fun UiState.editTarget(code: String = this.code, server: String = this.
     val digits = sanitizeCode(code)
     val same = digits == this.code && server.trim() == this.server.trim()
     return copy(
-        code = digits, server = server,
+        code = digits, server = server, peerAccess = null, readFailed = false,
         password = if (same) password else "",
         rememberPassword = same && rememberPassword,
+        passwordPin = if (same) passwordPin else "",
+        saveToCloud = same && saveToCloud,
     )
 }
 
@@ -30,7 +32,7 @@ internal fun UiState.editTarget(code: String = this.code, server: String = this.
 internal fun UiState.returnToForm(notice: EndNotice?, background: Boolean): UiState = copy(
     phase = Phase.Connect,
     nextTool = null,
-    tool = if (!background && notice == null && input != null && canStartConnection(code, password)) {
+    tool = if (!background && notice == null && input != null && canStartConnection(code, connectionSecret)) {
         nextTool?.takeUnless { it == DeviceAction.Control }?.let(::ToolSession)
     } else null,
     notice = notice,
@@ -39,7 +41,7 @@ internal fun UiState.returnToForm(notice: EndNotice?, background: Boolean): UiSt
     peer = null,
     reconnecting = null,
     coreNotice = null,
-).endInput()
+).endInput().let { if (it.tool != null) it else it.copy(peerAccess = null) }
 
 /** 一次外链往返只标识当前使用人和目标，不携带表单密码。 */
 internal data class BrowserReturn(val profile: String, val server: String, val code: String)

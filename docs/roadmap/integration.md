@@ -2,6 +2,49 @@
 
 2026-12-16 · [当前分支与用途](../BRANCHES.md) · [按功能查实验与工作记录](README.md) · [接手说明](../HANDOFF.md)
 
+## 官方与自建登录切换 · 2026-12-30
+
+全新安装默认官方。用户点击自建时就保存选择，地址还没填、登录失败或退出账号都留在自建页。自建只接受服务器地址、HTTPS 账号服务地址和账号密码。用户显式切回官方后才恢复短信登录。桌面 `server.txt` 缺失表示官方，空地址表示待填写自建，移动端 `login-server` 区分未设置和空值。登录页选择不取自最近连接、旧会员令牌或历史服务器别名。切换清理会话和验证码，旧自建服务不可达也不阻止切回官方。
+
+本地回归复现了旧自建命令可以覆盖已选官方的问题，现由账号线程拒绝。未取得 Mac 首次发送失败时的客户端网络阶段，原有网关记录不能证明短信去了自建服务器。新包在日志中按 `official_sms` 记录请求次数、阶段或状态和耗时，无手机号、验证码和票据。只在确认 HTTP 未发出且故障可恢复时重连一次。回环 TLS 测试中首次握手中断后共两次建连、一次 POST。证书拒绝、响应丢失、429、503 均未重发。
+
+- `cargo test --offline --locked -p peerdesk -p peerdesk-net -p peerdesk-server --features peerdesk-net/account-https --lib --no-fail-fast -- --test-threads=3` 通过，桌面 719、网络 353、自建服务 20，5 项按原设置忽略。四个相关包的 `cargo clippy --all-targets -- -D warnings` 通过。
+- `cargo test --offline --locked -p peerdesk-mobile --test session` 17 项通过。`cargo test --offline --locked -p peerdesk-server --tests` 通过，1 项忽略。构建自建服务后执行 `python3 scripts/test-host-access.py` 通过，含 6 个种子、144 次变更、双会话、重启和密钥缺失及恢复。
+- Android `gradle --offline :app:testDebugUnitTest` 307 项通过。随后新增连接历史与登录选择相反的重建用例，单独重跑 `PrivacyUiTest` 4 项通过。iOS 全部 Swift 源码和测试做语法解析，Linux 合成测试覆盖登录选择、会话、通讯录上限和退出清空。未运行 Xcode、真机、真实短信或完整行覆盖率。发布前用 Mac 和手机复测首次发送、点自建后立即重启、退出后重启、手动切回官方。
+
+## 登录限频与账号设备列表 · 2026-12-29
+
+登录会话不代表设备。按服务器和账号隔离，按九位设备码合并同账号上报和通讯录。名称相同的设备可以共存。没有设备码的会话仍可发起控制。设备状态按最新上报展示，授权继续核对会话和指纹。客户端默认展示合并列表，账号设备的别名、收藏和分组路径经现有设备接口保存。新上报不会生成本机连接历史。空组和仅本机列表不上传。需先升级官方 PeerDeskWeb 或自建端，再更新客户端。
+
+- `cargo test --offline --locked -p peerdesk -p peerdesk-server -p peerdesk-net --features peerdesk-net/account-https --lib --no-fail-fast -- --test-threads=3` 通过，5 项按原设置忽略。包含 5000 条四层长分组与 128 个其他设备，目录接口单独使用 5 MiB 上限。普通账号响应仍为 256 KiB。
+- `cargo test --offline --locked -p peerdesk --lib -- editing_a_group device_flow::manage_devices` 验证上传字段、收藏页搜索和双击、设备 ID、刷新后历史与本机指纹、退出清空。设备行的双击测试要与上一次确认删除分开，避免 egui 合并为三击。
+- Android 运行 `gradle --offline :app:testDebugUnitTest` 选取 AccountTest、DeviceOrganizationTest、ProductStatesUiTest，35 项通过。iOS 用 Swift 解析全部源码并以合成数据运行账号、设备簿和短信模型，验证版本更新、退出清空、按码合并、分组、历史隔离及 10 秒倒计时。未在 Xcode、真实手机或用户的 Mac 上联调，未发送真实短信。
+- 发布前仍需双机实测保存、改名、切换账号及跨端移动分组。未对客户端重新统计完整行覆盖率。
+
+## 账号设备状态与通讯录 · 2026-12-29
+
+此前每分钟更新一次通讯录，另一台设备修改收藏后要等到下次上报。现在桌面端和前台手机每 2 秒查询设备状态，按通讯录内容版本决定是否带回列表。登录、编辑和删除后立即查询。上线顺序和容量见[自建部署说明](../deploy-server.md)。
+
+- 自建端 `cargo test --locked -p peerdesk-server` 通过。在内存中模拟 130 个会话，带回 128 条其他设备状态、5000 个联系人和共享授权，名称与平台都使用 40 个四字节字符，正文约 1.04 MiB。另用本机回环和临时数据目录验证双端登录、第 5000 台写入、第 5001 台拒绝、满额改名、删除后再添加和重启。
+- `cargo test --locked -p peerdesk-net --features account-https --lib -- https::` 验证账号查询参数、HTTPS 回环、通讯录 2 MiB 和普通响应 256 KiB 两种边界以及各自超出 1 字节的处理。`cargo test --locked -p peerdesk --lib` 验证通讯录变化、缺失内容时保留旧列表和退出时清空。`gradle :app:testDebugUnitTest` 通过 306 项，覆盖 Android 自建上报的平台名、大列表读写与满额替换。
+- iOS 在 Linux 用 Swift 解析所有源文件并通过模拟会话验证轮询和登出。未在 Xcode、真实手机或生产服务上联调。真机需检查切换账号、前后台切换，以及一台设备删除最后一项后另一台显示空列表。
+
+## 启动登录与被控密码 · 2026-12-29
+
+桌面和手机一次只登录一个服务。macOS 冷启动仅检查不含凭据的登录标记，升级时可由已有账号目录判断是否显示「继续登录」。点击后读取一次官方会话刷新凭据。没有可恢复的会话时可改用短信登录或选择自建。旧版 keyring 在更新或删除时先读取旧值，新版 macOS 直接调用 Security Framework 写入或删除。系统仍可能单独询问写入权限。
+
+桌面登录后向当前账号服务请求此安装的访问设置。仅当服务端明确返回空记录或指定临时模式时，才只用内存中的临时密码。长期模式不生成临时密码。两种均可时，两种密码都能用于新连接。改为仅临时会替换旧的长期密码记录。旧版本地密码不读取、不上传、不自动删除。Windows 新安装使用登录后的桌面被控，不再安装依赖本地密码的登录前服务。
+
+官方使用 `POST /api/v1/device/host-access`，自建使用 `POST /api/device/host-access`。服务端使用 ML-KEM-768 与 AES-256-GCM 加密持久记录。记录与账号、服务地址和本机身份关联，重建本机身份会获得新的记录。服务端确认保存后才更新当前访问方式。加载失败时提示检查连接或升级服务，允许在设置中重试。退出和切换服务会丢弃待处理的旧回复。
+
+### 本地回归
+
+- `cargo test --locked -p peerdesk -p peerdesk-core -p peerdesk-server -p peerdesk-net --lib --test binary --test auth --no-fail-fast` 覆盖模拟登录、10 个固定种子各 96 步、锁定与解锁、会话切换、过期回复、三种密码模式和本机直连与中继。
+- `cargo build --locked -p peerdesk-server && python3 scripts/test-host-access.py` 用临时目录启动回环服务。6 个固定种子各 24 次变更，交替读写两个登录会话。测试拒绝异常写入、服务重启、密钥丢失及恢复。
+- `cd android && ./gradlew :app:testDebugUnitTest` 验证旧密码不会自动填入。iOS 增加了 15 组地址、设备码和账号切换组合。完整 iOS XCTest、Windows 安装和 macOS 授权弹窗仍需实机验收。Mac 上分别检查冷启动、点击继续、拒绝解锁、退出后重启、切换自建，不要记录凭据。另见[登录和回归](../mobile-privacy.md#登录和回归)。
+
+本轮 Linux 回归中，桌面客户端、核心、网络、自建服务的库与指定集成测试共通过 2003 项，另有 6 项手动基准和统计报告未执行。Android 单元测试通过 306 项，`bash ios/check-layout.sh` 中的 Foundation 测试通过 50 项。另用 Linux Swift 单独复测历史记录切换的 15 组组合。macOS 钥匙串模块通过 Apple Silicon 交叉编译，生成代码中写入与删除未调用旧的预读取路径。测试均使用合成账号和本机环境。
+
 ## 00–12 合并状态与收尾清单
 
 **当前全量测试包 [451261a8](build-451261a.md)** 已合入 P0.3 的编码预算和发送仲裁。01、08 与上一版账号客户端继续保留。合入只表明代码已进 `v1-codex`，范围、环境和失败记录各自保留。
@@ -23,6 +66,7 @@
 |[10 CLI、API、MCP](10-agent-tools.md)|未合并，可拆分|局部截图、单步授权、受限单文件传输已有原型。补齐接口、平台和授权边界，验证撤权、断连及与 08 的隔离|
 |[11 隔离桌面](11-virtual-desktop.md)|未合并，原型|有 Linux 预检、模板与实例管理。还缺真实隔离、存储映射、配额、分享链路和 GPU 验证|
 |[12 单应用共享](12-app-share.md)|未合并，原型|Linux Wayland 只读单窗口实验待真实门户验证。核对窗口关闭、停止及撤权，窗口输入仍未开放|
+|[登录和手机权限](../mobile-privacy.md)|integration/subscription-relay 分支已接入|桌面端、Android 和 iOS 识别图形验证。手机端有首次隐私选择、按需授权与撤回。上线前待核验实际短信送达、签名设备的系统授权与账号注销流程。|
 
 [08 归档](08-acceptance.md)和[旧修复候选](00-historical-acceptance.md)的 144 场数据仅适用于各自快照。本轮检查见[构建记录](build-451261a.md#验收与复验)。各专题中的独立功能以实际代码和固定提交为准。
 

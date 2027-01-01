@@ -5,7 +5,6 @@ import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
-internal const val PRODUCT_SITE = "https://peerdesk.ai"
 private const val REPOSITORY = "wmkrfjnwvb-svg/PeerDesk"
 internal const val STABLE_RELEASE_PAGE = "https://github.com/$REPOSITORY/releases/latest"
 private const val STABLE_RELEASE_API = "https://api.github.com/repos/$REPOSITORY/releases/latest"

@@ -75,6 +75,14 @@ impl DeviceMenu<'_> {
             self.group_choices(ui, p, s, acts);
         });
         ui.separator();
+        let forget = if s.lang == super::Lang::Zh {
+            "清除已记住的密码"
+        } else {
+            "Forget saved password"
+        };
+        if ui.add(item(p, icon::X, forget)).clicked() {
+            acts.push(Act::AskRemove(super::removal::Target::Password(id)));
+        }
         if ui.add(remove(p, s.forget_device)).clicked() {
             acts.push(Act::AskRemove(super::removal::Target::Device(id)));
         }
@@ -82,14 +90,15 @@ impl DeviceMenu<'_> {
 
     fn shortcuts(&self, ui: &mut Ui, p: &Palette, s: &Strings, acts: &mut Vec<Act>) {
         let id = self.device.id;
+        // 与设备行和会话工具栏保持相同顺序。
         for (glyph, label, running, action) in [
+            (icon::FOLDER, s.row_files, self.open.files, Act::Files(id)),
             (
                 icon::TERMINAL_WINDOW,
                 s.row_terminal,
                 self.open.terminal,
                 Act::Terminal(id),
             ),
-            (icon::FOLDER, s.row_files, self.open.files, Act::Files(id)),
         ] {
             let mut button = item(p, glyph, label);
             if running {

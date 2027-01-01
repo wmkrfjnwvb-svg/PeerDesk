@@ -1,6 +1,18 @@
 package ai.peerdesk.app
 
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.password
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -26,6 +38,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 
+internal val connectionModes = listOf(DeviceAction.Control, DeviceAction.Files, DeviceAction.Terminal)
+
 internal val DeviceAction.title: Int get() = when (this) {
     DeviceAction.Control -> R.string.device_control
     DeviceAction.Terminal -> R.string.device_terminal
@@ -38,72 +52,39 @@ internal val DeviceAction.icon: Int get() = when (this) {
     DeviceAction.Files -> R.drawable.ic_folder_outline
 }
 
-/** 首页和单台设备始终采用相同次序。工具有独立的 48dp 触控区域。 */
+/** Tapping the identity always starts remote control. File and terminal actions live in More. */
 @Composable
-internal fun DeviceActions(
-    onAction: (DeviceAction) -> Unit,
-    canConnect: Boolean = true,
-    canUseTools: Boolean = true,
-    primary: Boolean = false,
+internal fun DeviceEntry(
+    name: String, detail: String, os: PeerOs, select: () -> Unit,
+    hardwareName: String = name, trailing: @Composable RowScope.() -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val shape = ControlShape
-    val height = if (primary) 52.dp else 48.dp
-    @Composable fun control(modifier: Modifier) {
-        val desktop = DeviceAction.Control
-        Button(
-            onClick = { onAction(desktop) }, enabled = canConnect, shape = shape,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp),
-            modifier = modifier.heightIn(min = height),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (primary) PeerBlue else colors.primaryContainer,
-                contentColor = if (primary) Color.White else colors.onPrimaryContainer,
-                disabledContainerColor = colors.surfaceVariant, disabledContentColor = colors.onSurfaceVariant,
-            ),
-        ) {
-            Icon(painterResource(desktop.icon), null, Modifier.size(20.dp))
-            Text(stringResource(desktop.title), Modifier.padding(start = 8.dp),
-                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-        }
-    }
-    @Composable fun RowScope.tools(wide: Boolean) {
-        for (action in listOf(DeviceAction.Terminal, DeviceAction.Files)) {
-            val label = stringResource(action.title)
-            Button(
-                onClick = { onAction(action) },
-                modifier = if (wide) Modifier.weight(1f).heightIn(min = 48.dp) else Modifier.size(height),
-                enabled = canUseTools, shape = shape,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.primaryContainer, contentColor = colors.onPrimaryContainer,
-                    disabledContainerColor = Color.Transparent, disabledContentColor = colors.onSurfaceVariant,
-                ),
-            ) {
-                Icon(painterResource(action.icon), label, Modifier.size(21.dp))
-                if (wide) Text(label, Modifier.padding(start = 8.dp).clearAndSetSemantics {},
-                    style = MaterialTheme.typography.labelLarge)
-            }
-        }
-    }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        if (primary || maxWidth < 280.dp || LocalDensity.current.fontScale > 1.2f) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                control(Modifier.fillMaxWidth())
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { tools(true) }
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val badge = maxWidth >= 236.dp * scale
+        val narrow = maxWidth < 460.dp * scale
+        Row(Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).heightIn(min = 74.dp)
+                .clickable(role = Role.Button, onClickLabel = stringResource(R.string.device_control), onClick = select)
+                .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (badge) DesktopThumbnail(os, hardwareName)
+                Column(Modifier.weight(1f).padding(start = if (badge) 12.dp else 0.dp, end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp), fontWeight = FontWeight.SemiBold)
+                    Text(detail, maxLines = if (narrow) 3 else 2, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
-        } else {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                control(Modifier.weight(1f))
-                tools(false)
-            }
+            trailing()
         }
     }
 }
 
 @Composable
 internal fun ActionMenuItems(onAction: (DeviceAction) -> Unit) {
-    for (action in DeviceAction.entries) DropdownMenuItem(
+    for (action in connectionModes) DropdownMenuItem(
         text = { Text(stringResource(action.title)) },
         leadingIcon = { Icon(painterResource(action.icon), null, Modifier.size(19.dp)) },
         onClick = { onAction(action) },
@@ -141,45 +122,109 @@ internal fun RememberChoice(ui: UiState, vm: PeerDeskViewModel) {
         Checkbox(checked = ui.rememberPassword, onCheckedChange = null)
         Text(stringResource(R.string.remember_password), style = MaterialTheme.typography.bodyMedium)
     }
-    if (ui.saveFailed) Text(stringResource(R.string.device_save_failed),
+    if (ui.saveFailed || ui.readFailed) Text(stringResource(if (ui.saveFailed) R.string.device_save_failed else R.string.device_read_failed),
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
 }
 
 @Composable
-internal fun DevicePasswordPage(
-    action: DeviceAction, ui: UiState, vm: PeerDeskViewModel, dismiss: () -> Unit, submit: () -> Unit,
+internal fun DeviceAuthorization(
+    action: DeviceAction, ui: UiState, vm: PeerDeskViewModel, overlay: Boolean,
+    dismiss: () -> Unit, submit: () -> Unit,
 ) {
     val focus = remember { FocusRequester() }
     val valid = canStartConnection(ui.code, ui.password)
-    Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 540.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(action.title), Modifier.weight(1f),
-                    style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                TextButton(dismiss) { Text(stringResource(R.string.session_cancel)) }
-            }
-            Surface(shape = RoundedCornerShape(16.dp)) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        DeviceBadge(ui.recent.find { it.matches(ui.server, ui.code) }?.os ?: PeerOs.Unknown)
-                        Column {
-                            Text(formatCode(ui.code), style = MaterialTheme.typography.titleMedium)
+    val colors = MaterialTheme.colorScheme
+    val name = stringResource(action.title)
+    var revealed by remember(ui.profile, ui.code, ui.server) { mutableStateOf(false) }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+        revealed = false
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), contentAlignment = Alignment.Center) {
+        if (overlay) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .36f))
+                .clickable(onClick = dismiss).clearAndSetSemantics {})
+        }
+        val scale = LocalDensity.current.fontScale
+        val short = maxHeight < 325.dp
+        val peer = ui.recent.firstOrNull { it.matches(ui.server, ui.code) }
+            ?.takeIf { overlay && maxHeight >= 368.dp && scale <= 1.3f && it.name.isNotBlank() }
+        val inline = short && maxWidth >= 420.dp * scale
+        val choiceInHeader = inline && maxWidth >= 500.dp * scale && scale <= 1.15f && !ui.saveFailed && !ui.readFailed
+        val shallow = choiceInHeader && maxHeight < 144.dp && maxWidth >= 540.dp * scale
+        val margin = when {
+            shallow -> 0.dp
+            short -> 4.dp
+            else -> 16.dp
+        }
+        @Composable fun hint(modifier: Modifier) {
+            Text(stringResource(R.string.connect_password_note), modifier,
+                style = if (short) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+                color = colors.onSurfaceVariant)
+        }
+        Surface(
+            modifier = Modifier.widthIn(max = if (inline) 600.dp else 462.dp)
+                .padding(margin).semantics { paneTitle = name },
+            shape = if (short) ControlShape else PanelCorner, color = colors.surface, border = thinBorder(),
+        ) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = if (short) 12.dp else 18.dp, vertical = if (short) 0.dp else 12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (shallow) 0.dp else if (short) 2.dp else 10.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (peer != null && this@BoxWithConstraints.maxWidth >= 360.dp) DesktopThumbnail(peer.os, peer.name)
+                    else if (scale <= 1.3f) Icon(painterResource(action.icon), null, Modifier.size(24.dp), tint = colors.primary)
+                    Column(Modifier.weight(1f)) {
+                        if (peer != null) Text(peer.name, Modifier.semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!overlay && !short) Text(name, Modifier.semantics { heading() },
+                            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                        Text(formatCode(ui.code),
+                            style = if (peer == null) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (peer == null) FontWeight.SemiBold else FontWeight.Normal)
+                        if (!short || ui.server.isNotBlank()) {
                             Text(ui.server.ifBlank { stringResource(R.string.connect_server_official) },
-                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
                     }
-                    OutlinedTextField(ui.password, vm::setPassword, Modifier.fillMaxWidth().focusRequester(focus),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { if (valid) submit() }),
-                        shape = RoundedCornerShape(8.dp), singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                        label = { Text(stringResource(R.string.connect_password)) })
-                    RememberChoice(ui, vm)
-                    Button(onClick = submit, enabled = valid, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        shape = ControlShape, colors = actionColors()) {
-                        Text(stringResource(R.string.connect_button))
+                    if (shallow) hint(Modifier.weight(1f))
+                    if (choiceInHeader) Box(Modifier.widthIn(max = 212.dp)) { RememberChoice(ui, vm) }
+                    if (overlay) IconButton(dismiss, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Default.Close, stringResource(R.string.mt_cancel))
+                    } else TextButton(dismiss) { Text(stringResource(R.string.session_cancel)) }
+                }
+                @Composable fun submitButton(modifier: Modifier) {
+                    PhoneButton({ if (valid) submit() }, modifier, enabled = valid, fullWidth = !inline) {
+                        Text(if (overlay) name else stringResource(R.string.connect_button), fontWeight = FontWeight.SemiBold)
                     }
                 }
+                // Keep the same editable node when the IME reduces the viewport. On a
+                // short landscape window place the action in the field's row.
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(ui.password, vm::setPassword, Modifier.weight(1f).focusRequester(focus)
+                        .semantics { if (!revealed) password() },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done,
+                            autoCorrectEnabled = false),
+                        keyboardActions = KeyboardActions(onDone = { if (valid) submit() }),
+                        colors = workspaceFieldColors(), shape = RoundedCornerShape(12.dp), singleLine = true,
+                        visualTransformation = if (revealed) VisualTransformation.None else PasswordVisualTransformation(),
+                        label = { Text(stringResource(R.string.connect_password), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        trailingIcon = {
+                            IconButton(onClick = { revealed = !revealed }, modifier = Modifier.size(48.dp)) {
+                                Icon(painterResource(if (revealed) R.drawable.ic_eye_off else R.drawable.ic_eye),
+                                    stringResource(if (revealed) R.string.connect_hide_password else R.string.connect_show_password))
+                            }
+                        },
+                    )
+                    if (inline) submitButton(Modifier.widthIn(min = 102.dp, max = 180.dp))
+                }
+                if (!shallow) hint(Modifier.padding(bottom = if (short) 8.dp else 0.dp))
+                if (!choiceInHeader) RememberChoice(ui, vm)
+                if (!inline) submitButton(Modifier.fillMaxWidth())
             }
         }
     }

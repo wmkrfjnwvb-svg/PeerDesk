@@ -2,4 +2,5 @@
 <paths>
     <!-- 诊断记录导出：cache/diag/ -->
     <cache-path name="diag" path="diag/" />
+    <cache-path name="outgoing" path="outgoing/" />
 </paths>

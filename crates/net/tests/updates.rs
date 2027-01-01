@@ -75,7 +75,7 @@ fn server(updates: Option<&Path>) -> (Server, SignalService) {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(ANY(), &id, &Policy::recommended()).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let signal = SignalService::start(node, None);
@@ -239,7 +239,7 @@ fn fake_server(behaviour: Behaviour) -> Server {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(ANY(), &id, &Policy::recommended()).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     tokio::spawn(async move {
@@ -294,7 +294,10 @@ async fn nothing_listening_is_an_error_not_unsupported() {
     let socket = std::net::UdpSocket::bind(ANY()).unwrap();
     let addr = socket.local_addr().unwrap();
     drop(socket);
-    let server = Server { addr, pin: None };
+    let server = Server {
+        addr: addr.into(),
+        pin: None,
+    };
     assert!(check(&client(), &server, &ask("abc", 1)).await.is_err());
 }
 
@@ -368,7 +371,7 @@ async fn too_many_downloads_at_once_get_busy() {
     for _ in 0..peerdesk_net::updates::MAX_DOWNLOADS {
         let node = client();
         let link = node
-            .connect(server.addr, server.pin.as_ref())
+            .connect(server.addr.socket().unwrap(), server.pin.as_ref())
             .await
             .unwrap();
         let (mut send, mut recv) = link.open_stream().await.unwrap();

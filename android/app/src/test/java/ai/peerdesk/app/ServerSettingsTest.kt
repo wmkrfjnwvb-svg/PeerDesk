@@ -17,6 +17,16 @@ class ServerSettingsTest {
 
     private fun restart(profile: String = local) = PeerDeskViewModel(app).apply { bindProfile(profile) }
 
+    @Test fun allAccountHttpsIsRejectedOnTheMainThreadBeforeNativeIo() {
+        assertTrue(app.mainLooper.isCurrentThread)
+        assertThrows(IllegalStateException::class.java) {
+            PeerDeskSite.call("GET", "/auth/methods", null, null)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            SelfHosted.login("relay.example.org", "https://console.example.org", "user", "test", 0)
+        }
+    }
+
     @Test fun settingsSurviveBeforeAnyConnectionAndAfterAnUnverifiedAttempt() {
         val vm = restart()
         assertEquals("", vm.ui.value.server)

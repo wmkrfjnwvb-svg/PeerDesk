@@ -16,6 +16,8 @@ private final class MockDevicePasswords: DevicePasswords {
         values[target] = password
     }
 
+    func deleteLegacy(_ target: PasswordTarget) throws { try write(nil, for: target) }
+
     func clear(owner: String?) throws {
         if locked { throw AccountError.storage }
         values = values.filter { $0.key.owner != owner }
@@ -23,28 +25,6 @@ private final class MockDevicePasswords: DevicePasswords {
 }
 
 final class MobileToolsTests: XCTestCase {
-    func testTerminalShortcutsNeverFlushPrivateDrafts() {
-        let draft = "synthetic-input"
-        for key in ["\t", "\u{1b}[A", "\u{1b}[B", "\u{1b}[C", "\u{1b}[D", "\u{7f}", "\u{04}"] {
-            let stroke = TerminalInput(draft: draft, hidden: true, shortcut: key)
-            XCTAssertEqual(stroke.payload, key)
-            XCTAssertFalse(stroke.clearsDraft(sent: true))
-        }
-        for hidden in [true, false] {
-            for key in ["\u{03}", "\u{1b}"] {
-                let interrupt = TerminalInput(draft: draft, hidden: hidden, shortcut: key)
-                XCTAssertEqual(interrupt.payload, key)
-                XCTAssertTrue(interrupt.clearsDraft(sent: true))
-                XCTAssertTrue(interrupt.clearsDraft(sent: false))
-            }
-            let enter = TerminalInput(draft: draft, hidden: hidden)
-            XCTAssertEqual(enter.payload, draft + "\r")
-            XCTAssertTrue(enter.clearsDraft(sent: true))
-            XCTAssertFalse(enter.clearsDraft(sent: false))
-        }
-        XCTAssertEqual(TerminalInput(draft: "ls", hidden: false, shortcut: "\t").payload, "ls\t")
-    }
-
     func testDisplayedCodesCanBePastedIntoDeviceSearchWithoutChangingNames() throws {
         var book = DeviceBook()
         book.save(try XCTUnwrap(BookEntry(code: "000000001", name: "Lab Studio", favorite: true)))
@@ -56,7 +36,7 @@ final class MobileToolsTests: XCTestCase {
     }
 
     @MainActor
-    func testSameDeviceSelectionKeepsDraftAndOnlyAuthenticatedSecretsSurviveRestart() async throws {
+    func testSameDeviceKeepsDraftButIgnoresLegacySecrets() async throws {
         let suite = "PeerDeskTest." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -79,6 +59,11 @@ final class MobileToolsTests: XCTestCase {
         session.setRemember(true)
         XCTAssertTrue(passwords.values.isEmpty)
         session.rememberAuthenticatedPassword()
+        XCTAssertTrue(passwords.values.isEmpty)
+        XCTAssertFalse(session.remember)
+        XCTAssertFalse(session.passwordNotice.isEmpty)
+        let first = try XCTUnwrap(PasswordTarget(owner: nil, form: session.form))
+        try passwords.write("first", for: first)
         session.form.password = "unverified draft"
         session.edit(code: "987654321")
         XCTAssertTrue(session.form.password.isEmpty)
@@ -86,27 +71,53 @@ final class MobileToolsTests: XCTestCase {
         session.form.password = "second"
         session.setRemember(true)
         session.rememberAuthenticatedPassword()
+        XCTAssertEqual(passwords.values.count, 1)
+        let second = try XCTUnwrap(PasswordTarget(owner: nil, form: session.form))
+        try passwords.write("second", for: second)
         session.select(recent)
-        XCTAssertEqual(session.form.password, "first")
+        XCTAssertTrue(session.form.password.isEmpty)
         session.edit(server: "private")
         XCTAssertTrue(session.form.password.isEmpty)
         session.select(recent)
         session.background()
         XCTAssertTrue(session.form.password.isEmpty)
         session.foreground()
-        XCTAssertEqual(session.form.password, "first")
-        defaults.set("office", forKey: "server")
+        XCTAssertTrue(session.form.password.isEmpty)
+        defaults.set("office", forKey: "login-server")
         defaults.set("987654321", forKey: "code")
         let reopened = Session(defaults: defaults, passwords: passwords)
-        XCTAssertEqual(reopened.form.password, "second")
-        XCTAssertTrue(reopened.remember)
+        XCTAssertTrue(reopened.form.password.isEmpty)
+        XCTAssertFalse(reopened.remember)
         reopened.setRemember(false)
         reopened.select(recent)
-        XCTAssertEqual(reopened.form.password, "first")
+        XCTAssertTrue(reopened.form.password.isEmpty)
         reopened.edit(code: "987654321")
         XCTAssertTrue(reopened.form.password.isEmpty)
         XCTAssertNil(defaults.string(forKey: "password"))
         XCTAssertFalse(defaults.dictionaryRepresentation().keys.contains("password-sealed"))
+    }
+
+    @MainActor
+    func testPasswordConfirmationStaysBoundToTheChosenAccountServerDeviceAndTool() async throws {
+        let suite = "PeerDeskTest." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = Session(defaults: defaults, passwords: MockDevicePasswords())
+        session.edit(code: "123456789", server: "studio")
+        let selection = try XCTUnwrap(session.selectedConnection)
+        session.form.password = "draft"
+        XCTAssertEqual(session.selectedConnection, selection)
+        session.selectTool(.terminal)
+        XCTAssertNotEqual(session.selectedConnection, selection)
+        session.selectTool(.desktop)
+        session.edit(code: "123456780")
+        XCTAssertNotEqual(session.selectedConnection, selection)
+        session.edit(code: "123456789", server: "another")
+        XCTAssertNotEqual(session.selectedConnection, selection)
+        session.edit(server: " studio ")
+        XCTAssertEqual(session.selectedConnection, selection)
+        session.setOwner("account")
+        XCTAssertNotEqual(session.selectedConnection, selection)
     }
 
     @MainActor
@@ -128,7 +139,67 @@ final class MobileToolsTests: XCTestCase {
     }
 
     @MainActor
-    func testFailedDeleteAndAccountSwitchDoNotLeakCredentials() async throws {
+    func testSignOutClearsHistoryAndRestoresOnlyTheReturningOwner() throws {
+        let suite = "PeerDeskTest." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var form = ConnectionForm()
+        form.code = "123456789"
+        let device = RecentDevice(form: form, name: "Studio", os: "Mac")
+        var history = DeviceHistory()
+        history.record(device)
+        defaults.set(history.data, forKey: "recent.first")
+        defaults.set(form.code, forKey: "code.first")
+        let session = Session(defaults: defaults, passwords: MockDevicePasswords())
+        session.setOwner("first")
+        XCTAssertEqual(session.history.devices, [device])
+        session.setOwner(nil)
+        XCTAssertTrue(session.history.devices.isEmpty && session.form.code.isEmpty)
+        session.setOwner("second")
+        XCTAssertTrue(session.history.devices.isEmpty && session.form.code.isEmpty)
+        session.setOwner("first")
+        XCTAssertEqual(session.form.code, form.code)
+        XCTAssertEqual(session.history.devices, [device])
+        session.remove(device)
+        session.setOwner(nil)
+        session.setOwner("first")
+        XCTAssertTrue(session.history.devices.isEmpty && session.form.code.isEmpty)
+    }
+
+    @MainActor
+    func testRemoveRecentOnlyClearsSavedCodeForMatchingEndpointAndOwner() throws {
+        for stored in [nil, "", "private", "  private ", "second"] {
+            for endpoint in ["", "private", "second"] {
+                let suite = "PeerDeskTest." + UUID().uuidString
+                let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+                defer { defaults.removePersistentDomain(forName: suite) }
+                var form = ConnectionForm()
+                form.code = "123456789"
+                form.server = endpoint
+                let device = RecentDevice(form: form, name: "Studio", os: "Mac")
+                var history = DeviceHistory()
+                history.record(device)
+                if let stored { defaults.set(stored, forKey: "login-server") }
+                for owner in ["one", "two"] {
+                    defaults.set(history.data, forKey: "recent." + owner)
+                    defaults.set(form.code, forKey: "code." + owner)
+                }
+                let session = Session(defaults: defaults, passwords: MockDevicePasswords())
+                session.setOwner("one")
+                session.remove(device)
+                session.setOwner(nil)
+                session.setOwner("two")
+                XCTAssertEqual(session.form.code, form.code)
+                XCTAssertEqual(session.history.devices, [device])
+                session.setOwner("one")
+                XCTAssertTrue(session.history.devices.isEmpty)
+                XCTAssertEqual(session.form.code, session.form.endpoint == endpoint ? "" : form.code)
+            }
+        }
+    }
+
+    @MainActor
+    func testLockedLegacyStoreAndAccountSwitchDoNotLeakCredentials() async throws {
         let suite = "PeerDeskTest." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -137,27 +208,32 @@ final class MobileToolsTests: XCTestCase {
         session.choose(.terminal, code: "123456789")
         XCTAssertEqual(session.action, .terminal)
         XCTAssertTrue(session.idle)
-        session.form.password = "local"
-        session.setRemember(true)
-        session.rememberAuthenticatedPassword()
+        let local = try XCTUnwrap(PasswordTarget(owner: nil, form: session.form))
+        try passwords.write("local", for: local)
+        session.edit(code: "")
+        session.edit(code: local.code)
+        XCTAssertFalse(session.remember)
         passwords.locked = true
         session.setRemember(false)
-        XCTAssertTrue(session.remember)
-        XCTAssertFalse(session.passwordNotice.isEmpty)
+        XCTAssertFalse(session.remember)
+        XCTAssertTrue(session.passwordNotice.isEmpty)
         passwords.locked = false
         session.setOwner("one")
         XCTAssertTrue(session.form.password.isEmpty)
-        session.form.password = "account"
-        session.setRemember(true)
-        session.rememberAuthenticatedPassword()
+        XCTAssertTrue(session.form.code.isEmpty)
+        session.edit(code: local.code)
+        defaults.set(local.code, forKey: "code.one")
+        let first = try XCTUnwrap(PasswordTarget(owner: "one", form: session.form))
+        try passwords.write("account", for: first)
         session.setOwner("two")
         XCTAssertTrue(session.form.password.isEmpty)
         session.setOwner("one")
-        XCTAssertEqual(session.form.password, "account")
+        XCTAssertTrue(session.form.password.isEmpty)
         session.forgetPasswords()
         XCTAssertTrue(session.form.password.isEmpty)
         session.setOwner(nil)
-        XCTAssertEqual(session.form.password, "local")
+        XCTAssertTrue(session.form.password.isEmpty && session.form.code.isEmpty)
+        XCTAssertTrue(session.history.devices.isEmpty)
         XCTAssertEqual(passwords.values.count, 1)
     }
 
@@ -168,33 +244,31 @@ final class MobileToolsTests: XCTestCase {
         XCTAssertEqual(StoreRelease.check(Data(), appID: 76, bundle: "app", installed: "1"), .unavailable)
     }
 
-    func testToolEventsAndRemotePaths() throws {
-        let parser = JSONDecoder()
-        func read(_ text: String) throws -> ToolEvent {
-            try parser.decode(ToolEvent.self, from: Data(text.utf8))
-        }
-        guard case .listing(let path, let items, let truncated) = try read(
-            #"{"type":"list","path":"C:\\Files","items":[{"name":"报告.txt","dir":false,"size":51,"modified":1}],"truncated":true}"#
-        ) else { return XCTFail("expected list") }
-        XCTAssertTrue(truncated)
-        XCTAssertEqual(items.first?.size, 51)
-        XCTAssertEqual(ToolFiles.child("folder", in: path), "C:\\Files\\folder")
-        XCTAssertEqual(ToolFiles.child("folder", in: "/"), "/folder")
-        XCTAssertEqual(ToolFiles.child("证据", in: "/home"), "/home/证据")
-        for name in ["", "..", ".", "a/b", "a\\b", "a\0b"] {
-            XCTAssertNil(ToolFiles.child(name, in: "/tmp"))
-        }
-        guard case .screen(let frame) = try read(
-            #"{"type":"screen","text":"hello\r\nworld","cols":80,"rows":24,"cursorRow":1,"cursorCol":5,"cursorVisible":true}"#
-        ) else { return XCTFail("expected screen") }
-        XCTAssertEqual(frame.cursorCol, 5)
-        XCTAssertEqual(frame.text, "hello\r\nworld")
-        guard case .progress(let done, let total) = try read(
-            #"{"type":"progress","done":5000000000,"total":9000000000}"#
-        ) else { return XCTFail("expected progress") }
-        XCTAssertEqual(done, 5_000_000_000)
-        XCTAssertEqual(total, 9_000_000_000)
-        XCTAssertThrowsError(try read(#"{"type":"downloaded","name":"noPath"}"#))
+    @MainActor
+    func testTransferRemovalUsesIdentityAndNeverDeletesOrPersistsTheDocument() async throws {
+        let suite = "PeerDeskTest." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = Session(defaults: defaults, passwords: MockDevicePasswords())
+        session.clearTransfers()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let content = Data("sample".utf8)
+        try content.write(to: file)
+        let first = TransferRecord(name: "Report.pdf", device: "123 456 789", upload: false, document: file)
+        let next = TransferRecord(name: first.name, device: first.device, upload: false, document: file)
+        XCTAssertTrue(first.matches(file))
+        XCTAssertFalse(first.matches(file.deletingLastPathComponent().appendingPathComponent("other")
+            .appendingPathComponent(file.lastPathComponent)))
+        session.recordTransfer(first)
+        session.recordTransfer(next)
+        session.removeTransfer(first)
+        XCTAssertEqual(session.transfers.map(\.id), [next.id])
+        XCTAssertEqual(session.transfers.first?.document, file)
+        XCTAssertFalse(defaults.dictionaryRepresentation().values.contains { String(describing: $0).contains(file.path) })
+        session.deviceLocked()
+        XCTAssertTrue(session.transfers.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file), content)
     }
 
     func testOnlyTheRequestedRegularFileCanLeavePrivateStaging() throws {

@@ -1,2 +1,99 @@
 "Touch instructions" = "Tap to click. Long press and release or tap with two fingers to right-click. Hold and move to drag. Swipe to pan, scroll with two fingers, or pinch to zoom.";
 "Direct" = "P2P";
+"Check the SMS code or request a new one." = "Check the SMS code or request a new one.";
+"Use a self-hosted server" = "Use a self-hosted server";
+"VIP membership" = "VIP membership";
+"Free plan" = "Free plan";
+"Expires" = "Expires";
+"Unlimited VIP relay" = "Unlimited VIP relay";
+"Relay left this month" = "Relay left this month";
+"P2P is preferred and uses no relay data." = "P2P is preferred and uses no relay data.";
+"6-digit SMS code" = "6-digit SMS code";
+"Mobile number (+86)" = "Mobile number (+86)";
+"Send code" = "Send code";
+"Check the number or try again in a minute." = "Check the number or try again in a minute.";
+"Signed in to this server" = "Signed in to this server";
+"HTTPS account URL" = "HTTPS account URL";
+"Username" = "Username";
+"Other signed-in devices" = "Other signed-in devices";
+"Remember in cloud" = "Remember in cloud";
+"Clear legacy passwords on this device" = "Clear legacy passwords on this device";
+"Only permanent passwords are saved to your selected server. Clearing legacy passwords leaves cloud passwords intact." = "Only permanent passwords are saved to your selected server. Clearing legacy passwords leaves cloud passwords intact.";
+"Only permanent passwords can be saved to your signed-in server." = "Only permanent passwords can be saved to your signed-in server.";
+"Password sync failed. Sign in to the selected server and use a permanent password." = "Password sync failed. Sign in to the selected server and use a permanent password.";
+"Cannot verify the official server yet. Try again in a minute." = "Cannot verify the official server yet. Try again in a minute.";
+"Could not connect securely. Check your network, the server certificate and support for TLS 1.3 with hybrid key exchange." = "Could not connect securely. Check your network, the server certificate and support for TLS 1.3 with hybrid key exchange.";
+"Change number" = "Change number";
+"Resend in %lld s" = "Resend in %lld s";
+"Resend" = "Resend";
+"5-character code" = "5-character code";
+"Verify and send SMS" = "Verify and send SMS";
+"Enter the letters and numbers shown. Case doesn’t matter." = "Enter the letters and numbers shown. Case doesn’t matter.";
+"Verification image" = "Verification image";
+"New image" = "New image";
+"Image unavailable. Request a new one." = "Image unavailable. Request a new one.";
+"Image expired. Request a new one." = "Image expired. Request a new one.";
+"Code incorrect or expired. Try the new image." = "Code incorrect or expired. Try the new image.";
+"Enter an 11-digit mainland China mobile number." = "Enter an 11-digit mainland China mobile number.";
+"Too many requests. Please try again later." = "Too many requests. Please try again later.";
+"Privacy and permissions" = "Privacy and permissions";
+"Remote access is paused" = "Remote access is paused";
+"You can review how PeerDesk uses your data offline. Sign-in, remote connections and update checks are paused." = "You can review how PeerDesk uses your data offline. Sign-in, remote connections and update checks are paused.";
+"Review privacy choices" = "Review privacy choices";
+"Your privacy in PeerDesk" = "Your privacy in PeerDesk";
+"When you sign in, PeerDesk verifies your account and syncs your device list. SMS sign-in sends your number to our SMS provider." = "When you sign in, PeerDesk verifies your account and syncs your device list. SMS sign-in sends your number to our SMS provider.";
+"Connecting uses network addresses and device codes to reach the device you choose. iOS asks separately if local network access is needed." = "Connecting uses network addresses and device codes to reach the device you choose. iOS asks separately if local network access is needed.";
+"You choose which files to transfer. Saving a remote password is optional." = "You choose which files to transfer. Saving a remote password is optional.";
+"Agree and continue" = "Agree and continue";
+"Not now" = "Not now";
+"Account and sign-in" = "Account and sign-in";
+"SMS sign-in uses your phone number and code. Alibaba Cloud delivers the message. PeerDesk does not read your messages. A refresh token in Keychain keeps you signed in." = "SMS sign-in uses your phone number and code. Alibaba Cloud delivers the message. PeerDesk does not read your messages. A refresh token in Keychain keeps you signed in.";
+"Connecting to a device" = "Connecting to a device";
+"PeerDesk exchanges network addresses and device codes to try a direct connection. If a relay is needed, the server tracks relay use for your plan. A self-hosted server is operated by its administrator." = "PeerDesk exchanges network addresses and device codes to try a direct connection. If a relay is needed, the server tracks relay use for your plan. A self-hosted server is operated by its administrator.";
+"Local network" = "Local network";
+"iOS may ask to reach a computer or server on the same network. If you decline, local connections may fail. You can change this later in iOS Settings." = "iOS may ask to reach a computer or server on the same network. If you decline, local connections may fail. You can change this later in iOS Settings.";
+"Files you choose" = "Files you choose";
+"Use the system picker to select a file. PeerDesk stages a temporary copy for transfer and asks you to confirm the upload. Downloads go to the destination you choose." = "Use the system picker to select a file. PeerDesk stages a temporary copy for transfer and asks you to confirm the upload. Downloads go to the destination you choose.";
+"Devices and saved passwords" = "Devices and saved passwords";
+"Your account syncs device names, codes and favorites. Your device type and last activity identify login sessions. If you remember a remote password, the selected account server stores it encrypted with the remote device fingerprint." = "Your account syncs device names, codes and favorites. Your device type and last activity identify login sessions. If you remember a remote password, the selected account server stores it encrypted with the remote device fingerprint.";
+"On this device" = "On this device";
+"Recent connections and preferences stay on this device. App Store builds may contact Apple to check for updates. Your privacy choice does not grant system permissions." = "Recent connections and preferences stay on this device. App Store builds may contact Apple to check for updates. Your privacy choice does not grant system permissions.";
+"Open full privacy policy" = "Open full privacy policy";
+"Withdraw consent" = "Withdraw consent";
+"Cancel" = "Cancel";
+"Pause remote access?" = "Pause remote access?";
+"Account sync, remote access and update checks will pause. This does not sign you out or delete data. You can agree again later." = "Account sync, remote access and update checks will pause. This does not sign you out or delete data. You can agree again later.";
+"Files only shares the item you select. Confirm before uploading." = "Files only shares the item you select. Confirm before uploading.";
+"SMS code sent" = "SMS code sent";
+"Only the file you choose will be shared." = "Only the file you choose will be shared.";
+"Remote sessions" = "Remote sessions";
+"Screen content, control input, terminal commands and file transfers travel between the connected devices. Only connect to devices you trust." = "Screen content, control input, terminal commands and file transfers travel between the connected devices. Only connect to devices you trust.";
+"Send SMS" = "Send SMS";
+"Mobile number" = "Mobile number";
+"SMS code" = "SMS code";
+"Sign in to PeerDesk" = "Sign in to PeerDesk";
+"11-digit mobile number" = "11-digit mobile number";
+"Case insensitive. Verify to send the SMS." = "Case insensitive. Verify to send the SMS.";
+"The 6-digit code is valid for 5 minutes." = "The 6-digit code is valid for 5 minutes.";
+"Enter the hostname or IP address of your own server." = "Enter the hostname or IP address of your own server.";
+
+"Could not read the saved password. Enter the remote password to continue." = "Could not read the saved password. Enter the remote password to continue.";
+
+"Unable to verify this device" = "Unable to verify this device";
+
+"Check that the other device is signed in and sharing its screen." = "Check that the other device is signed in and sharing its screen.";
+"Verifying your device…" = "Verifying your device…";
+"Enter password" = "Enter password";
+
+"Sign in to your server" = "Sign in to your server";
+
+"Check the server URL and the credentials set during installation." = "Check the server URL and the credentials set during installation.";
+
+"Next, enter the HTTPS account URL and sign in with the account created during installation." = "Next, enter the HTTPS account URL and sign in with the account created during installation.";
+
+"Switching servers signs you out on this device." = "Switching servers signs you out on this device.";
+
+"Sign in with the same account to see your devices." = "Sign in with the same account to see your devices.";
+
+"Signed out locally. The server could not be reached." = "Signed out locally. The server could not be reached.";
+"Use the PeerDesk server" = "Use the PeerDesk server";

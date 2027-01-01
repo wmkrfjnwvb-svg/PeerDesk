@@ -54,7 +54,11 @@ fn version_caption_has_version_and_commit() {
     let c = version_caption();
     assert!(c.starts_with('v') && c.contains(env!("PEERDESK_COMMIT")));
     assert_eq!(offer_caption(&manifest("abc1234", 5)), "v0.1.0 · abc1234");
-    assert_eq!(WEBSITE, "https://peerdesk.ai");
+}
+
+#[test]
+fn website_opens_the_official_homepage() {
+    assert_eq!(WEBSITE, "https://peerdesk.cn");
 }
 
 #[test]
@@ -325,7 +329,7 @@ fn stray_messages_do_not_corrupt_the_state() {
     let dummy = Job {
         data_dir: std::env::temp_dir(),
         server: Server {
-            addr: ([127, 0, 0, 1], 9).into(),
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9)).into(),
             pin: None,
         },
     };
@@ -349,7 +353,7 @@ fn an_unusable_data_directory_fails_cleanly() {
     let job = Job {
         data_dir: file,
         server: Server {
-            addr: ([127, 0, 0, 1], 9).into(),
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9)).into(),
             pin: None,
         },
     };
@@ -402,7 +406,7 @@ fn start_server(
         let node =
             Arc::new(Node::bind(([127, 0, 0, 1], 0).into(), &id, &Policy::recommended()).unwrap());
         let server = Server {
-            addr: node.local_addr().unwrap(),
+            addr: node.local_addr().unwrap().into(),
             pin: Some(id.fingerprint()),
         };
         let signal = peerdesk_net::service::SignalService::start(node, None);
@@ -436,7 +440,7 @@ fn updater_in(tmp: &Tmp) -> (Updater, Job) {
     let job = Job {
         data_dir: tmp.0.join("data"),
         server: Server {
-            addr: ([127, 0, 0, 1], 9).into(),
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9)).into(),
             pin: None,
         },
     };
@@ -602,7 +606,7 @@ fn automatic_checks_stay_quiet_but_clicks_report_problems() {
     // 连不上的服务器
     let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     let dead = Server {
-        addr: socket.local_addr().unwrap(),
+        addr: socket.local_addr().unwrap().into(),
         pin: None,
     };
     drop(socket);
@@ -632,7 +636,7 @@ fn automatic_checks_stay_quiet_but_clicks_report_problems() {
                 Node::bind(([127, 0, 0, 1], 0).into(), &id, &Policy::recommended()).unwrap(),
             );
             let server = Server {
-                addr: node.local_addr().unwrap(),
+                addr: node.local_addr().unwrap().into(),
                 pin: Some(id.fingerprint()),
             };
             tokio::spawn(async move {

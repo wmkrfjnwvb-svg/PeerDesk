@@ -15,7 +15,9 @@ jobs:
   simulator:
     if: inputs.for_bundle || (contains(github.event.head_commit.message, '[ios]') && !contains(github.event.head_commit.message, '[pkg]'))
     runs-on: macos-latest
-    timeout-minutes: 35
+    # A cold build and serial XCTest run can take 35 minutes before Xcode
+    # finishes writing its result bundle. Leave time to archive the app.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add aarch64-apple-ios-sim x86_64-apple-ios

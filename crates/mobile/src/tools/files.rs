@@ -22,7 +22,7 @@ pub(super) async fn run(link: &Link, worker: &mut Worker) -> Result<(), String> 
             }
         };
         let result = match command {
-            Command::Places | Command::List(_) => {
+            Command::Places | Command::List(_) | Command::CreateDir { .. } => {
                 let listing = listing(link, command, &worker.events);
                 tokio::select! {
                     () = crate::stopped(&mut worker.stop) => return Ok(()),
@@ -85,10 +85,15 @@ async fn monitor_transfer(
 }
 
 async fn listing(link: &Link, command: Command, events: &Events) -> Result<(), String> {
-    let request = if let Command::List(path) = command {
-        Request::List { path }
-    } else {
-        Request::Places
+    let request = match command {
+        Command::Places => Request::Places,
+        Command::List(path) => Request::List { path },
+        Command::CreateDir { dir, name } => Request::MakeDir { dir, name },
+        Command::Cancel
+        | Command::Download { .. }
+        | Command::Upload { .. }
+        | Command::Input(_)
+        | Command::Resize(..) => return Err("目录操作无效".into()),
     };
     let reply = browse::request(link, &request).await.map_err(display)?;
     match reply {
@@ -135,10 +140,14 @@ async fn listing(link: &Link, command: Command, events: &Events) -> Result<(), S
                 ),
             );
         }
-        Reply::Failed(reason) => return Err(reason),
-        Reply::Places(_) | Reply::Dirs(_) | Reply::Ready | Reply::Done => {
-            return Err("远程目录响应无效".into())
+        Reply::Done => {
+            let Request::MakeDir { name, .. } = request else {
+                return Err("远程目录响应无效".into());
+            };
+            events.send("created", format!(",\"name\":{}", string(&name)));
         }
+        Reply::Failed(reason) => return Err(reason),
+        Reply::Places(_) | Reply::Dirs(_) | Reply::Ready => return Err("远程目录响应无效".into()),
     }
     Ok(())
 }
@@ -236,6 +245,7 @@ async fn transfer(
         }
         Command::Places
         | Command::List(_)
+        | Command::CreateDir { .. }
         | Command::Input(_)
         | Command::Resize(..)
         | Command::Cancel => return Err("文件操作无效".into()),

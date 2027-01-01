@@ -72,12 +72,16 @@ pub fn mac_settings(
     unlock_hint: &str,
 ) {
     let w = win(p.dark);
-    // 固定大小：太窄时列表和开关会挤在一起
-    let width = 580.0;
-    let (outer, _) = ui.allocate_exact_size(vec2(width, 290.0), Sense::hover());
+    // 小窗把标注移到示意图下方，保留系统标题和开关的实际字号。
+    let below = ui.available_width() < 580.;
+    let size = if below {
+        vec2(460., 316.)
+    } else {
+        vec2(580., 290.)
+    };
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(outer.expand(4.0));
-    // 窗口留出右侧给箭头的提示
-    let window = Rect::from_min_size(outer.min, vec2(width - 120.0, 260.0));
+    let window = Rect::from_min_size(outer.min, vec2(460., 260.));
     painter.add(Shape::rect_filled(
         window.translate(vec2(0.0, 6.0)).expand(2.0),
         CornerRadius::same(12),
@@ -148,7 +152,7 @@ pub fn mac_settings(
                 Align2::LEFT_CENTER,
                 names.section,
                 FontId::proportional(11.5),
-                Color32::WHITE,
+                p.on_ink,
             );
         } else {
             painter.circle_filled(row.left_center() + vec2(10.0, 0.0), 5.0, w.bar);
@@ -235,7 +239,7 @@ pub fn mac_settings(
                 Align2::CENTER_CENTER,
                 egui_phosphor::regular::MONITOR,
                 FontId::proportional(11.0),
-                Color32::WHITE,
+                p.on_ink,
             );
             let _ = painter.text(
                 icon + vec2(16.0, 0.0),
@@ -265,29 +269,43 @@ pub fn mac_settings(
 
     // 箭头：从右侧的提示指向 PeerDesk 的开关；开关外一圈脉动的光圈
     if let (Some(toggle), false) = (target, granted) {
-        let t = ui.input(|i| i.time);
-        let pulse = 0.5 + 0.5 * (t * 3.0).sin();
-        #[allow(clippy::cast_possible_truncation)]
-        let pulse = pulse as f32;
+        let pulse = if ui.style().animation_time > 0. && ui.is_rect_visible(outer) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+            let t = ui.input(|i| i.time);
+            #[allow(clippy::cast_possible_truncation)]
+            let wave = (0.5 + 0.5 * (t * 3.0).sin()) as f32;
+            wave
+        } else {
+            0.5
+        };
         painter.circle_stroke(
             toggle,
             16.0 + 4.0 * pulse,
             Stroke::new(2.0_f32, p.ink.gamma_multiply(0.4 + 0.5 * pulse)),
         );
-        let tip = toggle + vec2(22.0, 10.0);
-        let from = pos2(outer.right() - 60.0, toggle.y + 60.0);
+        let (tip, from) = if below {
+            (
+                toggle + vec2(16., 17.),
+                pos2(outer.right() - 16., outer.bottom() - 38.),
+            )
+        } else {
+            (
+                toggle + vec2(22., 10.),
+                pos2(outer.right() - 60., toggle.y + 60.),
+            )
+        };
         painter.arrow(from, tip - from, Stroke::new(2.5_f32, p.ink));
-        let bubble = Rect::from_center_size(from + vec2(0.0, 18.0), vec2(112.0, 28.0));
+        let bubble =
+            Rect::from_center_size(pos2(outer.right() - 60., from.y + 18.), vec2(112.0, 28.0));
         painter.rect_filled(bubble, 8.0, p.ink);
         let _ = painter.text(
             bubble.center(),
             Align2::CENTER_CENTER,
             callout,
             FontId::proportional(12.5),
-            Color32::WHITE,
+            p.on_ink,
         );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(33));
     }
 }
 
@@ -322,5 +340,54 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn narrow_guide_contains_its_callout_with_legible_dark_text() {
+        let ctx = egui::Context::default();
+        super::super::theme::install(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        let names = mac_settings_names(15, true);
+        let p = Palette::DARK;
+        for w in [480., 525., 580., 800.] {
+            let frame = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, 500.))),
+                ..Default::default()
+            };
+            let out = ctx.run(frame, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.vertical_centered(|ui| {
+                            mac_settings(
+                                ui,
+                                &p,
+                                &names,
+                                names.screen,
+                                false,
+                                "Turn this on",
+                                "Unlock",
+                            )
+                        });
+                        assert!(
+                            ui.min_rect().width() <= w + 1.,
+                            "{} > {w}",
+                            ui.min_rect().width()
+                        );
+                    });
+            });
+            let mut hints = 0;
+            for item in out.shapes {
+                if let Shape::Text(t) = item.shape {
+                    if [names.section, "Turn this on"].contains(&t.galley.text()) {
+                        hints += 1;
+                        let bounds = t.visual_bounding_rect();
+                        assert!(bounds.left() >= 0. && bounds.right() <= w);
+                        assert_eq!(t.galley.job.sections[0].format.color, p.on_ink);
+                    }
+                }
+            }
+            assert_eq!(hints, 2);
+        }
     }
 }

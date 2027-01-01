@@ -1,4 +1,4 @@
-//! Main-thread C ABI for Swift. The session and decoder run on Rust workers. No worker borrows
+//! C ABI for Swift. Session handles belong to the main thread. The session and decoder run on Rust workers. No worker borrows
 //! the Swift session handle. The renderer is separately retained until the last decoder exits.
 #![allow(unsafe_code)]
 
@@ -7,7 +7,7 @@ mod decoder;
 mod tests;
 
 use crate::gesture::{Gestures, Phase, Touch, View};
-use crate::{apply, device_target, DecoderFactory, ScreenSink, Session, SinkFactory};
+use crate::{apply, session_target, DecoderFactory, ScreenSink, Session, SinkFactory};
 #[cfg(test)]
 use decoder::Packet;
 use decoder::{AppleDecoder, Output, Present, Release};
@@ -49,12 +49,50 @@ fn response(value: Option<String>) -> *mut c_char {
         .map_or(ptr::null_mut(), CString::into_raw)
 }
 
+// Isolated from session handles. Swift calls this on an HTTP worker with
+// caller-owned output storage. No Rust allocation or reference crosses back.
+#[no_mangle]
+unsafe extern "C" fn pd_account_request(
+    custom: bool,
+    method: *const c_char,
+    url: *const c_char,
+    bearer: *const c_char,
+    body: *const c_char,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    // Reject invalid arguments before consuming a single-use refresh token.
+    if out.is_null() || capacity < crate::account_http::CAPACITY {
+        return 0;
+    }
+    // SAFETY: Swift holds all four NUL-terminated UTF-8 strings for this call.
+    let (Some(method), Some(url), Some(bearer), Some(body)) = (unsafe {
+        (
+            copy_string(method),
+            copy_string(url),
+            copy_string(bearer),
+            copy_string(body),
+        )
+    }) else {
+        return 0;
+    };
+    let Some(bytes) = crate::account_http::request(custom, &method, &url, &bearer, &body) else {
+        return 0;
+    };
+    // SAFETY: The caller owns a distinct writable buffer with at least CAPACITY
+    // bytes. account_http::request bounds each response to that size.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+    bytes.len()
+}
+
 #[no_mangle]
 unsafe extern "C" fn pd_start(
     directory: *const c_char,
     server: *const c_char,
     code: *const c_char,
     password: *const c_char,
+    relay: *const c_char,
+    pin: *const c_char,
     context: usize,
     show: Present,
     release: Release,
@@ -65,13 +103,15 @@ unsafe extern "C" fn pd_start(
         show,
         release,
     });
-    // SAFETY: All four pointers have the call-scoped lifetime described above.
-    let (Some(dir), Some(server), Some(code), Some(password)) = (unsafe {
+    // SAFETY: All six pointers have the call-scoped lifetime described above.
+    let (Some(dir), Some(server), Some(code), Some(password), Some(relay), Some(pin)) = (unsafe {
         (
             copy_string(directory),
             copy_string(server),
             copy_string(code),
             copy_string(password),
+            copy_string(relay),
+            copy_string(pin),
         )
     }) else {
         return ptr::null_mut();
@@ -85,7 +125,7 @@ unsafe extern "C" fn pd_start(
     let sink: SinkFactory = Arc::new(|| Box::new(Direct));
     let session = Session::start_with(
         PathBuf::from(dir),
-        move || device_target(&server, &code),
+        move || session_target(&server, &code, relay, &pin),
         &password,
         sink,
         Some(decoder),
@@ -238,6 +278,15 @@ unsafe extern "C" fn pd_view_only(h: *mut Handle, enabled: bool) -> bool {
     true
 }
 
+#[no_mangle]
+unsafe extern "C" fn pd_switch_route(h: *mut Handle, relay: bool) -> bool {
+    // SAFETY: The UI thread owns the live handle for this call, as for pd_view_only.
+    let Some(h) = (unsafe { h.as_ref() }) else {
+        return false;
+    };
+    h.session.switch_route(relay)
+}
+
 use crate::tools::ToolSession;
 
 // 工具句柄与画面没有共享所有权。Swift 在主线程串行调用并在 stop 后清空指针。
@@ -247,15 +296,19 @@ unsafe extern "C" fn pd_tool_start(
     server: *const c_char,
     code: *const c_char,
     password: *const c_char,
+    relay: *const c_char,
+    pin: *const c_char,
     terminal: bool,
 ) -> *mut ToolSession {
-    // SAFETY: 调用者保证四个字符串在本次调用期间有效。工作线程只接收其副本。
-    let (Some(dir), Some(server), Some(code), Some(password)) = (unsafe {
+    // SAFETY: 调用者保证六个字符串在本次调用期间有效。工作线程只接收其副本。
+    let (Some(dir), Some(server), Some(code), Some(password), Some(relay), Some(pin)) = (unsafe {
         (
             copy_string(directory),
             copy_string(server),
             copy_string(code),
             copy_string(password),
+            copy_string(relay),
+            copy_string(pin),
         )
     }) else {
         return ptr::null_mut();
@@ -268,6 +321,8 @@ unsafe extern "C" fn pd_tool_start(
         server,
         code,
         password,
+        relay,
+        pin,
         terminal,
     )))
 }

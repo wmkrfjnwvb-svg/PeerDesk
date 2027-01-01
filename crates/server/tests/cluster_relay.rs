@@ -14,8 +14,7 @@
     clippy::panic
 )]
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -132,27 +131,8 @@ fn stop(node: ServerNode) {
 
 impl Spec {}
 
-fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut response = String::new();
-    let _ = stream.read_to_string(&mut response);
-    let status = response
-        .split(' ')
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_owned())
-        .unwrap_or_default();
-    (status, body)
-}
+mod common;
+use common::http;
 
 fn any() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
@@ -221,7 +201,7 @@ async fn paid_and_free_relays_billing_and_failover() {
     let server = |n: &ServerNode| {
         let info = n.signal().unwrap();
         Server {
-            addr: info.addr,
+            addr: info.addr.into(),
             pin: Some(info.fingerprint),
         }
     };
@@ -308,6 +288,9 @@ async fn paid_and_free_relays_billing_and_failover() {
     );
     assert_eq!(status, 200);
 
+    let free_session = common::login(f2.http, ADMIN, "");
+    let alternate = common::login(f3.http, ADMIN, "");
+    let paid_session = common::login(f2.http, ADMIN, &token);
     // 被控端在三个节点都登记
     let host_id = Identity::generate().unwrap();
     let host = Arc::new(Node::bind(any(), &host_id, &policy).unwrap());
@@ -316,7 +299,7 @@ async fn paid_and_free_relays_billing_and_failover() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // 会员：中继在付费节点 1 上
-    let vip = dial_via(&ctrl, &[s2], &device, PathPolicy::RelayOnly, &token)
+    let vip = dial_via(&ctrl, &[s2], &device, PathPolicy::RelayOnly, &paid_session)
         .await
         .unwrap();
     assert_eq!(vip.path, Route::Relay);
@@ -340,7 +323,7 @@ async fn paid_and_free_relays_billing_and_failover() {
     assert_eq!(logged, 1, "本月一个账本文件");
 
     // 免费用户：中继在免费节点上；免费额度 1 MB 用完后停止转发并通知
-    let free = dial_via(&ctrl, &[s2], &device, PathPolicy::RelayOnly, "")
+    let free = dial_via(&ctrl, &[s2], &device, PathPolicy::RelayOnly, &free_session)
         .await
         .unwrap();
     assert!(
@@ -369,7 +352,7 @@ async fn paid_and_free_relays_billing_and_failover() {
     // 控制端配置的节点 2 崩了：换集群里的其他节点连上
     stop(n2);
     let ctrl2 = Node::bind(any(), &Identity::generate().unwrap(), &policy).unwrap();
-    let failover = dial_via(&ctrl2, &[s2, s3, s1], &device, PathPolicy::Auto, "")
+    let failover = dial_via(&ctrl2, &[s2, s3, s1], &device, PathPolicy::Auto, &alternate)
         .await
         .unwrap();
     let _ = accepted.recv().await.unwrap();

@@ -1,15 +1,7 @@
 //! 无人值守（Windows 系统服务）。锁屏、登录和系统安全提示时能否共享屏幕取决于系统。
 //!
-//! 结构（设计见 `docs/research/G-unattended.md` 第 1.2–1.4 节）：
-//! - `peerdesk service run`：由服务管理器以 SYSTEM 身份启动，在 Session 0 里。它看不到桌面，
-//!   只负责监管：每 200 ms 看一次活动控制台会话，在那个会话里拉起 `peerdesk agent`，
-//!   会话换了（切换用户、远程登录）就结束旧代理、在新会话重拉；代理退出了就重拉。
-//!   看到代理写的 `sas.request` 就删掉并代发 Ctrl+Alt+Del（只有服务调用才有效）。
-//! - `peerdesk agent`：SYSTEM 身份、在用户的会话里，采集和注入线程跟着“当前输入桌面”走，
-//!   桌面可用性和权限由系统决定。被控逻辑和图形界面的被控完全一样。
-//! - `peerdesk service install|uninstall`：管理员运行（安装包调用），用系统自带的 `sc`、`reg`、
-//!   `icacls` 注册服务、允许服务模拟 SAS、把代理的数据目录收紧到只有 SYSTEM 和管理员能读
-//!   （里面有设备身份和无人值守密码）。
+//! 新安装使用登录后的桌面被控。旧服务没有账号会话，不再启动、安装或读取密码文件。
+//! 保留查询和卸载命令，以及会话监管逻辑的独立测试。
 //!
 //! 状态写在 `%ProgramData%\PeerDesk\status.txt`（普通用户可读，不含密码），界面靠它显示服务的设备码。
 //!
@@ -31,10 +23,7 @@ pub const SERVICE: &str = "PeerDesk";
 pub const STATUS_FILE: &str = "status.txt";
 /// 代理请求服务代发 Ctrl+Alt+Del 时创建的文件（在 [`agent_dir`] 里：普通用户写不进去）。
 pub const SAS_FILE: &str = "sas.request";
-/// 无人值守密码（在 [`agent_dir`] 里，只有 SYSTEM 和管理员能读）。
-pub const PASSWORD_FILE: &str = "unattended-password.txt";
-/// 无人值守密码最短长度：这台电脑任何时候都能被连，密码要够长。
-pub const MIN_PASSWORD: usize = 8;
+const SIGN_IN_REQUIRED: &str = "旧版无人值守密码已停用，请登录客户端，在访问设置中配置密码。";
 /// 监管周期。
 pub const TICK: Duration = Duration::from_millis(200);
 
@@ -418,34 +407,6 @@ impl SasDetector {
     }
 }
 
-/// 读无人值守密码；没设或太短时给出原因。
-///
-/// # Errors
-/// 没有设置密码。
-pub fn load_password(agent: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(agent.join(PASSWORD_FILE)).unwrap_or_default();
-    let password = text.trim().to_owned();
-    if password.chars().count() < MIN_PASSWORD {
-        return Err(format!(
-            "还没有设置无人值守密码（至少 {MIN_PASSWORD} 位）：以管理员身份运行 peerdesk service password 新密码"
-        ));
-    }
-    Ok(password)
-}
-
-/// 保存无人值守密码。
-///
-/// # Errors
-/// 太短，或写不了文件。
-pub fn save_password(agent: &Path, password: &str) -> Result<(), String> {
-    if password.chars().count() < MIN_PASSWORD {
-        return Err(format!("密码至少 {MIN_PASSWORD} 位"));
-    }
-    std::fs::create_dir_all(agent).map_err(|e| format!("建目录失败：{e}"))?;
-    std::fs::write(agent.join(PASSWORD_FILE), password)
-        .map_err(|e| format!("写密码失败（需要管理员身份）：{e}"))
-}
-
 /// 被控端的一个事件对状态的影响。被控停止时返回原因。
 fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
     match event {
@@ -482,15 +443,24 @@ fn agent_server(agent: &Path) -> Result<peerdesk_net::rendezvous::Server, String
         .map_err(|e| format!("无人值守服务器设置有误：{e}"))
 }
 
-/// 代理：用 `agent` 目录里的身份、服务器设置和密码当被控端，状态写到 `base`。
+/// 代理只能使用已授权会话提供的内存凭证。不得从旧密码文件恢复。
 /// 直到 `stop` 置位或被控停止。返回停止的原因。
-pub fn run_agent(base: &Path, agent: &Path, port: u16, stop: &AtomicBool) -> Result<(), String> {
+fn run_agent(
+    base: &Path,
+    agent: &Path,
+    port: u16,
+    stop: &AtomicBool,
+    session_password: Option<&str>,
+) -> Result<(), String> {
     let report = |status: &Status| {
         if let Err(e) = write_status(base, status) {
             log::warn!("无人值守：写状态失败：{e}");
         }
     };
-    let password = load_password(agent).inspect_err(|e| report(&Status::failed(e)))?;
+    let password = session_password
+        .filter(|s| s.chars().count() >= peerdesk_core::auth::TEMPORARY_LEN)
+        .ok_or_else(|| SIGN_IN_REQUIRED.to_owned())
+        .inspect_err(|e| report(&Status::failed(e)))?;
     let server = agent_server(agent).inspect_err(|e| report(&Status::failed(e)))?;
     let config = HostConfig {
         port,
@@ -498,28 +468,14 @@ pub fn run_agent(base: &Path, agent: &Path, port: u16, stop: &AtomicBool) -> Res
         server: Some(server),
         fps: 60,
     };
-    let host = start_host(config, &password, Arc::new(|| {}));
+    let host = start_host(config, password, Arc::new(|| {}));
     let mut status = Status {
         running: false,
         code: None,
         detail: "正在启动".into(),
     };
     report(&status);
-    let mut ticks = 0u32;
-    let mut current = password;
     while !stop.load(Ordering::Relaxed) {
-        // 管理员改了密码：之后的连接用新密码（每 2 秒看一次）
-        ticks = ticks.wrapping_add(1);
-        if ticks.is_multiple_of(10) {
-            match load_password(agent) {
-                Ok(p) if p != current => {
-                    log::info!("无人值守：密码已更新");
-                    host.set_password(&p);
-                    current = p;
-                }
-                Ok(_) | Err(_) => {}
-            }
-        }
         for event in host.poll() {
             if let Err(why) = apply(&mut status, event) {
                 report(&Status::failed(&why));
@@ -562,6 +518,15 @@ fn system_runner(command: &Command) -> Result<(bool, String), String> {
 
 /// `peerdesk service ...`。
 pub fn cmd_service(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    // 没有独立的服务账号授权时，不安装或启动登录前的旧代理，避免不断重拉。
+    match args.first().map(String::as_str) {
+        Some("install") => return Err(SIGN_IN_REQUIRED.into()),
+        Some("run") => {
+            mark_offline(&base_dir(), SIGN_IN_REQUIRED);
+            return Err(SIGN_IN_REQUIRED.into());
+        }
+        _ => {}
+    }
     service_with(
         args,
         out,
@@ -596,9 +561,6 @@ fn service_with(
                 out,
                 runner,
             )?;
-            if let Err(e) = load_password(&agent) {
-                let _ = writeln!(out, "注意：{e}");
-            }
             Ok(crate::EXIT_OK)
         }
         Some("uninstall") => {
@@ -606,14 +568,7 @@ fn service_with(
             let _ = std::fs::remove_file(base.join(STATUS_FILE));
             Ok(crate::EXIT_OK)
         }
-        Some("password") => {
-            let password = args
-                .get(1)
-                .ok_or("用法：peerdesk service password 新密码")?;
-            save_password(&agent, password)?;
-            let _ = writeln!(out, "已保存，几秒后生效。");
-            Ok(crate::EXIT_OK)
-        }
+        Some("password") => Err(SIGN_IN_REQUIRED.to_owned()),
         Some("status") => {
             match read_status(base) {
                 Some(s) => {
@@ -634,7 +589,7 @@ fn service_with(
             Ok(crate::EXIT_OK)
         }
         Some("run") => run_service(base),
-        _ => Err("用法：peerdesk service install|uninstall|password 新密码|status".into()),
+        _ => Err("用法：peerdesk service uninstall|status".into()),
     }
 }
 
@@ -702,7 +657,7 @@ pub fn cmd_agent(args: &[String], _: &mut dyn Write) -> Result<u8, String> {
     peerdesk_platform::winsession::set_follow_input_desktop(true);
     crate::local::set_sas_hook(sas_requester(agent_dir(&base).join(SAS_FILE)));
     let stop = AtomicBool::new(false);
-    run_agent(&base, &agent_dir(&base), AGENT_PORT, &stop).map(|()| crate::EXIT_OK)
+    run_agent(&base, &agent_dir(&base), AGENT_PORT, &stop, None).map(|()| crate::EXIT_OK)
 }
 
 /// 收到 Ctrl+Alt+Del 时在代理目录里写请求文件，服务看到后代发。

@@ -2,11 +2,11 @@
     <string name="device_control">Remote control</string>
     <string name="device_terminal">Terminal</string>
     <string name="device_files">Files</string>
-    <string name="device_save_failed">This phone could not save your password. Check the device lock settings.</string>
+    <string name="device_save_failed">Could not sync this password. Sign in to the selected server and use a permanent password.</string>
     <string name="device_all">All</string>
     <string name="device_starred">Favorites</string>
-    <string name="device_empty_title">Add a device</string>
-    <string name="device_empty_note">Save a name and a device code for quick access.</string>
+    <string name="device_empty_title">No saved devices</string>
+    <string name="device_empty_note">Save a device code and name to reconnect here.</string>
     <string name="device_no_favorites">No favorites yet</string>
     <string name="device_empty_search">No matching devices</string>
     <string name="device_search_note">Try another name or device code.</string>
@@ -27,13 +27,13 @@
     <string name="mobile_auto">System</string>
     <string name="mobile_light">Light</string>
     <string name="mobile_dark">Dark</string>
-    <string name="mobile_credentials">Saved passwords</string>
+    <string name="mobile_credentials">Legacy passwords on this device</string>
     <plurals name="mobile_credential_count">
-        <item quantity="one">Saved on this phone for %1$d device. Passwords never sync to your account.</item>
-        <item quantity="other">Saved on this phone for %1$d devices. Passwords never sync to your account.</item>
+        <item quantity="one">%1$d device · Stored only on this phone</item>
+        <item quantity="other">%1$d devices · Stored only on this phone</item>
     </plurals>
-    <string name="mobile_clear_credentials">Clear saved passwords</string>
-    <string name="mobile_clear_confirm">You will need to enter a password the next time you connect to each device.</string>
+    <string name="mobile_clear_credentials">Clear legacy passwords on this device</string>
+    <string name="mobile_clear_confirm">Cloud passwords are unaffected.</string>
     <string name="mobile_clear">Clear</string>
     <string name="mobile_gestures">Gestures and input</string>
     <string name="mobile_check">Check for updates</string>
@@ -49,12 +49,18 @@
     <string name="mobile_release_note">Updates are checked only when you tap the button. Android will ask before installing.</string>
     <string name="mobile_server_title">Connection server</string>
     <string name="mobile_official_reset">Use default server</string>
-    <string name="mobile_server_save_note">The server address is saved automatically. Account services use peerdesk.cn.</string>
     <string name="recent_remove_title">Remove from recent devices?</string>
     <string name="recent_remove_note">This also clears any password saved locally for this connection.</string>
     <string name="recent_remove_action">Remove</string>
     <string name="book_remove_cloud">This removes the device from your cloud list. Locally saved passwords are kept.</string>
     <string name="book_remove_local">This removes the device only from your local list. Saved passwords are kept.</string>
     <string name="recent_clear_filters">Clear search and filters</string>
-    <string name="recent_close_search">Close search</string>
+    <string name="server_address_invalid">Enter a self-hosted hostname or IP address, with an optional port.</string>
+    <string name="server_custom_note">Use the account created during installation.</string>
+    <string name="official_signal_host" translatable="false">signal.peerdesk.cn</string>
+    <string name="peer_verifying">Verifying your device…</string>
+    <string name="peer_unavailable">Unable to verify this device</string>
+    <string name="peer_check_host">Make sure the device is signed in to your account and ready to share its screen.</string>
+    <string name="peer_manual">Enter remote password</string>
+    <string name="device_read_failed">Could not read the saved password. Enter it manually to continue.</string>
 </resources>

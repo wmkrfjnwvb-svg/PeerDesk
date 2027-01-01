@@ -2,11 +2,11 @@
     <string name="device_control">远程控制</string>
     <string name="device_terminal">终端</string>
     <string name="device_files">文件</string>
-    <string name="device_save_failed">手机无法保存密码，请检查系统锁屏设置。</string>
+    <string name="device_save_failed">密码同步失败。请登录当前服务器账号，使用长期密码并检查网络。</string>
     <string name="device_all">全部</string>
     <string name="device_starred">收藏</string>
-    <string name="device_empty_title">添加常用设备</string>
-    <string name="device_empty_note">保存名称和设备码，下次就能从这里连接。</string>
+    <string name="device_empty_title">还没有常用设备</string>
+    <string name="device_empty_note">保存设备码和名称，下次可直接从这里连接。</string>
     <string name="device_no_favorites">暂无收藏</string>
     <string name="device_empty_search">未找到设备</string>
     <string name="device_search_note">请换个名称或设备码试试。</string>
@@ -27,13 +27,12 @@
     <string name="mobile_auto">跟随系统</string>
     <string name="mobile_light">浅色</string>
     <string name="mobile_dark">深色</string>
-    <string name="mobile_credentials">已记住的密码</string>
+    <string name="mobile_credentials">旧版本机密码</string>
     <plurals name="mobile_credential_count">
-        <item quantity="one">本机已为 %1$d 台设备保存密码，密码不会同步到账号。</item>
-        <item quantity="other">本机已为 %1$d 台设备保存密码，密码不会同步到账号。</item>
+        <item quantity="other">%1$d 台 · 密码仅保存在本机</item>
     </plurals>
-    <string name="mobile_clear_credentials">清除已记住的密码</string>
-    <string name="mobile_clear_confirm">下次连接每台设备时都需重新输入密码。</string>
+    <string name="mobile_clear_credentials">清除旧版本机密码</string>
+    <string name="mobile_clear_confirm">不会删除已同步到云端的密码。</string>
     <string name="mobile_clear">清除</string>
     <string name="mobile_gestures">手势与输入</string>
     <string name="mobile_check">检查更新</string>
@@ -49,12 +48,17 @@
     <string name="mobile_release_note">手动检查公开发布的安装包，安装前由系统请求确认。</string>
     <string name="mobile_server_title">连接服务器</string>
     <string name="mobile_official_reset">恢复官方服务器</string>
-    <string name="mobile_server_save_note">服务器地址会自动保存。账号服务始终使用 peerdesk.cn。</string>
     <string name="recent_remove_title">从最近连接中移除？</string>
     <string name="recent_remove_note">同时清除本机为这台设备保存的密码。</string>
     <string name="recent_remove_action">移除</string>
     <string name="book_remove_cloud">将从当前账号的云端设备簿删除这条记录。本机保存的密码会保留。</string>
     <string name="book_remove_local">仅从本机设备簿删除这条记录。已保存的密码会保留。</string>
     <string name="recent_clear_filters">清空搜索和筛选</string>
-    <string name="recent_close_search">关闭搜索</string>
+    <string name="server_address_invalid">请输入自建服务器的域名或 IP 地址，可附端口。</string>
+    <string name="server_custom_note">使用安装自建服务时创建的账号登录。</string>
+    <string name="peer_verifying">正在验证同账号设备…</string>
+    <string name="peer_unavailable">暂时无法验证这台设备</string>
+    <string name="peer_check_host">请确认对方已登录同一账号，并已开启远控或屏幕共享。</string>
+    <string name="peer_manual">输入远控密码</string>
+    <string name="device_read_failed">未能读取已保存的密码，可手动输入远控密码。</string>
 </resources>

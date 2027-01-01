@@ -6,7 +6,10 @@
 //! 标准的 QUIC 库不能给一条已有的连接换对端地址，所以直连和中继是两条独立的连接尝试，
 //! 这里选能用的那条。会话建立之后从中继切换到直连在应用层做（另建连接后把会话搬过去）。
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+mod endpoint;
+
+pub use endpoint::{ServerAddr, DEFAULT_PORT, OFFICIAL_HOST};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,7 +59,7 @@ const SHIM_KEEPALIVE: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Server {
     /// 地址。
-    pub addr: SocketAddr,
+    pub addr: ServerAddr,
     /// 服务器的证书指纹；给了就必须一致。
     pub pin: Option<Fingerprint>,
 }
@@ -64,10 +67,10 @@ pub struct Server {
 /// 官方服务器：桌面端、手机端没有填自己的服务器时用它（登记拿设备码、按设备码找设备），
 /// 崩溃报告、无人值守代理没有配置时也用它。地址只写在这里一处。
 ///
-/// 只有地址：连接时不额外发送任何用户信息（登记只带本机的候选地址，和自建服务器一样）。
+/// 连接时异步解析域名，登记只带本机的候选地址，和自建服务器一样。
 /// 不核对证书指纹：测试版服务器的证书还会更换；会话本身仍按设备指纹核对对方身份。
 pub const OFFICIAL_SERVER: Server = Server {
-    addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(47, 95, 203, 214), 4433)),
+    addr: ServerAddr::Official,
     pin: None,
 };
 
@@ -375,7 +378,7 @@ pub async fn upload_crash(
     server: &Server,
     report: &peerdesk_core::crash::Report,
 ) -> Result<(), NetError> {
-    let link = node.connect(server.addr, server.pin.as_ref()).await?;
+    let link = server.connect(node).await?;
     let (mut send, mut recv) = link.open_stream().await?;
     write_kind(&mut send, StreamKind::Crash).await?;
     let result = crate::stream::write_crash(&mut send, &mut recv, report).await;
@@ -431,7 +434,7 @@ async fn log_attempt(
     kind: StreamKind,
 ) -> Result<LogUpload, NetError> {
     use peerdesk_core::sessionlog::{status_text, STATUS_OK};
-    let link = node.connect(server.addr, server.pin.as_ref()).await?;
+    let link = server.connect(node).await?;
     let result = async {
         let (mut send, mut recv) = link.open_stream().await?;
         write_kind(&mut send, kind).await?;
@@ -464,11 +467,7 @@ pub async fn register_with(
     server: &Server,
     extra: Vec<Candidate>,
 ) -> Result<Registration, NetError> {
-    let link = Arc::new(
-        node.connect(server.addr, server.pin.as_ref())
-            .await
-            .map_err(unreachable)?,
-    );
+    let link = Arc::new(server.connect(node).await.map_err(unreachable)?);
     let (mut send, mut recv) = link.open_stream().await?;
     write_kind(&mut send, StreamKind::Signal).await?;
     let mut locals = extra;
@@ -790,10 +789,7 @@ pub async fn dial_with(
     let started = Instant::now();
     let mut last = NetError::Connect("没有配置服务器".into());
     for server in servers {
-        match node
-            .connect_within(server.addr, server.pin.as_ref(), SERVER_TIMEOUT)
-            .await
-        {
+        match server.connect_within(node, SERVER_TIMEOUT).await {
             Ok(signal) => {
                 let timing = DialTiming {
                     server_connect: started.elapsed(),
@@ -817,9 +813,7 @@ pub async fn dial_with(
 
 /// 问一个服务器集群里有哪些节点（用于故障切换）。节点的指纹来自这个已经核对过身份的服务器。
 pub async fn fetch_nodes(node: &Node, server: &Server) -> Result<Vec<Server>, NetError> {
-    let link = node
-        .connect_within(server.addr, server.pin.as_ref(), SERVER_TIMEOUT)
-        .await?;
+    let link = server.connect_within(node, SERVER_TIMEOUT).await?;
     let (mut send, mut recv) = link.open_stream().await?;
     write_kind(&mut send, StreamKind::Signal).await?;
     write_signal(&mut send, &SignalMsg::Nodes).await?;
@@ -831,7 +825,10 @@ pub async fn fetch_nodes(node: &Node, server: &Server) -> Result<Vec<Server>, Ne
     Ok(nodes
         .into_iter()
         .map(|(addr, pin, _)| Server {
-            addr,
+            // 集群也会返回本节点。用握手身份识别它，避免按 IP 重复登记和缓存旧地址。
+            addr: server
+                .addr
+                .cluster_member(addr, link.peer_fingerprint(), &pin),
             pin: Some(pin),
         })
         .collect())
@@ -915,6 +912,11 @@ async fn dial_on(
             relay,
             note,
         } => (device, addr, locals, you, punch, relay, note),
+        SignalMsg::LoginRequired => {
+            return Err(NetError::Connect(
+                "请先登录当前服务器，或重新登录已过期的账号".into(),
+            ))
+        }
         SignalMsg::NotFound => {
             return Err(NetError::Connect(match lookup {
                 Lookup::Device(_) => "设备不在线".into(),
@@ -1251,6 +1253,12 @@ async fn birthday(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn official_address_is_a_dns_endpoint_not_a_fixed_ip() {
+        assert_eq!(OFFICIAL_SERVER.addr.to_string(), "signal.peerdesk.cn");
+        assert_eq!(OFFICIAL_SERVER.addr.port(), 443);
+    }
 
     #[test]
     fn ipv6_preference_defaults_on() {

@@ -63,7 +63,7 @@ const RELAY_FIRST_UPGRADE: Duration = Duration::from_secs(1);
 pub const NODES_FILE: &str = "cluster-nodes.txt";
 
 /// 连谁。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ViewTarget {
     /// 直接连这个地址；给了指纹就核对。
     Addr {
@@ -83,6 +83,29 @@ pub enum ViewTarget {
         /// 会员令牌（空表示免费用户）。
         account: String,
     },
+}
+
+impl std::fmt::Debug for ViewTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Addr { addr, pin } => f
+                .debug_struct("Addr")
+                .field("addr", addr)
+                .field("pin", pin)
+                .finish(),
+            Self::Device {
+                server,
+                device,
+                policy,
+                ..
+            } => f
+                .debug_struct("Device")
+                .field("server", server)
+                .field("device", device)
+                .field("policy", policy)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// 一次访问的结果。
@@ -312,7 +335,7 @@ pub fn load_nodes(dir: &Path) -> Vec<Server> {
         .filter_map(|line| {
             let (addr, pin) = line.split_once(' ')?;
             Some(Server {
-                addr: addr.parse().ok()?,
+                addr: addr.parse::<SocketAddr>().ok()?.into(),
                 pin: Some(crate::identity::parse_hex(pin.trim()).ok()?),
             })
         })
@@ -326,7 +349,13 @@ pub fn load_nodes(dir: &Path) -> Vec<Server> {
 pub fn save_nodes(dir: &Path, nodes: &[Server]) -> std::io::Result<()> {
     let text: String = nodes
         .iter()
-        .filter_map(|n| Some(format!("{} {}\n", n.addr, to_hex(n.pin.as_ref()?))))
+        .filter_map(|n| {
+            Some(format!(
+                "{} {}\n",
+                n.addr.socket()?,
+                to_hex(n.pin.as_ref()?)
+            ))
+        })
         .collect();
     std::fs::write(dir.join(NODES_FILE), text)
 }
@@ -745,7 +774,12 @@ async fn one_session(
             policy,
             account,
         } => {
-            let servers = server_order(*server, load_nodes(data_dir));
+            // 历史缓存可能来自另一家自建服务器。带会话的连接只使用本次配置的种子。
+            let servers = if account.is_empty() {
+                server_order(*server, load_nodes(data_dir))
+            } else {
+                vec![*server]
+            };
             let dialed = match upgraded {
                 Some(dialed) => *dialed,
                 None => {
@@ -1055,7 +1089,7 @@ mod tests {
         let server_id = Identity::generate().unwrap();
         let server_node = Arc::new(Node::bind(any, &server_id, &policy).unwrap());
         let server = Server {
-            addr: server_node.local_addr().unwrap(),
+            addr: server_node.local_addr().unwrap().into(),
             pin: Some(server_id.fingerprint()),
         };
         let _signal = crate::service::SignalService::start(server_node, None);
@@ -1090,7 +1124,7 @@ mod tests {
         );
         assert!(free_limit_text(61).contains("约 2 分钟"));
         let s = |port: u16| Server {
-            addr: SocketAddr::from(([1, 2, 3, 4], port)),
+            addr: SocketAddr::from(([1, 2, 3, 4], port)).into(),
             pin: None,
         };
         let order = server_order(s(1), vec![s(2), s(1), s(3), s(2)]);
@@ -1103,7 +1137,7 @@ mod tests {
         };
         assert!(bind_for(&device).is_ipv6());
         let v4 = ViewTarget::Addr {
-            addr: s(1).addr,
+            addr: s(1).addr.socket().unwrap(),
             pin: None,
         };
         let v6 = ViewTarget::Addr {

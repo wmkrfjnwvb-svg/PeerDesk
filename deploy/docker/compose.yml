@@ -13,7 +13,7 @@ x-node: &node
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   ulimits:
-    nofile: 65536
+    nofile: ${PEERDESK_NOFILE:-65536}
 
 services:
   node1:

@@ -3,6 +3,94 @@ import XCTest
 @testable import PeerDesk
 
 final class ModelTests: XCTestCase {
+    func testDirectoryJoinsByCodeWithoutAddingHistory() throws {
+        let json = #"{"code":"000000001","name":"Alias","favorite":true,"group":["Office","Lab"]}"#
+        let entry = try JSONDecoder().decode(BookEntry.self, from: Data(json.utf8))
+        let book = try DeviceBook(entries: [entry])
+        let peer = try XCTUnwrap(BookEntry(code: "000000002", name: "Alias", favorite: false))
+        let list = book.including([entry, peer, peer])
+        XCTAssertEqual(list.devices.map(\.code), ["000000001", "000000002"])
+        var layout = DeviceOrganization()
+        layout.applyPaths(book)
+        XCTAssertEqual(layout.pathNames(entry.code), ["Office", "Lab"])
+        XCTAssertTrue(layout.visible(list.devices, selected: nil, filter: .recent, recent: []).isEmpty)
+        layout.applyPaths(DeviceBook())
+        XCTAssertTrue(layout.members.isEmpty)
+    }
+
+    func testFoldersSurviveRestartAndRemovalPreservesChildren() throws {
+        var layout = DeviceOrganization()
+        let work = try XCTUnwrap(layout.save("Work"))
+        let lab = try XCTUnwrap(layout.save("Lab", parent: work))
+        let design = try XCTUnwrap(layout.save("Design", parent: lab))
+        let nested = try XCTUnwrap(layout.save("Studio", parent: design))
+        XCTAssertNil(layout.save("Too deep", parent: nested))
+        XCTAssertNil(layout.save(" work "))
+        XCTAssertNil(layout.save("  "))
+        XCTAssertNil(layout.save(String(repeating: "X", count: 41)))
+        XCTAssertNil(layout.save("Broken", parent: "nonexistent"))
+        XCTAssertNotNil(layout.save("Lab"))
+        XCTAssertEqual(layout.save("Office", updating: work), work)
+        layout.move("123456789", to: work)
+        layout.move("987654321", to: nested)
+        XCTAssertEqual(layout.fullName(nested), "Office / Lab / Design / Studio")
+        XCTAssertEqual(layout.ordered.count, 5)
+        let data = try JSONEncoder().encode(layout)
+        XCTAssertEqual(try JSONDecoder().decode(DeviceOrganization.self, from: data), layout)
+        layout.remove(work)
+        XCTAssertNil(layout.members["123456789"])
+        XCTAssertEqual(layout.members["987654321"], nested)
+        XCTAssertEqual(layout.fullName(nested), "Lab (2) / Design / Studio")
+        layout.retain(DeviceBook())
+        XCTAssertTrue(layout.members.isEmpty)
+    }
+
+    func testGroupFiltersAndSortingRespectDeviceIdentity() throws {
+        var layout = DeviceOrganization()
+        let work = try XCTUnwrap(layout.save("Work"))
+        let lab = try XCTUnwrap(layout.save("Lab", parent: work))
+        let pc = try XCTUnwrap(BookEntry(code: "123456789", name: "Office", favorite: false))
+        let mac = try XCTUnwrap(BookEntry(code: "987654321", name: "Mac", favorite: true))
+        var form = ConnectionForm()
+        form.code = pc.code
+        let recent = [RecentDevice(form: form, name: "Office", os: "Windows")]
+        layout.move(pc.code, to: lab)
+        func show(_ group: String? = nil, _ filter: DeviceOrganization.Filter = .all) -> [BookEntry] {
+            layout.visible([pc, mac], selected: group, filter: filter, recent: recent)
+        }
+        XCTAssertEqual(show(), [mac, pc])
+        XCTAssertEqual(show(""), [mac])
+        XCTAssertEqual(show(work, .windows), [pc])
+        XCTAssertTrue(show(lab, .mac).isEmpty)
+        XCTAssertEqual(show(nil, .unknown), [mac])
+        XCTAssertEqual(show(nil, .recent), [pc])
+        layout.order = .code
+        XCTAssertEqual(show(), [pc, mac])
+        layout.descending = true
+        XCTAssertEqual(show(), [mac, pc])
+        layout.order = .name
+        XCTAssertEqual(show(), [pc, mac])
+        layout.order = .recent
+        XCTAssertEqual(show(), [pc, mac])
+        layout.move(pc.code, to: nil)
+        XCTAssertTrue(show(work).isEmpty)
+    }
+
+    func testBookSuggestionsFollowActiveServerAndNeverSaveAutomatically() throws {
+        var form = ConnectionForm()
+        form.code = "123456789"
+        let peer = RecentDevice(form: form, name: "Office", os: "Windows")
+        form.server = "studio.invalid"
+        let alternate = RecentDevice(form: form, name: "Home", os: "macOS")
+        var book = DeviceBook()
+        let items = [peer, alternate]
+        XCTAssertEqual(book.suggestions(in: items, endpoint: ""), [peer])
+        XCTAssertEqual(book.suggestions(in: items, endpoint: form.endpoint), [alternate])
+        XCTAssertTrue(book.devices.isEmpty)
+        book.save(try XCTUnwrap(BookEntry(code: peer.code, name: "My desk", favorite: false)))
+        XCTAssertTrue(book.suggestions(in: items, endpoint: form.endpoint).isEmpty)
+    }
+
     func testIdentityIsScopedToServerAndCode() {
         var form = ConnectionForm()
         form.code = "123-456 789"

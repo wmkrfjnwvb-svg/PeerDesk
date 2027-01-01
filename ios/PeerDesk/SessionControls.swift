@@ -1,9 +1,33 @@
 import Foundation
 
+enum DesktopPath: String, CaseIterable {
+    case direct = "Direct"
+    case relay = "Relay"
+}
+
+struct LinkSample: Decodable {
+    let rtt_ms: Int?
+    let fps: Int?
+    let loss_permille: Int?
+    let width: Int?
+    let height: Int?
+
+    // Unknown samples leave the meter unlit. Loss caps the latency rating.
+    var bars: Int {
+        guard let rtt = rtt_ms, rtt > 0 else { return 0 }
+        let loss = loss_permille ?? 0
+        if loss >= 50 || rtt >= 250 { return 1 }
+        if loss >= 20 || rtt >= 140 { return 2 }
+        if loss >= 5 || rtt >= 60 { return 3 }
+        return 4
+    }
+}
+
 enum SessionEvent: Decodable {
-    case connected(String?)
+    case connected(String?, String = "")
     case peer(String?, String?)
-    case quality(Int, Int)
+    case quality(LinkSample)
+    case switchFailed(String?)
     case reconnecting(Int)
     case viewOnly(Bool)
     case notice(String)
@@ -11,20 +35,21 @@ enum SessionEvent: Decodable {
     case unknown
 
     private enum Key: String, CodingKey {
-        case type, name, os, text, route, rtt_ms, fps, attempt, ok, restricted
+        case type, name, os, text, route, fingerprint, rtt_ms, fps, attempt, ok, restricted, why
     }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: Key.self)
         switch try fields.decode(String.self, forKey: .type) {
         case "connected":
-            self = .connected(try fields.decodeIfPresent(String.self, forKey: .route))
+            self = .connected(try fields.decodeIfPresent(String.self, forKey: .route), try fields.decodeIfPresent(String.self, forKey: .fingerprint) ?? "")
         case "peer":
             self = .peer(try fields.decodeIfPresent(String.self, forKey: .name),
                          try fields.decodeIfPresent(String.self, forKey: .os))
         case "quality":
-            self = .quality(try fields.decodeIfPresent(Int.self, forKey: .rtt_ms) ?? 0,
-                            try fields.decodeIfPresent(Int.self, forKey: .fps) ?? 0)
+            self = .quality(try LinkSample(from: decoder))
+        case "switch_failed":
+            self = .switchFailed(try fields.decodeIfPresent(String.self, forKey: .why))
         case "reconnecting":
             self = .reconnecting(try fields.decodeIfPresent(Int.self, forKey: .attempt) ?? 1)
         case "view_only":
@@ -88,7 +113,7 @@ struct SessionControls {
             }
         case .peer: authenticated = true
         case .ended: self = Self()
-        case .quality, .notice, .unknown: break
+        case .quality, .notice, .switchFailed, .unknown: break
         }
     }
 

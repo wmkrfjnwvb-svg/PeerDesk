@@ -8,6 +8,8 @@
 //! - [`gesture`]：触控到鼠标的状态机。
 //! - 解码器由平台层提供（Android 的 MediaCodec），Android 受助模式另启用 OpenH264。
 
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+mod account_http;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(test, target_os = "android"))]
@@ -40,7 +42,7 @@ use peerdesk_net::clipsync::ClipboardHandle;
 use peerdesk_net::controller::{LinkHook, LinkQuality};
 use peerdesk_net::reason::{Failure, Reason};
 use peerdesk_net::recorder::{RecordSetup, Retention};
-use peerdesk_net::rendezvous::{Lookup, PathPolicy, Server, OFFICIAL_SERVER};
+use peerdesk_net::rendezvous::{Lookup, Path as Route, PathPolicy, Server, OFFICIAL_SERVER};
 use peerdesk_net::viewer::{self, ViewEnv, ViewTarget};
 use peerdesk_net::{Identity, NetError, Node};
 use tokio::sync::watch;
@@ -49,7 +51,7 @@ pub use peerdesk_net::controller::{DecoderFactory, ScreenSink};
 pub use peerdesk_net::viewer::Summary;
 
 /// 服务器地址没写端口时用的端口（和桌面端一样）。
-pub const DEFAULT_PORT: u16 = 4433;
+pub use peerdesk_net::rendezvous::DEFAULT_PORT;
 /// 输入事件队列的长度：满了就丢（界面那边按键不会快到这个程度）。
 const INPUT_QUEUE: usize = 1024;
 
@@ -61,6 +63,8 @@ pub type SinkFactory = Arc<dyn Fn() -> Box<dyn ScreenSink> + Send + Sync>;
 pub enum Event {
     /// 连上了，开始握手。`route` 是直连还是中继，`detail` 是路径的说明（种类和往返时间）。
     Connected {
+        /// TLS peer, used only after the matching Peer event.
+        fingerprint: String,
         /// 直连还是中继。
         route: String,
         /// 路径说明。
@@ -84,6 +88,12 @@ pub enum Event {
         /// 原因的原文（界面放进详情）。
         why: String,
         /// 为什么在重连（界面按它说人话）。
+        reason: Reason,
+    },
+    /// 切换未成功，原连接仍在工作。
+    SwitchFailed {
+        to: Route,
+        why: String,
         reason: Reason,
     },
     /// 服务器的通知（例如免费额度用完），访问随之结束。
@@ -120,10 +130,10 @@ impl Event {
     #[must_use]
     pub fn to_json(&self) -> String {
         match self {
-            Self::Connected { route, detail } => format!(
-                "{{\"type\":\"connected\",\"route\":{},\"detail\":{}}}",
+            Self::Connected { route, detail, fingerprint } => format!(
+                "{{\"type\":\"connected\",\"route\":{},\"detail\":{},\"fingerprint\":{}}}",
                 json_string(route),
-                json_string(detail)
+                json_string(detail), json_string(fingerprint)
             ),
             Self::Peer { os, name } => format!(
                 "{{\"type\":\"peer\",\"os\":{},\"name\":{}}}",
@@ -160,6 +170,11 @@ impl Event {
                 json_string(why),
                 json_string(reason.code())
             ),
+            Self::SwitchFailed { to, why, reason } => format!(
+                r#"{{"type":"switch_failed","to":"{to:?}","why":{},"reason":{}}}"#,
+                json_string(why),
+                json_string(reason.code())
+            ),
             Self::Notice { text, reason } => format!(
                 "{{\"type\":\"notice\",\"text\":{},\"reason\":{}}}",
                 json_string(text),
@@ -176,12 +191,17 @@ impl Event {
 
 impl Event {
     /// 访问驱动的事件换成给界面的事件。剪贴板事件没有对应的（手机端第一版不同步剪贴板，
-    /// `ViewEnv::clipboard` 给的是 `None`，不会有这个事件），为 `None`；换路径没换成也是（手机端还没有
-    /// 换路径的按钮，不会发出要求）。
+    /// `ViewEnv::clipboard` 给的是 `None`，不会有这个事件），为 None。
     #[must_use]
     pub fn from_view(event: viewer::ViewEvent) -> Option<Self> {
         Some(match event {
-            viewer::ViewEvent::Connected { route, detail, .. } => Self::Connected {
+            viewer::ViewEvent::Connected {
+                route,
+                detail,
+                peer,
+                ..
+            } => Self::Connected {
+                fingerprint: peer,
                 route: format!("{route:?}"),
                 detail,
             },
@@ -203,8 +223,9 @@ impl Event {
                 reason: Reason::of_text(&text),
                 text,
             },
-            viewer::ViewEvent::Clipboard(_) | viewer::ViewEvent::SwitchFailed { .. } => {
-                return None
+            viewer::ViewEvent::Clipboard(_) => return None,
+            viewer::ViewEvent::SwitchFailed { to, why, reason } => {
+                Self::SwitchFailed { to, why, reason }
             }
         })
     }
@@ -252,6 +273,88 @@ pub fn device_target(server: &str, code: &str) -> Result<ViewTarget, String> {
     })
 }
 
+/// Resolve an outbound application session. Only the pinned service receives
+/// the device relay credential, even if a custom host resolves to the same IP.
+///
+/// # Errors
+/// Invalid address or code, or no scoped credential for the official service.
+pub fn device_target_with_relay(
+    server: &str,
+    code: &str,
+    relay: String,
+) -> Result<ViewTarget, String> {
+    let mut target = device_target(server, code)?;
+    if let ViewTarget::Device {
+        server, account, ..
+    } = &mut target
+    {
+        if server.addr == OFFICIAL_SERVER.addr {
+            // The native client obtains both values over the authenticated
+            // account API. The TLS pin must never be part of the wire token.
+            let (credential, pin) = relay
+                .split_once('@')
+                .ok_or_else(|| "请先登录官方账号，或在网络设置中选择自建服务器".to_owned())?;
+            let valid = credential.strip_prefix("r1.").is_some_and(|token| {
+                token.len() == 43
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            });
+            if !valid {
+                return Err("请先登录官方账号，或在网络设置中选择自建服务器".into());
+            }
+            let signal_pin = peerdesk_net::identity::parse_hex(pin)
+                .ok()
+                .filter(|fingerprint| {
+                    *fingerprint != [0; 32] && !pin.bytes().any(|b| b.is_ascii_uppercase())
+                })
+                .ok_or_else(|| "官方信令服务器指纹无效".to_owned())?;
+            server.pin = Some(signal_pin);
+            *account = credential.to_owned();
+        } else if relay.strip_prefix("s1.").is_some_and(|token| {
+            token.len() == 64
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        }) {
+            *account = relay;
+        }
+    }
+    Ok(target)
+}
+
+/// A restored password must only be presented to the authenticated device
+/// that supplied it, even if its public code was reassigned.
+///
+/// # Errors
+/// Invalid account, server, code or cloud password fingerprint.
+pub fn session_target(
+    server: &str,
+    code: &str,
+    relay: String,
+    pin: &str,
+) -> Result<ViewTarget, String> {
+    let mut target = device_target_with_relay(server, code, relay)?;
+    if !pin.is_empty() {
+        let ViewTarget::Device {
+            device, account, ..
+        } = &mut target
+        else {
+            return Err("无法确认设备身份".into());
+        };
+        if account.is_empty() {
+            return Err("请先登录以使用云端密码".into());
+        }
+        let fingerprint =
+            peerdesk_net::identity::parse_hex(pin).map_err(|_| "无法确认设备身份".to_owned())?;
+        if fingerprint == [0; 32] {
+            return Err("无法确认设备身份".into());
+        }
+        *device = Lookup::Device(fingerprint);
+    }
+    Ok(target)
+}
+
 fn resolve_server(server: &str) -> Result<Server, String> {
     let server = server.trim();
     if server.is_empty() {
@@ -278,10 +381,21 @@ fn resolve_server(server: &str) -> Result<Server, String> {
             if !port.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid());
             }
-            (host.trim_end(), port.parse::<u16>().map_err(|_| invalid())?)
+            (
+                host.trim_end(),
+                Some(port.parse::<u16>().map_err(|_| invalid())?),
+            )
         }
-        _ => (text, DEFAULT_PORT),
+        _ => (text, None),
     };
+    if peerdesk_net::rendezvous::ServerAddr::is_official_host(host, port) {
+        return Ok(OFFICIAL_SERVER);
+    }
+    let domain = host.trim_end_matches('.').to_ascii_lowercase();
+    if domain == "peerdesk.cn" || domain.ends_with(".peerdesk.cn") {
+        return Err(invalid());
+    }
+    let port = port.unwrap_or(DEFAULT_PORT);
     let addr = if let Ok(ip) = host.parse::<IpAddr>() {
         SocketAddr::new(ip, port)
     } else if host.starts_with('[') {
@@ -301,7 +415,10 @@ fn resolve_server(server: &str) -> Result<Server, String> {
             .next()
             .ok_or_else(|| format!("找不到服务器 {text}"))?
     };
-    Ok(Server { addr, pin: None })
+    Ok(Server {
+        addr: addr.into(),
+        pin: None,
+    })
 }
 
 /// 手机端给访问驱动的东西。
@@ -403,6 +520,7 @@ pub struct Session {
     input: tokio::sync::mpsc::Sender<InputEvent>,
     stop: watch::Sender<bool>,
     view: watch::Sender<(u16, u16)>,
+    switch: std::sync::Weak<viewer::PathSwitch>,
 }
 
 /// 手机端日志文件的大小上限（轮换一份，最多占两份）。比桌面端小：手机空间紧，导出时也要打进压缩包。
@@ -470,13 +588,15 @@ impl Session {
             view: view_rx,
             data_dir,
         };
+        let options = viewer::VisitOptions::default();
+        let switch = Arc::downgrade(&options.switch);
         let spawned = std::thread::Builder::new()
             .name("peerdesk-session".to_owned())
             .spawn(move || {
                 let event = match resolve() {
                     Ok(target) => {
                         peerdesk_net::note!(info, "手机端会话开始：{}", describe_target(&target));
-                        ended(run(target, auth, env, input_rx, stop_rx))
+                        ended(run(target, auth, env, input_rx, stop_rx, options))
                     }
                     Err(text) => Event::failed(text),
                 };
@@ -499,6 +619,7 @@ impl Session {
             input,
             stop,
             view,
+            switch,
         }
     }
 
@@ -518,6 +639,7 @@ impl Session {
             input,
             stop,
             view,
+            switch: std::sync::Weak::new(),
         }
     }
 
@@ -540,6 +662,19 @@ impl Session {
     #[must_use]
     pub fn set_view_only(&self, enabled: bool) -> bool {
         !*self.stop.borrow() && self.permission.lock().set(&self.input, enabled)
+    }
+
+    /// 后台建立新线路。返回 true 只表示要求已提交，最终结果由 Connected 或 SwitchFailed 告知。
+    #[must_use]
+    pub fn switch_route(&self, relay: bool) -> bool {
+        let Some(switch) = self.switch.upgrade() else {
+            return false;
+        };
+        if *self.stop.borrow() {
+            return false;
+        }
+        switch.request(if relay { Route::Relay } else { Route::Direct });
+        true
     }
 
     /// 显示画面的区域变了（像素）：被控端按这个大小编码，手机屏幕小就不用传大画面。0×0 表示不限。
@@ -631,6 +766,7 @@ fn run(
     env: MobileEnv,
     input: tokio::sync::mpsc::Receiver<InputEvent>,
     mut stop: watch::Receiver<bool>,
+    options: viewer::VisitOptions,
 ) -> Result<Summary, NetError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -652,7 +788,7 @@ fn run(
                 elapsed: started.elapsed(),
                 ..Summary::default()
             }),
-            r = viewer::drive(&node, &identity, &policy, target, auth, env, input) => r,
+            r = viewer::drive_with(&node, &identity, &policy, target, auth, env, input, options) => r,
         };
         node.close();
         let _ = tokio::time::timeout(Duration::from_millis(500), node.wait_idle()).await;

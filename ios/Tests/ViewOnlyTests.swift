@@ -35,6 +35,33 @@ final class ViewOnlyTests: XCTestCase {
         XCTAssertTrue(name.contains("…"))
     }
 
+    func testSwitchFailureLeavesAuthenticatedSessionAndTypingIntact() throws {
+        var state = SessionControls()
+        state.receive(.connected("Direct"))
+        state.receive(.viewOnly(false))
+        state.receive(.peer("Mac", "Mac"))
+        state.setTyping(true)
+        let id = state.inputID
+        let json = #"{"type":"switch_failed","to":"Relay","why":"Unavailable","reason":"offline"}"#
+        let event = try JSONDecoder().decode(SessionEvent.self, from: Data(json.utf8))
+        guard case .switchFailed(let why) = event else { return XCTFail("Unexpected event") }
+        XCTAssertEqual(why, "Unavailable")
+        state.receive(event)
+        XCTAssertTrue(state.acceptsKey(from: id))
+        state.receive(.connected("Relay"))
+        XCTAssertFalse(state.acceptsKey(from: id))
+    }
+
+    func testSignalReadsLatencyAndLossOnlyFromMeasurements() throws {
+        let json = #"{"type":"quality","rtt_ms":24,"fps":60,"loss_permille":20,"width":1280,"height":720}"#
+        let event = try JSONDecoder().decode(SessionEvent.self, from: Data(json.utf8))
+        guard case .quality(let sample) = event else { return XCTFail("Unexpected event") }
+        XCTAssertEqual(sample.bars, 2)
+        XCTAssertEqual(sample.height, 720)
+        let empty = try JSONDecoder().decode(LinkSample.self, from: Data("{}".utf8))
+        XCTAssertEqual(empty.bars, 0)
+    }
+
     private func policy(_ value: String) throws -> SessionEvent {
         let json = #"{"type":"view_only","restricted":\#(value)}"#
         return try JSONDecoder().decode(SessionEvent.self, from: Data(json.utf8))

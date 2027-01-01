@@ -1,17 +1,17 @@
 //! 首页以快速重连为主。设备管理页保留完整表格与分组操作。
 use super::{
-    device_menu, egui, history, icon, os_icon, radius, size, space, status_dot, text, theme, Act,
-    Align, Layout, OpenState, Palette, PeerOs, Strings, Weight,
+    device_menu, egui, history, icon, radius, size, space, status_dot, text, theme, Act, Align,
+    Layout, OpenState, Palette, PeerOs, Strings, Weight,
 };
 use egui::{pos2, vec2, Rect, Stroke, StrokeKind, Ui};
 use theme::{font, ControlSize};
 
 const HEIGHT: f32 = 154.;
-const GAP: f32 = space::S12;
-const MIN_WIDTH: f32 = 200.;
+const GAP: f32 = 2.;
+const MIN_WIDTH: f32 = 156.;
 
 fn columns(width: f32) -> u16 {
-    (2_u16..=4)
+    (2_u16..=5)
         .rev()
         .find(|&count| f32::from(count) * (MIN_WIDTH + GAP) <= width + GAP)
         .unwrap_or(1)
@@ -26,6 +26,22 @@ pub(super) fn grid(
     open: impl Fn(super::Id) -> OpenState,
     acts: &mut Vec<Act>,
 ) {
+    cards(ui, p, s, rows, available, open, acts, |ui, row, _, acts| {
+        device_menu::recent(ui, p, s, row.id, acts)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cards(
+    ui: &mut Ui,
+    p: &Palette,
+    s: &Strings,
+    rows: &[history::Row],
+    available: f32,
+    open: impl Fn(super::Id) -> OpenState,
+    acts: &mut Vec<Act>,
+    menu: impl Fn(&mut Ui, &history::Row, OpenState, &mut Vec<Act>),
+) {
     let count = columns(ui.available_width());
     let cols = usize::from(count);
     let limit = ((available + GAP) / (HEIGHT + GAP)).floor().max(1.) * (HEIGHT + GAP) - GAP;
@@ -37,9 +53,14 @@ pub(super) fn grid(
             .auto_shrink([false, true])
             .show_rows(ui, HEIGHT, rows.len().div_ceil(cols), |ui, range| {
                 let width = (ui.available_width() + GAP) / f32::from(count) - GAP;
+
+                let mut names = std::collections::HashMap::new();
+                for row in rows {
+                    *names.entry(row.title.as_str()).or_insert(0_usize) += 1;
+                }
                 for r in range {
                     ui.horizontal(|ui| {
-                        for row in rows.iter().skip(r * cols).take(cols) {
+                        for (col, row) in rows.iter().skip(r * cols).take(cols).enumerate() {
                             ui.push_id(row.id, |ui| {
                                 let (rect, hit) = ui
                                     .allocate_exact_size(vec2(width, HEIGHT), egui::Sense::click());
@@ -47,11 +68,100 @@ pub(super) fn grid(
                                     || hit.has_focus()
                                     || hit.context_menu_opened();
                                 let hover = theme::transition(ui, hit.id.with("recent"), hot);
-                                card_background(ui, p, rect, row.os, hover, hit.has_focus());
-                                header(ui, p, s, rect, row, acts);
-                                hit.context_menu(|ui| device_menu::recent(ui, p, s, row.id, acts));
+                                let paint = ui.painter();
+                                paint.rect_filled(rect, 10., p.row_hover.gamma_multiply(hover));
+                                if hit.has_focus() {
+                                    paint.rect_stroke(
+                                        rect,
+                                        10.,
+                                        Stroke::new(size::LINE_STRONG, p.ring),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+                                if col > 0 {
+                                    paint.vline(
+                                        rect.left(),
+                                        (rect.top() + 12.)..=(rect.bottom() - 39.),
+                                        Stroke::new(1.0_f32, p.line),
+                                    );
+                                }
+                                device(ui, row, rect.center_top() + vec2(0., 34.), 76.);
+                                let name = theme::middle_ellipsis(
+                                    ui,
+                                    &row.title,
+                                    width - 14.,
+                                    theme::font_id(font::BODY, Weight::Semibold),
+                                );
+                                paint.text(
+                                    rect.center_top() + vec2(0., 79.),
+                                    egui::Align2::CENTER_CENTER,
+                                    name.as_str(),
+                                    theme::font_id(font::BODY, Weight::Semibold),
+                                    p.ink,
+                                );
+                                let label: &str = if name != row.title
+                                    || names.get(row.title.as_str()).is_some_and(|n| *n > 1)
+                                {
+                                    &row.address
+                                } else if row.dot == history::Dot::Offline {
+                                    row.status
+                                } else {
+                                    &row.last
+                                };
+                                let label = theme::middle_ellipsis(
+                                    ui,
+                                    label,
+                                    width - 26.,
+                                    theme::font_id(font::CAPTION, Weight::Regular),
+                                );
+                                let sub = paint.layout_no_wrap(
+                                    label,
+                                    theme::font_id(font::CAPTION, Weight::Regular),
+                                    p.muted,
+                                );
+                                let at = rect.center_top() + vec2(-sub.size().x / 2. + 5., 100.);
+                                status_dot(paint, at - vec2(9., 0.), p, row.dot);
+                                paint.galley(at - vec2(0., sub.size().y / 2.), sub, p.muted);
                                 let state = open(row.id);
-                                actions(ui, p, s, rect, row, state, acts);
+                                hit.context_menu(|ui| menu(ui, row, state, acts));
+                                let actions_visible = hot
+                                    || state.remote
+                                    || state.files
+                                    || state.terminal
+                                    || ui.memory(|m| m.focused()).is_some_and(|id| {
+                                        ui.ctx()
+                                            .read_response(id)
+                                            .is_some_and(|r| rect.contains(r.rect.center()))
+                                    });
+                                {
+                                    // Keep hit regions stable even when a touch and a press arrive together.
+                                    let mut controls =
+                                        ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                                    controls.set_opacity(theme::transition(
+                                        ui,
+                                        hit.id.with("actions"),
+                                        actions_visible,
+                                    ));
+                                    let ui = &mut controls;
+                                    actions(ui, p, s, rect, row, state, acts);
+                                    let more_at = rect.right_top() + vec2(-17., 17.);
+                                    let mut top =
+                                        ui.new_child(egui::UiBuilder::new().max_rect(
+                                            Rect::from_center_size(more_at, vec2(32., 32.)),
+                                        ));
+                                    let more = theme::quiet_icon(
+                                        &mut top,
+                                        p,
+                                        icon::DOTS_THREE,
+                                        &s.more_actions.replace("{name}", &row.title),
+                                    );
+                                    let _ = egui::Popup::menu(&more)
+                                        .show(|ui| menu(ui, row, state, acts));
+                                }
+                                let _ = hit.clone().on_hover_text(format!(
+                                    "{}\n{}\n{}  ·  {}",
+                                    row.title, row.second, row.status, row.last_tip
+                                ));
                                 hit.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
@@ -68,111 +178,57 @@ pub(super) fn grid(
     });
 }
 
-fn card_background(ui: &Ui, p: &Palette, rect: Rect, os: PeerOs, hover: f32, focused: bool) {
-    let painter = ui.painter();
-    let border = if focused {
-        Stroke::new(size::LINE_STRONG, p.ring)
-    } else {
-        Stroke::new(size::LINE, theme::lerp(p.line, p.ring, hover))
+/// Local illustrations only. No remote screenshot is read or retained.
+pub(super) fn device(ui: &Ui, row: &history::Row, center: egui::Pos2, width: f32) {
+    let (key, bytes): (&str, &[u8]) = match row.os {
+        PeerOs::Linux => (
+            "server",
+            include_bytes!("../../../assets/devices/server.png"),
+        ),
+        PeerOs::Mac if row.title.to_ascii_lowercase().contains("book") => (
+            "laptop",
+            include_bytes!("../../../assets/devices/laptop.png"),
+        ),
+        PeerOs::Mac => (
+            "studio",
+            include_bytes!("../../../assets/devices/studio.png"),
+        ),
+        PeerOs::Windows if row.address.as_bytes().last().is_some_and(|v| v % 2 == 0) => (
+            "office",
+            include_bytes!("../../../assets/devices/office.png"),
+        ),
+        PeerOs::Windows | PeerOs::Unknown => (
+            "monitor",
+            include_bytes!("../../../assets/devices/monitor.png"),
+        ),
     };
-    let fill = theme::lerp(p.surface, p.accent.soft, hover * 0.4);
-    painter.rect_filled(rect, radius::PANEL, fill);
-    painter.rect_stroke(rect, radius::PANEL, border, StrokeKind::Inside);
-    painter.hline(
-        rect.shrink(space::S14).x_range(),
-        rect.bottom() - space::S48,
-        Stroke::new(size::LINE, p.line_soft),
-    );
-    device_icon(ui, p, rect.min + vec2(space::S14, space::S12), os);
-}
-
-/// 不采集桌面缩略图。用系统图标和不同的底色区分常用电脑。
-fn device_icon(ui: &Ui, p: &Palette, origin: egui::Pos2, os: PeerOs) {
-    let painter = ui.painter();
-    let (base, ink) = match os {
-        PeerOs::Windows => (p.accent.soft, p.accent.text),
-        PeerOs::Mac => (p.hover, p.ink),
-        PeerOs::Linux => (p.relay.soft, p.relay.text),
-        PeerOs::Unknown => (p.track, p.muted),
-    };
-    let tile = Rect::from_min_size(origin, egui::Vec2::splat(size::CONTROL_SMALL));
-    painter.rect_filled(tile, space::S8, base);
-    painter.text(
-        tile.center(),
-        egui::Align2::CENTER_CENTER,
-        os_icon(os),
-        theme::font_id(font::ICON_LARGE, Weight::Regular),
-        ink,
-    );
-}
-
-fn header(
-    ui: &mut Ui,
-    p: &Palette,
-    s: &Strings,
-    rect: Rect,
-    row: &history::Row,
-    acts: &mut Vec<Act>,
-) {
-    let at = |x, y| rect.min + vec2(x, y);
-    let right = rect.right() - space::S14;
-    let top = Rect::from_min_max(
-        at(56., 12.),
-        pos2(rect.right() - space::S6, rect.top() + 44.),
-    );
-    let mut head = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(top)
-            .layout(Layout::right_to_left(Align::Center)),
-    );
-    let more = theme::quiet_icon(
-        &mut head,
-        p,
-        icon::DOTS_THREE,
-        &s.more_actions.replace("{name}", &row.title),
-    );
-    let _ = egui::Popup::menu(&more).show(|ui| device_menu::recent(ui, p, s, row.id, acts));
-    let mut info = head.new_child(
-        egui::UiBuilder::new()
-            .max_rect(head.available_rect_before_wrap())
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    info.spacing_mut().item_spacing.x = space::S6;
-    let (dot, _) = info.allocate_exact_size(egui::Vec2::splat(size::DOT), egui::Sense::hover());
-    status_dot(ui.painter(), dot.center(), p, row.dot);
-    let color = if row.dot == history::Dot::Online {
-        p.direct.text
-    } else {
-        p.muted
-    };
-    info.add(
-        egui::Label::new(text(row.status, font::SMALL, Weight::Medium).color(color)).truncate(),
-    )
-    .on_hover_text(&row.status_detail);
-    let names = Rect::from_min_max(at(space::S14, 52.), pos2(right, rect.top() + 102.));
-    let mut details = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(names)
-            .layout(Layout::top_down(Align::LEFT)),
-    );
-    details.spacing_mut().item_spacing.y = space::S4;
-    let title = theme::middle_ellipsis(
-        &details,
-        &row.title,
-        names.width(),
-        theme::font_id(font::SUBTITLE, Weight::Semibold),
-    );
-    details
-        .add(egui::Label::new(text(title, font::SUBTITLE, Weight::Semibold)).truncate())
-        .on_hover_text(&row.title);
-    let line = if row.address.is_empty() {
-        row.last.clone()
-    } else {
-        format!("{}  ·  {}", row.address, row.last)
-    };
-    details
-        .add(egui::Label::new(text(line, font::SMALL, Weight::Regular).color(p.muted)).truncate())
-        .on_hover_text(format!("{}\n{}", row.second, row.last_tip));
+    let id = egui::Id::new(("device-illustration", key));
+    let ctx = ui.ctx();
+    let texture = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .or_else(|| {
+            let image = eframe::icon_data::from_png_bytes(bytes).ok()?;
+            let size = [
+                usize::try_from(image.width).ok()?,
+                usize::try_from(image.height).ok()?,
+            ];
+            let handle = ctx.load_texture(
+                key,
+                egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba),
+                egui::TextureOptions::LINEAR,
+            );
+            ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+            Some(handle)
+        });
+    if let Some(texture) = texture {
+        let bounds = Rect::from_center_size(center, vec2(width, width * 0.8));
+        ui.painter().image(
+            texture.id(),
+            bounds,
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            egui::Color32::WHITE,
+        );
+    }
 }
 
 fn actions(
@@ -256,6 +312,15 @@ fn actions(
         history::Primary::ViewReason => (s.view_reason, p.muted, Act::Reason(row.id)),
         history::Primary::Connect => (label, p.link(), Act::Connect(row.id)),
     };
+    let caption = if main.available_width() < 78. && s.lang == crate::gui::i18n::Lang::En {
+        if row.primary == history::Primary::ViewReason {
+            icon::INFO
+        } else {
+            icon::DESKTOP
+        }
+    } else {
+        caption
+    };
     let button = egui::Button::new(text(caption, small.font(), Weight::Semibold).color(color))
         .frame_when_inactive(false)
         .corner_radius(radius::CONTROL)
@@ -281,15 +346,16 @@ mod tests {
     };
 
     #[test]
-    fn responsive_grid_keeps_at_least_two_hundred_points_per_card() {
+    fn responsive_grid_uses_up_to_five_slots_without_clipping_shortcuts() {
         for (width, expected) in [
-            (320., 1),
-            (412., 2),
-            (623., 2),
-            (624., 3),
-            (835., 3),
-            (836., 4),
-            (1200., 4),
+            (310., 1),
+            (314., 2),
+            (470., 2),
+            (472., 3),
+            (630., 4),
+            (786., 4),
+            (788., 5),
+            (1200., 5),
         ] {
             assert_eq!(columns(width), expected);
         }
@@ -354,7 +420,7 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    vec2(MIN_WIDTH, HEIGHT + 20.),
+                    vec2(200., HEIGHT + 20.),
                 )),
                 events,
                 ..Default::default()
@@ -363,7 +429,7 @@ mod tests {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
-                        ui.set_width(MIN_WIDTH);
+                        ui.set_width(200.);
                         grid(
                             ui,
                             &Palette::LIGHT,

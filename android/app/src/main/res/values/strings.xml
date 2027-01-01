@@ -7,10 +7,10 @@
     <string name="connect_server_hint">host:port</string>
     <string name="connect_code">Device code</string>
     <string name="connect_password">Password</string>
-    <string name="connect_password_note">Use a temporary or security password.</string>
+    <string name="connect_password_note">Only permanent passwords can be saved to your signed-in server.</string>
     <string name="connect_button">Connect</string>
     <string name="connect_bad_code">The device code has 9 digits.</string>
-    <string name="connect_background_note">PeerDesk disconnects when you leave the app. Come back and connect again.</string>
+    <string name="connect_background_note">Leaving the app disconnects the session.</string>
     <string name="connect_ended_background">Disconnected because the app went to the background. Connect again to continue.</string>
     <string name="connect_no_surface">The display surface is not available. Close the app and open it again.</string>
 
@@ -59,7 +59,7 @@
 
     <!-- 连接页：服务器默认官方的，自己的服务器收在“高级”里；失败提示的按钮和详情 -->
     <string name="connect_server">Server address</string>
-    <string name="connect_server_note">Leave empty to use the official server. Only needed if you run your own PeerDesk server.</string>
+    <string name="connect_server_note">Switching servers signs you out on this device.</string>
     <string name="connect_server_official">PeerDesk server</string>
     <string name="connect_server_custom">Custom server · %1$s</string>
     <string name="action_retry">Try again</string>
@@ -107,11 +107,10 @@
     <string name="reason_cancelled_fix">You can connect again when needed.</string>
     <string name="reason_other_cause">Something unexpected went wrong.</string>
     <string name="reason_other_fix">Try again. If it keeps happening, send us the details.</string>
-    <string name="remember_password">Remember password</string>
+    <string name="remember_password">Remember in cloud</string>
     <string name="recent_devices">Recent devices</string>
     <string name="recent_all">Show all</string>
     <string name="recent_collapse">Show less</string>
-    <string name="recent_select">Use this device</string>
     <string name="recent_more">More options for %1$s</string>
     <string name="recent_remove">Remove from recent devices</string>
     <string name="view_only">View only</string>
@@ -120,4 +119,16 @@
     <string name="view_only_failed">Couldn’t switch modes. Try again.</string>
     <string name="view_only_resume">Resume control</string>
     <string name="view_only_active">View only · Tap the eye to resume control</string>
+    <string name="mt_follow_output">Return to latest output</string>
+    <string name="mt_terminal_tools">Terminal tools</string>
+    <string name="transfer_actions">More options for %1$s</string>
+    <string name="transfer_folder">Open containing folder</string>
+    <string name="transfer_open">Open file</string>
+    <string name="transfer_share">Share</string>
+    <string name="transfer_remove">Remove record</string>
+    <string name="transfer_remove_note">Only the transfer record will be removed. Files on both devices will stay intact.</string>
+    <string name="transfer_unavailable">File unavailable. It may have moved or access has expired.</string>
+    <string name="transfer_no_app">No app available for this action.</string>
+    <string name="transfer_open_with">Open with…</string>
+    <string name="transfer_share_error">Could not prepare the file. Check available space and try again.</string>
 </resources>

@@ -556,8 +556,9 @@ async fn disjoint_cipher_policies_cannot_connect() {
     );
     let addr = p.host_node.local_addr().unwrap();
     let (c, h) = tokio::join!(p.ctrl_node.connect(addr, None), p.host_node.accept());
-    assert!(matches!(c, Err(NetError::Connect(_))), "{c:?}");
-    assert!(matches!(h, Some(Err(NetError::Connect(_)))), "{h:?}");
+    // Both sides report TLS handshake_failure (alert 40) before any application data.
+    assert!(matches!(c, Err(NetError::Tls(_))), "{c:?}");
+    assert!(matches!(h, Some(Err(NetError::Tls(_)))), "{h:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

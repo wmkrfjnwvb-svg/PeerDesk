@@ -799,6 +799,54 @@ impl TermView {
         })
     }
 
+    /// Find literal text in the local grid, including scrollback and wrapped lines.
+    /// This deliberately bypasses mouse reporting and never writes to the remote PTY.
+    pub fn find_output(&mut self, query: &str, backward: bool, from_selection: bool) -> bool {
+        use peerdesk_term::alacritty_terminal::index::{Boundary, Direction};
+        use peerdesk_term::alacritty_terminal::term::search::RegexSearch;
+        if query.is_empty() {
+            self.clear_selection();
+            return false;
+        }
+        let mut literal = String::new();
+        for c in query.chars() {
+            if r"\.^$*+?()[]{}|".contains(c) {
+                literal.push('\\');
+            }
+            literal.push(c);
+        }
+        let Ok(mut search) = RegexSearch::new(&literal) else {
+            return false;
+        };
+        let term = self.emu.term_mut();
+        let last = Point::new(term.bottommost_line(), term.last_column());
+        let first = Point::new(term.topmost_line(), Column(0));
+        let range = term
+            .selection
+            .take()
+            .and_then(|sel| sel.to_range(term))
+            .filter(|_| from_selection);
+        let (origin, direction) = if backward {
+            (
+                range.map_or(last, |r| r.start.sub(term, Boundary::None, 1)),
+                Direction::Left,
+            )
+        } else {
+            (
+                range.map_or(first, |r| r.end.add(term, Boundary::None, 1)),
+                Direction::Right,
+            )
+        };
+        let Some(found) = term.search_next(&mut search, origin, direction, direction, None) else {
+            return false;
+        };
+        term.scroll_to_point(*found.start());
+        let mut sel = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
+        sel.update(*found.end(), Side::Right);
+        term.selection = Some(sel);
+        true
+    }
+
     /// 清掉选择。
     pub fn clear_selection(&mut self) {
         self.emu.term_mut().selection = None;

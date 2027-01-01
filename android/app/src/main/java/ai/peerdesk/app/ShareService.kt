@@ -23,6 +23,7 @@ import java.nio.ByteBuffer
 internal object HostNative {
     init { System.loadLibrary("peerdesk_mobile") }
     external fun start(dataDir: String, server: String, width: Int, height: Int, allowInput: Boolean): Long
+    external fun grant(handle: Long, current: String, next: String, remaining: Int)
     external fun frame(handle: Long, buffer: ByteBuffer, rowStride: Int, pixelStride: Int)
     external fun poll(handle: Long): String?
     external fun stop(handle: Long)
@@ -45,6 +46,18 @@ class ShareService : Service() {
         private val state = MutableStateFlow(HostStatus())
         internal val status: StateFlow<HostStatus> = state
 
+        internal fun lease(source: HostStatus, value: PeerLease?) {
+            val service = active ?: return
+            if (state.value !== source || source.phase != HostPhase.Waiting) return
+            service.worker.post {
+                if (service.handle != 0L && state.value === source) {
+                    HostNative.grant(service.handle, value?.current.orEmpty(), value?.next.orEmpty(), value?.remaining ?: 0)
+                }
+            }
+        }
+        internal var hostServer = ""
+            private set
+
         internal fun notificationsVisible(context: Context): Boolean {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return false
             return manager.areNotificationsEnabled() &&
@@ -55,6 +68,7 @@ class ShareService : Service() {
             if (active != null || pending != null || !notificationsVisible(context) ||
                 (input && !ShareInput.available())
             ) return false
+            hostServer = server.trim()
             pending = Approval(server, input, projection)
             state.value = HostStatus(HostPhase.Starting, controls = input)
             return try {
@@ -294,6 +308,7 @@ class ShareService : Service() {
             when (event.optString("type")) {
                 "ready" -> {
                     state.value = state.value.ready(event.getString("code"), event.getString("password"))
+                        .copy(fingerprint = event.getString("fingerprint"))
                     check(state.value.phase == HostPhase.Waiting)
                 }
                 "connected" -> {

@@ -10,7 +10,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,12 +22,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var accepted by mutableStateOf(false)
     private var covered by mutableStateOf(false)
     private var addedSecureFlag = false
     private val account: AccountModel by viewModels()
@@ -37,9 +44,30 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
+        accepted = hasConsent
         enableEdgeToEdge()
         setContent {
+            if (!accepted) {
+                MaterialTheme(colorScheme = if (isSystemInDarkTheme()) PeerDeskDarkColors else PeerDeskLightColors) {
+                    PrivacyWelcome {
+                        privacyChoices.edit().putBoolean("accepted", true).apply()
+                        accepted = true
+                        vm.onForeground()
+                    }
+                }
+                return@setContent
+            }
+            LaunchedEffect(Unit) {
+                kotlinx.coroutines.withContext(Dispatchers.IO) { applicationContext.expireShares() }
+            }
             val ui by vm.ui.collectAsStateWithLifecycle()
+            val host by ShareService.status.collectAsStateWithLifecycle()
+            val owner = account.owner?.session
+            LaunchedEffect(owner, ui.server, host) {
+                if (owner != null) repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    account.refreshWhileActive(ui.server, host)
+                }
+            }
             val dark = when (ui.appearance) {
                 Appearance.System -> isSystemInDarkTheme()
                 Appearance.Light -> false
@@ -61,9 +89,11 @@ class MainActivity : ComponentActivity() {
                         }
                         onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                     }
-                    when (ui.phase) {
-                        Phase.Connect -> HomeScreen(ui, vm, account)
-                        Phase.Session -> SessionScreen(ui, vm)
+                    CompositionLocalProvider(LocalReduceMotion provides ui.reduceMotion) {
+                        when (ui.phase) {
+                            Phase.Connect -> HomeScreen(ui, vm, account)
+                            Phase.Session -> SessionScreen(ui, vm)
+                        }
                     }
                     if (covered) {
                         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -87,7 +117,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.onForeground()
+        if (accepted) vm.onForeground()
         // 文件选择器返回时，工具页的安全标志仍然有效。
         if (addedSecureFlag) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         addedSecureFlag = false
@@ -96,56 +126,38 @@ class MainActivity : ComponentActivity() {
 
     /** 第一版：离开应用就断开，回来重新连（连接页会写明）。 */
     override fun onStop() {
-        if (!isChangingConfigurations) vm.onBackground()
+        if (accepted && !isChangingConfigurations) vm.onBackground()
         super.onStop()
-    }
-
-    /** 外接键盘：直接转给核心；系统键（返回、音量等）和核心不认识的键走系统默认。 */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (vm.sessionActive && event.keyCode !in SYSTEM_KEYS &&
-            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
-        ) {
-            if (vm.hardwareKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.downTime)) return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private companion object {
-        val SYSTEM_KEYS = setOf(
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
-            KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_HOME,
-            KeyEvent.KEYCODE_APP_SWITCH, KeyEvent.KEYCODE_SLEEP, KeyEvent.KEYCODE_WAKEUP,
-        )
     }
 }
 
 // Material 色彩角色在设备、远控和文件工具中共用。
 internal val PeerDeskLightColors = lightColorScheme(
-    primary = Color(0xFF195BC7), onPrimary = Color.White,
-    primaryContainer = Color(0xFFE5EFFF), onPrimaryContainer = Color(0xFF164FB5),
-    secondary = Color(0xFF536279), onSecondary = Color.White,
-    secondaryContainer = Color(0xFFE5EFFF), onSecondaryContainer = Color(0xFF164FB5),
+    primary = Color(0xFF2559DF), onPrimary = Color.White,
+    primaryContainer = Color(0xFFEAF0FF), onPrimaryContainer = Color(0xFF2559DF),
+    secondary = Color(0xFF606C7F), onSecondary = Color.White,
+    secondaryContainer = Color(0xFFEAF0FF), onSecondaryContainer = Color(0xFF2559DF),
     tertiary = Color(0xFF925103),
-    background = Color.White, onBackground = Color(0xFF182335),
-    surface = Color.White, onSurface = Color(0xFF182335),
-    surfaceContainerLow = Color(0xFFF6F8FA), surfaceContainer = Color(0xFFF6F8FA),
-    surfaceContainerHigh = Color.White, surfaceContainerHighest = Color(0xFFEEF2F7),
-    surfaceVariant = Color(0xFFEEF2F7), onSurfaceVariant = Color(0xFF536279),
-    outline = Color(0xFF77889D), outlineVariant = Color(0xFFDFE5EC),
-    error = Color(0xFFB62C43), errorContainer = Color(0xFFFFE8EC), onErrorContainer = Color(0xFF862238),
+    background = Color.White, onBackground = Color(0xFF181B23),
+    surface = Color.White, onSurface = Color(0xFF181B23),
+    surfaceContainerLow = Color(0xFFF6F7F9), surfaceContainer = Color(0xFFF6F7F9),
+    surfaceContainerHigh = Color.White, surfaceContainerHighest = Color(0xFFF2F4F8),
+    surfaceVariant = Color(0xFFF2F4F8), onSurfaceVariant = Color(0xFF606C7F),
+    outline = Color(0xFF79859A), outlineVariant = Color(0xFFE5E8EE),
+    error = Color(0xFFC33238), errorContainer = Color(0xFFFFE8EC), onErrorContainer = Color(0xFF862238),
 )
 
 internal val PeerDeskDarkColors = darkColorScheme(
-    primary = Color(0xFF98C1FF), onPrimary = Color(0xFF101722),
-    primaryContainer = Color(0xFF203D62), onPrimaryContainer = Color(0xFFBAD5FF),
-    secondary = Color(0xFFABBDD3), onSecondary = Color(0xFF101722),
-    secondaryContainer = Color(0xFF203D62), onSecondaryContainer = Color(0xFFBAD5FF),
-    tertiary = Color(0xFFFBC17A),
-    background = Color(0xFF101722), onBackground = Color(0xFFEDF3FC),
-    surface = Color(0xFF192332), onSurface = Color(0xFFEDF3FC),
-    surfaceContainerLow = Color(0xFF152030), surfaceContainer = Color(0xFF202E40),
-    surfaceContainerHigh = Color(0xFF202E40), surfaceContainerHighest = Color(0xFF293950),
-    surfaceVariant = Color(0xFF293950), onSurfaceVariant = Color(0xFFABBDD3),
-    outline = Color(0xFF8399B4), outlineVariant = Color(0xFF2F4055),
-    error = Color(0xFFFFA1AC), errorContainer = Color(0xFF48202D), onErrorContainer = Color(0xFFFFCCD3),
+    primary = Color(0xFF8CAAFF), onPrimary = Color(0xFF17191E),
+    primaryContainer = Color(0xFF27365C), onPrimaryContainer = Color(0xFFB3C9FF),
+    secondary = Color(0xFFABB2C0), onSecondary = Color(0xFF17191E),
+    secondaryContainer = Color(0xFF27365C), onSecondaryContainer = Color(0xFFB3C9FF),
+    tertiary = Color(0xFFF8B752),
+    background = Color(0xFF17191E), onBackground = Color(0xFFF6F7FA),
+    surface = Color(0xFF1E2128), onSurface = Color(0xFFF6F7FA),
+    surfaceContainerLow = Color(0xFF111319), surfaceContainer = Color(0xFF242831),
+    surfaceContainerHigh = Color(0xFF242831), surfaceContainerHighest = Color(0xFF292E38),
+    surfaceVariant = Color(0xFF292E38), onSurfaceVariant = Color(0xFFABB2C0),
+    outline = Color(0xFF8399B4), outlineVariant = Color(0xFF404654),
+    error = Color(0xFFFF9996), errorContainer = Color(0xFF48202D), onErrorContainer = Color(0xFFFFCCD3),
 )

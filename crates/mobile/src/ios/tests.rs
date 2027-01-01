@@ -93,6 +93,8 @@ fn missing_password_cannot_open_an_unauthenticated_session() {
             empty.as_ptr(),
             code.as_ptr(),
             empty.as_ptr(),
+            empty.as_ptr(),
+            empty.as_ptr(),
             0,
             show,
             release,
@@ -104,6 +106,7 @@ fn missing_password_cannot_open_an_unauthenticated_session() {
         assert!(!pd_text(h, dir.as_ptr()));
         assert!(!pd_key(h, 0x2a, true));
         assert!(!pd_view_only(h, true));
+        assert!(!pd_switch_route(h, true));
         pd_stop(h);
         pd_free_string(pd_poll(h));
     }
@@ -146,6 +149,7 @@ fn polling_and_input_are_safe_after_failure() {
         pd_free_string(tap);
         assert!(pd_touch(h, 0, ptr::null(), 0, 100).is_null());
         assert!(!pd_view_only(h, true));
+        assert!(!pd_switch_route(h, true));
         assert!(pd_touch(h, 0, &finger, 1, 200).is_null());
         let moved = Finger { x: 120., ..finger };
         let pan = pd_touch(h, 1, &moved, 1, 220);
@@ -177,6 +181,8 @@ fn invalid_strings_and_failed_identity_creation_release_the_renderer_once_per_st
                 server,
                 code.as_ptr(),
                 password.as_ptr(),
+                c"".as_ptr(),
+                c"".as_ptr(),
                 0,
                 show,
                 count_drop,
@@ -212,7 +218,15 @@ fn tools_validate_arguments_and_release_the_failure_message_and_session_once() {
         let null = ptr::null_mut();
         let empty = c"".as_ptr();
         let start = |code, password, terminal| {
-            pd_tool_start(dir.as_ptr(), server.as_ptr(), code, password, terminal)
+            pd_tool_start(
+                dir.as_ptr(),
+                server.as_ptr(),
+                code,
+                password,
+                empty,
+                empty,
+                terminal,
+            )
         };
         assert!(start(ptr::null(), password.as_ptr(), false).is_null());
         assert!(start(empty, password.as_ptr(), false).is_null());
@@ -249,4 +263,39 @@ fn tools_validate_arguments_and_release_the_failure_message_and_session_once() {
     }
     drop(file);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn https_rejects_missing_input_or_insufficient_output_before_network() {
+    let empty = c"".as_ptr();
+    let mut buffer = vec![7; crate::account_http::CAPACITY];
+    // SAFETY: All non-null strings live throughout each invocation. The
+    // writable output buffer is distinct and has the advertised capacity.
+    unsafe {
+        assert_eq!(
+            pd_account_request(
+                false,
+                ptr::null(),
+                empty,
+                empty,
+                empty,
+                buffer.as_mut_ptr(),
+                buffer.len()
+            ),
+            0
+        );
+        assert_eq!(
+            pd_account_request(
+                true,
+                empty,
+                empty,
+                empty,
+                empty,
+                buffer.as_mut_ptr(),
+                buffer.len() - 1
+            ),
+            0
+        );
+    }
+    assert!(buffer.into_iter().all(|b| b == 7));
 }

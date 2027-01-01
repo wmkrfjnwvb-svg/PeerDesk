@@ -10,7 +10,7 @@ use peerdesk_net::Fingerprint;
 use super::i18n::Strings;
 
 /// 没写端口时用的端口。
-pub const DEFAULT_PORT: u16 = 4433;
+pub use peerdesk_net::rendezvous::DEFAULT_PORT;
 
 /// 控制端要连到哪里（和手机端共用，见 `peerdesk_net::viewer`）。
 pub use peerdesk_net::viewer::ViewTarget as Target;

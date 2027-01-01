@@ -24,6 +24,10 @@ use crate::{json_string, ScreenSink};
 enum Command {
     Places,
     List(String),
+    CreateDir {
+        dir: String,
+        name: String,
+    },
     Upload {
         local: PathBuf,
         remote: String,
@@ -63,6 +67,12 @@ impl Command {
         match op {
             "places" => Some(Self::Places),
             "list" if path(a) => Some(Self::List(a.to_owned())),
+            "mkdir" if path(a) && !b.trim().is_empty() && check_name(b).is_ok() => {
+                Some(Self::CreateDir {
+                    dir: a.to_owned(),
+                    name: b.to_owned(),
+                })
+            }
             "upload"
                 if local(a)
                     && path(b)
@@ -139,11 +149,13 @@ impl ToolSession {
         server: String,
         code: String,
         password: String,
+        relay: String,
+        pin: String,
         terminal: bool,
     ) -> Self {
         Self::start_with(
             directory,
-            move || crate::device_target(&server, &code),
+            move || crate::session_target(&server, &code, relay, &pin),
             password,
             terminal,
         )
@@ -279,7 +291,13 @@ impl Worker {
                     .ok_or_else(|| "工具连接未建立，请检查网络和对方版本".to_owned())?
             }
         };
-        self.events.send("ready", String::new());
+        self.events.send(
+            "ready",
+            format!(
+                ",\"fingerprint\":\"{}\"",
+                peerdesk_net::identity::to_hex(link.peer_fingerprint())
+            ),
+        );
         let active = async {
             if terminal {
                 terminal::run(&link, &mut self).await

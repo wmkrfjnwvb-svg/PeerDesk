@@ -30,7 +30,7 @@ fn world() -> World {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(any(), &id, &Policy::recommended()).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     World {
@@ -268,9 +268,9 @@ async fn cable(to: SocketAddr) -> Cable {
 #[tokio::test(flavor = "multi_thread")]
 async fn dead_host_goes_offline_within_the_idle_timeout() {
     let w = world();
-    let wire = cable(w.server.addr).await;
+    let wire = cable(w.server.addr.socket().unwrap()).await;
     let via_cable = Server {
-        addr: wire.addr,
+        addr: wire.addr.into(),
         pin: w.server.pin,
     };
     let (host, host_id) = node();
@@ -310,7 +310,7 @@ async fn dead_host_goes_offline_within_the_idle_timeout() {
 async fn raw(server: &Server) -> (peerdesk_net::Link, quinn::SendStream, quinn::RecvStream) {
     let (node, _) = node();
     let link = node
-        .connect(server.addr, server.pin.as_ref())
+        .connect(server.addr.socket().unwrap(), server.pin.as_ref())
         .await
         .unwrap();
     // 节点要活到测试结束：交给后台任务保管
@@ -462,7 +462,7 @@ fn stand(old: bool) -> Stand {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(any(), &id, &Policy::recommended()).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let (watches, connections) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -610,7 +610,7 @@ async fn an_unreachable_server_is_reported_and_retried() {
         s.local_addr().unwrap()
     };
     let (watcher, mut events, _node) = watcher(Server {
-        addr: dead,
+        addr: dead.into(),
         pin: None,
     });
     watcher.set(&[[1; 32]]);
@@ -673,7 +673,7 @@ async fn a_server_that_answers_nonsense_is_reported_as_lost() {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(any(), &id, &Policy::recommended()).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     tokio::spawn(async move {

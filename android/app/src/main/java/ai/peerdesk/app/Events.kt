@@ -5,7 +5,8 @@ import org.json.JSONObject
 
 /** Rust 核心发来的事件（见 crates/mobile/src/lib.rs 的 `Event::to_json`）。 */
 sealed interface CoreEvent {
-    data class Connected(val route: Route, val detail: String) : CoreEvent
+    data class SwitchFailed(val to: Route, val reason: Reason) : CoreEvent
+    data class Connected(val route: Route, val detail: String, val fingerprint: String = "") : CoreEvent
     data class Peer(val os: PeerOs, val name: String) : CoreEvent
     data class ViewOnly(val restricted: Boolean?) : CoreEvent
     data class Quality(
@@ -39,6 +40,13 @@ fun parseEvent(line: String?): CoreEvent? {
     return try {
         val o = JSONObject(line)
         when (o.optString("type")) {
+            "switch_failed" -> CoreEvent.SwitchFailed(
+                when (o.optString("to")) {
+                    "Direct" -> Route.Direct
+                    "Relay" -> Route.Relay
+                    else -> return null
+                }, Reason.of(o.optString("reason")),
+            )
             "connected" -> CoreEvent.Connected(
                 route = when (o.optString("route")) {
                     "Direct" -> Route.Direct
@@ -46,6 +54,7 @@ fun parseEvent(line: String?): CoreEvent? {
                     else -> Route.Unknown
                 },
                 detail = o.optString("detail"),
+                fingerprint = o.optString("fingerprint"),
             )
             "view_only" -> CoreEvent.ViewOnly(o.opt("restricted") as? Boolean)
             "peer" -> CoreEvent.Peer(

@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { usePolled } from "./api.jsx";
-import { DataTable, Metrics, PageTitle } from "./ui.jsx";
+import { DataTable, Icon, PageTitle } from "./ui.jsx";
 
 const STATES = { alive: "在线", suspect: "心跳异常", dead: "离线" };
 const ROLES = [["paid", "付费集群"], ["free", "免费集群"]];
@@ -46,20 +47,41 @@ function Group({ title, nodes }) {
 export default function Cluster() {
   const poll = usePolled("/api/cluster");
   const nodes = poll.data?.nodes ?? [];
-  const other = nodes.filter(n => !ROLES.some(([key]) => n.role === key));
-  const counts = Object.entries(STATES).map(([key, label]) =>
-    [label, nodes.filter(n => n.state === key).length, key]
-  );
+  const [filter, select] = useState("nodes");
+  const status = n => Object.hasOwn(STATES, n.state) ? n.state : "unknown";
+  const options = [["nodes", "全部节点"], ...Object.entries(STATES)];
+  if (nodes.some(n => status(n) === "unknown") || filter === "unknown") {
+    options.push(["unknown", "状态未知"]);
+  }
+  const visible = filter === "nodes" ? nodes : nodes.filter(n => status(n) === filter);
+  const groups = [...ROLES, ["other", "未分类"]].map(([key, title]) => {
+    const members = visible.filter(n => key === "other"
+      ? !ROLES.some(([role]) => role === n.role) : n.role === key);
+    return { key, title, members };
+  });
   return (
     <>
       <PageTitle title="集群总览" poll={poll} />
       {poll.data && (
         <>
-          <Metrics items={[["全部节点", nodes.length, "nodes"], ...counts]} />
-          {ROLES.map(([key, label]) =>
-            <Group key={key} title={label} nodes={nodes.filter(n => n.role === key)} />
+          <div className="node-filters panel" role="group" aria-label="按节点状态筛选">
+            {options.map(([key, label]) => {
+              const count = key === "nodes" ? nodes.length : nodes.filter(n => status(n) === key).length;
+              return (
+                <button key={key} aria-pressed={filter === key} onClick={() => select(key)}
+                  aria-label={label + " " + count}>
+                  <span className={key}><Icon name={key} />{label}</span>
+                  <strong>{count}</strong>
+                </button>
+              );
+            })}
+          </div>
+          {filter !== "nodes" && !visible.length &&
+            <p className="empty" role="status">没有符合条件的节点。选择“全部节点”可查看整个集群。</p>}
+          {groups.map(({ key, title, members }) =>
+            (members.length > 0 || (key !== "other" && filter === "nodes")) &&
+              <Group key={key} title={title} nodes={members} />
           )}
-          {other.length > 0 && <Group title="未分类" nodes={other} />}
         </>
       )}
     </>

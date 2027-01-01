@@ -75,7 +75,7 @@ fn signal_and_relay_serve_devices_and_report_status() {
         let me =
             NetNode::bind(([127, 0, 0, 1], 0).into(), &device, &Policy::recommended()).unwrap();
         let server = Server {
-            addr: info.addr,
+            addr: info.addr.into(),
             pin: Some(info.fingerprint),
         };
         (register(&me, &server).await.unwrap(), me)
@@ -203,7 +203,7 @@ fn update_directory_defaults_to_data_dir_and_serves_what_the_operator_copies() {
     .unwrap();
     let info = node.signal().unwrap();
     let server = Server {
-        addr: info.addr,
+        addr: info.addr.into(),
         pin: Some(info.fingerprint),
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -230,4 +230,36 @@ fn update_directory_defaults_to_data_dir_and_serves_what_the_operator_copies() {
     });
     drop(rt);
     node.stop();
+}
+
+#[test]
+fn domain_entry_ports_share_the_registry_and_fingerprint() {
+    let dir = temp_dir("ports");
+    let compat = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let node = start(&format!(
+        "signal_compat_listen = \"{compat}\"\nrelay_listen = \"127.0.0.1:0\"\nrelay_advertise = \"localhost:5349\"\n"
+    ), &dir).unwrap();
+    let info = node.signal().unwrap();
+    assert_eq!(info.relay, Some("127.0.0.1:5349".parse().unwrap()));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut registrations = Vec::new();
+        for addr in [info.addr, compat] {
+            let device = Identity::generate().unwrap();
+            let me =
+                NetNode::bind(([127, 0, 0, 1], 0).into(), &device, &Policy::recommended()).unwrap();
+            let server = Server {
+                addr: addr.into(),
+                pin: Some(info.fingerprint),
+            };
+            let registration = register(&me, &server).await.unwrap();
+            registrations.push((me, registration));
+        }
+        assert_eq!(node.rendezvous().online, Some(2));
+    });
+    node.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -156,9 +156,7 @@ async fn session(
     emit: &impl Fn(WatchEvent),
     backoff: &mut Duration,
 ) -> Result<Ended, NetError> {
-    let link = node
-        .connect_within(server.addr, server.pin.as_ref(), CONNECT_TIMEOUT)
-        .await?;
+    let link = server.connect_within(node, CONNECT_TIMEOUT).await?;
     let (mut send, recv) = link.open_stream().await?;
     write_kind(&mut send, StreamKind::Signal).await?;
     let (mut messages, reader) = read_task(recv);
@@ -251,7 +249,7 @@ mod tests {
         let id = crate::Identity::generate().unwrap();
         let server_node = Arc::new(Node::bind(([127, 0, 0, 1], 0).into(), &id, &policy).unwrap());
         let server = Server {
-            addr: server_node.local_addr().unwrap(),
+            addr: server_node.local_addr().unwrap().into(),
             pin: Some(id.fingerprint()),
         };
         let service = crate::service::SignalService::start(server_node, None);

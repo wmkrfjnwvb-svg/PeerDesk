@@ -1,19 +1,19 @@
 :root {
   color-scheme: light dark;
-  --bg: #f4f5f7;
+  --bg: #f3f6f6;
   --surface: #fff;
   --surface-2: #f7f8fa;
-  --ink: #15181d;
-  --muted: #5a6270;
-  --line: #dde1e6;
+  --ink: #152629;
+  --muted: #526469;
+  --line: #dce5e5;
   --control: #828b99;
   --hover: #eef0f3;
   --track: #e7eaee;
-  --accent: #1667e8;
-  --accent-text: #1257c7;
-  --accent-soft: #e8f1ff;
+  --accent: #006572;
+  --accent-text: #005764;
+  --accent-soft: #dcf2f2;
   --on-accent: #fff;
-  --ring: #1667e8;
+  --ring: #006572;
   --ok: #047857;
   --ok-text: #065f46;
   --ok-soft: #e6f6ee;
@@ -31,20 +31,20 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #111318;
-    --surface: #1a1d23;
-    --surface-2: #20242b;
+    --bg: #10191b;
+    --surface: #172326;
+    --surface-2: #1e2d30;
     --ink: #eceef1;
     --muted: #a9b0bb;
     --line: #30353e;
     --control: #747f90;
     --hover: #272b33;
     --track: #363d49;
-    --accent: #4d9bff;
-    --accent-text: #8cc0ff;
-    --accent-soft: #13294a;
-    --on-accent: #111318;
-    --ring: #8cc0ff;
+    --accent: #70d9de;
+    --accent-text: #8be1e4;
+    --accent-soft: #173e43;
+    --on-accent: #10191b;
+    --ring: #8be1e4;
     --ok: #34d399;
     --ok-text: #6ee7b7;
     --ok-soft: #12332a;
@@ -61,7 +61,7 @@
 body {
   margin: 0;
   color: var(--ink);
-  background: var(--bg);
+  background: var(--surface);
   font: .875rem/1.5 Inter, system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
@@ -127,7 +127,7 @@ input:focus { border-color: var(--ring); }
   padding-inline: max(env(safe-area-inset-left), var(--gutter)) max(env(safe-area-inset-right), var(--gutter));
   margin-inline: auto;
 }
-header { background: var(--surface); border-bottom: 1px solid var(--line); }
+header { background: var(--bg); border-bottom: 1px solid var(--line); }
 .mast, h1, .tabs, .page-title, .row, .toolbar, .toolbar label, .refresh {
   display: flex;
   align-items: center;
@@ -136,9 +136,43 @@ header { background: var(--surface); border-bottom: 1px solid var(--line); }
 }
 .mast { min-height: 4.5rem; column-gap: clamp(1rem, 5vw, 5rem); padding-block: .75rem; }
 h1 span { color: var(--muted); font-size: 1rem; font-weight: 500; margin-left: .25rem; }
-.tabs button { border: none; color: var(--muted); padding-inline: 1rem; min-height: max(var(--target), 2.5rem); }
+.tabs button { background: transparent; border: none; color: var(--muted); padding-inline: 1rem; min-height: max(var(--target), 2.5rem); }
 .tabs [aria-selected="true"] { color: var(--accent-text); background: var(--accent-soft); font-weight: 600; }
 .tabs button:active { background: var(--track); }
+#root:has(.rail) { display: grid; grid-template-columns: 14rem minmax(0, 1fr); min-height: 100dvh; }
+.rail { border: 0; border-right: 1px solid var(--line); }
+.rail .mast {
+  position: sticky;
+  top: 0;
+  padding: 2rem 1rem;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2.5rem;
+  max-height: 100dvh;
+  overflow-y: auto;
+  flex-wrap: nowrap;
+}
+.rail h1 { display: grid; grid-template-columns: auto 1fr; gap: 0 .75rem; padding-inline: .75rem; }
+.rail h1 img { grid-row: span 2; }
+.rail h1 span { margin: 0; font-size: var(--small); }
+.rail .tabs { display: flex; flex-direction: column; align-items: stretch; gap: .375rem; }
+.rail .tabs button { justify-content: start; gap: .75rem; min-height: 2.75rem; padding-inline: .875rem; }
+.rail + main { padding-top: 2.25rem; }
+h2 { font-size: 1.5rem; letter-spacing: -.02em; }
+.startup {
+  width: min(100% - 2 * var(--gutter), 36rem);
+  margin: 6vh auto 0;
+  font-size: 1rem;
+  line-height: 1.65;
+}
+.startup p { margin-top: .75rem; color: var(--muted); }
+.startup a {
+  display: inline-block;
+  padding-block: .75rem;
+  margin-right: 1rem;
+  text-underline-offset: .25em;
+  color: var(--accent-text);
+}
 main { padding-block: 1.5rem max(3rem, env(safe-area-inset-bottom)); }
 .page-title, .toolbar { justify-content: space-between; margin-bottom: 1rem; }
 .refresh { gap: .75rem; }
@@ -147,38 +181,27 @@ main { padding-block: 1.5rem max(3rem, env(safe-area-inset-bottom)); }
 .panel {
   container-type: inline-size;
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: var(--pad);
+  border-top: 1px solid var(--line);
+  padding-block: var(--pad);
   min-width: 0;
 }
 .panel + .panel, .panel + .pair { margin-top: 1rem; }
-.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem; }
 .pair .panel { margin-top: 0; }
 .empty { padding: .75rem 0 1rem; }
 .metrics { display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; padding-inline: 0; }
 .metrics > div { position: relative; padding-inline: var(--pad); min-width: 0; }
 .metrics > div + div { border-left: 1px solid var(--line); }
 .metrics dt { color: var(--muted); font-size: var(--small); }
-.metrics dd { font-weight: 600; font-size: 1.25rem; }
-.metrics div:has(.emblem) { padding-left: calc(var(--pad) + 3.25rem); }
+.metrics dd { font-weight: 600; font-size: 1.625rem; }
+.metrics dt { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.metrics > div:first-child { padding-left: 0; }
 .nodes { --tone: var(--accent); --label: var(--accent-text); --soft: var(--accent-soft); }
 .alive { --tone: var(--ok); --label: var(--ok-text); --soft: var(--ok-soft); }
 .suspect { --tone: var(--warn); --label: var(--warn-text); --soft: var(--warn-soft); }
 .dead { --tone: var(--danger); --label: var(--danger-text); --soft: var(--danger-soft); }
-.emblem {
-  position: absolute;
-  display: grid;
-  place-items: center;
-  inset: 0 auto 0 var(--pad);
-  margin-block: auto;
-  border-radius: 10px;
-  width: 2.5rem;
-  height: 2.5rem;
-  background: var(--soft);
-  color: var(--tone);
-}
-.emblem svg { width: 1.25rem; height: 1.25rem; }
+.emblem { display: inline-flex; color: var(--label); }
+.emblem svg { width: 1rem; height: 1rem; }
 
 /* 三种表格共享表头、行间距、数值对齐和紧凑布局。 */
 table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: .875rem; }
@@ -206,8 +229,9 @@ tfoot td { font-weight: 600; }
   font-size: var(--small);
   font-weight: 500;
   padding: .125rem .5rem;
-  border-radius: 99px;
+  border-radius: 4px;
 }
+.health-label { background: none; padding-inline: 0; }
 .tag { background: var(--accent-soft); color: var(--accent-text); font-size: .75rem; margin-left: .5rem; }
 .health-label::before { content: ""; background: var(--tone, var(--muted)); width: .4375rem; height: .4375rem; border-radius: 50%; }
 .meter { display: flex; align-items: center; gap: .5rem; }
@@ -252,14 +276,13 @@ main > .notice, [role="tabpanel"] > .notice { margin-bottom: 1rem; }
   .tabs, .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row; }
   .metrics { row-gap: 1rem; }
   .metrics > div:nth-child(odd) { border-left: none; }
-  .metrics div:has(.emblem) { padding-left: calc(var(--pad) + 2.5rem); }
-  .emblem { width: 2rem; height: 2rem; border-radius: 6px; }
+  .metrics > div:nth-child(odd) { padding-left: 0; }
   .refresh { width: 100%; justify-content: space-between; }
   .pair, tr { grid-template-columns: minmax(0, 1fr); }
 }
 @container (max-width: 17rem) {
   .tabs { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
-  .tabs button { justify-content: start; min-height: 2rem; }
+  .tabs button { justify-content: start; min-height: var(--target); }
   .metrics div:has(.emblem) { padding: 0 .5rem; }
   .emblem { display: none; }
   td { flex-wrap: wrap; gap: .25rem; }
@@ -272,4 +295,44 @@ main > .notice, [role="tabpanel"] > .notice { margin-bottom: 1rem; }
 @media (pointer: coarse), (max-width: 44rem) {
   :root { --target: max(48px, 2rem); }
   input { font-size: 1rem; }
+}
+
+.tabs button[aria-selected="false"]:enabled:hover { background: var(--hover); color: var(--ink); }
+.node-filters { display: flex; flex-wrap: wrap; gap: .25rem; padding-block: .875rem; }
+.node-filters button {
+  flex: 1 1 8rem;
+  display: grid;
+  justify-items: start;
+  justify-content: stretch;
+  gap: .25rem;
+  padding: .625rem .875rem;
+  border: 0;
+  color: var(--muted);
+  text-align: left;
+}
+.node-filters button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 -3px var(--accent);
+  color: var(--accent-text);
+}
+.node-filters span { display: flex; align-items: center; gap: .5rem; font-size: var(--small); }
+.node-filters svg { color: var(--label, currentColor); width: 1rem; height: 1rem; }
+.node-filters strong { color: var(--ink); font-size: 1.625rem; line-height: 1.2; }
+@container (max-width: 42rem) {
+  .node-filters button { flex-basis: calc(50% - .25rem); padding: .625rem; }
+}
+@container (max-width: 22rem) {
+  .node-filters button { display: flex; flex-wrap: wrap; justify-content: space-between; }
+  .node-filters strong { font-size: 1.125rem; }
+}
+@container (max-width: 17rem) {
+  .node-filters button { flex-basis: 100%; }
+}
+
+/* 高对比度模式会抹去底色和内阴影，仍需区分选中项和键盘焦点。 */
+@media (forced-colors: active) {
+  .tabs [aria-selected="true"], .node-filters [aria-pressed="true"] {
+    border-bottom: 3px solid Highlight;
+  }
+  :focus-visible { outline-color: Highlight; }
 }

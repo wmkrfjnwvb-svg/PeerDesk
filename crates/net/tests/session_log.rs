@@ -47,7 +47,7 @@ fn start(data: Option<&std::path::Path>) -> (Server, SignalService) {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(any(), &id, &policy).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let signal =
@@ -169,7 +169,7 @@ async fn old_server_that_closes_the_connection_means_unsupported() {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(any(), &id, &policy).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let accept = Arc::clone(&node);
@@ -205,7 +205,7 @@ async fn server_drops_a_body_that_lies_about_its_size() {
     let (server, _signal) = start(Some(&dir));
     let node = client();
     let link = node
-        .connect(server.addr, server.pin.as_ref())
+        .connect(server.addr.socket().unwrap(), server.pin.as_ref())
         .await
         .unwrap();
     let (mut send, mut recv) = link.open_stream().await.unwrap();
@@ -233,7 +233,7 @@ async fn a_server_that_does_not_confirm_the_save_is_an_error() {
     let id = Identity::generate().unwrap();
     let node = Arc::new(Node::bind(any(), &id, &policy).unwrap());
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let accept = Arc::clone(&node);
@@ -268,7 +268,7 @@ async fn older_server_receives_the_same_summary_only_after_unsupported_kind() {
     let id = Identity::generate().unwrap();
     let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     let old = tokio::spawn(async move {

@@ -1,10 +1,20 @@
 import SwiftUI
 import UIKit
 
+/// A menu tap is a one-shot change, not a persistent zoom setting. Applying
+/// the same UIView update twice must not magnify the picture twice.
+struct DesktopZoomRequest: Equatable {
+    let change: DesktopGeometry.ZoomChange
+    let id = UUID()
+}
+
 struct DesktopCanvas: UIViewRepresentable {
     @ObservedObject var session: Session
     let video: PDVideo
     let overlay: CGRect
+    let inputEnabled: Bool
+    let zoomRequest: DesktopZoomRequest?
+    let pictureChanged: (CGSize, DesktopGeometry.ZoomRange) -> Void
 
     func makeUIView(context: Context) -> DesktopView {
         DesktopView(session: session, video: video)
@@ -12,7 +22,9 @@ struct DesktopCanvas: UIViewRepresentable {
 
     func updateUIView(_ view: DesktopView, context: Context) {
         view.overlay = overlay
-        view.updateInput(session.controls.inputID, keyboardActive: session.controls.typing)
+        view.pictureChanged = pictureChanged
+        view.updateZoom(zoomRequest)
+        view.updateInput(session.controls.inputID, enabled: inputEnabled, keyboardActive: session.controls.typing)
     }
 
     static func dismantleUIView(_ view: DesktopView, coordinator: ()) {
@@ -32,6 +44,10 @@ final class DesktopView: UIView, UIKeyInput {
     private var touchIDs = [ObjectIdentifier: UInt32]()
     private var nextID: UInt32 = 0
     private var ticker: CADisplayLink?
+    private var lastPicture: CGSize = .zero
+    private var lastRange: DesktopGeometry.ZoomRange = .minimum
+    private var lastZoomRequest: DesktopZoomRequest?
+    var pictureChanged: ((CGSize, DesktopGeometry.ZoomRange) -> Void)?
 
     init(session: Session, video: PDVideo) {
         self.session = session
@@ -51,21 +67,33 @@ final class DesktopView: UIView, UIKeyInput {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    func updateInput(_ id: UUID, keyboardActive: Bool) {
+    func updateZoom(_ request: DesktopZoomRequest?) {
+        guard let request, request != lastZoomRequest else { return }
+        lastZoomRequest = request
+        guard !geometry.rect.isEmpty else { return }
+        cancelGesture()
+        geometry.apply(request.change)
+        placeVideo()
+    }
+
+    func updateInput(_ id: UUID, enabled: Bool, keyboardActive: Bool) {
+        if !enabled { cancelGesture() }
+        isUserInteractionEnabled = enabled
         if inputID != id {
             gesture = DesktopTouches()
             touchIDs.removeAll()
             if isFirstResponder { resignFirstResponder() }
             inputID = id
         }
-        if keyboardActive && !isFirstResponder { becomeFirstResponder() }
-        if !keyboardActive && isFirstResponder { resignFirstResponder() }
+        if enabled && keyboardActive && !isFirstResponder { becomeFirstResponder() }
+        if (!enabled || !keyboardActive) && isFirstResponder { resignFirstResponder() }
     }
 
     func invalidate() {
         cancelGesture()
         ticker?.invalidate()
         ticker = nil
+        pictureChanged = nil
         video.layer.removeFromSuperlayer()
     }
 
@@ -76,6 +104,12 @@ final class DesktopView: UIView, UIKeyInput {
 
     @objc private func tick() {
         refresh()
+        let picture = video.pictureSize
+        if picture != lastPicture || geometry.zoomRange != lastRange {
+            lastPicture = picture
+            lastRange = geometry.zoomRange
+            pictureChanged?(picture, lastRange)
+        }
         if gesture.active && session?.controls.access == .control {
             forward(0, [], ProcessInfo.processInfo.systemUptime)
         }
@@ -130,7 +164,7 @@ final class DesktopView: UIView, UIKeyInput {
     }
 
     private func sendTouches(_ touches: Set<UITouch>, phase: Int32) {
-        guard let time = touches.map(\.timestamp).max() else { return }
+        guard isUserInteractionEnabled, let time = touches.map(\.timestamp).max() else { return }
         let samples = touches.map { (ObjectIdentifier($0), $0.location(in: self)) }
         let inside = samples.allSatisfy { geometry.accepts($0.1, excluding: overlay) }
         switch gesture.route(samples.map({ $0.0 }), phase: phase, inside: inside) {
@@ -157,14 +191,14 @@ final class DesktopView: UIView, UIKeyInput {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { sendTouches(touches, phase: 2) }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { sendTouches(touches, phase: 3) }
 
-    override var canBecomeFirstResponder: Bool { session?.controls.acceptsKey(from: inputID) == true }
+    override var canBecomeFirstResponder: Bool { isUserInteractionEnabled && session?.controls.acceptsKey(from: inputID) == true }
     var hasText: Bool { true }
     var autocorrectionType: UITextAutocorrectionType = .no
     var autocapitalizationType: UITextAutocapitalizationType = .none
     func insertText(_ text: String) {
-        if isFirstResponder { session?.type(text, from: inputID) }
+        if isUserInteractionEnabled && isFirstResponder { session?.type(text, from: inputID) }
     }
     func deleteBackward() {
-        if isFirstResponder { session?.press(0x2A, from: inputID) }
+        if isUserInteractionEnabled && isFirstResponder { session?.press(0x2A, from: inputID) }
     }
 }

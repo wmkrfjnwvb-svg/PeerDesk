@@ -1,12 +1,13 @@
 //! 从设备簿删除与清空最近连接有不同的后果。只在明确确认后修改设备簿和凭据。
 use super::{
     book_error, egui, font, icon, muted, os_icon, pad, radius, space, text, theme, Align, App,
-    Book, Id, Instant, Layout, Palette, Status, Strings, Weight,
+    Book, Id, Instant, Layout, Palette, Strings, Weight,
 };
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Target {
     Device(Id),
+    Password(Id),
     Group(Id),
 }
 
@@ -36,6 +37,25 @@ impl Target {
                     name,
                     glyph: os_icon(device.os),
                     hint: s.forget_hint,
+                }
+            }
+            Self::Password(id) => {
+                let d = book.device(id)?;
+                let zh = s.lang == super::Lang::Zh;
+                Details {
+                    title: if zh {
+                        "清除已记住的密码"
+                    } else {
+                        "Forget saved password"
+                    },
+                    name: d.title(),
+                    code: Some(d.code().0),
+                    glyph: os_icon(d.os),
+                    hint: if zh {
+                        "从当前账号中删除为这台设备记住的密码。设备仍会保留在列表中。"
+                    } else {
+                        "Remove this device’s saved password from your account. The device will stay in your list."
+                    },
                 }
             }
             Self::Group(id) => Details {
@@ -71,10 +91,30 @@ impl App {
         let now = super::unix_now();
         let s = self.s;
         let result = match target {
-            Target::Group(id) => self
-                .book
-                .delete_group(id, now)
-                .map(|()| Some(s.group_deleted)),
+            Target::Group(id) => self.book.delete_group(id, now).map(|()| {
+                self.sync_group_changes();
+                Some(s.group_deleted)
+            }),
+            Target::Password(id) => {
+                let Some(code) = self.book.device(id).map(|d| d.addr.clone()) else {
+                    return;
+                };
+                if let Some(scope) = self
+                    .server
+                    .server(self.s)
+                    .ok()
+                    .and_then(|s| self.account.scope(s))
+                {
+                    if crate::gui::account::valid_code9(&code) {
+                        self.queue_cloud(crate::gui::account::Job::Write {
+                            scope,
+                            code: code.clone(),
+                            secret: None,
+                        });
+                    }
+                }
+                Ok(None)
+            }
             Target::Device(id) => {
                 let Some(addr) = self.book.device(id).map(|d| d.addr.clone()) else {
                     return;
@@ -83,14 +123,8 @@ impl App {
                     if self.reason_of == Some(id) {
                         self.reason_of = None;
                     }
-                    match self.saved_passwords.set(&addr, None) {
-                        Ok(()) => Some(s.device_removed),
-                        Err(e) => {
-                            log::warn!("Removing saved password failed: {e}");
-                            self.status = Status::error(s.password_remove_failed);
-                            None
-                        }
-                    }
+                    self.remove_cloud(&addr);
+                    Some(s.device_removed)
                 })
             }
         };

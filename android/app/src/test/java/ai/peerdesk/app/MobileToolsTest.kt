@@ -42,4 +42,14 @@ class MobileToolsTest {
             }
         } finally { root.deleteRecursively() }
     }
+
+    @Test fun terminalInputLimitIncludesTheControlByteAndCountsUtf8() {
+        assertTrue(fitsTerminalInput("a".repeat(65535) + "\r"))
+        assertFalse(fitsTerminalInput("a".repeat(65536) + "\r"))
+        assertTrue(fitsTerminalInput("文".repeat(21845) + "\t"))
+        assertFalse(fitsTerminalInput("文".repeat(21845) + "A\t"))
+        assertTrue(fitsTerminalInput("🙂".repeat(16384)))
+        assertFalse(fitsTerminalInput("🙂".repeat(16384) + "\r"))
+        assertFalse(fitsTerminalInput(""))
+    }
 }

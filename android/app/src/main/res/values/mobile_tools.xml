@@ -28,7 +28,7 @@
     <string name="mt_upload">Upload</string>
     <string name="mt_download">Download</string>
     <string name="mt_input">Enter a command</string>
-    <string name="mt_send">Send</string>
+    <string name="mt_send">Enter</string>
     <string name="mt_hide">Hide input</string>
     <string name="mt_unhide">Show input</string>
     <string name="mt_no_locations">No remote locations are available.</string>

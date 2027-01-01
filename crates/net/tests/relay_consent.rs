@@ -39,7 +39,7 @@ fn fake_server(reply: SignalMsg) -> Server {
     let id = Identity::generate().unwrap();
     let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
     let server = Server {
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
         pin: Some(id.fingerprint()),
     };
     tokio::spawn(async move {

@@ -23,17 +23,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 internal val ColorScheme.connected: Color
-    get() = if (surface.luminance() < .5f) Color(0xFF6DE0B4) else Color(0xFF087A5A)
+    get() = if (surface.luminance() < .5f) Color(0xFF68CD89) else Color(0xFF137542)
 
-internal val PeerBlue = Color(0xFF195BC7)
+internal val LocalReduceMotion = androidx.compose.runtime.compositionLocalOf { false }
+
 internal val ControlShape = RoundedCornerShape(8.dp)
-
-@Composable
-internal fun actionColors() = ButtonDefaults.buttonColors(
-    containerColor = PeerBlue, contentColor = Color.White,
-    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-)
 
 internal fun Context.reducedMotion() = !ValueAnimator.areAnimatorsEnabled() ||
     getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
@@ -42,7 +36,7 @@ internal fun Context.reducedMotion() = !ValueAnimator.areAnimatorsEnabled() ||
 @Composable
 internal fun feedbackColor(target: Color): Color {
     val context = LocalContext.current
-    val reduce = remember(context, target) { context.reducedMotion() }
+    val reduce = LocalReduceMotion.current || remember(context, target) { context.reducedMotion() }
     if (reduce) return target
     return animateColorAsState(target, tween(130), label = "Control state").value
 }

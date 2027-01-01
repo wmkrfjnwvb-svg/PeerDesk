@@ -1,17 +1,10 @@
-//! 首页的双栏工作区、列表反馈和传输方向示意。只绘制，不接收输入。
+//! 首页的本机访问区、列表反馈和传输方向示意。只绘制，不接收输入。
 use super::theme::{self, lerp, radius, size, space, Palette};
-use eframe::egui::{self, vec2, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 
-/// 两栏之间留白。本机信息用内描边分区，不改变凭据和按钮位置。
-pub(super) fn workspace(rect: Rect, split: f32, p: &Palette) -> Shape {
-    let host = Rect::from_min_max(rect.left_top() + vec2(split, 0.), rect.right_bottom());
-    Shape::Rect(egui::epaint::RectShape::new(
-        host,
-        radius::PANEL,
-        p.surface,
-        Stroke::new(size::LINE, p.line),
-        StrokeKind::Inside,
-    ))
+/// 只给本机信息铺一层底色。连接目标的表单保留普通输入框的背景和焦点颜色。
+pub(super) fn host_fill(p: &Palette) -> Color32 {
+    p.nav
 }
 
 /// 悬停只调整背景，不改动设备行高度、图标位置和右键菜单热区。
@@ -71,30 +64,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn light_workspace_keeps_both_columns_white_and_outlines_credentials() {
+    fn host_strip_stays_apart_from_the_white_workspace() {
         let p = Palette::LIGHT;
-        assert_eq!(p.bg, egui::Color32::WHITE);
-        let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 200.));
-        assert!(matches!(workspace(rect, 500., &p), Shape::Rect(r)
-            if r.fill == egui::Color32::WHITE && r.stroke.width >= size::LINE && r.stroke.color == p.line));
+        assert_eq!(p.bg, Color32::WHITE);
+        assert_ne!(host_fill(&p), p.bg);
     }
 
     #[test]
     fn local_credentials_keep_readable_contrast() {
         for palette in [Palette::LIGHT, Palette::DARK] {
             for fg in [palette.ink, palette.muted, palette.link()] {
-                assert!(theme::contrast(fg, palette.surface) >= 4.5);
+                assert!(theme::contrast(fg, host_fill(&palette)) >= 4.5);
             }
-        }
-    }
-
-    #[test]
-    fn taller_form_immediately_extends_the_whole_workspace() {
-        for h in [320., 378., 320.] {
-            let rect = Rect::from_min_size(egui::pos2(14., 25.), vec2(764., h));
-            let shape = workspace(rect, 374., &Palette::LIGHT);
-            assert!(matches!(shape, Shape::Rect(host)
-                if host.rect.height()==h && host.rect.width()==390. && host.rect.right_bottom()==rect.right_bottom()));
         }
     }
 

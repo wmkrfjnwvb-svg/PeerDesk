@@ -178,7 +178,7 @@ fn menu_skips_offline_shortcuts_but_keeps_running_windows_available() {
         .1
     };
     let closed = OpenState::default();
-    for (y, tool) in [(116., Intent::Terminal), (150., Intent::Files)] {
+    for (y, tool) in [(116., Intent::Files), (150., Intent::Terminal)] {
         assert!(choose(y, false, closed).is_empty());
         let running = OpenState {
             terminal: tool == Intent::Terminal,

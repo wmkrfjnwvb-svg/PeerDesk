@@ -29,7 +29,7 @@ pub(super) fn heading(ui: &mut egui::Ui, colors: theme::SignalColors, glyph: &st
 }
 
 pub(super) struct Editor {
-    target: Editing,
+    pub(super) target: Editing,
     value: String,
     focus: bool,
     error: Option<BookError>,

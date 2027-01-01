@@ -78,7 +78,9 @@ pub fn configure(viewport: ViewportBuilder) -> ViewportBuilder {
             .with_title_shown(false)
             .with_titlebar_buttons_shown(true)
     } else {
-        viewport.with_decorations(false).with_transparent(true)
+        // Native window clipping owns the outside edge. Transparent corners
+        // otherwise turn black on compositors without alpha support.
+        viewport.with_decorations(false).with_transparent(false)
     }
 }
 
@@ -224,6 +226,7 @@ mod tests {
             assert_eq!(window.titlebar_buttons_shown, Some(true));
         } else {
             assert_eq!(window.decorations, Some(false));
+            assert_eq!(window.transparent, Some(false));
         }
     }
 

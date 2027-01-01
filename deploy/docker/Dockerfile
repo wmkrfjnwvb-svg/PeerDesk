@@ -15,9 +15,9 @@ RUN npm run build
 
 # ---------- 2. 服务端（musl 静态链接） ----------
 FROM rust:1-bookworm AS build
-# 服务端不链接视频编解码，只有 ring 要编译 C/汇编，用 musl-gcc 即可。
+# 服务端不链接视频编解码，ring 和 AWS-LC 的 C/汇编目标均使用 musl。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends musl-tools \
+    && apt-get install -y --no-install-recommends musl-tools cmake \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # 先放工具链文件：rustup 按它安装固定版本，再给这个版本加 musl 目标。

@@ -41,6 +41,24 @@ fn tls_suite(suite: Suite) -> Option<SupportedCipherSuite> {
     }
 }
 
+/// 远控和自有 HTTPS 只允许 TLS 1.3 混合密钥协商。认证和逐包加密仍由 ring 提供。
+pub(crate) fn hybrid_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::ring::default_provider()
+    }
+}
+
+/// 仅供托管服务调用外部供应商（短信和支付等）。不参与 PeerDesk 两端的协商。
+#[must_use]
+pub fn third_party_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider
+        .kx_groups
+        .insert(0, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+    provider
+}
+
 /// 按策略构造加密提供者：只包含策略允许的套件，顺序即偏好。
 fn provider_for(policy: &Policy) -> Result<Arc<CryptoProvider>, NetError> {
     let cipher_suites: Vec<SupportedCipherSuite> = policy
@@ -55,8 +73,20 @@ fn provider_for(policy: &Policy) -> Result<Arc<CryptoProvider>, NetError> {
     }
     Ok(Arc::new(CryptoProvider {
         cipher_suites,
-        ..rustls::crypto::ring::default_provider()
+        ..hybrid_provider()
     }))
+}
+
+/// TLS alert 40 表示握手失败。此时提示核对版本，不将丢包、超时等归为版本问题。
+pub(crate) fn handshake_error(err: quinn::ConnectionError) -> NetError {
+    use quinn::ConnectionError as E;
+    let handshake = quinn::TransportErrorCode::crypto(40);
+    if matches!(&err, E::TransportError(e) if e.code == handshake)
+        || matches!(&err, E::ConnectionClosed(e) if e.error_code == handshake)
+    {
+        return NetError::Tls("握手失败，请确认两端和信令服务均支持 X25519MLKEM768".into());
+    }
+    NetError::Connect(err.to_string())
 }
 
 fn tls_err(what: &str, e: impl std::fmt::Display) -> NetError {
@@ -112,7 +142,13 @@ pub(crate) fn configs(
     identity: &Identity,
     policy: &Policy,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
-    let provider = provider_for(policy)?;
+    quic_pair(identity, provider_for(policy)?)
+}
+
+fn tls_pair(
+    identity: &Identity,
+    provider: Arc<CryptoProvider>,
+) -> Result<(rustls::ServerConfig, rustls::ClientConfig), NetError> {
     let verifier = Arc::new(AnyCertificate::new(Arc::clone(&provider)));
     let chain = vec![CertificateDer::from(identity.cert_der().to_vec())];
     let key = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der().to_vec()));
@@ -137,6 +173,14 @@ pub(crate) fn configs(
         .map_err(|e| tls_err("加载证书失败", e))?;
     client.alpn_protocols = vec![ALPN.to_vec()];
 
+    Ok((server, client))
+}
+
+fn quic_pair(
+    identity: &Identity,
+    provider: Arc<CryptoProvider>,
+) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
+    let (server, client) = tls_pair(identity, provider)?;
     let transport = transport();
     let quic_server = QuicServerConfig::with_initial(Arc::new(server), initial_suite()?)
         .map_err(|e| tls_err("QUIC 配置失败", e))?;
@@ -153,6 +197,13 @@ pub(crate) fn configs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_hybrid_key_exchange_is_allowed() {
+        let provider = provider_for(&Policy::recommended()).unwrap();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [rustls::NamedGroup::X25519MLKEM768]);
+    }
 
     #[test]
     fn policy_maps_to_cipher_suites_in_order() {
@@ -205,3 +256,12 @@ mod cc_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod measure;
+
+#[cfg(test)]
+mod negotiation;
+
+#[cfg(test)]
+mod office;

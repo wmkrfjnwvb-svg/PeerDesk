@@ -1,0 +1,31 @@
+<resources>
+    <string name="org_groups">Groups</string>
+    <string name="org_all">All groups</string>
+    <string name="org_ungrouped">Ungrouped</string>
+    <string name="org_move">Move to group</string>
+    <string name="org_create">New group</string>
+    <string name="org_child">New subgroup</string>
+    <string name="org_rename">Rename group</string>
+    <string name="org_remove">Delete group</string>
+    <string name="org_remove_note">Devices in this group will be ungrouped. Subgroups move up one level. No devices will be removed.</string>
+    <string name="org_name">Group name</string>
+    <string name="org_invalid">Use a unique name of 1–40 characters at this level.</string>
+    <string name="org_local">Groups and sorting are saved only on this phone.</string>
+    <string name="org_sort">Filter and sort</string>
+    <string name="org_filter">Filter</string>
+    <string name="org_apply">Apply</string>
+    <string name="org_favorites_first">Favorites first</string>
+    <string name="org_code">Device code</string>
+    <string name="org_ascending">Ascending</string>
+    <string name="org_descending">Descending</string>
+    <string name="org_oldest">Oldest first</string>
+    <string name="org_newest">Newest first</string>
+    <string name="org_windows">Windows</string>
+    <string name="org_mac">macOS</string>
+    <string name="org_linux">Linux</string>
+    <string name="org_unknown">Unknown platform</string>
+    <string name="org_no_match">No matching devices</string>
+    <string name="org_filter_note">Try another group or change the filters.</string>
+    <string name="org_manage">Manage %1$s</string>
+    <string name="org_reset">Reset</string>
+</resources>

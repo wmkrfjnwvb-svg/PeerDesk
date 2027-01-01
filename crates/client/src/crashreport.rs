@@ -257,7 +257,7 @@ mod tests {
                 peerdesk_net::Node::bind(([127, 0, 0, 1], 0).into(), &id, &policy).unwrap(),
             );
             let server = Server {
-                addr: node.local_addr().unwrap(),
+                addr: node.local_addr().unwrap().into(),
                 pin: Some(id.fingerprint()),
             };
             let signal = peerdesk_net::service::SignalService::start_with_codes(

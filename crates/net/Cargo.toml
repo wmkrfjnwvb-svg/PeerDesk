@@ -15,6 +15,8 @@ input-trace = ["peerdesk-media?/input-trace"]
 h264-plan-clock = ["peerdesk-core/h264-plan-clock"]
 h264-plan-reserve = ["peerdesk-core/h264-plan-reserve"]
 h264-plan-repair = ["peerdesk-core/h264-plan-repair"]
+# 桌面和移动端共用的账号 HTTPS 客户端。
+account-https = ["dep:reqwest", "dep:webpki-roots"]
 # 预测超时后提前派发同帧短尾。仅用于对照试验。
 h264-forecast-tail = ["peerdesk-core/h264-forecast-tail"]
 # 画面编解码（会话的被控端和控制端）。服务端只做信令和中继，不需要它，也就不用编译 C++ 的 openh264，
@@ -46,7 +48,10 @@ peerdesk-term = { path = "../term", default-features = false, optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # 自己实现 QUIC 的拥塞控制接口要用到它的往返时间类型（quinn 没有转出），版本跟 quinn 一致
 quinn-proto = { version = "0.11", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# 只为 TLS 1.3 混合密钥协商引入 AWS-LC，保留原有数据面和签名提供者。
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "aws_lc_rs"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "blocking"] }
+webpki-roots = { version = "1", optional = true }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
 ring = "0.17"

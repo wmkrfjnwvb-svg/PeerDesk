@@ -19,7 +19,7 @@ async fn crash_reports_are_saved_and_rate_limited() {
     let server_id = Identity::generate().unwrap();
     let server_node = Arc::new(Node::bind(any, &server_id, &policy).unwrap());
     let server = Server {
-        addr: server_node.local_addr().unwrap(),
+        addr: server_node.local_addr().unwrap().into(),
         pin: Some(server_id.fingerprint()),
     };
     let _signal =

@@ -2,6 +2,17 @@
 
 PeerDesk 以 Apache-2.0 许可发布。下列代码改编自其他项目，按其许可证要求保留版权和许可声明。
 
+## 设备示意图
+
+客户端的设备插画位于 `crates/client/assets/devices/`，其中四张屏幕小图采用 [Unsplash 许可](https://unsplash.com/license)的风景照片。插画随客户端分发，运行时无需联网下载，不会采集远端桌面截图。
+
+| 插画 | 照片来源 |
+|---|---|
+| laptop | https://images.unsplash.com/photo-1512273222628-4daea6e55abb |
+| monitor | https://images.unsplash.com/photo-1519681393784-d120267933ba |
+| studio | https://images.unsplash.com/photo-1493246507139-91e8fad9978e |
+| office | https://images.unsplash.com/photo-1469474968028-56623f02e42e |
+
 ## Airhand
 
 平台层（`crates/platform`）的系统胶水部分改编自 Airhand 的被控端代码：

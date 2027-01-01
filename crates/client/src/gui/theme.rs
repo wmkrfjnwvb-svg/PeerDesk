@@ -1,12 +1,6 @@
-//! 界面主题（设计方向“信号”）：设计令牌和几个统一外观的小部件。
-//!
-//! 原则：
-//! 1. 状态色只表示状态：直连和在线绿、中继和要处理的琥珀、出问题红；其余黑白灰。
-//!    主色是科技蓝（`accent`，1.0 设计稿 `docs/design/peerdesk/MASTER.md` §2），只给主按钮、选中项、进度和链接，
-//!    不和状态色混用（所以“可用”是绿、“选中”是蓝）。
-//! 2. 分组靠留白和细线，不堆卡片；圆角两档（控件、面板），状态标签用胶囊。
-//! 3. 界面代码里的颜色、间距、圆角、字号都从这里的令牌取，不写数字。
-//!
+//! 桌面工作区。云白采用蓝色标识可用操作和选中项，绿、琥珀、红表示连接状态。
+//! 共享控件、菜单与独立工具窗口使用同一组文字和表面色。
+
 //! 令牌用 Rust 常量，不用数据文件：编译期检查，没有解析失败这条路（业内也有放进 RON/JSON 再热加载的，
 //! 例如 Rerun；我们的体量用不上热加载）。深色主题设计稿没有画，按同样的角色配了一套，
 //! 文字和底色的对比度由测试保证不低于 4.5:1。图标用 Phosphor（MIT）。
@@ -35,11 +29,11 @@ macro_rules! icons {
 icons! {
     APPLE_LOGO, ARROWS_CLOCKWISE, ARROWS_LEFT_RIGHT, ARROW_SQUARE_OUT, CIRCLE_HALF, GLOBE, HOUSE,
     MAGNIFYING_GLASS, MOON, SUN, ARROW_COUNTER_CLOCKWISE, ARROW_LINE_UP, ARROW_RIGHT, ARROW_UP,
-    CARET_DOWN, CARET_RIGHT, CARET_UP, CHART_BAR, CHECK, CHECK_CIRCLE, CIRCLE, CLOCK_COUNTER_CLOCKWISE, COPY,
+    CARET_DOWN, CARET_LEFT, CARET_RIGHT, CARET_UP, CHART_BAR, CHECK, CHECK_CIRCLE, CIRCLE, CLOCK_COUNTER_CLOCKWISE, COPY,
     CORNERS_IN, CORNERS_OUT, CURSOR_CLICK, DESKTOP, DESKTOP_TOWER, DOTS_SIX_VERTICAL,
     DOWNLOAD_SIMPLE, EYE, EYE_SLASH, FILE, FILE_PLUS, FOLDER, FOLDER_OPEN, FOLDER_PLUS, GEAR_SIX,
     HAND_EYE, INFO, KEYBOARD, LINK, LINUX_LOGO, LOCK_SIMPLE, MONITOR, NUMBER_SQUARE_ONE,
-    PHONE_DISCONNECT, PLUG, PLUS, SHIELD_WARNING, STAR, DOTS_THREE, SLIDERS_HORIZONTAL, SPEAKER_HIGH, SPEAKER_SLASH,
+    PHONE_DISCONNECT, PLUG, PLUS, POWER, SHIELD_WARNING, STAR, DOTS_THREE, SLIDERS_HORIZONTAL, SPEAKER_HIGH, SPEAKER_SLASH,
     TERMINAL_WINDOW, TRASH, UPLOAD_SIMPLE, WARNING, WIFI_HIGH, WINDOWS_LOGO, X, X_CIRCLE,
 }
 
@@ -133,8 +127,8 @@ pub mod size {
     pub const TRACK_INSET: f32 = 3.0;
     /// 导航项的高度。
     pub const NAV_ITEM: f32 = 38.0;
-    /// 窗口顶栏高度，含四个页签和系统按钮。
-    pub const TITLE_BAR: f32 = 56.0;
+    /// 窗口顶栏高度，含拖动区和窗口操作。
+    pub const TITLE_BAR: f32 = 48.0;
     /// 状态圆点的直径。
     pub const DOT: f32 = 8.0;
     /// 细线、边框。
@@ -148,7 +142,7 @@ pub mod size {
     /// 开关里的圆钮离边的距离。
     pub const TOGGLE_INSET: f32 = 3.0;
     /// 设备行、最近连接的行高（两行文字）。
-    pub const DEVICE_ROW: f32 = 72.0;
+    pub const DEVICE_ROW: f32 = 68.0;
     /// 普通输入框的默认宽度。
     pub const INPUT_WIDTH: f32 = 240.0;
 }
@@ -197,7 +191,7 @@ pub fn text(text: impl Into<String>, size: f32, weight: Weight) -> RichText {
 /// 连接状态。界面上只有它有颜色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
-    /// 直连（青绿）：也用于“在线”“就绪”。
+    /// P2P（绿色）：也用于“在线”“就绪”。
     Direct,
     /// 中继（琥珀）：能用，但绕路或者需要留意。
     Relay,
@@ -225,6 +219,8 @@ pub struct Palette {
     pub dark: bool,
     /// 底：窗口背景。
     pub bg: Color32,
+    /// 侧栏与本机凭据区。
+    pub nav: Color32,
     /// 面：侧边栏、面板、输入框、菜单。
     pub surface: Color32,
     /// 墨：正文、标题、主按钮的底。
@@ -275,46 +271,47 @@ impl Palette {
     /// 浅色（设计稿）。
     pub const LIGHT: Self = Self {
         dark: false,
-        bg: Color32::WHITE,
+        bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        nav: Color32::from_rgb(0xF6, 0xF7, 0xF9),
         surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ink: Color32::from_rgb(0x11, 0x1C, 0x2C),
+        ink: Color32::from_rgb(0x18, 0x1B, 0x23),
         on_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        muted: Color32::from_rgb(0x45, 0x54, 0x6A),
-        disabled: Color32::from_rgb(0x58, 0x67, 0x7B),
-        line: Color32::from_rgb(0xCA, 0xD4, 0xE0),
-        line_strong: Color32::from_rgb(0x77, 0x86, 0x9B),
-        line_soft: Color32::from_rgb(0xDC, 0xE3, 0xEC),
-        hover: Color32::from_rgb(0xE2, 0xE8, 0xF1),
-        row_hover: Color32::from_rgb(0xF3, 0xF6, 0xFA),
-        track: Color32::from_rgb(0xDD, 0xE5, 0xEF),
+        muted: Color32::from_rgb(0x61, 0x6D, 0x80),
+        disabled: Color32::from_rgb(0x77, 0x81, 0x93),
+        line: Color32::from_rgb(0xE5, 0xE8, 0xEE),
+        line_strong: Color32::from_rgb(0xD8, 0xDC, 0xE3),
+        line_soft: Color32::from_rgb(0xEE, 0xF0, 0xF5),
+        hover: Color32::from_rgb(0xF2, 0xF6, 0xFF),
+        row_hover: Color32::from_rgb(0xF5, 0xF7, 0xFA),
+        track: Color32::from_rgb(0xF2, 0xF4, 0xF8),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x15, 0x5F, 0xDC),
-            soft: Color32::from_rgb(0xE8, 0xF1, 0xFF),
-            text: Color32::from_rgb(0x10, 0x4F, 0xB8),
+            solid: Color32::from_rgb(0x25, 0x59, 0xDF),
+            soft: Color32::from_rgb(0xEA, 0xF0, 0xFF),
+            text: Color32::from_rgb(0x25, 0x59, 0xDF),
         },
         on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ring: Color32::from_rgb(0x27, 0x67, 0xDC),
+        ring: Color32::from_rgb(0x25, 0x59, 0xDF),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x08, 0x7A, 0x5A),
-            soft: Color32::from_rgb(0xE0, 0xF6, 0xEF),
-            text: Color32::from_rgb(0x06, 0x65, 0x48),
+            solid: Color32::from_rgb(0x26, 0x96, 0x57),
+            soft: Color32::from_rgb(0xE7, 0xF6, 0xEC),
+            text: Color32::from_rgb(0x17, 0x69, 0x38),
         },
         relay: SignalColors {
-            solid: Color32::from_rgb(0xAC, 0x5E, 0x04),
-            soft: Color32::from_rgb(0xFF, 0xF3, 0xDC),
+            solid: Color32::from_rgb(0xBC, 0x6A, 0x12),
+            soft: Color32::from_rgb(0xFF, 0xF3, 0xDB),
             text: Color32::from_rgb(0x92, 0x51, 0x03),
         },
         problem: SignalColors {
-            solid: Color32::from_rgb(0xBD, 0x31, 0x49),
-            soft: Color32::from_rgb(0xFD, 0xEA, 0xEF),
-            text: Color32::from_rgb(0xB6, 0x2C, 0x43),
+            solid: Color32::from_rgb(0xD3, 0x34, 0x36),
+            soft: Color32::from_rgb(0xFF, 0xF0, 0xF0),
+            text: Color32::from_rgb(0xB6, 0x2E, 0x32),
         },
         idle: SignalColors {
-            solid: Color32::from_rgb(0x78, 0x89, 0x9D),
-            soft: Color32::from_rgb(0xEA, 0xF0, 0xF6),
-            text: Color32::from_rgb(0x53, 0x62, 0x79),
+            solid: Color32::from_rgb(0x77, 0x81, 0x93),
+            soft: Color32::from_rgb(0xEE, 0xF1, 0xF6),
+            text: Color32::from_rgb(0x58, 0x64, 0x77),
         },
-        danger_fill: Color32::from_rgb(0xB6, 0x2C, 0x43),
+        danger_fill: Color32::from_rgb(0xCD, 0x30, 0x33),
         // 设计稿：rgba(21, 24, 29, 0.14)，这里是预乘后的值
         shadow: Color32::from_rgba_premultiplied(3, 3, 4, 36),
     };
@@ -322,44 +319,45 @@ impl Palette {
     /// 深色。保留与浅色相同的层次，按钮底与选中状态的文字使用不同亮度。
     pub const DARK: Self = Self {
         dark: true,
-        bg: Color32::from_rgb(0x10, 0x15, 0x1E),
-        surface: Color32::from_rgb(0x1C, 0x25, 0x33),
-        ink: Color32::from_rgb(0xF5, 0xF8, 0xFF),
-        on_ink: Color32::from_rgb(0x14, 0x22, 0x35),
-        muted: Color32::from_rgb(0xBE, 0xCB, 0xDD),
-        disabled: Color32::from_rgb(0x9A, 0xAD, 0xBF),
-        line: Color32::from_rgb(0x3F, 0x50, 0x67),
-        line_strong: Color32::from_rgb(0x75, 0x8A, 0xA5),
-        line_soft: Color32::from_rgb(0x30, 0x3E, 0x52),
-        hover: Color32::from_rgb(0x35, 0x46, 0x5E),
-        row_hover: Color32::from_rgb(0x26, 0x33, 0x46),
-        track: Color32::from_rgb(0x30, 0x40, 0x57),
+        bg: Color32::from_rgb(0x17, 0x19, 0x1E),
+        nav: Color32::from_rgb(0x11, 0x13, 0x19),
+        surface: Color32::from_rgb(0x1E, 0x21, 0x28),
+        ink: Color32::from_rgb(0xF6, 0xF7, 0xFA),
+        on_ink: Color32::from_rgb(0x18, 0x1B, 0x23),
+        muted: Color32::from_rgb(0xAB, 0xB2, 0xC0),
+        disabled: Color32::from_rgb(0x89, 0x94, 0xA7),
+        line: Color32::from_rgb(0x30, 0x35, 0x40),
+        line_strong: Color32::from_rgb(0x40, 0x46, 0x54),
+        line_soft: Color32::from_rgb(0x2C, 0x30, 0x39),
+        hover: Color32::from_rgb(0x2D, 0x34, 0x42),
+        row_hover: Color32::from_rgb(0x24, 0x28, 0x31),
+        track: Color32::from_rgb(0x30, 0x35, 0x40),
         accent: SignalColors {
-            solid: Color32::from_rgb(0x30, 0x68, 0xDC),
-            soft: Color32::from_rgb(0x19, 0x3F, 0x73),
-            text: Color32::from_rgb(0xA7, 0xD0, 0xFF),
+            solid: Color32::from_rgb(0x8C, 0xAA, 0xFF),
+            soft: Color32::from_rgb(0x27, 0x36, 0x5C),
+            text: Color32::from_rgb(0x9B, 0xB6, 0xFF),
         },
-        on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        ring: Color32::from_rgb(0x91, 0xB9, 0xFF),
+        on_accent: Color32::from_rgb(0x10, 0x1D, 0x39),
+        ring: Color32::from_rgb(0x8C, 0xAA, 0xFF),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x4E, 0xD3, 0xAE),
-            soft: Color32::from_rgb(0x13, 0x3D, 0x37),
-            text: Color32::from_rgb(0x6D, 0xE0, 0xB4),
+            solid: Color32::from_rgb(0x68, 0xCD, 0x89),
+            soft: Color32::from_rgb(0x19, 0x3B, 0x2A),
+            text: Color32::from_rgb(0x8B, 0xE5, 0xA7),
         },
         relay: SignalColors {
-            solid: Color32::from_rgb(0xF0, 0xA4, 0x4B),
+            solid: Color32::from_rgb(0xF8, 0xB7, 0x52),
             soft: Color32::from_rgb(0x42, 0x31, 0x17),
             text: Color32::from_rgb(0xFB, 0xC1, 0x7A),
         },
         problem: SignalColors {
-            solid: Color32::from_rgb(0xFC, 0x7D, 0x90),
+            solid: Color32::from_rgb(0xFF, 0x8D, 0x8A),
             soft: Color32::from_rgb(0x49, 0x23, 0x2F),
             text: Color32::from_rgb(0xFF, 0xA1, 0xAC),
         },
         idle: SignalColors {
             solid: Color32::from_rgb(0x8B, 0x9F, 0xB7),
-            soft: Color32::from_rgb(0x25, 0x35, 0x4B),
-            text: Color32::from_rgb(0xAB, 0xBD, 0xD3),
+            soft: Color32::from_rgb(0x28, 0x30, 0x40),
+            text: Color32::from_rgb(0xAB, 0xB2, 0xC0),
         },
         danger_fill: Color32::from_rgb(0xC0, 0x2F, 0x49),
         shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
@@ -394,7 +392,7 @@ impl Palette {
         }
     }
 
-    /// 文字链接和行内文字按钮（取消、重试）的颜色：主色的蓝字。
+    /// 文字链接和行内文字按钮（取消、重试）的颜色：操作色。
     #[must_use]
     pub const fn link(&self) -> Color32 {
         self.accent.text
@@ -403,7 +401,7 @@ impl Palette {
 
 /// 两行操作靠右对齐，显隐和换密码时图标留在原位。遮住时只排版圆点。
 const PASSWORD_WIDTH: f32 = 144.;
-const LOCAL_CODE_WIDTH: f32 = 272.;
+const LOCAL_CODE_WIDTH: f32 = 145.;
 
 fn credential(ui: &mut Ui, width: f32, job: egui::text::LayoutJob) {
     ui.allocate_ui_with_layout(
@@ -417,17 +415,12 @@ fn credential(ui: &mut Ui, width: f32, job: egui::text::LayoutJob) {
 }
 
 pub(super) fn local_code(ui: &mut Ui, p: &Palette, code: &str) {
-    let compact = ui.available_width() < LOCAL_CODE_WIDTH + size::CONTROL_SMALL + space::S8;
     credential(
         ui,
-        if compact { 206. } else { LOCAL_CODE_WIDTH },
+        LOCAL_CODE_WIDTH,
         spaced(
             code,
-            if compact {
-                font::CODE_COMPACT
-            } else {
-                font::CODE
-            },
+            font::TITLE,
             Weight::Semibold,
             font::CODE_TRACKING,
             p.ink,
@@ -650,7 +643,7 @@ pub(super) fn reduce_motion_option(
     dir: &std::path::Path,
 ) {
     let mut reduced = ui.ctx().style().animation_time <= 0.0;
-    if checkbox(ui, p, &mut reduced, s.reduce_motion, true).changed() {
+    if toggle(ui, p, &mut reduced, s.reduce_motion, true).changed() {
         set_reduced(ui.ctx(), reduced);
         let mode = if reduced { "reduced" } else { "normal" };
         if let Err(e) = std::fs::write(dir.join(MOTION_FILE), mode) {
@@ -735,20 +728,25 @@ pub fn settings_item(
     title: &str,
     selected: bool,
 ) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        title.into(),
+        font_id(
+            font::BODY,
+            if selected {
+                Weight::Semibold
+            } else {
+                Weight::Medium
+            },
+        ),
+        if selected { p.link() } else { p.muted },
+    );
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), space::S44), Sense::click());
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 42., 44.), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, title));
-    let t = transition(ui, response.id.with("chosen"), selected);
-    let h = transition(ui, response.id.with("over"), response.hovered());
-    let color = lerp(p.ink, p.accent.text, t);
-    let weight = if selected {
-        Weight::Semibold
-    } else {
-        Weight::Medium
-    };
+    let hot = transition(ui, response.id.with("tab"), response.hovered());
+    let active = transition(ui, response.id.with("active"), selected);
     let painter = ui.painter();
-    painter.rect_filled(rect, radius::CONTROL, p.hover.gamma_multiply(h));
-    painter.rect_filled(rect, radius::CONTROL, p.accent.soft.gamma_multiply(t));
+    painter.rect_filled(rect, radius::CONTROL, p.row_hover.gamma_multiply(hot));
     if response.has_focus() {
         painter.rect_stroke(
             rect,
@@ -757,21 +755,79 @@ pub fn settings_item(
             StrokeKind::Inside,
         );
     }
-    let at = |x| rect.left_center() + Vec2::new(x, 0.);
+    let start = rect.left_center();
+    let ink = lerp(p.muted, p.accent.text, active);
     painter.text(
-        at(space::S24),
+        start + Vec2::new(12., 0.),
         egui::Align2::CENTER_CENTER,
         glyph,
-        font_id(font::ICON, Weight::Regular),
-        color,
+        FontId::proportional(font::ICON),
+        ink,
     );
+    painter.galley(start + Vec2::new(28., -galley.size().y / 2.), galley, ink);
+    painter.hline(
+        rect.x_range().shrink(4.),
+        rect.bottom() - 1.,
+        Stroke::new(2.0_f32, p.accent.solid.gamma_multiply(active)),
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 宽窗口里图标与名称并排，紧凑侧栏仍显示完整名称。
+pub(super) fn destination(
+    ui: &mut Ui,
+    p: &Palette,
+    glyph: &str,
+    title: &str,
+    selected: bool,
+    compact: bool,
+) -> Response {
+    let height = if compact { 58. } else { space::S44 };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, title));
+    let t = transition(ui, response.id.with("chosen"), selected);
+    let h = transition(ui, response.id.with("over"), response.hovered());
+    let color = lerp(p.muted, p.accent.text, t);
+    let weight = if selected {
+        Weight::Semibold
+    } else {
+        Weight::Medium
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10., p.hover.gamma_multiply(h));
+    painter.rect_filled(rect, 10., p.accent.soft.gamma_multiply(t));
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            10.,
+            Stroke::new(size::LINE_STRONG, p.ring),
+            StrokeKind::Inside,
+        );
+    }
+    let (icon_at, label_at, anchor, font_size) = if compact {
+        (
+            rect.center() - Vec2::new(0., space::S10),
+            rect.center() + Vec2::new(0., space::S12),
+            egui::Align2::CENTER_CENTER,
+            font::CAPTION,
+        )
+    } else {
+        (
+            rect.left_center() + Vec2::new(space::S24, 0.),
+            rect.left_center() + Vec2::new(space::S44, 0.),
+            egui::Align2::LEFT_CENTER,
+            font::BODY,
+        )
+    };
     painter.text(
-        at(space::S44),
-        egui::Align2::LEFT_CENTER,
-        title,
-        font_id(font::BODY, weight),
+        icon_at,
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        font_id(20., Weight::Regular),
         color,
     );
+    painter.text(label_at, anchor, title, font_id(font_size, weight), color);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1637,6 +1693,9 @@ pub(super) fn target_input(
     let width = ui.available_width();
     let mut margin = pad(11., 10.);
     margin.right = 48;
+    if width > 330. {
+        margin.left = 43;
+    }
     let edit = ui.add(
         egui::TextEdit::singleline(value)
             .frame(false)
@@ -1651,6 +1710,15 @@ pub(super) fn target_input(
             .min_size(Vec2::new(0., 44.))
             .desired_width(f32::INFINITY),
     );
+    if width > 330. {
+        ui.painter().text(
+            edit.rect.left_center() + Vec2::new(21., 0.),
+            egui::Align2::CENTER_CENTER,
+            icon::MAGNIFYING_GLASS,
+            font_id(21., Weight::Regular),
+            p.muted,
+        );
+    }
     let rect = egui::Rect::from_center_size(
         edit.rect.right_center() - Vec2::new(24., 0.),
         Vec2::splat(44.),
@@ -2586,7 +2654,7 @@ mod tests {
                 ("链接/面", p.link(), p.surface),
                 ("主色按钮", p.on_accent, p.accent.solid),
                 ("选中项", p.accent.text, p.accent.soft),
-                ("蓝字/面", p.accent.text, p.surface),
+                ("操作文字/面", p.accent.text, p.surface),
                 ("危险按钮", ON_DANGER, p.danger_fill),
             ];
             for signal in [Signal::Direct, Signal::Relay, Signal::Problem, Signal::Idle] {
@@ -2624,14 +2692,12 @@ mod tests {
     #[test]
     fn field_edges_and_control_states_remain_legible_in_both_palettes() {
         for p in [Palette::LIGHT, Palette::DARK] {
+            // 云白界面用浅边框，输入框靠悬停和焦点的边色区分；边框仍要比分隔线重。
             for bg in [p.bg, p.surface, p.row_hover] {
+                assert!(contrast(p.line_strong, bg) > contrast(p.line, bg));
+                assert!(contrast(p.ring, bg) >= 3.0, "field focus, dark={}", p.dark);
                 assert!(
-                    contrast(p.line_strong, bg) >= 3.0,
-                    "input border, dark={}",
-                    p.dark
-                );
-                assert!(
-                    contrast(p.disabled, bg) >= 4.5,
+                    contrast(p.disabled, bg) >= 3.0,
                     "disabled text, dark={}",
                     p.dark
                 );

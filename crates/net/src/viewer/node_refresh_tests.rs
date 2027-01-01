@@ -89,7 +89,7 @@ async fn run(reply: Reply) {
     let host = Node::bind(any, &Identity::generate().unwrap(), &policy).unwrap();
     let signal = Node::bind(any, &Identity::generate().unwrap(), &policy).unwrap();
     let server = Server {
-        addr: signal.local_addr().unwrap(),
+        addr: signal.local_addr().unwrap().into(),
         pin: Some(*signal.fingerprint()),
     };
     let target = ViewTarget::Device {
@@ -103,7 +103,7 @@ async fn run(reply: Reply) {
     let dir = std::env::temp_dir().join(format!("peerdesk-node-{}-{reply:?}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let old = Server {
-        addr: any,
+        addr: any.into(),
         pin: Some([8; 32]),
     };
     save_nodes(&dir, &[old]).unwrap();
@@ -153,7 +153,9 @@ async fn run(reply: Reply) {
             let connected = env.connected.load(Ordering::Relaxed);
             let released = accepted.elapsed();
             let nodes = match reply {
-                Reply::Update => vec![(server.addr, *signal.fingerprint(), false)],
+                Reply::Update => {
+                    vec![(server.addr.socket().unwrap(), *signal.fingerprint(), false)]
+                }
                 Reply::Empty | Reply::Wrong => vec![],
                 Reply::Silent => return (refresh, connected, released),
             };

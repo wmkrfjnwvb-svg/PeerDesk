@@ -43,4 +43,35 @@ for n in 1 2 3; do
   chmod 0644 "run/node$n.toml"
 done
 echo "已生成 run/node1.toml run/node2.toml run/node3.toml，公网 IP：$PEERDESK_PUBLIC_IP"
-echo "下一步：docker compose up -d --build"
+# 只读容器中用服务端自己的账号存储初始化具名卷。密码不写入 .env 或容器参数。
+if [[ -z ${PEERDESK_IMAGE:-} ]]; then
+  docker compose build node1
+fi
+pending=()
+for service in node1 node2 node3; do
+  if docker compose run --rm --no-deps -T "$service" --account-status /etc/peerdesk/server.toml </dev/null; then
+    continue
+  else
+    rc=$?
+    if [[ $rc != 3 ]]; then exit "$rc"; fi
+    pending+=("$service")
+  fi
+done
+if (( ${#pending[@]} )); then
+  echo "为未初始化的节点创建客户端账号。已初始化节点的账号不变。"
+  IFS= read -r -p '账号（1–40 个字符）：' username
+  IFS= read -rs -p '密码（至少 10 个字符）：' password
+  if [[ -t 0 ]]; then
+    echo
+    IFS= read -rs -p '再次输入密码：' confirm
+    echo
+    if [[ "$password" != "$confirm" ]]; then echo "两次密码不一致，请重试。" >&2; exit 1; fi
+    unset confirm
+  fi
+  for service in "${pending[@]}"; do
+    printf '%s\n%s\n' "$username" "$password" |
+      docker compose run --rm --no-deps -T "$service" --init-account /etc/peerdesk/server.toml
+  done
+  unset username password
+fi
+echo "下一步：docker compose up -d"

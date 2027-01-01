@@ -165,7 +165,8 @@ test("演示模式不发请求，不读取或覆盖真实管理令牌", async t 
 });
 
 const sizes = [[1440, 900, "light"], [1280, 800, "dark"], [768, 1024, "light"],
-  [812, 375, "dark"], [375, 812, "light"], [320, 680, "dark"], [375, 812, "dark", 2]];
+  [812, 375, "dark"], [375, 812, "light"], [320, 680, "dark"], [375, 812, "dark", 2],
+  [280, 620, "light"], [320, 640, "dark", 1.25]];
 for (const [width, height, colorScheme, scale = 1] of sizes) {
   const name = [width, height, colorScheme, scale].join("-");
   test("四页布局与可访问性 " + name, async t => {
@@ -247,4 +248,112 @@ test("不完整状态不能被误报为正常，重试可恢复", async t => {
   fail = false;
   await button(page, "刷新").click();
   await page.getByText("aes-256-gcm").waitFor();
+});
+
+test("宽屏纵向导航支持上下键，缩窄时保留选中页和键盘焦点", async t => {
+  const page = await open(browser, t, { viewport: { width: 1280, height: 800 } });
+  const list = page.getByRole("tablist");
+  assert.equal(await list.getAttribute("aria-orientation"), "vertical");
+  const controls = list.getByRole("tab");
+  await controls.first().focus();
+  await page.keyboard.press("ArrowUp");
+  assert.equal(await controls.last().evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForSelector('[role="tablist"][aria-orientation="horizontal"]');
+  assert.equal(await controls.last().getAttribute("aria-selected"), "true");
+  assert.equal(await controls.last().evaluate(el => el === document.activeElement), true);
+});
+
+test("手机上可从异常统计筛选节点，恢复全部时也能看到未知状态", async t => {
+  const page = await open(browser, t, {
+    viewport: { width: 390, height: 844 },
+    api(url, request) {
+      const body = fixture(url, request);
+      if (url.pathname !== "/api/cluster") return body;
+      return { ...body, nodes: [...body.nodes, { ...body.nodes[0], id: 99, state: "future", region: "north" }] };
+    },
+  });
+  await button(page, "心跳异常 1").click();
+  assert.equal(await page.getByText("cn-east").count(), 0);
+  assert.equal(await page.getByText("eu-west").isVisible(), true);
+  await button(page, "状态未知 1").click();
+  assert.equal(await page.getByText("north").isVisible(), true);
+  await button(page, "全部节点 3").click();
+  await page.getByText("cn-east").waitFor();
+});
+
+test("没嵌入管理台时保留状态入口和完整构建命令，手机不横向溢出", async t => {
+  const { readFile } = await import("node:fs/promises");
+  const html = await readFile("../crates/server/placeholder/index.html", "utf8");
+  for (const width of [320, 768, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 780 }, colorScheme: width === 768 ? "dark" : "light" });
+    t.after(() => page.close());
+    await page.setContent(html);
+    assert.equal(await page.locator('meta[name="viewport"]').count(), 1);
+    assert.equal(await page.locator("main > a").getAttribute("href"), "/api/status");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    assert.match(await page.locator("code").first().innerText(), /npm ci[\s\S]+npm run build[\s\S]+cargo build --release --locked -p peerdesk-server/);
+  }
+});
+
+test("脚本缺失时仍可手动读取状态，重试后进入完整界面", async t => {
+  const page = await open(browser, t, { viewport: { width: 320, height: 480 }, colorScheme: "dark" });
+  const scripts = "**/assets/*.js";
+  await page.route(scripts, route => route.abort());
+  await page.reload();
+  const status = page.getByRole("link", { name: "查看节点状态（JSON）" });
+  assert.equal(await status.count(), 1);
+  assert.equal(await status.getAttribute("href"), "/api/status");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.deepEqual(await audit(page), []);
+  if (process.env.UI_CAPTURE) await page.screenshot({ path: process.env.UI_CAPTURE + "/unavailable.png" });
+  await page.unroute(scripts);
+  await page.getByRole("link", { name: "重新加载" }).click();
+  await tab(page, 0).waitFor();
+  assert.equal(await status.count(), 0);
+});
+
+test("左侧栏从长列表切到另一页时回到内容起点，原页重选保留位置", async t => {
+  const page = await open(browser, t, {
+    viewport: { width: 1200, height: 370 },
+    api(url, request) {
+      const data = fixture(url, request);
+      if (url.pathname === "/api/cluster") {
+        data.nodes = Array.from({ length: 50 }, (_, i) => ({ ...data.nodes[1], id: i + 10 }));
+      }
+      return data;
+    },
+  });
+  await page.getByRole("row").last().waitFor();
+  await page.evaluate(() => scrollTo(0, 750));
+  await tab(page, 0).click();
+  assert.ok(await page.evaluate(() => scrollY > 500));
+  await tab(page, 2).click();
+  await page.getByText("签发会员令牌").waitFor();
+  assert.equal(await page.evaluate(() => scrollY), 0);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "tab-admin");
+});
+
+test("系统强制配色下选中标签和筛选项仍有独立标记，触控区不小于 44 像素", async t => {
+  const page = await open(browser, t, {
+    viewport: { width: 1240, height: 728 }, forcedColors: "active", hasTouch: true,
+  });
+  await page.getByText("全部节点").waitFor();
+  const issues = await page.evaluate(() => {
+    const issues = [];
+    for (const button of document.querySelectorAll("button")) {
+      if (button.offsetHeight < 44) issues.push(button.innerText + " 触控区过小");
+      if (button.matches('[aria-selected=true], [aria-pressed=true]')) {
+        const style = getComputedStyle(button);
+        const inactive = button.parentElement.querySelector('[aria-selected=false], [aria-pressed=false]');
+        const alt = getComputedStyle(inactive);
+        if (style.borderBottom === alt.borderBottom && style.outline === alt.outline) {
+          issues.push(button.innerText + " 选中标记消失");
+        }
+      }
+    }
+    return issues;
+  });
+  assert.deepEqual(issues, []);
 });

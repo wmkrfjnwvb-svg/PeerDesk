@@ -3,8 +3,8 @@
 #![allow(unsafe_code)]
 
 use crate::share::Host;
-use jni::objects::{JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
+use jni::objects::{JByteBuffer, JClass, JObject, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -20,6 +20,30 @@ fn read(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
 fn reply(env: &JNIEnv<'_>, s: Option<String>) -> jstring {
     s.and_then(|v| env.new_string(v).ok())
         .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+// Called once per request by the Android account worker. No JNI reference
+// escapes this invocation and network errors are returned as a null array.
+#[no_mangle]
+extern "system" fn Java_ai_peerdesk_app_Native_accountRequest<'a>(
+    mut env: JNIEnv<'a>,
+    _: JObject<'a>,
+    custom: jboolean,
+    method: JString<'a>,
+    url: JString<'a>,
+    bearer: JString<'a>,
+    body: JString<'a>,
+) -> jbyteArray {
+    let result = (|| {
+        let method = read(&mut env, &method)?;
+        let url = read(&mut env, &url)?;
+        let bearer = read(&mut env, &bearer)?;
+        let body = read(&mut env, &body)?;
+        let bytes =
+            crate::account_http::request(custom == JNI_TRUE, &method, &url, &bearer, &body)?;
+        env.byte_array_from_slice(&bytes).ok()
+    })();
+    result.map_or(std::ptr::null_mut(), jni::objects::JByteArray::into_raw)
 }
 
 #[no_mangle]
@@ -51,6 +75,26 @@ extern "system" fn Java_ai_peerdesk_app_HostNative_start<'a>(
     sessions.insert(id, host);
     id
 }
+#[no_mangle]
+extern "system" fn Java_ai_peerdesk_app_HostNative_grant<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: jlong,
+    current: JString<'a>,
+    next: JString<'a>,
+    remaining: jint,
+) {
+    let current = read(&mut env, &current).unwrap_or_default();
+    let next = read(&mut env, &next).unwrap_or_default();
+    if let Some(host) = HOSTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+    {
+        host.set_lease(current, next, u64::try_from(remaining).unwrap_or_default());
+    }
+}
+
 #[no_mangle]
 extern "system" fn Java_ai_peerdesk_app_HostNative_frame<'a>(
     env: JNIEnv<'a>,
@@ -112,13 +156,17 @@ extern "system" fn Java_ai_peerdesk_app_ToolNative_start<'a>(
     server: JString<'a>,
     code: JString<'a>,
     password: JString<'a>,
+    relay: JString<'a>,
+    pin: JString<'a>,
     terminal: jboolean,
 ) -> jlong {
-    let (Some(dir), Some(server), Some(code), Some(password)) = (
+    let (Some(dir), Some(server), Some(code), Some(password), Some(relay), Some(pin)) = (
         read(&mut env, &dir),
         read(&mut env, &server),
         read(&mut env, &code),
         read(&mut env, &password),
+        read(&mut env, &relay),
+        read(&mut env, &pin),
     ) else {
         return 0;
     };
@@ -130,6 +178,8 @@ extern "system" fn Java_ai_peerdesk_app_ToolNative_start<'a>(
         server,
         code,
         password,
+        relay,
+        pin,
         terminal == JNI_TRUE,
     );
     let id = NEXT.fetch_add(1, Ordering::Relaxed);

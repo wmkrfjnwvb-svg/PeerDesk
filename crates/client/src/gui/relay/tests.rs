@@ -390,7 +390,7 @@ fn the_mover_has_an_exit_from_every_state() {
     assert_eq!(
         line,
         format!(
-            "没能改用 P2P，继续用中继。{}",
+            "P2P 暂不可用，继续使用中继。{}",
             reason_text(Reason::NoRoute, ZH.lang).cause
         )
     );

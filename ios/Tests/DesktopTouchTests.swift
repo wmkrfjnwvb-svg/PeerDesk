@@ -29,22 +29,24 @@ final class DesktopTouchTests: XCTestCase {
     }
 
     func testAssistantAvoidsPortraitPictureAndKeepsTheHandleReachable() {
-        let toolbar = CGSize(width: 370, height: 50)
-        let point = AssistantPlacement.center(canvas: canvas, video: video, toolbar: toolbar,
-                                              vertical: false, collapsed: false, anchor: nil)
-        XCTAssertEqual(point.x, canvas.width / 2)
+        let toolbar = AssistantLayout(canvas: canvas, collapsed: false)
+        let expanded = toolbar.frame(anchor: nil)
+        XCTAssertEqual(expanded.midX, canvas.width / 2)
         var view = DesktopGeometry()
         view.resize(canvas: canvas, video: video)
-        XCTAssertGreaterThan(point.y - toolbar.height / 2, view.rect.maxY)
+        XCTAssertLessThan(expanded.maxY, view.rect.minY)
         for area in [canvas, CGSize(width: 844, height: 390), CGSize(width: 820, height: 1180),
                      CGSize(width: 1180, height: 820), CGSize(width: 320, height: 160)] {
-            for edge in [CGFloat(0), CGFloat(1)] {
-                let handle = AssistantPlacement.center(canvas: area, video: .zero,
-                                                      toolbar: CGSize(width: 44, height: 76),
-                                                      vertical: false, collapsed: true,
-                                                      anchor: CGPoint(x: edge, y: edge))
-                XCTAssertEqual(handle.x, edge == 0 ? 22 : area.width - 22)
-                XCTAssertEqual(handle.y, edge == 0 ? 38 : area.height - 38)
+            let strip = AssistantLayout(canvas: area, collapsed: true)
+            let top = strip.frame(anchor: nil)
+            XCTAssertEqual(top.midX, area.width / 2)
+            XCTAssertEqual(top.minY, 0)
+            XCTAssertEqual(top.height, 48)
+            for x: CGFloat in [0, 1] {
+                let side = strip.frame(anchor: CGPoint(x: x, y: 0.5))
+                let end = strip.frame(anchor: CGPoint(x: 0.5, y: x))
+                XCTAssertEqual(side.midX, x == 0 ? 24 : area.width - 24)
+                XCTAssertEqual(end.midY, x == 0 ? 24 : area.height - 24)
             }
         }
     }
