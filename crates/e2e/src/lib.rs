@@ -446,9 +446,10 @@ pub struct Scenario {
     /// 控制端每帧的排队和解码耗时随反馈回报给被控端（产品里由握手的 `STAGE_TIMING` 决定，新版本之间都打开），
     /// 默认打开。`decode_time` 是 Zero 时没有解码线程，也就没有回报。
     pub decode_feedback: bool,
-    /// 慢解码试验（见 [`peerdesk_core::media::MediaSender::set_slow_decode`]），默认关。
+    /// 一帧解 50 毫秒以上时限帧不失效（见 [`peerdesk_core::media::MediaSender::set_slow_decode`]）。默认打开（和产品一样），
+    /// 环境变量 `PEERDESK_DECODE_ADAPT=0` 连同 [`Self::decode_pacing`] 一起关掉做对照；世界文件里没写就是打开。
     pub slow_decode: bool,
-    /// 解码耗时预留试验（见 [`peerdesk_core::media::MediaSender::set_decode_pacing`]），默认关。
+    /// 按解码耗时提前留够帧间隔（见 [`peerdesk_core::media::MediaSender::set_decode_pacing`]），默认同上。
     pub decode_pacing: bool,
 }
 
@@ -467,6 +468,7 @@ impl Scenario {
     /// 看环境变量（测试和对照用）；要“结果不受环境变量影响”的场景用 [`Self::fixed`]，世界文件读出来的就是它。
     #[must_use]
     pub fn new(name: &str, phases: Vec<Phase>) -> Self {
+        let decode_adapt = std::env::var("PEERDESK_DECODE_ADAPT").map_or(true, |v| v != "0");
         Self {
             codec: default_codec(std::env::var_os("PEERDESK_E2E_CODEC").as_deref()),
             pacing: peerdesk_core::pacer::enabled(),
@@ -477,6 +479,8 @@ impl Scenario {
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
             steady_slots: std::env::var("PEERDESK_STEADY_SLOTS").map_or(true, |v| v != "0"),
+            slow_decode: decode_adapt,
+            decode_pacing: decode_adapt,
             ..Self::fixed(name, phases)
         }
     }
@@ -519,8 +523,8 @@ impl Scenario {
             decode_time: decode_time::DecodeTime::Zero,
             decode_steps: Vec::new(),
             decode_feedback: true,
-            slow_decode: false,
-            decode_pacing: false,
+            slow_decode: true,
+            decode_pacing: true,
         }
     }
 }
@@ -2112,11 +2116,11 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
         if !s.decode_feedback {
             model.push_str(" no-decode-feedback");
         }
-        if s.slow_decode {
-            model.push_str(" slow-decode");
+        if !s.slow_decode {
+            model.push_str(" no-slow-decode");
         }
-        if s.decode_pacing {
-            model.push_str(" decode-pacing");
+        if !s.decode_pacing {
+            model.push_str(" no-decode-pacing");
         }
     }
     format!(

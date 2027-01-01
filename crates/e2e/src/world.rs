@@ -320,15 +320,15 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     if !decode_steps.is_empty() {
         w.put("decode_steps", &DecodeStep::list_name(decode_steps))?;
     }
-    // 产品默认回报，关掉做对照时才写
+    // 产品默认回报、默认按解码耗时留间隔，关掉做对照时才写
     if !*decode_feedback {
         w.put_bool("decode_feedback", false)?;
     }
-    if *slow_decode {
-        w.put_bool("slow_decode", true)?;
+    if !*slow_decode {
+        w.put_bool("slow_decode", false)?;
     }
-    if *decode_pacing {
-        w.put_bool("decode_pacing", true)?;
+    if !*decode_pacing {
+        w.put_bool("decode_pacing", false)?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -472,8 +472,8 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
         Vec::new()
     };
     let decode_feedback = !kv.has("decode_feedback") || kv.take_bool("decode_feedback")?;
-    let slow_decode = kv.has("slow_decode") && kv.take_bool("slow_decode")?;
-    let decode_pacing = kv.has("decode_pacing") && kv.take_bool("decode_pacing")?;
+    let slow_decode = !kv.has("slow_decode") || kv.take_bool("slow_decode")?;
+    let decode_pacing = !kv.has("decode_pacing") || kv.take_bool("decode_pacing")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
         return bad(format!(
@@ -930,6 +930,7 @@ mod tests {
             && std::env::var_os("PEERDESK_FEC").is_none()
             && std::env::var_os("PEERDESK_START_PROBE").is_none()
             && std::env::var_os("PEERDESK_STEADY_SLOTS").is_none()
+            && std::env::var_os("PEERDESK_DECODE_ADAPT").is_none()
         {
             assert_eq!(to_text(&n).unwrap(), to_text(&f).unwrap());
         }
@@ -1330,14 +1331,15 @@ mod tests {
         let plain = to_text(&s).unwrap();
         assert!(!plain.contains("decode_steps") && !plain.contains("decode_feedback"));
         assert!(!plain.contains("slow_decode") && !plain.contains("decode_pacing"));
-        assert!(from_text(&plain).unwrap().decode_feedback);
+        let back = from_text(&plain).unwrap();
+        assert!(back.decode_feedback && back.slow_decode && back.decode_pacing);
         s.decode_time = DecodeTime::Readback;
         s.decode_steps = DecodeStep::parse_list("5000000/200").unwrap();
-        (s.decode_feedback, s.slow_decode, s.decode_pacing) = (false, true, true);
+        (s.decode_feedback, s.slow_decode, s.decode_pacing) = (false, false, false);
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
         assert_eq!(back.decode_steps, s.decode_steps);
-        assert!(!back.decode_feedback && back.slow_decode && back.decode_pacing);
+        assert!(!back.decode_feedback && !back.slow_decode && !back.decode_pacing);
         assert_eq!(to_text(&back).unwrap(), text);
         assert!(from_text(&text.replace("5000000/200", "5000000")).is_err());
     }
