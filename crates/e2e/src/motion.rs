@@ -155,6 +155,8 @@ mod run_tests {
         s.width = 320;
         s.height = 240;
         s.fps = 60;
+        // 重放总走拆开的编码，清晰起步会多一路提前编；这里只比对时钟和画面
+        s.sharp_start = false;
         s
     }
 

@@ -12,6 +12,8 @@ fn start_probe_waits_for_key_delivery_and_the_observed_loss_policy() {
     // 仅保留真实回归world开头半秒；网络/随机流/画面不变，不重跑整场。
     w.scenario.phases.truncate(1);
     w.scenario.phases[0].frames = 15;
+    // 清晰起步在首帧确认前就有速率结论，这里核对的是没有它（旧对端）时的等待次序
+    w.scenario.sharp_start = false;
     let (o, bytes) = run_recorded(&w.scenario).unwrap();
     assert!(
         o.first_picture_ms.is_some() && o.bad == 0,

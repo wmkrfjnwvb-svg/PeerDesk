@@ -256,6 +256,8 @@ fn off_is_the_default_and_leaves_no_trace() {
         .unwrap()
         .scenario;
     assert_eq!(s.encode_output, EncodeOutput::Blocking);
+    // 旧基准早于清晰起步
+    s.sharp_start = false;
     s.phases.truncate(2);
     for p in &mut s.phases {
         p.frames = 30;

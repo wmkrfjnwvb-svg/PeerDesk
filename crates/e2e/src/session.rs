@@ -2653,6 +2653,8 @@ mod tests {
         s.width = 320;
         s.height = 240;
         s.encode_time = encode_time::EncodeTime::Openh264Office { median_us };
+        // 这些用例只看第一帧的采集与完成，首帧要一到就显示
+        s.sharp_start = false;
         s.network = NetworkPlan::Layout1(vec![(
             0,
             Link {

@@ -114,6 +114,8 @@ fn input(name: &str, zero: bool) -> Scenario {
     s.start_bps = 30_000_000;
     s.max_bps = 30_000_000;
     s.start_probe = false;
+    // 提前编另占一次耗时取样，这里逐帧核对取样次序
+    s.sharp_start = false;
     s.trace = true;
     if !zero {
         s.encode_time = encode_time::EncodeTime::Openh264Office { median_us: 150_000 };

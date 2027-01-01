@@ -77,6 +77,12 @@ fn adjacent_motion_does_not_turn_a_missing_reference_into_a_decode_error() {
             frames: 100,
         },
     ];
+    println!(
+        "清晰起步开：{:?}",
+        world.run().map(|o| (o.skipped, o.bad, o.recoveries))
+    );
+    // 这条轨迹的丢包落点按原来的起步录的，换了起步就碰不上“缺参考帧”
+    world.scenario.sharp_start = false;
     let ordinary = world.run().unwrap();
     world.scenario.temporal = true;
     let candidate = world.run().unwrap();

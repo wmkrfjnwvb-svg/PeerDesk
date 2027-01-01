@@ -14,6 +14,8 @@ fn scenario(mode: decode_time::DecodeTime) -> Scenario {
     s.width = 320;
     s.height = 240;
     s.start_probe = false;
+    // 清晰起步的结论借重传请求的位置带回，这里要核对“没有重传请求”
+    s.sharp_start = false;
     s.decode_time = mode;
     s
 }
