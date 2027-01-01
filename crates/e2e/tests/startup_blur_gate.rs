@@ -33,8 +33,7 @@ fn assert_startup_blur_gate(file: &str, expected_name: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(WORLD_DIR)
         .join(file);
-    let mut world =
-        World::load(&path).unwrap_or_else(|error| panic!("读取固定启动世界失败：{error}"));
+    let world = World::load(&path).unwrap_or_else(|error| panic!("读取固定启动世界失败：{error}"));
 
     assert_eq!(world.scenario.name, expected_name, "启动世界名称改变");
     assert_eq!(world.scenario.width, 1440, "启动世界宽度改变");

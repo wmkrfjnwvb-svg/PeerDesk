@@ -117,10 +117,10 @@ fn mac_start_ms(sharp_start: bool) -> (f64, f64) {
         let pictures: Vec<(u64, f64)> = lines
             .filter_map(|l| {
                 let f: Vec<&str> = l.split(',').collect();
-                Some((f[shown].parse().ok()?, f[db].parse().ok()?))
+                Some((f.get(shown)?.parse().ok()?, f.get(db)?.parse().ok()?))
             })
             .collect();
-        let first = ms(pictures[0].0);
+        let first = ms(pictures.first().unwrap().0);
         let clear = pictures.iter().find(|p| p.1 >= peerdesk_e2e::SHARP_DB);
         let clear = ms(clear.unwrap().0);
         println!("种子 {seed} 清晰起步 {sharp_start}：首幅 {first} ms，清晰 {clear} ms");
