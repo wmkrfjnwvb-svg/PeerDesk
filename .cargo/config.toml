@@ -4,3 +4,10 @@
 # 所以用 2.20 的头文件编出来的程序，在装了别的 2.x 版本的机器上也能跑。Chromium 也是这样带自己的一份 libva 头文件。
 [env]
 CROS_LIBVA_H_PATH = { value = "third_party/libva/include", relative = true }
+
+# Windows 版不依赖 VC++ 运行库（2027-01-01 实机反馈：干净的 Windows 上启动报“找不到 VCRUNTIME140.dll”）。
+# 默认的动态 CRT 要用户自己装 VC++ Redistributable，这里改成把 CRT 静态链进 exe。
+# C/C++ 依赖跟着走：cc（openh264、ring）、aws-lc-sys、opusic-sys 的构建脚本都读 crt-static，用 /MT 编。
+# 环境变量 RUSTFLAGS 会整个盖掉这一项，打包时不要设；scripts/check-windows-imports.py 打包时核对 exe 的导入表。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
