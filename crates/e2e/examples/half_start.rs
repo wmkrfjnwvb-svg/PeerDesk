@@ -1,6 +1,6 @@
 //! 起步方式对比：同一批世界，只换起步方式（半分辨率、原尺寸、清晰起步），真实 H.264，逐场一行 CSV。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example half_start -- [线程数] [why|half|native|sharp|ladder|both [场景]] > half-start.csv`
+//! 用法：`cargo run --release -p peerdesk-e2e --example half_start -- [线程数] [why|half|native|sharp|ladder|both|native-sharp [场景]] > half-start.csv`
 //! 加 `why` 参数改跑拆因对照：种子 1、单程 90 ms、20 Mbps，逐项去掉起步码率、编码耗时、链路时延和半分辨率。
 //! `one 场景 kbps 单程毫秒 种子 起步方式`：只跑一场，打印事件和逐帧表。
 //! `export 源目录 新目录 起步方式`：把一批世界改成这种起步另存，给 `batch` 跑（例如 144 场微软轨迹）。
@@ -43,15 +43,18 @@ enum Start {
     Ladder,
     /// 清晰起步加补清晰一步到位。
     Both,
+    /// 原尺寸起步（显卡采集的真机）加清晰起步。
+    NativeSharp,
 }
 
 impl Start {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Half,
         Self::Native,
         Self::Sharp,
         Self::Ladder,
         Self::Both,
+        Self::NativeSharp,
     ];
 
     const fn name(self) -> &'static str {
@@ -61,6 +64,7 @@ impl Start {
             Self::Sharp => "sharp",
             Self::Ladder => "ladder",
             Self::Both => "both",
+            Self::NativeSharp => "native-sharp",
         }
     }
 
@@ -68,9 +72,13 @@ impl Start {
         Self::ALL.into_iter().find(|s| s.name() == name)
     }
 
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::NativeSharp)
+    }
+
     fn apply(self, s: &mut Scenario) {
-        s.native_start = self == Self::Native;
-        s.sharp_start = matches!(self, Self::Sharp | Self::Both);
+        s.native_start = self.native();
+        s.sharp_start = matches!(self, Self::Sharp | Self::Both | Self::NativeSharp);
         s.direct_refine = matches!(self, Self::Ladder | Self::Both);
     }
 }
@@ -236,7 +244,7 @@ fn row(case: &Case, s: &Scenario, o: &Outcome) -> Result<String> {
         // 编码耗时为 0 的世界同步编码，逐帧表没有尺寸：半分辨率起步的第二个关键帧就是换尺寸那一帧
         let native = match get(scale)? {
             "1000" => true,
-            "NA" => case.arm == Start::Native || keys >= 2,
+            "NA" => case.arm.native() || keys >= 2,
             _ => false,
         };
         let Ok(at_us) = get(shown)?.parse::<u64>() else {
@@ -304,7 +312,8 @@ fn main() -> Result<()> {
         if mode != "export" {
             return Err("用法见文件开头".into());
         }
-        let arm = Start::named(arm).ok_or("起步方式是 half、native、sharp、ladder、both")?;
+        let arm = Start::named(arm)
+            .ok_or("起步方式是 half、native、sharp、ladder、both、native-sharp")?;
         return export(Path::new(from), Path::new(to), arm);
     }
     if let [_, mode, workload, kbps, delay, seed, arm] = args.as_slice() {
@@ -321,7 +330,8 @@ fn main() -> Result<()> {
             kbps: kbps.parse()?,
             delay_ms: delay.parse()?,
             seed: seed.parse()?,
-            arm: Start::named(arm).ok_or("起步方式是 half、native、sharp、ladder、both")?,
+            arm: Start::named(arm)
+                .ok_or("起步方式是 half、native、sharp、ladder、both、native-sharp")?,
             start_kbps: 1_000,
         };
         let (scenario, outcome) = run(&case)?;
@@ -340,7 +350,8 @@ fn main() -> Result<()> {
     let all = match std::env::args().nth(2).as_deref() {
         Some("why") => why(),
         Some(name) => cases(
-            &[Start::named(name).ok_or("起步方式是 half、native、sharp、ladder、both")?],
+            &[Start::named(name)
+                .ok_or("起步方式是 half、native、sharp、ladder、both、native-sharp")?],
             only,
         ),
         None => cases(&Start::ALL, only),

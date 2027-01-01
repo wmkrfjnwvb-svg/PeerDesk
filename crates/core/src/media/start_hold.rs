@@ -3,7 +3,8 @@
 //! 首帧的包是背靠背发出的，接收端最先看到它们的到达间隔，不用多走一个往返就能判断链路多快。
 //! 发送端在首帧末尾附一份预告（[`Offer`]）：清晰帧大约多大、除了传输还要多久。赶得上就先不显示，
 //! 否则立刻显示，和今天一样。结论随反馈带给发送端，发送端照着做，不重算。
-//! 半分辨率帧照常解码、留在参考链里，推迟的只是显示。
+//! 首帧本来就是原尺寸时（显卡采集的真机）也一样：首帧是按很低的码率粗编的，等的是同尺寸的清晰帧。
+//! 首帧照常解码、留在参考链里，推迟的只是显示。
 //!
 //! 状态机，每个状态都有出口和时限：
 //! - 看包（`Watching`）→ 带预告的首帧收齐 → 掂量；
@@ -15,7 +16,7 @@
 //! [`super::MediaReceiver::release_start`]。仿真和控制端共用这一份判断。
 use crate::time::Time;
 
-use super::sharp_start::{Span, MIN_SPAN_US, SHARP_QP};
+use super::sharp_start::{Span, MIN_SPAN_US, NATIVE_TRAIN, SHARP_QP};
 
 /// 包串至少这么多个包；首帧的原片不够时由校验包补足。
 pub(super) const TRAIN_PACKETS: usize = 8;
@@ -54,10 +55,14 @@ pub(super) struct Offer {
     pub sharp_bytes: u32,
     /// 从首帧到达算起，除了清晰帧的传输还要多久（毫秒）：反馈间隔、往返、编码（能提前编时和往返重叠）。
     pub lead_ms: u16,
+    /// 首帧已经是原尺寸。
+    pub native: bool,
 }
 
 const OFFER_MARK: [u8; 4] = *b"PDSS";
 const OFFER_LEN: usize = 10;
+/// 首帧是原尺寸：只有最前 [`NATIVE_TRAIN`] 个包是背靠背发的，量速率只看它们。
+const NATIVE_MARK: [u8; 4] = *b"PDSN";
 
 impl Offer {
     /// 按半分辨率帧的大小和 QP 推算清晰帧：QP 每差 6.7，字节翻一倍；像素多 4 倍，字节多约 3.5 倍。
@@ -78,8 +83,12 @@ impl Offer {
                     bytes = bytes.saturating_mul(scale) / 1000;
                     left -= step;
                 }
-                // 像素多 k 倍，字节多 0.875k 倍
-                bytes.saturating_mul(native_px).saturating_mul(875) / half_px.max(1) / 1000
+                if native_px > half_px {
+                    // 像素多 k 倍，字节多 0.875k 倍
+                    bytes.saturating_mul(native_px).saturating_mul(875) / half_px.max(1) / 1000
+                } else {
+                    bytes
+                }
             },
         );
         u32::try_from(bytes).unwrap_or(u32::MAX)
@@ -88,7 +97,7 @@ impl Offer {
     pub fn append(self, payload: &mut Vec<u8>) {
         payload.extend(self.sharp_bytes.to_le_bytes());
         payload.extend(self.lead_ms.to_le_bytes());
-        payload.extend(OFFER_MARK);
+        payload.extend(if self.native { NATIVE_MARK } else { OFFER_MARK });
     }
 
     /// 取下末尾的预告。
@@ -96,13 +105,14 @@ impl Offer {
         let at = payload.len().checked_sub(OFFER_LEN)?;
         let tail: [u8; OFFER_LEN] = payload.get(at..)?.try_into().ok()?;
         let [b0, b1, b2, b3, l0, l1, mark @ ..] = tail;
-        if mark != OFFER_MARK {
+        if mark != OFFER_MARK && mark != NATIVE_MARK {
             return None;
         }
         payload.truncate(at);
         Some(Self {
             sharp_bytes: u32::from_le_bytes([b0, b1, b2, b3]),
             lead_ms: u16::from_le_bytes([l0, l1]),
+            native: mark == NATIVE_MARK,
         })
     }
 
@@ -234,7 +244,12 @@ impl StartHold {
         let State::Weighing { frame, offer, at } = self.state else {
             return;
         };
-        let span = Span::of(self.packets.iter());
+        let train = if offer.native {
+            usize::try_from(NATIVE_TRAIN).unwrap_or(MAX_PACKETS)
+        } else {
+            MAX_PACKETS
+        };
+        let span = Span::of(self.packets.iter().take(train));
         let bps = span.bps(MIN_SPAN_US);
         let bound = Span {
             send_us: 0,
@@ -300,7 +315,7 @@ impl StartHold {
         if let State::Holding { at, until, .. } = self.state {
             if now >= until {
                 self.notes.push(format!(
-                    "清晰起步：等了 {} ms 清晰帧没到，显示半分辨率",
+                    "清晰起步：等了 {} ms 清晰帧没到，显示首帧",
                     now.since(at) / 1000
                 ));
                 self.state = State::Done;
@@ -336,7 +351,7 @@ impl StartHold {
             }
         };
         self.notes.push(format!(
-            "清晰起步：用户在操作，等了 {} ms，显示半分辨率",
+            "清晰起步：用户在操作，等了 {} ms，显示首帧",
             waited / 1000
         ));
         self.state = State::Done;
@@ -366,6 +381,7 @@ mod tests {
     const OFFER: Offer = Offer {
         sharp_bytes: 227_000,
         lead_ms: 200,
+        native: false,
     };
 
     /// 首帧 5 个原片加 3 个校验，每包隔 `gap`；原片到齐时收齐。
@@ -405,6 +421,26 @@ mod tests {
             assert_eq!(h.display(now, 1), Display::Show, "{gap}");
             assert_eq!(h.entry().unwrap().1, SHOW);
         }
+    }
+
+    #[test]
+    fn a_native_first_key_is_judged_by_its_train_only() {
+        // 最前 16 个包 20 Mbps，后面的按 1.75 Mbps 匀速
+        let mut h = StartHold::new();
+        let mut now = Time(0);
+        for i in 0..50u64 {
+            now = Time(i.min(15) * 480 + i.saturating_sub(15) * 5_500);
+            h.on_packet(now, now, 1, 1200);
+        }
+        let mut payload = Vec::new();
+        let offer = Offer {
+            native: true,
+            ..OFFER
+        };
+        offer.append(&mut payload);
+        h.on_frame(now, 1, &mut payload);
+        assert_eq!(h.display(now, 1), Display::Hold);
+        assert_eq!(h.entry().unwrap(), (20_000, HOLD));
     }
 
     #[test]
@@ -466,6 +502,8 @@ mod tests {
     #[test]
     fn the_size_prediction_matches_the_measured_desktop() {
         let (half, native) = (720 * 450, 1440 * 900);
+        // 同尺寸只按 QP 推算
+        assert_eq!(Offer::predict(50_000, Some(25), native, native), 50_000);
         let bytes = Offer::predict(5_400, Some(49), half, native);
         assert!((200_000..250_000).contains(&bytes), "{bytes}");
         assert_eq!(Offer::predict(5_400, None, half, native), 226_800);

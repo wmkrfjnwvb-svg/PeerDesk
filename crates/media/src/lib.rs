@@ -107,6 +107,15 @@ const HW_RETRY_MAX: u32 = 3;
 /// （`docs/research/P-fps-bitrate.md` M2）。链路窄时该让的是帧率（帧大、发得慢，由发送端的在途上限和帧率调节管），
 /// 不是“一帧也不出”。这个数是按日志里放不下、放得下的帧大小定的，真机上还要按分辨率核对。
 const HW_FRAME_FLOOR_PIXELS_PER_BYTE: u64 = 400;
+/// 会整帧丢弃的硬件编码器（[`HardwareEncoder::drops_over_budget`]）出了关键帧之后，码率下限至少能在这么久里
+/// 发完同样大的一帧（微秒）。
+///
+/// 为什么：2027-01-01 真机日志里 20 场 Mac 被控会话，按 1036 kbps 打开，首个关键帧照样约 105 KB，
+/// 紧接着每场都连丢 5 帧，下限 2、4、8、16 Mbps 一路翻到 30 Mbps 才再出帧，第一次到最后一次丢帧中位 95 ms、
+/// 最长 405 ms。16.6 Mbps 时每场都还丢，30 Mbps 都不丢；最小的一个首帧 61 KB，在 16.6 Mbps 上要 29 ms，
+/// 在 30 Mbps 上 16 ms。所以取 60 帧的一拍：日志里的每一场都落在不丢的那一边。
+/// 最后停在哪里和今天一样（都到 30 Mbps），省掉的是中间丢的几帧。
+const KEY_REPAY_US: u64 = 16_667;
 /// 码率上限的默认值。
 pub const DEFAULT_MAX_BPS: u64 = 50_000_000;
 /// 大帧规则默认的时限（微秒）：关键帧、大面积变化要在这么久里按目标码率发得完，发不完就粗编、之后补清晰
@@ -269,6 +278,10 @@ pub use output_wait::CapturePressure;
 
 #[cfg(target_os = "macos")]
 impl HardwareEncoder for vt::VtEncoder {
+    /// 真机日志见 [`KEY_REPAY_US`]。
+    fn drops_over_budget(&self) -> bool {
+        true
+    }
     fn enable_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
         self.set_output_wake(Some(wake));
         true
@@ -890,6 +903,12 @@ pub trait HardwareEncoder: Send + std::fmt::Debug {
     /// 取走“设属性失败”的次数（从上次取之后算）。失败不影响编码，但说明我们要的码率、QP 没送到。
     fn take_set_failures(&mut self) -> u32 {
         0
+    }
+
+    /// 码控放不下就把整帧丢掉、不是编得更粗（VideoToolbox 低延迟码控）。首个关键帧远超码率时，
+    /// 后面几帧都会被丢，要按关键帧的实际大小抬码率下限（见 [`KEY_REPAY_US`]）。
+    fn drops_over_budget(&self) -> bool {
+        false
     }
 
     /// 这个编码器自己管码控时要我们帮着管：补清晰按码流里的 QP 判断收敛（[`converge::RefineMonitor`]），
@@ -1663,6 +1682,21 @@ impl H264Encoder {
         bps.max(hw_floor_bps(w, h)).max(self.hw_floor)
     }
 
+    /// 出了一个 `bytes` 字节的关键帧：码率下限直接抬到放得下它的地方，不等后面的帧一个个被丢。
+    fn repay_key(&mut self, bytes: usize) {
+        let bits = u64::try_from(bytes).unwrap_or(u64::MAX).saturating_mul(8);
+        let need = bits.saturating_mul(1_000_000) / KEY_REPAY_US;
+        let raised = need.min(self.max_bps);
+        if raised > self.hw_floor.max(self.hw_last_bps) {
+            log::info!(
+                "视频编码：硬件关键帧 {bytes} B，按 {} kbps 编的；码率下限直接抬到 {} kbps，免得后面的帧被码控丢掉",
+                self.hw_last_bps / 1000,
+                raised / 1000
+            );
+            self.hw_floor = raised;
+        }
+    }
+
     /// 硬件出错：改用软件编码（从关键帧开始）；过一阵再试硬件，试够了次数就一直用软件。
     fn hardware_failed(&mut self, why: &str) {
         self.timing.submitted = None;
@@ -1754,6 +1788,9 @@ impl H264Encoder {
                 );
                 self.hw_floor = raised;
             }
+        }
+        if key && self.hw.as_ref().is_some_and(|e| e.drops_over_budget()) {
+            self.repay_key(data.len());
         }
         // 要了关键帧、编码器却交出空帧（码率控制把它丢了：2026-11-25 CI 实测 VideoToolbox 低延迟码控
         // 300 kbps 时丢掉了强制要的关键帧）：要求还没满足，下一帧接着要；否则接收端一直等不到关键帧。
@@ -2042,7 +2079,7 @@ impl H264Encoder {
             cap
         };
         self.qp.set_limits(cap, self.refine_step());
-        let qp = match self.key_qp.take().filter(|_| key) {
+        let qp = match self.key_qp.filter(|_| key) {
             Some(q) => q,
             None => self.qp.next(kind, target, key_allowed, pixels, None, None),
         }
@@ -2531,7 +2568,7 @@ impl H264Encoder {
                 step: None,
             },
             None if kind == qp::Kind::Key && self.key_qp.is_some() => {
-                let q = self.key_qp.take().unwrap_or(qp::MAX_QP);
+                let q = self.key_qp.unwrap_or(qp::MAX_QP);
                 direct = true;
                 qp::Choice {
                     source: "sharp",
@@ -3271,6 +3308,12 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn set_key_qp(&mut self, qp: Option<u8>) {
+        // 会话一直带着它，直到清晰帧发出去。只在第一次带来时要关键帧：异步硬编交进去还没取回时
+        // 不能再要一个；编码器把它丢了会自己接着要（见 `hardware_output`）
+        if qp.is_some() && self.key_qp.is_none() && !self.force_key {
+            self.force_key = true;
+            self.key_reason = "清晰起步";
+        }
         self.key_qp = qp;
     }
 
@@ -5155,6 +5198,8 @@ mod tests {
         set_failures: u32,
         /// 不要我们帮着管码控（像 VideoToolbox、VA-API）：按原来的规则补清晰。默认要（像 Media Foundation）。
         old_rule: bool,
+        /// 码控放不下就丢整帧（像 VideoToolbox）。
+        drops: bool,
         opens: u32,
         gave_up: bool,
         /// 每帧收到的码率。
@@ -5239,6 +5284,9 @@ mod tests {
         }
         fn take_set_failures(&mut self) -> u32 {
             script(|s| std::mem::take(&mut s.set_failures))
+        }
+        fn drops_over_budget(&self) -> bool {
+            script(|s| s.drops)
         }
         fn own_rate_control_needs_help(&self) -> bool {
             script(|s| !s.old_rule)
@@ -5329,6 +5377,71 @@ mod tests {
         }
         assert_eq!(frames, 2, "QP 17、16");
         assert!(!enc.wants_refine());
+    }
+
+    /// 首个关键帧已经是原尺寸（显卡采集）：带着 QP 的任务来了就要一个关键帧，一直带着也只要一次。
+    /// 自己管码控的编码器只收到 QP 上限，逐帧给 QP 的直接按它编；软件编码一样。
+    #[test]
+    fn a_key_qp_asks_for_exactly_one_key_at_the_same_size() {
+        for floor in [None, Some(16)] {
+            script(|s| {
+                *s = Script {
+                    qps: [38].into(),
+                    bytes: 2000,
+                    floor,
+                    honest: true,
+                    ..Script::default()
+                };
+            });
+            let mut enc = H264Encoder::new(30).with_hardware(scripted);
+            let screen = picture(320, 192);
+            assert!(enc.encode(1, &screen, true, 500).unwrap().unwrap().key);
+            enc.set_key_qp(Some(25));
+            assert!(enc.encode(2, &screen, false, 500).unwrap().unwrap().key);
+            if floor.is_some() {
+                assert_eq!(script(|s| s.asked.last().copied()), Some(25));
+            }
+            enc.set_key_qp(Some(25));
+            assert!(!enc.encode(3, &screen, true, 500).unwrap().unwrap().key);
+            enc.set_key_qp(None);
+            assert!(!enc.encode(4, &screen, true, 500).unwrap().unwrap().key);
+        }
+        let mut soft = H264Encoder::new(30).with_hardware(fake_none);
+        let screen = picture(320, 192);
+        soft.encode(1, &screen, true, 500).unwrap();
+        soft.set_key_qp(Some(25));
+        let sharp = soft.encode(2, &screen, false, 500).unwrap().unwrap();
+        assert!(sharp.key && sharp.qp == Some(25), "{:?}", sharp.qp);
+    }
+
+    /// 2027-01-01 真机日志：VideoToolbox 首个关键帧远超码率，之后连丢 5 帧。下限按关键帧的大小一次抬够；
+    /// 不丢帧的编码器不抬。
+    #[test]
+    fn a_dropping_encoder_gets_room_for_its_key_at_once() {
+        for drops in [true, false] {
+            script(|s| {
+                *s = Script {
+                    qps: [38].into(),
+                    bytes: 20_000,
+                    old_rule: true,
+                    drops,
+                    ..Script::default()
+                };
+            });
+            let mut enc = H264Encoder::new(30).with_hardware(scripted);
+            let screen = picture(320, 192);
+            assert!(enc.encode(1, &screen, true, 500).unwrap().unwrap().key);
+            assert!(enc.encode(2, &screen, true, 500).unwrap().is_some());
+            let bps = script(|s| std::mem::take(&mut s.bps));
+            let size = u64::try_from(slice_qp::tests::frame(38, true, 20_000, 0).len()).unwrap();
+            let want = if drops {
+                size * 8 * 1_000_000 / KEY_REPAY_US
+            } else {
+                bps[0]
+            };
+            assert_eq!(bps[1], want);
+            assert!(bps[0] < 2_000_000);
+        }
     }
 
     /// 回归（2026-11-29，Quick Sync）：运行中改码率对编码器不起作用，它一直按打开时的码率（1 Mbps 起步）编，整场都糊。

@@ -749,6 +749,8 @@ pub struct MediaSender {
     /// 补清晰一步到位试验（见 [`Self::set_direct_refine`]），默认关。
     direct_refine: bool,
     sharp_job: Option<FrameJob>,
+    /// 首帧码流里读到的 QP。硬件编码器自己管码控时 [`EncodedFrame::qp`] 是空的。
+    stream_qp: Option<u8>,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
@@ -846,6 +848,7 @@ impl MediaSender {
             sharp_rehearsal: false,
             direct_refine: false,
             sharp_job: None,
+            stream_qp: None,
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
@@ -1894,8 +1897,8 @@ impl MediaSender {
         }
     }
 
-    /// 清晰起步试验，默认关：半分辨率首帧整帧背靠背发，接收端按到达间隔判断要不要等清晰帧，
-    /// 要等就紧接着按原尺寸、固定 QP 编一帧（见 [`sharp_start`]）。接收端要同时打开
+    /// 清晰起步试验，默认关：半分辨率首帧整帧（原尺寸首帧的最前一串）背靠背发，接收端按到达间隔判断
+    /// 要不要等清晰帧，要等就紧接着按原尺寸、固定 QP 编一帧（见 [`sharp_start`]）。接收端要同时打开
     /// [`MediaReceiver::set_sharp_start`]。需要到达报告；已经编过帧之后不起作用。
     pub fn set_sharp_start(&mut self, on: bool) {
         if self.codec == Codec::H264 && self.last_frame == 0 {
@@ -1917,32 +1920,52 @@ impl MediaSender {
             .then_some(sharp_start::SHARP_QP)
     }
 
-    /// 给半分辨率首帧附上清晰帧的预告。首帧已经是原尺寸、或者第一帧不是视频关键帧时不用这一套。
-    fn offer_sharp_key(&mut self, now: Time, job: &FrameJob, encoded: &mut EncodedFrame) -> bool {
+    /// 码流里读到的 QP，交首帧之前告诉发送端。自己管码控的硬件编码器不在 [`EncodedFrame::qp`] 里报，
+    /// 首帧够不够清楚、清晰帧有多大都要按它算。
+    pub const fn note_stream_qp(&mut self, qp: Option<u8>) {
+        self.stream_qp = qp;
+    }
+
+    /// 首帧发布前定它怎么当包串，不够清楚的附上清晰帧的预告。第一帧不是视频关键帧时不用这一套。
+    fn offer_sharp_key(
+        &mut self,
+        now: Time,
+        job: &FrameJob,
+        encoded: &mut EncodedFrame,
+    ) -> Option<sharp_start::First> {
+        use sharp_start::First;
         if !self.sharp.as_ref().is_some_and(|s| s.armed()) {
-            return false;
+            return None;
         }
         let header = FrameHeader::parse(&encoded.payload)
             .ok()
             .map(|(h, _)| h)
             .filter(|h| h.key && h.codec == Codec::H264);
         let permille = u64::from(job.scale_permille.max(1));
-        let Some(header) =
-            header.filter(|_| job.scale_permille < crate::scale::FULL_PERMILLE && self.reports)
-        else {
+        let Some(header) = header.filter(|_| self.reports) else {
             self.sharp = None;
-            return false;
+            return None;
         };
+        let native = job.scale_permille >= crate::scale::FULL_PERMILLE;
+        let qp = encoded.qp.or(self.stream_qp);
+        if native && qp.is_some_and(|qp| qp <= sharp_start::SHARP_QP) {
+            self.event(format!(
+                "清晰起步：原尺寸首帧 {} 字节、QP {qp:?}，已经够清楚，只量链路速率",
+                encoded.payload.len()
+            ));
+            return Some(First::Sharp);
+        }
         let half = u64::from(header.width) * u64::from(header.height);
         let rtt = if self.rtt_us > 0 {
             self.rtt_us
         } else {
             sharp_start::RTT_UNKNOWN_US
         };
-        let encode = now
-            .since(job.started)
-            .saturating_mul(start_hold::SHARP_ENCODE_PERMILLE)
-            / 1000;
+        let encode = now.since(job.started).saturating_mul(if native {
+            1000
+        } else {
+            start_hold::SHARP_ENCODE_PERMILLE
+        }) / 1000;
         let wait = rtt.saturating_add(start_hold::REPORT_US);
         let lead = if self.sharp_rehearsal {
             wait.max(encode)
@@ -1952,16 +1975,18 @@ impl MediaSender {
         let offer = start_hold::Offer {
             sharp_bytes: start_hold::Offer::predict(
                 encoded.payload.len(),
-                encoded.qp,
+                qp,
                 half,
                 half.saturating_mul(1_000_000) / (permille * permille),
             ),
             lead_ms: u16::try_from(lead / 1000).unwrap_or(u16::MAX),
+            native,
         };
         self.event(format!(
-            "清晰起步：半分辨率首帧 {} 字节、QP {:?}，清晰帧约 {} 字节，传输之外还要 {} ms",
+            "清晰起步：{}首帧 {} 字节、QP {:?}，清晰帧约 {} 字节，传输之外还要 {} ms",
+            if native { "原尺寸" } else { "半分辨率" },
             encoded.payload.len(),
-            encoded.qp,
+            qp,
             offer.sharp_bytes,
             offer.lead_ms
         ));
@@ -1974,7 +1999,7 @@ impl MediaSender {
             feedback: None,
             ..job.clone()
         });
-        true
+        Some(if native { First::Native } else { First::Half })
     }
 
     /// 补清晰一步到位试验，默认关。每帧预算是按“连续有新画面”分的；画面停着、上一帧已确认、没有排队时
@@ -2017,20 +2042,14 @@ impl MediaSender {
         }
     }
 
-    fn begin_sharp_key(&mut self, now: Time, frame: u32, key: bool, originals: &[Outgoing]) {
+    fn begin_sharp_key(&mut self, now: Time, frame: u32, originals: &[Outgoing]) {
         self.scale_before_sharp = None;
         // 提前编的这一帧没走过开编，下一帧的预算从它发布算起
         self.sent_start = Some(now);
         let bytes = Traffic::packets(originals).wire_bytes();
-        let Some(sharp) = self.sharp.as_mut() else {
-            return;
-        };
-        if key {
+        if let Some(sharp) = self.sharp.as_mut().filter(|s| s.granted()) {
             let text = sharp.begin(now, frame, bytes);
             self.event(text);
-        } else {
-            self.sharp = None;
-            self.event("清晰起步结束：编码器没有给关键帧".to_owned());
         }
     }
 
@@ -2868,7 +2887,7 @@ impl MediaSender {
         }
         let data_count = packets.len();
         // 首帧兼当量链路的包串：原片太少时用校验包补足，丢一两个包也不用重传
-        let ratio = if offered {
+        let ratio = if offered.is_some() {
             let short = start_hold::TRAIN_PACKETS.saturating_sub(data_count);
             let need = short.saturating_mul(1000) / data_count.max(1);
             ratio.max(u16::try_from(need).unwrap_or(u16::MAX))
@@ -3019,15 +3038,16 @@ impl MediaSender {
             .video_bytes
             .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
         self.stats.wire_bytes = self.stats.wire_bytes.saturating_add(wire);
-        if offered {
+        if let Some(first) = offered {
             let rtt = self.rtt_us;
             let packets = u32::try_from(out.len()).unwrap_or(u32::MAX);
             if let Some(sharp) = self.sharp.as_mut() {
-                sharp.offer(frame_id, packets, rtt);
+                sharp.offer(frame_id, packets, wire, rtt, first);
             }
-        } else if job.key_qp.is_some() {
+        } else if job.key_qp.is_some() && encoded.key {
+            // 异步硬编这次带回的可能是更早交的增量帧，清晰关键帧还在后面
             let originals = out.get(..data_count).unwrap_or_default();
-            self.begin_sharp_key(now, frame_id, encoded.key, originals);
+            self.begin_sharp_key(now, frame_id, originals);
         }
         Ok(out)
     }
@@ -3255,6 +3275,20 @@ impl MediaSender {
                 "大帧试发上限 frame={id} bps={}",
                 bps.min(self.cfg.max_bps)
             ));
+        }
+        if let Some((bps, span, text)) = self
+            .sharp
+            .as_mut()
+            .and_then(|s| s.take_train(now, &update.packets))
+        {
+            self.event(text);
+            // 收包比发包慢才说明链路只有这么宽；比估计高时和起步探测一样，直接当下界
+            if bps > self.rate_bps() {
+                self.network.legacy_probe(now, bps);
+            } else {
+                self.network.start_train(bps, span);
+            }
+            self.drain_notes(now);
         }
         if let Some(decision) = verdict {
             self.hear_start_verdict(now, decision);

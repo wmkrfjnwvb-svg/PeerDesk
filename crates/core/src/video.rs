@@ -226,6 +226,7 @@ pub trait VideoEncoder: Send {
     fn set_rate_stale(&mut self, _stale: bool) {}
 
     /// 下一个关键帧按这个 QP 编（清晰起步的首帧）。`None` 照常逐帧控制；不能指定 QP 的编码器忽略。
+    /// 从没有变成有时，下一帧就出关键帧；之后一直带着不再要。
     fn set_key_qp(&mut self, _qp: Option<u8>) {}
 
     /// 链路空着时补清晰直接跳到 [`crate::media::REFINE_STEP_US`] 里传得完的最低 QP，不按每帧预算一级级降。
