@@ -200,6 +200,7 @@ fn tool_connections_keep_their_route_and_picture_upgrades_as_before() {
         view: watch::channel((0, 0)).1,
         data_dir: PathBuf::new(),
         timer: crate::timing::PhoneTimer::new(),
+        renewal: None,
     };
     assert!(picture.allow_direct_upgrade());
     assert!(picture.purpose().picture());

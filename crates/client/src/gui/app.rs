@@ -2484,6 +2484,10 @@ impl App {
                 intent.purpose(),
             );
             let binding = origin.binding.clone();
+            let login = super::session::Login {
+                issued: origin.issued,
+                renewer: self.account.renewer(&origin),
+            };
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let relay = self.relay_policy;
             // 当前会话和重连固定使用同一选择。已有窗口、终端和文件连接不受影响。
@@ -2511,6 +2515,7 @@ impl App {
                     relay,
                     Arc::clone(&repaint),
                     mode.clone(),
+                    login.clone(),
                 ))
             })
         };
@@ -2646,6 +2651,7 @@ impl App {
                         target,
                         password,
                         binding: None,
+                        issued: Instant::now(),
                     },
                     remember,
                 );
@@ -2768,6 +2774,7 @@ impl App {
                                 target,
                                 password: access.self_password().to_owned(),
                                 binding: None,
+                                issued: Instant::now(),
                             },
                             Intent::Remote,
                             None,
@@ -4264,6 +4271,7 @@ impl App {
                                 target,
                                 password: access.self_password().to_owned(),
                                 binding: None,
+                                issued: Instant::now(),
                             },
                             Intent::Remote,
                             None,

@@ -480,3 +480,13 @@ internal class AccountClient(
         }
     }
 }
+
+/** 为进行中的同账号会话再取一张授权。换了账号、对方换了身份、取不到时都是 null，不能拿去连别的设备。 */
+internal fun freshGrant(current: PeerAccess?, profile: Profile?, fetch: (Profile, String) -> PeerAccess): PeerAccess? {
+    if (current == null || profile == null || profile.session != current.session) return null
+    return try {
+        fetch(profile, current.code).takeIf { it.fingerprint == current.fingerprint && it.session == current.session }
+    } catch (_: Exception) {
+        null
+    }
+}

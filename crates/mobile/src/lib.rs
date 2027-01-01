@@ -108,6 +108,9 @@ pub enum Event {
         /// 原因（界面按它说人话）。
         reason: Reason,
     },
+    /// 断线重连、换线路要重新认证，而同账号的短期授权已经过期：界面向账号服务器再要一张，
+    /// 用 [`Session::credential`] 交回来。
+    CredentialNeeded,
     /// 访问结束。`ok` 为假时是失败，为真时是正常结束（包括自己断开）。
     Ended {
         /// 是不是正常结束（包括自己断开）。
@@ -180,6 +183,7 @@ impl Event {
                 json_string(why),
                 json_string(reason.code())
             ),
+            Self::CredentialNeeded => r#"{"type":"credential_needed"}"#.to_owned(),
             Self::Notice { text, reason } => format!(
                 "{{\"type\":\"notice\",\"text\":{},\"reason\":{}}}",
                 json_string(text),
@@ -435,7 +439,12 @@ struct MobileEnv {
     view: watch::Receiver<(u16, u16)>,
     data_dir: PathBuf,
     timer: PhoneTimer,
+    /// 界面能换新授权时才有（见 [`Session::start_with_account`]）。
+    renewal: Option<Arc<RenewalSlot>>,
 }
+
+/// 正在等界面交回的新授权。
+type RenewalSlot = Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>;
 
 /// 手机端控制端声明的能力。第一版不带剪贴板、声音、文件管理（界面还没有），其余和桌面端一样。
 ///
@@ -464,6 +473,23 @@ fn base_caps() -> Caps {
 }
 
 impl ViewEnv for MobileEnv {
+    fn renew(&self) -> Option<viewer::Renewal> {
+        let slot = Arc::clone(self.renewal.as_ref()?);
+        let events = self.events.clone();
+        Some(Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+            let _ = events.send(Event::CredentialNeeded);
+            match rx.await {
+                Ok(Some(ticket)) => Ok(viewer::Renewed {
+                    auth: Auth::Password(ticket),
+                    account: None,
+                }),
+                Ok(None) | Err(_) => Err("对方不在线，或者账号需要重新登录".to_owned()),
+            }
+        }))
+    }
+
     fn event(&self, event: viewer::ViewEvent) {
         match &event {
             viewer::ViewEvent::Connected { route, remote, .. } => {
@@ -548,6 +574,7 @@ pub struct Session {
     view: watch::Sender<(u16, u16)>,
     switch: std::sync::Weak<viewer::PathSwitch>,
     timer: PhoneTimer,
+    renewal: Option<Arc<RenewalSlot>>,
 }
 
 /// 手机端日志文件的大小上限（轮换一份，最多占两份）。比桌面端小：手机空间紧，导出时也要打进压缩包。
@@ -603,8 +630,14 @@ impl Session {
         sink: SinkFactory,
         decoder: Option<DecoderFactory>,
     ) -> Self {
-        let timer = PhoneTimer::new();
-        Self::start_timed(data_dir, resolve, password, sink, decoder, timer)
+        Self::start_timed(
+            data_dir,
+            resolve,
+            password,
+            sink,
+            decoder,
+            PhoneTimer::new(),
+        )
     }
 
     /// 同 [`Self::start_with`]，延迟账由调用方给：平台层的解码器往同一份账里记（见 [`timing`]）。
@@ -617,6 +650,33 @@ impl Session {
         decoder: Option<DecoderFactory>,
         timer: PhoneTimer,
     ) -> Self {
+        Self::launch(data_dir, resolve, password, sink, decoder, (timer, false))
+    }
+
+    /// 同 [`Self::start_timed`]，界面会处理 [`Event::CredentialNeeded`]：`password` 是同账号的短期授权时，
+    /// 断线重连前向界面要新的。
+    #[must_use]
+    pub fn start_with_account(
+        data_dir: PathBuf,
+        resolve: impl FnOnce() -> Result<ViewTarget, String> + Send + 'static,
+        password: &str,
+        sink: SinkFactory,
+        decoder: Option<DecoderFactory>,
+        timer: PhoneTimer,
+    ) -> Self {
+        let ticket = peerdesk_core::auth::peer_slot(password).is_some();
+        Self::launch(data_dir, resolve, password, sink, decoder, (timer, ticket))
+    }
+
+    fn launch(
+        data_dir: PathBuf,
+        resolve: impl FnOnce() -> Result<ViewTarget, String> + Send + 'static,
+        password: &str,
+        sink: SinkFactory,
+        decoder: Option<DecoderFactory>,
+        (timer, renewable): (PhoneTimer, bool),
+    ) -> Self {
+        let renewal = renewable.then(Arc::<RenewalSlot>::default);
         init_logging(&data_dir);
         let started = SystemTime::now();
         let upload_dir = data_dir.clone();
@@ -638,6 +698,7 @@ impl Session {
             view: view_rx,
             data_dir,
             timer: timer.clone(),
+            renewal: renewal.clone(),
         };
         let account = timer.clone();
         let options = viewer::VisitOptions::default();
@@ -683,6 +744,18 @@ impl Session {
             view,
             switch,
             timer,
+            renewal,
+        }
+    }
+
+    /// 交回 [`Event::CredentialNeeded`] 要的新授权；`None` 表示没取到。没有在等时什么也不做。
+    pub fn credential(&self, ticket: Option<String>) {
+        let waiting = self
+            .renewal
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+        if let Some(tx) = waiting {
+            let _ = tx.send(ticket.filter(|t| peerdesk_core::auth::peer_slot(t).is_some()));
         }
     }
 
@@ -704,6 +777,7 @@ impl Session {
             view,
             switch: std::sync::Weak::new(),
             timer: PhoneTimer::new(),
+            renewal: None,
         }
     }
 

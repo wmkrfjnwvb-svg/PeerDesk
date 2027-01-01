@@ -510,3 +510,89 @@ impl Tickets {
         snapshot.state.attach(target, now)
     }
 }
+
+/// 等账号线程回答多久（它可能正在做别的请求）。访问驱动自己还有更短的上限。
+const RENEW_WAIT: Duration = Duration::from_secs(12);
+
+impl Account {
+    /// 同账号连接的票据几分钟就失效：给会话一个再要一张的办法。填的密码、存的密码不会过期，为 `None`。
+    pub fn renewer(
+        &self,
+        origin: &crate::gui::launch::Origin,
+    ) -> Option<crate::gui::session::Renewer> {
+        peerdesk_core::auth::peer_slot(&origin.password)?;
+        let binding = origin.binding.clone()?;
+        let Target::Device {
+            device: peerdesk_net::rendezvous::Lookup::Code(code),
+            ..
+        } = &origin.target
+        else {
+            return None;
+        };
+        let (code, target) = (format!("{code:09}"), origin.target.clone());
+        let (tx, tickets) = (self.tx.clone(), self.tickets.clone());
+        Some(crate::gui::session::Renewer(std::sync::Arc::new(
+            move || {
+                let (code, mut target, binding) = (code.clone(), target.clone(), binding.clone());
+                let (tx, tickets) = (tx.clone(), tickets.clone());
+                Box::pin(async move {
+                    let gone = || "账号服务没有回应".to_owned();
+                    let (reply, answer) = mpsc::channel();
+                    tx.send(Command::Data(Job::Read {
+                        own: true,
+                        scope: binding.scope.clone(),
+                        code,
+                        reply,
+                    }))
+                    .map_err(|_| gone())?;
+                    // 账号线程用的是标准库通道，隔一会儿看一次：不占执行线程，会话取消时立刻停
+                    let deadline = std::time::Instant::now() + RENEW_WAIT;
+                    let answer = loop {
+                        match answer.try_recv() {
+                            Ok(answer) => break answer,
+                            Err(mpsc::TryRecvError::Empty)
+                                if std::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
+                                return Err(gone())
+                            }
+                        }
+                    };
+                    let secret = answer
+                        .map_err(|failure| renew_failure(failure).to_owned())?
+                        .ok_or("对方不在线，或者没有用同一账号登录")?;
+                    if secret.fingerprint != binding.fingerprint {
+                        return Err("这个设备码现在是另一台设备".to_owned());
+                    }
+                    if !tickets.prepare(&mut target, Some(&binding)) {
+                        return Err("账号登录已失效，请重新登录".to_owned());
+                    }
+                    let account = match target {
+                        Target::Device { account, .. } => Some(account),
+                        Target::Addr { .. } => None,
+                    };
+                    Ok(peerdesk_net::viewer::Renewed {
+                        auth: peerdesk_core::auth::Auth::Password(secret.password),
+                        account,
+                    })
+                })
+            },
+        )))
+    }
+}
+
+const fn renew_failure(failure: Failure) -> &'static str {
+    match failure {
+        Failure::Unauthorized | Failure::Invalid | Failure::Vault => "账号登录已失效，请重新登录",
+        Failure::Limited => "请求太频繁，请稍后再试",
+        Failure::Offline
+        | Failure::Sms(_)
+        | Failure::Protocol
+        | Failure::BookFull
+        | Failure::Missing
+        | Failure::Console
+        | Failure::Custom => "连不上账号服务",
+    }
+}

@@ -14,6 +14,8 @@ enum class Reason(val code: String, val cause: Int, val fix: Int, val actions: L
     DeviceOffline("device_offline", R.string.reason_device_offline_cause, R.string.reason_device_offline_fix, listOf(ReasonAction.Retry)),
     ServerUnreachable("server_unreachable", R.string.reason_server_unreachable_cause, R.string.reason_server_unreachable_fix, listOf(ReasonAction.Retry, ReasonAction.ServerSettings)),
     WrongPassword("wrong_password", R.string.reason_wrong_password_cause, R.string.reason_wrong_password_fix, listOf(ReasonAction.Retry)),
+    PasswordChanged("password_changed", R.string.reason_password_changed_cause, R.string.reason_password_changed_fix, listOf(ReasonAction.Retry)),
+    AccountGrant("account_grant", R.string.reason_account_grant_cause, R.string.reason_account_grant_fix, listOf(ReasonAction.Retry)),
     Locked("locked", R.string.reason_locked_cause, R.string.reason_locked_fix, listOf(ReasonAction.Retry)),
     Busy("busy", R.string.reason_busy_cause, R.string.reason_busy_fix, listOf(ReasonAction.Retry)),
     Declined("declined", R.string.reason_declined_cause, R.string.reason_declined_fix, listOf(ReasonAction.Retry)),

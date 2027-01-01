@@ -32,6 +32,8 @@ object Native {
     external fun moves(h: Long, ids: IntArray, xs: FloatArray, ys: FloatArray, tMs: Long): String?
     external fun tick(h: Long, tMs: Long): String?
     external fun switchRoute(handle: Long, relay: Boolean): Boolean
+    /** 交回 `credential_needed` 事件要的同账号新授权；空串表示没取到。 */
+    external fun credential(h: Long, ticket: String)
     external fun viewOnly(handle: Long, enabled: Boolean): Boolean
     external fun setView(
         h: Long, left: Float, top: Float, width: Float, height: Float,

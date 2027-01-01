@@ -27,6 +27,10 @@ pub enum Reason {
     ServerUnreachable,
     /// 密码不对（或者对方要求密码而这边没填）。
     WrongPassword,
+    /// 会话里认证通过过，重连时密码被拒绝：对方换了密码。
+    PasswordChanged,
+    /// 同一账号免密连接的授权没取到，或者对方没接受（不是密码填错）。
+    AccountGrant,
     /// 对方因为多次密码错误，暂时不接受连接。
     Locked,
     /// 对方正在被别的设备控制。
@@ -114,11 +118,13 @@ const NETWORK_LOST: [&str; 5] = [
 
 impl Reason {
     /// 全部原因（测试、界面文字表逐个核对用）。
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::NoRoute,
         Self::DeviceOffline,
         Self::ServerUnreachable,
         Self::WrongPassword,
+        Self::PasswordChanged,
+        Self::AccountGrant,
         Self::Locked,
         Self::Busy,
         Self::Declined,
@@ -143,6 +149,8 @@ impl Reason {
             Self::DeviceOffline => "device_offline",
             Self::ServerUnreachable => "server_unreachable",
             Self::WrongPassword => "wrong_password",
+            Self::PasswordChanged => "password_changed",
+            Self::AccountGrant => "account_grant",
             Self::Locked => "locked",
             Self::Busy => "busy",
             Self::Declined => "declined",
@@ -179,6 +187,8 @@ impl Reason {
             // 改了密码、对方处理好了、等一会儿，再试
             Self::DeviceOffline
             | Self::WrongPassword
+            | Self::PasswordChanged
+            | Self::AccountGrant
             | Self::Locked
             | Self::Busy
             | Self::Declined
@@ -228,7 +238,12 @@ impl Reason {
     #[must_use]
     pub fn of_text(text: &str) -> Self {
         let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
-        if has(&[crate::node::END_PEER_QUIT, crate::node::QUIT_REASON]) {
+        // 先认这两句：后面可能带着取授权失败的原文（超时、连不上服务器……）
+        if has(&[crate::viewer::PASSWORD_CHANGED]) {
+            Self::PasswordChanged
+        } else if has(&[crate::viewer::ACCOUNT_GRANT]) {
+            Self::AccountGrant
+        } else if has(&[crate::node::END_PEER_QUIT, crate::node::QUIT_REASON]) {
             Self::PeerQuit
         } else if text.starts_with(FREE_LIMIT) {
             Self::RelayQuota

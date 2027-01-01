@@ -530,8 +530,21 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 pushView()
             }
             is CoreEvent.Reconnecting -> inputBoundary { it.retrying(ev) }
+            is CoreEvent.CredentialNeeded -> renewGrant()
             is CoreEvent.Notice -> _ui.update { it.copy(coreNotice = ev) }
             is CoreEvent.Ended -> Unit
+        }
+    }
+
+    /** 网络请求不能占住事件线程。没取到也要回话，核心据此说明原因，不会一直等。 */
+    private fun renewGrant() {
+        val ns = session ?: return
+        val current = _ui.value.peerAccess
+        viewModelScope.launch(Dispatchers.IO) {
+            val client = AccountService.get(getApplication())
+            val fresh = freshGrant(current, client.currentProfile(), client::peerAccess)
+            if (fresh != null) _ui.update { if (it.peerAccess === current) it.copy(peerAccess = fresh) else it }
+            ns.credential(fresh?.ticket.orEmpty())
         }
     }
 

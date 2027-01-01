@@ -247,6 +247,7 @@ impl App {
                 target,
                 password: secret.password,
                 binding,
+                issued: Instant::now(),
             },
             Some(Remember {
                 addr: code,

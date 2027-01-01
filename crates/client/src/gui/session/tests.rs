@@ -834,6 +834,7 @@ fn latency_trial_negotiates_both_groups_over_quic_and_keeps_legacy_sessions() {
             RelayPolicy::Auto,
             repaint,
             mode,
+            Login::default(),
         );
         let mut events = Log::new();
         wait_for(

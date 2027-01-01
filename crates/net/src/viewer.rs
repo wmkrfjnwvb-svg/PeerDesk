@@ -42,6 +42,10 @@ use crate::rendezvous::{
 use crate::stream::FRAME_DEADLINE_US;
 use crate::{Fingerprint, Identity, NetError, Node};
 
+mod credential;
+use credential::{AfterReject, CredentialSlot};
+pub use credential::{Renewal, Renewed, ACCOUNT_GRANT, PASSWORD_CHANGED};
+
 /// 网络断开后最多自动重连几次。
 pub const RECONNECT_TRIES: u32 = 3;
 /// 两次重连之间等多久。
@@ -151,6 +155,8 @@ pub struct VisitOptions {
     pub meter: Arc<VisitMeter>,
     /// 用户换路径的要求：调用方留一份同样的，工具条上点“改用中继”“改回直连”时调 [`PathSwitch::request`]。
     pub switch: Arc<PathSwitch>,
+    /// 传给 [`drive_with`] 的认证凭证是什么时候拿到的。只对会过期的凭证有意义（见 [`ViewEnv::renew`]）。
+    pub issued: Instant,
 }
 
 impl Default for VisitOptions {
@@ -160,6 +166,7 @@ impl Default for VisitOptions {
             consent: RelayConsent::Allow,
             meter: Arc::new(VisitMeter::new()),
             switch: Arc::new(PathSwitch::new()),
+            issued: Instant::now(),
         }
     }
 }
@@ -285,6 +292,12 @@ pub trait ViewEnv: Send + Sync {
     /// 仅影响会话中的自动切换，不改变初次拨号策略或用户明确选择的路径。
     fn allow_direct_upgrade(&self) -> bool {
         true
+    }
+    /// 重新取一份认证凭证。同账号连接用的是服务器签发的短期票据，几分钟就失效：断线重连、升级直连、
+    /// 换路径都是一条新连接，要用新票据，不能拿开始时那张（见 `viewer/credential.rs`）。
+    /// `None`（默认）表示凭证是用户填的密码，不会过期，也没有地方重新取。
+    fn renew(&self) -> Option<Renewal> {
+        None
     }
 }
 
@@ -447,6 +460,10 @@ struct VisitState {
     switch: Arc<PathSwitch>,
     /// 用户主动改用了中继：这次访问不再自动升级回直连，断线重连也只走中继；改回直连后清掉。
     relay_chosen: AtomicBool,
+    /// 当前的认证凭证：会过期的在每条新连接之前换新。
+    credential: CredentialSlot,
+    /// 这次访问已经通过一次认证（之后的断线、切换失败都应当重连，认证失败也不再是“密码填错了”）。
+    established: Arc<AtomicBool>,
 }
 
 /// 一次会话的结果：正常结束（结束原因）、网络断了（可以重连）、服务器通知（例如免费额度用完）。
@@ -503,15 +520,19 @@ async fn switch_on_request(
             "控制：用户要求换到 {to:?}，在后台建新连接，旧会话照常"
         );
         let result = match via {
-            Some(via) => dial_via(
-                node,
-                &via.servers,
-                &via.device,
-                switch_policy(to),
-                &via.account,
-            )
-            .await
-            .map_err(|e| (e.to_string(), Reason::of_error(&e))),
+            Some(via) => {
+                let account = state.credential.account_or(&via.account);
+                match dial_via(node, &via.servers, &via.device, switch_policy(to), &account).await {
+                    // 新连接要重新认证：旧会话还在时就把新凭证取好，取不到就不换
+                    Ok(dialed) => state
+                        .credential
+                        .refresh(env, credential::BEFORE_MOVE)
+                        .await
+                        .map(|()| dialed)
+                        .map_err(|why| (why, Reason::AccountGrant)),
+                    Err(e) => Err((e.to_string(), Reason::of_error(&e))),
+                }
+            }
             None => Err((
                 "直接连地址的会话不经过服务器，没有别的路径可换".to_owned(),
                 Reason::Other,
@@ -552,14 +573,22 @@ async fn find_direct(
     device: &Lookup,
     policy: PathPolicy,
     account: &str,
+    credential: &CredentialSlot,
+    env: &Arc<dyn ViewEnv>,
 ) -> Dialed {
     let mut waits = upgrade_waits(policy);
     loop {
         let wait = waits.next().unwrap_or(UPGRADE_EVERY);
         tokio::time::sleep(wait).await;
         // 只试直连：成功的一定是直连（不碰中继，也就不用问用户）
-        match dial_via(node, servers, device, PathPolicy::DirectOnly, account).await {
+        let account = credential.account_or(account);
+        match dial_via(node, servers, device, PathPolicy::DirectOnly, &account).await {
             Ok(dialed) => {
+                // 新连接要重新认证：没有新凭证就切过去，只会被拒绝、把正常的中继会话也断掉
+                if let Err(why) = credential.refresh(env, credential::BEFORE_MOVE).await {
+                    crate::note!(warn, "控制：直连打通了，但{why}，继续走中继");
+                    continue;
+                }
                 crate::note!(
                     info,
                     "控制：直连打通了（{}），从中继切过去",
@@ -630,7 +659,10 @@ pub async fn drive_with(
         meter: options.meter,
         switch: options.switch,
         relay_chosen: AtomicBool::new(false),
+        credential: CredentialSlot::new(auth, options.issued),
+        established: Arc::new(AtomicBool::new(false)),
     };
+    let mut rejected = false;
     let result = loop {
         let (tx, rx) = mpsc::channel(256);
         *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
@@ -639,13 +671,13 @@ pub async fn drive_with(
             identity,
             policy,
             &target,
-            &auth,
             &env,
             rx,
             upgraded.take(),
             &state,
         )
         .await;
+        rejected &= outcome.is_err();
         match outcome {
             Ok(Outcome::Done(end)) => {
                 break Ok(Summary::of(
@@ -693,10 +725,29 @@ pub async fn drive_with(
                 tokio::time::sleep(RECONNECT_GAP).await;
             }
             Ok(Outcome::Lost(why)) => break Err(NetError::Closed(why)),
-            // 第一次就连不上：直接报错；重连时连不上：再试，用完次数再报错。
-            // 用户没同意用中继也直接结束：再试只会再问一遍。
+            // 对方不认这次的凭证
+            Err(e) if Reason::of_error(&e) == Reason::WrongPassword => {
+                let established = state.established.load(Ordering::Relaxed);
+                match state.credential.after_reject(&env, established, rejected) {
+                    AfterReject::Renew => {
+                        rejected = true;
+                        crate::note!(warn, "控制：对方不认这张账号票据（{e}），换一张新的再连");
+                        if established {
+                            env.event(ViewEvent::Reconnecting {
+                                attempt: attempt.max(1),
+                                why: e.to_string(),
+                                reason: Reason::AccountGrant,
+                            });
+                        }
+                    }
+                    AfterReject::Stop(why) => break Err(NetError::Closed(why)),
+                    AfterReject::Report => break Err(e),
+                }
+            }
+            // 第一次就连不上：直接报错；连上过之后（断线重连、换路径后的新会话）连不上：再试，
+            // 用完次数再报错。用户没同意用中继也直接结束：再试只会再问一遍。
             Err(e)
-                if attempt > 0
+                if (attempt > 0 || state.established.load(Ordering::Relaxed))
                     && attempt < RECONNECT_TRIES
                     && !matches!(e, NetError::RelayDeclined(_)) =>
             {
@@ -747,7 +798,6 @@ async fn one_session(
     identity: &Identity,
     policy: &Policy,
     target: &ViewTarget,
-    auth: &Auth,
     env: &Arc<dyn ViewEnv>,
     input: mpsc::Receiver<InputEvent>,
     upgraded: Option<Box<Dialed>>,
@@ -762,7 +812,10 @@ async fn one_session(
     // 走中继时的本机转发器要保持到会话结束。
     let (link, shim, route, detail, rtts): (_, Option<Shim>, _, _, _) = match target {
         ViewTarget::Addr { addr, pin } => (
-            node.connect(*addr, pin.as_ref()).await?,
+            state
+                .credential
+                .alongside(env, node.connect(*addr, pin.as_ref()))
+                .await?,
             None,
             Route::Direct,
             String::new(),
@@ -789,7 +842,15 @@ async fn one_session(
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
                     let policy = reconnect_policy(*policy, relay_chosen);
-                    dial_with(node, &servers, device, policy, account, &consent).await?
+                    let account = state.credential.account_or(account);
+                    // 换凭证和拨号同时进行，不多等；拨号失败就不必换了
+                    state
+                        .credential
+                        .alongside(
+                            env,
+                            dial_with(node, &servers, device, policy, &account, &consent),
+                        )
+                        .await?
                 }
             };
             remember_consent(&state.consent, dialed.path);
@@ -866,9 +927,12 @@ async fn one_session(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .begin(link.session_id().ok(), env.record());
+    let auth = state.credential.auth();
     let established = {
         let env = Arc::clone(env);
+        let passed = Arc::clone(&state.established);
         controller::EstablishedHook(Arc::new(move |caps: Caps, name: &str| {
+            passed.store(true, Ordering::Relaxed);
             env.event(ViewEvent::Peer(caps.os(), name.to_owned()));
         }))
     };
@@ -933,7 +997,16 @@ async fn one_session(
     let upgrade = async {
         match &direct_search {
             Some((servers, device, policy, account)) => {
-                find_direct(node, servers, device, *policy, account).await
+                find_direct(
+                    node,
+                    servers,
+                    device,
+                    *policy,
+                    account,
+                    &state.credential,
+                    env,
+                )
+                .await
             }
             None => std::future::pending().await,
         }
@@ -1116,7 +1189,17 @@ mod tests {
         let ctrl = Node::bind(any, &Identity::generate().unwrap(), &policy).unwrap();
         let device = Lookup::Code(123_456_789);
         let servers = [server];
-        let search = find_direct(&ctrl, &servers, &device, PathPolicy::RelayFirst, "");
+        let credential = CredentialSlot::new(Auth::Open, Instant::now());
+        let env = credential::tests::password_env();
+        let search = find_direct(
+            &ctrl,
+            &servers,
+            &device,
+            PathPolicy::RelayFirst,
+            "",
+            &credential,
+            &env,
+        );
         let waited = RELAY_FIRST_UPGRADE + Duration::from_millis(800);
         assert!(tokio::time::timeout(waited, search).await.is_err());
     }

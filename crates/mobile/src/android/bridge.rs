@@ -150,8 +150,8 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
         },
     ));
     let sink: SinkFactory = Arc::new(|| -> Box<dyn ScreenSink> { Box::new(NoSink) });
-    // 查服务器的 DNS 在会话线程里做（start_with）：这个函数在界面线程上调，要马上返回
-    let session = Session::start_timed(
+    // 查服务器的 DNS 在会话线程里做（start_with_account）：这个函数在界面线程上调，要马上返回
+    let session = Session::start_with_account(
         PathBuf::from(data_dir),
         move || session_target(&server, &code, relay, &pin),
         &password,
@@ -502,4 +502,18 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_switchRoute<'local>(
 ) -> jboolean {
     let Some(h) = handle(h) else { return 0 };
     u8::from(h.session.switch_route(relay == JNI_TRUE))
+}
+
+/// 交回 `credential_needed` 事件要的新授权；空串表示没取到。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_credential<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    ticket: JString<'local>,
+) {
+    let ticket = string(&mut env, &ticket);
+    if let Some(h) = handle(h) {
+        h.session.credential(Some(ticket).filter(|t| !t.is_empty()));
+    }
 }

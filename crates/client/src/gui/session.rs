@@ -1427,10 +1427,32 @@ pub fn start_view_for(
         relay,
         repaint,
         ViewMode::default(),
+        Login::default(),
     )
 }
 
+/// 这次连接的凭证什么时候拿到、过期了到哪去换。填的密码不会过期，不用换。
+#[derive(Clone)]
+pub(super) struct Login {
+    pub issued: Instant,
+    pub renewer: Option<Renewer>,
+}
+
+impl Default for Login {
+    fn default() -> Self {
+        Self {
+            issued: Instant::now(),
+            renewer: None,
+        }
+    }
+}
+
+/// 向账号服务器再要一张同账号连接的票据（见 [`viewer::ViewEnv::renew`]）。
+#[derive(Clone)]
+pub(super) struct Renewer(pub Arc<dyn Fn() -> viewer::Renewal + Send + Sync>);
+
 // 手动重试也在后台线程启动前绑定原窗口的模式，避免重连时短暂打开剪贴板。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_view_in_mode(
     purpose: Purpose,
     target: Target,
@@ -1439,6 +1461,7 @@ pub(super) fn start_view_in_mode(
     relay: RelayPolicy,
     repaint: Repaint,
     mode: ViewMode,
+    login: Login,
 ) -> ViewHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
@@ -1462,6 +1485,7 @@ pub(super) fn start_view_in_mode(
         consent,
         meter: Arc::clone(&meter),
         switch: Arc::clone(&switch),
+        issued: login.issued,
     };
     let sink = GuiSink {
         deadline: Instant::now() + startup::LIMIT,
@@ -1482,6 +1506,7 @@ pub(super) fn start_view_in_mode(
         stop_rx,
         emitter.clone(),
         options,
+        login.renewer,
     );
     spawn("peerdesk-view", emitter, task, ViewEvent::Ended);
     ViewHandle {
@@ -1523,6 +1548,7 @@ async fn view_main(
     mut stop: watch::Receiver<bool>,
     ev: Emitter<ViewEvent>,
     options: VisitOptions,
+    renewer: Option<Renewer>,
 ) -> Result<Summary, NetError> {
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&data_dir)?;
@@ -1538,6 +1564,7 @@ async fn view_main(
         sink,
         ev,
         data_dir,
+        renewer,
     });
     let started = Instant::now();
     let started_at = std::time::SystemTime::now();
@@ -1585,9 +1612,14 @@ struct GuiEnv {
     sink: GuiSink,
     ev: Emitter<ViewEvent>,
     data_dir: PathBuf,
+    renewer: Option<Renewer>,
 }
 
 impl ViewEnv for GuiEnv {
+    fn renew(&self) -> Option<viewer::Renewal> {
+        self.renewer.as_ref().map(|renewer| (renewer.0)())
+    }
+
     fn decoder(&self) -> Option<controller::DecoderFactory> {
         let mode = self.sink.mode.clone();
         Some(controller::DecoderFactory(Arc::new(move || {
