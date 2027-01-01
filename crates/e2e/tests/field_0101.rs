@@ -1,0 +1,97 @@
+//! 2027-01-01 实机反馈的两个复现：Mac 被控端打字慢、丢包网络上窗口最大化卡。世界和来源见 `bench/field-2027-01-01/`。
+//!
+//! 复现用的世界写死了当时产品的做法，所以量到的数要和日志对得上；目标值今天达不到，标了 `#[ignore]`，修好后打开。
+//! 手动看每个种子：`cargo test -p peerdesk-e2e --release --test field_0101 -- --include-ignored --nocapture`
+#![allow(clippy::panic, clippy::unwrap_used, clippy::print_stdout)]
+
+use std::path::Path;
+
+use peerdesk_e2e::encode_output::Spread;
+use peerdesk_e2e::{world::World, Action, Outcome, Scenario};
+
+fn runs(name: &str, seeds: u64) -> Vec<(Scenario, Outcome)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/field-2027-01-01");
+    let file = World::load(&dir.join(name)).unwrap_or_else(|e| panic!("读取世界失败：{e}"));
+    let workers: Vec<_> = (1..=seeds)
+        .map(|seed| {
+            let mut s = file.scenario.clone();
+            s.seed = seed;
+            std::thread::spawn(move || {
+                let o = peerdesk_e2e::run(&s).unwrap_or_else(|e| panic!("仿真失败：{e}"));
+                (s, o)
+            })
+        })
+        .collect();
+    workers.into_iter().map(|w| w.join().unwrap()).collect()
+}
+
+/// 某个时刻在做什么。
+fn action_at(s: &Scenario, at_us: u64) -> Option<Action> {
+    let mut end = 0;
+    s.phases.iter().find_map(|p| {
+        end += u64::from(p.frames) * 1_000_000 / u64::from(s.fps);
+        (at_us < end).then_some(p.action)
+    })
+}
+
+fn ms(us: u64) -> f64 {
+    f64::from(u32::try_from(us).unwrap()) / 1_000.0
+}
+
+/// 每个字从交给编码器到成品被会话取走的中位（毫秒），各种子合起来。
+fn typing_encode_ms() -> f64 {
+    let mut all = Vec::new();
+    for (s, o) in runs("lan-typing.world", 2) {
+        let typed = o
+            .stages
+            .iter()
+            .filter(|w| action_at(&s, w.changed_us) == Some(Action::Typing));
+        let (own, whole): (Vec<_>, Vec<_>) = typed.map(|w| (w.encode + w.taken, w.total())).unzip();
+        println!("种子 {}：编码加取走 {:?}", s.seed, Spread::of(own.clone()));
+        println!("　　　采到到显示 {:?}", Spread::of(whole));
+        all.extend(own);
+    }
+    ms(Spread::of(all).unwrap().p50_us)
+}
+
+/// 大帧（10 万字节以上，首图除外）从交给节奏器到最后一个原片发出，各种子里最长的（毫秒）。
+fn slowest_large_send_ms() -> f64 {
+    let mut worst = 0;
+    for (s, o) in runs("lossy-maximize.world", 4) {
+        let large: Vec<u64> = o
+            .sends
+            .iter()
+            .filter(|f| f.bytes >= 100_000)
+            .filter(|f| action_at(&s, f.taken_us) == Some(Action::Maximizing))
+            .filter_map(|f| Some(f.sent_us?.saturating_sub(f.taken_us)))
+            .collect();
+        println!("种子 {}：大帧发送 {:?}", s.seed, Spread::of(large.clone()));
+        worst = worst.max(large.into_iter().max().unwrap_or(0));
+    }
+    assert!(worst > 0, "世界里没有大帧，量不到");
+    ms(worst)
+}
+
+/// 日志里 A1 每次操作的“编码”中位约 50 ms，5 秒一行的“提交到回调”平均 35–47 ms，再等 8 ms 左右才取走。
+/// 仿真偏低几毫秒到十毫秒：合成的打字每秒 20 个字，比真人密，提交间隔短。
+#[test]
+fn sparse_typing_on_a_mac_host_waits_for_the_encoder_like_the_field_log() {
+    let got = typing_encode_ms();
+    assert!((35.0..60.0).contains(&got), "和日志对不上：{got} ms");
+}
+
+/// 目标：同一天 Windows 被控端（QSV）是 12.7 ms，Mac 连续提交时是 14 ms，加一次取走不该超过 30 ms。
+#[test]
+#[ignore = "今天达不到：Mac 硬编稀疏提交慢，成品又要等节拍才取走"]
+fn sparse_typing_leaves_the_mac_encoder_within_30_ms() {
+    let got = typing_encode_ms();
+    assert!(got <= 30.0, "编码加取走 {got} ms");
+}
+
+/// 目标：链路 45 Mbps，25 万字节的帧连校验片不到 70 ms 就能发完。日志里有一帧 24 万字节发了 1215 ms。
+#[test]
+#[ignore = "今天达不到：固定比例的随机丢包被当成限速器，大帧按估出来的低速率发"]
+fn random_loss_does_not_throttle_large_frames() {
+    let got = slowest_large_send_ms();
+    assert!(got <= 150.0, "最慢的大帧发了 {got} ms");
+}

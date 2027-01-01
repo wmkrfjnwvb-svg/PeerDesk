@@ -36,11 +36,19 @@ pub enum EncodeOutput {
     VtAsync,
     /// 同上，但有新变化在等时不单独取回，成品跟着下一次开编走。只用来对照。
     VtAsyncNoCollect,
+    /// 没有回调唤醒（产品默认，`vt_requested=0`）：窗口固定 [`NORMAL_US`]，迟到的成品就绪时不通知会话，
+    /// 等下一次 60 Hz 节拍或下一次变化才取。节拍只在 [`crate::Scenario::arrival_jitter`] 打开时有。
+    VtPoll,
 }
 
 impl EncodeOutput {
     /// 全部写法，测试和对照用。
-    pub const ALL: [Self; 3] = [Self::Blocking, Self::VtAsync, Self::VtAsyncNoCollect];
+    pub const ALL: [Self; 4] = [
+        Self::Blocking,
+        Self::VtAsync,
+        Self::VtAsyncNoCollect,
+        Self::VtPoll,
+    ];
 
     /// 世界文件里的写法。
     #[must_use]
@@ -49,6 +57,7 @@ impl EncodeOutput {
             Self::Blocking => "blocking",
             Self::VtAsync => "vt-async",
             Self::VtAsyncNoCollect => "vt-async/no-collect",
+            Self::VtPoll => "vt-poll",
         }
     }
 
@@ -164,6 +173,8 @@ pub(crate) struct Pipeline<T> {
     queue: VecDeque<Submission<T>>,
     worker: Option<Worker>,
     log: OutputLog,
+    /// 没有积压时最多等多久。
+    limit_us: u64,
 }
 
 impl<T> Default for Pipeline<T> {
@@ -172,11 +183,24 @@ impl<T> Default for Pipeline<T> {
             queue: VecDeque::new(),
             worker: None,
             log: OutputLog::default(),
+            limit_us: LIMIT_US,
         }
     }
 }
 
 impl<T> Pipeline<T> {
+    pub(crate) fn new(mode: EncodeOutput) -> Self {
+        Self {
+            limit_us: match mode {
+                EncodeOutput::VtPoll => NORMAL_US,
+                EncodeOutput::Blocking | EncodeOutput::VtAsync | EncodeOutput::VtAsyncNoCollect => {
+                    LIMIT_US
+                }
+            },
+            ..Self::default()
+        }
+    }
+
     pub(crate) const fn busy(&self) -> bool {
         self.worker.is_some()
     }
@@ -193,7 +217,7 @@ impl<T> Pipeline<T> {
     /// 任务提交一帧，`delay_us` 之后就绪，然后等队首。
     pub(crate) fn submit(&mut self, now: Time, delay_us: u64, item: T) {
         let window = if self.queue.is_empty() {
-            LIMIT_US
+            self.limit_us
         } else {
             NORMAL_US
         };

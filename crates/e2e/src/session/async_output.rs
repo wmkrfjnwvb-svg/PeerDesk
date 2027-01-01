@@ -42,6 +42,8 @@ pub(super) struct HwOutput {
     current: Option<Task>,
     /// 新变化开不了编时单独取回就绪的成品。
     collect: bool,
+    /// 成品就绪时唤醒会话。
+    wake: bool,
     /// 最近一次交给编码线程的变化画面和采集时刻，只取回的任务交这一幅（只在 `collect` 时记）。
     held: Option<(CapturedInput, Time)>,
     /// 最近一次取回的成品的编码尺寸。首图取回之前是 `None`，这时画面没变的任务也会再提交一遍（和产品一样）。
@@ -61,9 +63,10 @@ pub(super) struct HwOutput {
 impl HwOutput {
     pub(super) fn new(mode: EncodeOutput) -> Self {
         Self {
-            pipe: Pipeline::default(),
+            pipe: Pipeline::new(mode),
             current: None,
             collect: mode == EncodeOutput::VtAsync,
+            wake: mode != EncodeOutput::VtPoll,
             held: None,
             output_size: None,
             session_size: None,
@@ -120,7 +123,10 @@ impl HwOutput {
         if self.busy() {
             return None;
         }
-        let ready = self.pipe.front_ready().filter(|_| !self.notified);
+        let ready = self
+            .pipe
+            .front_ready()
+            .filter(|_| self.wake && !self.notified);
         let retry = match self.retry {
             Some(Recheck::Cadence(at) | Recheck::Decoder(at)) => Some(at),
             Some(Recheck::Transport | Recheck::Normal) | None => None,
@@ -169,7 +175,7 @@ impl HwOutput {
                     }
                     self.pipe.submit(
                         now,
-                        clock.next_us(),
+                        clock.next_at(now),
                         Submitted {
                             captured: task.captured,
                             input,

@@ -15,6 +15,7 @@
 
 use peerdesk_core::path::rng::{stream_seed, Dir};
 use peerdesk_core::sim::Rng;
+use peerdesk_core::Time;
 
 use crate::field_time::{Quantiles, HARDWARE_ENCODE};
 
@@ -45,6 +46,34 @@ pub const QSV_SHAPE_PERMILLE: [u32; 21] = [
 /// Windows QSV 的编码耗时中位（微秒），见 [`QSV_SHAPE_PERMILLE`]。
 pub const QSV_MEDIAN_US: u32 = 17_107;
 
+/// Mac 硬编“提交到回调”随提交间隔变长：（距上一次提交多久，中位），单位微秒，中间线性插值，两头取端点。
+///
+/// 来源：2027-01-01 的实机日志（一台 2880x1800 的 Intel Mac 被控端），`vt_submit_to_callback` 每 5 秒一行的平均值，
+/// 共 240 行，按这一行的平均每秒回调数分八档，取各档的中位（见 `bench/field-2027-01-01/README.md`）。
+/// 提交越稀越慢，像是空闲后降频，原因没有直接量到。每秒回调数换成间隔是近似：一行里可能有密有疏。
+pub const MAC_GAP_US: [(u64, u64); 8] = [
+    (17_000, 14_000),
+    (25_000, 18_400),
+    (36_000, 20_200),
+    (50_000, 32_000),
+    (71_000, 35_000),
+    (100_000, 35_000),
+    (167_000, 37_800),
+    (500_000, 40_000),
+];
+
+/// 隔了 `gap_us` 才提交时的中位（微秒），见 [`MAC_GAP_US`]。
+fn mac_gap_median(gap_us: u64) -> u64 {
+    let (mut from, mut low) = (0, MAC_GAP_US[0].1);
+    for (to, high) in MAC_GAP_US {
+        if gap_us <= to {
+            return low + (high - low) * gap_us.saturating_sub(from) / (to - from);
+        }
+        (from, low) = (to, high);
+    }
+    low
+}
+
 /// 编码耗时模型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncodeTime {
@@ -63,13 +92,15 @@ pub enum EncodeTime {
     },
     /// 279 场真机硬件编码会话合起来的逐帧分布（[`crate::field_time::HARDWARE_ENCODE`]），不缩放。
     FieldHw,
+    /// Mac 硬编，中位随提交间隔变（[`MAC_GAP_US`]）。逐帧的散布没有归档，借用 [`QSV_SHAPE_PERMILLE`]，是假设。
+    MacGap,
 }
 
 impl EncodeTime {
     /// 一台 Intel Mac 在 2880x1800 下的硬件编码：中位 26 ms，形状借用 openh264 办公内容的。
     pub const INTEL_MAC: Self = Self::Openh264Office { median_us: 26_000 };
 
-    /// 世界文件里的写法：`zero`、`openh264-office/<中位微秒>`、`qsv-windows/<中位微秒>` 或 `field-hw`。
+    /// 世界文件里的写法：`zero`、`openh264-office/<中位微秒>`、`qsv-windows/<中位微秒>`、`field-hw` 或 `mac-gap`。
     #[must_use]
     pub fn name(self) -> String {
         match self {
@@ -77,6 +108,7 @@ impl EncodeTime {
             Self::Openh264Office { median_us } => format!("openh264-office/{median_us}"),
             Self::QsvWindows { median_us } => format!("qsv-windows/{median_us}"),
             Self::FieldHw => "field-hw".to_owned(),
+            Self::MacGap => "mac-gap".to_owned(),
         }
     }
 
@@ -90,7 +122,7 @@ impl EncodeTime {
         Self::parse(text)
     }
 
-    /// 中位（微秒）。
+    /// 中位（微秒）。随提交间隔变的模型取连续提交时的。
     #[must_use]
     pub fn median_us(self) -> u64 {
         match self {
@@ -99,6 +131,7 @@ impl EncodeTime {
                 u64::from(median_us)
             }
             Self::FieldHw => HARDWARE_ENCODE.at(500_000),
+            Self::MacGap => mac_gap_median(0),
         }
     }
 
@@ -116,6 +149,9 @@ impl EncodeTime {
                 median_us: m.parse().ok()?,
             });
         }
+        if text == "mac-gap" {
+            return Some(Self::MacGap);
+        }
         let median_us = text.strip_prefix("qsv-windows/")?.parse().ok()?;
         Some(Self::QsvWindows { median_us })
     }
@@ -126,6 +162,8 @@ impl EncodeTime {
 pub struct Sampler {
     rng: Rng,
     curve: Curve,
+    /// 上一次提交的时刻，只有随间隔变的模型用。
+    last: Option<Time>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -137,6 +175,8 @@ enum Curve {
     },
     /// 直接是微秒的分位表。
     Table(&'static Quantiles),
+    /// 中位随提交间隔变。
+    MacGap,
 }
 
 impl Sampler {
@@ -154,20 +194,35 @@ impl Sampler {
                 shape: &QSV_SHAPE_PERMILLE,
             },
             EncodeTime::FieldHw => Curve::Table(&HARDWARE_ENCODE),
+            EncodeTime::MacGap => Curve::MacGap,
         };
         let stream = stream_seed(seed, Dir::Forward, &format!("encode-time/{pair}"));
         Some(Self {
             rng: Rng::new(stream),
             curve,
+            last: None,
         })
     }
 
-    /// 抽一帧的编码耗时（微秒）：均匀抽分位，在表里线性插值，乘中位。只用整数，跨平台逐位相同。
+    /// `now` 提交一帧，抽它的编码耗时（微秒）。第一次提交算隔了很久。
+    pub fn next_at(&mut self, now: Time) -> u64 {
+        let gap = self.last.map_or(u64::MAX, |at| now.since(at));
+        self.last = Some(now);
+        self.draw(gap)
+    }
+
+    /// 不看提交间隔地抽一帧，随间隔变的模型按连续提交算。
     pub fn next_us(&mut self) -> u64 {
+        self.draw(0)
+    }
+
+    /// 抽一帧的编码耗时（微秒）：均匀抽分位，在表里线性插值，乘中位。只用整数，跨平台逐位相同。
+    fn draw(&mut self, gap_us: u64) -> u64 {
         // 分位按 1/1_000_000 的精度抽：落在第 i 档和第 i+1 档之间（每档 50_000）
         let u = self.rng.below(1_000_000);
         let (median_us, shape) = match self.curve {
-            Curve::Shape { median_us, shape } => (median_us, shape),
+            Curve::Shape { median_us, shape } => (u64::from(median_us), shape),
+            Curve::MacGap => (mac_gap_median(gap_us), &QSV_SHAPE_PERMILLE),
             Curve::Table(table) => return table.at(u),
         };
         let i = usize::try_from(u / 50_000).unwrap_or(0);
@@ -175,7 +230,7 @@ impl Sampler {
         let lo = shape.get(i).copied().unwrap_or(0);
         let hi = shape.get(i + 1).copied().unwrap_or(lo);
         let permille = (u64::from(lo) * (50_000 - frac) + u64::from(hi) * frac) / 50_000;
-        permille * u64::from(median_us) / 1000
+        permille * median_us / 1000
     }
 }
 
@@ -193,6 +248,7 @@ mod tests {
                 median_us: QSV_MEDIAN_US,
             },
             EncodeTime::FieldHw,
+            EncodeTime::MacGap,
         ] {
             assert_eq!(EncodeTime::parse(&m.name()), Some(m));
         }
@@ -207,6 +263,28 @@ mod tests {
         );
         assert_eq!(EncodeTime::profile("field-hw"), Some(EncodeTime::FieldHw));
         assert_eq!(EncodeTime::FieldHw.median_us(), 8_210);
+    }
+
+    #[test]
+    fn a_sparse_mac_submission_takes_longer() {
+        let median = |gap: u64| {
+            let mut s = Sampler::new(EncodeTime::MacGap, 1, 0).unwrap();
+            let mut v: Vec<u64> = (0..4_001).map(|i| s.next_at(Time(i * gap))).collect();
+            v.sort_unstable();
+            v[2_000]
+        };
+        for (gap, want) in [(16_667, 14_000), (50_000, 32_000), (1_000_000, 40_000)] {
+            let got = median(gap);
+            assert!(got.abs_diff(want) * 50 < want, "间隔 {gap}：{got}");
+        }
+        assert_eq!(mac_gap_median(43_000), 26_100, "两点正中");
+        // 别的模型不看间隔：序列和以前一样
+        let model = EncodeTime::FieldHw;
+        let (mut a, mut b) = (
+            Sampler::new(model, 1, 0).unwrap(),
+            Sampler::new(model, 1, 0).unwrap(),
+        );
+        assert!((0..50).all(|i| a.next_at(Time(i * 300_000)) == b.next_us()));
     }
 
     #[test]

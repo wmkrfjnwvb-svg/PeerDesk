@@ -1132,7 +1132,7 @@ impl<'a> Pair<'a> {
                 // 使用当前任务自己的元数据，不读取后续任务或编码器后端报告的值。
                 let timing = encoder.timing();
                 self.profile.stop(Part::Encode, encoding);
-                let mut encode_us = clock.next_us();
+                let mut encode_us = clock.next_at(now);
                 if job.key_qp.is_some() {
                     encode_us = sharp_key_us(encode_us);
                 }

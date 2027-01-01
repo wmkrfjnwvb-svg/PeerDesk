@@ -1,0 +1,34 @@
+# Windows 控制 Mac、跨网、浏览器反复最大化和还原（D4，2027-01-01 13:50）。来源和假设见同目录 README.md。
+world 1
+name field-0101-lossy-maximize
+width 1440
+height 900
+fps 60
+codec h264
+byte_model default
+encode_time mac-gap
+encode_output vt-poll
+decode_time readback
+decode_steps 1/180
+rng_layout 2
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 700000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+arrival_jitter 1
+phases 4
+phase.0 action=pointer frames=180
+phase.1 action=scrolling frames=60
+phase.2 action=pointer frames=60
+phase.3 action=maximizing frames=600
+path.fwd policer=- capacity=const:45000000 queue_delay_us=200000 queue_bytes=- aqm=tail loss=ind:200000 loss_first=0 delay=fixed:21500 jitter_us=2000 fifo_jitter=1 spikes=- doze=- busy=- batch_us=0
+path.rev policer=- capacity=const:45000000 queue_delay_us=200000 queue_bytes=- aqm=tail loss=ind:7000 loss_first=0 delay=fixed:21500 jitter_us=2000 fifo_jitter=1 spikes=- doze=- busy=- batch_us=0
+steps 0
+routes 0
+cross 0

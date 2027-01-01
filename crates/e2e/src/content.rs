@@ -26,11 +26,14 @@ pub enum Action {
     /// 小动静：鼠标指针每帧移一点（光标、悬停效果、时钟这类），每帧只变一小块。
     /// 真实桌面很少完全静止：2026-11-26 用户日志里轻操作时每秒 22–28 帧、每帧 0–3 KB，发送端远用不满码率。
     Pointer,
+    /// 窗口最大化、还原：0.2 秒的缩放动画（12 步），停 0.8 秒（48 步），再反过来，一直循环。
+    /// 每步窗口变一次大小、里面重新排版，所以几乎整块画面每步都是新的。按 60 帧定的步数。
+    Maximizing,
 }
 
 impl Action {
     /// 全部操作，（名字，值），世界文件读写用。
-    pub const ALL: [(&'static str, Action); 7] = [
+    pub const ALL: [(&'static str, Action); 8] = [
         ("idle", Action::Idle),
         ("typing", Action::Typing),
         ("scrolling", Action::Scrolling),
@@ -38,6 +41,7 @@ impl Action {
         ("switching", Action::Switching),
         ("video", Action::Video),
         ("pointer", Action::Pointer),
+        ("maximizing", Action::Maximizing),
     ];
 
     /// 名字，用于报告。
@@ -51,6 +55,7 @@ impl Action {
             Action::Switching => "switching",
             Action::Video => "video",
             Action::Pointer => "pointer",
+            Action::Maximizing => "maximizing",
         }
     }
 }
@@ -250,6 +255,8 @@ pub struct RealisticDesktop {
     frame: u32,
     typed: u32,
     drag_dir: i32,
+    /// 最大化动画走到第几步。
+    zoom: u32,
     /// 鼠标指针的位置（还没出现时为 `None`）和移动方向。
     pointer: Option<(u32, u32)>,
     pointer_dir: (i32, i32),
@@ -338,6 +345,11 @@ const EDITOR: usize = 0;
 const DOCUMENT: usize = 1;
 const PLAYER: usize = 2;
 const POPUP: usize = 3;
+/// 最大化的浏览器窗口，第一次用到时才建，不动别的操作的画面。
+const BROWSER: usize = 4;
+/// 缩放动画的步数，和一次缩放加停顿的总步数。
+const ZOOM_STEPS: u32 = 12;
+const ZOOM_CYCLE: u32 = 60;
 
 impl RealisticDesktop {
     /// 创建。
@@ -431,6 +443,7 @@ impl RealisticDesktop {
             frame: 0,
             typed: 0,
             drag_dir: 1,
+            zoom: 0,
             pointer: None,
             pointer_dir: (5, 3),
             rng,
@@ -572,6 +585,44 @@ impl RealisticDesktop {
         self.step(Action::Video)
     }
 
+    /// 最大化动画走一步。停顿时返回 `false`。
+    fn zoom(&mut self) -> bool {
+        if self.windows.len() <= BROWSER {
+            self.windows.push(Window::new(
+                0,
+                0,
+                self.w,
+                self.h,
+                0x0050_5070,
+                400,
+                0x6d61_7869,
+            ));
+        }
+        let at = self.zoom;
+        self.zoom = (at + 1) % (ZOOM_CYCLE * 2);
+        let step = at % ZOOM_CYCLE + 1;
+        if step > ZOOM_STEPS {
+            return false;
+        }
+        // 0 是还原（四边各留五分之一），ZOOM_STEPS 是铺满
+        let open = if at < ZOOM_CYCLE {
+            step
+        } else {
+            ZOOM_STEPS - step
+        };
+        let margin = |full: u32| full * (ZOOM_STEPS - open) / (ZOOM_STEPS * 5);
+        let (mx, my) = (margin(self.w), margin(self.h));
+        if let Some(b) = self.windows.get_mut(BROWSER) {
+            b.x = i32::try_from(mx).unwrap_or(0);
+            b.y = i32::try_from(my).unwrap_or(0);
+            b.w = self.w - 2 * mx;
+            b.h = self.h - 2 * my;
+            // 宽度变了要重新排版：每步换一段内容
+            b.scroll = (b.scroll + 7 * LINE_H + 5) % b.doc.h.max(1);
+        }
+        true
+    }
+
     /// 走一帧。返回画面是否变了；这一步画了哪里、搬了哪里见 [`Self::changes`]。
     pub fn step(&mut self, action: Action) -> Result<bool, Error> {
         self.frame = self.frame.wrapping_add(1);
@@ -697,6 +748,13 @@ impl RealisticDesktop {
                 ch.dirty.extend(self.pointer_box((x, y)));
                 true
             }
+            Action::Maximizing => {
+                let changed = self.zoom();
+                if changed {
+                    ch.dirty.extend(Rect::clip(0, 0, self.w, self.h, size));
+                }
+                changed
+            }
         };
         if changed {
             self.compose()?;
@@ -732,6 +790,7 @@ mod tests {
             Action::Switching,
             Action::Video,
             Action::Pointer,
+            Action::Maximizing,
         ] {
             assert!(!action.name().is_empty());
             let before = d.screen().clone();
@@ -746,7 +805,11 @@ mod tests {
                 Action::Idle => assert!(changed == 0 && !differs),
                 Action::Typing => assert!(changed == 2 && differs, "每 3 帧一个字"),
                 Action::Switching => assert!(changed == 1 && differs, "只在第一帧突变"),
-                Action::Scrolling | Action::Dragging | Action::Video | Action::Pointer => {
+                Action::Scrolling
+                | Action::Dragging
+                | Action::Video
+                | Action::Pointer
+                | Action::Maximizing => {
                     assert!(changed == 6 && differs);
                 }
             }
@@ -757,6 +820,22 @@ mod tests {
         for _ in 0..200 {
             d.step(Action::Dragging).unwrap();
         }
+    }
+
+    #[test]
+    fn maximizing_animates_then_rests_and_restores() {
+        let mut d = RealisticDesktop::new(640, 360, 3).unwrap();
+        let walk: Vec<bool> = (0..240)
+            .map(|_| d.step(Action::Maximizing).unwrap())
+            .collect();
+        for (i, changed) in walk.iter().enumerate() {
+            assert_eq!(*changed, i % 60 < 12, "第 {i} 步");
+        }
+        for _ in 0..12 {
+            d.step(Action::Maximizing).unwrap();
+        }
+        let full = &d.windows[BROWSER];
+        assert_eq!((full.x, full.y, full.w, full.h), (0, 0, 640, 360));
     }
 
     #[test]

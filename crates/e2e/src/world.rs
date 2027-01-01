@@ -455,7 +455,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
         let text = kv.take("encode_time")?;
         EncodeTime::parse(&text).ok_or_else(|| {
             WorldError::Format(format!(
-                "encode_time 认不出：{text}（只能是 zero、openh264-office/<中位微秒>、qsv-windows/<中位微秒> 或 field-hw）"
+                "encode_time 认不出：{text}（只能是 zero、openh264-office/<中位微秒>、qsv-windows/<中位微秒>、field-hw 或 mac-gap）"
             ))
         })?
     } else {
@@ -465,7 +465,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
         let text = kv.take("encode_output")?;
         EncodeOutput::parse(&text).ok_or_else(|| {
             WorldError::Format(format!(
-                "encode_output 认不出：{text}（只能是 blocking、vt-async 或 vt-async/no-collect）"
+                "encode_output 认不出：{text}（只能是 blocking、vt-async、vt-async/no-collect 或 vt-poll）"
             ))
         })?
     } else {
