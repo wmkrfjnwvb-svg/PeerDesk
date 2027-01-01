@@ -9,7 +9,7 @@
 //!   TCP 的 RACK-TLP（RFC 8985 第 7.3 节）和 QUIC 的 PTO（RFC 9002 第 6.2 节）都是这样补尾部丢失的：
 //!   只发一个，计入在途，发了没用就把等待加倍。这里更保守：一帧最多一次，有排队就不发。
 
-use super::{Feedback, MediaSender, Outgoing};
+use super::{Feedback, FrameJob, MediaSender, Outgoing};
 use crate::pacer::Pacer;
 use crate::time::Time;
 use crate::video::Codec;
@@ -24,6 +24,8 @@ const CALM_QUEUE_US: u32 = 30_000;
 /// 轨迹上只凭一次丢包就多发十秒，白占了本来就窄的带宽，冻结反而变多。
 const LOSS_MEMORY_US: u64 = 10_000_000;
 const LOSSY_REPORTS: usize = 3;
+/// 多发的一份最多占线这么久。1 Mbps 的窄链路上一份就要好几毫秒，挤着后面的帧，那里只靠探尾。
+const COPY_US: u64 = 2_000;
 
 /// 探尾的状态。下一次收到确认或者发了更新的帧就回到空闲。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +140,7 @@ impl TailLoss {
 
 impl MediaSender {
     /// 最近一直在丢包、没有排队时，一片装得下的帧多发一份校验。核心库默认关。
-    /// 多发的这一份算在这一帧的预算里，装不下就不发。
+    /// 多发的这一份算在这一帧的预算里，装不下、或者占线超过 2 毫秒就不发。
     pub const fn set_small_copies(&mut self, on: bool) {
         self.tail_loss.copies = on;
     }
@@ -162,7 +164,7 @@ impl MediaSender {
         &mut self,
         now: Time,
         fragments: usize,
-        budget: usize,
+        job: &FrameJob,
         out: &mut Vec<Outgoing>,
     ) {
         if fragments != 1 || out.len() != 2 || !self.tail_loss.protects(now) {
@@ -172,7 +174,8 @@ impl MediaSender {
             return;
         };
         let spent: usize = out.iter().map(|p| p.body.len()).sum();
-        if spent.saturating_add(copy.body.len()) > budget {
+        let airtime = copy.body_bytes().saturating_mul(8_000_000) / job.link_bps.max(1);
+        if spent.saturating_add(copy.body.len()) > job.budget || airtime > COPY_US {
             return;
         }
         out.push(copy);

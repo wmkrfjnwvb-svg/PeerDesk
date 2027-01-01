@@ -2930,7 +2930,7 @@ impl MediaSender {
                 }
             })
             .collect();
-        self.add_small_copy(now, data_count, job.budget, &mut out);
+        self.add_small_copy(now, data_count, &job, &mut out);
         // 仅当唯一判丢的是紧邻的同源帧时，才有可能凭迟到的肯定回执
         // 证明上一次独立帧修复多余。不能据此撤销修复或确认新参考。
         let idle_repair = self.codec == Codec::H264

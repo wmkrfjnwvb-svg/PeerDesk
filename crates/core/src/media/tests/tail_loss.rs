@@ -4,9 +4,13 @@ use crate::pacer::Pacer;
 const RTT: u64 = 50_000;
 
 fn sender() -> MediaSender {
+    sender_at(8_000_000)
+}
+
+fn sender_at(start_bps: u64) -> MediaSender {
     let mut tx = MediaSender::detached(
         SenderConfig {
-            start_bps: 8_000_000,
+            start_bps,
             deadline_us: 250_000,
             ..SenderConfig::default()
         },
@@ -148,4 +152,27 @@ fn small_frames_get_one_more_copy_only_after_a_recent_loss_without_a_queue() {
     report(&mut tx, 660_000, 7, 0, 0);
     assert_eq!(count(&mut tx, 700_000, 300), 3);
     assert_eq!(count(&mut tx, 10_400_000, 300), 2, "十秒内不到三次");
+}
+
+#[test]
+fn a_narrow_link_does_not_pay_for_copies() {
+    for (bps, packets) in [(8_000_000, 3), (700_000, 2)] {
+        let mut tx = sender_at(bps);
+        let mut seq = 0;
+        for k in 1..=3 {
+            publish(&mut tx, k * 100_000, 300, &mut seq);
+            report(
+                &mut tx,
+                k * 100_000 + 50_000,
+                u32::try_from(k).unwrap(),
+                0,
+                100,
+            );
+        }
+        assert_eq!(
+            publish(&mut tx, 400_000, 300, &mut seq).len(),
+            packets,
+            "{bps}"
+        );
+    }
 }
