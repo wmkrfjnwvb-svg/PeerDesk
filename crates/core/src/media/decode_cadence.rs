@@ -18,6 +18,10 @@ const SERVICE_SETTLED: u32 = 30;
 const SERVICE_WINDOW: u32 = 16;
 /// 停下来以后，每过这么久把超出满帧的部分减半。
 const SERVICE_HALF_LIFE_US: u64 = 20_000_000;
+/// 连续这么多次回报都不到平均的四分之三，是机器变快了，不是偶尔几帧好解：平均值从这几次重新算起。
+const SERVICE_FASTER: u32 = 8;
+/// 比排好的时刻最多早开始这么多，60 Hz 屏幕的半拍。
+const SERVICE_EARLY_US: u64 = 8_333;
 
 /// 控制端解一帧要多久的估计。队列还没积压就按它留够间隔，画面静止时不忘。
 #[derive(Debug, Default)]
@@ -28,6 +32,17 @@ struct Service {
     /// 平均绝对偏差。
     dev_us: u64,
     interval_us: u64,
+    faster: Faster,
+    /// 按间隔一帧接一帧排下来，下一帧该开始的时刻。
+    due: Time,
+}
+
+/// 连续明显偏快的回报。
+#[derive(Debug, Default)]
+struct Faster {
+    count: u32,
+    sum_us: u64,
+    max_us: u64,
 }
 
 impl Service {
@@ -39,9 +54,15 @@ impl Service {
             let off = service.abs_diff(self.mean_us);
             self.dev_us = (self.dev_us * (n - 1) + off) / n;
         }
+        let quick = service * 4 < self.mean_us * 3;
         self.mean_us = (self.mean_us * (n - 1) + service) / n;
         if self.samples < SERVICE_MIN {
             return;
+        }
+        if quick && self.samples >= SERVICE_SETTLED {
+            self.restart_when_faster(service);
+        } else {
+            self.faster = Faster::default();
         }
         // 余量取平均耗时的二十分之一和半个波动里大的。再大排队更短，但帧数掉得更多：读回显存的机器
         // 余量取一个波动，P95 几乎不变，帧数少一成
@@ -52,6 +73,36 @@ impl Service {
         } else {
             target
         };
+    }
+
+    /// 机器恢复以后，滑动平均要二三十帧才降得下来，这段时间白白少出帧。
+    fn restart_when_faster(&mut self, service: u64) {
+        let f = &mut self.faster;
+        f.count += 1;
+        f.sum_us += service;
+        f.max_us = f.max_us.max(service);
+        if f.count >= SERVICE_FASTER {
+            self.mean_us = f.sum_us / u64::from(f.count);
+            // 样本少，波动按最慢的一次算
+            self.dev_us = f.max_us.saturating_sub(self.mean_us);
+            self.faster = Faster::default();
+        }
+    }
+
+    /// 一帧在 `at` 开始编：往后排一个间隔。没按时用掉的时刻不攒着。
+    fn started(&mut self, at: Time, nominal: u64) {
+        if let Some(interval) = self.interval(at, nominal) {
+            self.due = self.due.max(at).plus(interval);
+        }
+    }
+
+    /// 下一帧最早什么时候开始。
+    ///
+    /// 只管平均间隔，偶尔挨得近的两帧放行：画面变化不到解码速度时，控制端本来就闲着，第二帧等满一个间隔
+    /// 是白等（办公回放里等待多 1.5 毫秒，解码排队一点没少）。一直在变时每帧都从排好的时刻往后排，不会越放越快。
+    fn slot(&self, now: Time, nominal: u64) -> Option<Time> {
+        self.interval(now, nominal)
+            .map(|_| Time(self.due.since(Time(SERVICE_EARLY_US))))
     }
 
     /// 平均耗时不到满帧的一拍就不限：队列自己消得掉，提前放宽只会少出帧、多等几毫秒，偶尔的积压归排队限帧管。
@@ -179,10 +230,25 @@ impl DecodeCadence {
         true
     }
 
+    /// 一帧在 `at` 开始编。
+    pub(super) fn started(&mut self, at: Time) {
+        self.service.started(at, self.nominal);
+    }
+
+    /// 上一帧在 `start` 开始编，下一帧最早什么时候开始；没有限制为 `None`。
+    pub(super) fn slot(&self, now: Time, start: Time) -> Option<Time> {
+        let queued = self.queued(now).map(|interval| start.plus(interval));
+        queued.max(self.service.slot(now, self.nominal))
+    }
+
+    /// 排队限帧放宽到的间隔。
+    fn queued(&self, now: Time) -> Option<u64> {
+        (self.interval_us != 0 && now.since(self.last?) <= FRESH_US).then_some(self.interval_us)
+    }
+
     pub(super) fn interval(&self, now: Time) -> Option<u64> {
-        let queued = (self.interval_us != 0 && now.since(self.last?) <= FRESH_US)
-            .then_some(self.interval_us);
-        queued.max(self.service.interval(now, self.nominal))
+        self.queued(now)
+            .max(self.service.interval(now, self.nominal))
     }
 }
 
@@ -305,6 +371,60 @@ mod tests {
         assert_eq!(c.interval(now), Some(27_300));
         c.clear();
         assert_eq!(c.interval(now), None);
+    }
+
+    #[test]
+    fn a_recovered_decoder_is_released_within_eight_reports() {
+        let (mut c, end) = learned(|_| 26_000, 40);
+        for i in 1..=8 {
+            assert!(c.interval(Time::from_millis(end + i * 20 - 1)).is_some());
+            sample(&mut c, end + i * 20, 0, 13_000);
+        }
+        assert_eq!(c.interval(Time::from_millis(end + 160)), None);
+        // 还是比满帧慢，就降到新的耗时
+        let (mut c, end) = learned(|_| 66_000, 40);
+        (1..=8).for_each(|i| sample(&mut c, end + i * 20, 0, 33_000));
+        assert_eq!(c.interval(Time::from_millis(end + 160)), Some(34_650));
+        // 中间夹着慢帧是平常的波动，不重算
+        let (mut c, end) = learned(|_| 26_000, 40);
+        for i in 1..=14 {
+            let us = if i % 7 == 0 { 40_000 } else { 19_000 };
+            sample(&mut c, end + i * 20, 0, us);
+        }
+        assert!(c
+            .interval(Time::from_millis(end + 280))
+            .is_some_and(|us| us > 24_000));
+    }
+
+    #[test]
+    fn a_close_pair_passes_but_a_steady_stream_keeps_the_interval() {
+        let (mut c, end) = learned(|_| 26_000, 40);
+        let now = Time::from_millis(end);
+        let interval = 27_300;
+        // 闲了一阵以后，紧挨着的第二帧最多早半拍；没用掉的时刻不攒着
+        c.started(now);
+        assert_eq!(
+            c.slot(now, now),
+            Some(now.plus(interval - SERVICE_EARLY_US))
+        );
+        // 每帧都抢着早开始，平均间隔照旧
+        let mut at = now;
+        for _ in 0..10 {
+            at = c.slot(at, at).unwrap_or(at);
+            c.started(at);
+        }
+        assert_eq!(at, now.plus(interval * 10 - SERVICE_EARLY_US));
+        // 排队限帧仍从上一帧开始编的时刻算满间隔
+        let mut off = DecodeCadence::default();
+        sample(&mut off, 200, 31_000, 21_000);
+        sample(&mut off, 220, 37_000, 21_000);
+        let (now, start) = (Time(221_000), Time(210_000));
+        off.started(start);
+        assert_eq!(
+            off.slot(now, start),
+            off.interval(now).map(|us| start.plus(us))
+        );
+        assert!(off.slot(now, start).is_some());
     }
 
     #[test]

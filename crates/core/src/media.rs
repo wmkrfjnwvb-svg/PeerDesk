@@ -1505,8 +1505,7 @@ impl MediaSender {
     /// 远端持续解码积压时，再取最新画面的最早时刻。没有计时回报时不加限制。
     #[must_use]
     pub fn decode_retry_at(&self, now: Time) -> Option<Time> {
-        let interval = self.decode_cadence.interval(now)?;
-        let slot = self.sent_start?.plus(interval);
+        let slot = self.decode_cadence.slot(now, self.sent_start?)?;
         (slot > now).then_some(slot)
     }
 
@@ -2405,6 +2404,7 @@ impl MediaSender {
         self.timing
             .observe(job.started, now, encoded.key, changed, encode_us);
         self.sent_start = Some(job.started);
+        self.decode_cadence.started(job.started);
         self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）
         // 一次后台补图不代表用户又动了，保留已有的静止探测退避。
