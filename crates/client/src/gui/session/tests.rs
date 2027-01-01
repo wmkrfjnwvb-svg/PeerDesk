@@ -1444,12 +1444,16 @@ fn server_crash_shows_reconnecting_then_gives_up() {
             | ViewEvent::SwitchFailed { .. }) => panic!("{other:?}"),
         }
     };
-    assert_eq!(
-        attempts,
-        (1..=RECONNECT_TRIES).collect::<Vec<_>>(),
-        "{result:?}"
-    );
+    // 网络原因的断线至少重连一分钟（短暂断网能撑过去），次数从 1 连着数，不会无限试下去
+    let tries = u32::try_from(attempts.len()).unwrap();
+    assert!(tries > RECONNECT_TRIES, "{attempts:?}");
+    assert_eq!(attempts, (1..=tries).collect::<Vec<_>>(), "{result:?}");
     assert!(result.is_err(), "{result:?}");
+    let gave_up = crashed.elapsed();
+    assert!(
+        (Duration::from_secs(55)..Duration::from_secs(90)).contains(&gave_up),
+        "{gave_up:?}"
+    );
     // 门槛：崩溃后 5 秒内显示“网络重连中”（不等 10 秒空闲超时）
     let first = first.unwrap();
     assert!(first < Duration::from_secs(5), "{first:?}");

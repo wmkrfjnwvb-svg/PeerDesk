@@ -374,11 +374,8 @@ impl ViewPhase {
             ViewPhase::Reconnecting {
                 attempt, reason, ..
             } => {
-                let base = format!(
-                    "{}（{attempt}/{}）",
-                    s.reconnecting,
-                    crate::gui::session::RECONNECT_TRIES
-                );
+                // 不写总次数：网络没恢复时按时间重连，次数不固定
+                let base = format!("{}（{attempt}）", s.reconnecting);
                 if matches!(reason, Reason::NetworkLost | Reason::Other) {
                     base
                 } else {
@@ -1017,7 +1014,7 @@ mod tests {
             },
             s,
         );
-        assert!(again.headline(s).ends_with("(2/3)") || again.headline(s).ends_with("（2/3）"));
+        assert!(again.headline(s).ends_with("（2）"));
         assert!(!again.headline(s).contains("timed out"));
         let offline = connecting.apply(
             &ViewEvent::Reconnecting {
