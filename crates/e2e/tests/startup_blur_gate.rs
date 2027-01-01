@@ -29,13 +29,12 @@ fn first_picture_requires_measured_pixels_and_includes_the_deadline() {
 }
 const WORLD_DIR: &str = "bench/user-startup-2026-12-10/worlds";
 
-fn assert_startup_blur_gate(file: &str, expected_name: &str, sharp_start: bool) {
+fn assert_startup_blur_gate(file: &str, expected_name: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(WORLD_DIR)
         .join(file);
     let mut world =
         World::load(&path).unwrap_or_else(|error| panic!("读取固定启动世界失败：{error}"));
-    world.scenario.sharp_start = sharp_start;
 
     assert_eq!(world.scenario.name, expected_name, "启动世界名称改变");
     assert_eq!(world.scenario.width, 1440, "启动世界宽度改变");
@@ -91,21 +90,10 @@ fn assert_startup_blur_gate(file: &str, expected_name: &str, sharp_start: bool) 
 
 #[test]
 fn zero_time_wan_clears_within_500ms_after_first_picture() {
-    assert_startup_blur_gate("570d3221b31545d8.world", "wan-linux-zero-time", false);
+    assert_startup_blur_gate("570d3221b31545d8.world", "wan-linux-zero-time");
 }
 
 #[test]
 fn slow_software_wan_clears_within_500ms_after_first_picture() {
-    assert_startup_blur_gate("cc66a4eff8ad467f.world", "wan-linux-slow-software", false);
-}
-
-/// 同样的世界和门槛，打开清晰起步（默认关，见 `MediaSender::set_sharp_start`）。
-#[test]
-fn zero_time_wan_starts_sharp_with_sharp_start() {
-    assert_startup_blur_gate("570d3221b31545d8.world", "wan-linux-zero-time", true);
-}
-
-#[test]
-fn slow_software_wan_starts_sharp_with_sharp_start() {
-    assert_startup_blur_gate("cc66a4eff8ad467f.world", "wan-linux-slow-software", true);
+    assert_startup_blur_gate("cc66a4eff8ad467f.world", "wan-linux-slow-software");
 }

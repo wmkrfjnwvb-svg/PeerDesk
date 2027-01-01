@@ -426,7 +426,7 @@ pub struct Scenario {
     /// 对照试验：首帧按原尺寸编，不从半分辨率起步
     /// （见 [`peerdesk_core::media::MediaSender::start_at_native_size`]），默认关。
     pub native_start: bool,
-    /// 清晰起步试验（见 [`peerdesk_core::media::MediaSender::set_sharp_start`]），默认关。
+    /// 清晰起步（见 [`peerdesk_core::media::MediaSender::set_sharp_start`]），和产品一样默认开。
     pub sharp_start: bool,
     /// 编码器换成自己管码控、放不下就丢整帧的硬件模型（见 [`dropping_hw`]），默认关。
     pub hw_drops: bool,
@@ -542,7 +542,7 @@ impl Scenario {
             policy: ContentPolicy::OFFICE,
             probe_ids: true,
             native_start: false,
-            sharp_start: false,
+            sharp_start: true,
             hw_drops: false,
             switch_input: false,
             direct_refine: false,
@@ -2128,8 +2128,8 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.native_start {
         model.push_str(" native-start");
     }
-    if s.sharp_start {
-        model.push_str(" sharp-start");
+    if !s.sharp_start {
+        model.push_str(" no-sharp-start");
     }
     if s.hw_drops {
         model.push_str(" hw-drops");

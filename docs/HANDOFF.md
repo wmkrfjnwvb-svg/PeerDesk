@@ -53,6 +53,7 @@
 | 环境变量 | 设在哪端 | 关掉什么 |
 |---|---|---|
 | `PEERDESK_LOW_LATENCY=0` | 两端各管各的 | 下面全部 |
+| `PEERDESK_SHARP_START=0` | 任一端设了都算（握手协商） | 清晰起步：快链路上第一幅画面直接是清晰的，先量链路、留着粗的首帧不显示，最多等 600 ms |
 | `PEERDESK_D3D11_DIRECT=0` | Windows 控制端 | 显卡直显，改回读回；直显出错仍会自动回退 |
 | `PEERDESK_FOREGROUND=0` | 两端 | 被控端前台调度、编解码线程提级、控制端提前回报关键帧 |
 | `PEERDESK_SCK_BASELINE=1` | Mac 被控端 | 新采集和预建输入源 |
