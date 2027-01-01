@@ -176,3 +176,76 @@ fn a_narrow_link_does_not_pay_for_copies() {
         );
     }
 }
+
+fn ack_sender() -> MediaSender {
+    let mut tx = sender();
+    tx.set_ack_probe(true);
+    tx.rtt_us = RTT;
+    tx
+}
+
+/// 第一个关键帧一直没有回音，返回催了的时刻。每次催的那一片都马上交网。
+fn asked_times(tx: &mut MediaSender, from: u64, until: u64, seq: &mut u32) -> Vec<u64> {
+    let pacer = Pacer::new(Time(0));
+    let mut times = Vec::new();
+    for at in (from..until).step_by(5_000) {
+        if let Some(packet) = tx.take_ack_probe(Time(at), &pacer) {
+            assert_eq!(packet.kind, PacketKind::Retransmit);
+            tx.on_packet_sent(Time(at), *seq, &packet);
+            *seq += 1;
+            times.push(at);
+        }
+    }
+    times
+}
+
+#[test]
+fn an_unconfirmed_key_frame_is_asked_about_with_doubling_gaps() {
+    let mut tx = ack_sender();
+    let mut seq = 0;
+    publish(&mut tx, 0, 4_000, &mut seq);
+    tx.rtt_us = RTT;
+    assert!(tx.key_pending());
+    // 一个往返加 20 毫秒是 70 毫秒，之后间隔 140、280
+    let times = asked_times(&mut tx, 0, 600_000, &mut seq);
+    assert_eq!(times, [70_000, 210_000, 490_000]);
+    assert_eq!(tx.stats().ack_probes, 3);
+    report(&mut tx, 610_000, 1, 0, 0);
+    assert!(!tx.key_pending());
+    assert!(asked_times(&mut tx, 615_000, 2_000_000, &mut seq).is_empty());
+}
+
+#[test]
+fn a_partial_receipt_restarts_the_wait_and_the_switch_turns_it_off() {
+    let mut tx = ack_sender();
+    let mut seq = 0;
+    publish(&mut tx, 0, 4_000, &mut seq);
+    tx.rtt_us = RTT;
+    assert_eq!(
+        asked_times(&mut tx, 0, 100_000, &mut seq),
+        [70_000],
+        "先催一次"
+    );
+    tx.flight.report(Time(120_000), &[(1, 2)], &[]);
+    let times = asked_times(&mut tx, 120_000, 400_000, &mut seq);
+    assert_eq!(times, [190_000, 330_000], "有新进展就从头等");
+    tx.set_ack_probe(false);
+    assert!(asked_times(&mut tx, 400_000, 1_000_000, &mut seq).is_empty());
+}
+
+#[test]
+fn a_lost_receipt_does_not_make_the_link_look_slow() {
+    let mut tx = ack_sender();
+    let mut seq = 0;
+    publish(&mut tx, 0, 4_000, &mut seq);
+    tx.rtt_us = RTT;
+    asked_times(&mut tx, 0, 300_000, &mut seq);
+    let sent = Time(0);
+    assert_eq!(tx.delivery_us(Time(300_000), 1, sent), 70_000);
+    assert_eq!(
+        tx.delivery_us(Time(100_000), 1, sent),
+        100_000,
+        "催完不到一个往返就来的是原来的回报"
+    );
+    assert_eq!(tx.delivery_us(Time(300_000), 2, sent), 300_000);
+}

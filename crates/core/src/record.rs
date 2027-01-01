@@ -981,7 +981,7 @@ pub struct Reaction {
 /// 一次测量没被用上的原因（[`MeasureVerdict::Unused`]）。数值是写进文件的号，不能改。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnusedWhy {
-    /// 包太少（不到两个）或字节太少（不到 `MIN_LENGTH`）。
+    /// 包太少（不到两个）、字节太少（不到 `MIN_LENGTH`），或者和现在的估计比太小，不能往下降。
     TooSmall,
     /// 收速比估计快，但到达的包不够三个，不能当“链路更宽”的证据。
     TooFew,

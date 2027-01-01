@@ -1287,6 +1287,16 @@ impl Accepted {
         let on = |name| switched(std::env::var(name).ok().as_deref(), TAIL_LOSS_DEFAULT);
         media.set_small_copies(on("PEERDESK_SMALL_COPY"));
         media.set_tail_probe(on("PEERDESK_TAIL_PROBE"));
+        // 确认丢在回来的路上时重发一片去催，不干等一秒多
+        media.set_ack_probe(switched(
+            std::env::var("PEERDESK_ACK_PROBE").ok().as_deref(),
+            ACK_PROBE_DEFAULT,
+        ));
+        // 宽网上的小帧量不出链路变窄，不让它们把容量往下降
+        media.set_size_proof(switched(
+            std::env::var("PEERDESK_SIZE_PROOF").ok().as_deref(),
+            SIZE_PROOF_DEFAULT,
+        ));
         // 随机丢包不当限速器，大帧不因此慢发
         media.set_limiter_proof(switched(
             std::env::var("PEERDESK_LIMITER_PROOF").ok().as_deref(),
@@ -1727,6 +1737,10 @@ impl Accepted {
                         if let Some(packet) = media.take_tail_probe(link.now(), &pacer) {
                             pacer.push(vec![packet]);
                         }
+                    }
+                    // 不管有没有新画面在等：它们等的可能就是关键帧的确认
+                    if let Some(packet) = media.take_ack_probe(link.now(), &pacer) {
+                        pacer.push(vec![packet]);
                     }
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                 }
@@ -2440,6 +2454,12 @@ fn decode_adapt(value: Option<&str>) -> bool {
 
 /// 没设环境变量 `PEERDESK_SMALL_COPY`、`PEERDESK_TAIL_PROBE` 时，小帧丢失的两种补法开不开。
 const TAIL_LOSS_DEFAULT: bool = true;
+
+/// 没设环境变量 `PEERDESK_ACK_PROBE` 时，最后一帧或者关键帧没有回音催不催确认。
+const ACK_PROBE_DEFAULT: bool = false;
+
+/// 没设环境变量 `PEERDESK_SIZE_PROOF` 时，宽网上的小帧能不能往下降容量。
+const SIZE_PROOF_DEFAULT: bool = false;
 
 /// 没设环境变量 `PEERDESK_LIMITER_PROOF` 时，给大帧限速之前要不要先排除随机丢包。
 const LIMITER_PROOF_DEFAULT: bool = true;

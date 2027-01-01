@@ -639,6 +639,8 @@ impl<'a> Pair<'a> {
         tx.set_slow_decode(s.slow_decode);
         tx.set_small_copies(s.small_copies);
         tx.set_tail_probe(s.tail_probe);
+        tx.set_ack_probe(s.ack_probe);
+        tx.set_size_proof(s.size_proof);
         tx.set_short_changes(s.short_changes);
         tx.set_limiter_proof(s.limiter_proof);
         tx.set_decode_pacing(s.decode_pacing);
@@ -1488,6 +1490,9 @@ impl<'a> Pair<'a> {
                 if let Some(packet) = self.tx.take_tail_probe(now, &self.pacer) {
                     self.pacer.push(vec![packet]);
                 }
+            }
+            if let Some(packet) = self.tx.take_ack_probe(now, &self.pacer) {
+                self.pacer.push(vec![packet]);
             }
             #[cfg(feature = "h264-quiet-retry")]
             if self.s.temporal && !self.pending && !self.encoding.busy() && self.pacer.is_empty() {

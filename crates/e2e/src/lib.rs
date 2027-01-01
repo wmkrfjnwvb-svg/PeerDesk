@@ -477,6 +477,12 @@ pub struct Scenario {
     /// 大片变化的帧占线短一些（见 [`peerdesk_core::media::MediaSender::set_short_changes`]）。默认打开（和产品一样），
     /// 环境变量 `PEERDESK_SHORT_CHANGES=0` 关掉做对照；世界文件里没写就是打开。
     pub short_changes: bool,
+    /// 没有回音就重发一片催确认（见 [`peerdesk_core::media::MediaSender::set_ack_probe`]）。默认打开（和产品一样），
+    /// 环境变量 `PEERDESK_ACK_PROBE=0` 关掉做对照；世界文件里没写就是打开。
+    pub ack_probe: bool,
+    /// 宽网上的小帧不能往下降容量（见 [`peerdesk_core::media::MediaSender::set_size_proof`]）。默认打开（和产品一样），
+    /// 环境变量 `PEERDESK_SIZE_PROOF=0` 关掉做对照；世界文件里没写就是打开。
+    pub size_proof: bool,
 }
 
 impl Scenario {
@@ -508,6 +514,8 @@ impl Scenario {
             slow_decode: decode_adapt,
             decode_pacing: decode_adapt,
             small_copies: std::env::var("PEERDESK_SMALL_COPY").map_or(true, |v| v != "0"),
+            ack_probe: std::env::var("PEERDESK_ACK_PROBE").map_or(true, |v| v != "0"),
+            size_proof: std::env::var("PEERDESK_SIZE_PROOF").map_or(true, |v| v != "0"),
             limiter_proof: std::env::var("PEERDESK_LIMITER_PROOF").map_or(true, |v| v != "0"),
             short_changes: std::env::var("PEERDESK_SHORT_CHANGES").map_or(true, |v| v != "0"),
             tail_probe: std::env::var("PEERDESK_TAIL_PROBE").map_or(true, |v| v != "0"),
@@ -563,6 +571,8 @@ impl Scenario {
             tail_probe: true,
             short_changes: true,
             limiter_proof: true,
+            ack_probe: true,
+            size_proof: true,
         }
     }
 }
@@ -2165,6 +2175,12 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if !s.limiter_proof {
         model.push_str(" no-limiter-proof");
+    }
+    if !s.ack_probe {
+        model.push_str(" no-ack-probe");
+    }
+    if !s.size_proof {
+        model.push_str(" no-size-proof");
     }
     // 真机解码耗时、exact 同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(

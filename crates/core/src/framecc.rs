@@ -23,11 +23,13 @@ mod allocation;
 mod corroboration;
 mod descent;
 mod service;
+mod size_proof;
 mod window;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
 use allocation::{Allocation, Usage};
 use descent::{Descent, Timing};
+use size_proof::SizeProof;
 use window::Rates;
 
 use std::collections::BTreeMap;
@@ -228,6 +230,7 @@ pub struct FrameCc {
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
     descent: Descent,
     allocation: Allocation,
+    size_proof: SizeProof,
     /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
     /// 起步时第一个样本直接用，估计很快落到实际值；估计已经有很多次测量撑着时，单个样本只按 λ 平滑。
     ///
@@ -281,6 +284,7 @@ impl FrameCc {
             recent_lower: None,
             descent: Descent::default(),
             allocation: Allocation::default(),
+            size_proof: SizeProof::default(),
             samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
@@ -343,6 +347,7 @@ impl FrameCc {
             };
         }
         self.last_start = Some((send, recv));
+        self.size_proof.observe(span);
     }
 
     /// 可用容量的估计（比特每秒）；码率是它的 [`UTIL_PERMILLE`]。
@@ -464,6 +469,12 @@ impl FrameCc {
             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
             && limit >= estimate
         {
+            if !self
+                .size_proof
+                .accepts(span, self.capacity_bps, rates.stretch())
+            {
+                return Err(UnusedWhy::TooSmall);
+            }
             Ok(Sample::Capacity(rate, rates.stretch()))
         } else if rate.saturating_mul(1000) >= estimate.saturating_mul(DROP_PERMILLE) {
             Err(UnusedWhy::Band)
@@ -750,6 +761,10 @@ impl RateEstimator for FrameCc {
 
     fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    fn set_size_proof(&mut self, on: bool) {
+        self.size_proof.set(on);
     }
 
     fn set_profile(&mut self, profile: Profile) {

@@ -284,6 +284,8 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         tail_probe,
         short_changes,
         limiter_proof,
+        ack_probe,
+        size_proof,
     } = s;
     if *withhold_confirmations {
         return Err(WorldError::Format(
@@ -349,6 +351,12 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     }
     if !*limiter_proof {
         w.put_bool("limiter_proof", false)?;
+    }
+    if !*ack_probe {
+        w.put_bool("ack_probe", false)?;
+    }
+    if !*size_proof {
+        w.put_bool("size_proof", false)?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -511,6 +519,8 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let tail_probe = !kv.has("tail_probe") || kv.take_bool("tail_probe")?;
     let short_changes = !kv.has("short_changes") || kv.take_bool("short_changes")?;
     let limiter_proof = !kv.has("limiter_proof") || kv.take_bool("limiter_proof")?;
+    let ack_probe = !kv.has("ack_probe") || kv.take_bool("ack_probe")?;
+    let size_proof = !kv.has("size_proof") || kv.take_bool("size_proof")?;
     let decode_pacing = !kv.has("decode_pacing") || kv.take_bool("decode_pacing")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
@@ -635,6 +645,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.decode_pacing = decode_pacing;
     (s.small_copies, s.tail_probe) = (small_copies, tail_probe);
     (s.short_changes, s.limiter_proof) = (short_changes, limiter_proof);
+    (s.ack_probe, s.size_proof) = (ack_probe, size_proof);
     Ok(s)
 }
 
@@ -983,6 +994,8 @@ mod tests {
             && std::env::var_os("PEERDESK_TAIL_PROBE").is_none()
             && std::env::var_os("PEERDESK_SHORT_CHANGES").is_none()
             && std::env::var_os("PEERDESK_LIMITER_PROOF").is_none()
+            && std::env::var_os("PEERDESK_ACK_PROBE").is_none()
+            && std::env::var_os("PEERDESK_SIZE_PROOF").is_none()
         {
             assert_eq!(to_text(&n).unwrap(), to_text(&f).unwrap());
         }
@@ -1436,15 +1449,18 @@ mod tests {
         let plain = to_text(&s).unwrap();
         assert!(!plain.contains("small_copies") && !plain.contains("tail_probe"));
         assert!(!plain.contains("short_changes") && !plain.contains("limiter_proof"));
+        assert!(!plain.contains("ack_probe") && !plain.contains("size_proof"));
         let back = from_text(&plain).unwrap();
         assert!(back.small_copies && back.tail_probe && back.limiter_proof);
+        assert!(back.ack_probe && back.size_proof);
         assert!(back.short_changes);
         (s.small_copies, s.tail_probe, s.limiter_proof) = (false, false, false);
         s.short_changes = false;
+        (s.ack_probe, s.size_proof) = (false, false);
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
         assert!(!back.small_copies && !back.tail_probe && !back.limiter_proof);
-        assert!(!back.short_changes);
+        assert!(!back.short_changes && !back.ack_probe && !back.size_proof);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 

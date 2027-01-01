@@ -405,6 +405,10 @@ impl Network {
         self.estimator.profile()
     }
 
+    pub fn set_size_proof(&mut self, on: bool) {
+        self.estimator.set_size_proof(on);
+    }
+
     pub fn set_profile(&mut self, profile: Profile) {
         self.estimator.set_profile(profile);
     }

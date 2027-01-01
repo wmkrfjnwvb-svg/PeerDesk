@@ -788,6 +788,8 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     }
     /// 网络画像（决定纠错比例、预算折扣）。
     fn profile(&self) -> &Profile;
+    /// 太小的帧不能把容量估计往下降（见 `framecc::size_proof`）。不按帧测量的估计器不用管。
+    fn set_size_proof(&mut self, _on: bool) {}
     /// 换一套网络画像。
     fn set_profile(&mut self, profile: Profile);
     /// 取走最近的码率变化说明（诊断日志用：真实会话里码率掉下来、升上去时要知道为什么）。

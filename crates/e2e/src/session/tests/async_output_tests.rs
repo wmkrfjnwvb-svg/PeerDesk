@@ -265,6 +265,7 @@ fn off_is_the_default_and_leaves_no_trace() {
     // 后来默认打开的几个改动本来就会改结果，关掉才能和当时比
     (s.small_copies, s.tail_probe) = (false, false);
     (s.limiter_proof, s.short_changes) = (false, false);
+    (s.ack_probe, s.size_proof) = (false, false);
     let o = run(&s).unwrap();
     assert!(o.encode_output.is_none());
     assert_eq!(fingerprint(&o), W18_HEAD_FINGERPRINT);

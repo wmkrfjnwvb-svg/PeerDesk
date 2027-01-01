@@ -388,6 +388,8 @@ pub struct SenderStats {
     pub tail_probes: u32,
     /// 见 [`Self::tail_probes`]。
     pub tail_rescues: u32,
+    /// 催确认重发的片数（见 [`MediaSender::set_ack_probe`]）。
+    pub ack_probes: u32,
     /// 探测的流量和结论。
     pub probes: ProbeStats,
 }
@@ -1177,7 +1179,7 @@ impl MediaSender {
             self.scale.withdraw_confirmation();
         }
         let candidate = update.probe_candidate_bps.or_else(|| {
-            let bps = self.partial_key_probe(now, feedback)?;
+            let bps = self.partial_ack_probe(now, feedback)?;
             self.event(format!(
                 "首帧到达报告不全，按已确认原片核对起探资格 {} kbps",
                 bps / 1000
@@ -1197,7 +1199,7 @@ impl MediaSender {
     /// 原尺寸硬编首帧已签收，但中间一份到达报告可能永远不来。
     /// 后续微动帧通常只有一片，不能独立起探。仅在首帧期限内且网络画像
     /// 判为低排队时核对已有原片，沿用原有两倍门槛和发送预算。
-    fn partial_key_probe(&self, now: Time, feedback: &Feedback) -> Option<u64> {
+    fn partial_ack_probe(&self, now: Time, feedback: &Feedback) -> Option<u64> {
         if !self.encode_hw
             || !self.reports
             || self.codec != Codec::H264
@@ -1559,6 +1561,13 @@ impl MediaSender {
     /// 量到的“放行量”只是自己发了多少，不能拿来限速。分不清时照旧。
     pub const fn set_limiter_proof(&mut self, on: bool) {
         self.limiter_proof = on;
+    }
+
+    /// 占线太短的小帧不能把容量估计往下降，核心库默认关。
+    ///
+    /// 宽网上几 KB 的帧占线一两毫秒，收端晚醒几毫秒就像是链路慢了几倍。已经在排队、或者拉长了两百毫秒以上时照旧。
+    pub fn set_size_proof(&mut self, on: bool) {
+        self.network.set_size_proof(on);
     }
 
     /// 大片变化（视频、拖动）的帧按占线 10 毫秒定大小，不占满一个帧间隔，核心库默认关。
@@ -3688,7 +3697,8 @@ impl MediaSender {
         }
         if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == event.id) {
             if event.result == Outcome::Delivered {
-                self.scale.on_key_delivered(now.since(sent), self.rtt_us);
+                let took = self.delivery_us(now, event.id, sent);
+                self.scale.on_key_delivered(took, self.rtt_us);
             }
             self.key_sent = None;
         }
