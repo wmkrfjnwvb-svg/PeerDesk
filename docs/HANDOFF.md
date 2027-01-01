@@ -44,7 +44,7 @@
 | 新变化开不了编时单独取回成品（低延迟协商组） | 窄带变化到显示 P95 147 → 129 ms | 无开关 |
 | Windows 控制端显卡直显默认开 | 解码 12 ms → 1.3 ms（12-25 实测值） | `PEERDESK_D3D11_DIRECT=0` |
 | 节拍固定在网格上，迟到的帧不推迟后面的节拍 | 100 / 300 Mbps 本机延迟 P95 约 30 → 22 ms | `PEERDESK_STEADY_SLOTS=0` |
-| 最后一帧没有回音就重发一片；丢包多时小帧多发一份 | 丢 20% 时打字 P95 99 → 53 ms | `PEERDESK_TAIL_PROBE=0`、`PEERDESK_SMALL_COPY=0` |
+| 最后一帧没有回音就重发一片；丢包多时小帧多发一份 | 丢 20% 时打字 P95 99 → 58 ms | `PEERDESK_TAIL_PROBE=0`、`PEERDESK_SMALL_COPY=0` |
 | 随机丢包不再当限速器 | 丢 20% 时大帧最慢 6.1 s → 0.12 s | `PEERDESK_LIMITER_PROOF=0` |
 | 视频这样的大片变化每帧占线 10 ms（只对软件编码有效） | 20 Mbps 本机延迟 P95 31.5 → 28.0 ms | `PEERDESK_SHORT_CHANGES=0` |
 
