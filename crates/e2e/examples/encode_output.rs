@@ -5,8 +5,8 @@
 //! - `--view`：控制端解码耗时，默认 `zero`；还有 `readback`、`direct`；
 //! - `--output`：成品交回方式，默认 `blocking,vt-async/no-collect,vt-async`（见 `peerdesk_e2e::encode_output`）；
 //! - `--decode-feedback off`：控制端不回报解码计时，默认 `on`（和产品一样）；
-//! - `--decode-pacing on`：打开解码耗时预留试验，默认 `off`；
-//! - `--slow-decode on`：打开慢解码试验，默认 `off`；
+//! - `--decode-pacing off`：关掉按解码耗时提前留够间隔，默认 `on`（和产品一样）；
+//! - `--slow-decode off`：关掉一帧解 50 毫秒以上时的限帧，默认 `on`（和产品一样，两个要同开同关）；
 //! - `--decode-steps 微秒/百分比,…`：从某一刻起解码耗时变成原来的百分之几；
 //! - `--frames 文件`：另写一张逐帧表；
 //! - `--decodes 文件`：另写一张控制端逐帧的到齐、开始解码、解完时刻；
@@ -315,7 +315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut band, mut light, mut arrival) = (false, false, false);
     let (mut steady, mut session_fps) = (true, None);
     let (mut reporting, mut steps, mut decodes) = (true, Vec::new(), None);
-    let (mut slow_decode, mut decode_pacing) = (false, false);
+    let (mut slow_decode, mut decode_pacing) = (true, true);
     while let Some(name) = args.next_if(|a| a.to_str().is_some_and(|a| a.starts_with("--"))) {
         let value = args.next().and_then(|v| v.into_string().ok());
         let value = value.ok_or("选项后面要一个值")?;
