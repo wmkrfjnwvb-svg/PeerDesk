@@ -57,6 +57,8 @@ const WINDOW_MIN_US: u64 = 10_000;
 const FINISH_US: u64 = 100_000;
 /// 画面变了之后，没交网的部分这么久之内发得完就让它发完（微秒）。
 const YIELD_US: u64 = 50_000;
+/// 清晰帧按量到的速率这么久之内送得完，就算链路够快（微秒）。
+const BRISK_US: u64 = 150_000;
 
 /// 首帧最前这么多个包背靠背发（约 10 KB），后面的包把提前用掉的额度还上，窄链路上整帧送完的时刻和平常一样。
 /// 试过 16 个：700 kbps、排队上限 200 ms 的链路只装得下 17.5 KB，一批 18 个包的最后 4 个被丢，
@@ -202,6 +204,8 @@ pub(super) struct SharpStart {
     train_bps: u64,
     /// 包串之后还有包：发送端自己也量，好按链路的速率送剩下的。
     measures: bool,
+    /// 预告的清晰帧大小（字节）。
+    expected: u32,
     first: First,
     offer_bytes: u64,
     /// 原尺寸首帧的包串：最后一个什么时候发的、已经到达的。
@@ -239,6 +243,7 @@ impl SharpStart {
             stream: Vec::new(),
             train_bps: 0,
             measures: false,
+            expected: 0,
             first: First::Half,
             offer_bytes: 0,
             train_end: None,
@@ -606,9 +611,14 @@ impl SharpStart {
         }
     }
 
+    /// 首帧里预告的清晰帧大小（字节）。
+    pub const fn expect(&mut self, sharp_bytes: u32) {
+        self.expected = sharp_bytes;
+    }
+
     /// 用户操作让画面变了。清晰帧没交网的部分很快发得完就留着，否则让路。
-    /// 让路时不把量到的速率交给码率控制：交了，操作这一帧就会直接升到原尺寸、按大预算编，
-    /// 20 Mbps、单程 90 ms 上比今天晚约 100 ms 才显示。
+    /// 接收端确认过链路够快、整幅清晰帧也能在 [`BRISK_US`] 内送完时，把量到的速率一起交出去：
+    /// 操作这一帧不用从起步码率编起。慢一点的链路不交：交了，这一帧会编得更大、更晚才显示。
     pub fn on_operation(&mut self, now: Time) -> Option<Ruling> {
         let unsent = self.total.saturating_sub(self.sent);
         let goes = match self.state {
@@ -616,8 +626,15 @@ impl SharpStart {
             State::Offered { .. } | State::Granted { .. } => true,
             State::Stream { pace, .. } => Self::drain_us(unsent, pace) > YIELD_US,
         };
-        goes.then(|| {
-            Ruling::new(
+        let brisk = match self.state {
+            State::Granted { rate } => {
+                self.expected > 0 && Self::drain_us(u64::from(self.expected), rate) <= BRISK_US
+            }
+            State::Armed | State::Offered { .. } | State::Stream { .. } | State::Done => false,
+        };
+        goes.then(|| Ruling {
+            link: (brisk && self.train_bps > 0).then_some((self.train_bps, MIN_SPAN_US)),
+            ..Ruling::new(
                 Verdict::Aborted,
                 &format!(
                     "用户在操作，还有 {unsent} 字节没发，让路，用时 {} ms",
@@ -741,6 +758,19 @@ mod tests {
         s.finish();
         s.sent = 0;
         assert_eq!(s.on_operation(Time(220_000)), None);
+    }
+
+    #[test]
+    fn an_operation_gets_the_measured_rate_only_on_a_brisk_link() {
+        for (rate, link) in [(20_000_000, true), (5_000_000, false)] {
+            let mut s = offered();
+            s.expect(226_000);
+            s.train_bps = rate;
+            assert_eq!(s.on_operation(Time(1)).unwrap().link, None, "还没结论");
+            s.state = State::Granted { rate };
+            let ruling = s.on_operation(Time(1)).unwrap();
+            assert_eq!(ruling.link.map(|l| l.0), link.then_some(rate));
+        }
     }
 
     fn arrivals(from: u32, n: u32, sent_gap: u64, recv: u64, recv_gap: u64) -> Vec<PacketResult> {

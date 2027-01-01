@@ -1897,7 +1897,7 @@ impl MediaSender {
         }
     }
 
-    /// 清晰起步试验，默认关：半分辨率首帧整帧（原尺寸首帧的最前一串）背靠背发，接收端按到达间隔判断
+    /// 清晰起步，核心库默认关，两端会话协商到 [`crate::proto::Caps::SHARP_START`] 就打开：半分辨率首帧整帧（原尺寸首帧的最前一串）背靠背发，接收端按到达间隔判断
     /// 要不要等清晰帧，要等就紧接着按原尺寸、固定 QP 编一帧（见 [`sharp_start`]）。接收端要同时打开
     /// [`MediaReceiver::set_sharp_start`]。需要到达报告；已经编过帧之后不起作用。
     pub fn set_sharp_start(&mut self, on: bool) {
@@ -1990,6 +1990,9 @@ impl MediaSender {
             offer.lead_ms
         ));
         offer.append(&mut encoded.payload);
+        if let Some(sharp) = &mut self.sharp {
+            sharp.expect(offer.sharp_bytes);
+        }
         self.sharp_job = self.sharp_rehearsal.then(|| FrameJob {
             frame_id: job.frame_id.wrapping_add(1).max(1),
             scale_permille: crate::scale::FULL_PERMILLE,
@@ -2097,7 +2100,11 @@ impl MediaSender {
             self.sent_start = None;
         }
         if let Some((bps, span)) = ruling.link {
-            self.network.start_train(bps, span);
+            if ruling.verdict == sharp_start::Verdict::Aborted && bps > self.rate_bps() {
+                self.network.legacy_probe(now, bps);
+            } else {
+                self.network.start_train(bps, span);
+            }
             self.drain_notes(now);
         }
     }
@@ -3873,7 +3880,7 @@ impl MediaReceiver {
         }
     }
 
-    /// 清晰起步试验，默认关（见 [`start_hold`]）。打开后每出一幅图先问 [`Self::start_display`]，
+    /// 清晰起步，核心库默认关，两端会话协商到就打开（见 [`start_hold`]）。打开后每出一幅图先问 [`Self::start_display`]，
     /// 留着没显示时在 [`Self::start_release_at`] 问 [`Self::release_start`]。两端要一起打开。
     pub fn set_sharp_start(&mut self, on: bool) {
         self.start_hold = on.then(start_hold::StartHold::new);
