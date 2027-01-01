@@ -25,7 +25,7 @@ mod sharp_start;
 mod start_hold;
 pub use allocation::{SendBudget, Traffic};
 pub use service::{FrameStart, PendingReference, ServiceBudget, StartupBudget, REFINE_STEP_US};
-pub use sharp_start::Rehearsal;
+pub use sharp_start::{Rehearsal, SHARP_QP};
 pub use start_hold::{Display as StartDisplay, HOLD_LIMIT_US};
 pub mod budget;
 mod decode_cadence;
@@ -1932,7 +1932,7 @@ impl MediaSender {
         self.sharp
             .as_ref()
             .is_some_and(|s| s.granted())
-            .then_some(sharp_start::SHARP_QP)
+            .then_some(SHARP_QP)
     }
 
     /// 码流里读到的 QP，交首帧之前告诉发送端。自己管码控的硬件编码器不在 [`EncodedFrame::qp`] 里报，
@@ -1963,7 +1963,7 @@ impl MediaSender {
         };
         let native = job.scale_permille >= crate::scale::FULL_PERMILLE;
         let qp = encoded.qp.or(self.stream_qp);
-        if native && qp.is_some_and(|qp| qp <= sharp_start::SHARP_QP) {
+        if native && qp.is_some_and(|qp| qp <= SHARP_QP) {
             self.event(format!(
                 "清晰起步：原尺寸首帧 {} 字节、QP {qp:?}，已经够清楚，只量链路速率",
                 encoded.payload.len()
@@ -2011,7 +2011,7 @@ impl MediaSender {
         self.sharp_job = self.sharp_rehearsal.then(|| FrameJob {
             frame_id: job.frame_id.wrapping_add(1).max(1),
             scale_permille: crate::scale::FULL_PERMILLE,
-            key_qp: Some(sharp_start::SHARP_QP),
+            key_qp: Some(SHARP_QP),
             lost: Vec::new(),
             feedback: None,
             ..job.clone()
@@ -2020,7 +2020,7 @@ impl MediaSender {
     }
 
     /// 补清晰一步到位试验，默认关。每帧预算是按“连续有新画面”分的；画面停着、上一帧已确认、没有排队时
-    /// 链路是空的，这时补清晰只受 [`REFINE_STEP_US`] 限制：一帧直接补到这么久传得完的最低 QP。
+    /// 链路是空的。这时一帧就能补到 [`SHARP_QP`]、又在 [`REFINE_STEP_US`] 内传得完的，直接补到；到不了的照旧一级级补。
     /// 用户一动，新画面最多排在这一帧后面，和原来第一步补清晰的上限相同。
     pub fn set_direct_refine(&mut self, on: bool) {
         self.direct_refine = on;

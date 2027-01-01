@@ -28,6 +28,8 @@ pub const MIN_QP: u8 = 12;
 pub const MAX_QP: u8 = 51;
 /// 估计大小时的基准 QP：实测 720p 办公桌面关键帧在 QP 34 时约 100 KB / 百万像素。
 const BASE_QP: u8 = 34;
+/// 补清晰一步到位补到这里：和清晰起步的清晰帧同一个 QP，够 38 dB。再往下照旧一级级补。
+const DIRECT_QP: u8 = peerdesk_core::media::SHARP_QP;
 /// 关键帧大小的初始估计（QP 34 时每百万像素多少字节）：实测 720p 桌面 92.5 KB（0.92 百万像素），
 /// 和 Chromium 远程桌面的 `kEstimatedBytesPerMegapixel`（100 KB）一致。
 pub const KEY_BYTES_PER_MEGAPIXEL: u64 = 100_000;
@@ -636,6 +638,21 @@ impl QpControl {
         q
     }
 
+    /// 补清晰一步到位要多少字节：一帧就能从现在补到 [`DIRECT_QP`]、又不超过单步上限 `cap` 时才给。
+    /// 一帧到不了就照旧一级级补：大帧白占着链路，用户这时换窗口，新画面得排在它后面。
+    fn direct_budget(&self, cap: u64, pixels: u64, statics: Option<&Statics>) -> Option<u64> {
+        let now = self.qp.unwrap_or(BASE_QP);
+        let key_at = |q| self.key_bytes(pixels, q);
+        if !self.direct || statics.map_or(now, Statics::top) <= DIRECT_QP {
+            return None;
+        }
+        let more = statics.map_or_else(
+            || key_at(DIRECT_QP).saturating_sub(key_at(now)),
+            |st| st.more(DIRECT_QP, key_at),
+        );
+        (more <= cap).then_some(more)
+    }
+
     /// 往下补清晰，按预算 `budget` 字节一帧能补到多少。`step_cap` 为 `Some` 时（补清晰的帧）至少降 1——除非降一步的
     /// 补充量就超过它（链路一次装不下这么大的一帧，停在原处）；为 `None` 时（变化帧顺带重编静止的部分）只降到预算
     /// 装得下的地方，一步也装不下就不降。补充量：有 QP 表（`statics`）时只算比目标粗的静止部分，从其中最粗的
@@ -848,11 +865,8 @@ impl QpControl {
                 let allowance = self.refine_allowance(target, queue);
                 let floor = self.refine_floor(
                     self.qp.unwrap_or(BASE_QP),
-                    if self.direct {
-                        allowance.max(cap)
-                    } else {
-                        allowance
-                    },
+                    self.direct_budget(cap, pixels, statics.as_ref())
+                        .map_or(allowance, |jump| allowance.max(jump)),
                     pixels,
                     Some(cap),
                     statics.as_ref(),
@@ -1126,21 +1140,31 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_refine_goes_to_the_lowest_qp_the_step_limit_allows_at_once() {
+    fn a_direct_refine_jumps_to_sharp_only_when_one_frame_gets_there() {
         let mut c = QpControl::new(MAX_QP);
         c.on_frame(Kind::Key, 14_000, 40, P720, Coded::Unknown);
-        let more = |c: &QpControl, q| c.key_bytes(P720, q) - c.key_bytes(P720, 40);
-        let limit = more(&c, 30);
-        c.set_refine_step(Some(limit));
-        let usual = c.next(Kind::Refine, 2_000, 500, P720, None, None);
-        assert!(usual > 30, "按每帧预算只降几级：{usual}");
+        let refine = |c: &QpControl| c.next(Kind::Refine, 2_000, 500, P720, None, None);
+        let need = c.key_bytes(P720, DIRECT_QP) - c.key_bytes(P720, 40);
+        c.set_refine_step(Some(need));
+        let usual = refine(&c);
+        assert!(usual > DIRECT_QP + 5, "按每帧预算只降几级：{usual}");
         c.set_direct(true);
-        assert_eq!(c.next(Kind::Refine, 2_000, 500, P720, None, None), 30);
+        assert_eq!(refine(&c), DIRECT_QP);
+        // 差一点到不了：不占着链路发一个还是糊的大帧
+        c.set_refine_step(Some(need - 1));
+        assert_eq!(refine(&c), usual);
+        c.set_refine_step(Some(need));
         // 有新内容的帧不受影响
         let change = |c: &QpControl| c.next(Kind::Change, 2_000, 500, P720, None, None);
         let direct = change(&c);
         c.set_direct(false);
         assert_eq!(change(&c), direct);
+        // 已经够清楚了：照旧一级级补
+        c.on_frame(Kind::Refine, 14_000, DIRECT_QP, P720, Coded::Unknown);
+        c.set_refine_step(Some(u64::MAX));
+        let usual = refine(&c);
+        c.set_direct(true);
+        assert_eq!(refine(&c), usual);
     }
 
     #[test]
