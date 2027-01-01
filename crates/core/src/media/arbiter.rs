@@ -207,7 +207,10 @@ impl MediaSender {
         if expired || resume {
             pacer.backlog_expired(now, bps);
         }
-        let mut batch = pacer.dispatch(now, bps);
+        let mut batch = match self.sharp.as_ref().and_then(|s| s.train_left()) {
+            Some((frame, left)) if self.reports => pacer.dispatch_train(now, bps, frame, left),
+            Some(_) | None => pacer.dispatch(now, bps),
+        };
         if cfg!(feature = "h264-forecast-tail")
             && self.reports
             && !expired

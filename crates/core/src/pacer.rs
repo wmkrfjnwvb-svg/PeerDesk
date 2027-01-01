@@ -364,6 +364,43 @@ impl Pacer {
         }
     }
 
+    /// 第 `frame` 帧最前 `packets` 个包一批放完，当量链路的包串。用掉的额度照记：欠下的由这一帧后面的包还，
+    /// 累计发出的量最多比平常的节奏超前这一串，不会多占瓶颈的缓冲。队首不是这一帧时照常出队。
+    pub(crate) fn dispatch_train(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        frame: u32,
+        packets: usize,
+    ) -> Dispatch {
+        let ours = |p: &Outgoing| {
+            p.kind == PacketKind::Media && p.fragment.is_some_and(|(id, _)| id == frame)
+        };
+        if !self.probes.is_empty() || !self.queue.front().is_some_and(ours) {
+            return self.dispatch(now, rate_bps);
+        }
+        let (before, queued_packets) = (self.tokens, self.queue.len());
+        self.refill(now, rate_bps);
+        let ready = self.tokens;
+        let count = self.queue.iter().take(packets).take_while(|p| ours(p));
+        let count = count.count();
+        let packets: Vec<Outgoing> = self.queue.drain(..count).collect();
+        for p in &packets {
+            let size = i64::try_from(p.body.len()).unwrap_or(i64::MAX);
+            self.tokens = self.tokens.saturating_sub(size);
+        }
+        Dispatch {
+            rate_bps,
+            packets,
+            credit: Credit {
+                queued_packets,
+                before,
+                ready,
+                after: self.tokens,
+            },
+        }
+    }
+
     // 调用方已验证只剩最后一个原片。不得越过其他帧、补发、探测或分段限速。
     pub(crate) fn finish_tail(&mut self, now: Time, batch: &mut Dispatch) -> bool {
         if self.limit.is_some()
@@ -459,6 +496,36 @@ mod tests {
         assert!(!enabled_from(Some(OsStr::new("0"))));
     }
     use super::*;
+
+    #[test]
+    fn a_train_leaves_at_once_and_the_rest_of_its_frame_pays_it_back() {
+        let rate = 1_000_000;
+        let fill = |p: &mut Pacer| {
+            let mut data = pkt(20);
+            for packet in &mut data {
+                packet.fragment = Some((1, 0));
+            }
+            p.push(data);
+        };
+        let (mut train, mut usual) = (Pacer::new(Time::ZERO), Pacer::new(Time::ZERO));
+        fill(&mut train);
+        fill(&mut usual);
+        assert!(train.dispatch_train(Time::ZERO, rate, 2, 8).packets.len() < 8);
+        let mut train = Pacer::new(Time::ZERO);
+        fill(&mut train);
+        let (mut a, mut b) = (0, 0);
+        for ms in 0..200 {
+            let now = Time(ms * 1000);
+            a += if ms == 0 {
+                train.dispatch_train(now, rate, 1, 8).packets.len()
+            } else {
+                train.pop_ready(now, rate).len()
+            };
+            b += usual.pop_ready(now, rate).len();
+            assert!(a >= b && (a == 8 || a == b), "{ms} ms：{a} 和 {b}");
+        }
+        assert_eq!((a, b), (20, 20));
+    }
 
     #[test]
     fn frame_limit_only_caps_selected_media_and_allows_repairs() {

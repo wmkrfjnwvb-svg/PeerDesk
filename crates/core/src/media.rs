@@ -1980,7 +1980,6 @@ impl MediaSender {
                 half.saturating_mul(1_000_000) / (permille * permille),
             ),
             lead_ms: u16::try_from(lead / 1000).unwrap_or(u16::MAX),
-            native,
         };
         self.event(format!(
             "清晰起步：{}首帧 {} 字节、QP {:?}，清晰帧约 {} 字节，传输之外还要 {} ms",

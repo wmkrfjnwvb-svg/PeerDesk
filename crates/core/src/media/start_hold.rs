@@ -16,9 +16,9 @@
 //! [`super::MediaReceiver::release_start`]。仿真和控制端共用这一份判断。
 use crate::time::Time;
 
-use super::sharp_start::{Span, MIN_SPAN_US, NATIVE_TRAIN, SHARP_QP};
+use super::sharp_start::{Span, MIN_SPAN_US, SHARP_QP};
 
-/// 包串至少这么多个包；首帧的原片不够时由校验包补足。
+/// 包串有这么多个包（和 [`super::sharp_start::TRAIN`] 一样）；首帧的原片不够时由校验包补足。
 pub(super) const TRAIN_PACKETS: usize = 8;
 /// 首帧收齐之后最多再等这么久凑样本（微秒）。
 const WEIGH_US: u64 = 20_000;
@@ -40,8 +40,8 @@ const TRANSFER_PERMILLE: u64 = 1250;
 const JITTER_US: u64 = 3_000;
 /// 结论带几份反馈：反馈没有重发，丢一份不能让发送端等到超时。
 const REPEATS: u8 = 3;
-/// 最多记这么多个首帧的包。
-const MAX_PACKETS: usize = 64;
+/// 离首帧第一个包发出不超过这么久的才算包串（微秒）；再晚的是匀速发的，量到的是发送端的节奏。
+const TRAIN_SEND_US: u64 = 5_000;
 
 /// 反馈的请求列表里表示结论的两个“分片号”，“帧号”的位置放量到的速率（kbps）。
 /// 只在双方都打开清晰起步时出现。
@@ -55,14 +55,10 @@ pub(super) struct Offer {
     pub sharp_bytes: u32,
     /// 从首帧到达算起，除了清晰帧的传输还要多久（毫秒）：反馈间隔、往返、编码（能提前编时和往返重叠）。
     pub lead_ms: u16,
-    /// 首帧已经是原尺寸。
-    pub native: bool,
 }
 
 const OFFER_MARK: [u8; 4] = *b"PDSS";
 const OFFER_LEN: usize = 10;
-/// 首帧是原尺寸：只有最前 [`NATIVE_TRAIN`] 个包是背靠背发的，量速率只看它们。
-const NATIVE_MARK: [u8; 4] = *b"PDSN";
 /// 首帧之后、清晰帧之前的增量帧末尾带这个：还是粗的，接着等。异步硬编在首帧发布前后已经又交了一两帧，
 /// 它们紧跟着首帧到，不带记号的话接收端会以为清晰帧来了。用户操作之后的帧不带。
 const COARSE_MARK: [u8; 4] = *b"PDSC";
@@ -107,7 +103,7 @@ impl Offer {
     pub fn append(self, payload: &mut Vec<u8>) {
         payload.extend(self.sharp_bytes.to_le_bytes());
         payload.extend(self.lead_ms.to_le_bytes());
-        payload.extend(if self.native { NATIVE_MARK } else { OFFER_MARK });
+        payload.extend(OFFER_MARK);
     }
 
     /// 取下末尾的预告。
@@ -115,14 +111,13 @@ impl Offer {
         let at = payload.len().checked_sub(OFFER_LEN)?;
         let tail: [u8; OFFER_LEN] = payload.get(at..)?.try_into().ok()?;
         let [b0, b1, b2, b3, l0, l1, mark @ ..] = tail;
-        if mark != OFFER_MARK && mark != NATIVE_MARK {
+        if mark != OFFER_MARK {
             return None;
         }
         payload.truncate(at);
         Some(Self {
             sharp_bytes: u32::from_le_bytes([b0, b1, b2, b3]),
             lead_ms: u16::from_le_bytes([l0, l1]),
-            native: mark == NATIVE_MARK,
         })
     }
 
@@ -210,11 +205,15 @@ impl StartHold {
         }
     }
 
-    /// 首帧的每个包（含校验），按到达顺序。
+    /// 首帧的每个包（含校验），按到达顺序。只留下包串。
     pub fn on_packet(&mut self, now: Time, sent: Time, frame: u32, size: usize) {
         if matches!(self.state, State::Holding { .. } | State::Done)
             || *self.first.get_or_insert(frame) != frame
-            || self.packets.len() >= MAX_PACKETS
+            || self.packets.len() >= TRAIN_PACKETS
+            || self
+                .packets
+                .first()
+                .is_some_and(|p| sent.since(p.0) > TRAIN_SEND_US)
         {
             return;
         }
@@ -265,12 +264,7 @@ impl StartHold {
         let State::Weighing { frame, offer, at } = self.state else {
             return;
         };
-        let train = if offer.native {
-            usize::try_from(NATIVE_TRAIN).unwrap_or(MAX_PACKETS)
-        } else {
-            MAX_PACKETS
-        };
-        let span = Span::of(self.packets.iter().take(train));
+        let span = Span::of(self.packets.iter());
         let bps = span.bps(MIN_SPAN_US);
         let bound = Span {
             send_us: 0,
@@ -406,7 +400,6 @@ mod tests {
     const OFFER: Offer = Offer {
         sharp_bytes: 227_000,
         lead_ms: 200,
-        native: false,
     };
 
     /// 首帧 5 个原片加 3 个校验，每包隔 `gap`；原片到齐时收齐。
@@ -450,22 +443,19 @@ mod tests {
 
     #[test]
     fn a_native_first_key_is_judged_by_its_train_only() {
-        // 最前 16 个包 20 Mbps，后面的按 1.75 Mbps 匀速
+        // 最前 8 个包一批发、20 Mbps 到，后面的按 1.75 Mbps 匀速
         let mut h = StartHold::new();
         let mut now = Time(0);
         for i in 0..50u64 {
-            now = Time(i.min(15) * 480 + i.saturating_sub(15) * 5_500);
-            h.on_packet(now, now, 1, 1200);
+            let paced = i.saturating_sub(7) * 5_500;
+            now = Time(i.min(7) * 480 + paced);
+            h.on_packet(now, Time(paced), 1, 1200);
         }
         let mut payload = Vec::new();
-        let offer = Offer {
-            native: true,
-            ..OFFER
-        };
-        offer.append(&mut payload);
+        OFFER.append(&mut payload);
         h.on_frame(now, 1, &mut payload);
         assert_eq!(h.display(now, 1), Display::Hold);
-        assert_eq!(h.entry().unwrap(), (20_000, HOLD));
+        assert_eq!(h.entry().unwrap(), (16_800, HOLD));
     }
 
     #[test]
