@@ -83,6 +83,8 @@ fn adjacent_motion_does_not_turn_a_missing_reference_into_a_decode_error() {
     );
     // 这条轨迹的丢包落点按原来的起步录的，换了起步就碰不上“缺参考帧”
     world.scenario.sharp_start = false;
+    // 这里要的是参考帧缺失。催确认打开后这一场不再缺（最长等待 743 → 523 毫秒），照原来的设置复现
+    world.scenario.ack_probe = false;
     let ordinary = world.run().unwrap();
     world.scenario.temporal = true;
     let candidate = world.run().unwrap();
