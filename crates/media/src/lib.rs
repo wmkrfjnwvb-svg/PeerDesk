@@ -1424,6 +1424,8 @@ pub struct H264Encoder {
     coarse_qp: Option<u8>,
     /// 下一个关键帧指定的 QP（清晰起步，见 [`VideoEncoder::set_key_qp`]）。
     key_qp: Option<u8>,
+    /// 链路空着时补清晰一步到位（见 [`VideoEncoder::set_direct_refine`]）。
+    direct_refine: bool,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
     soft_converged: Option<bool>,
     /// 大帧规则的时限（微秒）：关键帧要在这么久里按目标码率发得完。0：不限。
@@ -1575,6 +1577,7 @@ impl H264Encoder {
             hw_clarity: clarity::HardwareClarity::default(),
             coarse_qp: None,
             key_qp: None,
+            direct_refine: false,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
@@ -2508,6 +2511,10 @@ impl H264Encoder {
             key_allowed,
             queue,
         };
+        // 上一帧没确认、还有排队或没有回报时照旧按预算一级级降
+        self.qp.set_direct(
+            self.direct_refine && !self.rate_stale && self.service.is_some_and(|s| s.idle()),
+        );
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
         let choice = match self.coarse_qp.take() {
@@ -3235,6 +3242,31 @@ impl VideoEncoder for H264Encoder {
 
     fn set_key_qp(&mut self, qp: Option<u8>) {
         self.key_qp = qp;
+    }
+
+    fn set_direct_refine(&mut self, on: bool) {
+        self.direct_refine = on;
+    }
+
+    #[cfg(feature = "soft")]
+    fn spare(&self) -> Option<Box<dyn VideoEncoder>> {
+        // 只在确定用软件编时提供：还会去开硬件的编码器，第二个实例要再开一次会话
+        if self.hw.is_some() || !self.hw_off {
+            return None;
+        }
+        Some(Box::new(Self {
+            soft: self.soft.fresh()?,
+            hw_open: self.hw_open,
+            hw_off: true,
+            hw_failures: self.hw_failures,
+            hw_retry_at: self.hw_retry_at,
+            hw_retry_after: self.hw_retry_after,
+            soft_reason: self.soft_reason.clone(),
+            static_restore: self.static_restore,
+            big_frame_us: self.big_frame_us,
+            qp: self.qp.fresh(),
+            ..Self::with_max_bps(self.fps, self.max_bps)
+        }))
     }
 
     fn set_burst_limit(&mut self, bytes: Option<usize>) {

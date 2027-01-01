@@ -22,8 +22,11 @@ mod allocation;
 mod resources;
 mod service;
 mod sharp_start;
+mod start_hold;
 pub use allocation::{SendBudget, Traffic};
 pub use service::{FrameStart, PendingReference, ServiceBudget, StartupBudget, REFINE_STEP_US};
+pub use sharp_start::Rehearsal;
+pub use start_hold::{Display as StartDisplay, HOLD_LIMIT_US};
 pub mod budget;
 mod decode_cadence;
 mod feedback_in;
@@ -482,6 +485,8 @@ pub struct FrameJob {
     pub burst_limit: Option<usize>,
     /// 清晰起步的首帧按这个 QP 编（见 [`VideoEncoder::set_key_qp`]），平时为 `None`。
     pub key_qp: Option<u8>,
+    /// 链路空着时补清晰一步到位（见 [`MediaSender::set_direct_refine`]）。
+    pub direct_refine: bool,
     /// 新的可用带宽足够支付上次静止画面未能启动的一档。
     pub retry_refine: bool,
     /// 上次之后判定丢失的帧。
@@ -556,6 +561,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_rate_stale(job.rate_stale);
     encoder.set_burst_limit(job.burst_limit);
     encoder.set_key_qp(job.key_qp);
+    encoder.set_direct_refine(job.direct_refine);
     encoder.set_refine_retry(job.retry_refine);
     encoder.set_service_budget(job.service);
     encoder.set_pace(Pace {
@@ -721,6 +727,13 @@ pub struct MediaSender {
     start_probe: Option<StartProbe>,
     /// 清晰起步（见 [`Self::set_sharp_start`]），默认 `None`。
     sharp: Option<sharp_start::SharpStart>,
+    /// 清晰起步准备清晰帧之前的比例。没编出来就让路时还原。
+    scale_before_sharp: Option<u16>,
+    /// 调用方能用另一个编码器提前编清晰帧（见 [`Self::take_sharp_rehearsal`]）。
+    sharp_rehearsal: bool,
+    /// 补清晰一步到位试验（见 [`Self::set_direct_refine`]），默认关。
+    direct_refine: bool,
+    sharp_job: Option<FrameJob>,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
@@ -811,6 +824,10 @@ impl MediaSender {
             pending_probe: None,
             start_probe: None,
             sharp: None,
+            scale_before_sharp: None,
+            sharp_rehearsal: false,
+            direct_refine: false,
+            sharp_job: None,
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
@@ -940,7 +957,7 @@ impl MediaSender {
                 .map(|(frame, _)| frame),
         };
         if let Some(sharp) = &mut self.sharp {
-            sharp.on_sent(&packet);
+            sharp.on_sent(&packet, out.fragment.map(|(frame, _)| frame));
         }
         let fragment = out
             .fragment
@@ -1201,6 +1218,9 @@ impl MediaSender {
         let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
             return;
         };
+        if self.sharp.as_ref().is_some_and(|s| s.holds_probe()) {
+            return;
+        }
         if candidate_bps.saturating_mul(1000) < p.from_bps.saturating_mul(START_PROBE_GATE_PERMILLE)
         {
             return;
@@ -1708,7 +1728,8 @@ impl MediaSender {
             path.inputs(self).share(self.frame_interval_us).bytes,
             recent.body,
             // 仍按真实在途字节和发送队列限流。只移除没有依赖的参考等待。
-            self.key_pending() && !self.independent_tile,
+            self.key_pending() && !self.independent_tile
+                || self.sharp.as_ref().is_some_and(|s| s.blocks_next()),
         );
         state.reference_reserve = recent.reference;
         state.follow_repair = state.key_pending && self.can_follow_repair(now);
@@ -1844,81 +1865,190 @@ impl MediaSender {
         }
     }
 
-    /// 清晰起步试验，默认关：首帧按原尺寸、固定 QP 编一次，最前面的一串包同时用来量链路，
-    /// 送不完就撤掉退回半分辨率起步（见 [`sharp_start`]）。需要到达报告；已经编过帧之后不起作用。
+    /// 清晰起步试验，默认关：半分辨率首帧整帧背靠背发，接收端按到达间隔判断要不要等清晰帧，
+    /// 要等就紧接着按原尺寸、固定 QP 编一帧（见 [`sharp_start`]）。接收端要同时打开
+    /// [`MediaReceiver::set_sharp_start`]。需要到达报告；已经编过帧之后不起作用。
     pub fn set_sharp_start(&mut self, on: bool) {
         if self.codec == Codec::H264 && self.last_frame == 0 {
             self.sharp = on.then(|| sharp_start::SharpStart::new(self.clock));
-            if on {
-                self.scale.start_native();
-            } else {
-                self.scale.restart();
-            }
         }
     }
 
-    /// 只有会话的第一帧、有到达报告时才按清晰起步编。
+    /// 接收端在等时，下一帧就是清晰关键帧。
     fn arm_sharp_key(&mut self, now: Time) -> Option<u8> {
-        if self.sharp.is_none() || self.last_frame != 0 {
-            return None;
+        if self.sharp.is_some() && self.last_frame == 0 {
+            // 时限从会话开始算，和控制端的等待同一个起点
+            self.sharp = self
+                .reports
+                .then(|| sharp_start::SharpStart::new(self.started.unwrap_or(now)));
         }
-        if !self.reports {
+        self.sharp
+            .as_ref()
+            .is_some_and(|s| s.granted())
+            .then_some(sharp_start::SHARP_QP)
+    }
+
+    /// 给半分辨率首帧附上清晰帧的预告。首帧已经是原尺寸、或者第一帧不是视频关键帧时不用这一套。
+    fn offer_sharp_key(&mut self, now: Time, job: &FrameJob, encoded: &mut EncodedFrame) -> bool {
+        if !self.sharp.as_ref().is_some_and(|s| s.armed()) {
+            return false;
+        }
+        let header = FrameHeader::parse(&encoded.payload)
+            .ok()
+            .map(|(h, _)| h)
+            .filter(|h| h.key && h.codec == Codec::H264);
+        let permille = u64::from(job.scale_permille.max(1));
+        let Some(header) =
+            header.filter(|_| job.scale_permille < crate::scale::FULL_PERMILLE && self.reports)
+        else {
             self.sharp = None;
-            self.scale.restart();
-            return None;
-        }
-        // 时限从会话开始算，和控制端的等待同一个起点
-        self.sharp = Some(sharp_start::SharpStart::new(self.started.unwrap_or(now)));
-        Some(sharp_start::SHARP_QP)
+            return false;
+        };
+        let half = u64::from(header.width) * u64::from(header.height);
+        let rtt = if self.rtt_us > 0 {
+            self.rtt_us
+        } else {
+            sharp_start::RTT_UNKNOWN_US
+        };
+        let encode = now
+            .since(job.started)
+            .saturating_mul(start_hold::SHARP_ENCODE_PERMILLE)
+            / 1000;
+        let wait = rtt.saturating_add(start_hold::REPORT_US);
+        let lead = if self.sharp_rehearsal {
+            wait.max(encode)
+        } else {
+            wait.saturating_add(encode)
+        };
+        let offer = start_hold::Offer {
+            sharp_bytes: start_hold::Offer::predict(
+                encoded.payload.len(),
+                encoded.qp,
+                half,
+                half.saturating_mul(1_000_000) / (permille * permille),
+            ),
+            lead_ms: u16::try_from(lead / 1000).unwrap_or(u16::MAX),
+        };
+        self.event(format!(
+            "清晰起步：半分辨率首帧 {} 字节、QP {:?}，清晰帧约 {} 字节，传输之外还要 {} ms",
+            encoded.payload.len(),
+            encoded.qp,
+            offer.sharp_bytes,
+            offer.lead_ms
+        ));
+        offer.append(&mut encoded.payload);
+        self.sharp_job = self.sharp_rehearsal.then(|| FrameJob {
+            frame_id: job.frame_id.wrapping_add(1).max(1),
+            scale_permille: crate::scale::FULL_PERMILLE,
+            key_qp: Some(sharp_start::SHARP_QP),
+            lost: Vec::new(),
+            feedback: None,
+            ..job.clone()
+        });
+        true
     }
 
-    fn begin_sharp_start(&mut self, frame: u32, originals: &[Outgoing]) {
-        let rtt = self.rtt_us;
-        let bytes = Traffic::packets(originals).wire_bytes();
+    /// 补清晰一步到位试验，默认关。每帧预算是按“连续有新画面”分的；画面停着、上一帧已确认、没有排队时
+    /// 链路是空的，这时补清晰只受 [`REFINE_STEP_US`] 限制：一帧直接补到这么久传得完的最低 QP。
+    /// 用户一动，新画面最多排在这一帧后面，和原来第一步补清晰的上限相同。
+    pub fn set_direct_refine(&mut self, on: bool) {
+        self.direct_refine = on;
+    }
+
+    /// 声明调用方会取 [`Self::take_sharp_rehearsal`]，默认不会：清晰帧等结论来了再编。
+    pub fn set_sharp_rehearsal(&mut self, on: bool) {
+        self.sharp_rehearsal = on;
+    }
+
+    /// 清晰起步的首帧刚发布时有一个提前编的任务：用 [`VideoEncoder::spare`] 现在就编，不等接收端的结论，
+    /// 省掉整个编码时间。编好之后看 [`Self::sharp_rehearsal`]：要发就照常 [`Self::finish_capture`]、
+    /// 换用那个编码器；不要就扔掉，原来的编码器和参考链都没动过。编不了时调 [`Self::cancel_sharp_rehearsal`]。
+    pub fn take_sharp_rehearsal(&mut self, now: Time) -> Option<FrameJob> {
+        let job = self.sharp_job.take()?;
+        self.sharp.as_mut()?.set_rehearsing(true);
+        Some(FrameJob {
+            started: now,
+            ..job
+        })
+    }
+
+    /// 提前编的清晰帧现在怎么办。
+    #[must_use]
+    pub fn sharp_rehearsal(&self) -> Rehearsal {
+        self.sharp
+            .as_ref()
+            .map_or(Rehearsal::Discard, |s| s.rehearsal())
+    }
+
+    /// 提前编失败了：退回等结论再编。
+    pub fn cancel_sharp_rehearsal(&mut self) {
         if let Some(sharp) = &mut self.sharp {
-            let text = sharp.begin(frame, bytes, rtt);
-            self.event(text);
+            sharp.set_rehearsing(false);
+            self.refresh.restore |= sharp.granted();
         }
     }
 
-    fn report_sharp_start(
-        &mut self,
-        now: Time,
-        packets: &[crate::cc::report::PacketResult],
-        feedback: &Feedback,
-    ) {
-        let ruling = self
+    fn begin_sharp_key(&mut self, now: Time, frame: u32, key: bool, originals: &[Outgoing]) {
+        self.scale_before_sharp = None;
+        // 提前编的这一帧没走过开编，下一帧的预算从它发布算起
+        self.sent_start = Some(now);
+        let bytes = Traffic::packets(originals).wire_bytes();
+        let Some(sharp) = self.sharp.as_mut() else {
+            return;
+        };
+        if key {
+            let text = sharp.begin(now, frame, bytes);
+            self.event(text);
+        } else {
+            self.sharp = None;
+            self.event("清晰起步结束：编码器没有给关键帧".to_owned());
+        }
+    }
+
+    /// 接收端的结论。要等：按原尺寸出关键帧。先显示：照今天的路径走，量到的速率交给码率控制。
+    fn hear_start_verdict(&mut self, now: Time, decision: start_hold::Decision) {
+        let Some(ruling) = self
             .sharp
             .as_mut()
-            .filter(|s| !feedback.confirms(s.frame()))
-            .and_then(|s| s.on_report(now, packets));
-        if let Some(ruling) = ruling {
-            self.rule_sharp_start(now, ruling);
+            .and_then(|s| s.on_verdict(now, decision.hold, decision.bps))
+        else {
+            return;
+        };
+        if decision.hold {
+            self.scale_before_sharp = Some(self.scale.permille());
+            self.scale.start_native();
+            self.refresh.restore |= !self.sharp.as_ref().is_some_and(|s| s.rehearsing());
         }
+        self.rule_sharp_start(now, ruling);
     }
 
-    /// 画面变了：大关键帧还要占很久就让路，新画面走原来的起步路径。
+    /// 用户操作引起的画面变化：清晰帧还要占很久就让路。
     fn yield_sharp_start(&mut self, now: Time) {
-        if let Some(ruling) = self.sharp.as_mut().and_then(|s| s.on_change(now)) {
+        if let Some(ruling) = self.sharp.as_mut().and_then(|s| s.on_operation(now)) {
             self.rule_sharp_start(now, ruling);
         }
     }
 
-    /// 执行结论。退回时撤掉首帧：没发的包随 [`Self::wanted`] 从节奏器里清掉，
+    /// 执行结论。已经在发的清晰帧撤掉：没发的包随 [`Self::wanted`] 从节奏器里清掉，
     /// 比例、预算间隔回到会话开头，下一帧就是今天的半分辨率关键帧。
     fn rule_sharp_start(&mut self, now: Time, ruling: sharp_start::Ruling) {
         self.event(ruling.text);
         if !ruling.verdict.gives_up() {
             return;
         }
-        let Some(frame) = self.sharp.take().map(|s| s.frame()) else {
+        let Some(sharp) = self.sharp.take() else {
             return;
         };
-        self.scale.restart();
-        if let Some(event) = self.flight.withdraw(frame) {
-            self.apply_settlement(now, event);
+        if let Some(before) = self.scale_before_sharp.take() {
+            self.scale.undo_native(before);
         }
-        self.sent_start = None;
+        if sharp.owns(sharp.frame()) {
+            self.scale.restart();
+            if let Some(event) = self.flight.withdraw(sharp.frame()) {
+                self.apply_settlement(now, event);
+            }
+            self.sent_start = None;
+        }
         if let Some((bps, span)) = ruling.link {
             self.network.start_train(bps, span);
             self.drain_notes(now);
@@ -1927,9 +2057,13 @@ impl MediaSender {
 
     /// 首帧有了定论。送到了就把它的交付速率交给码率控制当下界，起步不用再从 1 Mbps 爬。
     fn settle_sharp_start(&mut self, now: Time, event: Settlement) {
-        let Some(sharp) = self.sharp.as_mut().filter(|s| s.owns(event.id)) else {
+        let Some(sharp) = self.sharp.as_mut() else {
             return;
         };
+        sharp.on_offer_settled(now, event.id, event.result == Outcome::Delivered);
+        if !sharp.owns(event.id) {
+            return;
+        }
         sharp.finish();
         let (bps, took) = (sharp.delivered_bps(), sharp.elapsed_ms(now));
         if event.result == Outcome::Delivered {
@@ -2332,6 +2466,7 @@ impl MediaSender {
             protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
             burst_limit: plan.burst_limit,
             key_qp: self.arm_sharp_key(now),
+            direct_refine: self.direct_refine,
             retry_refine,
             lost,
             feedback,
@@ -2506,7 +2641,7 @@ impl MediaSender {
             Some(frame) if job.key_qp.is_some() => frame.payload.len(),
             Some(_) | None => job.budget,
         };
-        let Some(encoded) = encoded else {
+        let Some(mut encoded) = encoded else {
             #[cfg(feature = "network-trace")]
             diag::event("frame.finish", TraceKey::Frame(job.frame_id), || {
                 format!(
@@ -2694,12 +2829,21 @@ impl MediaSender {
             .map_or(max, |service| {
                 service.refine_width(encoded.payload.len(), max, job)
             });
+        let offered = self.offer_sharp_key(now, job, &mut encoded);
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
             hint.pack(&mut first.data);
         }
         let data_count = packets.len();
+        // 首帧兼当量链路的包串：原片太少时用校验包补足，丢一两个包也不用重传
+        let ratio = if offered {
+            let short = start_hold::TRAIN_PACKETS.saturating_sub(data_count);
+            let need = short.saturating_mul(1000) / data_count.max(1);
+            ratio.max(u16::try_from(need).unwrap_or(u16::MAX))
+        } else {
+            ratio
+        };
         if let (Some(ring), Some(header)) = (&mut self.stage_identities, frame_header) {
             ring.register(crate::stage_feedback::Identity {
                 frame: frame_id,
@@ -2842,8 +2986,15 @@ impl MediaSender {
             .video_bytes
             .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
         self.stats.wire_bytes = self.stats.wire_bytes.saturating_add(wire);
-        if job.key_qp.is_some() && encoded.key {
-            self.begin_sharp_start(frame_id, out.get(..data_count).unwrap_or_default());
+        if offered {
+            let rtt = self.rtt_us;
+            let packets = u32::try_from(out.len()).unwrap_or(u32::MAX);
+            if let Some(sharp) = self.sharp.as_mut() {
+                sharp.offer(frame_id, packets, rtt);
+            }
+        } else if job.key_qp.is_some() {
+            let originals = out.get(..data_count).unwrap_or_default();
+            self.begin_sharp_key(now, frame_id, encoded.key, originals);
         }
         Ok(out)
     }
@@ -3033,7 +3184,11 @@ impl MediaSender {
         observe: impl FnMut(repair::Decision),
         settled: impl FnMut(Settlement),
     ) -> Result<Vec<Outgoing>, Error> {
-        let input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
+        let mut input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
+        let verdict = self
+            .sharp
+            .as_ref()
+            .and_then(|_| start_hold::Decision::take(&mut input.requests));
         #[cfg(feature = "network-trace")]
         diag::event("feedback.accept", TraceKey::None, || {
             format!(
@@ -3068,7 +3223,17 @@ impl MediaSender {
                 bps.min(self.cfg.max_bps)
             ));
         }
-        self.report_sharp_start(now, &update.packets, &input.feedback);
+        if let Some(decision) = verdict {
+            self.hear_start_verdict(now, decision);
+        }
+        let ruling = self
+            .sharp
+            .as_mut()
+            .filter(|s| !input.feedback.confirms(s.frame()))
+            .and_then(|s| s.on_report(now, &update.packets));
+        if let Some(ruling) = ruling {
+            self.rule_sharp_start(now, ruling);
+        }
         self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
@@ -3588,6 +3753,8 @@ pub struct MediaReceiver {
     arrivals: ArrivalRecorder,
     /// 反馈里的探测结果带组号（见 [`Self::set_probe_ids`]）。
     probe_ids: bool,
+    /// 清晰起步的接收端（见 [`Self::set_sharp_start`]），默认 `None`。
+    start_hold: Option<start_hold::StartHold>,
 }
 
 impl std::fmt::Debug for MediaReceiver {
@@ -3629,7 +3796,50 @@ impl MediaReceiver {
             reports: false,
             arrivals: ArrivalRecorder::new(),
             probe_ids: false,
+            start_hold: None,
         }
+    }
+
+    /// 清晰起步试验，默认关（见 [`start_hold`]）。打开后每出一幅图先问 [`Self::start_display`]，
+    /// 留着没显示时在 [`Self::start_release_at`] 问 [`Self::release_start`]。两端要一起打开。
+    pub fn set_sharp_start(&mut self, on: bool) {
+        self.start_hold = on.then(start_hold::StartHold::new);
+    }
+
+    /// 第 `frame` 帧解出来了：现在显示，还是先留着。
+    pub fn start_display(&mut self, now: Time, frame: u32) -> StartDisplay {
+        self.start_hold
+            .as_mut()
+            .map_or(StartDisplay::Show, |h| h.display(now, frame))
+    }
+
+    /// 留着的那一帧现在该显示了（到了时限、结论是不等，或用户在操作）。
+    pub fn release_start(&mut self, now: Time) -> Option<u32> {
+        self.start_hold.as_mut().and_then(|h| h.release(now))
+    }
+
+    /// 什么时候再来问 [`Self::release_start`]。
+    #[must_use]
+    pub fn start_release_at(&self) -> Option<Time> {
+        self.start_hold.as_ref().and_then(|h| h.next_at())
+    }
+
+    /// 用户按键、输入文本或点击了：不再等清晰帧。接着问 [`Self::release_start`]。
+    pub fn note_start_operation(&mut self, now: Time) {
+        if let Some(hold) = &mut self.start_hold {
+            hold.on_operation(now);
+        }
+    }
+
+    /// 清晰起步接收端的结论，写日志用。
+    pub fn take_start_notes(&mut self) -> Vec<String> {
+        self.start_hold
+            .as_mut()
+            .map_or_else(Vec::new, |h| h.take_notes())
+    }
+
+    fn start_reporting(&self) -> bool {
+        self.start_hold.as_ref().is_some_and(|h| h.reporting())
     }
 
     /// 打开到达报告（握手时双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
@@ -3904,6 +4114,14 @@ impl MediaReceiver {
         let header = VideoHeader::decode(&mut r)?;
         self.metrics
             .on_packet(now, send_time, header.frame_id, body.len());
+        if let Some(hold) = &mut self.start_hold {
+            hold.on_packet(
+                now,
+                send_time,
+                header.frame_id,
+                body.len().saturating_add(HEADER_LEN),
+            );
+        }
         let packet = VideoPacket {
             header,
             parity: flags & FLAG_PARITY != 0,
@@ -3985,6 +4203,9 @@ impl MediaReceiver {
         {
             self.skip_missing_reference(frame.frame_id);
             return None;
+        }
+        if let Some(hold) = &mut self.start_hold {
+            hold.on_frame(frame.completed, frame.frame_id, &mut frame.data);
         }
         let hint = if let Some(format) = self.rgb_hints {
             let adjacent = frame.ref_frame.checked_add(1) == Some(frame.frame_id);
@@ -4097,6 +4318,9 @@ impl MediaReceiver {
         } else {
             Vec::new()
         };
+        if self.reports {
+            list.extend(self.start_hold.as_mut().and_then(|h| h.entry()));
+        }
         nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
         self.reassembler.requested(now, &nacks);
         self.stats.nacks_sent = self
@@ -4177,6 +4401,7 @@ mod tests {
     mod scale_evidence;
     mod scale_supply;
     mod service;
+    mod sharp_flow;
     mod stage_feedback;
     mod startup;
     #[cfg(feature = "network-trace")]

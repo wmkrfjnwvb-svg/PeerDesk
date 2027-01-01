@@ -1,7 +1,8 @@
 //! 起步方式对比：同一批世界，只换起步方式（半分辨率、原尺寸、清晰起步），真实 H.264，逐场一行 CSV。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example half_start -- [线程数] [why|half|native|sharp [场景]] > half-start.csv`
+//! 用法：`cargo run --release -p peerdesk-e2e --example half_start -- [线程数] [why|half|native|sharp|ladder|both [场景]] > half-start.csv`
 //! 加 `why` 参数改跑拆因对照：种子 1、单程 90 ms、20 Mbps，逐项去掉起步码率、编码耗时、链路时延和半分辨率。
+//! `one 场景 kbps 单程毫秒 种子 起步方式`：只跑一场，打印事件和逐帧表。
 //! `export 源目录 新目录 起步方式`：把一批世界改成这种起步另存，给 `batch` 跑（例如 144 场微软轨迹）。
 //! 世界取自 `bench/user-startup-2026-12-10`，改链路速率、单程时延和种子；其余输入不动。
 //! 局限：编码耗时模型不看分辨率，真机上半分辨率首帧编得更快，这里没算进去。
@@ -11,6 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use peerdesk_e2e::decode_time::DecodeTime;
 use peerdesk_e2e::{
     world::{self, World},
     Action, NetworkPlan, Outcome, Scenario, SHARP_DB,
@@ -18,12 +20,14 @@ use peerdesk_e2e::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const WORLDS: [(&str, &str); 5] = [
+const WORLDS: [(&str, &str); 7] = [
     ("static", "570d3221b31545d8"),
     ("static-slow-encode", "cc66a4eff8ad467f"),
     ("switch", "cd192d2ff9fc7564"),
     ("switch-zero-encode", "cd192d2ff9fc7564"),
     ("switch-early", "cd192d2ff9fc7564"),
+    ("switch-early-zero-encode", "cd192d2ff9fc7564"),
+    ("switch-early-input", "cd192d2ff9fc7564"),
 ];
 const RATES_KBPS: [u64; 8] = [300, 700, 1_000, 1_400, 2_000, 5_000, 20_000, 100_000];
 const DELAYS_MS: [u64; 2] = [15, 90];
@@ -35,16 +39,28 @@ enum Start {
     Half,
     Native,
     Sharp,
+    /// 半分辨率起步，补清晰一步到位。
+    Ladder,
+    /// 清晰起步加补清晰一步到位。
+    Both,
 }
 
 impl Start {
-    const ALL: [Self; 3] = [Self::Half, Self::Native, Self::Sharp];
+    const ALL: [Self; 5] = [
+        Self::Half,
+        Self::Native,
+        Self::Sharp,
+        Self::Ladder,
+        Self::Both,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Half => "half",
             Self::Native => "native",
             Self::Sharp => "sharp",
+            Self::Ladder => "ladder",
+            Self::Both => "both",
         }
     }
 
@@ -54,7 +70,8 @@ impl Start {
 
     fn apply(self, s: &mut Scenario) {
         s.native_start = self == Self::Native;
-        s.sharp_start = self == Self::Sharp;
+        s.sharp_start = matches!(self, Self::Sharp | Self::Both);
+        s.direct_refine = matches!(self, Self::Ladder | Self::Both);
     }
 }
 
@@ -130,18 +147,27 @@ fn run(case: &Case) -> Result<(Scenario, Outcome)> {
     s.start_bps = case.start_kbps * 1000;
     s.trace = true;
     // 换窗世界的两个变体：编码不花时间；首帧还在路上时（约 0.3 秒）就换窗
-    if case.workload == "switch-zero-encode" {
+    if case.workload.ends_with("zero-encode") {
         s.encode_time = peerdesk_e2e::encode_time::EncodeTime::default();
     }
-    if case.workload == "switch-early" {
+    // `input` 结尾的把换窗当成用户点击，两端按操作处理
+    s.switch_input = case.workload.ends_with("input");
+    if case.workload.starts_with("switch-early") {
         s.phases.first_mut().ok_or("世界没有阶段")?.frames = 10;
+    }
+    // `fixed` 按本机墙钟取大，机器忙时同一个种子几次跑出来不一样，三种起步没法比
+    if let DecodeTime::Fixed { floor_us } = s.decode_time {
+        s.decode_time = DecodeTime::Exact { us: floor_us };
     }
     let NetworkPlan::Layout1(links) = &mut s.network else {
         return Err("要布局 1 的世界".into());
     };
+    // 接收端按批交付的链路（Wi-Fi 聚合），看首帧包串量得准不准
+    let batch_us = std::env::var("HALF_START_BATCH_US").map_or(Ok(0), |v| v.parse())?;
     for (_, link) in links.iter_mut() {
         link.rate_bps = Some(case.kbps * 1000);
         link.delay_us = case.delay_ms * 1000;
+        link.batch_us = batch_us;
     }
     let o = world.run().map_err(|e| e.to_string())?;
     Ok((world.scenario, o))
@@ -210,7 +236,7 @@ fn row(case: &Case, s: &Scenario, o: &Outcome) -> Result<String> {
         // 编码耗时为 0 的世界同步编码，逐帧表没有尺寸：半分辨率起步的第二个关键帧就是换尺寸那一帧
         let native = match get(scale)? {
             "1000" => true,
-            "NA" => case.arm != Start::Half || keys >= 2,
+            "NA" => case.arm == Start::Native || keys >= 2,
             _ => false,
         };
         let Ok(at_us) = get(shown)?.parse::<u64>() else {
@@ -278,8 +304,35 @@ fn main() -> Result<()> {
         if mode != "export" {
             return Err("用法见文件开头".into());
         }
-        let arm = Start::named(arm).ok_or("起步方式是 half、native、sharp")?;
+        let arm = Start::named(arm).ok_or("起步方式是 half、native、sharp、ladder、both")?;
         return export(Path::new(from), Path::new(to), arm);
+    }
+    if let [_, mode, workload, kbps, delay, seed, arm] = args.as_slice() {
+        if mode != "one" {
+            return Err("用法见文件开头".into());
+        }
+        let &(workload, file) = WORLDS
+            .iter()
+            .find(|w| w.0 == workload)
+            .ok_or("没有这个场景")?;
+        let case = Case {
+            workload,
+            file,
+            kbps: kbps.parse()?,
+            delay_ms: delay.parse()?,
+            seed: seed.parse()?,
+            arm: Start::named(arm).ok_or("起步方式是 half、native、sharp、ladder、both")?,
+            start_kbps: 1_000,
+        };
+        let (scenario, outcome) = run(&case)?;
+        for line in &outcome.trace {
+            println!("{line}");
+        }
+        if let Some(path) = &outcome.frame_path {
+            path.write(&mut io::stdout())?;
+        }
+        println!("{}", row(&case, &scenario, &outcome)?);
+        return Ok(());
     }
     let jobs = std::env::args().nth(1).map_or(Ok(4), |v| v.parse())?;
     let only = std::env::args().nth(3);
@@ -287,7 +340,7 @@ fn main() -> Result<()> {
     let all = match std::env::args().nth(2).as_deref() {
         Some("why") => why(),
         Some(name) => cases(
-            &[Start::named(name).ok_or("起步方式是 half、native、sharp")?],
+            &[Start::named(name).ok_or("起步方式是 half、native、sharp、ladder、both")?],
             only,
         ),
         None => cases(&Start::ALL, only),

@@ -228,6 +228,16 @@ pub trait VideoEncoder: Send {
     /// 下一个关键帧按这个 QP 编（清晰起步的首帧）。`None` 照常逐帧控制；不能指定 QP 的编码器忽略。
     fn set_key_qp(&mut self, _qp: Option<u8>) {}
 
+    /// 链路空着时补清晰直接跳到 [`crate::media::REFINE_STEP_US`] 里传得完的最低 QP，不按每帧预算一级级降。
+    /// 默认关（见 [`crate::media::MediaSender::set_direct_refine`]）。没有这种阶梯的编码器忽略。
+    fn set_direct_refine(&mut self, _on: bool) {}
+
+    /// 同样设置的一个新编码器，还没编过帧：清晰起步用它提前编清晰关键帧，不动现在的参考链
+    /// （见 [`crate::media::MediaSender::take_sharp_rehearsal`]）。做不到的编码器返回 `None`。
+    fn spare(&self) -> Option<Box<dyn VideoEncoder>> {
+        None
+    }
+
     /// 本次开编允许借用的大帧字节上限。None 仍按原时限估算。
     /// 只约束估算目标，实际大小由编码器和图像内容决定。
     fn set_burst_limit(&mut self, _bytes: Option<usize>) {}

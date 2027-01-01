@@ -774,7 +774,13 @@ impl MediaSender {
             && demand.encoder
             && !demand.loss_notice
             && demand.refresh == super::Refresh::default();
-        if demand.changed && !encoding {
+        // 只有按键、文本、点击引起的变化才让清晰起步让路。光标闪烁、动画只是源变化，不算操作
+        if !encoding
+            && matches!(
+                capture,
+                Capture::Operation { .. } | Capture::RetainedPair { .. }
+            )
+        {
             self.yield_sharp_start(now);
         }
         let path = self.path_budget(self.clock);

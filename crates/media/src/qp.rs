@@ -281,6 +281,8 @@ pub struct QpControl {
     /// 画面停下了（见 [`Self::on_still`]），之后还没编过帧。
     stopped: bool,
     previous: Previous,
+    /// 这一帧补清晰只受 `refine_step` 限制，不受每帧预算限制（见 [`Self::set_direct`]）。
+    direct: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
 }
@@ -449,6 +451,19 @@ impl QpControl {
                 && queue == Queue::Full(Pressure::PriorParity))
     }
 
+    /// 链路空着、补清晰一步到位试验打开时为真，只管紧接着的这一帧。
+    pub(crate) fn set_direct(&mut self, on: bool) {
+        self.direct = on;
+    }
+
+    /// 同样上限的一个新控制，给另开的编码器用。
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            cap: self.cap,
+            ..Self::new(self.max_qp)
+        }
+    }
+
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
     #[must_use]
     pub fn new(max_qp: u8) -> Self {
@@ -462,6 +477,7 @@ impl QpControl {
             stopped: false,
             previous: Previous::Reset,
             refine_step: None,
+            direct: false,
         }
     }
 
@@ -826,14 +842,19 @@ impl QpControl {
             }
             Kind::Refine => {
                 source = "refine";
+                let cap = self
+                    .refine_step
+                    .unwrap_or_else(|| key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES));
+                let allowance = self.refine_allowance(target, queue);
                 let floor = self.refine_floor(
                     self.qp.unwrap_or(BASE_QP),
-                    self.refine_allowance(target, queue),
+                    if self.direct {
+                        allowance.max(cap)
+                    } else {
+                        allowance
+                    },
                     pixels,
-                    Some(
-                        self.refine_step
-                            .unwrap_or_else(|| key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES)),
-                    ),
+                    Some(cap),
                     statics.as_ref(),
                 );
                 step = Some(floor);
@@ -1102,6 +1123,24 @@ mod tests {
         c.set_limits(None, None);
         assert!(c.allows(MAX_QP));
         assert_eq!(c.next(Kind::Refine, 500, 500, P720, None, None), 40);
+    }
+
+    #[test]
+    fn a_direct_refine_goes_to_the_lowest_qp_the_step_limit_allows_at_once() {
+        let mut c = QpControl::new(MAX_QP);
+        c.on_frame(Kind::Key, 14_000, 40, P720, Coded::Unknown);
+        let more = |c: &QpControl, q| c.key_bytes(P720, q) - c.key_bytes(P720, 40);
+        let limit = more(&c, 30);
+        c.set_refine_step(Some(limit));
+        let usual = c.next(Kind::Refine, 2_000, 500, P720, None, None);
+        assert!(usual > 30, "按每帧预算只降几级：{usual}");
+        c.set_direct(true);
+        assert_eq!(c.next(Kind::Refine, 2_000, 500, P720, None, None), 30);
+        // 有新内容的帧不受影响
+        let change = |c: &QpControl| c.next(Kind::Change, 2_000, 500, P720, None, None);
+        let direct = change(&c);
+        c.set_direct(false);
+        assert_eq!(change(&c), direct);
     }
 
     #[test]

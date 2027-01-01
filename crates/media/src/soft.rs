@@ -134,6 +134,10 @@ impl OpenH264Backend {
 }
 
 impl EncoderBackend for OpenH264Backend {
+    fn fresh(&self) -> Option<Box<dyn EncoderBackend>> {
+        Some(Box::new(Self::new()))
+    }
+
     fn info(&self) -> &BackendInfo {
         &self.info
     }

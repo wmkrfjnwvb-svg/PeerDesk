@@ -35,7 +35,7 @@ const HOST_TICK_US: u64 = 1_000_000 / 60;
 use super::*;
 #[cfg(feature = "h264-plan-clock")]
 use peerdesk_core::media::planner::Recheck;
-use peerdesk_core::media::{reports::Report, FeedbackEffect};
+use peerdesk_core::media::{reports::Report, FeedbackEffect, Rehearsal, StartDisplay};
 use peerdesk_core::sim::Delivery;
 use peerdesk_core::stage_feedback;
 use peerdesk_core::trace::network::{self as diag, Key as TraceKey};
@@ -277,6 +277,12 @@ enum Encoding {
     },
 }
 
+/// 清晰关键帧的编码耗时。OpenH264 新开编码器按指定 QP 编关键帧，要先拿黑帧初始化一次：
+/// 1440×900 实测编码 17.2 ms、初始化 12.8 ms，所以是平常一帧的 1.75 倍。
+const fn sharp_key_us(frame_us: u64) -> u64 {
+    frame_us.saturating_mul(1750) / 1000
+}
+
 struct PendingEncode {
     budget: Option<frame_path::BudgetTrace>,
     ready: Time,
@@ -401,6 +407,10 @@ struct Pair<'a> {
     blocked: gate::Gate,
     first_picture: Option<u64>,
     first_shown_psnr: Option<f64>,
+    /// 清晰起步提前编的清晰关键帧，和编它的编码器。
+    rehearsal: Option<(Box<PendingEncode>, Box<dyn VideoEncoder>)>,
+    /// 用户操作引起、还没开编的变化（见 [`Scenario::switch_input`]）。
+    operation: Option<Time>,
     first: bool,
     pending: bool,
     /// 仅重查已观察到的变化，不能推进下一次源采样。
@@ -620,7 +630,11 @@ impl<'a> Pair<'a> {
         }
         if s.sharp_start {
             tx.set_sharp_start(true);
+            // 提前编用另一个线程，不占正常开编；没有编码耗时的世界不需要
+            tx.set_sharp_rehearsal(matches!(&encoding, Encoding::Delayed { hw: None, .. }));
+            rx.set_sharp_start(true);
         }
+        tx.set_direct_refine(s.direct_refine);
         tx.set_light_slots(s.light_slots);
         tx.set_steady_slots(s.steady_slots);
         tx.set_slow_decode(s.slow_decode);
@@ -697,6 +711,8 @@ impl<'a> Pair<'a> {
             // 会话开始到看到第一幅画面用了多久。
             first_picture: None,
             first_shown_psnr: None,
+            operation: None,
+            rehearsal: None,
             first: true,
             // 画面变了但还没编（在途数据满了）。
             pending: false,
@@ -777,8 +793,13 @@ impl<'a> Pair<'a> {
                 self.tx.dispatch_bps(self.now, &self.pacer, self.pacing),
             ),
             self.encoding.ready(),
+            self.rehearsal
+                .as_ref()
+                .filter(|_| self.tx.sharp_rehearsal() == Rehearsal::Publish)
+                .map(|(p, _)| p.ready),
             self.encoding.hw().and_then(async_output::HwOutput::wake_at),
             self.host_tick,
+            self.rx.start_release_at(),
             #[cfg(feature = "h264-plan-clock")]
             match self.retry {
                 Recheck::Cadence(at) | Recheck::Decoder(at) => Some(at),
@@ -897,6 +918,13 @@ impl<'a> Pair<'a> {
             self.patch.changed();
             self.tx.screen_changed(now);
         }
+        // 点击早就从控制端发出了，这里按画面变化的时刻算，两端都不提前
+        if changed && self.s.switch_input && phase.action == Action::Switching {
+            self.operation = Some(now);
+            self.tx.note_operation(now);
+            self.rx.note_start_operation(now);
+            self.release_start()?;
+        }
         // 画面没变就没有采集回调，静止时靠自走的节拍问调度
         if self.s.arrival_jitter && !changed {
             return Ok(());
@@ -952,7 +980,13 @@ impl<'a> Pair<'a> {
         }
         use peerdesk_core::media::{admission::Block, planner::Capture};
         // 仿真只有源变化，没有真实输入序号，不能假装是 Interactive。
-        let capture = if self.pending {
+        // 只有声明了换窗是用户操作的世界例外。
+        self.operation.take_if(|_| !self.pending);
+        let capture = if let Some(at) = self.operation {
+            Capture::Operation {
+                age_us: now.since(at),
+            }
+        } else if self.pending {
             Capture::Changed
         } else if self.encoding.hw().is_some_and(|hw| hw.output_ready(now)) {
             Capture::OutputReady
@@ -1098,10 +1132,14 @@ impl<'a> Pair<'a> {
                 // 使用当前任务自己的元数据，不读取后续任务或编码器后端报告的值。
                 let timing = encoder.timing();
                 self.profile.stop(Part::Encode, encoding);
+                let mut encode_us = clock.next_us();
+                if job.key_qp.is_some() {
+                    encode_us = sharp_key_us(encode_us);
+                }
                 // 无输出也占用同一次模型耗时，和旧 held 空分片任务的语义一致。
                 *pending = Some(Box::new(PendingEncode {
                     budget,
-                    ready: now.plus(clock.next_us()),
+                    ready: now.plus(encode_us),
                     captured: job.started,
                     job,
                     input: Some(input),
@@ -1263,8 +1301,12 @@ impl<'a> Pair<'a> {
 
     /// 到模型完成时刻才登记关键帧、在途字节、ACK 计时和下一次静止探测。
     fn release_encoded(&mut self) -> Result<bool, Error> {
-        let Some(pending) = self.encoding.take_ready(self.now, self.pending) else {
-            return Ok(false);
+        let pending = match self.encoding.take_ready(self.now, self.pending) {
+            Some(pending) => pending,
+            None => match self.take_rehearsed() {
+                Some(pending) => pending,
+                None => return Ok(false),
+            },
         };
         if let Some(awaiting) = pending.awaiting {
             self.tx.set_output_pending(awaiting);
@@ -1350,7 +1392,59 @@ impl<'a> Pair<'a> {
             }
         }
         self.tx.enqueue_frame(self.now, &mut self.pacer, out);
+        self.rehearse()?;
         Ok(true)
+    }
+
+    /// 首帧刚发布：另开一个编码器，现在就编清晰关键帧。
+    fn rehearse(&mut self) -> Result<(), Error> {
+        let now = self.now;
+        let Some(job) = self.tx.take_sharp_rehearsal(now) else {
+            return Ok(());
+        };
+        let Encoding::Delayed { encoder, clock, .. } = &mut self.encoding else {
+            return Ok(());
+        };
+        let Some(mut spare) = encoder.spare() else {
+            self.tx.cancel_sharp_rehearsal();
+            return Ok(());
+        };
+        let input = self.stage.capture_input()?;
+        let (encoded, refine) = input.encode(spare.as_mut(), &job, true)?;
+        let pending = PendingEncode {
+            budget: None,
+            ready: now.plus(sharp_key_us(clock.next_us())),
+            captured: now,
+            timing: spare.timing(),
+            job,
+            input: Some(input),
+            encoded,
+            refine,
+            changed: false,
+            awaiting: None,
+            output_ready: None,
+        };
+        self.rehearsal = Some((Box::new(pending), spare));
+        Ok(())
+    }
+
+    /// 接收端在等、也编好了：换用那个编码器，这一帧照常发布。不用了就扔掉。
+    fn take_rehearsed(&mut self) -> Option<PendingEncode> {
+        match self.tx.sharp_rehearsal() {
+            Rehearsal::Wait => None,
+            Rehearsal::Discard => {
+                self.rehearsal = None;
+                None
+            }
+            Rehearsal::Publish => {
+                let now = self.now;
+                let (pending, spare) = self.rehearsal.take_if(|(p, _)| p.ready <= now)?;
+                if let Encoding::Delayed { encoder, .. } = &mut self.encoding {
+                    *encoder = spare;
+                }
+                Some(*pending)
+            }
+        }
     }
 
     /// 醒来：网络控制器的定时任务、发出、该发反馈就发。
@@ -1360,6 +1454,7 @@ impl<'a> Pair<'a> {
         }
         self.release_encoded()?;
         self.release_decoded()?;
+        self.release_start()?;
         let now = self.now;
         let controlling = self.profile.start();
         if self.next_tick <= now {
@@ -1806,7 +1901,8 @@ impl<'a> Pair<'a> {
         );
         self.start_decode();
         let Some(frame_id) = got else {
-            return Ok(());
+            // 首帧之后的包可能刚好凑够样本，结论是不用等
+            return self.release_start();
         };
         if let Some(stages) = &mut self.stages {
             stages.arrived(frame_id, header.seq, header.send_time, now);
@@ -1906,7 +2002,35 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
+    /// 清晰起步留着没显示的首帧该显示了。
+    fn release_start(&mut self) -> Result<(), Error> {
+        let released = self.rx.release_start(self.now);
+        self.trace_start();
+        released.map_or(Ok(()), |frame| self.display(frame, None))
+    }
+
+    fn trace_start(&mut self) {
+        let notes = self.rx.take_start_notes();
+        if self.trace_events {
+            let at = self.now.micros() / 1000;
+            self.trace.extend(
+                notes
+                    .into_iter()
+                    .map(|n| format!("[{at:>6} ms] 接收端 {n}")),
+            );
+        }
+    }
+
     fn note_display(&mut self, frame_id: u32, trigger: Option<u32>) -> Result<(), Error> {
+        let shown = self.rx.start_display(self.now, frame_id);
+        self.trace_start();
+        match shown {
+            StartDisplay::Show => self.display(frame_id, trigger),
+            StartDisplay::Hold => Ok(()),
+        }
+    }
+
+    fn display(&mut self, frame_id: u32, trigger: Option<u32>) -> Result<(), Error> {
         let now = self.now;
         let at = match &self.encoding {
             Encoding::Inline => self

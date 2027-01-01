@@ -1,0 +1,473 @@
+//! 清晰起步的接收端：半分辨率首帧到了，先显示，还是等清晰帧来了直接显示清晰的。
+//!
+//! 首帧的包是背靠背发出的，接收端最先看到它们的到达间隔，不用多走一个往返就能判断链路多快。
+//! 发送端在首帧末尾附一份预告（[`Offer`]）：清晰帧大约多大、除了传输还要多久。赶得上就先不显示，
+//! 否则立刻显示，和今天一样。结论随反馈带给发送端，发送端照着做，不重算。
+//! 半分辨率帧照常解码、留在参考链里，推迟的只是显示。
+//!
+//! 状态机，每个状态都有出口和时限：
+//! - 看包（`Watching`）→ 带预告的首帧收齐 → 掂量；
+//! - 掂量（`Weighing`）：到够 [`TRAIN_PACKETS`] 个包，或等了 [`WEIGH_US`]，就下结论。再乐观也赶不上的立刻显示；
+//! - 等（`Holding`）：更新的画面来了 → 显示它；到了时限（不超过 [`HOLD_LIMIT_US`]）或用户在操作 → 显示手上的；
+//! - 完（`Done`）。
+//!
+//! 显示由调用方做：出图后问 [`super::MediaReceiver::start_display`]，到点问
+//! [`super::MediaReceiver::release_start`]。仿真和控制端共用这一份判断。
+use crate::time::Time;
+
+use super::sharp_start::{Span, MIN_SPAN_US, SHARP_QP};
+
+/// 包串至少这么多个包；首帧的原片不够时由校验包补足。
+pub(super) const TRAIN_PACKETS: usize = 8;
+/// 首帧收齐之后最多再等这么久凑样本（微秒）。
+const WEIGH_US: u64 = 20_000;
+/// 首帧到了之后最多不显示这么久（微秒）。
+pub const HOLD_LIMIT_US: u64 = 600_000;
+/// 预计要用的时间之外多等这么久（微秒）：编码、调度、反馈时刻的零头。
+const HOLD_MARGIN_US: u64 = 100_000;
+/// 清晰帧已经收齐、只差解码时，最多再让出这么久（微秒）。
+const DECODE_GRACE_US: u64 = 100_000;
+/// 结论最多等这么久才随反馈发出（微秒）：反馈间隔。发送端算预告用。
+pub(super) const REPORT_US: u64 = 20_000;
+/// 清晰帧的编码时间是首帧的多少倍（千分比）：OpenH264 新开编码器只认 QP 26，按 QP 25 编要先拿黑帧初始化一次，
+/// 实测 1440×900 编码 17.2 ms、初始化 12.8 ms。像素多 4 倍这里没算：首帧自己也有初始化和调度的固定开销，
+/// 真机上两者约差 5 倍（5.5 和 30 ms），几十毫秒的差由余量兜住，更慢的机器到时限先显示半分辨率。
+pub(super) const SHARP_ENCODE_PERMILLE: u64 = 1750;
+/// 传输时间按预计的多少算（千分比）。包串压到最短跨度时量到的只是下界，不再加。
+const TRANSFER_PERMILLE: u64 = 1250;
+/// 包串跨度里最多这么多是路径抖动（微秒）。扣掉它还赶不上，就不用再凑样本。
+const JITTER_US: u64 = 3_000;
+/// 结论带几份反馈：反馈没有重发，丢一份不能让发送端等到超时。
+const REPEATS: u8 = 3;
+/// 最多记这么多个首帧的包。
+const MAX_PACKETS: usize = 64;
+
+/// 反馈的请求列表里表示结论的两个“分片号”，“帧号”的位置放量到的速率（kbps）。
+/// 只在双方都打开清晰起步时出现。
+const HOLD: u16 = 0xfffe;
+const SHOW: u16 = 0xfffd;
+
+/// 发送端附在半分辨率首帧末尾的预告。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Offer {
+    /// 清晰帧预计多少字节。
+    pub sharp_bytes: u32,
+    /// 从首帧到达算起，除了清晰帧的传输还要多久（毫秒）：反馈间隔、往返、编码（能提前编时和往返重叠）。
+    pub lead_ms: u16,
+}
+
+const OFFER_MARK: [u8; 4] = *b"PDSS";
+const OFFER_LEN: usize = 10;
+
+impl Offer {
+    /// 按半分辨率帧的大小和 QP 推算清晰帧：QP 每差 6.7，字节翻一倍；像素多 4 倍，字节多约 3.5 倍。
+    /// 1440×900 桌面实测：半分辨率 QP 49 是 5.4 KB，原尺寸 QP 25 是 227 KB，按这个式子 226 KB。
+    /// 硬件编码器不报 QP 时按每像素 1.4 比特（同一画面的实测）。
+    pub fn predict(half_bytes: usize, qp: Option<u8>, half_px: u64, native_px: u64) -> u32 {
+        /// 2^(n/6.7) × 1000，n 是 0–6。
+        const STEP: [u64; 7] = [1000, 1109, 1230, 1364, 1513, 1677, 1860];
+        let bytes = qp.map_or_else(
+            || native_px.saturating_mul(1400) / 8000,
+            |qp| {
+                // 每 20 档是 2^(20/6.7) ≈ 7.92 倍
+                let mut left = qp.saturating_sub(SHARP_QP);
+                let mut bytes = u64::try_from(half_bytes).unwrap_or(u64::MAX);
+                while left > 0 {
+                    let step = left.min(6);
+                    let scale = STEP.get(usize::from(step)).copied().unwrap_or(1000);
+                    bytes = bytes.saturating_mul(scale) / 1000;
+                    left -= step;
+                }
+                // 像素多 k 倍，字节多 0.875k 倍
+                bytes.saturating_mul(native_px).saturating_mul(875) / half_px.max(1) / 1000
+            },
+        );
+        u32::try_from(bytes).unwrap_or(u32::MAX)
+    }
+
+    pub fn append(self, payload: &mut Vec<u8>) {
+        payload.extend(self.sharp_bytes.to_le_bytes());
+        payload.extend(self.lead_ms.to_le_bytes());
+        payload.extend(OFFER_MARK);
+    }
+
+    /// 取下末尾的预告。
+    fn take(payload: &mut Vec<u8>) -> Option<Self> {
+        let at = payload.len().checked_sub(OFFER_LEN)?;
+        let tail: [u8; OFFER_LEN] = payload.get(at..)?.try_into().ok()?;
+        let [b0, b1, b2, b3, l0, l1, mark @ ..] = tail;
+        if mark != OFFER_MARK {
+            return None;
+        }
+        payload.truncate(at);
+        Some(Self {
+            sharp_bytes: u32::from_le_bytes([b0, b1, b2, b3]),
+            lead_ms: u16::from_le_bytes([l0, l1]),
+        })
+    }
+
+    /// 从首帧到达到清晰帧送到要多久（微秒）。`exact` 表示速率是量出来的，不是下界。
+    fn wait_us(self, bps: u64, exact: bool) -> u64 {
+        let transfer = u64::from(self.sharp_bytes).saturating_mul(8_000_000) / bps.max(1);
+        let factor = if exact { TRANSFER_PERMILLE } else { 1000 };
+        (u64::from(self.lead_ms) * 1000).saturating_add(transfer.saturating_mul(factor) / 1000)
+    }
+}
+
+/// 接收端的结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Decision {
+    pub hold: bool,
+    pub bps: u64,
+}
+
+impl Decision {
+    fn entry(self) -> (u32, u16) {
+        let kbps = u32::try_from(self.bps / 1000).unwrap_or(u32::MAX);
+        (kbps, if self.hold { HOLD } else { SHOW })
+    }
+
+    /// 从请求列表里取出结论，剩下的是普通请求。
+    pub fn take(requests: &mut Vec<(u32, u16)>) -> Option<Self> {
+        let mut found = None;
+        requests.retain(|&(kbps, code)| {
+            if code != HOLD && code != SHOW {
+                return true;
+            }
+            found = Some(Self {
+                hold: code == HOLD,
+                bps: u64::from(kbps).saturating_mul(1000),
+            });
+            false
+        });
+        found
+    }
+}
+
+/// 出图之后现在显示，还是先留着。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    Show,
+    Hold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Watching,
+    Weighing { frame: u32, offer: Offer, at: Time },
+    Holding { frame: u32, at: Time, until: Time },
+    Done,
+}
+
+#[derive(Debug)]
+pub(super) struct StartHold {
+    state: State,
+    first: Option<u32>,
+    packets: Vec<(Time, Time, u32)>,
+    decision: Option<Decision>,
+    repeats: u8,
+    /// 首帧从收齐到解出来用了多久。清晰帧也要解码，到时限时按它让出时间。
+    decode_us: u64,
+    /// 调用方手上留着没显示的帧。
+    kept: Option<u32>,
+    notes: Vec<String>,
+}
+
+impl StartHold {
+    pub const fn new() -> Self {
+        Self {
+            state: State::Watching,
+            first: None,
+            packets: Vec::new(),
+            decision: None,
+            repeats: 0,
+            decode_us: 0,
+            kept: None,
+            notes: Vec::new(),
+        }
+    }
+
+    /// 首帧的每个包（含校验），按到达顺序。
+    pub fn on_packet(&mut self, now: Time, sent: Time, frame: u32, size: usize) {
+        if matches!(self.state, State::Holding { .. } | State::Done)
+            || *self.first.get_or_insert(frame) != frame
+            || self.packets.len() >= MAX_PACKETS
+        {
+            return;
+        }
+        self.packets
+            .push((sent, now, u32::try_from(size).unwrap_or(u32::MAX)));
+        self.weigh(now);
+    }
+
+    /// 一帧收齐了：取下预告。没有预告的第一帧说明发送端没打开，不等。
+    pub fn on_frame(&mut self, now: Time, frame: u32, payload: &mut Vec<u8>) {
+        if let State::Holding {
+            frame: first,
+            until,
+            ..
+        } = &mut self.state
+        {
+            // 后来的帧收齐了，只差解码：这时换回半分辨率只会闪一下。像素是首帧的 4 倍，按两倍耗时让
+            if frame != *first && now < *until {
+                let grace = self.decode_us.saturating_mul(2).min(DECODE_GRACE_US);
+                *until = (*until).max(now.plus(grace));
+            }
+            return;
+        }
+        if self.state != State::Watching {
+            return;
+        }
+        let offer = Offer::take(payload);
+        self.state = match offer {
+            Some(offer) if self.first == Some(frame) => State::Weighing {
+                frame,
+                offer,
+                at: now,
+            },
+            Some(_) | None => State::Done,
+        };
+        self.weigh(now);
+    }
+
+    fn weigh(&mut self, now: Time) {
+        let State::Weighing { frame, offer, at } = self.state else {
+            return;
+        };
+        let span = Span::of(self.packets.iter());
+        let bps = span.bps(MIN_SPAN_US);
+        let bound = Span {
+            send_us: 0,
+            recv_us: span.recv_us.saturating_sub(JITTER_US),
+            ..span
+        }
+        .bps(1_000);
+        let exact = span.recv_us > MIN_SPAN_US;
+        let wait = offer.wait_us(bps, exact);
+        let ready = self.packets.len() >= TRAIN_PACKETS || now.since(at) >= WEIGH_US;
+        if !ready && offer.wait_us(bound, false) <= HOLD_LIMIT_US {
+            return;
+        }
+        let hold = wait <= HOLD_LIMIT_US && span.packets > 1;
+        self.decision = Some(Decision { hold, bps });
+        self.repeats = REPEATS;
+        self.notes.push(format!(
+            "清晰起步：首帧 {} 个包、跨 {} µs，链路约 {} kbps；清晰帧约 {} 字节，预计再等 {} ms，{}",
+            span.packets,
+            span.recv_us,
+            bps / 1000,
+            offer.sharp_bytes,
+            wait / 1000,
+            if hold { "先不显示" } else { "立刻显示" }
+        ));
+        self.state = if hold {
+            State::Holding {
+                frame,
+                at,
+                until: at.plus(wait.saturating_add(HOLD_MARGIN_US).min(HOLD_LIMIT_US)),
+            }
+        } else {
+            State::Done
+        };
+    }
+
+    /// `frame` 解出来了。
+    pub fn display(&mut self, now: Time, frame: u32) -> Display {
+        self.advance(now);
+        match self.state {
+            State::Weighing { frame: first, .. } | State::Holding { frame: first, .. }
+                if first == frame =>
+            {
+                if let State::Weighing { at, .. } | State::Holding { at, .. } = self.state {
+                    self.decode_us = now.since(at);
+                }
+                self.kept = Some(frame);
+                return Display::Hold;
+            }
+            State::Holding { at, .. } => self.notes.push(format!(
+                "清晰起步：等了 {} ms，显示后来的第 {frame} 帧",
+                now.since(at) / 1000
+            )),
+            State::Weighing { .. } | State::Watching | State::Done => {}
+        }
+        self.state = State::Done;
+        self.kept = None;
+        Display::Show
+    }
+
+    fn advance(&mut self, now: Time) {
+        self.weigh(now);
+        if let State::Holding { at, until, .. } = self.state {
+            if now >= until {
+                self.notes.push(format!(
+                    "清晰起步：等了 {} ms 清晰帧没到，显示半分辨率",
+                    now.since(at) / 1000
+                ));
+                self.state = State::Done;
+            }
+        }
+    }
+
+    /// 到点了，或者结论是立刻显示：返回留着的那一帧，调用方马上显示它。
+    pub fn release(&mut self, now: Time) -> Option<u32> {
+        self.advance(now);
+        match self.state {
+            State::Done => self.kept.take(),
+            State::Watching | State::Weighing { .. } | State::Holding { .. } => None,
+        }
+    }
+
+    /// 下一次要来问 [`Self::release`] 的时刻。
+    pub fn next_at(&self) -> Option<Time> {
+        match self.state {
+            State::Weighing { at, .. } => Some(at.plus(WEIGH_US)),
+            State::Holding { until, .. } => Some(until),
+            State::Watching | State::Done => None,
+        }
+    }
+
+    /// 用户按键、点击了：不再等。
+    pub fn on_operation(&mut self, now: Time) {
+        let waited = match self.state {
+            State::Weighing { at, .. } | State::Holding { at, .. } => now.since(at),
+            State::Watching | State::Done => {
+                self.state = State::Done;
+                return;
+            }
+        };
+        self.notes.push(format!(
+            "清晰起步：用户在操作，等了 {} ms，显示半分辨率",
+            waited / 1000
+        ));
+        self.state = State::Done;
+    }
+
+    /// 写进这份反馈的结论。
+    pub fn entry(&mut self) -> Option<(u32, u16)> {
+        let decision = self.decision.filter(|_| self.repeats > 0)?;
+        self.repeats -= 1;
+        Some(decision.entry())
+    }
+
+    /// 结论还没带够份数：没有新包也要照常发反馈。
+    pub const fn reporting(&self) -> bool {
+        self.repeats > 0
+    }
+
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OFFER: Offer = Offer {
+        sharp_bytes: 227_000,
+        lead_ms: 200,
+    };
+
+    /// 首帧 5 个原片加 3 个校验，每包隔 `gap`；原片到齐时收齐。
+    fn fed(packets: u32, gap: u64) -> (StartHold, Time) {
+        let mut h = StartHold::new();
+        let mut now = Time(0);
+        for i in 0..packets {
+            now = Time(u64::from(i) * gap);
+            h.on_packet(now, Time(0), 1, 1200);
+            if i == 4 {
+                let mut payload = vec![7; 20];
+                OFFER.append(&mut payload);
+                h.on_frame(now, 1, &mut payload);
+                assert_eq!(payload, vec![7; 20], "预告不交给解码器");
+            }
+        }
+        (h, now)
+    }
+
+    #[test]
+    fn a_fast_link_holds_the_first_picture_until_the_next_one() {
+        // 20 Mbps
+        let (mut h, now) = fed(8, 480);
+        assert_eq!(h.display(now, 1), Display::Hold);
+        let (kbps, code) = h.entry().unwrap();
+        assert!(code == HOLD && kbps > 10_000, "{kbps}");
+        assert_eq!(h.release(Time(200_000)), None);
+        assert_eq!(h.display(Time(330_000), 2), Display::Show);
+        assert_eq!(h.release(Time(900_000)), None, "留着的已经被替换");
+        assert_eq!(h.next_at(), None);
+    }
+
+    #[test]
+    fn a_narrow_link_shows_at_once_without_waiting_for_more_samples() {
+        for gap in [32_000, 6_900, 4_800] {
+            let (mut h, now) = fed(5, gap);
+            assert_eq!(h.display(now, 1), Display::Show, "{gap}");
+            assert_eq!(h.entry().unwrap().1, SHOW);
+        }
+    }
+
+    #[test]
+    fn the_hold_is_bounded_and_shows_what_it_kept() {
+        let (mut h, now) = fed(8, 480);
+        assert_eq!(h.display(now, 1), Display::Hold);
+        let until = h.next_at().unwrap();
+        assert!(until <= Time(5 * 480).plus(HOLD_LIMIT_US));
+        assert_eq!(h.release(until), Some(1));
+        assert_eq!(h.release(until), None);
+        // 样本不够时最多再凑 20 ms，也只显示一次
+        let (mut h, now) = fed(5, 480);
+        assert_eq!(h.display(now, 1), Display::Hold);
+        assert_eq!(h.next_at(), Some(now.plus(WEIGH_US)));
+    }
+
+    #[test]
+    fn a_collected_sharp_key_gets_time_to_decode_but_not_forever() {
+        let (mut h, now) = fed(8, 480);
+        assert_eq!(h.display(now.plus(50_000), 1), Display::Hold);
+        let until = h.next_at().unwrap();
+        h.on_frame(Time(until.micros() - 1_000), 2, &mut vec![7; 20]);
+        assert_eq!(h.release(until), None, "清晰帧在解码");
+        let last = h.next_at().unwrap();
+        assert!(last <= until.plus(DECODE_GRACE_US));
+        assert_eq!(h.release(last), Some(1), "解不出来也有时限");
+    }
+
+    #[test]
+    fn an_operation_ends_the_hold() {
+        let (mut h, now) = fed(8, 480);
+        assert_eq!(h.display(now, 1), Display::Hold);
+        h.on_operation(now.plus(10_000));
+        assert_eq!(h.release(now.plus(10_000)), Some(1));
+    }
+
+    #[test]
+    fn a_first_frame_without_an_offer_is_never_held() {
+        let mut h = StartHold::new();
+        h.on_packet(Time(0), Time(0), 1, 1200);
+        let mut payload = vec![7; 20];
+        h.on_frame(Time(0), 1, &mut payload);
+        assert_eq!((payload.len(), h.display(Time(0), 1)), (20, Display::Show));
+        assert_eq!(h.entry(), None);
+    }
+
+    #[test]
+    fn the_verdict_rides_in_three_reports_and_leaves_real_requests_alone() {
+        let (mut h, _) = fed(8, 480);
+        for _ in 0..REPEATS {
+            assert!(h.reporting());
+            let mut list = vec![(3, 1), h.entry().unwrap(), (4, u16::MAX)];
+            assert!(Decision::take(&mut list).unwrap().hold);
+            assert_eq!(list, vec![(3, 1), (4, u16::MAX)]);
+        }
+        assert!(!h.reporting() && h.entry().is_none());
+    }
+
+    #[test]
+    fn the_size_prediction_matches_the_measured_desktop() {
+        let (half, native) = (720 * 450, 1440 * 900);
+        let bytes = Offer::predict(5_400, Some(49), half, native);
+        assert!((200_000..250_000).contains(&bytes), "{bytes}");
+        assert_eq!(Offer::predict(5_400, None, half, native), 226_800);
+    }
+}

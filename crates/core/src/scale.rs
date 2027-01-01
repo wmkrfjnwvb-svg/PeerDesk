@@ -131,6 +131,11 @@ impl ScalePolicy {
         self.permille = FULL_PERMILLE;
     }
 
+    /// 原尺寸那一帧没编成，比例退回去。这期间半分辨率首帧的送达测量照样有效，不能一起退。
+    pub(crate) fn undo_native(&mut self, permille: u16) {
+        self.permille = permille;
+    }
+
     /// 原尺寸首帧撤回，按会话开头重新来。只留画面上一次变化的时间。
     pub(crate) fn restart(&mut self) {
         *self = Self {

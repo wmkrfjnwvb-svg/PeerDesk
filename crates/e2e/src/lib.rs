@@ -425,6 +425,10 @@ pub struct Scenario {
     pub native_start: bool,
     /// 清晰起步试验（见 [`peerdesk_core::media::MediaSender::set_sharp_start`]），默认关。
     pub sharp_start: bool,
+    /// 换窗是用户点出来的：两端都按一次操作处理（产品里由输入序号决定）。默认关，只当源变化。
+    pub switch_input: bool,
+    /// 补清晰一步到位试验（见 [`peerdesk_core::media::MediaSender::set_direct_refine`]），默认关。
+    pub direct_refine: bool,
     /// 小帧少付间隔试验（见 [`peerdesk_core::media::MediaSender::set_light_slots`]），默认关。
     pub light_slots: bool,
     /// 迟到的帧不推迟后面的节拍（见 [`peerdesk_core::media::MediaSender::set_steady_slots`]）。默认打开（和产品一样），
@@ -519,6 +523,8 @@ impl Scenario {
             band_samples: false,
             native_start: false,
             sharp_start: false,
+            switch_input: false,
+            direct_refine: false,
             light_slots: false,
             steady_slots: true,
             arrival_jitter: false,
@@ -2103,6 +2109,12 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.sharp_start {
         model.push_str(" sharp-start");
     }
+    if s.switch_input {
+        model.push_str(" switch-input");
+    }
+    if s.direct_refine {
+        model.push_str(" direct-refine");
+    }
     if s.light_slots {
         model.push_str(" light-slots");
     }
@@ -2118,7 +2130,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     // 真机解码耗时同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(
         s.decode_time,
-        decode_time::DecodeTime::Readback | decode_time::DecodeTime::Direct
+        decode_time::DecodeTime::Readback
+            | decode_time::DecodeTime::Direct
+            | decode_time::DecodeTime::Exact { .. }
     ) {
         model.push_str(" dec-");
         model.push_str(&s.decode_time.name());

@@ -1,5 +1,6 @@
 //! 接收端解码任务的耗时。只在 L1 H.264（真解码、单个解码线程按序做）里有意义。
 //! - `fixed/<微秒>`：CPU 压力模型，按 max(floor, 本机墙钟) 计费，不代表设备实测，结果随本机负载变；
+//! - `exact/<微秒>`：每帧正好这么久，不看本机墙钟。对照几种做法时用它，机器忙不忙结果都一样；
 //! - `readback`、`direct`：真机记录的耗时，不看本机墙钟，结果是确定的。
 //!
 //! 排队和解码耗时照产品回报给被控端（[`crate::Scenario::decode_feedback`]），“解码排队限帧”会起作用。
@@ -16,6 +17,10 @@ pub enum DecodeTime {
     Fixed {
         floor_us: std::num::NonZeroU64,
     },
+    /// 每帧正好这么多微秒。
+    Exact {
+        us: std::num::NonZeroU64,
+    },
     /// 解码后把画面读回内存再显示：真机分布（[`READBACK_DECODE`]）。
     Readback,
     /// 显卡直显：常数 [`DIRECT_DECODE_US`]。
@@ -29,6 +34,7 @@ impl DecodeTime {
         match self {
             Self::Zero => "zero".to_owned(),
             Self::Fixed { floor_us } => format!("fixed/{floor_us}"),
+            Self::Exact { us } => format!("exact/{us}"),
             Self::Readback => "readback".to_owned(),
             Self::Direct => "direct".to_owned(),
         }
@@ -38,6 +44,10 @@ impl DecodeTime {
             "zero" => Some(Self::Zero),
             "readback" => Some(Self::Readback),
             "direct" => Some(Self::Direct),
+            other if other.starts_with("exact/") => {
+                let us = other.strip_prefix("exact/")?.parse().ok()?;
+                std::num::NonZeroU64::new(us).map(|us| Self::Exact { us })
+            }
             other => Self::fixed(other.strip_prefix("fixed/")?.parse().ok()?),
         }
     }
@@ -93,6 +103,7 @@ impl Charge {
         match model {
             DecodeTime::Zero => None,
             DecodeTime::Fixed { floor_us } => Some(Self::Floor(floor_us.get())),
+            DecodeTime::Exact { us } => Some(Self::Constant(us.get())),
             DecodeTime::Direct => Some(Self::Constant(DIRECT_DECODE_US)),
             DecodeTime::Readback => {
                 let stream = stream_seed(seed, Dir::Forward, &format!("decode-time/{pair}"));

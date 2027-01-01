@@ -306,6 +306,11 @@ impl std::error::Error for BackendError {}
 
 /// 编码后端。契约见模块说明。
 pub trait EncoderBackend: Send + std::fmt::Debug {
+    /// 同一种后端的一个新实例，还没配置。开第二个实例有代价的后端（硬件）返回 `None`。
+    fn fresh(&self) -> Option<Box<dyn EncoderBackend>> {
+        None
+    }
+
     /// 身份和属性。
     fn info(&self) -> &BackendInfo;
 

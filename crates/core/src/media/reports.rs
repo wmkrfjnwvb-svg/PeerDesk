@@ -146,7 +146,7 @@ impl Schedule {
     fn reason(&self, rx: &MediaReceiver, now: Time, floor: u32) -> Option<Reason> {
         if floor != self.floor {
             Some(Reason::Settled)
-        } else if self.received {
+        } else if self.received || rx.start_reporting() {
             Some(Reason::Received)
         } else if rx.wants_nack(now) {
             Some(Reason::Missing)
