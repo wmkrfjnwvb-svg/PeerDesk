@@ -332,7 +332,7 @@ class MobileToolsUiTest {
             show(true)
             button(R.string.mt_close).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
             app.runOnIdle { viewport.value = DpSize(320.dp, 240.dp) }
-            button(R.string.mt_send).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            button(R.string.mt_send).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
             app.onNode(hasSetTextAction()).assertIsDisplayed()
             button(R.string.workspace_menu).performClick()
             app.runOnIdle { viewport.value = DpSize(248.dp, 300.dp) }
@@ -1015,7 +1015,7 @@ class MobileToolsUiTest {
         insets(176)
         button(R.string.workspace_menu).performClick()
         button(R.string.workspace_end).performScrollTo().performClick()
-        text(R.string.workspace_end_title).assertIsDisplayed()
+        text(R.string.mt_discard_title).assertIsDisplayed()
         app.saveUiShot("terminal-confirm-exit")
         text(R.string.mt_cancel).assertHeightIsAtLeast(48.dp).performClick()
         input.assertTextContains("pwd")
@@ -1023,7 +1023,7 @@ class MobileToolsUiTest {
         assertEquals(1, peer.sessions)
         insets()
         button(R.string.workspace_end).performClick()
-        text(R.string.workspace_end).assertHeightIsAtLeast(48.dp).performClick()
+        text(R.string.mt_discard_close).assertHeightIsAtLeast(48.dp).performClick()
         assertEquals(1, closed)
         assertTrue(peer.actions.none { it.first == "input" })
     }
@@ -1075,7 +1075,7 @@ class MobileToolsUiTest {
         val files = app.onNodeWithContentDescription(context.getString(R.string.workspace_switch,
             context.getString(R.string.device_files)))
         files.assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
-        text(R.string.workspace_warn).assertIsDisplayed()
+        text(R.string.mt_switch_draft).assertIsDisplayed()
         app.saveUiShot("terminal-switch-wide")
         text(R.string.mt_cancel).performClick()
         assertEquals(null, switched)
@@ -1153,7 +1153,7 @@ class MobileToolsUiTest {
         app.saveUiShot("terminal-200dp")
         insets(176)
         files.assertIsDisplayed().assertWidthIsAtLeast(48.dp).performClick()
-        text(R.string.workspace_warn).assertIsDisplayed()
+        text(R.string.mt_switch_draft).assertIsDisplayed()
         text(R.string.mt_cancel).performClick()
         input.assertTextContains("date").assertIsDisplayed()
         button(R.string.workspace_menu).performClick()
