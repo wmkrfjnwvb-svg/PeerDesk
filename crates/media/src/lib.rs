@@ -1422,6 +1422,8 @@ pub struct H264Encoder {
     hw_clarity: clarity::HardwareClarity,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
     coarse_qp: Option<u8>,
+    /// 下一个关键帧指定的 QP（清晰起步，见 [`VideoEncoder::set_key_qp`]）。
+    key_qp: Option<u8>,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
     soft_converged: Option<bool>,
     /// 大帧规则的时限（微秒）：关键帧要在这么久里按目标码率发得完。0：不限。
@@ -1572,6 +1574,7 @@ impl H264Encoder {
             wide: false,
             hw_clarity: clarity::HardwareClarity::default(),
             coarse_qp: None,
+            key_qp: None,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
@@ -1966,8 +1969,10 @@ impl H264Encoder {
         };
         // 用自己码控的硬件编码器（VideoToolbox）：连上以后宽带上限住每帧 QP
         let cap = self.wide_cap(bps);
+        // 自己管码控的硬件不能逐帧指定 QP：用 QP 上限表达同一个清晰度
+        let limit = self.key_qp.filter(|_| key).or(cap);
         if let Some(e) = self.hw.as_mut() {
-            e.set_max_qp(cap);
+            e.set_max_qp(limit);
         }
         let Some(floor) = self.hw.as_ref().and_then(|e| e.qp_floor()) else {
             let bps = if kind == qp::Kind::Refine && self.hw_needs_help {
@@ -2028,10 +2033,11 @@ impl H264Encoder {
             cap
         };
         self.qp.set_limits(cap, self.refine_step());
-        let qp = self
-            .qp
-            .next(kind, target, key_allowed, pixels, None, None)
-            .max(floor);
+        let qp = match self.key_qp.take().filter(|_| key) {
+            Some(q) => q,
+            None => self.qp.next(kind, target, key_allowed, pixels, None, None),
+        }
+        .max(floor);
         // 静止或光标小帧后的带宽可能已变。原尺寸硬编既看不到变化面积，
         // 也不能像软编那样重编。避免把上一帧的高精度直接用于整屏新内容。
         let qp = if kind == qp::Kind::Change
@@ -2459,7 +2465,7 @@ impl H264Encoder {
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         let target = u64::try_from(budget).unwrap_or(u64::MAX);
         let usual = self.burst_bytes(kind, target, self.bps);
-        let (target, key_allowed, direct) = self.qp.startup_budget(
+        let (target, key_allowed, mut direct) = self.qp.startup_budget(
             kind,
             pixels,
             target,
@@ -2511,6 +2517,16 @@ impl H264Encoder {
                 qp: self.qp.capped(kind, q),
                 step: None,
             },
+            None if kind == qp::Kind::Key && self.key_qp.is_some() => {
+                let q = self.key_qp.take().unwrap_or(qp::MAX_QP);
+                direct = true;
+                qp::Choice {
+                    source: "sharp",
+                    candidate: q,
+                    qp: q.clamp(MIN_QP, qp::MAX_QP),
+                    step: None,
+                }
+            }
             None => self
                 .qp
                 .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
@@ -3215,6 +3231,10 @@ impl VideoEncoder for H264Encoder {
 
     fn set_refine_retry(&mut self, retry: bool) {
         self.retry_refine = retry;
+    }
+
+    fn set_key_qp(&mut self, qp: Option<u8>) {
+        self.key_qp = qp;
     }
 
     fn set_burst_limit(&mut self, bytes: Option<usize>) {

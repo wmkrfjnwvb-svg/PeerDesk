@@ -294,6 +294,7 @@ mod tests {
             protection: (0, 0),
             service: None,
             burst_limit: None,
+            key_qp: None,
             retry_refine: false,
             lost: Vec::new(),
             feedback: None,

@@ -131,6 +131,14 @@ impl ScalePolicy {
         self.permille = FULL_PERMILLE;
     }
 
+    /// 原尺寸首帧撤回，按会话开头重新来。只留画面上一次变化的时间。
+    pub(crate) fn restart(&mut self) {
+        *self = Self {
+            last_change: self.last_change,
+            ..Self::new()
+        };
+    }
+
     /// 现在的比例（千分比）。
     #[must_use]
     pub const fn permille(&self) -> u16 {

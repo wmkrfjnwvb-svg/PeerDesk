@@ -338,6 +338,7 @@ fn pixel_approval_consumes_the_reported_observation_without_borrowing_the_trial(
                 bps,
             }),
             newer_gap: gap,
+            packets: Vec::new(),
         };
         tx.apply_feedback(
             now,

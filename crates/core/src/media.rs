@@ -21,6 +21,7 @@ pub use arbiter::FeedbackEffect;
 mod allocation;
 mod resources;
 mod service;
+mod sharp_start;
 pub use allocation::{SendBudget, Traffic};
 pub use service::{FrameStart, PendingReference, ServiceBudget, StartupBudget, REFINE_STEP_US};
 pub mod budget;
@@ -479,6 +480,8 @@ pub struct FrameJob {
     pub service: Option<ServiceBudget>,
     /// 额外的大帧上限（字节），只作用于该任务。
     pub burst_limit: Option<usize>,
+    /// 清晰起步的首帧按这个 QP 编（见 [`VideoEncoder::set_key_qp`]），平时为 `None`。
+    pub key_qp: Option<u8>,
     /// 新的可用带宽足够支付上次静止画面未能启动的一档。
     pub retry_refine: bool,
     /// 上次之后判定丢失的帧。
@@ -552,6 +555,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
     encoder.set_burst_limit(job.burst_limit);
+    encoder.set_key_qp(job.key_qp);
     encoder.set_refine_retry(job.retry_refine);
     encoder.set_service_budget(job.service);
     encoder.set_pace(Pace {
@@ -715,6 +719,8 @@ pub struct MediaSender {
     pending_probe: Option<ProbeCluster>,
     /// 起步探测（探完之前不出画面）。
     start_probe: Option<StartProbe>,
+    /// 清晰起步（见 [`Self::set_sharp_start`]），默认 `None`。
+    sharp: Option<sharp_start::SharpStart>,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
@@ -804,6 +810,7 @@ impl MediaSender {
             probes: 0,
             pending_probe: None,
             start_probe: None,
+            sharp: None,
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
@@ -932,6 +939,9 @@ impl MediaSender {
                 .filter(|_| out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0)
                 .map(|(frame, _)| frame),
         };
+        if let Some(sharp) = &mut self.sharp {
+            sharp.on_sent(&packet);
+        }
         let fragment = out
             .fragment
             .filter(|_| packet.frame.is_some() || out.kind == PacketKind::Retransmit);
@@ -963,6 +973,9 @@ impl MediaSender {
         // 估计器按时间结算探测组（最后一份报告可能比结算时刻早到），结果先交回，再看起步探测要不要结束
         let effects = self.network.tick(now);
         self.apply_network(now, effects);
+        if let Some(ruling) = self.sharp.as_mut().and_then(|s| s.on_tick(now)) {
+            self.rule_sharp_start(now, ruling);
+        }
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
@@ -1204,9 +1217,15 @@ impl MediaSender {
             candidate_bps / 1000,
             p.from_bps / 1000
         ));
+        // 清晰起步的首帧已经把码率量到接近真值，第一组按后续各组的倍数探，不再乘 4
+        let scale = if self.sharp.is_some() {
+            START_PROBE_STEP
+        } else {
+            START_PROBE_FIRST_SCALE
+        };
         let target = self
             .rate_bps()
-            .saturating_mul(START_PROBE_FIRST_SCALE)
+            .saturating_mul(scale)
             .clamp(self.cfg.min_bps, self.cfg.max_bps);
         self.start_cluster(now, target);
     }
@@ -1411,6 +1430,9 @@ impl MediaSender {
         let normal = self.pacing_bps(legacy_pacing);
         if !self.reports {
             return normal;
+        }
+        if let Some(pace) = self.sharp.as_ref().and_then(|s| s.pace_bps()) {
+            return pace.min(self.cfg.max_bps);
         }
         // 发生过本地积压超龄且最近反馈仍有排队。新媒体先用可持续目标，
         // 不把为修复准备的短时速度交给新视频。
@@ -1822,6 +1844,108 @@ impl MediaSender {
         }
     }
 
+    /// 清晰起步试验，默认关：首帧按原尺寸、固定 QP 编一次，最前面的一串包同时用来量链路，
+    /// 送不完就撤掉退回半分辨率起步（见 [`sharp_start`]）。需要到达报告；已经编过帧之后不起作用。
+    pub fn set_sharp_start(&mut self, on: bool) {
+        if self.codec == Codec::H264 && self.last_frame == 0 {
+            self.sharp = on.then(|| sharp_start::SharpStart::new(self.clock));
+            if on {
+                self.scale.start_native();
+            } else {
+                self.scale.restart();
+            }
+        }
+    }
+
+    /// 只有会话的第一帧、有到达报告时才按清晰起步编。
+    fn arm_sharp_key(&mut self, now: Time) -> Option<u8> {
+        if self.sharp.is_none() || self.last_frame != 0 {
+            return None;
+        }
+        if !self.reports {
+            self.sharp = None;
+            self.scale.restart();
+            return None;
+        }
+        // 时限从会话开始算，和控制端的等待同一个起点
+        self.sharp = Some(sharp_start::SharpStart::new(self.started.unwrap_or(now)));
+        Some(sharp_start::SHARP_QP)
+    }
+
+    fn begin_sharp_start(&mut self, frame: u32, originals: &[Outgoing]) {
+        let rtt = self.rtt_us;
+        let bytes = Traffic::packets(originals).wire_bytes();
+        if let Some(sharp) = &mut self.sharp {
+            let text = sharp.begin(frame, bytes, rtt);
+            self.event(text);
+        }
+    }
+
+    fn report_sharp_start(
+        &mut self,
+        now: Time,
+        packets: &[crate::cc::report::PacketResult],
+        feedback: &Feedback,
+    ) {
+        let ruling = self
+            .sharp
+            .as_mut()
+            .filter(|s| !feedback.confirms(s.frame()))
+            .and_then(|s| s.on_report(now, packets));
+        if let Some(ruling) = ruling {
+            self.rule_sharp_start(now, ruling);
+        }
+    }
+
+    /// 画面变了：大关键帧还要占很久就让路，新画面走原来的起步路径。
+    fn yield_sharp_start(&mut self, now: Time) {
+        if let Some(ruling) = self.sharp.as_mut().and_then(|s| s.on_change(now)) {
+            self.rule_sharp_start(now, ruling);
+        }
+    }
+
+    /// 执行结论。退回时撤掉首帧：没发的包随 [`Self::wanted`] 从节奏器里清掉，
+    /// 比例、预算间隔回到会话开头，下一帧就是今天的半分辨率关键帧。
+    fn rule_sharp_start(&mut self, now: Time, ruling: sharp_start::Ruling) {
+        self.event(ruling.text);
+        if !ruling.verdict.gives_up() {
+            return;
+        }
+        let Some(frame) = self.sharp.take().map(|s| s.frame()) else {
+            return;
+        };
+        self.scale.restart();
+        if let Some(event) = self.flight.withdraw(frame) {
+            self.apply_settlement(now, event);
+        }
+        self.sent_start = None;
+        if let Some((bps, span)) = ruling.link {
+            self.network.start_train(bps, span);
+            self.drain_notes(now);
+        }
+    }
+
+    /// 首帧有了定论。送到了就把它的交付速率交给码率控制当下界，起步不用再从 1 Mbps 爬。
+    fn settle_sharp_start(&mut self, now: Time, event: Settlement) {
+        let Some(sharp) = self.sharp.as_mut().filter(|s| s.owns(event.id)) else {
+            return;
+        };
+        sharp.finish();
+        let (bps, took) = (sharp.delivered_bps(), sharp.elapsed_ms(now));
+        if event.result == Outcome::Delivered {
+            self.event(format!(
+                "清晰起步完成：首帧送到，交付 {} kbps，用时 {took} ms",
+                bps / 1000
+            ));
+            self.network.legacy_probe(now, bps);
+            self.drain_notes(now);
+        } else {
+            self.event(format!("清晰起步结束：首帧 {:?}", event.result));
+            self.sharp = None;
+            self.scale.restart();
+        }
+    }
+
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
     #[must_use]
     pub fn encode_size(&self, native: (u16, u16)) -> (u16, u16) {
@@ -2207,6 +2331,7 @@ impl MediaSender {
             service: service.filter(|_| delayed_window.is_none()),
             protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
             burst_limit: plan.burst_limit,
+            key_qp: self.arm_sharp_key(now),
             retry_refine,
             lost,
             feedback,
@@ -2376,6 +2501,11 @@ impl MediaSender {
             | RefineStatus::WaitingForRate(_) => None,
         };
         let encode_us = std::mem::take(&mut self.encode_us);
+        // 清晰起步的首帧是有意超出码率预算的一次，不能当成“画面装不进预算”去降帧率、降分辨率
+        let budget = match &encoded {
+            Some(frame) if job.key_qp.is_some() => frame.payload.len(),
+            Some(_) | None => job.budget,
+        };
         let Some(encoded) = encoded else {
             #[cfg(feature = "network-trace")]
             diag::event("frame.finish", TraceKey::Frame(job.frame_id), || {
@@ -2446,7 +2576,7 @@ impl MediaSender {
             encode_us,
             self.encode_hw,
             encoded.payload.len(),
-            job.budget,
+            budget,
             encoded.qp,
         );
         if self.governor.can_recover_burst() {
@@ -2477,8 +2607,7 @@ impl MediaSender {
                 .recover_burst(now, encoded.payload.len(), job.rate_bps, safe);
         }
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
-        if encoded.payload.len().saturating_mul(1000)
-            >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
+        if encoded.payload.len().saturating_mul(1000) >= budget.saturating_mul(NEAR_BUDGET_PERMILLE)
         {
             self.net_event(now, NetCause::FrameNearBudget);
         }
@@ -2713,6 +2842,9 @@ impl MediaSender {
             .video_bytes
             .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
         self.stats.wire_bytes = self.stats.wire_bytes.saturating_add(wire);
+        if job.key_qp.is_some() && encoded.key {
+            self.begin_sharp_start(frame_id, out.get(..data_count).unwrap_or_default());
+        }
         Ok(out)
     }
 
@@ -2936,6 +3068,7 @@ impl MediaSender {
                 bps.min(self.cfg.max_bps)
             ));
         }
+        self.report_sharp_start(now, &update.packets, &input.feedback);
         self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
@@ -3302,6 +3435,7 @@ impl MediaSender {
         if matches!(intent, Intent::RecoverAbandoned | Intent::RecoverUnverified) {
             self.notify_reference_recovery(event.id);
         }
+        self.settle_sharp_start(now, event);
         // 到期没有收到控制报，不能结束关键帧送达测量。
         if event.result == Outcome::Unconfirmed {
             return;

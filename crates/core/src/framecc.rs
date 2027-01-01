@@ -914,6 +914,10 @@ impl RateEstimator for FrameCc {
         self.on_sample(Sample::Probed(capacity_bps / 8));
     }
 
+    fn on_start_train(&mut self, link_bps: u64, span_us: u64) {
+        self.on_sample(Sample::Capacity(link_bps / 8, span_us));
+    }
+
     fn state_line(&self) -> Option<String> {
         Some(format!(
             "frame-v1 容量 {} kbps，节奏 {}‰，抖动 {} ms",

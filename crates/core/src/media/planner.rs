@@ -774,6 +774,9 @@ impl MediaSender {
             && demand.encoder
             && !demand.loss_notice
             && demand.refresh == super::Refresh::default();
+        if demand.changed && !encoding {
+            self.yield_sharp_start(now);
+        }
         let path = self.path_budget(self.clock);
         let grant = path.grant(pacer);
         let pacing_bps = self.pacing_bps(pacing);

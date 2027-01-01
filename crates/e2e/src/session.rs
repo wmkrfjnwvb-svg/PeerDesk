@@ -618,6 +618,9 @@ impl<'a> Pair<'a> {
         if s.native_start {
             tx.start_at_native_size();
         }
+        if s.sharp_start {
+            tx.set_sharp_start(true);
+        }
         tx.set_light_slots(s.light_slots);
         tx.set_steady_slots(s.steady_slots);
         tx.set_slow_decode(s.slow_decode);

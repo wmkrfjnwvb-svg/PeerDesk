@@ -50,6 +50,8 @@ pub(super) struct FeedbackUpdate {
     pub observation: Option<FrameObservation>,
     /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
     pub newer_gap: bool,
+    /// 本次报告逐包对账的结果，给清晰起步看自己的首帧（见 [`super::sharp_start`]）。
+    pub packets: Vec<crate::cc::report::PacketResult>,
 }
 
 /// 原有的单向画像转换。只消费区间损耗，不从某帧缺片或超时推断拥塞。
@@ -211,6 +213,7 @@ impl Network {
         self.arrivals = Arrivals::Empty;
         self.advancing = false;
         let previous = self.frame_observation();
+        let mut resolved = Vec::new();
         let effects = report.map_or_else(Effects::default, |report| {
             let new_range = self.attempts.after_frontier(report.base_seq);
             let packets = self
@@ -250,6 +253,7 @@ impl Network {
             }
             self.service.report(now, &packets);
             self.estimator.on_report(now, &packets, rtt_us);
+            resolved = packets;
             self.effects()
         });
         let current = self.frame_observation();
@@ -260,6 +264,7 @@ impl Network {
             newer_gap: current
                 .zip(self.history.latest_original_gap())
                 .is_some_and(|(s, gap)| gap > (s.sent_at, s.frame)),
+            packets: resolved,
         }
     }
 
@@ -409,6 +414,10 @@ impl Network {
 
     pub fn legacy_probe(&mut self, now: Time, bps: u64) {
         self.estimator.on_start_probe(now, bps);
+    }
+
+    pub fn start_train(&mut self, link_bps: u64, span_us: u64) {
+        self.estimator.on_start_train(link_bps, span_us);
     }
 
     pub fn observe_delivery(&mut self) {

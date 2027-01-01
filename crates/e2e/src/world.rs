@@ -264,6 +264,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         probe_ids,
         band_samples,
         native_start,
+        sharp_start,
         light_slots,
         steady_slots,
         arrival_jitter,
@@ -358,6 +359,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     // 原尺寸起步对照只在打开时写，老世界的哈希不变
     if *native_start {
         w.put_bool("native_start", true)?;
+    }
+    if *sharp_start {
+        w.put_bool("sharp_start", true)?;
     }
     if *light_slots {
         w.put_bool("light_slots", true)?;
@@ -497,6 +501,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let probe_ids = kv.take_bool("probe_ids")?;
     let band_samples = kv.has("band_samples") && kv.take_bool("band_samples")?;
     let native_start = kv.has("native_start") && kv.take_bool("native_start")?;
+    let sharp_start = kv.has("sharp_start") && kv.take_bool("sharp_start")?;
     let light_slots = kv.has("light_slots") && kv.take_bool("light_slots")?;
     let steady_slots = !kv.has("steady_slots") || kv.take_bool("steady_slots")?;
     let arrival_jitter = kv.has("arrival_jitter") && kv.take_bool("arrival_jitter")?;
@@ -581,6 +586,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.probe_ids = probe_ids;
     s.band_samples = band_samples;
     s.native_start = native_start;
+    s.sharp_start = sharp_start;
     s.light_slots = light_slots;
     s.steady_slots = steady_slots;
     s.arrival_jitter = arrival_jitter;
@@ -1349,6 +1355,17 @@ mod tests {
         assert!(!back.decode_feedback && !back.slow_decode && !back.decode_pacing);
         assert_eq!(to_text(&back).unwrap(), text);
         assert!(from_text(&text.replace("5000000/200", "5000000")).is_err());
+    }
+
+    #[test]
+    fn sharp_start_is_written_only_when_on() {
+        let mut s = Scenario::fixed("sharp", phases());
+        assert!(!to_text(&s).unwrap().contains("sharp_start"));
+        s.sharp_start = true;
+        let text = to_text(&s).unwrap();
+        let back = from_text(&text).unwrap();
+        assert!(back.sharp_start);
+        assert_eq!(to_text(&back).unwrap(), text);
     }
 
     #[test]

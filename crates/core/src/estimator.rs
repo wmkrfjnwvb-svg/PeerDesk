@@ -860,6 +860,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 起步探测测得链路容量至少 `capacity_bps`：码率直接定到它的安全比例（升降都按它）。
     fn on_start_probe(&mut self, _now: Time, _capacity_bps: u64) {}
 
+    /// 会话开头背靠背的一串原片直接量到了链路速率（不受自己的节奏限制，可升可降）：
+    /// `link_bps` 是到达速率，`span_us` 是到达跨度（见 `media::sharp_start`）。
+    fn on_start_train(&mut self, _link_bps: u64, _span_us: u64) {}
+
     /// 一行状态（诊断日志用）。
     fn state_line(&self) -> Option<String> {
         None

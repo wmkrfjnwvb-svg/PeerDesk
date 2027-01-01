@@ -423,6 +423,8 @@ pub struct Scenario {
     /// 对照试验：首帧按原尺寸编，不从半分辨率起步
     /// （见 [`peerdesk_core::media::MediaSender::start_at_native_size`]），默认关。
     pub native_start: bool,
+    /// 清晰起步试验（见 [`peerdesk_core::media::MediaSender::set_sharp_start`]），默认关。
+    pub sharp_start: bool,
     /// 小帧少付间隔试验（见 [`peerdesk_core::media::MediaSender::set_light_slots`]），默认关。
     pub light_slots: bool,
     /// 迟到的帧不推迟后面的节拍（见 [`peerdesk_core::media::MediaSender::set_steady_slots`]）。默认打开（和产品一样），
@@ -516,6 +518,7 @@ impl Scenario {
             probe_ids: true,
             band_samples: false,
             native_start: false,
+            sharp_start: false,
             light_slots: false,
             steady_slots: true,
             arrival_jitter: false,
@@ -2096,6 +2099,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if s.native_start {
         model.push_str(" native-start");
+    }
+    if s.sharp_start {
+        model.push_str(" sharp-start");
     }
     if s.light_slots {
         model.push_str(" light-slots");

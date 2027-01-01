@@ -98,6 +98,17 @@ impl Flight {
         }
     }
 
+    /// 发送端自己撤掉最早的这一帧（清晰起步退回时用）。不是它就不动。
+    pub(super) fn withdraw(&mut self, id: u32) -> Option<Settlement> {
+        if self.0.front()?.pending.id != id {
+            return None;
+        }
+        self.0.pop_front().map(|_| Settlement {
+            id,
+            result: Outcome::Abandoned,
+        })
+    }
+
     pub(super) fn frames(&self) -> impl DoubleEndedIterator<Item = &Pending> {
         self.0.iter().map(|frame| &frame.pending)
     }
