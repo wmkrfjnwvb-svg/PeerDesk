@@ -12,6 +12,9 @@ server_name=${name/peerdesk-/peerdesk-server-}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 cargo build --release -p peerdesk -p peerdesk-server
+# 干净的 Windows 上没有 VC++ 运行库：exe 依赖它就不打包
+python scripts/check-windows-imports.py --self-test
+python scripts/check-windows-imports.py target/release/peerdesk.exe target/release/peerdesk-server.exe
 stage="target/package/$name"
 rm -rf "$stage" && mkdir -p "$stage"
 cp target/release/peerdesk.exe "$stage/"
