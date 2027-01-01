@@ -464,6 +464,9 @@ pub struct Scenario {
     /// 最后一帧没有回音就重发一片（见 [`peerdesk_core::media::MediaSender::set_tail_probe`]）。默认关，
     /// 环境变量 `PEERDESK_TAIL_PROBE=1` 打开做对照；世界文件里没写就是关。
     pub tail_probe: bool,
+    /// 随机丢包不当限速器（见 [`peerdesk_core::media::MediaSender::set_limiter_proof`]）。默认关，
+    /// 环境变量 `PEERDESK_LIMITER_PROOF=1` 打开做对照；世界文件里没写就是关。
+    pub limiter_proof: bool,
     /// 大片变化的帧占线短一些（见 [`peerdesk_core::media::MediaSender::set_short_changes`]）。默认关，
     /// 环境变量 `PEERDESK_SHORT_CHANGES=1` 打开做对照；世界文件里没写就是关。
     pub short_changes: bool,
@@ -498,6 +501,7 @@ impl Scenario {
             slow_decode: decode_adapt,
             decode_pacing: decode_adapt,
             small_copies: std::env::var("PEERDESK_SMALL_COPY").is_ok_and(|v| v != "0"),
+            limiter_proof: std::env::var("PEERDESK_LIMITER_PROOF").is_ok_and(|v| v != "0"),
             short_changes: std::env::var("PEERDESK_SHORT_CHANGES").is_ok_and(|v| v != "0"),
             tail_probe: std::env::var("PEERDESK_TAIL_PROBE").is_ok_and(|v| v != "0"),
             ..Self::fixed(name, phases)
@@ -550,6 +554,7 @@ impl Scenario {
             small_copies: false,
             tail_probe: false,
             short_changes: false,
+            limiter_proof: false,
         }
     }
 }
@@ -2144,6 +2149,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if s.short_changes {
         model.push_str(" short-changes");
+    }
+    if s.limiter_proof {
+        model.push_str(" limiter-proof");
     }
     // 真机解码耗时、exact 同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(

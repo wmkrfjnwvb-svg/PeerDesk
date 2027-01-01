@@ -1262,6 +1262,11 @@ impl Accepted {
         let on = |name| switched(std::env::var(name).ok().as_deref(), TAIL_LOSS_DEFAULT);
         media.set_small_copies(on("PEERDESK_SMALL_COPY"));
         media.set_tail_probe(on("PEERDESK_TAIL_PROBE"));
+        // 随机丢包不当限速器，大帧不因此慢发
+        media.set_limiter_proof(switched(
+            std::env::var("PEERDESK_LIMITER_PROOF").ok().as_deref(),
+            LIMITER_PROOF_DEFAULT,
+        ));
         media.set_short_changes(switched(
             std::env::var("PEERDESK_SHORT_CHANGES").ok().as_deref(),
             SHORT_CHANGES_DEFAULT,
@@ -2366,6 +2371,9 @@ fn decode_adapt(value: Option<&str>) -> bool {
 
 /// 没设环境变量 `PEERDESK_SMALL_COPY`、`PEERDESK_TAIL_PROBE` 时，小帧丢失的两种补法开不开。
 const TAIL_LOSS_DEFAULT: bool = false;
+
+/// 没设环境变量 `PEERDESK_LIMITER_PROOF` 时，给大帧限速之前要不要先排除随机丢包。
+const LIMITER_PROOF_DEFAULT: bool = false;
 
 /// 没设环境变量 `PEERDESK_SHORT_CHANGES` 时，大片变化的帧占不占短一些的线。
 const SHORT_CHANGES_DEFAULT: bool = false;

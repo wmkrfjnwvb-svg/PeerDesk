@@ -10,6 +10,7 @@ mod drain;
 mod receipts;
 mod recovery;
 mod service_rate;
+pub(super) use service_rate::Cause;
 
 use crate::adaptive::Profile;
 use crate::cc::delivery;

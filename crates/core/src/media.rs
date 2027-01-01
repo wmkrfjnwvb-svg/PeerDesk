@@ -670,6 +670,8 @@ pub struct MediaSender {
     steady_slots: bool,
     /// 见 [`Self::set_short_changes`]。
     short_changes: bool,
+    /// 见 [`Self::set_limiter_proof`]。
+    limiter_proof: bool,
     timing: planner::Timing,
     cfg: SenderConfig,
     /// 编码器在这里时为 `Some`；放在别的线程时为 `None`，对它的通知攒在 `notes` 里随下一个任务带过去。
@@ -831,6 +833,7 @@ impl MediaSender {
             light_slots: false,
             steady_slots: false,
             short_changes: false,
+            limiter_proof: false,
             idle_probe: false,
             next_probe: None,
             probe_gap: IDLE_PROBE_FIRST_US.saturating_mul(2),
@@ -1544,6 +1547,14 @@ impl MediaSender {
     pub const fn set_steady_slots(&mut self, on: bool) {
         self.steady_slots = on;
         self.governor.set_steady_slots(on);
+    }
+
+    /// 密集丢包时，先确认是限速器丢的才给大帧分段限速，核心库默认关。
+    ///
+    /// 限速器有余额就不丢。空闲一会儿以后头几个包也按差不多的比例丢，就是和发送速率无关的随机丢包，
+    /// 量到的“放行量”只是自己发了多少，不能拿来限速。分不清时照旧。
+    pub const fn set_limiter_proof(&mut self, on: bool) {
+        self.limiter_proof = on;
     }
 
     /// 大片变化（视频、拖动）的帧按占线 10 毫秒定大小，不占满一个帧间隔，核心库默认关。

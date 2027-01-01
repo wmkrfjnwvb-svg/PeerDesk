@@ -3,6 +3,7 @@
 #[cfg(feature = "h264-plan-repair")]
 mod reference;
 
+use super::network::Cause;
 use super::{MediaSender, Outgoing, PacketKind};
 use crate::pacer::Pacer;
 use std::collections::BTreeSet;
@@ -77,8 +78,25 @@ impl MediaSender {
         }
         if bytes >= 100_000 {
             if let Some(bands) = self.network.frame_bands(now) {
+                let (cause, fates) = (bands.fates.cause(), bands.fates);
+                let account = format!(
+                    "有余额丢 {}/{}，没余额丢 {}/{}，说不准丢 {}/{}",
+                    fates.funded.lost,
+                    fates.funded.all,
+                    fates.broke.lost,
+                    fates.broke.all,
+                    fates.unsure.lost,
+                    fates.unsure.all
+                );
+                if self.limiter_proof && cause == Cause::Random {
+                    self.network.clear_limits();
+                    self.event(format!(
+                        "大帧不限速 frame={frame}：丢包和发送速率无关（{account}）"
+                    ));
+                    return None;
+                }
                 self.event(format!(
-                    "大帧带宽区间 frame={frame} burst_50ms_bps={}..{} sustained_bps={}..{}",
+                    "大帧带宽区间 frame={frame} burst_50ms_bps={}..{} sustained_bps={}..{} {cause:?}（{account}）",
                     bands.burst.0, bands.burst.1, bands.sustained.0, bands.sustained.1
                 ));
                 return Some(bands.limit(frame));
