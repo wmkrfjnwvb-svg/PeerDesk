@@ -638,6 +638,8 @@ impl<'a> Pair<'a> {
         tx.set_light_slots(s.light_slots);
         tx.set_steady_slots(s.steady_slots);
         tx.set_slow_decode(s.slow_decode);
+        tx.set_small_copies(s.small_copies);
+        tx.set_tail_probe(s.tail_probe);
         tx.set_decode_pacing(s.decode_pacing);
         #[cfg(all(feature = "h264-plan-clock", feature = "h264-scroll-strip"))]
         let policy = peerdesk_core::media::planner::Policy {
@@ -1474,6 +1476,9 @@ impl<'a> Pair<'a> {
             }
             if !self.pending && !self.encoding.busy() {
                 if let Some(packet) = self.tx.take_burst_tail(now, &self.pacer) {
+                    self.pacer.push(vec![packet]);
+                }
+                if let Some(packet) = self.tx.take_tail_probe(now, &self.pacer) {
                     self.pacer.push(vec![packet]);
                 }
             }

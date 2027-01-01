@@ -280,6 +280,8 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         decode_feedback,
         slow_decode,
         decode_pacing,
+        small_copies,
+        tail_probe,
     } = s;
     if *withhold_confirmations {
         return Err(WorldError::Format(
@@ -333,6 +335,12 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     }
     if !*decode_pacing {
         w.put_bool("decode_pacing", false)?;
+    }
+    if *small_copies {
+        w.put_bool("small_copies", true)?;
+    }
+    if *tail_probe {
+        w.put_bool("tail_probe", true)?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -490,6 +498,8 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     };
     let decode_feedback = !kv.has("decode_feedback") || kv.take_bool("decode_feedback")?;
     let slow_decode = !kv.has("slow_decode") || kv.take_bool("slow_decode")?;
+    let small_copies = kv.has("small_copies") && kv.take_bool("small_copies")?;
+    let tail_probe = kv.has("tail_probe") && kv.take_bool("tail_probe")?;
     let decode_pacing = !kv.has("decode_pacing") || kv.take_bool("decode_pacing")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
@@ -612,6 +622,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.decode_feedback = decode_feedback;
     s.slow_decode = slow_decode;
     s.decode_pacing = decode_pacing;
+    (s.small_copies, s.tail_probe) = (small_copies, tail_probe);
     Ok(s)
 }
 
@@ -956,6 +967,8 @@ mod tests {
             && std::env::var_os("PEERDESK_START_PROBE").is_none()
             && std::env::var_os("PEERDESK_STEADY_SLOTS").is_none()
             && std::env::var_os("PEERDESK_DECODE_ADAPT").is_none()
+            && std::env::var_os("PEERDESK_SMALL_COPY").is_none()
+            && std::env::var_os("PEERDESK_TAIL_PROBE").is_none()
         {
             assert_eq!(to_text(&n).unwrap(), to_text(&f).unwrap());
         }
@@ -1398,6 +1411,18 @@ mod tests {
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
         assert!(back.native_start);
+        assert_eq!(to_text(&back).unwrap(), text);
+    }
+
+    #[test]
+    fn tail_loss_switches_are_written_only_when_on() {
+        let mut s = Scenario::fixed("tail", phases());
+        let plain = to_text(&s).unwrap();
+        assert!(!plain.contains("small_copies") && !plain.contains("tail_probe"));
+        (s.small_copies, s.tail_probe) = (true, true);
+        let text = to_text(&s).unwrap();
+        let back = from_text(&text).unwrap();
+        assert!(back.small_copies && back.tail_probe);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 

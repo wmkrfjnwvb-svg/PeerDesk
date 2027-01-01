@@ -460,6 +460,12 @@ pub struct Scenario {
     pub slow_decode: bool,
     /// 按解码耗时提前留够帧间隔（见 [`peerdesk_core::media::MediaSender::set_decode_pacing`]），默认同上。
     pub decode_pacing: bool,
+    /// 丢过包后，一片装得下的小帧多发一份（见 [`peerdesk_core::media::MediaSender::set_small_copies`]）。默认关，
+    /// 环境变量 `PEERDESK_SMALL_COPY=1` 打开做对照；世界文件里没写就是关。
+    pub small_copies: bool,
+    /// 最后一帧没有回音就重发一片（见 [`peerdesk_core::media::MediaSender::set_tail_probe`]）。默认关，
+    /// 环境变量 `PEERDESK_TAIL_PROBE=1` 打开做对照；世界文件里没写就是关。
+    pub tail_probe: bool,
 }
 
 impl Scenario {
@@ -490,6 +496,8 @@ impl Scenario {
             steady_slots: std::env::var("PEERDESK_STEADY_SLOTS").map_or(true, |v| v != "0"),
             slow_decode: decode_adapt,
             decode_pacing: decode_adapt,
+            small_copies: std::env::var("PEERDESK_SMALL_COPY").is_ok_and(|v| v != "0"),
+            tail_probe: std::env::var("PEERDESK_TAIL_PROBE").is_ok_and(|v| v != "0"),
             ..Self::fixed(name, phases)
         }
     }
@@ -538,6 +546,8 @@ impl Scenario {
             decode_feedback: true,
             slow_decode: true,
             decode_pacing: true,
+            small_copies: false,
+            tail_probe: false,
         }
     }
 }
@@ -2126,6 +2136,12 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if s.session_fps != 0 {
         model.push_str(&format!(" session-fps-{}", s.session_fps));
+    }
+    if s.small_copies {
+        model.push_str(" small-copies");
+    }
+    if s.tail_probe {
+        model.push_str(" tail-probe");
     }
     // 真机解码耗时、exact 同理；fixed 看本机墙钟，指纹本来就不能比，身份保持原样
     if matches!(

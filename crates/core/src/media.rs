@@ -39,6 +39,7 @@ mod protection;
 mod reference;
 pub mod repair;
 pub mod reports;
+mod tail_loss;
 pub use flight::{Outcome, Pending, Settlement};
 use network::{Effects, FeedbackUpdate, Network};
 
@@ -380,6 +381,12 @@ pub struct SenderStats {
     pub resend_capped: u32,
     /// 重传请求里这个分片（原包或上一份重传）还在节奏器里排队、所以没有再排一份的分片数。
     pub resend_unsent: u32,
+    /// 一片装得下的帧多发的校验片数（见 [`MediaSender::set_small_copies`]）。
+    pub small_copies: u32,
+    /// 探尾重发的片数，以及其中确实补上了丢帧的次数（见 [`MediaSender::set_tail_probe`]）。
+    pub tail_probes: u32,
+    /// 见 [`Self::tail_probes`]。
+    pub tail_rescues: u32,
     /// 探测的流量和结论。
     pub probes: ProbeStats,
 }
@@ -688,6 +695,7 @@ pub struct MediaSender {
     preview: Option<preview::Encoder>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
     decode_cadence: decode_cadence::DecodeCadence,
+    tail_loss: tail_loss::TailLoss,
     rtt_us: u64,
     /// 纠错方式（握手协商）。
     fec: Fec,
@@ -798,6 +806,7 @@ impl MediaSender {
             preview: None,
             stage_identities: None,
             decode_cadence: decode_cadence::DecodeCadence::default(),
+            tail_loss: tail_loss::TailLoss::default(),
             rtt_us: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
@@ -2497,6 +2506,7 @@ impl MediaSender {
         self.startup.stop();
         self.network.path_changed(now);
         self.decode_cadence.reset_path(now);
+        self.tail_loss.reset_path();
         self.timing = planner::Timing::default();
         self.forecast = forecast::Forecast::default();
         for kept in &mut self.recent {
@@ -2851,6 +2861,7 @@ impl MediaSender {
                 header,
             });
         }
+        let ratio = self.small_ratio(now, data_count, ratio);
         let parity = match self.fec {
             Fec::Xor => parity_for(&packets, ratio),
             Fec::Rs => rs_parity_for(&packets, ratio),
@@ -2883,7 +2894,7 @@ impl MediaSender {
         } else {
             0
         };
-        let out: Vec<Outgoing> = packets
+        let mut out: Vec<Outgoing> = packets
             .into_iter()
             .chain(parity)
             .map(|p| {
@@ -2898,6 +2909,7 @@ impl MediaSender {
                 }
             })
             .collect();
+        self.add_small_copy(now, data_count, job.budget, &mut out);
         // 仅当唯一判丢的是紧邻的同源帧时，才有可能凭迟到的肯定回执
         // 证明上一次独立帧修复多余。不能据此撤销修复或确认新参考。
         let idle_repair = self.codec == Codec::H264
@@ -3234,6 +3246,7 @@ impl MediaSender {
         if let Some(ruling) = ruling {
             self.rule_sharp_start(now, ruling);
         }
+        self.observe_tail_loss(now, &input.feedback);
         self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
@@ -4404,6 +4417,7 @@ mod tests {
     mod sharp_flow;
     mod stage_feedback;
     mod startup;
+    mod tail_loss;
     #[cfg(feature = "network-trace")]
     mod trace_pipeline;
 

@@ -1258,6 +1258,10 @@ impl Accepted {
         let adapt = decode_adapt(std::env::var("PEERDESK_DECODE_ADAPT").ok().as_deref());
         media.set_slow_decode(adapt);
         media.set_decode_pacing(adapt);
+        // 一片装得下的小帧整帧丢掉时怎么补：丢过包就多发一份，最后一帧没有回音就重发一片
+        let on = |name| switched(std::env::var(name).ok().as_deref(), TAIL_LOSS_DEFAULT);
+        media.set_small_copies(on("PEERDESK_SMALL_COPY"));
+        media.set_tail_probe(on("PEERDESK_TAIL_PROBE"));
         // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
         media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
         // 双方都支持 RS 纠错时用它（老版本只认异或）
@@ -1643,6 +1647,9 @@ impl Accepted {
                     }
                     if !encoding && !pending_change {
                         if let Some(packet) = media.take_burst_tail(link.now(), &pacer) {
+                            pacer.push(vec![packet]);
+                        }
+                        if let Some(packet) = media.take_tail_probe(link.now(), &pacer) {
                             pacer.push(vec![packet]);
                         }
                     }
@@ -2349,9 +2356,16 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 /// 没设环境变量 `PEERDESK_DECODE_ADAPT` 时，要不要按控制端的解码耗时留帧间隔。数据见 docs/research/latency-phase1.md。
 const DECODE_ADAPT_DEFAULT: bool = true;
 
-/// 环境变量 `PEERDESK_DECODE_ADAPT` 的值：`0` 关，别的值开，没设按默认。
 fn decode_adapt(value: Option<&str>) -> bool {
-    value.map_or(DECODE_ADAPT_DEFAULT, |v| v != "0")
+    switched(value, DECODE_ADAPT_DEFAULT)
+}
+
+/// 没设环境变量 `PEERDESK_SMALL_COPY`、`PEERDESK_TAIL_PROBE` 时，小帧丢失的两种补法开不开。
+const TAIL_LOSS_DEFAULT: bool = false;
+
+/// 环境变量开关的值：`0` 关，别的值开，没设按默认。
+fn switched(value: Option<&str>, default: bool) -> bool {
+    value.map_or(default, |v| v != "0")
 }
 
 #[cfg(test)]
