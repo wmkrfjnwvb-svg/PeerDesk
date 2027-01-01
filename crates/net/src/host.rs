@@ -1244,6 +1244,10 @@ impl Accepted {
         media.set_start_probe(start_probe && caps.has(Caps::PROBE_TRAIN));
         // 迟到的帧不推迟后面的节拍。环境变量 PEERDESK_STEADY_SLOTS=0 关掉做对照
         media.set_steady_slots(std::env::var("PEERDESK_STEADY_SLOTS").map_or(true, |v| v != "0"));
+        // 控制端解码慢时按它的耗时留够帧间隔。两个开关只能同开同关：单开后一个，一帧解 50 毫秒以上时冻结更多
+        let adapt = decode_adapt(std::env::var("PEERDESK_DECODE_ADAPT").ok().as_deref());
+        media.set_slow_decode(adapt);
+        media.set_decode_pacing(adapt);
         // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
         media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
         // 双方都支持 RS 纠错时用它（老版本只认异或）
@@ -2332,9 +2336,24 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
     }
 }
 
+/// 没设环境变量 `PEERDESK_DECODE_ADAPT` 时，要不要按控制端的解码耗时留帧间隔。
+const DECODE_ADAPT_DEFAULT: bool = false;
+
+/// 环境变量 `PEERDESK_DECODE_ADAPT` 的值：`0` 关，别的值开，没设按默认。
+fn decode_adapt(value: Option<&str>) -> bool {
+    value.map_or(DECODE_ADAPT_DEFAULT, |v| v != "0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_adapt_follows_the_variable_then_the_default() {
+        assert!(!decode_adapt(Some("0")));
+        assert!(decode_adapt(Some("1")));
+        assert_eq!(decode_adapt(None), DECODE_ADAPT_DEFAULT);
+    }
 
     #[tokio::test]
     async fn cached_datagrams_cannot_starve_a_completed_operation() {
