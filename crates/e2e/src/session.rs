@@ -1417,7 +1417,7 @@ impl<'a> Pair<'a> {
         let pending = PendingEncode {
             budget: None,
             // 从随机流的副本取：占用主流的话，之后每一帧的编码耗时都和不提前编的那次对不上，没法逐帧比
-            ready: now.plus(sharp_key_us(clock.clone().next_us())),
+            ready: now.plus(sharp_key_us(clock.clone().next_at(now))),
             captured: now,
             timing: spare.timing(),
             job,
