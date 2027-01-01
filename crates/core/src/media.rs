@@ -31,6 +31,7 @@ pub mod budget;
 mod decode_cadence;
 mod feedback_in;
 mod flight;
+mod key_watch;
 mod network;
 mod overlap;
 #[cfg(feature = "h264-recovery-preview")]
@@ -4215,6 +4216,15 @@ impl MediaReceiver {
             parity: flags & FLAG_PARITY != 0,
             data: r.rest().to_vec(),
         };
+        if packet.header.ref_frame == packet.header.frame_id {
+            if let Some(hold) = &mut self.start_hold {
+                if let Some(place) =
+                    key_watch::Place::of(&packet.header, packet.parity, &packet.data)
+                {
+                    hold.on_key_packet(now, packet.header.frame_id, place);
+                }
+            }
+        }
         let requested = (self.rgb_hints.is_some()
             && self.reports
             && flags & reports::REQUEST_CONFIRMATION != 0)

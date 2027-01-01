@@ -9,13 +9,15 @@
 //! 状态机，每个状态都有出口和时限：
 //! - 看包（`Watching`）→ 带预告的首帧收齐 → 掂量；
 //! - 掂量（`Weighing`）：到够 [`TRAIN_PACKETS`] 个包，或等了 [`WEIGH_US`]，就下结论。再乐观也赶不上的立刻显示；
-//! - 等（`Holding`）：更新的画面来了 → 显示它；到了时限（不超过 [`HOLD_LIMIT_US`]）或用户在操作 → 显示手上的；
+//! - 等（`Holding`）：更新的画面来了 → 显示它；清晰帧的包丢得多、到得慢，推算到时限还收不齐
+//!   （[`super::key_watch`]）→ 不等了，显示手上的；到了时限（不超过 [`HOLD_LIMIT_US`]）或用户在操作 → 显示手上的；
 //! - 完（`Done`）。
 //!
 //! 显示由调用方做：出图后问 [`super::MediaReceiver::start_display`]，到点问
 //! [`super::MediaReceiver::release_start`]。仿真和控制端共用这一份判断。
 use crate::time::Time;
 
+use super::key_watch::{KeyWatch, Place};
 use super::sharp_start::{Span, MIN_SPAN_US, SHARP_QP};
 
 /// 包串有这么多个包（和 [`super::sharp_start::TRAIN`] 一样）；首帧的原片不够时由校验包补足。
@@ -188,6 +190,8 @@ pub(super) struct StartHold {
     kept: Option<u32>,
     /// 首帧之后收齐的最新一个粗帧。
     coarse: Option<u32>,
+    /// 等的那个清晰帧的包。
+    watch: Option<KeyWatch>,
     notes: Vec<String>,
 }
 
@@ -203,6 +207,7 @@ impl StartHold {
             decode_us: 0,
             kept: None,
             coarse: None,
+            watch: None,
             notes: Vec::new(),
         }
     }
@@ -224,6 +229,39 @@ impl StartHold {
         self.weigh(now);
     }
 
+    /// 等待期间，下一个关键帧（就是清晰帧）的每个包。推算到时限还收不齐就不再等，接着问 [`Self::release`]。
+    pub fn on_key_packet(&mut self, now: Time, frame: u32, place: Place) {
+        let State::Holding {
+            frame: first,
+            at,
+            until,
+        } = self.state
+        else {
+            return;
+        };
+        if frame == first {
+            return;
+        }
+        let watch = self.watch.get_or_insert_with(|| KeyWatch::new(now, frame));
+        if watch.frame != frame {
+            return;
+        }
+        watch.on_packet(now, place);
+        let Some(f) = watch.forecast(now).filter(|f| f.done > until) else {
+            return;
+        };
+        self.notes.push(format!(
+            "清晰起步：清晰帧赶不上，丢包 {}‰、还要补 {} 轮、每轮 {} ms，预计再等 {} ms 才收齐，时限只剩 {} ms；等了 {} ms，显示首帧",
+            f.loss_permille,
+            f.rounds,
+            f.repair_us / 1000,
+            f.done.since(now) / 1000,
+            until.since(now) / 1000,
+            now.since(at) / 1000
+        ));
+        self.state = State::Done;
+    }
+
     /// 一帧收齐了：取下预告。没有预告的第一帧说明发送端没打开，不等。
     pub fn on_frame(&mut self, now: Time, frame: u32, payload: &mut Vec<u8>) {
         let near = self
@@ -242,6 +280,7 @@ impl StartHold {
         {
             // 后来的帧收齐了，只差解码：这时换回半分辨率只会闪一下。像素是首帧的 4 倍，按两倍耗时让
             if frame != *first && now < *until {
+                self.watch = None;
                 let grace = self.decode_us.saturating_mul(2).min(DECODE_GRACE_US);
                 *until = (*until).max(now.plus(grace));
             }
@@ -515,6 +554,36 @@ mod tests {
         let last = h.next_at().unwrap();
         assert!(last <= until.plus(DECODE_GRACE_US));
         assert_eq!(h.release(last), Some(1), "解不出来也有时限");
+    }
+
+    #[test]
+    fn a_key_that_will_not_make_it_ends_the_hold_early() {
+        // 清晰帧 190 个原片，每包 0.9 ms；丢三分之一，补发一轮 60 ms
+        for (every, early) in [(0, false), (3, true)] {
+            let (mut h, now) = fed(8, 480);
+            assert_eq!(h.display(now, 1), Display::Hold);
+            let (until, start) = (h.next_at().unwrap(), now.plus(200_000));
+            let mut released = None;
+            for i in 0..190u64 {
+                let at = start.plus(i * 900);
+                let fixed = i.checked_sub(67).filter(|i| every > 0 && i % every == 0);
+                let fresh = (every == 0 || i % every != 0).then_some(i);
+                for index in fixed.into_iter().chain(fresh) {
+                    let place = Place {
+                        index: usize::try_from(index).unwrap(),
+                        originals: 190,
+                        parity: 0,
+                    };
+                    h.on_key_packet(at, 2, place);
+                }
+                released = released.or_else(|| h.release(at).map(|f| (f, at)));
+            }
+            assert_eq!(released.is_some(), early, "{released:?} {until:?}");
+            if let Some((frame, at)) = released {
+                assert!(frame == 1 && at > start && at < until, "{at:?}");
+                assert!(h.take_notes().iter().any(|n| n.contains("清晰帧赶不上")));
+            }
+        }
     }
 
     #[test]
