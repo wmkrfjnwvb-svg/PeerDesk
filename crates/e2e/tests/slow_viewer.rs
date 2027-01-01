@@ -2,7 +2,7 @@
 //!
 //! 世界是 20 Mbps、60 帧的办公操作，实机编码耗时分布，变化随机到达，真实 H.264。解码耗时是抽样表或常数乘倍数，
 //! 不看本机墙钟，同一份代码每次结果相同。仿真里解码完就算显示，不含屏幕刷新。
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::print_stdout)]
 
 use std::path::Path;
 
