@@ -11,8 +11,9 @@
 //! - 催确认（[`MediaSender::set_ack_probe`]）：最后一份回报丢在回来的路上时，收端已经显示了也没有别的包可回，
 //!   发送端只能等到期（250 ms 加两个往返，再加按最近收到的速率传完这一帧的时间）。普通帧到期会白补一个关键帧；
 //!   关键帧没确认时后面的画面全都等着，而刚才画面不动，那个速率只有几百 kbps，实机等了 1.5 秒。
-//!   改成静默一个往返加 [`WAIT_US`] 就重发一片，没有回音就把间隔加倍再发，直到确认或者到期。
-//!   它和探尾的分别：收端回过一部分、或者探尾已经发过一次，照样催。
+//!   改成静默一个往返加 [`WAIT_US`]、再加在途的字节按发送节奏要传的时间，就重发一片，
+//!   没有回音就把间隔加倍再发，直到确认或者到期。窄链路上不算传输时间会每帧都白催，把线占满。
+//!   它和探尾的分别：收端回过一部分、或者探尾已经发过一次，照样催。白催和白探一样把等待加倍。
 
 use super::{Feedback, FrameJob, MediaSender, Outgoing};
 use crate::pacer::Pacer;
@@ -68,6 +69,8 @@ struct Asked {
     first: Time,
     at: Time,
     times: u32,
+    /// 已经判过这一轮催得值不值。记录留着，结算这一帧时要用。
+    judged: bool,
 }
 
 #[derive(Debug)]
@@ -139,13 +142,17 @@ impl TailLoss {
                 *last = Some(now);
             }
         }
-        let Probe::Sent { frame, at } = self.state else {
-            return None;
+        let asked = self.asked.filter(|a| feedback.floor >= a.frame);
+        let sent = match (self.state, asked) {
+            (Probe::Sent { frame, at }, _) if feedback.floor >= frame => Some((frame, at)),
+            (_, Some(a)) if !a.judged => Some((a.frame, a.at)),
+            (Probe::Sent { .. } | Probe::Idle, _) => None,
         };
-        if feedback.floor < frame {
-            return None;
-        }
+        let (frame, at) = sent?;
         self.state = Probe::Idle;
+        if let Some(a) = self.asked.as_mut().filter(|a| a.frame <= frame) {
+            a.judged = true;
+        }
         if !feedback.confirms(frame) {
             return None;
         }
@@ -265,6 +272,7 @@ impl MediaSender {
         // 起步时在等第一个关键帧的确认，正要催；探测组已经发出去就不插进去
         let probing = self.start_probe.is_some_and(|p| p.started.is_some());
         let idle = pacer.is_empty() && !probing && self.pending_probe.is_none();
+        let idle = idle && self.tail_loss.calm() && self.network.recovery_drain(now).is_none();
         if !self.tail_loss.ack_probes || self.codec != Codec::H264 || !self.reports || !idle {
             return None;
         }
@@ -292,9 +300,12 @@ impl MediaSender {
             .asked
             .filter(|a| a.frame == frame && a.at >= heard);
         let times = earlier.map_or(0, |a| a.times);
+        let unsettled = self.flight.frames().map(|f| f.body_bytes).sum::<u64>();
+        let airtime = unsettled.saturating_mul(8_000_000) / self.pacing_bps(false).max(1);
         let wait = self
             .resend_after_us()
-            .saturating_add(WAIT_US)
+            .saturating_add(airtime)
+            .saturating_add(self.tail_loss.wait_us)
             .saturating_mul(1 << times.min(MAX_DOUBLINGS));
         if now.since(resent) < wait {
             return None;
@@ -309,6 +320,7 @@ impl MediaSender {
             first: earlier.map_or(now, |a| a.first),
             at: now,
             times: times.saturating_add(1),
+            judged: false,
         };
         Some((asked, least.fragment?))
     }

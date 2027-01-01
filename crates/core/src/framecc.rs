@@ -1104,6 +1104,9 @@ impl FrameCc {
             }
             let before = (self.capacity_bps, self.jitter_us);
             self.paired.original(closed.at, &span, self.jitter_us);
+            if let Some(rates) = Rates::measure(&span) {
+                self.size_proof.measured(rates.received);
+            }
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
                 self.apply_frame(closed.at, frame, &span, sample, rtt_us);

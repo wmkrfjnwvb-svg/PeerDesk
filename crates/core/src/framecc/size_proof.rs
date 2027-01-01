@@ -5,12 +5,15 @@
 //! 抖动加上去的时间和帧的大小无关，所以看这一帧按现在的估计本来要占线多久：不到一次可信的测量那么长就不算数。
 //! 门槛跟着估计走，1 Mbps 上一两 KB 的帧照样能降。
 //!
-//! 链路真的变窄、流量又超过它的时候会排队，这时小帧也算数；没超过就没有害处，等下一个大帧来量。
+//! 链路真的变窄时，每一帧都按同一个速率到：连着 [`AGREE`] 帧量到差不多的速率，小帧也算数。抖动只碰到个别帧，中间总有快的。
+//! 已经在排队、或者拉长了 [`DECISIVE_STRETCH_US`] 以上时照旧。
 
 use super::{Span, Time, DECISIVE_STRETCH_US, MIN_SPAN_US};
 
 /// 一帧开头那个包比最近最快的晚这么久，就是前面已经在排队。
 const QUEUED_US: u64 = 30_000;
+/// 连着这么多帧量到的速率都和前面的平均相差不到一半，就是链路的速率。
+const AGREE: u32 = 5;
 /// 最快的传输时间记多久。分两段轮换，实际记住 5 到 10 秒。
 const BASE_US: u64 = 5_000_000;
 /// 两端时钟不同，差值可能是负的，先加上它再减。
@@ -22,6 +25,8 @@ pub(super) struct SizeProof {
     /// 上一段和这一段里最快的传输时间（加过 [`CLOCK_SHIFT_US`]）。
     fastest: [Option<u64>; 2],
     turned: Option<Time>,
+    /// 连着几帧的速率差不多，以及它们的速率（字节每秒）。
+    agreed: (u32, u64),
 }
 
 impl SizeProof {
@@ -32,7 +37,21 @@ impl SizeProof {
     /// 这一帧能不能当“链路变窄”的证据。
     pub(super) fn accepts(&self, span: &Span, estimate_bps: u64, stretch_us: u64) -> bool {
         let airtime = span.received.saturating_mul(8_000_000) / estimate_bps.max(1);
-        !self.on || airtime >= MIN_SPAN_US || stretch_us >= DECISIVE_STRETCH_US || self.queued(span)
+        !self.on
+            || airtime >= MIN_SPAN_US
+            || stretch_us >= DECISIVE_STRETCH_US
+            || self.agreed.0 >= AGREE
+            || self.queued(span)
+    }
+
+    /// 又量到一帧的收包速率，分类之前调用。
+    pub(super) const fn measured(&mut self, bytes_per_s: u64) {
+        let (count, rate) = self.agreed;
+        self.agreed = if bytes_per_s.abs_diff(rate).saturating_mul(2) <= rate {
+            (count.saturating_add(1), rate.midpoint(bytes_per_s))
+        } else {
+            (1, bytes_per_s)
+        };
     }
 
     fn queued(&self, span: &Span) -> bool {
@@ -132,15 +151,30 @@ mod tests {
         burst(&mut c, 1, 100, 5_000, 3_200);
         assert!(c.capacity_bps() < 30_000_000, "大帧照旧");
 
+        // 队列每帧多排 5 毫秒，夹着快的，速率不一致。排到 30 毫秒之前不算
         let mut c = link(30_000_000, true);
-        // 队列每帧多排 5 毫秒。排到 30 毫秒之前不算
+        let gap = |frame| if frame % 3 == 0 { 500 } else { 9_000 };
         for frame in 1..=6 {
-            burst(&mut c, frame, 4, u64::from(frame) * 5_000, 9_000);
+            burst(&mut c, frame, 4, u64::from(frame) * 5_000, gap(frame));
         }
         assert_eq!(c.capacity_bps(), 30_000_000);
-        for frame in 7..=9 {
-            burst(&mut c, frame, 4, u64::from(frame) * 5_000, 9_000);
+        for frame in 7..=11 {
+            burst(&mut c, frame, 4, u64::from(frame) * 5_000, gap(frame));
         }
-        assert!(c.capacity_bps() < 22_000_000, "{}", c.capacity_bps());
+        assert!(c.capacity_bps() < 25_000_000, "{}", c.capacity_bps());
+    }
+
+    /// 链路真的窄到 4 Mbps：每一帧都按这个速率到，第五帧起算数。
+    #[test]
+    fn small_frames_that_all_arrive_at_the_same_rate_cut_a_wide_link() {
+        let mut c = link(30_000_000, true);
+        for frame in 1..=4 {
+            burst(&mut c, frame, 4, 5_000, 2_400);
+        }
+        assert_eq!(c.capacity_bps(), 30_000_000);
+        for frame in 5..=7 {
+            burst(&mut c, frame, 4, 5_000, 2_400);
+        }
+        assert!(c.capacity_bps() < 5_000_000, "{}", c.capacity_bps());
     }
 }

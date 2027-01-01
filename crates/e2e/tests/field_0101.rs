@@ -6,16 +6,24 @@
 
 use std::path::Path;
 
-use peerdesk_e2e::encode_output::Spread;
+use peerdesk_e2e::encode_output::{EncodeOutput, Spread};
 use peerdesk_e2e::{world::World, Action, Outcome, Scenario};
 
 fn runs(name: &str, seeds: u64) -> Vec<(Scenario, Outcome)> {
+    let seeds: Vec<u64> = (1..=seeds).collect();
+    runs_with(name, &seeds, |_| {})
+}
+
+/// 同上，指定种子，并在跑之前改一改设置。
+fn runs_with(name: &str, seeds: &[u64], change: fn(&mut Scenario)) -> Vec<(Scenario, Outcome)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/field-2027-01-01");
     let file = World::load(&dir.join(name)).unwrap_or_else(|e| panic!("读取世界失败：{e}"));
-    let workers: Vec<_> = (1..=seeds)
-        .map(|seed| {
+    let workers: Vec<_> = seeds
+        .iter()
+        .map(|&seed| {
             let mut s = file.scenario.clone();
             s.seed = seed;
+            change(&mut s);
             std::thread::spawn(move || {
                 let o = peerdesk_e2e::run(&s).unwrap_or_else(|e| panic!("仿真失败：{e}"));
                 (s, o)
@@ -39,9 +47,9 @@ fn ms(us: u64) -> f64 {
 }
 
 /// 每个字从交给编码器到成品被会话取走的中位（毫秒），各种子合起来。
-fn typing_encode_ms() -> f64 {
+fn typing_encode_ms(change: fn(&mut Scenario)) -> f64 {
     let mut all = Vec::new();
-    for (s, o) in runs("lan-typing.world", 2) {
+    for (s, o) in runs_with("lan-typing.world", &[1, 2], change) {
         let typed = o
             .stages
             .iter()
@@ -76,15 +84,27 @@ fn slowest_large_send_ms() -> f64 {
 /// 仿真偏低几毫秒到十毫秒：合成的打字每秒 20 个字，比真人密，提交间隔短。
 #[test]
 fn sparse_typing_on_a_mac_host_waits_for_the_encoder_like_the_field_log() {
-    let got = typing_encode_ms();
+    let got = typing_encode_ms(|_| {});
     assert!((35.0..60.0).contains(&got), "和日志对不上：{got} ms");
+}
+
+/// 反馈那个版本以后，回调唤醒默认打开了（`PEERDESK_VT_CALLBACK`）。
+fn wake_on_callback(s: &mut Scenario) {
+    s.encode_output = EncodeOutput::VtAsync;
+}
+
+/// 编完就取走，不再等节拍：38.9 → 32.3 毫秒，剩下的全是编码器自己的时间。
+#[test]
+fn waking_on_the_callback_leaves_only_the_encoder_time() {
+    let got = typing_encode_ms(wake_on_callback);
+    assert!(got <= 33.0, "编码加取走 {got} ms");
 }
 
 /// 目标：同一天 Windows 被控端（QSV）是 12.7 ms，Mac 连续提交时是 14 ms，加一次取走不该超过 30 ms。
 #[test]
-#[ignore = "今天达不到：Mac 硬编稀疏提交慢，成品又要等节拍才取走"]
+#[ignore = "今天达不到：取走的等待已经没有了，还剩 Mac 硬编稀疏提交慢，量到 32.3 毫秒"]
 fn sparse_typing_leaves_the_mac_encoder_within_30_ms() {
-    let got = typing_encode_ms();
+    let got = typing_encode_ms(wake_on_callback);
     assert!(got <= 30.0, "编码加取走 {got} ms");
 }
 
@@ -143,4 +163,53 @@ fn a_sharp_start_opens_a_mac_session_with_a_clear_picture() {
     let (first, clear) = mac_start_ms(true);
     assert!(clear <= 400.0, "清晰 {clear} ms");
     assert!(first >= clear, "先显示了粗的：{first} ms");
+}
+
+/// 每个种子最长的一次等待，取平均（毫秒）。
+fn mean_longest_wait_ms(change: fn(&mut Scenario)) -> f64 {
+    let outcomes = runs_with("lost-receipts.world", &[5, 7, 8, 9, 12], change);
+    let total: f64 = outcomes
+        .iter()
+        .map(|(s, o)| {
+            println!(
+                "种子 {}：最长等 {} ms，补关键帧 {}",
+                s.seed, o.max_wait_ms, o.recoveries
+            );
+            o.max_wait_ms
+        })
+        .sum();
+    total / 5.0
+}
+
+/// 画面已经到了，只是确认丢在回来的路上，后面的画面不该为它等到到期（日志里等了 1.5 秒，见 `set_ack_probe`）。
+/// 种子是 16 个里挑出来的丢了确认的那几个。种子 7 催的那一次也丢了，要等第二次（423 毫秒），所以看平均。
+#[test]
+fn a_lost_receipt_does_not_hold_back_the_next_picture() {
+    let before = mean_longest_wait_ms(|s| s.ack_probe = false);
+    assert!(before >= 450.0, "没有复现：{before} ms");
+    let after = mean_longest_wait_ms(|_| {});
+    assert!(after <= 270.0, "平均最长等了 {after} ms");
+}
+
+/// 容量估计往下降时的最低点（kbps）。
+fn lowest_capacity_kbps(change: fn(&mut Scenario)) -> u64 {
+    let lowered = |line: &String| {
+        let mut words = line.split_once("容量 ")?.1.split(' ');
+        let from: u64 = words.next()?.parse().ok()?;
+        let to: u64 = words.nth(1)?.parse().ok()?;
+        (to < from).then_some(to)
+    };
+    let outcomes = runs_with("lan-wakeups.world", &[2], change);
+    let lines = outcomes.iter().flat_map(|(_, o)| &o.trace);
+    lines.filter_map(lowered).min().unwrap_or(u64::MAX)
+}
+
+/// 100 Mbps 的局域网上，几 KB 的帧被晚醒的收端拉长几毫秒，容量不该掉到几 Mbps
+/// （日志里 30 → 4 Mbps，后面的大帧跟着慢发，见 `set_size_proof`）。
+#[test]
+fn late_wakeups_on_a_lan_do_not_collapse_the_capacity() {
+    let before = lowest_capacity_kbps(|s| (s.trace, s.size_proof) = (true, false));
+    assert!(before <= 5_000, "没有复现：{before} kbps");
+    let after = lowest_capacity_kbps(|s| s.trace = true);
+    assert!(after >= 20_000, "最低 {after} kbps");
 }

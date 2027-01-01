@@ -1,0 +1,33 @@
+# 局域网，收端常常晚醒几毫秒，小帧被拉长（2027-01-01 10:06:50）。来源和假设见同目录 README.md。
+world 1
+name field-0101-lan-wakeups
+width 1440
+height 900
+fps 60
+codec h264
+byte_model default
+encode_time mac-gap
+encode_output vt-poll
+decode_time direct
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 700000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+arrival_jitter 1
+phases 7
+phase.0 action=pointer frames=60
+phase.1 action=typing frames=420
+phase.2 action=scrolling frames=180
+phase.3 action=typing frames=180
+phase.4 action=maximizing frames=180
+phase.5 action=typing frames=180
+phase.6 action=video frames=180
+links 1
+link.0 at=0 delay_us=5000 jitter_us=3000 fifo_jitter=1 batch_us=0 loss_permille=0 rate_bps=100000000 max_queue_us=200000 up=1 spikes=5000:300:12000 doze=- busy=-

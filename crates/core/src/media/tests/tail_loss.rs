@@ -206,9 +206,9 @@ fn an_unconfirmed_key_frame_is_asked_about_with_doubling_gaps() {
     publish(&mut tx, 0, 4_000, &mut seq);
     tx.rtt_us = RTT;
     assert!(tx.key_pending());
-    // 一个往返加 20 毫秒是 70 毫秒，之后间隔 140、280
+    // 一个往返、20 毫秒、再加这一帧的传输时间，量到 75 毫秒；之后约两倍、四倍
     let times = asked_times(&mut tx, 0, 600_000, &mut seq);
-    assert_eq!(times, [70_000, 210_000, 490_000]);
+    assert_eq!(times, [75_000, 225_000, 520_000]);
     assert_eq!(tx.stats().ack_probes, 3);
     report(&mut tx, 610_000, 1, 0, 0);
     assert!(!tx.key_pending());
@@ -223,12 +223,12 @@ fn a_partial_receipt_restarts_the_wait_and_the_switch_turns_it_off() {
     tx.rtt_us = RTT;
     assert_eq!(
         asked_times(&mut tx, 0, 100_000, &mut seq),
-        [70_000],
+        [75_000],
         "先催一次"
     );
     tx.flight.report(Time(120_000), &[(1, 2)], &[]);
     let times = asked_times(&mut tx, 120_000, 400_000, &mut seq);
-    assert_eq!(times, [190_000, 330_000], "有新进展就从头等");
+    assert_eq!(times, [195_000, 345_000], "有新进展就从头等");
     tx.set_ack_probe(false);
     assert!(asked_times(&mut tx, 400_000, 1_000_000, &mut seq).is_empty());
 }
@@ -241,11 +241,30 @@ fn a_lost_receipt_does_not_make_the_link_look_slow() {
     tx.rtt_us = RTT;
     asked_times(&mut tx, 0, 300_000, &mut seq);
     let sent = Time(0);
-    assert_eq!(tx.delivery_us(Time(300_000), 1, sent), 70_000);
+    assert_eq!(tx.delivery_us(Time(300_000), 1, sent), 75_000);
     assert_eq!(
         tx.delivery_us(Time(100_000), 1, sent),
         100_000,
         "催完不到一个往返就来的是原来的回报"
     );
     assert_eq!(tx.delivery_us(Time(300_000), 2, sent), 300_000);
+}
+
+#[test]
+fn a_slow_link_is_given_time_to_carry_the_picture() {
+    let first = |bytes| {
+        let mut tx = ack_sender();
+        let mut seq = 0;
+        publish(&mut tx, 0, bytes, &mut seq);
+        tx.rtt_us = RTT;
+        let times = asked_times(&mut tx, 0, 2_000_000, &mut seq);
+        let extra = 36_000 * 8_000_000 / tx.pacing_bps(false);
+        (times.first().copied().unwrap_or(u64::MAX), extra)
+    };
+    let ((small, _), (large, extra)) = (first(4_000), first(40_000));
+    // 多等的就是多出来的 36 KB 的传输时间；每 5 毫秒问一次
+    assert!(
+        (large - small).abs_diff(extra) <= 5_000,
+        "{small} {large} {extra}"
+    );
 }

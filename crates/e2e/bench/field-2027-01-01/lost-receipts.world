@@ -1,0 +1,37 @@
+# 只有回程丢包（25%），关键帧和尾帧的确认会丢（2027-01-01 13:35:02）。来源和假设见同目录 README.md。
+world 1
+name field-0101-lost-receipts
+width 960
+height 600
+fps 60
+codec h264
+byte_model default
+encode_time field-hw
+encode_output blocking
+decode_time direct
+rng_layout 2
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 700000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+arrival_jitter 1
+phases 8
+phase.0 action=pointer frames=60
+phase.1 action=typing frames=240
+phase.2 action=idle frames=40
+phase.3 action=switching frames=20
+phase.4 action=typing frames=200
+phase.5 action=idle frames=40
+phase.6 action=scrolling frames=40
+phase.7 action=typing frames=200
+path.fwd policer=- capacity=const:45000000 queue_delay_us=200000 queue_bytes=- aqm=tail loss=none loss_first=0 delay=fixed:21500 jitter_us=2000 fifo_jitter=1 spikes=- doze=- busy=- batch_us=0
+path.rev policer=- capacity=const:45000000 queue_delay_us=200000 queue_bytes=- aqm=tail loss=ind:250000 loss_first=0 delay=fixed:21500 jitter_us=2000 fifo_jitter=1 spikes=- doze=- busy=- batch_us=0
+steps 0
+routes 0
+cross 0
