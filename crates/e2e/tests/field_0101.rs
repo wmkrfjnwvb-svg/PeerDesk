@@ -1,6 +1,6 @@
 //! 2027-01-01 实机反馈的两个复现：Mac 被控端打字慢、丢包网络上窗口最大化卡。世界和来源见 `bench/field-2027-01-01/`。
 //!
-//! 复现用的世界写死了当时产品的做法，所以量到的数要和日志对得上；目标值今天达不到，标了 `#[ignore]`，修好后打开。
+//! 复现用的世界写死了当时产品的做法，所以量到的数要和日志对得上；还达不到的目标标了 `#[ignore]`，修好后打开。
 //! 手动看每个种子：`cargo test -p peerdesk-e2e --release --test field_0101 -- --include-ignored --nocapture`
 #![allow(clippy::panic, clippy::unwrap_used, clippy::print_stdout)]
 
@@ -57,7 +57,7 @@ fn typing_encode_ms() -> f64 {
 /// 大帧（10 万字节以上，首图除外）从交给节奏器到最后一个原片发出，各种子里最长的（毫秒）。
 fn slowest_large_send_ms() -> f64 {
     let mut worst = 0;
-    for (s, o) in runs("lossy-maximize.world", 4) {
+    for (s, o) in runs("lossy-maximize.world", 6) {
         let large: Vec<u64> = o
             .sends
             .iter()
@@ -88,9 +88,9 @@ fn sparse_typing_leaves_the_mac_encoder_within_30_ms() {
     assert!(got <= 30.0, "编码加取走 {got} ms");
 }
 
-/// 目标：链路 45 Mbps，25 万字节的帧连校验片不到 70 ms 就能发完。日志里有一帧 24 万字节发了 1215 ms。
+/// 目标：链路 45 Mbps，25 万字节的帧连校验片不到 70 ms 就能发完。日志里有一帧 24 万字节发了 1215 ms：
+/// 固定比例的随机丢包被当成限速器，大帧按估出来的低速率发（见 `set_limiter_proof`）。
 #[test]
-#[ignore = "今天达不到：固定比例的随机丢包被当成限速器，大帧按估出来的低速率发"]
 fn random_loss_does_not_throttle_large_frames() {
     let got = slowest_large_send_ms();
     assert!(got <= 150.0, "最慢的大帧发了 {got} ms");

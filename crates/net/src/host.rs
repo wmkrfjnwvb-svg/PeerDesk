@@ -2370,10 +2370,10 @@ fn decode_adapt(value: Option<&str>) -> bool {
 }
 
 /// 没设环境变量 `PEERDESK_SMALL_COPY`、`PEERDESK_TAIL_PROBE` 时，小帧丢失的两种补法开不开。
-const TAIL_LOSS_DEFAULT: bool = false;
+const TAIL_LOSS_DEFAULT: bool = true;
 
 /// 没设环境变量 `PEERDESK_LIMITER_PROOF` 时，给大帧限速之前要不要先排除随机丢包。
-const LIMITER_PROOF_DEFAULT: bool = false;
+const LIMITER_PROOF_DEFAULT: bool = true;
 
 /// 没设环境变量 `PEERDESK_SHORT_CHANGES` 时，大片变化的帧占不占短一些的线。
 const SHORT_CHANGES_DEFAULT: bool = false;
@@ -2392,6 +2392,10 @@ mod tests {
         assert!(!decode_adapt(Some("0")));
         assert!(decode_adapt(Some("1")));
         assert!(decode_adapt(None), "产品默认开");
+        assert!(
+            !switched(Some("0"), TAIL_LOSS_DEFAULT) && !switched(Some("0"), LIMITER_PROOF_DEFAULT)
+        );
+        assert!(switched(None, TAIL_LOSS_DEFAULT) && switched(None, LIMITER_PROOF_DEFAULT));
     }
 
     #[tokio::test]

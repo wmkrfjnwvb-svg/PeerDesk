@@ -337,17 +337,17 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     if !*decode_pacing {
         w.put_bool("decode_pacing", false)?;
     }
-    if *small_copies {
-        w.put_bool("small_copies", true)?;
+    if !*small_copies {
+        w.put_bool("small_copies", false)?;
     }
-    if *tail_probe {
-        w.put_bool("tail_probe", true)?;
+    if !*tail_probe {
+        w.put_bool("tail_probe", false)?;
     }
     if *short_changes {
         w.put_bool("short_changes", true)?;
     }
-    if *limiter_proof {
-        w.put_bool("limiter_proof", true)?;
+    if !*limiter_proof {
+        w.put_bool("limiter_proof", false)?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -502,10 +502,10 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     };
     let decode_feedback = !kv.has("decode_feedback") || kv.take_bool("decode_feedback")?;
     let slow_decode = !kv.has("slow_decode") || kv.take_bool("slow_decode")?;
-    let small_copies = kv.has("small_copies") && kv.take_bool("small_copies")?;
-    let tail_probe = kv.has("tail_probe") && kv.take_bool("tail_probe")?;
+    let small_copies = !kv.has("small_copies") || kv.take_bool("small_copies")?;
+    let tail_probe = !kv.has("tail_probe") || kv.take_bool("tail_probe")?;
     let short_changes = kv.has("short_changes") && kv.take_bool("short_changes")?;
-    let limiter_proof = kv.has("limiter_proof") && kv.take_bool("limiter_proof")?;
+    let limiter_proof = !kv.has("limiter_proof") || kv.take_bool("limiter_proof")?;
     let decode_pacing = !kv.has("decode_pacing") || kv.take_bool("decode_pacing")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
@@ -1422,17 +1422,20 @@ mod tests {
     }
 
     #[test]
-    fn trial_switches_are_written_only_when_on() {
+    fn trial_switches_are_written_only_when_changed() {
         let mut s = Scenario::fixed("tail", phases());
         let plain = to_text(&s).unwrap();
         assert!(!plain.contains("small_copies") && !plain.contains("tail_probe"));
         assert!(!plain.contains("short_changes") && !plain.contains("limiter_proof"));
-        s.limiter_proof = true;
-        (s.small_copies, s.tail_probe, s.short_changes) = (true, true, true);
+        let back = from_text(&plain).unwrap();
+        assert!(back.small_copies && back.tail_probe && back.limiter_proof);
+        assert!(!back.short_changes);
+        (s.small_copies, s.tail_probe, s.limiter_proof) = (false, false, false);
+        s.short_changes = true;
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
-        assert!(back.small_copies && back.tail_probe && back.short_changes);
-        assert!(back.limiter_proof);
+        assert!(!back.small_copies && !back.tail_probe && !back.limiter_proof);
+        assert!(back.short_changes);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 
