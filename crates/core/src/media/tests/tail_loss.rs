@@ -135,14 +135,17 @@ fn small_frames_get_one_more_copy_only_after_a_recent_loss_without_a_queue() {
     let mut seq = 50;
     let mut count = |tx: &mut MediaSender, at, bytes| publish(tx, at, bytes, &mut seq).len();
     assert_eq!(count(&mut tx, 300_000, 300), 2, "没丢过包");
-    report(&mut tx, 360_000, 3, 0, 100);
+    report(&mut tx, 320_000, 3, 0, 100);
+    report(&mut tx, 340_000, 3, 0, 100);
+    assert_eq!(count(&mut tx, 350_000, 300), 2, "偶尔丢一两次不算");
+    report(&mut tx, 360_000, 4, 0, 100);
     assert_eq!(count(&mut tx, 400_000, 300), 3);
     assert_eq!(tx.stats().small_copies, 1);
     let many = count(&mut tx, 500_000, 2_000);
     assert_eq!(many, 3, "两片原片加一片校验，不多发");
-    report(&mut tx, 560_000, 5, 30_001, 100);
+    report(&mut tx, 560_000, 6, 30_001, 100);
     assert_eq!(count(&mut tx, 600_000, 300), 2, "在排队");
-    report(&mut tx, 660_000, 6, 0, 0);
+    report(&mut tx, 660_000, 7, 0, 0);
     assert_eq!(count(&mut tx, 700_000, 300), 3);
-    assert_eq!(count(&mut tx, 10_560_000, 300), 2, "十秒没再丢");
+    assert_eq!(count(&mut tx, 10_400_000, 300), 2, "十秒内不到三次");
 }

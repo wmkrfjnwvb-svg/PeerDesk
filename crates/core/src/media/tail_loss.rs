@@ -4,7 +4,7 @@
 //! 隔 100 毫秒打一个字就多等 100 毫秒再加一个往返，停下来的最后一帧要等到补清晰（约 233 毫秒）。
 //! 两个开关各自独立，核心库默认都关：
 //!
-//! - 多发一份（[`MediaSender::set_small_copies`]）：最近丢过包时，一片装得下的帧多发一份校验。
+//! - 多发一份（[`MediaSender::set_small_copies`]）：最近一直在丢包时，一片装得下的帧多发一份校验。
 //! - 探尾（[`MediaSender::set_tail_probe`]）：最后一帧过了一个往返加 [`WAIT_US`] 还没有任何回音，就重发它最小的一片。
 //!   TCP 的 RACK-TLP（RFC 8985 第 7.3 节）和 QUIC 的 PTO（RFC 9002 第 6.2 节）都是这样补尾部丢失的：
 //!   只发一个，计入在途，发了没用就把等待加倍。这里更保守：一帧最多一次，有排队就不发。
@@ -20,8 +20,10 @@ const WAIT_US: u64 = 20_000;
 const MAX_WAIT_US: u64 = 160_000;
 /// 排队超过这么久就是链路忙不过来，两种补法都停。
 const CALM_QUEUE_US: u32 = 30_000;
-/// 丢过一次包以后，小帧多发一份保持这么久。
+/// 这么久以内有 [`LOSSY_REPORTS`] 份反馈说丢了包，小帧才多发一份。偶尔丢一个包不算：400 kbps、丢包千分之三的
+/// 轨迹上只凭一次丢包就多发十秒，白占了本来就窄的带宽，冻结反而变多。
 const LOSS_MEMORY_US: u64 = 10_000_000;
+const LOSSY_REPORTS: usize = 3;
 
 /// 探尾的状态。下一次收到确认或者发了更新的帧就回到空闲。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +55,8 @@ enum Hold {
 pub(super) struct TailLoss {
     copies: bool,
     probes: bool,
-    /// 最近一次反馈说有丢包的时刻。
-    lost_at: Option<Time>,
+    /// 最近几次反馈说有丢包的时刻，旧的在前。
+    lost_at: [Option<Time>; LOSSY_REPORTS],
     /// 最近一份真收到了包的反馈里的排队。空反馈的排队恒为零，不算。
     queue_us: u32,
     state: Probe,
@@ -66,7 +68,7 @@ impl Default for TailLoss {
         Self {
             copies: false,
             probes: false,
-            lost_at: None,
+            lost_at: [None; LOSSY_REPORTS],
             queue_us: 0,
             state: Probe::Idle,
             wait_us: WAIT_US,
@@ -86,7 +88,7 @@ enum Verdict {
 impl TailLoss {
     /// 换了网络路径：旧路径上的丢包和排队都不算数。
     pub(super) fn reset_path(&mut self) {
-        (self.lost_at, self.queue_us) = (None, 0);
+        (self.lost_at, self.queue_us) = ([None; LOSSY_REPORTS], 0);
         (self.state, self.wait_us) = (Probe::Idle, WAIT_US);
     }
 
@@ -96,7 +98,12 @@ impl TailLoss {
 
     /// 现在一片装得下的帧要不要多发一份。
     fn protects(&self, now: Time) -> bool {
-        self.copies && self.calm() && self.lost_at.is_some_and(|t| now.since(t) < LOSS_MEMORY_US)
+        self.copies
+            && self.calm()
+            && self
+                .lost_at
+                .iter()
+                .all(|t| t.is_some_and(|t| now.since(t) < LOSS_MEMORY_US))
     }
 
     fn observe(&mut self, now: Time, feedback: &Feedback, rtt_us: u64) -> Option<Verdict> {
@@ -104,7 +111,10 @@ impl TailLoss {
             self.queue_us = feedback.queue_delay_us;
         }
         if feedback.loss_permille > 0 {
-            self.lost_at = Some(now);
+            self.lost_at.rotate_left(1);
+            if let Some(last) = self.lost_at.last_mut() {
+                *last = Some(now);
+            }
         }
         let Probe::Sent { frame, at } = self.state else {
             return None;
@@ -127,7 +137,7 @@ impl TailLoss {
 }
 
 impl MediaSender {
-    /// 最近丢过包、没有排队时，一片装得下的帧多发一份校验。核心库默认关。
+    /// 最近一直在丢包、没有排队时，一片装得下的帧多发一份校验。核心库默认关。
     /// 多发的这一份算在这一帧的预算里，装不下就不发。
     pub const fn set_small_copies(&mut self, on: bool) {
         self.tail_loss.copies = on;
