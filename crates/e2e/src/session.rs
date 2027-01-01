@@ -640,6 +640,7 @@ impl<'a> Pair<'a> {
         tx.set_slow_decode(s.slow_decode);
         tx.set_small_copies(s.small_copies);
         tx.set_tail_probe(s.tail_probe);
+        tx.set_short_changes(s.short_changes);
         tx.set_decode_pacing(s.decode_pacing);
         #[cfg(all(feature = "h264-plan-clock", feature = "h264-scroll-strip"))]
         let policy = peerdesk_core::media::planner::Policy {

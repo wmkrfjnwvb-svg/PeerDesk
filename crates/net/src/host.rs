@@ -1262,6 +1262,10 @@ impl Accepted {
         let on = |name| switched(std::env::var(name).ok().as_deref(), TAIL_LOSS_DEFAULT);
         media.set_small_copies(on("PEERDESK_SMALL_COPY"));
         media.set_tail_probe(on("PEERDESK_TAIL_PROBE"));
+        media.set_short_changes(switched(
+            std::env::var("PEERDESK_SHORT_CHANGES").ok().as_deref(),
+            SHORT_CHANGES_DEFAULT,
+        ));
         // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
         media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
         // 双方都支持 RS 纠错时用它（老版本只认异或）
@@ -2362,6 +2366,9 @@ fn decode_adapt(value: Option<&str>) -> bool {
 
 /// 没设环境变量 `PEERDESK_SMALL_COPY`、`PEERDESK_TAIL_PROBE` 时，小帧丢失的两种补法开不开。
 const TAIL_LOSS_DEFAULT: bool = false;
+
+/// 没设环境变量 `PEERDESK_SHORT_CHANGES` 时，大片变化的帧占不占短一些的线。
+const SHORT_CHANGES_DEFAULT: bool = false;
 
 /// 环境变量开关的值：`0` 关，别的值开，没设按默认。
 fn switched(value: Option<&str>, default: bool) -> bool {

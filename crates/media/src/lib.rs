@@ -125,6 +125,12 @@ const STARTUP_FRAMES: u32 = 60;
 const WIDE_BPS: u64 = 8_000_000;
 /// 开了以后码率低于这个才关（滞回）：11-30 局域网日志里码率在 8 Mbps 上下来回，上限开关切了 38 次。
 const WIDE_OFF_BPS: u64 = 5_000_000;
+/// 大片变化的帧最多占线这么久（见 `H264Encoder::short_change`）。
+const SHORT_CHANGE_US: u64 = 10_000;
+/// 变化按细节算占画面的多少（千分比）以上才收紧。打字、滚动几行都在这以下。
+const SHORT_CHANGE_AREA_PERMILLE: u64 = 30;
+/// 收紧时 QP 最多抬到这里，再往上视频就看得出变糊了。
+const SHORT_CHANGE_MAX_QP: u8 = 20;
 /// 最小 QP：补清晰时能达到的画质上限。
 const MIN_QP: u8 = qp::MIN_QP;
 #[cfg(feature = "soft")]
@@ -1439,6 +1445,8 @@ pub struct H264Encoder {
     refine_rate: Option<u64>,
     retry_refine: bool,
     burst_limit: Option<usize>,
+    /// 大片变化的帧占线短一些（见 [`Self::short_change`]）。
+    short_changes: bool,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
     /// 发送端给的链路码率（bit/s，见 [`Pace::link_bps`]）：补清晰一帧最多补多少按它算（见 [`Self::refine_step`]）。
@@ -1584,6 +1592,7 @@ impl H264Encoder {
             refine_rate: None,
             retry_refine: false,
             burst_limit: None,
+            short_changes: false,
             rate_bps: None,
             link_bps: None,
             area: content::AreaSampler::new(),
@@ -2514,7 +2523,7 @@ impl H264Encoder {
         );
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
-        let choice = match self.coarse_qp.take() {
+        let mut choice = match self.coarse_qp.take() {
             Some(q) => qp::Choice {
                 source: "override",
                 candidate: q,
@@ -2535,6 +2544,21 @@ impl H264Encoder {
                 .qp
                 .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
         };
+        if kind == qp::Kind::Change && choice.source != "override" {
+            if let Some(short) = self.short_change(target, area.map(|a| a.by_detail)) {
+                let budget = qp::Budget {
+                    target: short,
+                    ..qp_budget
+                };
+                let shorter =
+                    self.qp
+                        .choose(kind, budget, pixels, area.map(|a| a.by_detail), moved);
+                let q = shorter.qp.min(SHORT_CHANGE_MAX_QP);
+                if q > choice.qp {
+                    (choice.qp, choice.source) = (q, "short");
+                }
+            }
+        }
         let plan = encode_log::Plan {
             kind,
             fresh,
@@ -3009,6 +3033,15 @@ impl H264Encoder {
             .map(|bps| bps.saturating_mul(REFINE_STEP_US) / 8_000_000)
     }
 
+    /// 大片变化的帧按 [`SHORT_CHANGE_US`] 占线该有多大；不收紧（没打开、变化小、本来就更小）时为 `None`。
+    fn short_change(&self, target: u64, area_permille: Option<u64>) -> Option<u64> {
+        if !self.short_changes || area_permille? < SHORT_CHANGE_AREA_PERMILLE {
+            return None;
+        }
+        let bytes = self.link_bps?.saturating_mul(SHORT_CHANGE_US) / 8_000_000;
+        (bytes < target).then_some(bytes)
+    }
+
     fn restore_fits(&self, bytes: usize, budget: usize, key_allowed: u64) -> bool {
         bytes
             .checked_add(peerdesk_core::video::FRAME_HEADER_LEN)
@@ -3264,6 +3297,10 @@ impl VideoEncoder for H264Encoder {
             qp: self.qp.fresh(),
             ..Self::with_max_bps(self.fps, self.max_bps)
         }))
+    }
+
+    fn set_short_changes(&mut self, on: bool) {
+        self.short_changes = on;
     }
 
     fn set_burst_limit(&mut self, bytes: Option<usize>) {

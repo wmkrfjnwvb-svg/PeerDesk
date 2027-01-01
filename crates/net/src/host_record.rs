@@ -296,6 +296,7 @@ mod tests {
             burst_limit: None,
             key_qp: None,
             direct_refine: false,
+            short_changes: false,
             retry_refine: false,
             lost: Vec::new(),
             feedback: None,

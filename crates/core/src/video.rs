@@ -242,6 +242,9 @@ pub trait VideoEncoder: Send {
     /// 只约束估算目标，实际大小由编码器和图像内容决定。
     fn set_burst_limit(&mut self, _bytes: Option<usize>) {}
 
+    /// 大片变化的帧按更短的占线时间定大小（见 [`crate::media::MediaSender::set_short_changes`]）。
+    fn set_short_changes(&mut self, _on: bool) {}
+
     /// 仅本任务可以复核一档因额度不足而停下的静止细化。
     fn set_refine_retry(&mut self, _retry: bool) {}
 

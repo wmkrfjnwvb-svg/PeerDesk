@@ -494,6 +494,8 @@ pub struct FrameJob {
     pub key_qp: Option<u8>,
     /// 链路空着时补清晰一步到位（见 [`MediaSender::set_direct_refine`]）。
     pub direct_refine: bool,
+    /// 见 [`MediaSender::set_short_changes`]。
+    pub short_changes: bool,
     /// 新的可用带宽足够支付上次静止画面未能启动的一档。
     pub retry_refine: bool,
     /// 上次之后判定丢失的帧。
@@ -569,6 +571,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_burst_limit(job.burst_limit);
     encoder.set_key_qp(job.key_qp);
     encoder.set_direct_refine(job.direct_refine);
+    encoder.set_short_changes(job.short_changes);
     encoder.set_refine_retry(job.retry_refine);
     encoder.set_service_budget(job.service);
     encoder.set_pace(Pace {
@@ -665,6 +668,8 @@ pub struct MediaSender {
     light_slots: bool,
     /// 节拍不随迟到帧推迟的试验（见 [`Self::set_steady_slots`]）。
     steady_slots: bool,
+    /// 见 [`Self::set_short_changes`]。
+    short_changes: bool,
     timing: planner::Timing,
     cfg: SenderConfig,
     /// 编码器在这里时为 `Some`；放在别的线程时为 `None`，对它的通知攒在 `notes` 里随下一个任务带过去。
@@ -825,6 +830,7 @@ impl MediaSender {
             reports: false,
             light_slots: false,
             steady_slots: false,
+            short_changes: false,
             idle_probe: false,
             next_probe: None,
             probe_gap: IDLE_PROBE_FIRST_US.saturating_mul(2),
@@ -1543,6 +1549,14 @@ impl MediaSender {
     pub const fn set_steady_slots(&mut self, on: bool) {
         self.steady_slots = on;
         self.governor.set_steady_slots(on);
+    }
+
+    /// 大片变化（视频、拖动）的帧按占线 10 毫秒定大小，不占满一个帧间隔，核心库默认关。
+    ///
+    /// 20 Mbps 上 60 帧的视频每帧都按一个帧间隔（约 16 毫秒）定大小，画面出来得晚在排线上。打开后变化占到画面
+    /// 百分之三以上的帧才收紧，QP 最多抬到 20（仍然清晰）；打字、滚动几行这样的小变化照旧，停下来以后的补清晰也照旧。
+    pub const fn set_short_changes(&mut self, on: bool) {
+        self.short_changes = on;
     }
 
     pub(super) fn change_due(&self, now: Time) -> bool {
@@ -2476,6 +2490,7 @@ impl MediaSender {
             burst_limit: plan.burst_limit,
             key_qp: self.arm_sharp_key(now),
             direct_refine: self.direct_refine,
+            short_changes: self.short_changes,
             retry_refine,
             lost,
             feedback,

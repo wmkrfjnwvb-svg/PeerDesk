@@ -282,6 +282,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         decode_pacing,
         small_copies,
         tail_probe,
+        short_changes,
     } = s;
     if *withhold_confirmations {
         return Err(WorldError::Format(
@@ -341,6 +342,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     }
     if *tail_probe {
         w.put_bool("tail_probe", true)?;
+    }
+    if *short_changes {
+        w.put_bool("short_changes", true)?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -500,6 +504,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let slow_decode = !kv.has("slow_decode") || kv.take_bool("slow_decode")?;
     let small_copies = kv.has("small_copies") && kv.take_bool("small_copies")?;
     let tail_probe = kv.has("tail_probe") && kv.take_bool("tail_probe")?;
+    let short_changes = kv.has("short_changes") && kv.take_bool("short_changes")?;
     let decode_pacing = !kv.has("decode_pacing") || kv.take_bool("decode_pacing")?;
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
@@ -623,6 +628,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.slow_decode = slow_decode;
     s.decode_pacing = decode_pacing;
     (s.small_copies, s.tail_probe) = (small_copies, tail_probe);
+    s.short_changes = short_changes;
     Ok(s)
 }
 
@@ -969,6 +975,7 @@ mod tests {
             && std::env::var_os("PEERDESK_DECODE_ADAPT").is_none()
             && std::env::var_os("PEERDESK_SMALL_COPY").is_none()
             && std::env::var_os("PEERDESK_TAIL_PROBE").is_none()
+            && std::env::var_os("PEERDESK_SHORT_CHANGES").is_none()
         {
             assert_eq!(to_text(&n).unwrap(), to_text(&f).unwrap());
         }
@@ -1415,14 +1422,15 @@ mod tests {
     }
 
     #[test]
-    fn tail_loss_switches_are_written_only_when_on() {
+    fn trial_switches_are_written_only_when_on() {
         let mut s = Scenario::fixed("tail", phases());
         let plain = to_text(&s).unwrap();
         assert!(!plain.contains("small_copies") && !plain.contains("tail_probe"));
-        (s.small_copies, s.tail_probe) = (true, true);
+        assert!(!plain.contains("short_changes"));
+        (s.small_copies, s.tail_probe, s.short_changes) = (true, true, true);
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
-        assert!(back.small_copies && back.tail_probe);
+        assert!(back.small_copies && back.tail_probe && back.short_changes);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 
