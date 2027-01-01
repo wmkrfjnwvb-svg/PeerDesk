@@ -312,7 +312,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         EncodeOutput::VtAsync,
     ];
     let (mut seeds, mut frames, mut measures) = (1u64, None, None);
-    let (mut band, mut light, mut arrival) = (false, false, false);
+    let (mut light, mut arrival) = (false, false);
     let mut short = None;
     let (mut steady, mut session_fps) = (true, None);
     let (mut reporting, mut steps, mut decodes) = (true, Vec::new(), None);
@@ -333,7 +333,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("--decodes") => decodes = Some(std::fs::File::create(&value)?),
             Some("--measures") => measures = Some(std::fs::File::create(&value)?),
-            Some("--band") => band = switch(&value)?,
             Some("--light") => light = switch(&value)?,
             Some("--short") => short = Some(switch(&value)?),
             Some("--steady") => steady = switch(&value)?,
@@ -342,14 +341,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--seeds") => seeds = value.parse::<u64>()?.max(1),
             Some(_) | None => {
                 return Err(
-                    "选项只有 --encode、--view、--output、--band、--light、--short、--steady、--arrival、--session-fps、--decode-feedback、--decode-pacing、--slow-decode、--decode-steps、--frames、--decodes、--measures、--seeds"
+                    "选项只有 --encode、--view、--output、--light、--short、--steady、--arrival、--session-fps、--decode-feedback、--decode-pacing、--slow-decode、--decode-steps、--frames、--decodes、--measures、--seeds"
                         .into(),
                 )
             }
         }
     }
     if args.len() == 0 {
-        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--band on|off] [--light on|off] [--short on|off] [--steady on|off] [--arrival on|off] [--session-fps N] [--decode-feedback on|off] [--decode-pacing on|off] [--slow-decode on|off] [--decode-steps 列表] [--frames 文件] [--decodes 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
+        return Err("用法：encode_output [--encode 列表] [--view 列表] [--output 列表] [--light on|off] [--short on|off] [--steady on|off] [--arrival on|off] [--session-fps N] [--decode-feedback on|off] [--decode-pacing on|off] [--slow-decode on|off] [--decode-steps 列表] [--frames 文件] [--decodes 文件] [--measures 文件] [--seeds N] <文件.world>...".into());
     }
     let mut out = std::io::stdout().lock();
     let group = |n: &str| {
@@ -394,7 +393,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scenario.slow_decode = slow_decode;
                 scenario.decode_pacing = decode_pacing;
                 scenario.encode_output = output;
-                scenario.band_samples = band;
                 scenario.light_slots = light;
                 scenario.short_changes = short.unwrap_or(file.short_changes);
                 scenario.steady_slots = steady;

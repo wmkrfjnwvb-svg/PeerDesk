@@ -624,7 +624,6 @@ impl<'a> Pair<'a> {
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
-        tx.set_band_samples(s.band_samples);
         if s.native_start {
             tx.start_at_native_size();
         }

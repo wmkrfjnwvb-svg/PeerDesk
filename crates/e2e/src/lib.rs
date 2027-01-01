@@ -418,8 +418,6 @@ pub struct Scenario {
     /// 反馈里的探测结果带组号（产品里由握手的 `PROBE_ID` 决定；新版本之间都打开）。关掉是模拟对端是老版本：
     /// 反馈格式和探测行为照旧，没有运行中探测。
     pub probe_ids: bool,
-    /// 容量回落试验（见 [`peerdesk_core::media::MediaSender::set_band_samples`]），默认关。
-    pub band_samples: bool,
     /// 对照试验：首帧按原尺寸编，不从半分辨率起步
     /// （见 [`peerdesk_core::media::MediaSender::start_at_native_size`]），默认关。
     pub native_start: bool,
@@ -532,7 +530,6 @@ impl Scenario {
             start_probe: true,
             policy: ContentPolicy::OFFICE,
             probe_ids: true,
-            band_samples: false,
             native_start: false,
             sharp_start: false,
             switch_input: false,
@@ -2114,9 +2111,6 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.encode_output != encode_output::EncodeOutput::Blocking {
         model.push_str(" out-");
         model.push_str(s.encode_output.name());
-    }
-    if s.band_samples {
-        model.push_str(" band-samples");
     }
     if s.native_start {
         model.push_str(" native-start");

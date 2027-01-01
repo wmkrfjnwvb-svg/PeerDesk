@@ -262,7 +262,6 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         start_probe,
         policy,
         probe_ids,
-        band_samples,
         native_start,
         sharp_start,
         switch_input,
@@ -367,9 +366,6 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     w.put_bool("start_probe", *start_probe)?;
     w.put_bool("probe_ids", *probe_ids)?;
     // 容量回落试验只在打开时写
-    if *band_samples {
-        w.put_bool("band_samples", true)?;
-    }
     // 原尺寸起步对照只在打开时写，老世界的哈希不变
     if *native_start {
         w.put_bool("native_start", true)?;
@@ -522,7 +518,6 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let fec = kv.take_choice("fec", &FECS)?;
     let start_probe = kv.take_bool("start_probe")?;
     let probe_ids = kv.take_bool("probe_ids")?;
-    let band_samples = kv.has("band_samples") && kv.take_bool("band_samples")?;
     let native_start = kv.has("native_start") && kv.take_bool("native_start")?;
     let sharp_start = kv.has("sharp_start") && kv.take_bool("sharp_start")?;
     let switch_input = kv.has("switch_input") && kv.take_bool("switch_input")?;
@@ -609,7 +604,6 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.start_probe = start_probe;
     s.policy = policy;
     s.probe_ids = probe_ids;
-    s.band_samples = band_samples;
     s.native_start = native_start;
     s.sharp_start = sharp_start;
     s.switch_input = switch_input;
@@ -1431,17 +1425,6 @@ mod tests {
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
         assert!(back.small_copies && back.tail_probe && back.short_changes);
-        assert_eq!(to_text(&back).unwrap(), text);
-    }
-
-    #[test]
-    fn band_samples_are_written_only_when_on() {
-        let mut s = Scenario::fixed("band", phases());
-        assert!(!to_text(&s).unwrap().contains("band_samples"));
-        s.band_samples = true;
-        let text = to_text(&s).unwrap();
-        let back = from_text(&text).unwrap();
-        assert!(back.band_samples);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 

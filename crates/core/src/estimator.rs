@@ -795,10 +795,6 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         Vec::new()
     }
 
-    /// 容量回落试验，默认关。一帧的接收跨度够长、拉长的部分超过抖动时，实测速率落在估计的
-    /// 七成到十成之间也按容量样本平滑，不再丢弃。关着时估计可以一直停在真实带宽的 1.4 倍以内。
-    fn set_band_samples(&mut self, _on: bool) {}
-
     /// 取走最近测完的帧和探测组（会话记录用，只观察）。没有这个概念的估计器返回空。
     fn take_measures(&mut self) -> Vec<FrameMeasure> {
         Vec::new()
