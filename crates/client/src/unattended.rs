@@ -423,7 +423,9 @@ fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
             status.detail = format!("等待连接（{why}）");
         }
         // 启动检查失败后还会收到 Stopped(None)，此时保留具体原因。
-        HostEvent::Unavailable(why) => return Err(why),
+        // 无人值守由守护进程重启，采集不到时也退出重来。
+        HostEvent::Unavailable(why) | HostEvent::CaptureProblem(Some(why)) => return Err(why),
+        HostEvent::CaptureProblem(None) => {}
         HostEvent::Stopped(why) => {
             return Err(why.map_or_else(|| "被控已停止".to_owned(), |e| e.to_string()));
         }

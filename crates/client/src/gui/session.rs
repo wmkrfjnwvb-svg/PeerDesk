@@ -45,7 +45,7 @@ use super::relay::{AskSlot, Asked};
 use super::settings::RelayPolicy;
 #[cfg(test)]
 use crate::local::host_input;
-use crate::local::{check_local_in, session_devices, Tap};
+use crate::local::{check_local_in, session_devices, LocalProblem, Tap};
 use crate::remote::{
     join_cluster, registration_error_is_transient, runtime, session, stay_registered_with,
 };
@@ -261,8 +261,11 @@ pub enum HostEvent {
     },
     /// 控制端通过了验证，开始发画面。
     Established,
-    /// 本机屏幕或键鼠打不开（多半是没有权限）：不提供远程，被控已关闭。带着原因。
+    /// 没有屏幕、键鼠的权限，或者系统不支持：不提供远程，被控已关闭。带着原因。
     Unavailable(String),
+    /// 有权限，但现在采集不到屏幕（或者用不了键鼠）：仍然登记、仍在线，连接进来会被带着原因拒绝。
+    /// 恢复后再发一次 `None`。和服务器连没连上、能不能控制别人无关。
+    CaptureProblem(Option<String>),
     /// 拒绝了这次连接（如屏幕打不开），且已无其他连接，继续等待下一次。带着原因。
     Refused(String),
     /// 会话结束：结束原因，或者失败原因（例如密码错误）。
@@ -467,6 +470,32 @@ impl ScreenSource for Watched {
     }
 }
 
+/// 采集不到屏幕时隔多久再试一次。
+const CAPTURE_RECHECK: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(30)
+};
+
+/// 隔一阵重新检查，能采集了就告诉界面。检查会等系统好几秒，放在单独的线程里，关闭被控时不等它。
+async fn until_capture_works(data_dir: PathBuf, view_only: bool, ev: Emitter<HostEvent>) {
+    loop {
+        tokio::time::sleep(CAPTURE_RECHECK).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dir = data_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("peerdesk-recheck".into())
+            .spawn(move || {
+                let _ = tx.send(check_local_in(&dir, view_only).is_ok());
+            });
+        if spawned.is_ok() && matches!(rx.await, Ok(true)) {
+            peerdesk_net::note!(info, "被控：屏幕采集恢复，可以被控制了");
+            ev.send(HostEvent::CaptureProblem(None));
+            return;
+        }
+    }
+}
+
 async fn host_main(
     config: HostConfig,
     shared: Arc<HostShared>,
@@ -474,10 +503,18 @@ async fn host_main(
     ev: Emitter<HostEvent>,
 ) -> Result<(), NetError> {
     // 没有权限就不提供远程：仅观看时只检查屏幕，控制模式另检查键鼠，再开始监听。
-    if let Err(why) = check_local_in(&config.data_dir, shared.view_only) {
-        ev.send(HostEvent::Unavailable(why));
-        return Ok(());
-    }
+    // 有权限却采集不到（老 Mac 上系统的录屏服务没回应、正在锁屏）时照常登记：原来在这里就退出，
+    // 设备从不登记，界面一直显示“未连接”，同账号的别的设备也看不到它，原因谁也不知道。
+    let problem = match check_local_in(&config.data_dir, shared.view_only) {
+        Ok(()) => None,
+        Err(LocalProblem::Denied(why)) => {
+            peerdesk_net::note!(warn, "被控：不能开启：{why}");
+            ev.send(HostEvent::Unavailable(why));
+            return Ok(());
+        }
+        Err(LocalProblem::Failing(why)) => Some(why),
+    };
+    let mut recheck = tokio::task::JoinSet::new();
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&config.data_dir)?;
     let (nodes, ipv6) = bind_nodes(config.port, &identity, &policy)?;
@@ -486,6 +523,15 @@ async fn host_main(
         port = node.local_addr()?.port();
     }
     ev.send(HostEvent::Listening { port, ipv6 });
+    if let Some(why) = problem {
+        peerdesk_net::note!(warn, "被控：照常登记，但现在不能被控制：{why}");
+        ev.send(HostEvent::CaptureProblem(Some(why)));
+        recheck.spawn(until_capture_works(
+            config.data_dir.clone(),
+            shared.view_only,
+            ev.clone(),
+        ));
+    }
 
     if let Some(server) = config.server {
         // 与服务器同一地址族的端点优先（Windows 上 IPv6 套接字不收 IPv4）。

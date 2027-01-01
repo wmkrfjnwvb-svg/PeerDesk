@@ -35,15 +35,29 @@ fn test_screen(_: CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformError
 /// 并行的其他测试不受影响（原来用全局开关，其他测试的被控端也被当成锁屏）。
 #[cfg(test)]
 pub const TEST_LOCK_FILE: &str = "test-screen-locked";
+/// 测试用：同上，模拟没有“屏幕录制”权限。
+#[cfg(test)]
+pub const TEST_DENIED_FILE: &str = "test-screen-denied";
 
 /// 被控端用的屏幕：`data_dir` 是被控端的数据目录（测试用来模拟锁屏）。
 pub fn local_screen_in(data_dir: &std::path::Path) -> Result<Box<dyn ScreenSource>, String> {
+    opened_screen(open_screen_in(data_dir))
+}
+
+fn open_screen_in(data_dir: &std::path::Path) -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(test)]
-    if data_dir.join(TEST_LOCK_FILE).exists() {
-        return opened_screen(Err(PlatformError::Os("屏幕已锁定（测试）".into())));
+    {
+        if data_dir.join(TEST_LOCK_FILE).exists() {
+            return Err(PlatformError::Os("屏幕已锁定（测试）".into()));
+        }
+        if data_dir.join(TEST_DENIED_FILE).exists() {
+            return Err(PlatformError::Permission(
+                "没有“屏幕录制”权限（测试）".into(),
+            ));
+        }
     }
     let _ = data_dir;
-    local_screen()
+    (SYSTEM.0)(CaptureOptions::default())
 }
 
 fn test_input() -> Result<Box<dyn InputSink>, PlatformError> {
@@ -76,12 +90,36 @@ impl InputSink for Discard {
     fn inject(&mut self, _: &InputEvent) {}
 }
 
+/// 本机现在为什么不能被控制。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalProblem {
+    /// 用户没有授权，或者这个系统、桌面环境不支持：不提供远程。
+    Denied(String),
+    /// 有权限，但系统这一刻没给画面、键鼠（锁屏、采集服务没回应……）：可能自己恢复。
+    /// 照常登记，连接来了再打开一次，打不开就带着原因拒绝那一次。
+    Failing(String),
+}
+
+impl LocalProblem {
+    fn of(e: &PlatformError, text: String) -> Self {
+        match e {
+            PlatformError::Permission(_)
+            | PlatformError::Unsupported(_)
+            | PlatformError::NoDisplay { .. }
+            | PlatformError::InvalidOptions(_) => Self::Denied(text),
+            PlatformError::Os(_) | PlatformError::Lost(_) | PlatformError::Timeout(_) => {
+                Self::Failing(text)
+            }
+        }
+    }
+}
+
 /// 检查本机屏幕和键鼠能不能用（打开后马上关掉）。开启被控之前调用。
 /// 屏幕按被控端的数据目录打开（测试用来模拟锁屏）。
-pub fn check_local_in(data_dir: &std::path::Path, view_only: bool) -> Result<(), String> {
-    drop(local_screen_in(data_dir)?);
+pub fn check_local_in(data_dir: &std::path::Path, view_only: bool) -> Result<(), LocalProblem> {
+    drop(open_screen_in(data_dir).map_err(|e| LocalProblem::of(&e, screen_error(&e)))?);
     if !view_only {
-        drop(local_input(Arc::new(Tap::default()))?);
+        drop((SYSTEM.1)().map_err(|e| LocalProblem::of(&e, input_error(&e)))?);
     }
     Ok(())
 }
@@ -101,7 +139,15 @@ pub fn local_screen() -> Result<Box<dyn ScreenSource>, String> {
 fn opened_screen(
     opened: Result<Box<dyn ScreenSource>, PlatformError>,
 ) -> Result<Box<dyn ScreenSource>, String> {
-    opened.map_err(|e| format!("无法采集本机屏幕：{e}{LOCKED_HINT}"))
+    opened.map_err(|e| screen_error(&e))
+}
+
+fn screen_error(e: &PlatformError) -> String {
+    format!("无法采集本机屏幕：{e}{LOCKED_HINT}")
+}
+
+fn input_error(e: &PlatformError) -> String {
+    format!("无法控制本机键鼠：{e}")
 }
 
 /// 本机的输入注入：先交给 `tap` 记录（界面上显示收到了什么），再注入系统。
@@ -114,7 +160,7 @@ fn opened_input(
     tap: Arc<Tap>,
     opened: Result<Box<dyn InputSink>, PlatformError>,
 ) -> Result<Box<dyn InputSink>, String> {
-    let sink = opened.map_err(|e| format!("无法控制本机键鼠：{e}"))?;
+    let sink = opened.map_err(|e| input_error(&e))?;
     Ok(Box::new(TapSink(tap, Some(sink), SasDetector::default())))
 }
 

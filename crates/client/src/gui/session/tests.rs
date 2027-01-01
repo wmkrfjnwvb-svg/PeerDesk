@@ -645,12 +645,42 @@ fn registration_retry_does_not_mask_a_server_identity_or_protocol_error() {
     )));
 }
 
-/// 开启被控时屏幕就打不开（没有权限等）：不提供远程，说明原因。
+/// 有权限但采集不到屏幕（老 Mac 上系统的录屏服务没回应、正在锁屏）：照常监听、登记，说明原因；
+/// 恢复后自己好。原来直接退出，界面一直“未连接”，别的设备也看不到它。
 #[test]
-fn host_that_cannot_open_the_screen_says_why() {
+fn a_capture_failure_keeps_the_host_reachable_and_recovers() {
+    let (host_dir, ctrl_dir) = (temp_dir("blocked"), temp_dir("blocked-c"));
+    std::fs::create_dir_all(&host_dir).unwrap();
+    let lock = host_dir.join(crate::local::TEST_LOCK_FILE);
+    std::fs::write(&lock, b"").unwrap();
+    let (h, port, mut seen) = host(&host_dir, "pw", None);
+    let problem = wait_for(
+        || h.poll(),
+        &mut seen,
+        |e| matches!(e, HostEvent::CaptureProblem(Some(_))),
+    );
+    assert!(matches!(&problem, HostEvent::CaptureProblem(Some(why)) if why.contains("锁定")));
+    let (repaint, _) = counter();
+    let v = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
+    let err = ended(&v, &mut Log::new()).unwrap_err();
+    assert_eq!(Reason::of_error(&err), Reason::HostPermission, "{err}");
+    std::fs::remove_file(&lock).unwrap();
+    wait_for(
+        || h.poll(),
+        &mut seen,
+        |e| matches!(e, HostEvent::CaptureProblem(None)),
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(host_dir);
+    let _ = std::fs::remove_dir_all(ctrl_dir);
+}
+
+/// 开启被控时没有屏幕权限：不提供远程，说明原因。
+#[test]
+fn host_without_screen_permission_says_why() {
     let dir = temp_dir("unavailable");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(crate::local::TEST_LOCK_FILE), b"").unwrap();
+    std::fs::write(dir.join(crate::local::TEST_DENIED_FILE), b"").unwrap();
     let (repaint, _) = counter();
     let h = start_host(
         HostConfig {
@@ -669,7 +699,7 @@ fn host_that_cannot_open_the_screen_says_why() {
         |e| matches!(e, HostEvent::Unavailable(_)),
     );
     assert!(
-        matches!(&e, HostEvent::Unavailable(why) if why.contains("锁定")),
+        matches!(&e, HostEvent::Unavailable(why) if why.contains("权限")),
         "{e:?}"
     );
 }

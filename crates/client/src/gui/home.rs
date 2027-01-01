@@ -95,18 +95,20 @@ pub struct HostBadge {
 }
 
 /// 被控端各阶段在界面上怎么说。`has_server` 是有没有设置服务器（没有就没有设备码），
-/// `permitted` 是系统权限齐不齐（不齐不能开启）。
+/// `permitted` 是系统权限齐不齐（不齐不能开启），`blocked` 是有权限但现在采集不到屏幕。
 #[must_use]
 pub const fn host_badge(
     phase: &HostPhase,
     has_server: bool,
     permitted: bool,
+    blocked: bool,
     s: &Strings,
 ) -> HostBadge {
     let (label, signal, hint) = match phase {
         HostPhase::Off if !permitted => (s.host_off, Signal::Relay, s.hint_need_permission),
         HostPhase::Off => (s.host_off, Signal::Idle, s.hint_host_off),
         HostPhase::Starting => (s.host_starting, Signal::Idle, s.hint_starting),
+        HostPhase::Listening { .. } if blocked => (s.badge_blocked, Signal::Relay, s.hint_blocked),
         HostPhase::Listening { .. } if !has_server => {
             (s.badge_waiting, Signal::Direct, s.hint_bad_server)
         }
@@ -126,16 +128,20 @@ pub const fn host_badge(
     }
 }
 
-/// 侧边栏底部的服务器状态：一句话和颜色。
+/// 侧边栏底部的服务器状态：一句话和颜色。只说和服务器的连接，不说能不能被控制：
+/// 没开被控（或者开不了）时，在线状态的订阅连着（`subscribed`）就是连上了服务器。
+/// 登记失败（`refused`）时不能靠订阅说“已连接”，要让用户看到登记的问题。
 #[must_use]
 pub const fn server_badge(
     has_server: bool,
     registered: bool,
+    subscribed: bool,
+    refused: bool,
     s: &Strings,
 ) -> (&'static str, Signal) {
     if !has_server {
         (s.server_invalid, Signal::Idle)
-    } else if registered {
+    } else if registered || (subscribed && !refused) {
         (s.server_online, Signal::Direct)
     } else {
         (s.server_offline, Signal::Relay)
@@ -440,7 +446,7 @@ mod tests {
             ),
         ];
         for (phase, has_server, permitted, label, signal, hint) in cases {
-            let badge = host_badge(&phase, has_server, permitted, s);
+            let badge = host_badge(&phase, has_server, permitted, false, s);
             assert_eq!(
                 badge,
                 HostBadge {
@@ -454,19 +460,49 @@ mod tests {
         }
     }
 
+    /// 实机问题：老 Mac 采集不到屏幕，界面一直“未连接”，可它明明能控制别人。
+    /// “连没连上服务器”和“能不能被控制”是两件事，各说各的。
+    #[test]
+    fn a_capture_failure_is_not_shown_as_disconnected() {
+        for s in [&ZH, &EN] {
+            let listening = HostPhase::Listening {
+                port: 1,
+                ipv6: false,
+            };
+            // 已登记、采集不到：服务器已连接，这台电脑不能被控制
+            assert_eq!(
+                server_badge(true, true, true, false, s),
+                (s.server_online, Signal::Direct)
+            );
+            let badge = host_badge(&listening, true, true, true, s);
+            assert_eq!(
+                (badge.label, badge.signal, badge.hint),
+                (s.badge_blocked, Signal::Relay, s.hint_blocked)
+            );
+            // 没有权限、没开被控：没有登记，但和服务器的订阅连着，仍是已连接
+            assert_eq!(server_badge(true, false, true, false, s).0, s.server_online);
+            assert_eq!(
+                host_badge(&HostPhase::Off, true, false, false, s).hint,
+                s.hint_need_permission
+            );
+            // 登记失败：不能拿订阅说已连接
+            assert_eq!(server_badge(true, false, true, true, s).0, s.server_offline);
+        }
+    }
+
     #[test]
     fn server_and_network_lines() {
         let s = &ZH;
         assert_eq!(
-            server_badge(false, false, s),
+            server_badge(false, false, true, false, s),
             (s.server_invalid, Signal::Idle)
         );
         assert_eq!(
-            server_badge(true, true, s),
+            server_badge(true, true, false, false, s),
             (s.server_online, Signal::Direct)
         );
         assert_eq!(
-            server_badge(true, false, s),
+            server_badge(true, false, false, false, s),
             (s.server_offline, Signal::Relay)
         );
         assert_eq!(nat_hint(None, s), None);

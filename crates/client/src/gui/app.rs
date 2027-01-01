@@ -260,6 +260,8 @@ struct App {
     device_code: Option<u32>,
     /// 这次开启被控时在服务器上登记失败了（连不上服务器）：不再显示“正在获取设备码”，原因在状态栏。
     register_failed: bool,
+    /// 有权限但现在采集不到本机屏幕（原因）：已登记、能控制别人，只是不能被控制。
+    capture_problem: Option<String>,
     net: Option<NetReport>,
     os: Os,
     guide: Guide,
@@ -946,6 +948,11 @@ impl App {
                         .wrap(),
                 );
             });
+            if let Some(why) = &self.capture_problem {
+                ui.add(
+                    egui::Label::new(text(why, font::SMALL, Weight::Regular).color(p.muted)).wrap(),
+                );
+            }
             if self.server.server(s).is_err()
                 && self.service.is_none()
                 && link_button(ui, p, s.go_settings).clicked()
@@ -1007,6 +1014,7 @@ impl App {
                 &self.phase,
                 self.server.server(s).is_ok(),
                 self.host_ready(),
+                self.capture_problem.is_some(),
                 s,
             ),
         };
@@ -1211,6 +1219,7 @@ impl App {
                 if matches!(self.phase, HostPhase::Busy { .. })
                     || self.server.server(s).is_err()
                     || self.register_failed
+                    || self.capture_problem.is_some()
                     || self.access.is_err()
                 {
                     self.host_status_detail(ui, p, &badge);
@@ -2275,6 +2284,7 @@ impl App {
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             register_failed: false,
+            capture_problem: None,
             net: None,
             os,
             guide: guide(os, perms),
@@ -2415,6 +2425,7 @@ impl App {
         self.device_code = None;
         self.cloud.host_server = server;
         self.register_failed = false;
+        self.capture_problem = None;
         let config = HostConfig {
             port,
             data_dir: self.data_dir.clone(),
@@ -2734,6 +2745,9 @@ impl App {
             if let HostEvent::RegisterFailed(_) = &event {
                 self.register_failed = true;
             }
+            if let HostEvent::CaptureProblem(why) = &event {
+                self.capture_problem.clone_from(why);
+            }
             if let HostEvent::Network(report) = &event {
                 self.net = Some(report.clone());
             }
@@ -2757,6 +2771,7 @@ impl App {
             if self.phase == HostPhase::Off {
                 self.host = None;
                 self.device_code = None;
+                self.capture_problem = None;
             }
             if self.selftest {
                 if let HostPhase::Listening { port, .. } = self.phase {
@@ -4408,7 +4423,13 @@ impl App {
                 .service
                 .as_ref()
                 .is_some_and(|st| st.running && st.code.is_some());
-        server_badge(self.server.server(self.s).is_ok(), registered, self.s)
+        server_badge(
+            self.server.server(self.s).is_ok(),
+            registered,
+            self.presence.live(),
+            self.register_failed,
+            self.s,
+        )
     }
 
     /// 只显示真实会话的中继字节数，避免误读为账户总余额。

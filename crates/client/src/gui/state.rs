@@ -202,6 +202,14 @@ impl HostPhase {
                 HostPhase::Off,
                 Some(Status::error(format!("{}（{why}）", s.host_unavailable))),
             ),
+            // 仍在监听、仍然登记着：只说明现在为什么不能被控制
+            HostEvent::CaptureProblem(Some(why)) => (
+                self.clone(),
+                Some(Status::error(format!("{}（{why}）", s.host_blocked))),
+            ),
+            HostEvent::CaptureProblem(None) => {
+                (self.clone(), Some(Status::info(s.badge_waiting.to_owned())))
+            }
             // 电源请求不改变被控端的阶段（提示由界面单独显示，见 app.rs）
             HostEvent::PowerRequested { .. } => (self.clone(), None),
             // 只拒绝了这一次，仍在等待连接
@@ -939,6 +947,13 @@ mod tests {
         assert_eq!(phase, HostPhase::Off, "没有权限：被控关闭");
         let status = status.unwrap();
         assert!(status.text.contains("screen recording") && status.text.contains("Accessibility"));
+        // 有权限但采集不到：仍在等待连接（仍登记着），说明里不怪权限
+        let why = "ScreenCaptureKit timed out";
+        let (still, blocked) = listening.apply(&HostEvent::CaptureProblem(Some(why.into())), s);
+        assert_eq!(still, listening);
+        let blocked = blocked.unwrap();
+        assert!(blocked.error && blocked.text.contains(why));
+        assert!(!blocked.text.contains("Accessibility"), "{}", blocked.text);
         // 之后的“已停止”不盖掉这条说明
         assert_eq!(
             phase.apply(&HostEvent::Stopped(None), s),
