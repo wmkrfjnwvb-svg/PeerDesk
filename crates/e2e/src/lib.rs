@@ -467,8 +467,8 @@ pub struct Scenario {
     /// 随机丢包不当限速器（见 [`peerdesk_core::media::MediaSender::set_limiter_proof`]）。默认打开（和产品一样），
     /// 环境变量 `PEERDESK_LIMITER_PROOF=0` 关掉做对照；世界文件里没写就是打开。
     pub limiter_proof: bool,
-    /// 大片变化的帧占线短一些（见 [`peerdesk_core::media::MediaSender::set_short_changes`]）。默认关，
-    /// 环境变量 `PEERDESK_SHORT_CHANGES=1` 打开做对照；世界文件里没写就是关。
+    /// 大片变化的帧占线短一些（见 [`peerdesk_core::media::MediaSender::set_short_changes`]）。默认打开（和产品一样），
+    /// 环境变量 `PEERDESK_SHORT_CHANGES=0` 关掉做对照；世界文件里没写就是打开。
     pub short_changes: bool,
 }
 
@@ -502,7 +502,7 @@ impl Scenario {
             decode_pacing: decode_adapt,
             small_copies: std::env::var("PEERDESK_SMALL_COPY").map_or(true, |v| v != "0"),
             limiter_proof: std::env::var("PEERDESK_LIMITER_PROOF").map_or(true, |v| v != "0"),
-            short_changes: std::env::var("PEERDESK_SHORT_CHANGES").is_ok_and(|v| v != "0"),
+            short_changes: std::env::var("PEERDESK_SHORT_CHANGES").map_or(true, |v| v != "0"),
             tail_probe: std::env::var("PEERDESK_TAIL_PROBE").map_or(true, |v| v != "0"),
             ..Self::fixed(name, phases)
         }
@@ -553,7 +553,7 @@ impl Scenario {
             decode_pacing: true,
             small_copies: true,
             tail_probe: true,
-            short_changes: false,
+            short_changes: true,
             limiter_proof: true,
         }
     }
@@ -2147,8 +2147,8 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if !s.tail_probe {
         model.push_str(" no-tail-probe");
     }
-    if s.short_changes {
-        model.push_str(" short-changes");
+    if !s.short_changes {
+        model.push_str(" no-short-changes");
     }
     if !s.limiter_proof {
         model.push_str(" no-limiter-proof");

@@ -1267,6 +1267,7 @@ impl Accepted {
             std::env::var("PEERDESK_LIMITER_PROOF").ok().as_deref(),
             LIMITER_PROOF_DEFAULT,
         ));
+        // 视频这样的大片变化每帧占线短一些，宽网上早几毫秒到
         media.set_short_changes(switched(
             std::env::var("PEERDESK_SHORT_CHANGES").ok().as_deref(),
             SHORT_CHANGES_DEFAULT,
@@ -2376,7 +2377,7 @@ const TAIL_LOSS_DEFAULT: bool = true;
 const LIMITER_PROOF_DEFAULT: bool = true;
 
 /// 没设环境变量 `PEERDESK_SHORT_CHANGES` 时，大片变化的帧占不占短一些的线。
-const SHORT_CHANGES_DEFAULT: bool = false;
+const SHORT_CHANGES_DEFAULT: bool = true;
 
 /// 环境变量开关的值：`0` 关，别的值开，没设按默认。
 fn switched(value: Option<&str>, default: bool) -> bool {
@@ -2396,6 +2397,9 @@ mod tests {
             !switched(Some("0"), TAIL_LOSS_DEFAULT) && !switched(Some("0"), LIMITER_PROOF_DEFAULT)
         );
         assert!(switched(None, TAIL_LOSS_DEFAULT) && switched(None, LIMITER_PROOF_DEFAULT));
+        assert!(
+            !switched(Some("0"), SHORT_CHANGES_DEFAULT) && switched(None, SHORT_CHANGES_DEFAULT)
+        );
     }
 
     #[tokio::test]

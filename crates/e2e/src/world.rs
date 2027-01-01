@@ -343,8 +343,8 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     if !*tail_probe {
         w.put_bool("tail_probe", false)?;
     }
-    if *short_changes {
-        w.put_bool("short_changes", true)?;
+    if !*short_changes {
+        w.put_bool("short_changes", false)?;
     }
     if !*limiter_proof {
         w.put_bool("limiter_proof", false)?;
@@ -504,7 +504,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let slow_decode = !kv.has("slow_decode") || kv.take_bool("slow_decode")?;
     let small_copies = !kv.has("small_copies") || kv.take_bool("small_copies")?;
     let tail_probe = !kv.has("tail_probe") || kv.take_bool("tail_probe")?;
-    let short_changes = kv.has("short_changes") && kv.take_bool("short_changes")?;
+    let short_changes = !kv.has("short_changes") || kv.take_bool("short_changes")?;
     let limiter_proof = !kv.has("limiter_proof") || kv.take_bool("limiter_proof")?;
     let decode_pacing = !kv.has("decode_pacing") || kv.take_bool("decode_pacing")?;
     let rng_layout = kv.take_u32("rng_layout")?;
@@ -1429,13 +1429,13 @@ mod tests {
         assert!(!plain.contains("short_changes") && !plain.contains("limiter_proof"));
         let back = from_text(&plain).unwrap();
         assert!(back.small_copies && back.tail_probe && back.limiter_proof);
-        assert!(!back.short_changes);
+        assert!(back.short_changes);
         (s.small_copies, s.tail_probe, s.limiter_proof) = (false, false, false);
-        s.short_changes = true;
+        s.short_changes = false;
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
         assert!(!back.small_copies && !back.tail_probe && !back.limiter_proof);
-        assert!(back.short_changes);
+        assert!(!back.short_changes);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 
