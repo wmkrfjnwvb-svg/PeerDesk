@@ -749,7 +749,7 @@ pub struct MediaSender {
     scale_before_sharp: Option<u16>,
     /// 调用方能用另一个编码器提前编清晰帧（见 [`Self::take_sharp_rehearsal`]）。
     sharp_rehearsal: bool,
-    /// 补清晰一步到位试验（见 [`Self::set_direct_refine`]），默认关。
+    /// 一帧就能补到清晰时一步到位（见 [`Self::set_direct_refine`]）。核心里默认关，产品的被控端打开。
     direct_refine: bool,
     sharp_job: Option<FrameJob>,
     /// 首帧码流里读到的 QP。硬件编码器自己管码控时 [`EncodedFrame::qp`] 是空的。
@@ -2019,8 +2019,8 @@ impl MediaSender {
         Some(if native { First::Native } else { First::Half })
     }
 
-    /// 补清晰一步到位试验，默认关。每帧预算是按“连续有新画面”分的；画面停着、上一帧已确认、没有排队时
-    /// 链路是空的。这时一帧就能补到 [`SHARP_QP`]、又在 [`REFINE_STEP_US`] 内传得完的，直接补到；到不了的照旧一级级补。
+    /// 补清晰一步到位。这里默认关，产品的被控端打开（环境变量 `PEERDESK_DIRECT_REFINE=0` 关）。
+    /// 每帧预算是按“连续有新画面”分的；画面停着、上一帧已确认、没有排队时链路是空的。这时一帧就能补到 [`SHARP_QP`]、又在 [`REFINE_STEP_US`] 内传得完的，直接补到；到不了的照旧一级级补。
     /// 用户一动，新画面最多排在这一帧后面，和原来第一步补清晰的上限相同。
     pub fn set_direct_refine(&mut self, on: bool) {
         self.direct_refine = on;

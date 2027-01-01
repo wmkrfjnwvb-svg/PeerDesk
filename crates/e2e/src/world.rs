@@ -397,8 +397,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     if *switch_input {
         w.put_bool("switch_input", true)?;
     }
-    if *direct_refine {
-        w.put_bool("direct_refine", true)?;
+    // 产品默认打开，只在关掉做对照时写
+    if !*direct_refine {
+        w.put_bool("direct_refine", false)?;
     }
     if *light_slots {
         w.put_bool("light_slots", true)?;
@@ -547,7 +548,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let sharp_start = !kv.has("sharp_start") || kv.take_bool("sharp_start")?;
     let hw_drops = kv.has("hw_drops") && kv.take_bool("hw_drops")?;
     let switch_input = kv.has("switch_input") && kv.take_bool("switch_input")?;
-    let direct_refine = kv.has("direct_refine") && kv.take_bool("direct_refine")?;
+    let direct_refine = !kv.has("direct_refine") || kv.take_bool("direct_refine")?;
     let light_slots = kv.has("light_slots") && kv.take_bool("light_slots")?;
     let steady_slots = !kv.has("steady_slots") || kv.take_bool("steady_slots")?;
     let arrival_jitter = kv.has("arrival_jitter") && kv.take_bool("arrival_jitter")?;
@@ -1000,6 +1001,7 @@ mod tests {
             && std::env::var_os("PEERDESK_TAIL_PROBE").is_none()
             && std::env::var_os("PEERDESK_SHORT_CHANGES").is_none()
             && std::env::var_os("PEERDESK_LIMITER_PROOF").is_none()
+            && std::env::var_os("PEERDESK_DIRECT_REFINE").is_none()
             && std::env::var_os("PEERDESK_ACK_PROBE").is_none()
             && std::env::var_os("PEERDESK_SIZE_PROOF").is_none()
             && std::env::var_os("PEERDESK_KEY_LOSS_PROOF").is_none()
@@ -1417,13 +1419,15 @@ mod tests {
     }
 
     #[test]
-    fn switch_input_and_direct_refine_are_written_only_when_on() {
+    fn switch_input_is_written_when_on_and_direct_refine_when_off() {
         let mut s = Scenario::fixed("switch-input", phases());
         let plain = to_text(&s).unwrap();
         assert!(!plain.contains("switch_input") && !plain.contains("direct_refine"));
-        (s.switch_input, s.direct_refine) = (true, true);
+        let back = from_text(&plain).unwrap();
+        assert!(!back.switch_input && back.direct_refine);
+        (s.switch_input, s.direct_refine) = (true, false);
         let back = from_text(&to_text(&s).unwrap()).unwrap();
-        assert!(back.switch_input && back.direct_refine);
+        assert!(back.switch_input && !back.direct_refine);
     }
 
     #[test]

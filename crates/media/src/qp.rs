@@ -453,7 +453,7 @@ impl QpControl {
                 && queue == Queue::Full(Pressure::PriorParity))
     }
 
-    /// 链路空着、补清晰一步到位试验打开时为真，只管紧接着的这一帧。
+    /// 链路空着、补清晰一步到位打开时为真，只管紧接着的这一帧。
     pub(crate) fn set_direct(&mut self, on: bool) {
         self.direct = on;
     }

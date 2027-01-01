@@ -432,7 +432,8 @@ pub struct Scenario {
     pub hw_drops: bool,
     /// 换窗是用户点出来的：两端都按一次操作处理（产品里由输入序号决定）。默认关，只当源变化。
     pub switch_input: bool,
-    /// 补清晰一步到位试验（见 [`peerdesk_core::media::MediaSender::set_direct_refine`]），默认关。
+    /// 一帧就能补到清晰时一步到位（见 [`peerdesk_core::media::MediaSender::set_direct_refine`]）。默认打开（和产品一样），
+    /// 环境变量 `PEERDESK_DIRECT_REFINE=0` 关掉做对照；世界文件里没写就是打开。
     pub direct_refine: bool,
     /// 小帧少付间隔试验（见 [`peerdesk_core::media::MediaSender::set_light_slots`]），默认关。
     pub light_slots: bool,
@@ -522,6 +523,7 @@ impl Scenario {
             key_loss_proof: std::env::var("PEERDESK_KEY_LOSS_PROOF").map_or(true, |v| v != "0"),
             limiter_proof: std::env::var("PEERDESK_LIMITER_PROOF").map_or(true, |v| v != "0"),
             short_changes: std::env::var("PEERDESK_SHORT_CHANGES").map_or(true, |v| v != "0"),
+            direct_refine: std::env::var("PEERDESK_DIRECT_REFINE").map_or(true, |v| v != "0"),
             tail_probe: std::env::var("PEERDESK_TAIL_PROBE").map_or(true, |v| v != "0"),
             ..Self::fixed(name, phases)
         }
@@ -557,7 +559,7 @@ impl Scenario {
             sharp_start: true,
             hw_drops: false,
             switch_input: false,
-            direct_refine: false,
+            direct_refine: true,
             light_slots: false,
             steady_slots: true,
             arrival_jitter: false,
@@ -2154,8 +2156,8 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     if s.switch_input {
         model.push_str(" switch-input");
     }
-    if s.direct_refine {
-        model.push_str(" direct-refine");
+    if !s.direct_refine {
+        model.push_str(" no-direct-refine");
     }
     if s.light_slots {
         model.push_str(" light-slots");

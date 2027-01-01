@@ -1312,6 +1312,11 @@ impl Accepted {
             std::env::var("PEERDESK_SHORT_CHANGES").ok().as_deref(),
             SHORT_CHANGES_DEFAULT,
         ));
+        // 画面停了、链路空着，一帧就能补到清晰时直接补到，不一级级补
+        media.set_direct_refine(switched(
+            std::env::var("PEERDESK_DIRECT_REFINE").ok().as_deref(),
+            DIRECT_REFINE_DEFAULT,
+        ));
         // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
         media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
         // 双方都支持 RS 纠错时用它（老版本只认异或）
@@ -2475,6 +2480,9 @@ const LIMITER_PROOF_DEFAULT: bool = true;
 /// 没设环境变量 `PEERDESK_SHORT_CHANGES` 时，大片变化的帧占不占短一些的线。
 const SHORT_CHANGES_DEFAULT: bool = true;
 
+/// 没设环境变量 `PEERDESK_DIRECT_REFINE` 时，一帧就能补到清晰的补清晰走不走一步到位。
+const DIRECT_REFINE_DEFAULT: bool = true;
+
 /// 环境变量开关的值：`0` 关，别的值开，没设按默认。
 fn switched(value: Option<&str>, default: bool) -> bool {
     value.map_or(default, |v| v != "0")
@@ -2495,6 +2503,9 @@ mod tests {
         assert!(switched(None, TAIL_LOSS_DEFAULT) && switched(None, LIMITER_PROOF_DEFAULT));
         assert!(
             !switched(Some("0"), SHORT_CHANGES_DEFAULT) && switched(None, SHORT_CHANGES_DEFAULT)
+        );
+        assert!(
+            !switched(Some("0"), DIRECT_REFINE_DEFAULT) && switched(None, DIRECT_REFINE_DEFAULT)
         );
     }
 
