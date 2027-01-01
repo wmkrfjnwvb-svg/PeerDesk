@@ -28,8 +28,13 @@ use peerdesk_net::host::ScreenSource;
 
 use crate::{CaptureOptions, FineTimer, PlatformError};
 
-/// 等待第一帧画面的时间上限。
-pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// 等待第一帧画面的时间上限。macOS 要容得下先试 ScreenCaptureKit、不行再换 CGDisplayStream
+/// （见 `mac_capture.rs`），每一步有自己更短的上限：这里先到的话，真正的原因就被盖掉了。
+pub const FIRST_FRAME_TIMEOUT: Duration = if cfg!(target_os = "macos") {
+    Duration::from_secs(18)
+} else {
+    Duration::from_secs(5)
+};
 /// 采集线程每次最多等这么久的画面变化，然后检查是否该退出。
 const POLL: Duration = Duration::from_millis(100);
 /// 出错后重新打开的最短、最长间隔。

@@ -68,7 +68,7 @@ use crate::{sort_displays, CaptureOptions, DisplayInfo, PermissionStatus};
 use crate::{PlatformError, PlatformError as E, INPUT_PERMISSION_HINT, SCREEN_PERMISSION_HINT};
 
 /// ScreenCaptureKit 的异步调用最多等这么久。
-const SCK_TIMEOUT: Duration = Duration::from_secs(5);
+const SCK_TIMEOUT: Duration = Duration::from_secs(3);
 /// 系统的画面缓冲池有几块（3–8，默认 3）。我们拿着的帧系统不能复用：最新帧的槽位、会话正在用的、
 /// 编码器还在编的各占一块。苹果 WWDC22 10155：拿着超过 帧间隔 ×（块数 − 1）系统就会停下等、丢帧，
 /// 所以比默认多留几块（OBS 用 8）。
@@ -412,7 +412,7 @@ fn shareable_display(id: CGDirectDisplayID) -> Result<Retained<SCDisplay>, Platf
     }
     let content = rx
         .recv_timeout(SCK_TIMEOUT)
-        .map_err(|_| E::Timeout("ScreenCaptureKit 没有及时响应".into()))?
+        .map_err(|_| E::Timeout("系统的屏幕录制服务（replayd）没有回应“列出屏幕”的请求".into()))?
         .map_err(|e| E::Os(format!("列不出可以采集的屏幕（SCShareableContent：{e}）")))?
         .0;
     // SAFETY: `content` 是有效的 SCShareableContent。
@@ -437,7 +437,7 @@ fn wait_completion(
     match rx.recv_timeout(SCK_TIMEOUT) {
         Ok(None) => Ok(()),
         Ok(Some(e)) => Err(e),
-        Err(_) => Err("超时".into()),
+        Err(_) => Err("超时：系统的屏幕录制服务（replayd）没有回应".into()),
     }
 }
 
@@ -479,6 +479,306 @@ fn presentation(info: &NSDictionary<NSString, NSNumber>) -> Option<Presentation>
     let now = unsafe { libc::mach_absolute_time() };
     let sampled = Instant::now();
     Presentation::sample(acquired, sampled, sck::age(ticks, now, numer, denom)?)
+}
+
+/// 旧的采集接口 CGDisplayStream：不经过 replayd，ScreenCaptureKit 出不了画面时的退路。
+/// 苹果从 macOS 14 起标为过时，以后可能删掉，所以运行时再找函数，找不到就报不支持。
+mod legacy {
+    use super::{
+        kCGColorSpaceSRGB, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CFRetained,
+        CGDirectDisplayID, CVPixelBuffer, DispatchQueue, DispatchRetained, Duration, Frame,
+        Grabber, Inbox, Instant, MacFrame, NSDictionary, NSNumber, NSString, NonNull, Pacing,
+        PlatformError, Presentation, RcBlock, Screen, Wake, E, QUEUE_DEPTH,
+    };
+    use objc2::runtime::AnyObject;
+    use objc2_core_foundation::CFString;
+    use objc2_core_graphics::CGColorSpace;
+    use std::ffi::{c_void, CStr};
+    use std::sync::Arc;
+
+    /// 回调：状态、显示时间、IOSurface、更新信息。
+    type Handler = dyn Fn(i32, u64, *mut c_void, *mut c_void);
+    type Create = unsafe extern "C" fn(
+        CGDirectDisplayID,
+        usize,
+        usize,
+        i32,
+        *const c_void,
+        *const DispatchQueue,
+        *const block2::Block<Handler>,
+    ) -> *mut c_void;
+    type Control = unsafe extern "C" fn(*mut c_void) -> i32;
+
+    /// 回调状态（CGDisplayStreamFrameStatus）：有新画面、已停止。
+    const COMPLETE: i32 = 0;
+    const STOPPED: i32 = 3;
+
+    #[link(name = "IOSurface", kind = "framework")]
+    extern "C" {
+        fn IOSurfaceIncrementUseCount(surface: *mut c_void);
+        fn IOSurfaceDecrementUseCount(surface: *mut c_void);
+    }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        fn CVPixelBufferCreateWithIOSurface(
+            allocator: *const c_void,
+            surface: *mut c_void,
+            attributes: *const c_void,
+            out: *mut *mut CVPixelBuffer,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRetain(object: *const c_void) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+
+    /// 正在用的 IOSurface：计数不为零时系统不往里写新画面。
+    pub(super) struct Surface(NonNull<c_void>);
+
+    impl Surface {
+        /// # Safety
+        /// `surface` 是回调期间有效的 IOSurface，或者为空。
+        unsafe fn hold(surface: *mut c_void) -> Option<Self> {
+            let surface = NonNull::new(surface)?;
+            // SAFETY: 调用方保证它有效；保留一份引用、加一次使用计数，Drop 里成对放掉。
+            unsafe {
+                CFRetain(surface.as_ptr());
+                IOSurfaceIncrementUseCount(surface.as_ptr());
+            }
+            Some(Self(surface))
+        }
+
+        fn pixel_buffer(&self) -> Result<CFRetained<CVPixelBuffer>, PlatformError> {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: surface 有效，`out` 可写；成功时返回一份归我们的引用。
+            let err = unsafe {
+                CVPixelBufferCreateWithIOSurface(
+                    std::ptr::null(),
+                    self.0.as_ptr(),
+                    std::ptr::null(),
+                    &mut out,
+                )
+            };
+            match NonNull::new(out) {
+                // SAFETY: 上面成功返回的、归我们所有的引用。
+                Some(image) if err == 0 => Ok(unsafe { CFRetained::from_raw(image) }),
+                _ => Err(E::Os(format!(
+                    "CVPixelBufferCreateWithIOSurface 失败：{err}"
+                ))),
+            }
+        }
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            // SAFETY: 和 `hold` 里的两次增加成对。
+            unsafe {
+                IOSurfaceDecrementUseCount(self.0.as_ptr());
+                CFRelease(self.0.as_ptr());
+            }
+        }
+    }
+
+    // SAFETY: IOSurface 是 CoreFoundation 对象，引用和使用计数都是线程安全的；我们只读。
+    unsafe impl Send for Surface {}
+    // SAFETY: 同上。
+    unsafe impl Sync for Surface {}
+
+    fn symbol(name: &CStr) -> Result<*mut c_void, PlatformError> {
+        // SAFETY: 名字以 0 结尾；在已经加载的系统框架里找。
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        if found.is_null() {
+            return Err(E::Unsupported("这个 macOS 版本没有 CGDisplayStream".into()));
+        }
+        Ok(found)
+    }
+
+    fn control(name: &CStr) -> Result<Control, PlatformError> {
+        let found = symbol(name)?;
+        // SAFETY: 这个符号是 `CGError f(CGDisplayStreamRef)`，和 `Control` 的签名一致。
+        Ok(unsafe { std::mem::transmute::<*mut c_void, Control>(found) })
+    }
+
+    /// 一条正在出画面的流。
+    struct Running {
+        stream: NonNull<c_void>,
+        stop: Control,
+        size: (u16, u16),
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            // SAFETY: `stream` 是 create 返回的、归我们所有的有效对象；停止后放掉这份引用。
+            unsafe {
+                (self.stop)(self.stream.as_ptr());
+                CFRelease(self.stream.as_ptr());
+            }
+        }
+    }
+
+    pub(super) struct Stream {
+        running: Running,
+        queue: DispatchRetained<DispatchQueue>,
+        display: CGDirectDisplayID,
+        native: (u16, u16),
+        fps: u32,
+        inbox: Arc<Inbox<(Surface, Instant)>>,
+        pending: Option<(Surface, Instant)>,
+        presentation: Option<Presentation>,
+    }
+
+    fn start(
+        display: CGDirectDisplayID,
+        size: (u16, u16),
+        fps: u32,
+        queue: &DispatchQueue,
+        inbox: &Arc<Inbox<(Surface, Instant)>>,
+    ) -> Result<Running, PlatformError> {
+        let create = symbol(c"CGDisplayStreamCreateWithDispatchQueue")?;
+        // SAFETY: 签名和系统头文件里的一致（CGDirectDisplayID、两个 size_t、int32_t、
+        // CFDictionaryRef、dispatch_queue_t、block），返回 CGDisplayStreamRef。
+        let create = unsafe { std::mem::transmute::<*mut c_void, Create>(create) };
+        let begin = control(c"CGDisplayStreamStart")?;
+        let stop = control(c"CGDisplayStreamStop")?;
+        let rx = Arc::clone(inbox);
+        let handler: RcBlock<Handler> = RcBlock::new(
+            move |status: i32, _time: u64, surface: *mut c_void, _update: *mut c_void| {
+                if status == STOPPED {
+                    return;
+                }
+                if status == COMPLETE {
+                    // SAFETY: 有新画面时系统给的 surface 在回调期间有效。
+                    if let Some(surface) = unsafe { Surface::hold(surface) } {
+                        rx.post((surface, Instant::now()));
+                    }
+                }
+            },
+        );
+        // CFString 和 NSString 是“免费桥接”的同一种对象。
+        fn key(s: &'static CFString) -> &'static NSString {
+            // SAFETY: 系统常量，一直有效；两种类型内存布局相同。
+            unsafe { &*std::ptr::from_ref(s).cast::<NSString>() }
+        }
+        let cursor = NSNumber::new_bool(false);
+        let depth = NSNumber::new_isize(QUEUE_DEPTH);
+        let gap = NSNumber::new_f64(1.0 / f64::from(fps.max(1)));
+        // SAFETY: 系统定义的常量名。
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            .ok_or_else(|| E::Os("没有 sRGB 色彩空间".into()))?;
+        // SAFETY: CGColorSpace 是 CoreFoundation 对象，可以当作 Objective-C 对象放进字典；借用到字典建好。
+        let space: &AnyObject = unsafe { &*CFRetained::as_ptr(&space).as_ptr().cast() };
+        #[allow(deprecated)]
+        // SAFETY: 都是系统定义的常量字符串。
+        let (keys, matrix) = unsafe {
+            use objc2_core_graphics as cg;
+            (
+                [
+                    key(cg::kCGDisplayStreamShowCursor),
+                    key(cg::kCGDisplayStreamQueueDepth),
+                    key(cg::kCGDisplayStreamMinimumFrameTime),
+                    key(cg::kCGDisplayStreamColorSpace),
+                    key(cg::kCGDisplayStreamYCbCrMatrix),
+                ],
+                key(cg::kCGDisplayStreamYCbCrMatrix_ITU_R_601_4),
+            )
+        };
+        let properties = NSDictionary::<NSString, AnyObject>::from_slices(
+            &keys,
+            &[&**cursor, &**depth, &**gap, space, matrix],
+        );
+        let format = i32::try_from(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            .map_err(|_| E::Os("像素格式不对".into()))?;
+        // SAFETY: 参数都在调用期间有效；字典、队列、block 由系统自己保留。
+        let stream = unsafe {
+            create(
+                display,
+                usize::from(size.0),
+                usize::from(size.1),
+                format,
+                std::ptr::from_ref(&*properties).cast(),
+                queue,
+                &*handler,
+            )
+        };
+        let stream =
+            NonNull::new(stream).ok_or_else(|| E::Os("CGDisplayStreamCreate 没有成功".into()))?;
+        let running = Running { stream, stop, size };
+        // SAFETY: 刚创建的有效的流。
+        let err = unsafe { begin(stream.as_ptr()) };
+        if err != 0 {
+            return Err(E::Os(format!("CGDisplayStreamStart 失败：{err}")));
+        }
+        Ok(running)
+    }
+
+    impl Stream {
+        pub(super) fn open(
+            display: CGDirectDisplayID,
+            native: (u16, u16),
+            fps: u32,
+        ) -> Result<Self, PlatformError> {
+            let queue = DispatchQueue::new("com.peerdesk.capture.legacy", None);
+            let inbox = Arc::new(Inbox::new());
+            let running = start(display, native, fps, &queue, &inbox)?;
+            Ok(Self {
+                running,
+                queue,
+                display,
+                native,
+                fps,
+                inbox,
+                pending: None,
+                presentation: None,
+            })
+        }
+    }
+
+    impl Grabber for Stream {
+        fn take_presentation(&mut self) -> Option<Presentation> {
+            self.presentation.take()
+        }
+
+        fn pacing(&self) -> Pacing {
+            Pacing::Callback
+        }
+
+        fn control_wake(&self) -> Option<Wake> {
+            let inbox = Arc::clone(&self.inbox);
+            Some(Wake(Arc::new(move || inbox.interrupt())))
+        }
+
+        fn wait(&mut self, timeout: Duration) -> Result<bool, PlatformError> {
+            if self.pending.is_none() {
+                self.pending = self.inbox.wait(timeout).map_err(E::Lost)?;
+            }
+            Ok(self.pending.is_some())
+        }
+
+        fn grab(&mut self, _spare: Option<Screen>) -> Result<Frame, PlatformError> {
+            let (surface, at) = self
+                .pending
+                .take()
+                .ok_or_else(|| E::Os("没有可读的画面".into()))?;
+            self.presentation = Some(Presentation::callback(at));
+            let image = surface.pixel_buffer()?;
+            MacFrame::checked(image, Some(surface))
+        }
+
+        fn set_target(&mut self, size: (u16, u16)) -> Result<(), PlatformError> {
+            if size != self.running.size {
+                // 这套接口不能改尺寸：按新尺寸另开一条，旧的随后停掉。新的一条会先给一帧完整画面
+                self.running = start(self.display, size, self.fps, &self.queue, &self.inbox)?;
+            }
+            Ok(())
+        }
+
+        fn native_size(&self) -> Option<(u16, u16)> {
+            Some(self.native)
+        }
+    }
 }
 
 struct SckGrabber {
@@ -524,6 +824,28 @@ fn native_even(d: &Display) -> (u16, u16) {
     (one(d.info.width).max(2), one(d.info.height).max(2))
 }
 
+/// 系统版本（例如 `12.7.6`）。采集行为因版本而异，日志里要有。
+fn system_version() -> String {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: 名字是以 0 结尾的常量；`buf`、`len` 是有效可写的缓冲区和它的长度；不设置新值。
+    let err = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if err != 0 {
+        return "未知".into();
+    }
+    buf.get(..len)
+        .map(|b| String::from_utf8_lossy(b).trim_end_matches('\0').to_owned())
+        .unwrap_or_default()
+}
+
 pub(crate) fn open_grabber(
     opts: &CaptureOptions,
     settings: sck::Settings,
@@ -531,9 +853,47 @@ pub(crate) fn open_grabber(
 ) -> Result<Box<dyn Grabber>, PlatformError> {
     require_screen_permission()?;
     let d = display(opts.display)?;
+    log::info!(
+        "屏幕采集：macOS {}（{}），显示器 {} {}×{}，屏幕录制权限已通过，屏幕休眠={}",
+        system_version(),
+        std::env::consts::ARCH,
+        d.id,
+        d.info.width,
+        d.info.height,
+        objc2_core_graphics::CGDisplayIsAsleep(d.id),
+    );
+    let fps = opts.max_fps;
+    crate::mac_capture::open(
+        || open_sck(opts, &d, settings, activity),
+        || {
+            legacy::Stream::open(d.id, native_even(&d), fps)
+                .map(|s| -> Box<dyn Grabber> { Box::new(s) })
+        },
+        |grabber, limit| {
+            let until = Instant::now() + limit;
+            // 控制消息也会打断等待，所以等到时间真的用完
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if grabber.wait(left)? {
+                    return Ok(true);
+                }
+                if left.is_zero() {
+                    return Ok(false);
+                }
+            }
+        },
+    )
+}
+
+fn open_sck(
+    opts: &CaptureOptions,
+    d: &Display,
+    settings: sck::Settings,
+    activity: Arc<crate::capture::Activity>,
+) -> Result<Box<dyn Grabber>, PlatformError> {
     let target = shareable_display(d.id)?;
     let fps = i32::try_from(opts.max_fps.max(1)).unwrap_or(60);
-    let native = native_even(&d);
+    let native = native_even(d);
     let mode = CGDisplayCopyDisplayMode(d.id);
     let hz = CGDisplayMode::refresh_rate(mode.as_deref());
     let baseline = !settings.low_latency;
@@ -678,25 +1038,7 @@ impl Grabber for SckGrabber {
         // SAFETY: `sample` 是有效的画面样本。
         let image =
             unsafe { sample.0.image_buffer() }.ok_or_else(|| E::Os("画面样本里没有图像".into()))?;
-        if CVPixelBufferGetPixelFormatType(&image)
-            != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        {
-            return Err(E::Os(format!(
-                "ScreenCaptureKit 交来的像素格式不是 420v（是 0x{:08x}）",
-                CVPixelBufferGetPixelFormatType(&image)
-            )));
-        }
-        let size = (
-            u16::try_from(CVPixelBufferGetWidth(&image)).unwrap_or(0),
-            u16::try_from(CVPixelBufferGetHeight(&image)).unwrap_or(0),
-        );
-        if size.0 == 0 || size.1 == 0 || size.0 % 2 != 0 || size.1 % 2 != 0 {
-            return Err(E::Os(format!(
-                "ScreenCaptureKit 交来的画面尺寸不对：{}×{}",
-                size.0, size.1
-            )));
-        }
-        Ok(Frame::Gpu(Arc::new(MacFrame { image, size })))
+        MacFrame::checked(image, None)
     }
 
     fn set_target(&mut self, size: (u16, u16)) -> Result<(), PlatformError> {
@@ -719,10 +1061,42 @@ impl Grabber for SckGrabber {
     }
 }
 
-/// ScreenCaptureKit 交来的一帧（显存里的 420v 缓冲区）。拿着它系统就不能复用这块缓冲，用完尽快放掉。
+/// 系统交来的一帧（显存里的 420v 缓冲区）。拿着它系统就不能复用这块缓冲，用完尽快放掉。
 struct MacFrame {
     image: CFRetained<CVPixelBuffer>,
     size: (u16, u16),
+    /// CGDisplayStream 的画面：用完之前占着这块 IOSurface。
+    _surface: Option<legacy::Surface>,
+}
+
+impl MacFrame {
+    /// 核对像素格式和尺寸（编码器要偶数尺寸的 420v）。
+    fn checked(
+        image: CFRetained<CVPixelBuffer>,
+        surface: Option<legacy::Surface>,
+    ) -> Result<Frame, PlatformError> {
+        let format = CVPixelBufferGetPixelFormatType(&image);
+        if format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            return Err(E::Os(format!(
+                "系统交来的像素格式不是 420v（是 0x{format:08x}）"
+            )));
+        }
+        let size = (
+            u16::try_from(CVPixelBufferGetWidth(&image)).unwrap_or(0),
+            u16::try_from(CVPixelBufferGetHeight(&image)).unwrap_or(0),
+        );
+        if size.0 == 0 || size.1 == 0 || size.0 % 2 != 0 || size.1 % 2 != 0 {
+            return Err(E::Os(format!(
+                "系统交来的画面尺寸不对：{}×{}",
+                size.0, size.1
+            )));
+        }
+        Ok(Frame::Gpu(Arc::new(Self {
+            image,
+            size,
+            _surface: surface,
+        })))
+    }
 }
 
 impl std::fmt::Debug for MacFrame {

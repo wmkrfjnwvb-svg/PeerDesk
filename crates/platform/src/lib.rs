@@ -26,6 +26,8 @@ mod desktop_update;
 mod desktop_update_tests;
 #[cfg(windows)]
 mod dxgi_copy;
+#[cfg(any(target_os = "macos", test))]
+mod mac_capture;
 #[cfg(any(windows, test))]
 mod output_pool;
 pub use audio_sys::{system_capture, system_playback};

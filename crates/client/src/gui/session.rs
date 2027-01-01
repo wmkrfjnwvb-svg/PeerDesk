@@ -45,7 +45,7 @@ use super::relay::{AskSlot, Asked};
 use super::settings::RelayPolicy;
 #[cfg(test)]
 use crate::local::host_input;
-use crate::local::{check_local_in, session_devices, Tap};
+use crate::local::{check_local_in, session_devices, LocalProblem, Tap};
 use crate::remote::{
     join_cluster, registration_error_is_transient, runtime, session, stay_registered_with,
 };
@@ -261,8 +261,11 @@ pub enum HostEvent {
     },
     /// 控制端通过了验证，开始发画面。
     Established,
-    /// 本机屏幕或键鼠打不开（多半是没有权限）：不提供远程，被控已关闭。带着原因。
+    /// 没有屏幕、键鼠的权限，或者系统不支持：不提供远程，被控已关闭。带着原因。
     Unavailable(String),
+    /// 有权限，但现在采集不到屏幕（或者用不了键鼠）：仍然登记、仍在线，连接进来会被带着原因拒绝。
+    /// 恢复后再发一次 `None`。和服务器连没连上、能不能控制别人无关。
+    CaptureProblem(Option<String>),
     /// 拒绝了这次连接（如屏幕打不开），且已无其他连接，继续等待下一次。带着原因。
     Refused(String),
     /// 会话结束：结束原因，或者失败原因（例如密码错误）。
@@ -467,6 +470,32 @@ impl ScreenSource for Watched {
     }
 }
 
+/// 采集不到屏幕时隔多久再试一次。
+const CAPTURE_RECHECK: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(30)
+};
+
+/// 隔一阵重新检查，能采集了就告诉界面。检查会等系统好几秒，放在单独的线程里，关闭被控时不等它。
+async fn until_capture_works(data_dir: PathBuf, view_only: bool, ev: Emitter<HostEvent>) {
+    loop {
+        tokio::time::sleep(CAPTURE_RECHECK).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dir = data_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("peerdesk-recheck".into())
+            .spawn(move || {
+                let _ = tx.send(check_local_in(&dir, view_only).is_ok());
+            });
+        if spawned.is_ok() && matches!(rx.await, Ok(true)) {
+            peerdesk_net::note!(info, "被控：屏幕采集恢复，可以被控制了");
+            ev.send(HostEvent::CaptureProblem(None));
+            return;
+        }
+    }
+}
+
 async fn host_main(
     config: HostConfig,
     shared: Arc<HostShared>,
@@ -474,10 +503,18 @@ async fn host_main(
     ev: Emitter<HostEvent>,
 ) -> Result<(), NetError> {
     // 没有权限就不提供远程：仅观看时只检查屏幕，控制模式另检查键鼠，再开始监听。
-    if let Err(why) = check_local_in(&config.data_dir, shared.view_only) {
-        ev.send(HostEvent::Unavailable(why));
-        return Ok(());
-    }
+    // 有权限却采集不到（老 Mac 上系统的录屏服务没回应、正在锁屏）时照常登记：原来在这里就退出，
+    // 设备从不登记，界面一直显示“未连接”，同账号的别的设备也看不到它，原因谁也不知道。
+    let problem = match check_local_in(&config.data_dir, shared.view_only) {
+        Ok(()) => None,
+        Err(LocalProblem::Denied(why)) => {
+            peerdesk_net::note!(warn, "被控：不能开启：{why}");
+            ev.send(HostEvent::Unavailable(why));
+            return Ok(());
+        }
+        Err(LocalProblem::Failing(why)) => Some(why),
+    };
+    let mut recheck = tokio::task::JoinSet::new();
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&config.data_dir)?;
     let (nodes, ipv6) = bind_nodes(config.port, &identity, &policy)?;
@@ -486,6 +523,15 @@ async fn host_main(
         port = node.local_addr()?.port();
     }
     ev.send(HostEvent::Listening { port, ipv6 });
+    if let Some(why) = problem {
+        peerdesk_net::note!(warn, "被控：照常登记，但现在不能被控制：{why}");
+        ev.send(HostEvent::CaptureProblem(Some(why)));
+        recheck.spawn(until_capture_works(
+            config.data_dir.clone(),
+            shared.view_only,
+            ev.clone(),
+        ));
+    }
 
     if let Some(server) = config.server {
         // 与服务器同一地址族的端点优先（Windows 上 IPv6 套接字不收 IPv4）。
@@ -1428,10 +1474,32 @@ pub fn start_view_for(
         relay,
         repaint,
         ViewMode::default(),
+        Login::default(),
     )
 }
 
+/// 这次连接的凭证什么时候拿到、过期了到哪去换。填的密码不会过期，不用换。
+#[derive(Clone)]
+pub(super) struct Login {
+    pub issued: Instant,
+    pub renewer: Option<Renewer>,
+}
+
+impl Default for Login {
+    fn default() -> Self {
+        Self {
+            issued: Instant::now(),
+            renewer: None,
+        }
+    }
+}
+
+/// 向账号服务器再要一张同账号连接的票据（见 [`viewer::ViewEnv::renew`]）。
+#[derive(Clone)]
+pub(super) struct Renewer(pub Arc<dyn Fn() -> viewer::Renewal + Send + Sync>);
+
 // 手动重试也在后台线程启动前绑定原窗口的模式，避免重连时短暂打开剪贴板。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_view_in_mode(
     purpose: Purpose,
     target: Target,
@@ -1440,6 +1508,7 @@ pub(super) fn start_view_in_mode(
     relay: RelayPolicy,
     repaint: Repaint,
     mode: ViewMode,
+    login: Login,
 ) -> ViewHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
@@ -1463,6 +1532,7 @@ pub(super) fn start_view_in_mode(
         consent,
         meter: Arc::clone(&meter),
         switch: Arc::clone(&switch),
+        issued: login.issued,
     };
     let sink = GuiSink {
         deadline: Instant::now() + startup::LIMIT,
@@ -1474,41 +1544,19 @@ pub(super) fn start_view_in_mode(
         files: Arc::clone(&files),
     };
     let task = view_main(
-        Login::default(),
         purpose,
         target,
         auth,
-/// 这次连接的凭证什么时候拿到、过期了到哪去换。填的密码不会过期，不用换。
-#[derive(Clone)]
-pub(super) struct Login {
-    pub issued: Instant,
-    pub renewer: Option<Renewer>,
-}
-
-impl Default for Login {
-    fn default() -> Self {
-        Self {
-            issued: Instant::now(),
-            renewer: None,
-        }
-    }
-}
-
-/// 向账号服务器再要一张同账号连接的票据（见 [`viewer::ViewEnv::renew`]）。
-#[derive(Clone)]
-pub(super) struct Renewer(pub Arc<dyn Fn() -> viewer::Renewal + Send + Sync>);
-
         data_dir,
-#[allow(clippy::too_many_arguments)]
         sink,
         input_rx,
         stop_rx,
         emitter.clone(),
         options,
+        login.renewer,
     );
     spawn("peerdesk-view", emitter, task, ViewEvent::Ended);
     ViewHandle {
-    login: Login,
         mode,
         events,
         input,
@@ -1532,7 +1580,6 @@ fn upload_logs(
 ) {
     let server = super::settings::ServerSettings::try_load(data_dir)
         .ok()
-        issued: login.issued,
         .and_then(|s| s.server(&super::i18n::ZH).ok());
     crate::sessionlog::upload_in_background(data_dir, server, role, start);
 }
@@ -1548,12 +1595,12 @@ async fn view_main(
     mut stop: watch::Receiver<bool>,
     ev: Emitter<ViewEvent>,
     options: VisitOptions,
+    renewer: Option<Renewer>,
 ) -> Result<Summary, NetError> {
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&data_dir)?;
     let bind = viewer::bind_for(&target);
     // 系统不支持 IPv6 时退回 IPv4。
-        login.renewer,
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
     let upload_dir = data_dir.clone();
@@ -1564,6 +1611,7 @@ async fn view_main(
         sink,
         ev,
         data_dir,
+        renewer,
     });
     let started = Instant::now();
     let started_at = std::time::SystemTime::now();
@@ -1595,7 +1643,6 @@ async fn view_main(
         Err(e) => peerdesk_net::note!(warn, "控制：连接或会话失败：{e}"),
     }
     slot.flush_pulls();
-    renewer: Option<Renewer>,
     // 会话结束：后台上传这次的日志（立刻返回，不挡收尾；开关、超时、失败都在 sessionlog 里处理）
     upload_logs(
         &upload_dir,
@@ -1611,11 +1658,15 @@ struct GuiEnv {
     purpose: Purpose,
     sink: GuiSink,
     ev: Emitter<ViewEvent>,
-        renewer,
     data_dir: PathBuf,
+    renewer: Option<Renewer>,
 }
 
 impl ViewEnv for GuiEnv {
+    fn renew(&self) -> Option<viewer::Renewal> {
+        self.renewer.as_ref().map(|renewer| (renewer.0)())
+    }
+
     fn decoder(&self) -> Option<controller::DecoderFactory> {
         let mode = self.sink.mode.clone();
         Some(controller::DecoderFactory(Arc::new(move || {
@@ -1659,12 +1710,7 @@ impl ViewEnv for GuiEnv {
         if let Some(enabled) = self.sink.mode.trial().filter(|_| self.purpose.picture()) {
             config.caps = config.caps.with_latency_trial(enabled);
         }
-    renewer: Option<Renewer>,
         config
-    }
-
-    fn renew(&self) -> Option<viewer::Renewal> {
-        self.renewer.as_ref().map(|renewer| (renewer.0)())
     }
 
     fn clipboard(&self) -> Option<ClipboardHandle> {

@@ -260,6 +260,8 @@ struct App {
     device_code: Option<u32>,
     /// 这次开启被控时在服务器上登记失败了（连不上服务器）：不再显示“正在获取设备码”，原因在状态栏。
     register_failed: bool,
+    /// 有权限但现在采集不到本机屏幕（原因）：已登记、能控制别人，只是不能被控制。
+    capture_problem: Option<String>,
     net: Option<NetReport>,
     os: Os,
     guide: Guide,
@@ -948,6 +950,11 @@ impl App {
                         .wrap(),
                 );
             });
+            if let Some(why) = &self.capture_problem {
+                ui.add(
+                    egui::Label::new(text(why, font::SMALL, Weight::Regular).color(p.muted)).wrap(),
+                );
+            }
             if self.server.server(s).is_err()
                 && self.service.is_none()
                 && link_button(ui, p, s.go_settings).clicked()
@@ -1009,6 +1016,7 @@ impl App {
                 &self.phase,
                 self.server.server(s).is_ok(),
                 self.host_ready(),
+                self.capture_problem.is_some(),
                 s,
             ),
         };
@@ -1213,6 +1221,7 @@ impl App {
                 if matches!(self.phase, HostPhase::Busy { .. })
                     || self.server.server(s).is_err()
                     || self.register_failed
+                    || self.capture_problem.is_some()
                     || self.access.is_err()
                 {
                     self.host_status_detail(ui, p, &badge);
@@ -2300,6 +2309,7 @@ impl App {
                 .and_then(|v| v.trim().parse().ok()),
             register_failed: false,
             net: None,
+            capture_problem: None,
             os,
             guide: guide(os, perms),
             guide_checked: Instant::now(),
@@ -2440,6 +2450,7 @@ impl App {
         self.cloud.host_server = server;
         self.register_failed = false;
         let config = HostConfig {
+        self.capture_problem = None;
             port,
             data_dir: self.data_dir.clone(),
             server,
@@ -2509,6 +2520,10 @@ impl App {
             );
             let binding = origin.binding.clone();
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
+            let login = super::session::Login {
+                issued: origin.issued,
+                renewer: self.account.renewer(&origin),
+            };
             let relay = self.relay_policy;
             // 当前会话和重连固定使用同一选择。已有窗口、终端和文件连接不受影响。
             let mode = match intent {
@@ -2520,10 +2535,6 @@ impl App {
                 let mut current = target.clone();
                 if !tickets.prepare(&mut current, binding.as_ref()) {
                     return Err(if tickets.untrusted_signal(&target) {
-            let login = super::session::Login {
-                issued: origin.issued,
-                renewer: self.account.renewer(&origin),
-            };
                         untrusted
                     } else {
                         sign_in
@@ -2538,6 +2549,7 @@ impl App {
                     Arc::clone(&repaint),
                     mode.clone(),
                 ))
+                    login.clone(),
             })
         };
         let handle = match again() {
@@ -2549,7 +2561,6 @@ impl App {
                     self.signin.open_cloud();
                 }
                 return;
-                    login.clone(),
             }
         };
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
@@ -2674,6 +2685,7 @@ impl App {
                         password,
                         binding: None,
                     },
+                        issued: Instant::now(),
                     remember,
                 );
             }
@@ -2685,7 +2697,6 @@ impl App {
         }
     }
 
-                        issued: Instant::now(),
     /// 在线状态：服务器或者要关注的设备变了就换订阅，取走订阅的事件，把“最后在线”存进设备簿。
     /// 订阅有自己的连接，不管被控端开没开（见 `session::start_watch`）。
     fn poll_presence(&mut self, ctx: &egui::Context) {
@@ -2758,6 +2769,9 @@ impl App {
             }
             if let HostEvent::Network(report) = &event {
                 self.net = Some(report.clone());
+            if let HostEvent::CaptureProblem(why) = &event {
+                self.capture_problem.clone_from(why);
+            }
             }
             // 对方要重启、关闭这台电脑：让电脑前的人看到（窗口里的提示，加系统通知——窗口可能收在托盘里）
             if let HostEvent::PowerRequested { action, peer } = &event {
@@ -2781,6 +2795,7 @@ impl App {
                 self.device_code = None;
             }
             if self.selftest {
+                self.capture_problem = None;
                 if let HostPhase::Listening { port, .. } = self.phase {
                     self.selftest = false;
                     if !self.selftest_connect {
@@ -2798,6 +2813,7 @@ impl App {
                                 binding: None,
                             },
                             Intent::Remote,
+                                issued: Instant::now(),
                             None,
                             true,
                         );
@@ -2813,7 +2829,6 @@ impl App {
         if self.guide.steps.is_empty() || self.host_ready() {
             return;
         }
-                                issued: Instant::now(),
         // macOS：首页只放一条提示，点进专门的引导页（有示意图和分步操作）
         if matches!(self.os, Os::MacOs { .. }) {
             notice(ui, p, Signal::Relay, |ui, _| {
@@ -4295,6 +4310,7 @@ impl App {
                                 binding: None,
                             },
                             Intent::Remote,
+                                issued: Instant::now(),
                             None,
                             true,
                         );
@@ -4310,7 +4326,6 @@ impl App {
             if !self.preview_mac {
                 self.perms = peerdesk_platform::check_permissions();
             }
-                                issued: Instant::now(),
             self.guide = guide(self.os, self.perms);
             self.guide_checked = Instant::now();
         }
@@ -4430,7 +4445,13 @@ impl App {
                 .service
                 .as_ref()
                 .is_some_and(|st| st.running && st.code.is_some());
-        server_badge(self.server.server(self.s).is_ok(), registered, self.s)
+        server_badge(
+            self.server.server(self.s).is_ok(),
+            registered,
+            self.presence.live(),
+            self.register_failed,
+            self.s,
+        )
     }
 
     /// 只显示真实会话的中继字节数，避免误读为账户总余额。

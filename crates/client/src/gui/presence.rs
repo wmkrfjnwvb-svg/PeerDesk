@@ -152,6 +152,12 @@ impl Board {
         }
     }
 
+    /// 订阅连着服务器。
+    #[must_use]
+    pub const fn live(&self) -> bool {
+        matches!(self.feed, Feed::Live)
+    }
+
     /// 换了服务器、重开订阅：之前收到的现状作废。
     pub fn restart(&mut self) {
         self.feed = Feed::Starting;
