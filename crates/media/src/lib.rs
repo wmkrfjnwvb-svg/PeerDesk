@@ -7334,6 +7334,23 @@ mod tests {
         assert!(dec.decode(&header, data).is_err());
     }
 
+    /// 大片变化的帧收紧到占线 10 毫秒；小变化、目标本来就更小、没打开时都不动。
+    #[test]
+    fn only_large_changes_are_shortened() {
+        let mut enc = H264Encoder::new(30);
+        enc.set_pace(Pace {
+            at: Time(0),
+            rate_bps: 16_000_000,
+            link_bps: 20_000_000,
+        });
+        assert_eq!(enc.short_change(60_000, Some(500)), None, "默认关");
+        enc.set_short_changes(true);
+        assert_eq!(enc.short_change(60_000, Some(30)), Some(25_000));
+        assert_eq!(enc.short_change(60_000, Some(29)), None);
+        assert_eq!(enc.short_change(60_000, None), None, "不知道面积");
+        assert_eq!(enc.short_change(25_000, Some(500)), None);
+    }
+
     #[test]
     fn budget_changes_reach_the_encoder() {
         let mut enc = H264Encoder::with_max_bps(30, 1_000_000).with_hardware(fake_none);
