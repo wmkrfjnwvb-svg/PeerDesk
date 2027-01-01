@@ -355,8 +355,12 @@ impl Caps {
     /// 包串混，才做运行中探测（应用受限时降过码率之后核实、码率偏低时定期往上探）。对端没有这一位时反馈格式和
     /// 探测行为都照旧。
     /// 用第 31 位：24–26 是被控端的系统（见下，`PROBE_TRAIN` 和它撞了第 24 位，Mac 被控端的 Accept 里这一位是 0），
-    /// 其他分支上 27 是音画同步、28 是模式、29 是挪过位置的 `PROBE_TRAIN`、30 是剪贴板按需取。
+    /// 其他分支上 27 是音画同步、28 是模式、29 是清晰起步（见 [`Self::SHARP_START`]）、30 是剪贴板按需取。
     pub const PROBE_ID: Caps = Caps(1 << 31);
+
+    /// 清晰起步（见 [`crate::media::MediaSender::set_sharp_start`]）：首帧附带清晰帧的预告，接收端决定先不显示、
+    /// 等清晰帧，结论随反馈带回。要和 [`Self::TRANSPORT_CC`]、[`Self::H264`] 一起才有用；对端没有这一位就照旧起步。
+    pub const SHARP_START: Caps = Caps(1 << 29);
 
     /// Hello only. Select an account ticket rather than a password. Never part of ALL.
     pub const ACCOUNT_TICKET: Caps = Caps(1 << 27);
@@ -430,6 +434,7 @@ impl Caps {
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0
             | Self::PROBE_ID.0
+            | Self::SHARP_START.0
             | Self::INPUT_STAMP.0
             | Self::TERMINAL.0
             | Self::POWER.0,
@@ -990,6 +995,7 @@ mod tests {
             ("TRANSPORT_CC", Caps::TRANSPORT_CC),
             ("PROBE_TRAIN", Caps::PROBE_TRAIN),
             ("PROBE_ID", Caps::PROBE_ID),
+            ("SHARP_START", Caps::SHARP_START),
         ];
         let mut seen = 0u32;
         for (name, c) in all {

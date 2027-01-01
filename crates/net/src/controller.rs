@@ -283,6 +283,7 @@ struct StatsWindow {
 }
 
 mod receive;
+mod start_frame;
 mod trial;
 
 impl StatsWindow {
@@ -680,6 +681,7 @@ pub async fn run(
         config.caps =
             crate::flat::advertise(config.caps, config.caps.hello_latency_trial() == Some(true));
     }
+    config.caps = crate::latency::advertise(config.caps);
     let mut prepared = None;
     if config.caps.has(Caps::OFFICE_RGB) && config.caps.h264_proof().is_some() {
         let decoder = match &opts.decoder {
@@ -801,6 +803,8 @@ pub async fn run(
     // 只看 PROBE_ID：控制端拿到的能力里第 24–26 位是被控端的系统，PROBE_TRAIN（第 24 位）在这边读不准
     // （被控端是 Mac 时是 0）。被控端只在自己也支持 PROBE_TRAIN 时才用新格式，见 host.rs
     media.set_probe_ids(caps.has(Caps::PROBE_ID));
+    media.set_sharp_start(crate::latency::sharp_start(caps));
+    let mut start = start_frame::StartFrame::default();
     // 详情面板：本机到路由器的往返在后台测；被控端的状态和画面尺寸随时更新
     let router_ms = Arc::new(AtomicU32::new(u32::MAX));
     let router_task = opts
@@ -890,35 +894,49 @@ pub async fn run(
         if time_up && upload_task.is_none() {
             break "到达时长上限".to_owned();
         }
+        let release_in = start.poll(&mut media, link.now());
         tokio::select! {
             () = &mut time_limit, if !time_up => time_up = true,
-            // 解码线程交回一帧：显示。
-            done = decoded_rx.recv() => match done {
+            // 清晰帧没按时来：回到循环开头，显示留着的那一帧
+            () = async {
+                match release_in {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            // 解码线程交回一帧：显示。清晰起步留着的首帧到点后也从这里走，解码的账收到时已经记过。
+            (kept, done) = start.next(&mut decoded_rx) => match done {
                 Some((frame_id, overlay, ready, Ok(Some(picture)), took, first_packet, stage, completed)) => {
-                    input_step!("decoded_rx", frame_id);
-                    decode_jobs.completed(frame_id);
-                    if stage_on {
-                        stage_outbox.offer(stage, completed);
+                    let now = link.now();
+                    if !kept {
+                        input_step!("decoded_rx", frame_id);
+                        decode_jobs.completed(frame_id);
+                        if stage_on {
+                            stage_outbox.offer(stage, completed);
+                        }
+                        window.decode_us = window.decode_us.max(took);
+                        window.decode.add(took);
+                        media.decode_succeeded();
+                        if let peerdesk_core::stage_feedback::Record::ReceiveDone { queue, .. } = stage {
+                            if let Some(us) = queue.get() {
+                                window.decode_queue.add(u64::from(us));
+                            }
+                        }
+                        window.handoff.add(now.since(completed));
+                        if frame_log.enabled() {
+                            let unix = crate::framelog::unix_us();
+                            frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
+                        }
+                        if start.holds(&mut media, now, frame_id, &picture) {
+                            start.keep((frame_id, overlay, ready, Ok(Some(picture)), took, first_packet, stage, completed));
+                            continue;
+                        }
                     }
-                    window.decode_us = window.decode_us.max(took);
-                    window.decode.add(took);
-                    media.decode_succeeded();
                     // 先把画面交给 sink。前台调度打开时唤醒同一个反馈出口。
                     // 首屏和没有等候操作的连续视频继续合并到常规定时器。
                     if foreground && ready && first_frame.is_some() && tracker.waiting() > 0
                         && feedback_schedule.delivered_key_ready(&media, stage.identity()) {
                         report_key = Some(stage.identity());
-                    }
-                    let now = link.now();
-                    if let peerdesk_core::stage_feedback::Record::ReceiveDone { queue, .. } = stage {
-                        if let Some(us) = queue.get() {
-                            window.decode_queue.add(u64::from(us));
-                        }
-                    }
-                    window.handoff.add(now.since(completed));
-                    if frame_log.enabled() {
-                        let unix = crate::framelog::unix_us();
-                        frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
                     }
                     tracer.record(link.now(), trace, Stage::FrameDelivered, u64::from(frame_id));
                     let presenting = std::time::Instant::now();
@@ -1167,6 +1185,9 @@ pub async fn run(
                         input_step!("input_dequeued", seq);
                         seq
                     });
+                    if let Some(at) = at {
+                        media.note_start_operation(at);
+                    }
                     if press && waiting_input.is_none() {
                         waiting_input = at;
                     }

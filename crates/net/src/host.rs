@@ -4,6 +4,7 @@ mod backlog;
 mod change_wait;
 mod pending;
 mod plan_log;
+mod rehearsal;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ use peerdesk_core::estimator::EstimatorKind;
 use peerdesk_core::file::FileMsg;
 use peerdesk_core::frame::Frame;
 use peerdesk_core::input::{InputEvent, InputReceiver, KeyState};
-use peerdesk_core::media::{encode_job, FrameJob, MediaSender, Outgoing, SenderConfig};
+use peerdesk_core::media::{encode_job, FrameJob, MediaSender, Outgoing, Rehearsal, SenderConfig};
 use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose, RejectReason};
 use peerdesk_core::reaction::{Busy, HostStamper};
@@ -403,7 +404,8 @@ impl HostOptions {
                 .with(Caps::VIEW_SIZE)
                 .with(Caps::TRANSPORT_CC)
                 .with(Caps::PROBE_TRAIN)
-                .with(Caps::PROBE_ID),
+                .with(Caps::PROBE_ID)
+                .with(Caps::SHARP_START),
         );
     }
 }
@@ -538,6 +540,7 @@ impl EncodeDone {
         journal: Option<&HostJournal>,
     ) -> Result<Vec<Outgoing>, peerdesk_core::Error> {
         media.set_encode_time(self.timing.busy_us(self.took), self.timing.hardware);
+        media.note_stream_qp(self.timing.qp);
         if self.timing.dropped {
             media.encoder_dropped(now);
         }
@@ -622,10 +625,7 @@ fn spawn_encoder(
     encoder: Box<dyn VideoEncoder>,
     backend: Arc<Mutex<String>>,
     format: Option<ProofFormat>,
-) -> (
-    std::sync::mpsc::Sender<EncodeJob>,
-    mpsc::UnboundedReceiver<EncodeDone>,
-) {
+) -> (rehearsal::Jobs, mpsc::UnboundedReceiver<EncodeDone>) {
     spawn_office_encoder(encoder, backend, format, None, false)
 }
 fn spawn_office_encoder(
@@ -634,11 +634,8 @@ fn spawn_office_encoder(
     format: Option<ProofFormat>,
     mut office: Option<crate::office_session::Encode>,
     foreground: bool,
-) -> (
-    std::sync::mpsc::Sender<EncodeJob>,
-    mpsc::UnboundedReceiver<EncodeDone>,
-) {
-    let (jobs, job_rx) = std::sync::mpsc::channel::<EncodeJob>();
+) -> (rehearsal::Jobs, mpsc::UnboundedReceiver<EncodeDone>) {
+    let (jobs, job_rx) = std::sync::mpsc::channel::<rehearsal::Task>();
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     let complete = move |done: EncodeDone| {
         #[cfg(feature = "input-trace")]
@@ -663,7 +660,23 @@ fn spawn_office_encoder(
         // Explicit software testing also covers GPU capture hosts. Never
         // force a readback on the default hardware path.
         let readback = office.is_some() && std::env::var("PEERDESK_HW").is_ok_and(|s| s == "0");
-        while let Ok((job, frame, changed, captured_at, generation, operation)) = job_rx.recv() {
+        while let Ok(task) = job_rx.recv() {
+            let mut rehearsed = None;
+            let (job, frame, changed, captured_at, generation, operation) = match task {
+                rehearsal::Task::Frame(input) => input,
+                rehearsal::Task::Rehearse(rehearse) => {
+                    rehearse.start(encoder.as_ref());
+                    continue;
+                }
+                rehearsal::Task::Adopt(ready) => {
+                    encoder = ready.encoder;
+                    proof = format.map(RgbProof::new);
+                    resync = false;
+                    compact_active = None;
+                    rehearsed = Some((ready.result, ready.took));
+                    ready.input
+                }
+            };
             if last_generation.replace(generation) != Some(generation) {
                 proof = format.map(RgbProof::new);
             }
@@ -681,7 +694,13 @@ fn spawn_office_encoder(
             // 操作剩余时间内沿用表示，既不续期，也不再发输入戳或放宽网络准入。
             let eligible = operation.is_some()
                 || crate::flat::continuation(compact_active, generation, captured_at);
-            if eligible && changed && !resync && !last.hardware && !last.awaiting_output {
+            if eligible
+                && rehearsed.is_none()
+                && changed
+                && !resync
+                && !last.hardware
+                && !last.awaiting_output
+            {
                 if let Some(image) = crate::flat::encode(&job, &frame) {
                     let (width, height) = frame.size();
                     proof = format.map(RgbProof::new);
@@ -732,7 +751,10 @@ fn spawn_office_encoder(
             if resync {
                 encoder.on_lost(job.frame_id);
             }
-            let mut result = encode_job(encoder.as_mut(), &job, &frame, changed || resync);
+            let (mut result, earlier) = rehearsed.unwrap_or_else(|| {
+                let result = encode_job(encoder.as_mut(), &job, &frame, changed || resync);
+                (result, 0)
+            });
             let timing = encoder.timing();
             let mut hint = proof.as_mut().and_then(|history| {
                 let (encoded, _) = result.as_ref().ok()?;
@@ -764,7 +786,9 @@ fn spawn_office_encoder(
                 }
             }
             let timing = encoder.timing();
-            let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let took = u64::try_from(started.elapsed().as_micros())
+                .unwrap_or(u64::MAX)
+                .saturating_add(earlier);
             // 编码器可能中途从硬件换成软件：每帧记下现在用的是哪个
             let name = encoder.backend();
             if let Ok(mut b) = backend.lock() {
@@ -800,7 +824,7 @@ fn spawn_office_encoder(
             }
         }
     });
-    (jobs, done_rx)
+    (rehearsal::Jobs(jobs), done_rx)
 }
 
 /// 握手完成的会话：认证通过、用途已知，还没开始干活。
@@ -927,6 +951,7 @@ where
         config.caps = config.caps.with(Caps::LATENCY_TRIAL);
     }
     config.caps = crate::flat::advertise(config.caps, allow_trial);
+    config.caps = crate::latency::advertise(config.caps);
     let mut session = Session::host(config, trace);
     session.set_name(&opts.name);
     if let Some(lease) = &opts.peer_lease {
@@ -1284,7 +1309,14 @@ impl Accepted {
         if caps.h264_proof().is_some() && caps.has(Caps::OFFICE_REPAIR.with(Caps::FEC_RS)) {
             media.enable_recovery_preview();
         }
+        media.set_sharp_start(crate::latency::sharp_start(caps));
+        media.set_sharp_rehearsal(cfg!(feature = "soft"));
         let mut encoded_rx = encoded_rx;
+        // 清晰起步提前编的清晰帧。首帧的画面留到它发布，提前编用同一幅
+        let (rehearsed_tx, mut rehearsed_rx) =
+            mpsc::unbounded_channel::<Option<Box<rehearsal::Ready>>>();
+        let mut rehearsed: Option<Box<rehearsal::Ready>> = None;
+        let mut first_input: Option<(Frame, Time, u64)> = None;
         // 判断画面变没变：来源会报告变化计数时用它；否则和上一幅比较。
         let mut last_seq: Option<u64> = None;
         let mut last_screen: Option<Frame> = None;
@@ -1360,6 +1392,22 @@ impl Accepted {
             if blocked_change && media.transport_ready(link.now(), &pacer, pacing) {
                 blocked_change = false;
                 frame_wake.notify_one();
+            }
+            match media.sharp_rehearsal() {
+                Rehearsal::Wait => {}
+                Rehearsal::Discard => rehearsed = None,
+                Rehearsal::Publish if encoding => {}
+                Rehearsal::Publish => {
+                    if let Some(ready) = rehearsed.take() {
+                        if jobs.task(rehearsal::Task::Adopt(ready)).is_err() {
+                            failed = true;
+                            break "编码线程结束".to_owned();
+                        }
+                        encoding = true;
+                        encoding_changed = false;
+                        encoding_input = false;
+                    }
+                }
             }
             video_share.set(encoding || !pacer.is_empty());
             // 仅暂停接收新的数据报和流。已有控制流的关闭消息始终先于成品。
@@ -1554,6 +1602,13 @@ impl Accepted {
                         | Control::PowerReply { .. },
                     ) => {}
                 },
+                // 提前编的清晰帧好了（或者编不了）。结论来之前先留着，回到循环开头按结论办
+                Some(ready) = rehearsed_rx.recv() => {
+                    if ready.is_none() {
+                        media.cancel_sharp_rehearsal();
+                    }
+                    rehearsed = ready;
+                }
                 // 编码线程交回一帧：切片发出。
                 done = encoded_rx.recv() => {
                     input_step!("encode_received", done.as_ref().map_or(0, |d| d.job.frame_id), u8::from(service_output));
@@ -1640,6 +1695,16 @@ impl Accepted {
                     }
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media, &mut send_work, &mut buffer) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
+                    if let Some((frame, captured_at, generation)) = first_input.take() {
+                        if let Some(job) = media.take_sharp_rehearsal(link.now()) {
+                            let done = rehearsed_tx.clone();
+                            let task = rehearsal::Rehearse { job, frame, captured_at, generation, done };
+                            if jobs.task(rehearsal::Task::Rehearse(task)).is_err() {
+                                failed = true;
+                                break "编码线程结束".to_owned();
+                            }
+                        }
+                    }
                 }
                 _ = cc_tick.tick() => {
                     if feedback_watch.expired(link.now()) {
@@ -1975,6 +2040,9 @@ impl Accepted {
                     encoding_input = age.is_some();
                     if foreground && encoding_changed {
                         submitted = Some((frame.clone(), captured_at, generation));
+                    }
+                    if media.stats().frames == 0 {
+                        first_input = Some((frame.clone(), captured_at, generation));
                     }
                     input_step!("dispatched", job.frame_id);
                     if let Some(p) = &pressure {

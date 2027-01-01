@@ -9,8 +9,12 @@
 //! | `PEERDESK_VT_ZERO_DELAY=0` | Mac 硬编零积压请求 |
 //! | `PEERDESK_D3D11_DIRECT=0` | Windows 控制端直显 |
 //!
+//! `PEERDESK_SHARP_START=0` 单独关清晰起步（它要两端都打开，不归总开关管）。
+//!
 //! 以前由界面的“低延迟测试”决定，没勾选时把 A 组发给被控端，两端都退回旧做法。旧控制端现在还会发 A，
 //! 分不清是用户选的还是默认，所以新被控端只记下来，不照办。
+
+use peerdesk_core::proto::Caps;
 
 fn switch(value: Option<&str>, default: bool) -> bool {
     match value.map(str::trim) {
@@ -48,9 +52,34 @@ pub fn vt_zero_delay() -> bool {
     read("PEERDESK_VT_ZERO_DELAY", enabled())
 }
 
+/// 本机声明的能力：清晰起步关掉时不声明，两端任一端关掉就照旧起步。
+#[must_use]
+pub(crate) fn advertise(caps: Caps) -> Caps {
+    if read("PEERDESK_SHARP_START", true) {
+        caps
+    } else {
+        Caps(caps.0 & !Caps::SHARP_START.0)
+    }
+}
+
+/// 协商下来能不能清晰起步：结论要随到达报告的反馈带回，只有 H.264 分得出粗细。
+#[must_use]
+pub(crate) const fn sharp_start(caps: Caps) -> bool {
+    caps.has(Caps::SHARP_START.with(Caps::TRANSPORT_CC).with(Caps::H264))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sharp_start_needs_both_ends_reports_and_h264() {
+        assert!(sharp_start(Caps::ALL));
+        for missing in [Caps::SHARP_START, Caps::TRANSPORT_CC, Caps::H264] {
+            let old = Caps(Caps::ALL.0 & !missing.0);
+            assert!(!sharp_start(Caps::ALL.common(old)));
+        }
+    }
 
     #[test]
     fn everything_is_on_until_an_environment_switch_says_otherwise() {
