@@ -1488,16 +1488,13 @@ impl H264Encoder {
     /// 仅供实时会话的独立编码线程启用。离线仿真、硬件自检沿用原路径。
     pub fn live_capture_pressure(
         &mut self,
-        trial: Option<bool>,
+        callback: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Option<CapturePressure> {
         self.collect_first = cfg!(target_os = "macos")
-            && trial == Some(true)
+            && callback
             && std::env::var_os("PEERDESK_VT_COLLECT_FIRST").is_some_and(|v| v == "1");
-        if cfg!(target_os = "macos")
-            && trial
-                .unwrap_or_else(|| std::env::var("PEERDESK_VT_CALLBACK").is_ok_and(|s| s == "1"))
-        {
+        if cfg!(target_os = "macos") && callback {
             Some(
                 self.pressure
                     .get_or_insert_with(|| CapturePressure::new(wake))

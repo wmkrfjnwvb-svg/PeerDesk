@@ -9,20 +9,21 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    pub(crate) fn session(low_latency: bool) -> Self {
+    /// 默认用新采集。设了 `PEERDESK_SCK_BASELINE`，或者低延迟路径整体关掉（见 `peerdesk_net::latency`）才退回。
+    fn choose(low_latency: bool, baseline: bool, exact: bool) -> Self {
         Self {
-            low_latency,
-            exact: false,
+            low_latency: low_latency && !baseline,
+            exact,
         }
     }
 
-    /// 仅旧入口允许用环境变量做开发对照。显式协商的连接不会读写它们。
     #[cfg(target_os = "macos")]
     pub(crate) fn from_env() -> Self {
-        Self {
-            low_latency: std::env::var_os("PEERDESK_SCK_BASELINE").is_none(),
-            exact: std::env::var_os("PEERDESK_SCK_EXACT_INTERVAL").is_some(),
-        }
+        Self::choose(
+            peerdesk_net::latency::enabled(),
+            std::env::var_os("PEERDESK_SCK_BASELINE").is_some(),
+            std::env::var_os("PEERDESK_SCK_EXACT_INTERVAL").is_some(),
+        )
     }
 
     pub(crate) fn interval(self, fps: i32, hz: f64) -> (i64, i32) {
@@ -62,9 +63,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_new_capture_is_used_unless_either_switch_is_off() {
+        assert!(Settings::choose(true, false, false).low_latency);
+        assert!(!Settings::choose(true, true, false).low_latency);
+        assert!(!Settings::choose(false, false, false).low_latency);
+    }
+
+    #[test]
     fn each_open_retains_its_session_settings() {
         let opener = |low_latency| {
-            let settings = Settings::session(low_latency);
+            let settings = Settings::choose(low_latency, false, false);
             move |hz| (settings.low_latency, settings.interval(60, hz))
         };
         let fast = opener(true);

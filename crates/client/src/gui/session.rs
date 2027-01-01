@@ -846,7 +846,7 @@ enum Served {
 
 /// 服务一条连接：握手，再按它这次要什么服务。
 async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) -> Served {
-    let open = |purpose: Purpose, trial: Option<bool>| async move {
+    let open = |purpose: Purpose, _: Option<bool>| async move {
         // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
         for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {
             let _ = tokio::time::timeout(RELEASE_WAIT, done.wait_for(|d| *d)).await;
@@ -858,7 +858,6 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
             &ctx.data_dir,
             Arc::clone(&ctx.shared.tap),
             ctx.shared.view_only,
-            trial,
         )
         .map(Some)
     };
@@ -1594,7 +1593,7 @@ impl ViewEnv for GuiEnv {
         Some(controller::DecoderFactory(Arc::new(move || {
             Ok(Box::new(
                 peerdesk_media::AutoH264Decoder::for_display_with_direct(
-                    mode.trial(),
+                    mode.direct(),
                     mode.new_direct_status(),
                 )?,
             ))

@@ -294,8 +294,6 @@ struct App {
     /// 下一帧把光标放进地址框、密码框。
     focus_addr: bool,
     connect_mode: Intent,
-    /// 首页、设备列表和连接弹窗共享。仅新建远程桌面时采样，不持久化。
-    low_latency_test: bool,
     focus_password: bool,
     password_prompt: bool,
     views: Vec<(Viewer, Option<Remember>)>,
@@ -1547,13 +1545,6 @@ impl App {
             ui.horizontal(|ui| {
                 // 切换入口时不挪动下方的连接反馈或最近设备。
                 ui.set_min_height(space::S28);
-                // 文件和终端不会使用桌面编码选项，切回远程桌面时保留之前的选择。
-                if self.connect_mode == Intent::Remote {
-                    theme::checkbox(ui, p, &mut self.low_latency_test, s.low_latency_test, true)
-                        .on_hover_text(s.low_latency_tip);
-                    ui.label(text(icon::INFO, font::BODY, Weight::Regular).color(p.muted))
-                        .on_hover_text(s.low_latency_scope);
-                }
                 if ui.available_width() > 165. {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let secure = if s.lang == Lang::Zh {
@@ -1664,11 +1655,6 @@ impl App {
                 }
                 let enter = self.password_entry(ui, p, compact);
                 self.cloud_remember(ui, p);
-                if self.connect_mode == Intent::Remote {
-                    ui.horizontal(|ui| {
-                        latency_choice(ui, p, s, &mut self.low_latency_test, !compact);
-                    });
-                }
                 ui.add_space(m.gap);
                 m.actions(ui, p, s.connect, s.cancel) || enter
             });
@@ -2093,17 +2079,8 @@ impl App {
                         self.connect_mode = Intent::Remote;
                         self.focus_addr = true;
                     }
-                    if !stacked {
-                        ui.add_space(space::S8);
-                        latency_choice(ui, p, self.s, &mut self.low_latency_test, false);
-                    }
                 });
             });
-            if stacked {
-                ui.horizontal(|ui| {
-                    latency_choice(ui, p, self.s, &mut self.low_latency_test, false)
-                });
-            }
             ui.add_space(space::S12);
         }
         if self.account.snapshot().0.directory_failed {
@@ -2288,7 +2265,6 @@ impl App {
             removal: None,
             focus_addr: true,
             connect_mode: Intent::Remote,
-            low_latency_test: false,
             focus_password: false,
             password_prompt: false,
             server_draft: server.as_ref().cloned().unwrap_or_default(),
@@ -2512,7 +2488,9 @@ impl App {
             let relay = self.relay_policy;
             // 当前会话和重连固定使用同一选择。已有窗口、终端和文件连接不受影响。
             let mode = match intent {
-                Intent::Remote => super::session::ViewMode::with_low_latency(self.low_latency_test),
+                Intent::Remote => {
+                    super::session::ViewMode::with_low_latency(peerdesk_net::latency::enabled())
+                }
                 Intent::Terminal | Intent::Files => super::session::ViewMode::default(),
             };
             Box::new(move || {
@@ -4893,32 +4871,6 @@ fn side_button(
                 .frame_when_inactive(false),
         )
     }
-}
-
-/// 表单和口令弹窗展示说明，设备页的连接工具栏只放名称和开关。
-fn latency_choice(ui: &mut egui::Ui, p: &Palette, s: &Strings, enabled: &mut bool, hint: bool) {
-    let switch = toggle(ui, p, enabled, s.low_latency_test, true);
-    let label = ui
-        .add(
-            egui::Label::new(text(s.low_latency_test, font::BODY, Weight::Medium).color(p.ink))
-                .sense(egui::Sense::click()),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if label.clicked() {
-        *enabled = !*enabled;
-    }
-    let mut row = switch.union(label);
-    if hint {
-        row = row.union(
-            ui.add(
-                egui::Label::new(
-                    text(s.low_latency_scope, font::SMALL, Weight::Regular).color(p.muted),
-                )
-                .truncate(),
-            ),
-        );
-    }
-    row.on_hover_text(s.low_latency_tip);
 }
 
 /// 窄的设备行上只有图标的“文件”“终端”按钮，开着时是“已打开”样子。

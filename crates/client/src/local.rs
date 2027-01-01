@@ -59,28 +59,13 @@ pub fn host_input(tap: Arc<Tap>, view_only: bool) -> Result<Box<dyn InputSink>, 
     }
 }
 
-/// 仅真实桌面会话可以选择本连接的采集和键鼠策略。测试仍使用合成源。
+/// 一次会话的屏幕和键鼠。采集快慢只由本机的开关决定（见 `peerdesk_net::latency`），不听控制端的选择：
+/// 2027-01-01 实机七场桌面控制都因控制端没勾“低延迟测试”退到旧的采集基准（`sck_baseline=true`）。
 pub(crate) fn session_devices(
     data_dir: &std::path::Path,
     tap: Arc<Tap>,
     view_only: bool,
-    trial: Option<bool>,
 ) -> Result<SessionDevices, String> {
-    if let Some(enabled) = trial.filter(|_| !cfg!(test)) {
-        let screen = opened_screen(peerdesk_platform::open_screen_with_latency(
-            CaptureOptions::default(),
-            enabled,
-        ))?;
-        let input = if view_only {
-            host_input(tap, true)?
-        } else {
-            opened_input(
-                tap,
-                peerdesk_platform::open_input_on_with_latency(0, enabled),
-            )?
-        };
-        return Ok((screen, input));
-    }
     Ok((local_screen_in(data_dir)?, host_input(tap, view_only)?))
 }
 

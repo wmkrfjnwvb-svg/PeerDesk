@@ -1200,26 +1200,8 @@ impl Viewer {
             if let (Some(rows), Some((enabled, ack, state))) =
                 (&mut rows, self.handle.trial_status())
             {
-                use peerdesk_media::DirectState;
-                let value = if enabled {
-                    let display = match state {
-                        DirectState::Trying => Some(s.trial_trying),
-                        DirectState::Active => Some(s.trial_active),
-                        DirectState::Fallback => Some(s.trial_fallback),
-                        DirectState::Off | DirectState::Unsupported => None,
-                    };
-                    let host = if ack {
-                        s.trial_host
-                    } else {
-                        s.trial_unconfirmed
-                    };
-                    display.map_or_else(|| format!("B · {host}"), |d| format!("B · {host} · {d}"))
-                } else if ack {
-                    s.trial_off.to_owned()
-                } else {
-                    format!("{} · {}", s.trial_off, s.trial_unconfirmed)
-                };
-                rows.local.push((s.low_latency_test, value));
+                let value = trial_label(s, enabled, ack, state);
+                rows.local.push((s.low_latency, value));
             }
             let mut change = None;
             self.overlay = details::show(ctx, self.id, s, &p, &path, rows.as_ref(), bar, |ui| {
@@ -1558,6 +1540,29 @@ fn ended_report(status: &super::state::Status, s: &Strings) -> String {
 
 fn text_color(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).size(size).color(color)
+}
+
+/// 详情面板上“低延迟”一行：本机的总开关、对端有没有确认、直显状态。
+fn trial_label(
+    s: &Strings,
+    enabled: bool,
+    ack: bool,
+    state: peerdesk_media::DirectState,
+) -> String {
+    use peerdesk_media::DirectState;
+    let mut parts = match (enabled, ack) {
+        (true, true) => vec![s.trial_on, s.trial_host],
+        (true, false) => vec![s.trial_on, s.trial_unconfirmed],
+        (false, true) => vec![s.trial_off],
+        (false, false) => vec![s.trial_off, s.trial_unconfirmed],
+    };
+    parts.extend(match state {
+        DirectState::Trying => Some(s.trial_trying),
+        DirectState::Active => Some(s.trial_active),
+        DirectState::Fallback => Some(s.trial_fallback),
+        DirectState::Off | DirectState::Unsupported => None,
+    });
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -2808,6 +2813,36 @@ mod control_flow_tests {
                 screen.click(icon::CARET_DOWN);
                 assert!(screen.viewer.assistant);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod trial_label_tests {
+    use super::super::i18n::ZH;
+    use super::trial_label;
+    use peerdesk_media::DirectState;
+
+    #[test]
+    fn the_panel_shows_the_switch_the_host_and_direct_display() {
+        for (enabled, ack, state, want) in [
+            (false, true, DirectState::Active, "已关闭 · 显卡直显"),
+            (false, true, DirectState::Off, "已关闭"),
+            (
+                false,
+                false,
+                DirectState::Fallback,
+                "已关闭 · 对端未确认 · 已回退读回",
+            ),
+            (
+                true,
+                true,
+                DirectState::Trying,
+                "已开启 · 对端已确认 · 正在校验直显",
+            ),
+            (true, false, DirectState::Unsupported, "已开启 · 对端未确认"),
+        ] {
+            assert_eq!(trial_label(&ZH, enabled, ack, state), want);
         }
     }
 }

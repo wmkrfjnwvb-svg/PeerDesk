@@ -73,6 +73,8 @@ use content::RealisticDesktop;
 mod host_record;
 pub mod ice;
 pub mod identity;
+#[cfg(feature = "media")]
+pub mod latency;
 pub mod logfile;
 pub mod logstore;
 #[cfg(feature = "media")]

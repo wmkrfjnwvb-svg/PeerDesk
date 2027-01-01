@@ -827,8 +827,8 @@ pub async fn run(
     } else {
         decoder
     };
-    let foreground =
-        opts.session.caps.hello_latency_trial() == Some(true) && caps.has(Caps::LATENCY_TRIAL);
+    // 只管本端的解码线程和回报时机，不改线上格式，不用对端同意
+    let foreground = crate::latency::foreground();
     let (mut decode_jobs, mut decoded_rx) = spawn_decoder(
         decoder,
         decoder_name.clone(),
@@ -903,7 +903,7 @@ pub async fn run(
                     window.decode_us = window.decode_us.max(took);
                     window.decode.add(took);
                     media.decode_succeeded();
-                    // 先把画面交给 sink。仅在明确协商的交互会话中唤醒同一个反馈出口。
+                    // 先把画面交给 sink。前台调度打开时唤醒同一个反馈出口。
                     // 首屏和没有等候操作的连续视频继续合并到常规定时器。
                     if foreground && ready && first_frame.is_some() && tracker.waiting() > 0
                         && feedback_schedule.delivered_key_ready(&media, stage.identity()) {

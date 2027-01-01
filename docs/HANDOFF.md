@@ -45,6 +45,21 @@
 | Windows 控制端显卡直显默认开 | 解码 12 ms → 1.3 ms（12-25 实测值） | `PEERDESK_D3D11_DIRECT=0` |
 | 节拍固定在网格上，迟到的帧不推迟后面的节拍 | 100 / 300 Mbps 本机延迟 P95 约 30 → 22 ms | `PEERDESK_STEADY_SLOTS=0` |
 
+**低延迟路径默认全开**（2027-01-01，产品负责人决定；以前要勾“低延迟测试”，界面开关已去掉）
+
+| 环境变量 | 设在哪端 | 关掉什么 |
+|---|---|---|
+| `PEERDESK_LOW_LATENCY=0` | 两端各管各的 | 下面全部 |
+| `PEERDESK_D3D11_DIRECT=0` | Windows 控制端 | 显卡直显，改回读回；直显出错仍会自动回退 |
+| `PEERDESK_FOREGROUND=0` | 两端 | 被控端前台调度、编解码线程提级、控制端提前回报关键帧 |
+| `PEERDESK_SCK_BASELINE=1` | Mac 被控端 | 新采集和预建输入源 |
+| `PEERDESK_VT_CALLBACK=0` | Mac 被控端 | 硬编回调唤醒、单独取回成品 |
+| `PEERDESK_VT_ZERO_DELAY=0` | Mac 被控端 | 硬编零积压请求 |
+
+- 旧控制端连新被控端：不管发来 A 还是 B，被控端都用低延迟路径（旧版没勾选也发 A，分不清）。新控制端连旧被控端：发 B，旧被控端照 B 组做。
+- 看日志：`latency_ab … role=display … d3d11=`（直显）、`role=controller … host_ack=`、`low_latency v=1 role=host …`（被控端实际开了什么）、`sck_baseline=`（采集）。
+- 合在一起默认开只有仿真和 12-25 的实机数据，当时的结论是不默认开，要看新版实机。
+
 **现状**　实机编码分布（中位 8.2 ms）加直显，画面随机时刻变化、60 Hz 采到，从采到算起除去网络单程的本机延迟 P95：
 W18 21 ms、100 / 300 Mbps 22–23 ms，在 30 ms 内；20 Mbps 31–33 ms，卡在视频帧的链路传输。从源变化算起各加约 10 ms（等刷新）。
 换成那台 Intel Mac 的 26 ms 编码，或没有直显的读回解码，都不达标。
@@ -332,7 +347,7 @@ python3 -B "$X/alone.py" bash "$X/pixel30" next30 t30-next a1 c1
 
 在 `perf/unified-network-planner` 上从 `192db2c` 继续了第 7 轮。先读[输入驱动采集与前台调度](research/network-planner-p0/input.md)。当前目标为 RTT 40 ms 左右的真机操作到交付 P50 ≤ 65 ms、P95 ≤ 90 ms，再冲 P95 ≤ 75 ms。双机基线仍为 84.875 / 123.889 ms，不能用仿真数据替换。
 
-- 仅被控端设 `PEERDESK_FOREGROUND=1` 试验。Windows 输入后短时缩短 DXGI 询问间隔，未见回调的序号来源有四次取图复查，纯静态补清最多让出 16 ms。不开时保留旧调度，未开启滚动预览。会话计数见 `input_polls`、`input_hits` 和 `refine_holds`。
+- （2027-01-01 起默认开，设 0 关。）仅被控端设 `PEERDESK_FOREGROUND=1` 试验。Windows 输入后短时缩短 DXGI 询问间隔，未见回调的序号来源有四次取图复查，纯静态补清最多让出 16 ms。不开时保留旧调度，未开启滚动预览。会话计数见 `input_polls`、`input_hits` 和 `refine_holds`。
 - 同一二进制、双向各延迟 20 ms 的合成 QUIC 会话，每种配置 144 次操作。仅序号 P50 / P95 为 67.606 / 84.742 → 60.851 / 83.366 ms。回调为 58.488 / 73.138 → 57.707 / 68.749 ms，但两次开启的回调会话均没有提前命中或补清让位，最长等待增加 12.083 ms。逐次首幅 PSNR 相同，无遗漏，两条路径分别有 37、81 次更晚。**局部通过，未达到真机或无回退验收，默认关闭。**
 - 先查 `/workspace/p1/notes.md` 和[逐次回调日志](research/network-planner-p0/evidence/t7-callback.csv)。下一步同一对 Mac / Windows 的静止后点击、切窗，记录输入到 DXGI 就绪、读回、开编、末包与界面交付，核对第一处差异、停手补清与显示间隔。优先复查第 1 轮操作 42 取图后 92.420 ms 的等待。真实会话没有离散仿真的逻辑时钟，十倍慢放仅用于可复现的离散世界。
 

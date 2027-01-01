@@ -714,7 +714,7 @@ impl VtEncoder {
         fps: u32,
         bps: u64,
     ) -> Result<Self, String> {
-        // 只在已协商的前台会话尝试。MaxFrameDelayCount 约束保留帧数，
+        // 被控端默认请求，`PEERDESK_VT_ZERO_DELAY=0` 关掉。MaxFrameDelayCount 约束保留帧数，
         // 不是限时返回。设置失败会写入 vt_max_delay_status，仍按原顺序收结果。
         let options = VtOptions {
             max_frame_delay: Some(0),

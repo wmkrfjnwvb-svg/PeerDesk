@@ -31,6 +31,14 @@ impl ViewMode {
         self.trial
     }
 
+    /// 交给解码器的直显选择。平时不表态，由产品默认值（直显开，`PEERDESK_D3D11_DIRECT=0` 关）决定；
+    /// 低延迟路径整体关掉时才明确不要。
+    ///
+    /// 2027-01-01 实机：界面没勾“低延迟测试”就明确不要，盖过了默认值，六场 Windows 控制全部 `d3d11=Off`。
+    pub(crate) fn direct(&self) -> Option<bool> {
+        self.trial.filter(|enabled| !enabled)
+    }
+
     pub(crate) fn new_direct_status(&self) -> DirectStatus {
         let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
         report.direct = DirectStatus::default();
@@ -135,6 +143,10 @@ mod tests {
         assert!(off.trial_status().is_none());
         off.established(2, false);
         assert_eq!(off.trial(), Some(false));
+        // 开着时也不强求，`PEERDESK_D3D11_DIRECT=0` 才关得掉
+        assert_eq!(on.direct(), None);
+        assert_eq!(off.direct(), Some(false));
+        assert_eq!(ViewMode::default().direct(), None);
         assert!(!off.trial_status().unwrap().1);
         assert!(on.trial_status().unwrap().1);
         on.toggle(|| {});

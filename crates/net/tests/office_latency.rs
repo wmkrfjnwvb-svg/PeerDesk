@@ -214,7 +214,7 @@ async fn pull_rtt40() {
 
 // 在同一条回调链路验证显式协商，避免环境变量开启造成 A/B 两边都使用前台调度。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "双向各延迟 20 ms，新连接明确关闭低延迟测试"]
+#[ignore = "双向各延迟 20 ms，新连接请求 A 组，要对照得另设 PEERDESK_LOW_LATENCY=0"]
 async fn callback_a_rtt40() {
     run_session(None, Some(true), Some(false), false).await;
 }
@@ -230,7 +230,7 @@ async fn run_office(animation: Option<u32>, notify: Option<bool>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "独立延时线程，每向至少 20 ms，明确关闭低延迟测试"]
+#[ignore = "独立延时线程，每向至少 20 ms，请求 A 组，要对照得另设 PEERDESK_LOW_LATENCY=0"]
 async fn timer_a_rtt40() {
     run_session(None, Some(true), Some(false), true).await;
 }

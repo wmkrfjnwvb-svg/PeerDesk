@@ -816,13 +816,7 @@ struct MacInput {
 }
 
 pub(crate) fn open_input(index: usize) -> Result<Box<dyn InputSink>, PlatformError> {
-    open_input_with_latency(index, sck::Settings::from_env().low_latency)
-}
-
-pub(crate) fn open_input_with_latency(
-    index: usize,
-    low_latency: bool,
-) -> Result<Box<dyn InputSink>, PlatformError> {
+    let low_latency = sck::Settings::from_env().low_latency;
     let display = display(index)?;
     if !input_allowed() {
         return Err(E::Permission(INPUT_PERMISSION_HINT.into()));

@@ -137,12 +137,6 @@ impl PictureSource {
     }
 }
 
-/// 被控端采集线程和会话使用同一个试验开关。旧版行为是默认值。
-#[must_use]
-pub fn foreground_enabled() -> bool {
-    std::env::var_os("PEERDESK_FOREGROUND").is_some_and(|v| v == "1")
-}
-
 /// QUIC 可连续返回缓存报文。输入和反馈先走一次，有操作成品后才让路，
 /// 下一轮恢复原优先级。没有挂起任务时不单独唤醒会话。
 #[derive(Default)]
@@ -1118,7 +1112,7 @@ impl Accepted {
         // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
         let frame_wake = Arc::new(tokio::sync::Notify::new());
         // 看到真实回调后就停止备用取样，不让会话轮询与系统通知长期并行。
-        let foreground = trial.unwrap_or_else(foreground_enabled);
+        let foreground = crate::latency::foreground();
         let compact = trial == Some(true) && crate::flat::enabled(caps);
         // 1 保留原有逐笔试编对照。auto 只在双方已协商该无损格式时按本次规划选择。
         let adaptive_compact =
@@ -1167,10 +1161,11 @@ impl Accepted {
                 h264.enable_static_restore();
             }
             #[cfg(target_os = "macos")]
-            if trial == Some(true) {
+            if crate::latency::vt_zero_delay() {
                 h264 = h264.with_hardware(peerdesk_media::open_foreground_vt);
             }
-            pressure = h264.live_capture_pressure(trial, move || wake.notify_one());
+            pressure = h264
+                .live_capture_pressure(crate::latency::vt_callback(), move || wake.notify_one());
             Box::new(h264)
         } else {
             Box::new(TileEncoder::new())
@@ -1180,10 +1175,25 @@ impl Accepted {
             let sid = link
                 .session_id()
                 .map_or(0, |[a, b, c, d, ..]| u32::from_be_bytes([a, b, c, d]));
-            crate::note!(info, "latency_ab v=1 role=host id={sid:08x} group={} codec={codec:?} mac_capture={} vt_requested={} foreground={}",
-                if enabled { "B" } else { "A" }, u8::from(enabled && cfg!(target_os="macos")),u8::from(pressure.is_some()),u8::from(foreground));
-            format!(" ab_id={sid:08x} ab_group={}",if enabled { "B" } else { "A" })
+            crate::note!(
+                info,
+                "latency_ab v=1 role=host id={sid:08x} group={}",
+                if enabled { "B" } else { "A" }
+            );
+            format!(
+                " ab_id={sid:08x} ab_group={}",
+                if enabled { "B" } else { "A" }
+            )
         });
+        // group 只是控制端发来的选择，实际开了什么看这一行（Android 和不带选择的旧控制端也有）
+        crate::note!(
+            info,
+            "low_latency v=1 role=host codec={codec:?} enabled={} foreground={} vt_requested={} vt_zero_delay={}",
+            u8::from(crate::latency::enabled()),
+            u8::from(foreground),
+            u8::from(pressure.is_some()),
+            u8::from(cfg!(target_os = "macos") && crate::latency::vt_zero_delay())
+        );
         let backend = Arc::new(Mutex::new(String::new()));
         let (office, probes) = crate::office_session::sender(caps, link.now());
         let (jobs, encoded_rx) = spawn_office_encoder(
@@ -1191,7 +1201,7 @@ impl Accepted {
             Arc::clone(&backend),
             caps.h264_proof(),
             office,
-            trial == Some(true),
+            foreground,
         );
         // 详情面板：对方支持时每秒发一次本机状态；本机到路由器的往返在后台测
         let send_stats = caps.has(Caps::HOST_STATS);
@@ -1378,7 +1388,7 @@ impl Accepted {
                                     if let Some(at) = injected {
                                         let next = receiver.next_expected();
                                         stamper.injected(at, next);
-                                        if trial.is_some() {
+                                        if foreground {
                                             // 从尾部还原线上编号。丢包补出的 ReleaseAll 只可能在开头。
                                             for (event, remaining) in events.iter().zip((1..=events.len()).rev()) {
                                                 if peerdesk_core::reaction::counts(event) {

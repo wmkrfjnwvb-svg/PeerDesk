@@ -697,9 +697,6 @@ fn launch_navigation(s: &'static Strings) {
     }
     shell.size = MAIN_WINDOW.into();
     shell.app.form.addr.clear();
-    assert!(!shell.app.low_latency_test);
-    shell.choose(s.low_latency_test);
-    assert!(shell.app.low_latency_test);
     for (name, intent) in [
         (s.row_files, Intent::Files),
         (s.row_terminal, Intent::Terminal),
@@ -707,14 +704,8 @@ fn launch_navigation(s: &'static Strings) {
     ] {
         shell.choose(name);
         assert_eq!(shell.app.connect_mode, intent);
-        assert_eq!(
-            shell
-                .labels()
-                .iter()
-                .any(|(text, _)| text == s.low_latency_test),
-            intent == Intent::Remote,
-        );
-        assert!(shell.app.low_latency_test);
+        // 低延迟是默认行为，界面上不再有选择
+        assert!(shell.labels().iter().all(|(text, _)| text != s.low_latency));
     }
     // Submitting the target must not start a connection before password confirmation.
     shell.app.form.addr = "987654321".to_owned();
@@ -794,9 +785,6 @@ fn launch_navigation(s: &'static Strings) {
     shell.choose(s.nav_transfers);
     shell.choose(s.xfer_pick);
     assert_eq!(shell.app.page, super::Page::Devices);
-    assert!(shell.app.low_latency_test);
-    shell.choose(s.low_latency_test);
-    assert!(!shell.app.low_latency_test);
     let labels = shell.labels();
     for code in ["987 654 321", "987 654 322"] {
         assert!(
