@@ -514,6 +514,8 @@ SOFTWARE.
 
 ## 网络仿真的独立实测数据
 
+全部外部数据的来源和许可总表见 `docs/DATASETS.md` 和 `crates/e2e/traces/SOURCES.csv`。
+
 `crates/e2e/traces/measurements/` 收录 7 个来源的实测摘录。[来源、作者、原始链接及变更说明](crates/e2e/traces/measurements/README.md#署名与许可)和[逐表许可](crates/e2e/traces/measurements/catalog.csv)须随数据保留。
 其中 [LENS 派生数据](crates/e2e/traces/measurements/data/by-sa/NOTICE.md) 按 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 单独分发。另六组按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 提供。项目 Apache-2.0 许可不替代原数据许可。
 
