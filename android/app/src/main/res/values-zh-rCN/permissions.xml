@@ -15,8 +15,8 @@
     <string name="privacy_files">文件与存储</string>
     <string name="privacy_files_text">通过系统选择器指定文件和保存位置。下载时会临时缓存文件。分享时所选应用会收到文件副本。最近连接、本地设备和传输记录保存在本机，请仅向信任的设备发送文件。</string>
     <string name="privacy_diagnostics">会话结束后发送诊断日志</string>
-    <string name="privacy_diagnostics_note">每次远程结束后，把这次的连接和性能日志发给所用的服务器，用来查延迟和断线的原因。不含画面、输入内容和密码。</string>
-    <string name="privacy_diagnostics_text">默认开启。控制其他设备结束后，应用会把这次的日志发给所用的服务器，内容包括连接过程、错误原因、延迟、丢包、应用和系统版本、手机型号，以及当时用的是 Wi-Fi 还是移动数据。发送前会去掉 IP 地址和 Wi-Fi 名称，不含画面、输入内容、文件和密码。可在「设置 → 关于」关闭。</string>
+    <string name="privacy_diagnostics_note">每次远程结束后，把这次的日志（已去掉 IP 地址和 Wi-Fi 名称）和会话记录（耗时、大小、速率）发给这次所用的服务器，用来查延迟和断线的原因。不含画面和按键内容。</string>
+    <string name="privacy_diagnostics_text">默认开启。控制其他设备结束后，应用会把两样东西发给这次所用的服务器。日志：连接过程、错误原因、延迟、丢包、应用和系统版本、手机型号、用的是 Wi-Fi 还是移动数据，以及发热、省电等手机状态。会话记录：每帧和网络的耗时、大小、速率。日志发送前会去掉 IP 地址和 Wi-Fi 名称。两样都不含画面、按键内容、文件和密码。可在「设置 → 关于」关闭。</string>
     <string name="privacy_choice">管理与撤回</string>
     <string name="privacy_choice_text">可在系统设置中关闭通知和无障碍服务，在「设置 → 关于」撤回隐私同意。撤回将停止共享并退出应用，不会注销账号或删除云端数据。官网说明见 peerdesk.cn/privacy。</string>
     <string name="privacy_withdraw">撤回同意</string>

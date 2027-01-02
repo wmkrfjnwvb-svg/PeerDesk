@@ -279,7 +279,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                                 if (event == MouseEvent.Collapse) minimizedMouse = true
                                 vm.onMouseEvent(grant, event)
                             },
-                        )
+                        ).apply { onBatched = vm::recordBatch }
                     },
                     update = {
                         // 大鼠标（或小鼠标）上的手指不转发给 touch，其余手指都转发

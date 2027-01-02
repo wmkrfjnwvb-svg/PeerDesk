@@ -82,6 +82,8 @@ class TouchLayerView(
     var onPressed: (Boolean) -> Unit,
     var onMouse: (MouseEvent) -> Unit,
 ) : View(context) {
+    /** 系统把几次移动攒成一次交来时，最早的那次早了多少毫秒（诊断日志用）。 */
+    var onBatched: (Long) -> Unit = {}
     val router = TouchRouter(tapSlopPx)
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -90,6 +92,7 @@ class TouchLayerView(
         val xs = FloatArray(n) { e.getX(it) }
         val ys = FloatArray(n) { e.getY(it) }
         onRaw(e.eventTime, e.actionMasked, e.actionIndex, ids, xs, ys)
+        if (e.historySize > 0) onBatched(e.eventTime - e.getHistoricalEventTime(0))
         val r = router.route(e.actionMasked, e.actionIndex, ids, xs, ys)
         r.mouse.forEach(onMouse)
         if (r.touches.isNotEmpty() || r.moves.isNotEmpty()) onTouches(r.touches, r.moves, e.eventTime)

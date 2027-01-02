@@ -255,6 +255,9 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var backgroundEnd = false
     @Volatile private var surfaceLost = false
     @Volatile private var stopRequestedAt = 0L
+    /** 用户点连接的时间（uptimeMillis），诊断日志的时间线从它算起。 */
+    private var tappedAt = 0L
+    private var watch: PhoneWatch? = null
 
     // —— 连接页 ——
 
@@ -424,6 +427,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         val s = _ui.value
         if (s.phase != Phase.Connect || s.tool != null || !canStartConnection(s.code, s.connectionSecret)) return
+        tappedAt = SystemClock.uptimeMillis()
         _ui.update {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown, toolbarVisible = true, nextTool = null,
@@ -447,7 +451,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         backTracker.reset()
         val dataDir = getApplication<Application>().filesDir.absolutePath
         getApplication<Application>().describePhone()
-        val h = Native.start(dataDir, s.server.trim(), s.code, s.connectionSecret, credential(s.server), s.connectionPin, surface, slopPx, notchPx)
+        val h = Native.start(dataDir, s.server.trim(), s.code, s.connectionSecret, credential(s.server), s.connectionPin, surface, slopPx, notchPx, tappedAt)
         if (h == 0L) {
             _ui.update { it.copy(peerAccess = null, phase = Phase.Connect, notice = EndNotice.NoSurface) }
             return
@@ -459,6 +463,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         trace.clear()
         trace.addContainer(SystemClock.uptimeMillis(), s.containerW, s.containerH)
         session = ns
+        watch = PhoneWatch(getApplication(), Native::phoneEvent).also { it.start() }
         pushView()
         viewModelScope.launch(Dispatchers.IO) { eventLoop(ns) }
     }
@@ -478,6 +483,8 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         }
         ns.free()
         session = null
+        watch?.stop()
+        watch = null
         val notice: EndNotice? = when {
             backgroundEnd -> EndNotice.Background
             userDisconnect -> null
@@ -603,6 +610,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     internal fun onForeground() {
+        watch?.app("resumed")
         browserReturn = null
     }
 
@@ -612,8 +620,14 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val returning = browserReturn
         browserReturn = null
         _ui.update { it.backgroundForm(returning) }
+        watch?.app("background")
         if (session != null) backgroundEnd = true
         stopSession()
+    }
+
+    /** 被别的窗口盖住（下拉通知栏不算，弹出系统对话框、分屏切走算）。画面和连接照常。 */
+    fun onPaused() {
+        watch?.app("paused")
     }
 
     private fun stopSession() {
@@ -630,6 +644,8 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             it.free()
         }
         session = null
+        watch?.stop()
+        watch = null
     }
 
     // —— 触控和画面 ——
@@ -655,6 +671,11 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         applyViewOps(ops)
+    }
+
+    /** 系统攒了几次移动才交来一次（诊断日志用）。 */
+    fun recordBatch(spanMs: Long) {
+        session?.batched(spanMs)
     }
 
     /** 记录一个原始 MotionEvent（导出手势记录用）。 */

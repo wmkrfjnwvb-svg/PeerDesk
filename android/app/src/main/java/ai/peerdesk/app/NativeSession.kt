@@ -22,6 +22,7 @@ class NativeSession(private val handle: Long) {
         use(null) { Native.touch(it, id, phase, x, y, tMs) }
     fun moves(ids: IntArray, xs: FloatArray, ys: FloatArray, tMs: Long): String? =
         use(null) { Native.moves(it, ids, xs, ys, tMs) }
+    fun batched(spanMs: Long) = use(Unit) { Native.batched(it, spanMs) }
     fun tick(tMs: Long): String? = use(null) { Native.tick(it, tMs) }
     fun switchRoute(relay: Boolean): Boolean = use(false) { Native.switchRoute(it, relay) }
     fun viewOnly(enabled: Boolean): Boolean = use(false) { Native.viewOnly(it, enabled) }

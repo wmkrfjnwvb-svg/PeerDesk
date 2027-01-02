@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
     // 遮挡最近任务中的设备信息和远程画面，不销毁表单或工具选择器的状态。
     override fun onPause() {
         covered = true
+        if (accepted) vm.onPaused()
         addedSecureFlag = window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0
         if (addedSecureFlag) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         super.onPause()

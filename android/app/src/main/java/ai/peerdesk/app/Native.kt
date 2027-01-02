@@ -18,8 +18,13 @@ object Native {
 
     external fun start(
         dataDir: String, server: String, code: String, password: String, relay: String, pin: String,
-        surface: Surface, slopPx: Float, notchPx: Float,
+        surface: Surface, slopPx: Float, notchPx: Float, tappedMs: Long,
     ): Long
+
+    /** 会话期间手机上发生的事（换网络、发热、省电、打盹、前后台），写进诊断日志。种类见 timing.rs 的 EVENTS。 */
+    external fun phoneEvent(kind: String, state: String)
+    /** 系统把几次触摸移动攒成一次交来：最早的那次比最新的早多少毫秒。 */
+    external fun batched(h: Long, spanMs: Long)
 
     external fun nextEvent(h: Long, timeoutMs: Int): String?
     external fun touch(h: Long, id: Int, phase: Int, x: Float, y: Float, tMs: Long): String?
