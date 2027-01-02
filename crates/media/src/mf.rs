@@ -745,6 +745,9 @@ pub struct MfEncoder {
     submitted: Option<i64>,
     /// 交了活之后多久没动静（见 [`crate::stall`]）：超过 [`STALL`] 才算编码器卡住。
     stall: crate::stall::StallClock,
+    /// 打开时每一步用了多久（见 [`crate::stages`]），试编完就不再记。
+    stages: crate::stages::Stages,
+    testing: bool,
     bps: u64,
     /// 质量模式：码控关掉，逐帧给 QP（打开时编码器接受了才是）。
     quality: bool,
@@ -1044,6 +1047,11 @@ impl MfEncoder {
     /// 编一帧黑画面试试：有的编码器打开时不报错，第一帧才失败（例如给了设备却不收内存里的画面）。
     /// 试的这一帧不发出去；之后第一帧照样是关键帧（尺寸变了要重开时调用方会强制关键帧）。
     fn self_test(mut self) -> Result<Self, String> {
+        if std::env::var_os("PEERDESK_MF_SELF_TEST").is_some_and(|v| v == "0") {
+            // 只给真机对照用：不试编，第一帧真画面直接交，看打开时省了多少、第一帧晚不晚出来
+            return Ok(self);
+        }
+        self.testing = true;
         let (w, h) = (
             usize::try_from(self.width).unwrap_or(0),
             usize::try_from(self.height).unwrap_or(0),
@@ -1059,9 +1067,18 @@ impl MfEncoder {
                 .drain()
                 .and_then(|()| self.poll()?.map(drop).ok_or_else(|| "交不出帧".to_owned())),
         });
+        self.step("排空取帧");
+        self.testing = false;
         got.map_err(|e| format!("{name}：试编一帧失败：{e}"))?;
         self.ready.clear();
         Ok(self)
+    }
+
+    /// 试编时记一步用了多久。
+    fn step(&mut self, name: &'static str) {
+        if self.testing {
+            self.stages.mark(name, Instant::now());
+        }
     }
 
     fn open_one(
@@ -1078,6 +1095,7 @@ impl MfEncoder {
             sync,
             allow_qp,
         } = how;
+        let mut stages = crate::stages::Stages::new(Instant::now());
         // SAFETY: 以下都是对刚创建的 COM 对象的方法调用，参数是本地值。
         unsafe {
             let name = {
@@ -1096,6 +1114,7 @@ impl MfEncoder {
                 }
             };
             let transform: IMFTransform = activate.ActivateObject().map_err(|e| err(&name, &e))?;
+            stages.mark("激活", Instant::now());
             let mut d3d_aware = false;
             if let Ok(attrs) = transform.GetAttributes() {
                 // 硬件 MFT 是异步的，要先“解锁”才能用；低延迟。
@@ -1105,6 +1124,7 @@ impl MfEncoder {
             }
             let d3d = if with_d3d && d3d_aware {
                 let made = d3d_manager(activate)?;
+                stages.mark("建显卡设备", Instant::now());
                 transform
                     .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, made.1.as_raw() as usize)
                     .map_err(|e| err(&format!("{name}：交给 D3D11 设备"), &e))?;
@@ -1119,6 +1139,7 @@ impl MfEncoder {
             } else {
                 name
             };
+            stages.mark("交设备", Instant::now());
             // 同步 MFT 没有事件：交一帧、取一帧（见 encode_picture）
             let events: Option<IMFMediaEventGenerator> = if sync {
                 None
@@ -1236,6 +1257,7 @@ impl MfEncoder {
                 }
             }
             setup.append(&mut notes);
+            stages.mark("设属性", Instant::now());
             let out = media_type(&MFVideoFormat_H264, width, height, fps)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, u32::try_from(bps).unwrap_or(u32::MAX))
                 .map_err(|e| err("码率", &e))?;
@@ -1249,6 +1271,7 @@ impl MfEncoder {
             transform
                 .SetOutputType(0, &out, 0)
                 .map_err(|e| err("设置输出格式（H.264 Baseline）", &e))?;
+            stages.mark("输出格式", Instant::now());
             // 设好输出格式之后才读得到编码器的最大吞吐（宏块每秒，只有低 28 位有效）：和尺寸、帧率对一下
             // （Chromium `IsFrameSizeAllowed`）。同步的软件 MFT 不报这个值，也不查。
             if !sync {
@@ -1277,6 +1300,7 @@ impl MfEncoder {
             transform
                 .SetInputType(0, &input, 0)
                 .map_err(|e| err("设置输入格式（NV12）", &e))?;
+            stages.mark("输入格式", Instant::now());
             let info = transform
                 .GetOutputStreamInfo(0)
                 .map_err(|e| err("输出信息", &e))?;
@@ -1292,6 +1316,7 @@ impl MfEncoder {
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(|e| err("开始", &e))?;
+            stages.mark("开始流", Instant::now());
             // 采集的纹理要拷进这个设备：设备在哪块显卡上、能不能打开共享纹理，写进设置说明（打开时的日志）
             let texture = match d3d.as_ref().map(|(device, _)| TextureDevice::of(device)) {
                 Some(Ok(t)) => {
@@ -1307,6 +1332,7 @@ impl MfEncoder {
                 }
                 None => None,
             };
+            stages.mark("纹理设备", Instant::now());
             Ok(Self {
                 activate: activate.clone(),
                 transform,
@@ -1324,6 +1350,8 @@ impl MfEncoder {
                 ready: std::collections::VecDeque::new(),
                 submitted: None,
                 stall: crate::stall::StallClock::new(STALL, Instant::now()),
+                stages,
+                testing: false,
                 bps,
                 quality,
                 qp: QUALITY_START_QP,
@@ -1549,6 +1577,7 @@ impl MfEncoder {
     #[must_use]
     pub fn describe(&self) -> Vec<String> {
         let mut lines = self.quirk_lines.clone();
+        lines.push(format!("打开分步：{}", self.stages.line()));
         lines.push(format!(
             "{} 的设置：{}；码控模式：{}",
             self.name,
@@ -1879,9 +1908,12 @@ impl MfEncoder {
         if self.need_input == 0 {
             return Err(format!("{} 一直不要输入", self.name));
         }
+        self.step("试编等它要输入");
         self.submit(picture)?;
+        self.step("交帧");
         // 编好的帧一般马上就到：等一小会儿（低延迟），等不到下次再取
         self.pump_until(OUTPUT_WAIT, |e| !e.ready.is_empty())?;
+        self.step("等它出帧");
         Ok(self.ready.pop_front())
     }
 

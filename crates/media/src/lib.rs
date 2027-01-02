@@ -54,6 +54,8 @@ pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
 pub mod sps;
+#[cfg(any(windows, test))]
+mod stages;
 pub mod stall;
 #[cfg(any(windows, test))]
 mod texture_gate;
@@ -1844,7 +1846,10 @@ impl H264Encoder {
             self.hw_sent_qp.clear();
             // 学到的下限是这个尺寸的，换了尺寸重新学
             self.hw_floor = 0;
-            match (self.hw_open)(size.0, size.1, self.fps, bps) {
+            let opening = std::time::Instant::now();
+            let opened = (self.hw_open)(size.0, size.1, self.fps, bps);
+            self.timing.open_us = micros_since(opening);
+            match opened {
                 Ok(mut e) => {
                     self.wake_enabled = self
                         .pressure
@@ -1855,7 +1860,13 @@ impl H264Encoder {
                             "视频编码：vt_callback=1，已有新画面时沿用 20 ms，空闲上限 33333 us"
                         );
                     }
-                    log::info!("视频编码：硬件 {}（{}×{}）", e.name(), size.0, size.1);
+                    log::info!(
+                        "视频编码：硬件 {}（{}×{}），打开用了 {} ms",
+                        e.name(),
+                        size.0,
+                        size.1,
+                        self.timing.open_us / 1000
+                    );
                     for line in e.describe() {
                         log::info!("视频编码：{line}");
                     }
@@ -4330,6 +4341,20 @@ mod tests {
             poll_error: false,
             drop_keys: 0,
         }))
+    }
+
+    /// 打开编码器的时间只算在打开的那一帧上，单独报出来：之后的帧不用再打开。
+    #[test]
+    fn opening_the_encoder_is_reported_apart_from_encoding() {
+        let mut enc = H264Encoder::new(30).with_hardware(|w, h, f, b| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            fake_ok(w, h, f, b)
+        });
+        let screen = picture(320, 180);
+        enc.encode(1, &screen, true, 100_000).unwrap();
+        assert!(enc.timing().open_us >= 30_000);
+        enc.encode(2, &screen, true, 100_000).unwrap();
+        assert_eq!(enc.timing().open_us, 0);
     }
 
     struct CallbackHw {

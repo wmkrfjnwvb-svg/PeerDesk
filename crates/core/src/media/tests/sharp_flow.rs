@@ -148,6 +148,27 @@ fn a_native_first_key_is_held_and_coarse_followers_do_not_replace_it() {
     );
 }
 
+/// 2027-01-02 真机（Intel 核显的 Windows 被控）：打开编码器 663 毫秒，编首帧约 10 毫秒。清晰帧同样大小、
+/// 不用再打开，预告里不该有这 663 毫秒；以前 15 场里 15 场因此被判“赶不上”。
+#[test]
+fn opening_the_encoder_is_not_promised_again_for_a_native_sharp_key() {
+    let held = |open_us: u64| {
+        let mut p = Pair::new(false);
+        p.tx.start_at_native_size();
+        p.tx.screen_changed(Time::ZERO);
+        let job = p.tx.start_frame(Time::ZERO, 2 * OW);
+        p.tx.set_open_time(open_us);
+        let done = Time(673_000);
+        let first =
+            p.tx.finish_frame(done, &job, Some(key_frame(18_000, NATIVE, 47)), true)
+                .unwrap();
+        p.carry(done, &first, 480);
+        p.rx.start_release_at().is_some()
+    };
+    assert!(held(663_000), "清晰帧马上就能编，等它");
+    assert!(!held(0), "真的要编这么久时不等");
+}
+
 #[test]
 fn a_narrow_link_shows_the_half_picture_on_arrival() {
     let mut p = Pair::new(true);

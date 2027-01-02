@@ -719,6 +719,8 @@ pub struct MediaSender {
     input_since: Option<Time>,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     encode_us: u64,
+    /// 这一帧里打开编码器用了多久（见 [`Self::set_open_time`]）。
+    open_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
     scale: ScalePolicy,
@@ -828,6 +830,7 @@ impl MediaSender {
             inter_cost: overlap::InterCost::default(),
             input_since: None,
             encode_us: 0,
+            open_us: 0,
             encode_hw: false,
             refresh: Refresh::default(),
             key_sent: None,
@@ -1642,6 +1645,14 @@ impl MediaSender {
         self.encode_hw = hardware;
     }
 
+    /// 这一帧的编码时间里有多少是打开编码器（微秒），在 [`Self::finish_frame`] 之前调用。
+    ///
+    /// 只给清晰起步的预告用：清晰帧和首帧一样大时用的是已经打开的编码器。2027-01-02 真机（Intel 核显）
+    /// 打开要 620–760 毫秒、编一帧只要 10 毫秒，预告把两者算在一起，15 场里 15 场都成了“赶不上”。
+    pub const fn set_open_time(&mut self, us: u64) {
+        self.open_us = us;
+    }
+
     // 提前输入借的是一帧的交网机会。编码耗时不算网络已经服务，
     // 首片真正交网一拍后归还；提前收到这帧的回执则立即归还。
     fn input_slot_busy(&self, now: Time) -> bool {
@@ -1947,6 +1958,7 @@ impl MediaSender {
         now: Time,
         job: &FrameJob,
         encoded: &mut EncodedFrame,
+        open_us: u64,
     ) -> Option<sharp_start::First> {
         use sharp_start::First;
         if !self.sharp.as_ref().is_some_and(|s| s.armed()) {
@@ -1976,11 +1988,13 @@ impl MediaSender {
         } else {
             sharp_start::RTT_UNKNOWN_US
         };
-        let encode = now.since(job.started).saturating_mul(if native {
-            1000
+        let took = now.since(job.started);
+        // 清晰帧同样大小时编码器已经打开了；首帧是半分辨率的，换尺寸还要再打开一次
+        let encode = if native {
+            took.saturating_sub(open_us)
         } else {
-            start_hold::SHARP_ENCODE_PERMILLE
-        }) / 1000;
+            took.saturating_mul(start_hold::SHARP_ENCODE_PERMILLE) / 1000
+        };
         let wait = rtt.saturating_add(start_hold::REPORT_US);
         let lead = if self.sharp_rehearsal {
             wait.max(encode)
@@ -1997,12 +2011,14 @@ impl MediaSender {
             lead_ms: u16::try_from(lead / 1000).unwrap_or(u16::MAX),
         };
         self.event(format!(
-            "清晰起步：{}首帧 {} 字节、QP {:?}，清晰帧约 {} 字节，传输之外还要 {} ms",
+            "清晰起步：{}首帧 {} 字节、QP {:?}，清晰帧约 {} 字节，传输之外还要 {} ms（首帧编了 {} ms，其中打开编码器 {} ms）",
             if native { "原尺寸" } else { "半分辨率" },
             encoded.payload.len(),
             qp,
             offer.sharp_bytes,
-            offer.lead_ms
+            offer.lead_ms,
+            took / 1000,
+            open_us / 1000
         ));
         offer.append(&mut encoded.payload);
         if let Some(sharp) = &mut self.sharp {
@@ -2707,6 +2723,7 @@ impl MediaSender {
             | RefineStatus::WaitingForRate(_) => None,
         };
         let encode_us = std::mem::take(&mut self.encode_us);
+        let open_us = std::mem::take(&mut self.open_us);
         // 清晰起步的首帧是有意超出码率预算的一次，不能当成“画面装不进预算”去降帧率、降分辨率
         let budget = match &encoded {
             Some(frame) if job.key_qp.is_some() => frame.payload.len(),
@@ -2900,7 +2917,7 @@ impl MediaSender {
             .map_or(max, |service| {
                 service.refine_width(encoded.payload.len(), max, job)
             });
-        let offered = self.offer_sharp_key(now, job, &mut encoded);
+        let offered = self.offer_sharp_key(now, job, &mut encoded, open_us);
         if offered.is_none()
             && !encoded.key
             && self.sharp.as_ref().is_some_and(|s| s.before_sharp())
