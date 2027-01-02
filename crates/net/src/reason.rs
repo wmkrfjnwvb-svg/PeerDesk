@@ -239,11 +239,14 @@ impl Reason {
     pub fn of_text(text: &str) -> Self {
         let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
         // 先认这两句：后面可能带着取授权失败的原文（超时、连不上服务器……）
+        // 只有控制端会写这两句，服务端不带画面编解码，没有 `viewer`
+        #[cfg(feature = "media")]
         if has(&[crate::viewer::PASSWORD_CHANGED]) {
-            Self::PasswordChanged
+            return Self::PasswordChanged;
         } else if has(&[crate::viewer::ACCOUNT_GRANT]) {
-            Self::AccountGrant
-        } else if has(&[crate::node::END_PEER_QUIT, crate::node::QUIT_REASON]) {
+            return Self::AccountGrant;
+        }
+        if has(&[crate::node::END_PEER_QUIT, crate::node::QUIT_REASON]) {
             Self::PeerQuit
         } else if text.starts_with(FREE_LIMIT) {
             Self::RelayQuota
