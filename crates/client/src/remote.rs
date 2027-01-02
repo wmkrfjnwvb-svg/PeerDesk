@@ -89,7 +89,10 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::TRANSPORT_CC)
             .with(Caps::PROBE_TRAIN)
             .with(Caps::PROBE_ID)
-            .with(Caps::INPUT_STAMP),
+            .with(Caps::INPUT_STAMP)
+            // 清晰起步：两端都声明才协商得到。2027-01-02 实机（156adc0）整场没有一行清晰起步的日志，
+            // 就是这里漏了声明；`PEERDESK_SHARP_START=0` 时网络层会把它去掉
+            .with(Caps::SHARP_START),
         policy: policy.clone(),
         auth,
         // 由网络层替换成真实连接的通道绑定。
@@ -1027,6 +1030,16 @@ pub fn bench(args: &[String], out: &mut dyn Write) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 清晰起步要两端都声明能力位，还要到达报告和 H.264。2027-01-02 实机漏了声明，整场没启用；
+    /// 网络层的测试用的是全部能力位，测不出这一点。
+    #[test]
+    fn the_shipped_session_announces_sharp_start_and_what_it_needs() {
+        let identity = Identity::generate().unwrap();
+        let config = session(&identity, &Policy::recommended(), Auth::Open);
+        let needed = Caps::SHARP_START.with(Caps::TRANSPORT_CC).with(Caps::H264);
+        assert!(config.caps.has(needed));
+    }
 
     /// 发布的客户端握手时要声明文件管理改动、空文件夹和远程重启、关机，否则协商结果里没有，功能在真实使用里是死的
     /// （集成测试是手工给的能力位，测不出这一点）。
