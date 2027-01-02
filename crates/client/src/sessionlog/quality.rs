@@ -148,7 +148,7 @@ fn dispatch(dir: &Path, upload: Upload) {
                 log::warn!("服务器设置无效，未发送异常摘要");
                 return;
             };
-            match crate::remote::upload_session_log(&dir, &server, &upload) {
+            match super::send(&dir, &server, &upload) {
                 Ok(LogUpload::Stored(_)) => log::info!("异常摘要已发送 {}", upload.id),
                 _ => log::warn!("异常摘要未送达 {}", upload.id),
             }

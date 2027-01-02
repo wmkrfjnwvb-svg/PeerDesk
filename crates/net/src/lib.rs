@@ -87,9 +87,13 @@ pub mod power;
 pub mod punch;
 pub mod reason;
 pub mod recorder;
+#[cfg(feature = "session-upload")]
+pub mod redact;
 pub mod rendezvous;
 pub mod safety;
 pub mod service;
+#[cfg(feature = "session-upload")]
+pub mod sessionlog;
 pub mod side;
 pub mod sidechannel;
 pub mod stream;

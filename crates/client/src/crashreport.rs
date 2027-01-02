@@ -15,13 +15,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// 程序版本、提交号、系统。
 #[must_use]
 pub fn build_info() -> String {
-    format!(
-        "PeerDesk {} ({}) {} {}",
-        env!("CARGO_PKG_VERSION"),
-        env!("PEERDESK_COMMIT"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    )
+    peerdesk_net::sessionlog::build_text(env!("CARGO_PKG_VERSION"), env!("PEERDESK_COMMIT"))
 }
 
 /// 发布版遇到 panic 直接退出。原来的处理（打印到标准错误）照常执行。

@@ -3698,6 +3698,7 @@ name = "peerdesk-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "if-addrs",
  "igd-next",
  "log",

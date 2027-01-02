@@ -21,7 +21,7 @@ account-https = ["dep:reqwest", "dep:webpki-roots"]
 h264-forecast-tail = ["peerdesk-core/h264-forecast-tail"]
 # 画面编解码（会话的被控端和控制端）。服务端只做信令和中继，不需要它，也就不用编译 C++ 的 openh264，
 # 可以静态链接 musl 发布。
-default = ["media", "soft", "portmap", "terminal", "trash"]
+default = ["media", "soft", "portmap", "terminal", "trash", "session-upload"]
 # 桌面与手机的媒体构建默认使用 H.264 交付估计和批次置信度。纯信令构建不变。
 media = ["dep:peerdesk-media","peerdesk-core/h264-recovery-preview", "peerdesk-core/h264-link-service", "peerdesk-core/h264-batch-confidence"]
 # 软件 H.264（OpenH264）：被控端编码、控制端默认的解码器都要它。手机端不带：用系统的硬件解码器，
@@ -36,6 +36,8 @@ portmap = ["dep:igd-next"]
 terminal = ["terminal-client", "peerdesk-term/host"]
 # 手机控制远端的终端只需要消息协议和 QUIC 流。
 terminal-client = ["dep:peerdesk-term"]
+# 会话结束后上传诊断日志（取窗口、脱敏、压缩、重试）。桌面端和手机端用；服务端只收，不需要。
+session-upload = ["dep:flate2"]
 # 删除移到系统回收站（Windows 回收站、macOS 废纸篓、Linux freedesktop 回收站）。服务端和手机端不带：
 # 没有它时删除请求被拒绝并说明原因，不会改成永久删除。
 trash = ["dep:trash"]
@@ -62,6 +64,8 @@ socket2 = "0.6"
 igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"], optional = true }
 # 回收站（MIT，2025 年仍在发版：Windows/macOS/freedesktop 三平台都支持）
 trash = { version = "5", optional = true }
+# 会话日志上传前压缩（gzip，MIT OR Apache-2.0，纯 Rust 后端）
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android 的 std::fs::File::lock 尚未实现，使用系统的 flock。

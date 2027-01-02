@@ -5,23 +5,16 @@
 //! - 目录：数据目录下的 `records/`，被控端和控制端都写；本机保留最近 20 份或 200 MB。
 //! - 访问：控制端从用户点连接到最终断开是一次“访问”（`peerdesk_net::viewer::Visit`）。
 //!
-//! 这里只放逻辑，界面接线（开关控件）在 `gui/app.rs`。
+//! 开关的判断和目录名在 `peerdesk_net::sessionlog`（上传时也要用）。这里只放逻辑，界面接线（开关控件）在 `gui/app.rs`。
 
 use std::io;
 use std::path::Path;
 
 use peerdesk_net::recorder::{RecordSetup, Retention};
 
-/// 关闭记录的标记文件名（在数据目录里）。
-pub const OFF_FILE: &str = "records-off";
-/// 记录目录名（在数据目录里）。
-pub const DIR: &str = "records";
-
-/// 记录是不是开着。
-#[must_use]
-pub fn enabled(data_dir: &Path) -> bool {
-    !data_dir.join(OFF_FILE).exists()
-}
+pub use peerdesk_net::sessionlog::{
+    records_enabled as enabled, RECORDS_DIR as DIR, RECORDS_OFF_FILE as OFF_FILE,
+};
 
 /// 打开或关闭记录，立即生效（下一次会话起）。
 pub fn set_enabled(data_dir: &Path, on: bool) -> io::Result<()> {
