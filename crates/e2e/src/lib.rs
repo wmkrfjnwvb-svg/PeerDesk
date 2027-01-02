@@ -325,7 +325,11 @@ impl CodecKind {
                     H264Encoder::with_max_bps(fps, max_bps)
                         .with_policy(policy)
                         .with_hardware(if s.hw_drops {
-                            dropping_hw::open
+                            if s.hw_key_room {
+                                dropping_hw::open
+                            } else {
+                                dropping_hw::open_without_min_qp
+                            }
                         } else {
                             software_only
                         }),
@@ -430,6 +434,9 @@ pub struct Scenario {
     pub sharp_start: bool,
     /// 编码器换成自己管码控、放不下就丢整帧的硬件模型（见 [`dropping_hw`]），默认关。
     pub hw_drops: bool,
+    /// 这个硬件模型认不认每帧最低 QP（macOS 13 起有）：认得时第一个关键帧就按够用的码率交，不认得时照以前按最低码率交。
+    /// 默认认得。
+    pub hw_key_room: bool,
     /// 换窗是用户点出来的：两端都按一次操作处理（产品里由输入序号决定）。默认关，只当源变化。
     pub switch_input: bool,
     /// 一帧就能补到清晰时一步到位（见 [`peerdesk_core::media::MediaSender::set_direct_refine`]）。默认打开（和产品一样），
@@ -558,6 +565,7 @@ impl Scenario {
             native_start: false,
             sharp_start: true,
             hw_drops: false,
+            hw_key_room: true,
             switch_input: false,
             direct_refine: true,
             light_slots: false,
@@ -2152,6 +2160,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if s.hw_drops {
         model.push_str(" hw-drops");
+    }
+    if !s.hw_key_room {
+        model.push_str(" no-key-room");
     }
     if s.switch_input {
         model.push_str(" switch-input");

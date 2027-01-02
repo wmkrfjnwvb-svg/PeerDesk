@@ -116,17 +116,22 @@ fn random_loss_does_not_throttle_large_frames() {
     assert!(got <= 150.0, "最慢的大帧发了 {got} ms");
 }
 
-/// Mac 会话开头：第一幅画面和第一幅清晰画面显示的时刻（毫秒），各种子最慢的。
-fn mac_start_ms(sharp_start: bool) -> (f64, f64) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/field-2027-01-01");
-    let file = World::load(&dir.join("mac-start.world")).unwrap();
-    let mut worst = (0.0_f64, 0.0_f64);
-    for seed in 1..=3 {
-        let mut s = file.scenario.clone();
-        s.seed = seed;
-        s.sharp_start = sharp_start;
-        s.trace = true;
-        let o = peerdesk_e2e::run(&s).unwrap();
+/// Mac 会话开头，各种子最慢的（毫秒）。
+#[derive(Debug, Default)]
+struct MacStart {
+    /// 第一幅画面显示。
+    first: f64,
+    /// 第二幅画面显示：第一次看见画面在动（或者变清楚）。
+    second: f64,
+    /// 第一幅清晰画面显示。
+    clear: f64,
+}
+
+/// `change` 里要打开 `trace`。
+fn mac_start(seeds: u64, change: fn(&mut Scenario)) -> MacStart {
+    let seeds: Vec<u64> = (1..=seeds).collect();
+    let mut worst = MacStart::default();
+    for (s, o) in runs_with("mac-start.world", &seeds, change) {
         let mut csv = Vec::new();
         o.frame_path.as_ref().unwrap().write(&mut csv).unwrap();
         let text = String::from_utf8(csv).unwrap();
@@ -140,29 +145,74 @@ fn mac_start_ms(sharp_start: bool) -> (f64, f64) {
                 Some((f.get(shown)?.parse().ok()?, f.get(db)?.parse().ok()?))
             })
             .collect();
-        let first = ms(pictures.first().unwrap().0);
         let clear = pictures.iter().find(|p| p.1 >= peerdesk_e2e::SHARP_DB);
-        let clear = ms(clear.unwrap().0);
-        println!("种子 {seed} 清晰起步 {sharp_start}：首幅 {first} ms，清晰 {clear} ms");
-        worst = (worst.0.max(first), worst.1.max(clear));
+        let got = MacStart {
+            first: ms(pictures.first().unwrap().0),
+            second: ms(pictures.get(1).unwrap().0),
+            clear: ms(clear.unwrap().0),
+        };
+        println!("种子 {}：{got:?}", s.seed);
+        worst.first = worst.first.max(got.first);
+        worst.second = worst.second.max(got.second);
+        worst.clear = worst.clear.max(got.clear);
     }
     worst
 }
 
+/// 没有清晰起步（手机控制端就是）。
+fn plain(s: &mut Scenario) {
+    (s.trace, s.sharp_start) = (true, false);
+}
+
+/// 同上，第一个关键帧照以前按最低码率交。
+fn plain_poor_key(s: &mut Scenario) {
+    plain(s);
+    s.hw_key_room = false;
+}
+
+/// 连上就在滚动。
+fn scrolling(s: &mut Scenario) {
+    for p in &mut s.phases {
+        p.action = Action::Scrolling;
+    }
+}
+
 /// 日志里首个关键帧按 1750 kbps 放行，发了 451–918 ms，之后再补清晰；真正的链路有 20–30 Mbps。
+/// 关键帧之后连丢 15、7、3、1 帧，第二幅要再等三百毫秒以上。
 #[test]
 fn a_mac_session_opens_slowly_like_the_field_log() {
-    let (first, clear) = mac_start_ms(false);
-    assert!((450.0..950.0).contains(&first), "首幅 {first} ms");
-    assert!(clear > 1_000.0, "清晰 {clear} ms");
+    let still = mac_start(3, plain_poor_key);
+    assert!((450.0..950.0).contains(&still.first), "{still:?}");
+    assert!(still.clear > 1_000.0, "{still:?}");
+    let moving = mac_start(3, |s| {
+        plain_poor_key(s);
+        scrolling(s);
+    });
+    for got in [still, moving] {
+        assert!(got.second - got.first > 250.0, "{got:?}");
+    }
+}
+
+/// 第一个关键帧就按够用的码率交：一样大、一样早到，之后不丢帧，下一幅紧跟着就到。
+#[test]
+fn a_mac_session_without_sharp_start_loses_no_frames_after_the_first_key() {
+    let still = mac_start(3, plain);
+    let moving = mac_start(3, |s| {
+        plain(s);
+        scrolling(s);
+    });
+    for got in [still, moving] {
+        assert!((450.0..950.0).contains(&got.first), "{got:?}");
+        assert!(got.second - got.first < 60.0, "{got:?}");
+    }
 }
 
 /// 清晰起步：首帧最前 16 个包量出链路，第一幅显示出来的就是清晰的。
 #[test]
 fn a_sharp_start_opens_a_mac_session_with_a_clear_picture() {
-    let (first, clear) = mac_start_ms(true);
-    assert!(clear <= 400.0, "清晰 {clear} ms");
-    assert!(first >= clear, "先显示了粗的：{first} ms");
+    let got = mac_start(3, |s| (s.trace, s.sharp_start) = (true, true));
+    assert!(got.clear <= 400.0, "{got:?}");
+    assert!(got.first >= got.clear, "先显示了粗的：{got:?}");
 }
 
 /// 每个种子最长的一次等待，取平均（毫秒）。

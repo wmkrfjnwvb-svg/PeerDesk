@@ -431,6 +431,8 @@ pub struct VtEncoder {
     last_submit: Option<std::time::Instant>,
     /// 现在设着的每帧 QP 上限（0 表示没设过）。
     max_qp: u8,
+    /// 现在设着的每帧最低 QP（1 是不限）。
+    min_qp: u8,
     bps: u64,
     opts: VtOptions,
     /// 最近一次设 `DataRateLimits` 的结果（0 成功；不成功时码控缓冲没设上，日志写一次）。
@@ -786,6 +788,7 @@ impl VtEncoder {
             pts_us: 0,
             last_submit: None,
             max_qp: 0,
+            min_qp: 1,
             bps: 0,
             opts,
             limits_status: 0,
@@ -986,6 +989,25 @@ impl VtEncoder {
         let value = number_i32(i32::from(qp));
         // SAFETY: 会话有效；键和值是刚创建的对象，调用期间有效。
         unsafe { VTSessionSetProperty(self.session, key.0, value.0) }
+    }
+
+    /// 现在的每帧最低 QP（`None` 不限），变了才设。返回设上没有：macOS 13 之前没有这个属性，
+    /// `PEERDESK_VT_KEY_ROOM=0` 当作没有（对照用：第一个关键帧照以前按最低码率交）。
+    pub fn set_min_qp(&mut self, qp: Option<u8>) -> bool {
+        let want = qp.unwrap_or(1);
+        if want == self.min_qp {
+            return true;
+        }
+        if std::env::var_os("PEERDESK_VT_KEY_ROOM").is_some_and(|v| v == "0") {
+            log::info!("视频编码：PEERDESK_VT_KEY_ROOM=0，第一个关键帧照以前按最低码率交");
+            return false;
+        }
+        let status = self.set_min_frame_qp(want);
+        log::info!("视频编码：VideoToolbox 每帧最低 QP 设成 {want}，vt_min_qp_status={status}");
+        if status == 0 {
+            self.min_qp = want;
+        }
+        status == 0
     }
 
     /// 最近一次设码率上限的结果码（0 成功）。

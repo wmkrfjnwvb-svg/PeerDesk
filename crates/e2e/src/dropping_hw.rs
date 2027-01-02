@@ -10,7 +10,10 @@
 //! - 画面不动时每帧细一两档，约 12 帧补到 QP 16。
 //!
 //! 2027-01-01 的 20 场丢的是 5 帧，那时码率是丢一帧翻一倍；现在的产品一次抬到顶，不再是那种走法，这里不模拟。
-//! 假设的：多大才算“远超”，日志只知道在 113–570 毫秒的量之间，取 [`WINDOW_MS`]。
+//! - 最低 QP（`MinAllowedFrameQP`）压得住关键帧，码率再多也不编得更细。
+//!
+//! 假设的：第一个关键帧就按够用的码率交，和后来的清晰关键帧一样不丢（24 场里第一个都是低码率交的，没有这样的样本）；
+//! 码率够用又没有最低 QP 时，关键帧编到 [`RICH_KEY_QP`]；多大才算“远超”，日志只知道在 113–570 毫秒的量之间，取 [`WINDOW_MS`]。
 //! 字节数是 openh264 的。
 
 use peerdesk_media::backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
@@ -19,6 +22,10 @@ use peerdesk_media::HardwareEncoder;
 
 /// 首个关键帧的 QP。
 const KEY_QP: u8 = 38;
+/// 码率够用时的关键帧。
+const RICH_KEY_QP: u8 = 25;
+/// 到这个码率算够用（比特每秒）。
+const RICH_BPS: u64 = 10_000_000;
 /// 关键帧之后第一个增量帧的 QP。日志里是 41，照样有 7 KB；openh264 比关键帧粗时静止画面什么都不出，所以取细一档。
 const DELTA_QP: u8 = 36;
 const BEST_QP: u8 = 16;
@@ -35,6 +42,8 @@ struct DroppingHw {
     inner: OpenH264Backend,
     qp: u8,
     cap: Option<u8>,
+    /// 最低 QP；`None` 是不认这个属性。
+    floor: Option<u8>,
     /// 还要连丢几帧。
     drops_left: u8,
     /// 刚才这一轮一共丢几帧：出一个增量帧之后再丢一半。
@@ -47,6 +56,29 @@ struct DroppingHw {
 /// # Errors
 /// 尺寸放不下或 openh264 打不开。
 pub fn open(w: u32, h: u32, fps: u32, bps: u64) -> Result<Box<dyn HardwareEncoder>, String> {
+    open_with(w, h, fps, bps, Some(1))
+}
+
+/// 同上，不认最低 QP（macOS 13 之前）。
+///
+/// # Errors
+/// 同 [`open`]。
+pub fn open_without_min_qp(
+    w: u32,
+    h: u32,
+    fps: u32,
+    bps: u64,
+) -> Result<Box<dyn HardwareEncoder>, String> {
+    open_with(w, h, fps, bps, None)
+}
+
+fn open_with(
+    w: u32,
+    h: u32,
+    fps: u32,
+    bps: u64,
+    floor: Option<u8>,
+) -> Result<Box<dyn HardwareEncoder>, String> {
     let size = u16::try_from(w)
         .ok()
         .zip(u16::try_from(h).ok())
@@ -60,6 +92,7 @@ pub fn open(w: u32, h: u32, fps: u32, bps: u64) -> Result<Box<dyn HardwareEncode
         inner,
         qp: DELTA_QP,
         cap: None,
+        floor,
         drops_left: 0,
         round: 0,
         chroma: (Vec::new(), Vec::new()),
@@ -87,6 +120,13 @@ impl HardwareEncoder for DroppingHw {
         self.cap = qp;
     }
 
+    fn set_min_qp(&mut self, qp: Option<u8>) -> bool {
+        if let Some(floor) = self.floor.as_mut() {
+            *floor = qp.unwrap_or(1);
+        }
+        self.floor.is_some()
+    }
+
     fn drops_over_budget(&self) -> bool {
         true
     }
@@ -112,7 +152,14 @@ impl HardwareEncoder for DroppingHw {
                 v.push(b);
             }
         }
-        let qp = if force_key { KEY_QP } else { self.qp }.min(self.cap.unwrap_or(51));
+        let free = match (force_key, bps >= RICH_BPS) {
+            (true, true) => RICH_KEY_QP,
+            (true, false) => KEY_QP,
+            (false, _) => self.qp,
+        };
+        let qp = free
+            .min(self.cap.unwrap_or(51))
+            .max(self.floor.unwrap_or(1));
         let ask = FrameAsk {
             token: 0,
             budget: usize::MAX,
@@ -188,6 +235,32 @@ mod tests {
             .unwrap()
             .0
             .is_empty());
+    }
+
+    #[test]
+    fn the_floor_keeps_a_rich_key_as_small_as_a_poor_one() {
+        let luma: Vec<u8> = (0..640u32 * 384)
+            .map(|i| {
+                if (i / 3 + i / 640 * 7) % 5 < 2 {
+                    30
+                } else {
+                    220
+                }
+            })
+            .collect();
+        let mut nv12 = luma;
+        nv12.resize(640 * 384 * 3 / 2, 128);
+        let key = |bps, floor| {
+            let mut hw = open(640, 384, 60, bps).unwrap();
+            assert!(hw.set_min_qp(floor));
+            hw.encode(&nv12, bps, true).unwrap().unwrap().0.len()
+        };
+        let poor = key(1_000_000, None);
+        assert_eq!(key(30_000_000, Some(KEY_QP)), poor);
+        assert!(key(30_000_000, None) > poor, "码率多了又不压着，编得更细");
+        assert!(!open_without_min_qp(640, 384, 60, 1_000_000)
+            .unwrap()
+            .set_min_qp(Some(KEY_QP)));
     }
 
     #[test]

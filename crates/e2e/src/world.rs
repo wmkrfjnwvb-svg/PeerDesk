@@ -265,6 +265,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         native_start,
         sharp_start,
         hw_drops,
+        hw_key_room,
         switch_input,
         direct_refine,
         light_slots,
@@ -393,6 +394,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     }
     if *hw_drops {
         w.put_bool("hw_drops", true)?;
+    }
+    if !*hw_key_room {
+        w.put_bool("hw_key_room", false)?;
     }
     if *switch_input {
         w.put_bool("switch_input", true)?;
@@ -547,6 +551,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let native_start = kv.has("native_start") && kv.take_bool("native_start")?;
     let sharp_start = !kv.has("sharp_start") || kv.take_bool("sharp_start")?;
     let hw_drops = kv.has("hw_drops") && kv.take_bool("hw_drops")?;
+    let hw_key_room = !kv.has("hw_key_room") || kv.take_bool("hw_key_room")?;
     let switch_input = kv.has("switch_input") && kv.take_bool("switch_input")?;
     let direct_refine = !kv.has("direct_refine") || kv.take_bool("direct_refine")?;
     let light_slots = kv.has("light_slots") && kv.take_bool("light_slots")?;
@@ -633,7 +638,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.probe_ids = probe_ids;
     s.native_start = native_start;
     s.sharp_start = sharp_start;
-    s.hw_drops = hw_drops;
+    (s.hw_drops, s.hw_key_room) = (hw_drops, hw_key_room);
     s.switch_input = switch_input;
     s.direct_refine = direct_refine;
     s.light_slots = light_slots;
@@ -1434,12 +1439,13 @@ mod tests {
     fn sharp_start_is_written_only_when_off() {
         let mut s = Scenario::fixed("sharp", phases());
         assert!(!to_text(&s).unwrap().contains("sharp_start"));
-        assert!(!to_text(&s).unwrap().contains("hw_drops"));
+        let plain = to_text(&s).unwrap();
+        assert!(!plain.contains("hw_drops") && !plain.contains("hw_key_room"));
         s.sharp_start = false;
-        s.hw_drops = true;
+        (s.hw_drops, s.hw_key_room) = (true, false);
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
-        assert!(!back.sharp_start && back.hw_drops);
+        assert!(!back.sharp_start && back.hw_drops && !back.hw_key_room);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 

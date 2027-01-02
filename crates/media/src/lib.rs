@@ -271,6 +271,7 @@ mod vt_avcc;
 #[path = "vt/completion.rs"]
 mod vt_completion;
 
+mod hw_start;
 mod output_wait;
 pub use output_wait::CapturePressure;
 
@@ -294,6 +295,9 @@ impl HardwareEncoder for vt::VtEncoder {
     }
     fn set_max_qp(&mut self, qp: Option<u8>) {
         vt::VtEncoder::set_max_qp(self, qp);
+    }
+    fn set_min_qp(&mut self, qp: Option<u8>) -> bool {
+        vt::VtEncoder::set_min_qp(self, qp)
     }
     fn size(&self) -> (u32, u32) {
         vt::VtEncoder::size(self)
@@ -808,6 +812,10 @@ pub trait HardwareEncoder: Send + std::fmt::Debug {
     fn name(&self) -> &str;
     /// 用自己码控的编码器：每帧 QP 上限（`None` 不限，见 [`qp::QpControl::set_cap`]）。不支持的编码器忽略。
     fn set_max_qp(&mut self, _qp: Option<u8>) {}
+    /// 用自己码控的编码器：每帧最低 QP（`None` 不限），码率给得再多也不编得更细。返回设上没有。
+    fn set_min_qp(&mut self, _qp: Option<u8>) -> bool {
+        false
+    }
     /// 打开时的尺寸。
     fn size(&self) -> (u32, u32);
     /// 交一帧，取回一个编好的帧（码流和是否关键帧）。异步的编码器（VideoToolbox）可能攒着帧：
@@ -1387,10 +1395,10 @@ pub struct H264Encoder {
     /// 这是提前编清晰帧的第二个硬件会话，那一帧还没出来：原地等它（见 [`REHEARSAL_WAIT`]），
     /// 回调也不接到会话上，免得和正在用的那个编码器抢通知。出来之后就和平常一样。
     rehearsing: bool,
-    /// 硬件连着丢了几帧、第一次是什么时候。
-    hw_drops: Option<(u32, std::time::Instant)>,
-    /// 硬件最近一个关键帧的字节数，只写日志。
-    hw_last_key: usize,
+    /// 现在这个硬件会话：第一个关键帧的最低 QP，和交了、出了、丢了几帧。
+    hw_start: Option<hw_start::HwStart>,
+    /// 这一帧给硬件的 QP 范围（最低、最高），和码率一起写日志。
+    hw_qp_range: (Option<u8>, Option<u8>),
     /// 仅协商 B 的回调硬编可选。首幅同尺寸关键帧已就绪时避免重复提交。
     collect_first: bool,
     /// 硬件编码器的输入（NV12），每帧复用。
@@ -1576,8 +1584,8 @@ impl H264Encoder {
             pressure: None,
             wake_enabled: false,
             rehearsing: false,
-            hw_drops: None,
-            hw_last_key: 0,
+            hw_start: None,
+            hw_qp_range: (None, None),
             collect_first: false,
             nv12: Vec::new(),
             encoded_size: None,
@@ -1693,6 +1701,8 @@ impl H264Encoder {
     /// 会整帧丢弃的硬件编码器（[`HardwareEncoder::drops_over_budget`]）出了一个 `bytes` 字节的关键帧：
     /// 它超出码控窗口（[`BIG_FRAME_US`]）的量，后面的帧就会被整个丢掉，码率下限直接抬到最高码率。
     ///
+    /// 第一个关键帧在 [`hw_start`] 里已经按最高码率交了，走到这里的是最低 QP 设不上的系统。
+    ///
     /// 为什么是最高码率：2027-01-01 真机日志里 20 场 Mac 被控会话，按 1036 kbps 打开，首个关键帧照样 61–143 KB，
     /// 每场都紧接着连丢 5 帧，下限 2、4、8、16 Mbps 一路翻到 30 Mbps（最高码率）才再出帧；和首帧多大、
     /// 隔了多久（0.35–1.4 秒）都没有关系。第一次到最后一次丢帧中位 96 ms、最长 405 ms。
@@ -1732,6 +1742,7 @@ impl H264Encoder {
         }
         self.soft_reason = Some(format!("硬件出错：{why}"));
         self.hw = None;
+        self.hw_start = None;
         self.hw_off = true;
         self.hw_sent.clear();
         self.hw_sent_qp.clear();
@@ -1787,7 +1798,14 @@ impl H264Encoder {
         // 编码器把这一帧丢了（码控放不下）：告诉发送端，这是预算不够，不是没东西要发；
         // 同时把给它的码率下限翻倍——丢帧必须有出口，不能一直丢下去（每丢一次翻一倍，几帧之内一定放得下）
         self.timing.dropped = data.is_empty();
-        self.note_drops(data.len(), key);
+        let now = std::time::Instant::now();
+        for line in self
+            .hw_start
+            .as_mut()
+            .map_or_else(Vec::new, |s| s.output(now, data.len(), key))
+        {
+            log::info!("{line}");
+        }
         if data.is_empty() && self.hw_last_bps > 0 {
             let raised = self
                 .hw_floor
@@ -1833,28 +1851,6 @@ impl H264Encoder {
             self.key_reason = "硬件编码器每帧都是关键帧，改用软件编码";
         }
         Hw::Frame(data, key, fresh)
-    }
-
-    /// 硬件连着丢了几帧：又出帧时写一条。丢的帧数、时长、前面那个关键帧多大、给的码率都在一条里，
-    /// 看一场日志就知道清晰帧是不是还被丢、新会话有没有用。
-    fn note_drops(&mut self, bytes: usize, key: bool) {
-        if bytes == 0 {
-            let (n, _) = self.hw_drops.get_or_insert((0, std::time::Instant::now()));
-            *n = n.saturating_add(1);
-            return;
-        }
-        if let Some((n, since)) = self.hw_drops.take() {
-            log::info!(
-                "视频编码：硬件连丢 {n} 帧后又出帧，从第一次丢起 {} ms；上一个关键帧 {} B，现在给它 {} kbps，这一帧 {bytes} B{}",
-                since.elapsed().as_millis(),
-                self.hw_last_key,
-                self.hw_last_bps / 1000,
-                if key { "（关键帧）" } else { "" }
-            );
-        }
-        if key {
-            self.hw_last_key = bytes;
-        }
     }
 
     /// 准备硬件编码器：没打开或尺寸变了就（重新）打开。返回 `None` 表示不用硬件，否则是否刚打开。
@@ -1933,6 +1929,20 @@ impl H264Encoder {
                     self.hw_follow.reset();
                     self.hw_open_bps = bps;
                     self.hw_needs_help = helped;
+                    // 第一个关键帧之前就把码率给够，不等它欠了码控的账再抬（见 [`hw_start`]）。
+                    // 最低 QP 设不上的系统上不抬：关键帧会比以前大几倍，照原来的走
+                    let room = !self.rehearsing
+                        && e.drops_over_budget()
+                        && e.set_min_qp(Some(hw_start::FIRST_KEY_QP));
+                    if room {
+                        self.hw_floor = self.max_bps.max(bps);
+                        log::info!(
+                            "视频编码：第一个关键帧就按 {} kbps 交，最低 QP {}，免得后面的帧被丢掉",
+                            self.hw_floor / 1000,
+                            hw_start::FIRST_KEY_QP
+                        );
+                    }
+                    self.hw_start = Some(hw_start::HwStart::new(opening, room, self.rehearsing));
                     self.hw = Some(e);
                     self.soft_reason = None;
                     if self.key_reason.is_empty() && self.hw_failures > 0 {
@@ -1993,6 +2003,14 @@ impl H264Encoder {
                     self.force_key = force_key;
                 } else {
                     self.hw_sent.push_back(force_key);
+                    if let Some(start) = self.hw_start.as_mut() {
+                        let (min_qp, max_qp) = self.hw_qp_range;
+                        start.submitted(hw_start::Limits {
+                            bps: self.hw_last_bps,
+                            min_qp,
+                            max_qp,
+                        });
+                    }
                     self.hw_sent_qp.push_back(plan);
                     // 要求已经交给编码器了：不再对后面的帧重复要求
                     self.force_key = false;
@@ -2106,9 +2124,14 @@ impl H264Encoder {
         let cap = self.wide_cap(bps);
         // 自己管码控的硬件不能逐帧指定 QP：用 QP 上限表达同一个清晰度
         let limit = self.key_qp.filter(|_| key).or(cap);
+        let min = self.hw_start.as_ref().and_then(|s| s.min_qp(limit));
         if let Some(e) = self.hw.as_mut() {
+            if self.hw_qp_range.0.is_some() || min.is_some() {
+                e.set_min_qp(min);
+            }
             e.set_max_qp(limit);
         }
+        self.hw_qp_range = (min, limit);
         self.timing.asked_qp = limit;
         let Some(floor) = self.hw.as_ref().and_then(|e| e.qp_floor()) else {
             let bps = if kind == qp::Kind::Refine && self.hw_needs_help {
@@ -7801,6 +7824,62 @@ mod tests {
         let mut steady = H264Encoder::new(30).with_hardware(fake_ok);
         steady.encode(1, &screen, true, 2_000).unwrap();
         assert!(!steady.timing().rehearses && steady.spare().is_none());
+    }
+
+    /// 会丢帧的硬件：第一个关键帧就按最高码率交，最低 QP 压着大小，出来就撤；设不上最低 QP 的照以前先按最低码率交。
+    #[test]
+    fn the_first_hardware_key_gets_room_only_when_its_size_can_be_held() {
+        static SEEN: std::sync::Mutex<Vec<(u64, Option<u8>)>> = std::sync::Mutex::new(Vec::new());
+        #[derive(Debug)]
+        struct Floored {
+            base: Box<dyn HardwareEncoder>,
+            knows: bool,
+            min: Option<u8>,
+        }
+        impl HardwareEncoder for Floored {
+            fn name(&self) -> &str {
+                "假硬件"
+            }
+            fn size(&self) -> (u32, u32) {
+                self.base.size()
+            }
+            fn drops_over_budget(&self) -> bool {
+                true
+            }
+            fn set_min_qp(&mut self, qp: Option<u8>) -> bool {
+                self.min = qp.filter(|_| self.knows);
+                self.knows
+            }
+            fn encode(
+                &mut self,
+                nv12: &[u8],
+                bps: u64,
+                key: bool,
+            ) -> Result<Option<(Vec<u8>, bool)>, String> {
+                SEEN.lock().unwrap().push((bps, self.min));
+                self.base.encode(nv12, bps, key)
+            }
+        }
+        fn floored(w: u32, h: u32, f: u32, bps: u64, knows: bool) -> Box<dyn HardwareEncoder> {
+            Box::new(Floored {
+                base: fake_ok(w, h, f, bps).unwrap(),
+                knows,
+                min: None,
+            })
+        }
+        let screen = picture(320, 180);
+        let first_two = |open: HardwareOpener| {
+            SEEN.lock().unwrap().clear();
+            let mut enc = H264Encoder::with_max_bps(30, 20_000_000).with_hardware(open);
+            for id in 1..=2 {
+                enc.encode(id, &screen, true, 2_000).unwrap();
+            }
+            SEEN.lock().unwrap().clone()
+        };
+        let new = first_two(|w, h, f, b| Ok(floored(w, h, f, b, true)));
+        assert_eq!(new, [(20_000_000, Some(38)), (20_000_000, None)]);
+        let old = first_two(|w, h, f, b| Ok(floored(w, h, f, b, false)));
+        assert!(old[0].0 < 20_000_000 && old[0].1.is_none(), "{old:?}");
     }
 
     /// 720p 连续编码几帧：不能卡住，也不能 panic。在单独的线程里跑，10 秒没结束就判失败，

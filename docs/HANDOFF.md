@@ -107,6 +107,7 @@
 | `PEERDESK_SCK_BASELINE=1` | Mac 被控端 | 新采集和预建输入源 |
 | `PEERDESK_VT_CALLBACK=0` | Mac 被控端 | 硬编回调唤醒、单独取回成品 |
 | `PEERDESK_VT_ZERO_DELAY=0` | Mac 被控端 | 硬编零积压请求 |
+| `PEERDESK_VT_KEY_ROOM=0` | Mac 被控端 | 第一个关键帧就按最高码率、最低 QP 38 交（省掉之后连丢的约 26 帧），改回先按最低码率交 |
 | `PEERDESK_MF_SELF_TEST=0` | Windows 被控端 | 打开硬编时的试编。只为查打开为什么要 620–760 ms：先看日志 `打开分步：…`，再带着它跑一场对照 |
 
 - 旧控制端连新被控端：不管发来 A 还是 B，被控端都用低延迟路径（旧版没勾选也发 A，分不清）。新控制端连旧被控端：发 B，旧被控端照 B 组做。

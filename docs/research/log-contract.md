@@ -24,8 +24,11 @@
 | 第一个包什么时候发 | `first_first_sent_us`、`first_last_sent_us` |
 | 包串量出多快、结论是什么 | `train_us`、`train_kbps`、`verdict`、`verdict_us`；控制端 `hold`、`train_kbps`。细节在 `决定 清晰起步…` 和控制端的 `清晰起步：…` |
 | 清晰帧是哪个编码器编的 | `sharp_submit_us=NA` 是另一个会话提前编的，同时有一行 `清晰起步：清晰帧提前编好（编码器名）…`，没编成有 `没能提前编`；有数就是原来的编码器编的 |
-| 清晰帧要的 QP 和实际的、之前被码控丢了几帧 | `sharp_asked_qp`、`sharp_qp`、`sharp_dropped_before`；Mac 另有 `硬件连丢 N 帧后又出帧…` |
+| 清晰帧要的 QP 和实际的、之前被码控丢了几帧 | `sharp_asked_qp`、`sharp_qp`、`sharp_dropped_before`；另有 `hw_drop v=1` |
 | 清晰帧发了多久，那一刻的节奏、窗口、本地积压 | `sharp_first_sent_us`、`sharp_last_sent_us`、`sharp_pace_kbps`、`sharp_cwnd`、`sharp_quic_queued`、`sharp_pacer_queued`、`sharp_in_flight`、`sharp_resent`、`sharp_repair_rounds` |
+| 硬件编码器每个关键帧当时的限制 | `hw_key v=1`：`rate_kbps`、`min_qp`、`max_qp` 是交这一帧时的，`spare=1` 是提前编清晰帧的那个会话。Mac 的 DataRateLimits 在低延迟码控下不设 |
+| 硬件编码器打开后前 2 秒交了几帧、出了几帧、丢了几帧 | `hw_start v=1`（2 秒后第一次出帧时写，更早结束就在关掉时写，看 `span_us`）。`submitted` 减 `emitted` 减 `dropped` 是还在编的 |
+| 硬件连丢几帧、为什么 | `hw_drop v=1`（又出帧时写）：`after_key_bytes`、`key_rate_kbps` 是前一个关键帧多大、按多少码率交的，`rate_kbps` 是现在的。Mac 最低 QP 设没设上看 `vt_min_qp_status=`（0 是设上了），没设上就照以前按最低码率交 |
 | 控制端：首帧到齐、解完、留着还是显示、为什么 | `view_start` 的 `first_*`、`first_held`、`release_why`：`newer_frame` 等到了清晰帧，`sharp_late` 推算赶不上，`limit` 到时限，`operation` 用户在操作，`verdict_show` 结论就是不等，`no_offer` 对方没带预告 |
 | 控制端：清晰帧到齐、解完、显示 | `view_start` 的 `sharp_*`。没谈成等清晰帧时，这里是首帧之后的第一个关键帧 |
 | 界面的门槛 | `startup_probe=0（清晰起步决定…）` 是没有第二道门槛；否则 `startup_probe frame=… ready=…`。真正换上窗口看 `first_pull … pull_frame_gap_wait_us=帧/…` 和 `观看窗口首次取图` |
@@ -114,6 +117,9 @@ session_end v=1 role=controller sid=5f0c11aa reason=Normal why="到达时长上�
 host_large v=1 sid=5f0c11aa frame=812 trigger=change key=0 size=1920x1080 bytes=143210 qp=30 asked_qp=30 qp_source=hardware packets=122 captured_us=41250310 capture_to_encoded_us=14210 encode_took_us=9800 capture_to_first_sent_us=14300 capture_to_last_sent_us=61800 capture_to_confirmed_us=104200 capture_to_clear_us=212000 clear_frame=815 pace_kbps=23800 target_kbps=18200 cwnd=524288 quic_queued=32 pacer_queued=0 in_flight=0 resent=4 repair_rounds=1
 view_large v=1 sid=5f0c11aa frame=812 key=0 size=1920x1080 bytes=143201 first_packet_us=41282110 assembly_us=52100 decode_queue_us=40 decode_us=6900 first_packet_to_decoded_us=59300 held=0 first_packet_to_shown_us=59500 shown_us=41341610
 rate_cut v=1 role=host sid=5f0c11aa at_us=52100400 frame=903 probe=0 before_kbps=30000 after_kbps=24100 sample_kbps=18200 bytes=61200 airtime_us=16320 sent=52 arrived=52 lost=0 send_us=15800 recv_us=26400 stretch_us=10600 jitter_us=1900 dispatch_kbps=31500
+hw_key v=1 since_open_us=31200 bytes=110466 rate_kbps=30000 min_qp=38 max_qp=NA spare=0
+hw_start v=1 span_us=2000000 submitted=62 emitted=61 dropped=0 first_key_bytes=110466 first_key_rate_kbps=30000 first_key_min_qp=38 spare=0
+hw_drop v=1 count=15 span_us=250000 after_key_bytes=110466 key_rate_kbps=1036 rate_kbps=30000 max_qp=NA resumed_bytes=7012 resumed_key=0
 encoder_open v=1 backend=videotoolbox size=1440x900 create_us=61200 configure_us=900 prepare_us=18300 start_kbps=30000
 view_display v=1 d3d11=Active decoder="硬件 D3D11" reason="-"
 view_10s_d3d11 v=1 updates=412 avg_us=640 max_us=5210 over_16ms=0
