@@ -3,12 +3,14 @@
 //!
 //! 照日志的：
 //! - 打开时的码率管不住首个关键帧：给它 1036 kbps，2880×1800 仍出约 105 KB、QP 38；
-//! - 首个关键帧之后，码率不够时后面的帧整个丢掉（空成品）。20 场里 16.6 Mbps 全都还丢、30 Mbps 全都不丢，
-//!   和隔了多久没有关系（0.35–1.4 秒）；
+//! - 关键帧远超当时的码率（74–209 KB，按 1036 kbps 打开），后面必定连丢 15 帧：2027-01-02 的 24 场全是 15，
+//!   和关键帧多大、隔了多久（0.27–2.4 秒）、之后马上把码率抬到 30 Mbps 都没有关系；
+//! - 再出来的第一帧是增量帧时，后面还要丢 7 帧、3 帧、1 帧（5 场里 4 场有记录）；是关键帧就不再丢；
+//! - 30 Mbps 下的清晰关键帧（171–422 KB）之后一帧不丢，19 场都是；
 //! - 画面不动时每帧细一两档，约 12 帧补到 QP 16。
 //!
-//! 假设的：日志分不出是“码率到了某个数就不丢”还是“丢满 5 帧就不丢”，两条都算出口；码率的门槛只知道在
-//! 16.6–30 Mbps，取 [`ENOUGH_BPS`]。清晰起步要的第二个关键帧会不会也被丢，日志里没有，这里按同一条规则。
+//! 2027-01-01 的 20 场丢的是 5 帧，那时码率是丢一帧翻一倍；现在的产品一次抬到顶，不再是那种走法，这里不模拟。
+//! 假设的：多大才算“远超”，日志只知道在 113–570 毫秒的量之间，取 [`WINDOW_MS`]。
 //! 字节数是 openh264 的。
 
 use peerdesk_media::backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
@@ -20,10 +22,10 @@ const KEY_QP: u8 = 38;
 /// 关键帧之后第一个增量帧的 QP。日志里是 41，照样有 7 KB；openh264 比关键帧粗时静止画面什么都不出，所以取细一档。
 const DELTA_QP: u8 = 36;
 const BEST_QP: u8 = 16;
-/// 关键帧之后，码率到了这么多就不再丢。
-const ENOUGH_BPS: u64 = 25_000_000;
-/// 最多连丢这么多帧。
-const MOST_DROPS: u8 = 5;
+/// 关键帧按当时的码率要发这么久以上（毫秒）就算远超。
+const WINDOW_MS: u64 = 200;
+/// 远超之后连丢这么多帧。
+const DROPS: u8 = 15;
 /// 码控按这个帧率分配一帧的量。
 const FPS: u64 = 60;
 
@@ -33,8 +35,10 @@ struct DroppingHw {
     inner: OpenH264Backend,
     qp: u8,
     cap: Option<u8>,
-    /// 超出码率的关键帧之后，还会丢几帧。
+    /// 还要连丢几帧。
     drops_left: u8,
+    /// 刚才这一轮一共丢几帧：出一个增量帧之后再丢一半。
+    round: u8,
     chroma: (Vec<u8>, Vec<u8>),
 }
 
@@ -57,15 +61,13 @@ pub fn open(w: u32, h: u32, fps: u32, bps: u64) -> Result<Box<dyn HardwareEncode
         qp: DELTA_QP,
         cap: None,
         drops_left: 0,
+        round: 0,
         chroma: (Vec::new(), Vec::new()),
     }))
 }
 
 impl DroppingHw {
-    fn drops(&mut self, bps: u64) -> bool {
-        if bps >= ENOUGH_BPS {
-            self.drops_left = 0;
-        }
+    const fn drops(&mut self) -> bool {
         let drop = self.drops_left > 0;
         self.drops_left = self.drops_left.saturating_sub(1);
         drop
@@ -95,7 +97,7 @@ impl HardwareEncoder for DroppingHw {
         bps: u64,
         force_key: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
-        if self.drops(bps) {
+        if self.drops() {
             return Ok(Some((Vec::new(), false)));
         }
         let (w, h) = self.size;
@@ -126,13 +128,17 @@ impl HardwareEncoder for DroppingHw {
             Submitted::Ready(Finished::Dropped { .. }) | Submitted::Pending => return Ok(None),
         };
         if out.key {
-            // 100 ms 的窗口里放不下才算超出
             let bits = u64::try_from(out.data.len()).unwrap_or(u64::MAX) * 8;
-            if bits.saturating_mul(10) > bps {
-                self.drops_left = MOST_DROPS;
-            }
+            self.round = if bits.saturating_mul(1000) > bps.saturating_mul(WINDOW_MS) {
+                DROPS
+            } else {
+                0
+            };
+            self.drops_left = self.round;
             self.qp = DELTA_QP.min(qp);
         } else {
+            self.round /= 2;
+            self.drops_left = self.round;
             let bytes = u64::try_from(out.data.len()).unwrap_or(u64::MAX);
             let share = bps / 8 / FPS;
             if bytes > share.saturating_mul(2) {
@@ -151,7 +157,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_coarse_key_is_followed_by_drops_until_the_rate_fits_it() {
+    fn a_key_far_over_the_rate_costs_fifteen_frames_then_seven_three_one() {
         let (w, h) = (640u32, 384u32);
         // 黑白相间的细纹，关键帧才有分量
         let luma: Vec<u8> = (0..w * h)
@@ -162,22 +168,26 @@ mod tests {
         let mut hw = open(w, h, 60, 64_000).unwrap();
         let (key, is_key) = hw.encode(&nv12, 64_000, true).unwrap().unwrap();
         assert!(is_key && !key.is_empty(), "首个关键帧不受码率管");
-        // 码率够了马上不丢；一直不够也只丢 5 帧
-        for enough in [true, false] {
-            let mut hw = open(w, h, 60, 64_000).unwrap();
-            hw.encode(&nv12, 64_000, true).unwrap();
-            let mut out = Vec::new();
-            for i in 0..6 {
-                let bps = if enough && i == 2 { ENOUGH_BPS } else { 64_000 };
-                out.push(!hw.encode(&nv12, bps, false).unwrap().unwrap().0.is_empty());
-            }
-            let want = if enough {
-                [false, false, true, true, true, true]
-            } else {
-                [false, false, false, false, false, true]
-            };
-            assert_eq!(out, want);
-        }
+        // 之后码率给够也一样丢
+        let kept: Vec<usize> = (0..40)
+            .filter(|_| {
+                !hw.encode(&nv12, 30_000_000, false)
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .is_empty()
+            })
+            .collect();
+        assert_eq!(kept.get(..5), Some(&[15, 23, 27, 29, 30][..]));
+        // 新会话按够用的码率打开：关键帧之后不丢
+        let mut hw = open(w, h, 60, 30_000_000).unwrap();
+        hw.encode(&nv12, 30_000_000, true).unwrap();
+        assert!(!hw
+            .encode(&nv12, 30_000_000, false)
+            .unwrap()
+            .unwrap()
+            .0
+            .is_empty());
     }
 
     #[test]

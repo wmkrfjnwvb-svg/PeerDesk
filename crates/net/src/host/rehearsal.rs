@@ -1,8 +1,12 @@
 //! 清晰起步提前编的那一帧（见 [`peerdesk_core::media::MediaSender::take_sharp_rehearsal`]）。
-//! 首帧一发布就在另一个线程上、用另一个软件编码器编好清晰关键帧，接收端说要等就马上发，省掉整个编码时间；
-//! 说不用等就扔掉，原来的编码器和参考链都没动过。用硬件编码时没有第二个编码器，退回等结论再编。
+//! 首帧一发布就在另一个线程上、用另一个编码器编好清晰关键帧，接收端说要等就马上发，省掉整个编码时间；
+//! 说不用等就扔掉，原来的编码器和参考链都没动过。软件编码和 Mac 的硬件编码有第二个编码器；
+//! 别的硬件没有（[`VideoEncoder::spare`]），退回等结论再编。
 //!
-//! 每次提前编都有结果：编好（[`Ready`]）或编不了（`None`），会话据此发布、扔掉或退回。
+//! Mac 上不只是省时间：首帧超出了它的码控，原来的会话接着必定丢 15 帧，清晰帧也在里面
+//! （2027-01-02 真机 19 场，结论之后 147–313 毫秒才编出来）。新会话没有这笔账。
+//!
+//! 每次提前编都有结果，也都写日志：编好（[`Ready`]）或编不了（`None`），会话据此发布、扔掉或退回。
 use peerdesk_core::frame::Frame;
 use peerdesk_core::media::{encode_job, FrameJob};
 use peerdesk_core::time::Time;
@@ -44,11 +48,37 @@ impl Rehearse {
             drop(self.done.send(None));
             return;
         };
+        let backend = encoder.backend();
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let result = encode_job(spare.as_mut(), &self.job, &self.frame, true);
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            let ready = matches!(&result, Ok((Some(f), _)) if f.key).then(|| {
+            // 第二个编码器中途换成了别的（硬件打不开、出错）：不能跟着换过去，退回原来的
+            let same = spare.backend() == backend;
+            let key = match &result {
+                Ok((Some(f), _)) if f.key && same => Some((f.payload.len(), f.qp)),
+                Ok(_) | Err(_) => None,
+            };
+            let timing = spare.timing();
+            match key {
+                Some((bytes, qp)) => crate::note!(
+                    info,
+                    "清晰起步：清晰帧提前编好（{backend}），{bytes} 字节、QP {:?}，用了 {} ms，其中打开 {} ms、等它出来 {} ms",
+                    timing.qp.or(qp),
+                    took / 1000,
+                    timing.open_us / 1000,
+                    timing.wait_us / 1000
+                ),
+                None => crate::note!(
+                    info,
+                    "清晰起步：清晰帧没能提前编（{backend}，第二个是 {}），用了 {} ms，其中打开 {} ms，编码器丢了它 {}；等结论再编",
+                    spare.backend(),
+                    took / 1000,
+                    timing.open_us / 1000,
+                    u8::from(timing.dropped)
+                ),
+            }
+            let ready = key.map(|_| {
                 Box::new(Ready {
                     encoder: spare,
                     input: (
@@ -66,6 +96,11 @@ impl Rehearse {
             drop(self.done.send(ready));
         });
     }
+}
+
+/// 关掉一个不用了的编码器。硬件会话关起来要等系统，放到别的线程上，不耽误清晰帧和会话。
+pub(super) fn retire(encoder: Box<dyn VideoEncoder>) {
+    std::thread::spawn(move || drop(encoder));
 }
 
 /// 编码线程的任务通道。

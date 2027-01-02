@@ -101,6 +101,11 @@ const MIN_BPS: u64 = 64_000;
 const HW_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// 一场会话里最多再试这么多次，还出错就一直用软件编码。
 const HW_RETRY_MAX: u32 = 3;
+/// 提前编的清晰帧最多在自己的线程上等这么久。真机（Intel Mac）新会话的第一帧连打开约 82 毫秒，慢的一次 471 毫秒；
+/// 接收端总共只等 600 毫秒，再晚也用不上了。
+const REHEARSAL_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// 等的时候隔这么久问一次。
+const REHEARSAL_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 /// 硬件编码器的码率不能低到放不下一帧：每个像素至少按这么多分之一字节算一帧的量（0.02 比特每像素，
 /// 2880×1800 约 13 KB、1080p 约 5 KB），码控窗口（[`BIG_FRAME_US`]）里至少放得下这么多。
 ///
@@ -1379,6 +1384,13 @@ pub struct H264Encoder {
     hw_open: HardwareOpener,
     pressure: Option<CapturePressure>,
     wake_enabled: bool,
+    /// 这是提前编清晰帧的第二个硬件会话，那一帧还没出来：原地等它（见 [`REHEARSAL_WAIT`]），
+    /// 回调也不接到会话上，免得和正在用的那个编码器抢通知。出来之后就和平常一样。
+    rehearsing: bool,
+    /// 硬件连着丢了几帧、第一次是什么时候。
+    hw_drops: Option<(u32, std::time::Instant)>,
+    /// 硬件最近一个关键帧的字节数，只写日志。
+    hw_last_key: usize,
     /// 仅协商 B 的回调硬编可选。首幅同尺寸关键帧已就绪时避免重复提交。
     collect_first: bool,
     /// 硬件编码器的输入（NV12），每帧复用。
@@ -1563,6 +1575,9 @@ impl H264Encoder {
             hw_open: open_system_hardware,
             pressure: None,
             wake_enabled: false,
+            rehearsing: false,
+            hw_drops: None,
+            hw_last_key: 0,
             collect_first: false,
             nv12: Vec::new(),
             encoded_size: None,
@@ -1772,6 +1787,7 @@ impl H264Encoder {
         // 编码器把这一帧丢了（码控放不下）：告诉发送端，这是预算不够，不是没东西要发；
         // 同时把给它的码率下限翻倍——丢帧必须有出口，不能一直丢下去（每丢一次翻一倍，几帧之内一定放得下）
         self.timing.dropped = data.is_empty();
+        self.note_drops(data.len(), key);
         if data.is_empty() && self.hw_last_bps > 0 {
             let raised = self
                 .hw_floor
@@ -1819,6 +1835,28 @@ impl H264Encoder {
         Hw::Frame(data, key, fresh)
     }
 
+    /// 硬件连着丢了几帧：又出帧时写一条。丢的帧数、时长、前面那个关键帧多大、给的码率都在一条里，
+    /// 看一场日志就知道清晰帧是不是还被丢、新会话有没有用。
+    fn note_drops(&mut self, bytes: usize, key: bool) {
+        if bytes == 0 {
+            let (n, _) = self.hw_drops.get_or_insert((0, std::time::Instant::now()));
+            *n = n.saturating_add(1);
+            return;
+        }
+        if let Some((n, since)) = self.hw_drops.take() {
+            log::info!(
+                "视频编码：硬件连丢 {n} 帧后又出帧，从第一次丢起 {} ms；上一个关键帧 {} B，现在给它 {} kbps，这一帧 {bytes} B{}",
+                since.elapsed().as_millis(),
+                self.hw_last_key,
+                self.hw_last_bps / 1000,
+                if key { "（关键帧）" } else { "" }
+            );
+        }
+        if key {
+            self.hw_last_key = bytes;
+        }
+    }
+
     /// 准备硬件编码器：没打开或尺寸变了就（重新）打开。返回 `None` 表示不用硬件，否则是否刚打开。
     fn hardware_ready(&mut self, w: usize, h: usize, bps: u64) -> Option<bool> {
         if self.hw_off {
@@ -1836,8 +1874,13 @@ impl H264Encoder {
             }
         }
         let size = (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0));
-        // 码率不能低到放不下一帧（见 HW_FRAME_FLOOR_PIXELS_PER_BYTE）
-        let bps = self.hw_bps(bps, w, h);
+        // 码率不能低到放不下一帧（见 HW_FRAME_FLOOR_PIXELS_PER_BYTE）。提前编清晰帧的会话一开始就给最高码率：
+        // 真机上按 1036 kbps 打开的，第一个关键帧之后必定连丢 15 帧；30 Mbps 下的清晰关键帧之后一帧不丢（19 场都是）
+        let bps = if self.rehearsing {
+            self.max_bps
+        } else {
+            self.hw_bps(bps, w, h)
+        };
         let reopen = self.hw.as_ref().is_none_or(|e| e.size() != size);
         if reopen {
             self.hw_clarity = clarity::HardwareClarity::default();
@@ -1845,16 +1888,17 @@ impl H264Encoder {
             self.hw_sent.clear();
             self.hw_sent_qp.clear();
             // 学到的下限是这个尺寸的，换了尺寸重新学
-            self.hw_floor = 0;
+            self.hw_floor = if self.rehearsing { bps } else { 0 };
             let opening = std::time::Instant::now();
             let opened = (self.hw_open)(size.0, size.1, self.fps, bps);
             self.timing.open_us = micros_since(opening);
             match opened {
                 Ok(mut e) => {
-                    self.wake_enabled = self
-                        .pressure
-                        .as_ref()
-                        .is_some_and(|p| e.enable_wake(p.notifier()));
+                    self.wake_enabled = !self.rehearsing
+                        && self
+                            .pressure
+                            .as_ref()
+                            .is_some_and(|p| e.enable_wake(p.notifier()));
                     if self.wake_enabled {
                         log::info!(
                             "视频编码：vt_callback=1，已有新画面时沿用 20 ms，空闲上限 33333 us"
@@ -1934,6 +1978,8 @@ impl H264Encoder {
                 }
                 Ok(output)
             })
+        } else if self.rehearsing {
+            got.and_then(|immediate| self.await_rehearsed(immediate))
         } else {
             got
         };
@@ -1962,6 +2008,42 @@ impl H264Encoder {
                 self.hardware_failed(&why);
                 Hw::Off
             }
+        }
+    }
+
+    /// 提前编的那一帧：在自己的线程上等它出来，最多等 [`REHEARSAL_WAIT`]。出来了才把回调接到会话上，
+    /// 换用这个编码器之后和原来的一样。
+    fn await_rehearsed(
+        &mut self,
+        immediate: Option<(Vec<u8>, bool)>,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let Some(hw) = self.hw.as_mut() else {
+            return Ok(immediate);
+        };
+        let start = std::time::Instant::now();
+        let mut output = immediate;
+        while output.is_none() && !hw.last_rejected() && start.elapsed() < REHEARSAL_WAIT {
+            std::thread::sleep(REHEARSAL_POLL);
+            output = hw.poll()?;
+        }
+        self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(start));
+        if output.is_some() {
+            self.rehearsing = false;
+            self.wake_enabled = self
+                .pressure
+                .as_ref()
+                .is_some_and(|p| hw.enable_wake(p.notifier()));
+        }
+        Ok(output)
+    }
+
+    /// 能不能另开一个编码器提前编清晰帧：确定用软件编时能；硬件只有会整帧丢弃的要这样，
+    /// 首帧超了它的码控，原来的会话接着会丢掉清晰帧（2027-01-02 真机 19 场，晚 147–313 毫秒），新会话没有这笔账。
+    /// 别的硬件不丢帧，再开一次还要几百毫秒（Windows 核显 620–760 毫秒），不值得。
+    fn can_rehearse(&self) -> bool {
+        match &self.hw {
+            Some(hw) => hw.drops_over_budget(),
+            None => self.hw_off,
         }
     }
 
@@ -3262,7 +3344,10 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn timing(&self) -> EncodeTiming {
-        self.timing
+        EncodeTiming {
+            rehearses: cfg!(feature = "soft") && self.can_rehearse(),
+            ..self.timing
+        }
     }
 
     fn on_lost(&mut self, _frame_id: u32) {
@@ -3330,14 +3415,16 @@ impl VideoEncoder for H264Encoder {
 
     #[cfg(feature = "soft")]
     fn spare(&self) -> Option<Box<dyn VideoEncoder>> {
-        // 只在确定用软件编时提供：还会去开硬件的编码器，第二个实例要再开一次会话
-        if self.hw.is_some() || !self.hw_off {
+        if !self.can_rehearse() {
             return None;
         }
         Some(Box::new(Self {
             soft: self.soft.fresh()?,
             hw_open: self.hw_open,
-            hw_off: true,
+            hw_off: self.hw_off,
+            rehearsing: self.hw.is_some(),
+            pressure: self.pressure.clone(),
+            collect_first: self.collect_first,
             hw_failures: self.hw_failures,
             hw_retry_at: self.hw_retry_at,
             hw_retry_after: self.hw_retry_after,
@@ -7629,6 +7716,80 @@ mod tests {
         assert!(enc.encode(2, &screen, false, 10_000).unwrap().is_none());
         let third = enc.encode(3, &screen, false, 10_000).unwrap().unwrap();
         assert!(third.key);
+    }
+
+    /// 会整帧丢弃的硬件编码器：清晰帧另开一个会话提前编。新会话一开始就给最高码率，结果晚到就原地等，
+    /// 出来之后才把回调接到会话上；不丢帧的硬件不另开。
+    #[test]
+    fn a_dropping_hardware_encoder_rehearses_the_sharp_key_on_a_fresh_session() {
+        /// 第一次取不到，过几次才给；记下打开时的码率。
+        #[derive(Debug)]
+        struct Slow {
+            base: Box<dyn HardwareEncoder>,
+            polls: u32,
+            held: Option<(Vec<u8>, bool)>,
+        }
+        static OPENED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        static WAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        impl HardwareEncoder for Slow {
+            fn name(&self) -> &str {
+                "会丢帧的假硬件"
+            }
+            fn size(&self) -> (u32, u32) {
+                self.base.size()
+            }
+            fn drops_over_budget(&self) -> bool {
+                true
+            }
+            fn enable_wake(&mut self, _: Arc<dyn Fn() + Send + Sync>) -> bool {
+                WAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+            fn encode(
+                &mut self,
+                nv12: &[u8],
+                bps: u64,
+                key: bool,
+            ) -> Result<Option<(Vec<u8>, bool)>, String> {
+                self.held = self.base.encode(nv12, bps, key)?;
+                self.polls = 0;
+                Ok(None)
+            }
+            fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+                self.polls += 1;
+                Ok(self.held.take_if(|_| self.polls >= 3))
+            }
+        }
+        fn open(w: u32, h: u32, f: u32, bps: u64) -> Result<Box<dyn HardwareEncoder>, String> {
+            OPENED.lock().unwrap().push(bps);
+            Ok(Box::new(Slow {
+                base: fake_ok(w, h, f, bps)?,
+                polls: 0,
+                held: None,
+            }))
+        }
+        let screen = picture(320, 180);
+        let mut enc = H264Encoder::with_max_bps(30, 20_000_000).with_hardware(open);
+        enc.pressure = Some(CapturePressure::default());
+        assert!(enc.encode(1, &screen, true, 2_000).unwrap().is_none());
+        assert!(enc.timing().rehearses);
+        let wakes = || WAKES.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(wakes(), 1);
+        let mut spare = enc.spare().unwrap();
+        spare.set_key_qp(Some(25));
+        let key = spare.encode(2, &screen, true, 2_000).unwrap().unwrap();
+        assert!(key.key && spare.backend() == enc.backend());
+        assert!(spare.timing().hardware && !spare.timing().awaiting_output);
+        assert_eq!(wakes(), 2, "出来之后才接回调");
+        let opened = OPENED.lock().unwrap().clone();
+        assert!(
+            opened[0] < 20_000_000 && opened[1] == 20_000_000,
+            "{opened:?}"
+        );
+
+        let mut steady = H264Encoder::new(30).with_hardware(fake_ok);
+        steady.encode(1, &screen, true, 2_000).unwrap();
+        assert!(!steady.timing().rehearses && steady.spare().is_none());
     }
 
     /// 720p 连续编码几帧：不能卡住，也不能 panic。在单独的线程里跑，10 秒没结束就判失败，

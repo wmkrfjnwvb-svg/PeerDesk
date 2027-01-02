@@ -546,6 +546,7 @@ impl EncodeDone {
     ) -> Result<Vec<Outgoing>, peerdesk_core::Error> {
         media.set_encode_time(self.timing.busy_us(self.took), self.timing.hardware);
         media.set_open_time(self.timing.open_us);
+        media.set_sharp_rehearsal(self.timing.rehearses);
         media.note_stream_qp(self.timing.qp);
         if self.timing.dropped {
             media.encoder_dropped(now);
@@ -675,7 +676,7 @@ fn spawn_office_encoder(
                     continue;
                 }
                 rehearsal::Task::Adopt(ready) => {
-                    encoder = ready.encoder;
+                    rehearsal::retire(std::mem::replace(&mut encoder, ready.encoder));
                     proof = format.map(RgbProof::new);
                     resync = false;
                     compact_active = None;
@@ -1319,7 +1320,6 @@ impl Accepted {
         if caps.h264_proof().is_some() && caps.has(Caps::OFFICE_REPAIR.with(Caps::FEC_RS)) {
             media.enable_recovery_preview();
         }
-        media.set_sharp_rehearsal(cfg!(feature = "soft"));
         let mut encoded_rx = encoded_rx;
         // 清晰起步提前编的清晰帧。首帧的画面留到它发布，提前编用同一幅
         let (rehearsed_tx, mut rehearsed_rx) =
@@ -1404,10 +1404,15 @@ impl Accepted {
             }
             match media.sharp_rehearsal() {
                 Rehearsal::Wait => {}
-                Rehearsal::Discard => rehearsed = None,
+                Rehearsal::Discard => {
+                    if let Some(ready) = rehearsed.take() {
+                        rehearsal::retire(ready.encoder);
+                    }
+                }
                 Rehearsal::Publish if encoding => {}
                 Rehearsal::Publish => {
-                    if let Some(ready) = rehearsed.take() {
+                    if let Some(mut ready) = rehearsed.take() {
+                        ready.input.0.frame_id = media.next_frame_id();
                         if jobs.task(rehearsal::Task::Adopt(ready)).is_err() {
                             failed = true;
                             break "编码线程结束".to_owned();

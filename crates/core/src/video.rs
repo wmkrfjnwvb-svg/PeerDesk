@@ -327,6 +327,8 @@ pub struct EncodeTiming {
     pub input: InputPath,
     /// 用的是硬件编码器。
     pub hardware: bool,
+    /// 现在用的编码器能另开一个提前编清晰帧（[`VideoEncoder::spare`] 会给）。
+    pub rehearses: bool,
     /// 硬件编码器的码控把这一帧丢了（预算放不下）：发送端记成网络受限，不能当成“没东西要发”。
     pub dropped: bool,
     /// 采集直接交来尺寸正好的 NV12，没有在 CPU 上转换。

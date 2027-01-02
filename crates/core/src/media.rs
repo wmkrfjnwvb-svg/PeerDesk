@@ -1989,8 +1989,10 @@ impl MediaSender {
             sharp_start::RTT_UNKNOWN_US
         };
         let took = now.since(job.started);
-        // 清晰帧同样大小时编码器已经打开了；首帧是半分辨率的，换尺寸还要再打开一次
-        let encode = if native {
+        // 清晰帧同样大小时编码器已经打开了；首帧是半分辨率的，换尺寸还要再打开一次；提前编用的是另开的编码器
+        let encode = if native && self.sharp_rehearsal {
+            took
+        } else if native {
             took.saturating_sub(open_us)
         } else {
             took.saturating_mul(start_hold::SHARP_ENCODE_PERMILLE) / 1000
@@ -2057,6 +2059,13 @@ impl MediaSender {
             started: now,
             ..job
         })
+    }
+
+    /// 现在发布的话，这一帧是第几帧。提前编的清晰帧发布前按它重新编号：等结论时可能又发了几个粗帧，
+    /// 任务里的编号是首帧刚发布时定的，已经用掉了。
+    #[must_use]
+    pub fn next_frame_id(&self) -> u32 {
+        self.last_frame.wrapping_add(1).max(1)
     }
 
     /// 提前编的清晰帧现在怎么办。

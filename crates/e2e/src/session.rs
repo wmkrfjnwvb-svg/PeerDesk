@@ -629,8 +629,11 @@ impl<'a> Pair<'a> {
         }
         if s.sharp_start {
             tx.set_sharp_start(true);
-            // 提前编用另一个线程，不占正常开编；没有编码耗时的世界不需要
-            tx.set_sharp_rehearsal(matches!(&encoding, Encoding::Delayed { hw: None, .. }));
+            // 提前编用另一个线程，不占正常开编；没有编码耗时的世界不需要。硬件只有会整帧丢弃的才另开一个
+            tx.set_sharp_rehearsal(match &encoding {
+                Encoding::Inline => false,
+                Encoding::Delayed { hw, .. } => hw.is_none() || s.hw_drops,
+            });
             rx.set_sharp_start(true);
         }
         tx.set_direct_refine(s.direct_refine);
@@ -1414,7 +1417,10 @@ impl<'a> Pair<'a> {
         let Some(job) = self.tx.take_sharp_rehearsal(now) else {
             return Ok(());
         };
-        let Encoding::Delayed { encoder, clock, .. } = &mut self.encoding else {
+        let Encoding::Delayed {
+            encoder, clock, hw, ..
+        } = &mut self.encoding
+        else {
             return Ok(());
         };
         let Some(mut spare) = encoder.spare() else {
@@ -1423,10 +1429,15 @@ impl<'a> Pair<'a> {
         };
         let input = self.stage.capture_input()?;
         let (encoded, refine) = input.encode(spare.as_mut(), &job, true)?;
+        // 从随机流的副本取：占用主流的话，之后每一帧的编码耗时都和不提前编的那次对不上，没法逐帧比
+        let took = if hw.is_some() {
+            async_output::FRESH_SESSION_US
+        } else {
+            sharp_key_us(clock.clone().next_at(now))
+        };
         let pending = PendingEncode {
             budget: None,
-            // 从随机流的副本取：占用主流的话，之后每一帧的编码耗时都和不提前编的那次对不上，没法逐帧比
-            ready: now.plus(sharp_key_us(clock.clone().next_at(now))),
+            ready: now.plus(took),
             captured: now,
             timing: spare.timing(),
             job,
@@ -1434,7 +1445,7 @@ impl<'a> Pair<'a> {
             encoded,
             refine,
             changed: false,
-            awaiting: None,
+            awaiting: hw.as_ref().map(|_| false),
             output_ready: None,
         };
         self.rehearsal = Some((Box::new(pending), spare));
@@ -1451,9 +1462,16 @@ impl<'a> Pair<'a> {
             }
             Rehearsal::Publish => {
                 let now = self.now;
-                let (pending, spare) = self.rehearsal.take_if(|(p, _)| p.ready <= now)?;
-                if let Encoding::Delayed { encoder, .. } = &mut self.encoding {
+                if self.encoding.busy() {
+                    return None;
+                }
+                let (mut pending, spare) = self.rehearsal.take_if(|(p, _)| p.ready <= now)?;
+                pending.job.frame_id = self.tx.next_frame_id();
+                if let Encoding::Delayed { encoder, hw, .. } = &mut self.encoding {
                     *encoder = spare;
+                    if let Some(hw) = hw {
+                        hw.adopt(now);
+                    }
                 }
                 Some(*pending)
             }

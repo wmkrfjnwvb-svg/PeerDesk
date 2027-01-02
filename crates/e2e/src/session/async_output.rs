@@ -16,6 +16,9 @@ use peerdesk_core::video::{EncodeTiming, EncodedFrame, RefineStatus};
 /// 不能用“提交到就绪”：调节器会当成 CPU 跟不上而降帧率。
 pub(super) const BUSY_US: u64 = 1_000;
 
+/// 新开一个硬件会话、编出第一帧要多久（微秒）：2027-01-02 真机（Intel Mac，2880×1800）打开 57 毫秒、出帧 25 毫秒。
+pub(super) const FRESH_SESSION_US: u64 = 82_000;
+
 /// 画面停下多久之后，试取会强制编码器交出成品（`peerdesk_media` 的 `REFINE_AFTER_US`）。
 const DRAIN_AFTER_US: u64 = 200_000;
 
@@ -79,6 +82,14 @@ impl HwOutput {
             notified: false,
             sharp_asked: false,
         }
+    }
+
+    /// 换用提前编好清晰帧的那个编码器：原来那个手上还没取走的全部作废。
+    pub(super) fn adopt(&mut self, now: Time) {
+        self.pipe.reopen();
+        self.changed_at = now;
+        self.retry = None;
+        self.sharp_asked = true;
     }
 
     /// 该先单独取回成品时，交回那次任务要带的画面。
