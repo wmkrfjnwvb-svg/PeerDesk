@@ -1000,6 +1000,16 @@ mod tests {
         assert!(caps().h264_proof().is_some());
     }
 
+    /// 手机连桌面时，被控端默认打开的改动里有两项协商不到：手机没声明清晰起步，也不报解码耗时。
+    /// 列在这里，是为了少一项或多一项都看得见；真机验过再补声明。
+    #[test]
+    fn the_host_switches_a_phone_cannot_reach_are_these_two() {
+        let caps = caps().common(Caps::ALL);
+        let host = peerdesk_net::switches::HostSwitches::new(&|_| None, Caps::ALL, caps);
+        let off: Vec<_> = host.off().map(|(name, _)| name).collect();
+        assert_eq!(off, ["sharp_start", "decode_adapt"]);
+    }
+
     #[test]
     fn remote_end_keeps_the_peer_reason_and_local_stop_reports_cancelled() {
         let text = peerdesk_net::reason::PEER_ENDED;

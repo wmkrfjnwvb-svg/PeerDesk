@@ -108,7 +108,7 @@
 | `PEERDESK_VT_ZERO_DELAY=0` | Mac 被控端 | 硬编零积压请求 |
 
 - 旧控制端连新被控端：不管发来 A 还是 B，被控端都用低延迟路径（旧版没勾选也发 A，分不清）。新控制端连旧被控端：发 B，旧被控端照 B 组做。
-- 看日志：`latency_ab … role=display … d3d11=`（直显）、`role=controller … host_ack=`、`low_latency v=1 role=host …`（被控端实际开了什么）、`sck_baseline=`（采集）。
+- 看日志：`latency_ab … role=display … d3d11=`（直显）、`role=controller … host_ack=`、`low_latency v=1 role=host …`（被控端实际开了什么：上面两张表里被控端的每一项都是 `名字=1`，或者 `名字=0（为什么没开）`）、`low_latency v=1 role=controller …`（控制端这边，也写清晰起步为什么没开）、`sck_baseline=`（采集）。
 - 合在一起默认开只有仿真和 12-25 的实机数据，当时的结论是不默认开，要看新版实机。
 
 **现状**　实机编码分布（中位 8.2 ms）加直显，画面随机时刻变化、60 Hz 采到，从采到算起除去网络单程的本机延迟 P95：

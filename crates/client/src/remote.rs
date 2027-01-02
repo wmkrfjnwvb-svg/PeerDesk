@@ -1011,14 +1011,47 @@ pub fn bench(args: &[String], out: &mut dyn Write) -> u8 {
 mod tests {
     use super::*;
 
-    /// 清晰起步要两端都声明能力位，还要到达报告和 H.264。2027-01-02 实机漏了声明，整场没启用；
-    /// 网络层的测试用的是全部能力位，测不出这一点。
+    /// 两端都用发布的能力真的握一次手，返回被控端、控制端各自看到的协商结果。
+    fn negotiate(host: SessionConfig, viewer: SessionConfig) -> (Caps, Caps) {
+        use peerdesk_core::session::{Session, State};
+        use peerdesk_core::trace::{TraceId, Tracer};
+        let (now, mut tracer) = (peerdesk_core::time::Time::ZERO, Tracer::new(64));
+        let trace = TraceId(1);
+        let (mut host, mut viewer) = (
+            Session::host(host, trace),
+            Session::controller(viewer, trace),
+        );
+        let hello = viewer.hello(now, &mut tracer).unwrap();
+        for reply in host.on_control(now, &hello, &mut tracer).unwrap() {
+            viewer.on_control(now, &reply, &mut tracer).unwrap();
+        }
+        let caps = |state: &State| {
+            let State::Established { caps, .. } = state else {
+                panic!("没连上：{state:?}");
+            };
+            *caps
+        };
+        (caps(host.state()), caps(viewer.state()))
+    }
+
+    /// 每一项默认打开的改动，发布版连发布版时真的都开着。2027-01-02 实机漏声明了一位能力，清晰起步整场没启用；
+    /// 网络层的测试用的是全部能力位，测不出来。
     #[test]
-    fn the_shipped_session_announces_sharp_start_and_what_it_needs() {
+    fn every_default_on_switch_is_reachable_between_two_shipped_clients() {
+        use peerdesk_net::switches::{sharp_start, HostSwitches};
         let identity = Identity::generate().unwrap();
-        let config = session(&identity, &Policy::recommended(), Auth::Open);
-        let needed = Caps::SHARP_START.with(Caps::TRANSPORT_CC).with(Caps::H264);
-        assert!(config.caps.has(needed));
+        let shipped = || session(&identity, &Policy::recommended(), Auth::Open);
+        let unset = |_: &str| None;
+        // 界面发起的连接还带着对照组的标记，命令行的不带
+        for caps in [shipped().caps, shipped().caps.with_latency_trial(true)] {
+            let mut viewer = shipped();
+            viewer.caps = caps;
+            let local = shipped().caps;
+            let (on_host, on_viewer) = negotiate(shipped(), viewer);
+            let host = HostSwitches::new(&unset, local, on_host);
+            assert_eq!(host.off().collect::<Vec<_>>(), []);
+            assert_eq!(sharp_start(&unset, caps, on_viewer), Ok(()));
+        }
     }
 
     /// 发布的客户端握手时要声明文件管理改动、空文件夹和远程重启、关机，否则协商结果里没有，功能在真实使用里是死的

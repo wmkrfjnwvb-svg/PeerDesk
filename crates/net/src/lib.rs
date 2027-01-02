@@ -99,6 +99,7 @@ pub mod sessionlog;
 pub mod side;
 pub mod sidechannel;
 pub mod stream;
+pub mod switches;
 #[cfg(feature = "terminal")]
 pub mod term;
 #[cfg(feature = "terminal-client")]

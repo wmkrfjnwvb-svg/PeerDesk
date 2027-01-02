@@ -945,7 +945,19 @@ pub async fn run(
     // 只看 PROBE_ID：控制端拿到的能力里第 24–26 位是被控端的系统，PROBE_TRAIN（第 24 位）在这边读不准
     // （被控端是 Mac 时是 0）。被控端只在自己也支持 PROBE_TRAIN 时才用新格式，见 host.rs
     media.set_probe_ids(caps.has(Caps::PROBE_ID));
-    media.set_sharp_start(crate::latency::sharp_start(caps));
+    let sharp = crate::switches::sharp_start(&crate::switches::env, opts.session.caps, caps);
+    media.set_sharp_start(sharp.is_ok());
+    // 这一端实际开了什么。被控端那一行也叫 low_latency，两边对着看
+    crate::note!(
+        info,
+        "low_latency v=1 role=controller enabled={} foreground={} sharp_start={} reports={} probe_ids={} stage_timing={}",
+        u8::from(crate::latency::enabled()),
+        u8::from(crate::latency::foreground()),
+        crate::switches::Shown(sharp),
+        u8::from(caps.has(Caps::TRANSPORT_CC)),
+        u8::from(caps.has(Caps::PROBE_ID)),
+        u8::from(caps.has(Caps::STAGE_TIMING)),
+    );
     let mut start = start_frame::StartFrame::default();
     // 详情面板：本机到路由器的往返在后台测；被控端的状态和画面尺寸随时更新
     let router_ms = Arc::new(AtomicU32::new(u32::MAX));

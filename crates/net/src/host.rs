@@ -48,6 +48,7 @@ use crate::stream::{
     control_reader, read_control, read_kind, write_control, write_file_msg, StreamKind,
     HELLO_TIMEOUT,
 };
+use crate::switches::HostSwitches;
 use crate::{Fingerprint, Link, NetError};
 
 /// 会话结束时等待进行中的文件传输收尾的时间上限。
@@ -396,20 +397,23 @@ impl HostOptions {
         self.clipboard = None;
         self.audio = None;
         self.power = None;
-        self.session.caps = self.session.caps.common(
-            Caps::H264
-                .with(Caps::H264_SAME_SOURCE)
-                .with(Caps::OFFICE_REPAIR)
-                .with(Caps::OFFICE_RGB)
-                .with(Caps::FEC_RS)
-                .with(Caps::VIEW_SIZE)
-                .with(Caps::TRANSPORT_CC)
-                .with(Caps::PROBE_TRAIN)
-                .with(Caps::PROBE_ID)
-                .with(Caps::SHARP_START),
-        );
+        self.session.caps = self.session.caps.common(VIEW_ONLY_CAPS);
     }
 }
+
+/// 只许观看时留下的能力：画面、显示和传输反馈。
+const VIEW_ONLY_CAPS: Caps = Caps::H264
+    .with(Caps::H264_SAME_SOURCE)
+    .with(Caps::OFFICE_REPAIR)
+    .with(Caps::OFFICE_RGB)
+    .with(Caps::FEC_RS)
+    .with(Caps::VIEW_SIZE)
+    .with(Caps::TRANSPORT_CC)
+    .with(Caps::PROBE_TRAIN)
+    .with(Caps::PROBE_ID)
+    // 对端报解码耗时，解得慢时留够帧间隔靠它
+    .with(Caps::STAGE_TIMING)
+    .with(Caps::SHARP_START);
 
 #[derive(Default)]
 struct SendWork {
@@ -1237,10 +1241,11 @@ impl Accepted {
                 if enabled { "B" } else { "A" }
             )
         });
+        let switches = HostSwitches::new(&crate::switches::env, opts.session.caps, caps);
         // group 只是控制端发来的选择，实际开了什么看这一行（Android 和不带选择的旧控制端也有）
         crate::note!(
             info,
-            "low_latency v=1 role=host codec={codec:?} enabled={} foreground={} vt_requested={} vt_zero_delay={}",
+            "low_latency v=1 role=host codec={codec:?} enabled={} foreground={} vt_requested={} vt_zero_delay={} {switches}",
             u8::from(crate::latency::enabled()),
             u8::from(foreground),
             u8::from(pressure.is_some()),
@@ -1301,51 +1306,8 @@ impl Accepted {
         let mut peer_stage = peerdesk_core::stage_feedback::Latest::default();
         // 画面静止时定期探测链路，会话开始先探测再出第一幅画面（对端能测填充包的包串速率时）
         media.set_idle_probe(caps.has(Caps::PROBE_TRAIN));
-        // 环境变量 PEERDESK_START_PROBE=0 关掉起步探测（真实程序平台做对照用，见 scripts/trace-lab.py）
-        let start_probe = std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0");
-        media.set_start_probe(start_probe && caps.has(Caps::PROBE_TRAIN));
-        // 迟到的帧不推迟后面的节拍。环境变量 PEERDESK_STEADY_SLOTS=0 关掉做对照
-        media.set_steady_slots(std::env::var("PEERDESK_STEADY_SLOTS").map_or(true, |v| v != "0"));
-        // 控制端解码慢时按它的耗时留够帧间隔。两个开关只能同开同关：单开后一个，一帧解 50 毫秒以上时冻结更多
-        let adapt = decode_adapt(std::env::var("PEERDESK_DECODE_ADAPT").ok().as_deref());
-        media.set_slow_decode(adapt);
-        media.set_decode_pacing(adapt);
-        // 一片装得下的小帧整帧丢掉时怎么补：丢过包就多发一份，最后一帧没有回音就重发一片
-        let on = |name| switched(std::env::var(name).ok().as_deref(), TAIL_LOSS_DEFAULT);
-        media.set_small_copies(on("PEERDESK_SMALL_COPY"));
-        media.set_tail_probe(on("PEERDESK_TAIL_PROBE"));
-        // 确认丢在回来的路上时重发一片去催，不干等一秒多
-        media.set_ack_probe(switched(
-            std::env::var("PEERDESK_ACK_PROBE").ok().as_deref(),
-            ACK_PROBE_DEFAULT,
-        ));
-        // 宽网上的小帧量不出链路变窄，不让它们把容量往下降
-        media.set_size_proof(switched(
-            std::env::var("PEERDESK_SIZE_PROOF").ok().as_deref(),
-            SIZE_PROOF_DEFAULT,
-        ));
-        // 关键帧丢过包才送得慢，不因此停在半分辨率
-        media.set_key_loss_proof(switched(
-            std::env::var("PEERDESK_KEY_LOSS_PROOF").ok().as_deref(),
-            KEY_LOSS_PROOF_DEFAULT,
-        ));
-        // 随机丢包不当限速器，大帧不因此慢发
-        media.set_limiter_proof(switched(
-            std::env::var("PEERDESK_LIMITER_PROOF").ok().as_deref(),
-            LIMITER_PROOF_DEFAULT,
-        ));
-        // 视频这样的大片变化每帧占线短一些，宽网上早几毫秒到
-        media.set_short_changes(switched(
-            std::env::var("PEERDESK_SHORT_CHANGES").ok().as_deref(),
-            SHORT_CHANGES_DEFAULT,
-        ));
-        // 画面停了、链路空着，一帧就能补到清晰时直接补到，不一级级补
-        media.set_direct_refine(switched(
-            std::env::var("PEERDESK_DIRECT_REFINE").ok().as_deref(),
-            DIRECT_REFINE_DEFAULT,
-        ));
-        // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
-        media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
+        // 起步探测、延迟阶段 1 和 2 的改动、清晰起步：每项是什么、为什么没开，见 crate::switches
+        switches.apply(&mut media);
         // 双方都支持 RS 纠错时用它（老版本只认异或）
         let fec = if caps.has(Caps::FEC_RS) {
             Fec::Rs
@@ -1356,7 +1318,6 @@ impl Accepted {
         if caps.h264_proof().is_some() && caps.has(Caps::OFFICE_REPAIR.with(Caps::FEC_RS)) {
             media.enable_recovery_preview();
         }
-        media.set_sharp_start(crate::latency::sharp_start(caps));
         media.set_sharp_rehearsal(cfg!(feature = "soft"));
         let mut encoded_rx = encoded_rx;
         // 清晰起步提前编的清晰帧。首帧的画面留到它发布，提前编用同一幅
@@ -2485,58 +2446,15 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
     }
 }
 
-/// 没设环境变量 `PEERDESK_DECODE_ADAPT` 时，要不要按控制端的解码耗时留帧间隔。数据见 docs/research/latency-phase1.md。
-const DECODE_ADAPT_DEFAULT: bool = true;
-
-fn decode_adapt(value: Option<&str>) -> bool {
-    switched(value, DECODE_ADAPT_DEFAULT)
-}
-
-/// 没设环境变量 `PEERDESK_SMALL_COPY`、`PEERDESK_TAIL_PROBE` 时，小帧丢失的两种补法开不开。
-const TAIL_LOSS_DEFAULT: bool = true;
-
-/// 没设环境变量 `PEERDESK_ACK_PROBE` 时，最后一帧或者关键帧没有回音催不催确认。
-const ACK_PROBE_DEFAULT: bool = true;
-
-/// 没设环境变量 `PEERDESK_SIZE_PROOF` 时，宽网上的小帧能不能往下降容量。
-const SIZE_PROOF_DEFAULT: bool = true;
-
-/// 没设环境变量 `PEERDESK_KEY_LOSS_PROOF` 时，丢过包的关键帧能不能当成链路慢的证据。
-const KEY_LOSS_PROOF_DEFAULT: bool = true;
-
-/// 没设环境变量 `PEERDESK_LIMITER_PROOF` 时，给大帧限速之前要不要先排除随机丢包。
-const LIMITER_PROOF_DEFAULT: bool = true;
-
-/// 没设环境变量 `PEERDESK_SHORT_CHANGES` 时，大片变化的帧占不占短一些的线。
-const SHORT_CHANGES_DEFAULT: bool = true;
-
-/// 没设环境变量 `PEERDESK_DIRECT_REFINE` 时，一帧就能补到清晰的补清晰走不走一步到位。
-const DIRECT_REFINE_DEFAULT: bool = true;
-
-/// 环境变量开关的值：`0` 关，别的值开，没设按默认。
-fn switched(value: Option<&str>, default: bool) -> bool {
-    value.map_or(default, |v| v != "0")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn decode_adapt_follows_the_variable_then_the_default() {
-        assert!(!decode_adapt(Some("0")));
-        assert!(decode_adapt(Some("1")));
-        assert!(decode_adapt(None), "产品默认开");
-        assert!(
-            !switched(Some("0"), TAIL_LOSS_DEFAULT) && !switched(Some("0"), LIMITER_PROOF_DEFAULT)
-        );
-        assert!(switched(None, TAIL_LOSS_DEFAULT) && switched(None, LIMITER_PROOF_DEFAULT));
-        assert!(
-            !switched(Some("0"), SHORT_CHANGES_DEFAULT) && switched(None, SHORT_CHANGES_DEFAULT)
-        );
-        assert!(
-            !switched(Some("0"), DIRECT_REFINE_DEFAULT) && switched(None, DIRECT_REFINE_DEFAULT)
-        );
+    fn a_view_only_host_keeps_every_default_on_switch() {
+        let caps = Caps::ALL.common(VIEW_ONLY_CAPS);
+        let got = HostSwitches::new(&|_| None, VIEW_ONLY_CAPS, caps);
+        assert_eq!(got.off().collect::<Vec<_>>(), []);
     }
 
     #[tokio::test]

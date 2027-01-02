@@ -62,24 +62,9 @@ pub(crate) fn advertise(caps: Caps) -> Caps {
     }
 }
 
-/// 协商下来能不能清晰起步：结论要随到达报告的反馈带回，只有 H.264 分得出粗细。
-#[must_use]
-pub(crate) const fn sharp_start(caps: Caps) -> bool {
-    caps.has(Caps::SHARP_START.with(Caps::TRANSPORT_CC).with(Caps::H264))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_sharp_start_needs_both_ends_reports_and_h264() {
-        assert!(sharp_start(Caps::ALL));
-        for missing in [Caps::SHARP_START, Caps::TRANSPORT_CC, Caps::H264] {
-            let old = Caps(Caps::ALL.0 & !missing.0);
-            assert!(!sharp_start(Caps::ALL.common(old)));
-        }
-    }
 
     #[test]
     fn everything_is_on_until_an_environment_switch_says_otherwise() {
