@@ -6,22 +6,35 @@
 
 **不传的**　直接连地址的会话（没有服务器）、文件和终端会话。应用在会话中被系统杀掉或冻结时传不出去，下次启动也不补传。
 
-**开关**　默认开。数据目录里有 `log-upload-off` 就是关。Android 在设置 → 关于。iOS 只有 C 接口（`pd_log_upload_enabled`、`pd_set_log_upload`），界面和隐私说明还没加，上架前要补。
+**开关**　Android 和桌面端默认开，数据目录里有 `log-upload-off` 就是关；Android 在设置 → 关于。iOS 默认关：应用里还没有说明和开关，有 `log-upload-on` 才传。以后加了界面，调 `pd_set_log_upload` 打开。iOS 界面和两个平台对外的隐私说明都先不做（目前只内部测试，产品负责人 01-02 定），公开发布前要补。
 
-**手机上占多少**　日志两份各 4 MB，会话记录最多 20 份、48 MB。
+**手机上占多少**　日志两份各 6 MB，会话记录最多 20 份、48 MB。控制端会话中日志约 150 KB/分钟，其中 `phone_*` 行约 13 KB/分钟。30 分钟约 4.3 MB，按同样的量造的数据，连会话记录压缩后约 1.6 MB，一次上传的上限是 8 MB。真超了，先整份不带放不下的会话记录，再从日志中间删，开头和结尾留着。
 
-**延迟分段**　[`crates/mobile/src/timing.rs`](../crates/mobile/src/timing.rs)，每 10 秒汇总，时间是微秒，分布写 `p50/p95/最大`。
+**最后一帧不再压着**　Android 原来送进一帧后最多等 10 ms，没等到就留到下一帧来了才显示，打字停下后的最后一帧会一直不出来。现在解码器里还有帧、又没有新任务时接着取，一解完就交给屏幕；新帧最多晚 2 ms。250 ms 没有进展就写一行警告，不再专门等。状态机在 [`pump.rs`](../crates/mobile/src/pump.rs)。实机上 `held`、`stuck` 应该一直是 0，不是 0 就说明这个解码器要再来一帧才肯吐上一帧。
 
-| 行 | 看什么 |
-|---|---|
-| `phone_session`、`phone_caps`、`phone_decoder` | 版本、机型、网络类型、谈定的能力、用了哪个解码器 |
-| `phone_frames` | 收齐到开始解码 `to_decode_us`（含排队 `queue_us`）、解码调用 `decode_us`、交回 `handoff_us`、排队帧数 `depth` |
-| `phone_codec`（Android） | 系统解码器当次交出的帧 `codec_us`；没赶上、等到下一次调用才取出的帧 `held`、`held_us` |
-| `phone_input` | 系统收到触点到进核心 `touch_us`（Android）、排队到发出 `queue_us`、合计 `total_us` |
+**只看手机日志能答什么**　[`timing.rs`](../crates/mobile/src/timing.rs) 每 10 秒汇总，时间是微秒（名字带 `_ms` 的是毫秒），分布写 `p50/p95/最大`，没有样本写 `NA`。
 
-**要先看的疑点**　Android 送进一帧后最多等 10 ms 取输出，没等到就留到下一帧到达时才显示（`codec.rs` 的 `OUTPUT_WAIT`）。解码慢于 10 ms 的手机上，打字停下后的最后一帧会一直不显示，直到又来一帧。`held` 大于 0 就说明发生了。这次只加了测量，没有改行为。
+| 问题 | 行 | 看哪些值 |
+|---|---|---|
+| 从点连接到第一幅画面，慢在哪 | `phone_start`（每次连接一行） | 都从点连接算起：`connected_ms`、`handshake_ms`、`first_packet_ms`、`first_frame_ms`、`decoder_ms`、`decoded_ms`、`rendered_ms`；`scale_pct` 是首帧占采集宽度的百分比，50 就是半尺寸 |
+| 信令、打洞、中继各花多少，走哪条路 | `dial_timing`，以及原有的“服务器”“候选”行 | `server_ms`、`lookup_ms`、`probe_ms`、`direct_ms`、`relay_ms`，`path`、`family` |
+| 用了哪个解码器 | `phone_decoder` | `name`、`kind`、`configure_ms`、`attempt` |
+| 一帧在手机上花多久 | `phone_frames` | `assembly_us` → `to_decode_us`（含 `queue_us`）→ `decode_us` → `handoff_us`，合计 `total_us`；`bytes`、`keys`、`depth` |
+| 解码器和上屏 | `phone_codec`、`phone_decoder_error` | `codec_us`、`held`、`stuck`、`render_us`（交给系统到上屏）；`released` 比 `rendered` 多出来的是没上屏的；`opens`、`errors` |
+| 手指动了多久才发出去 | `phone_touch`、`phone_input`（按种类） | `touch_us`（系统收到到进核心）、`batch_us`（系统攒移动攒了多久）、`tap_hold_us`（点按时手指按了多久）、`gesture_us`、`queue_us`、`total_us` |
+| 操作到画面 | `phone_react` | `total_us`；减去 `rtt_us` 和被控端自己的 `host_us`，剩下的是解码、显示和传输 |
+| 网络 | `phone_net` | `rtt_us`、`down_loss_permille`、`up_lost`/`up_sent`、`kbps`、`nack_rounds`、`parity_frames`、`expired` |
+| 手机状态变了没有 | `phone_event` | `network`、`thermal`、`power_save`、`doze`、`app`，变了才写 |
+| 断线和结束 | `phone_reconnect`、`phone_end` | `reason`、次数、合计 |
+| 上一次的日志为什么没到 | `phone_last_upload` | `result`：`sent`、`skipped`、`refused`、`failed`；`unfinished` 是传到一半应用被系统停了 |
 
-**量不到**　交给系统合成到真正上屏（`ndk` 0.9 没有包装上屏回调）；iOS 的真实解码用时；实体键和软键盘的系统时间。
+**查出来、没改的**
+- 核心里没有定时攒包：输入一到就发，没确认的每 20 ms 重发一次。但系统会把触摸移动攒到下一次刷新才交给界面（60 Hz 屏最多约 17 ms），可以用 `requestUnbufferedDispatch` 关掉。`batch_us` 是实际攒了多久。
+- 点按要等手指抬起才发按下，用户感觉到的延迟里有 `tap_hold_us` 这一段。长按每 50 ms 才检查一次。
+
+**量不到**　上屏时间要 Android 13 以上，老系统写 `NA`；实体键和软键盘的系统时间拿不到，从进核心算起；上屏时间没有和输入序号对上，操作到画面算到交给系统为止；iOS 的真实解码用时。
+
+**应用退到后台**　会话在后台就断开，随后的上传可能被系统冻结，下一次的 `phone_last_upload` 会是 `unfinished`。
 
 ## 2026-12-31　验收标准重定（产品负责人定，直接按最终目标）
 
