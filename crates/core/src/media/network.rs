@@ -409,6 +409,10 @@ impl Network {
         self.estimator.set_size_proof(on);
     }
 
+    pub fn size_proof_hits(&self) -> u32 {
+        self.estimator.size_proof_hits()
+    }
+
     pub fn set_profile(&mut self, profile: Profile) {
         self.estimator.set_profile(profile);
     }

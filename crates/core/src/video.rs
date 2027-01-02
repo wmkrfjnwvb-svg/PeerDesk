@@ -341,6 +341,14 @@ pub struct EncodeTiming {
     pub key_reason: &'static str,
     /// 这一帧的 QP：软件编码是我们给的，硬件编码是从码流里读的片 QP；没出帧或读不出时为 `None`。
     pub qp: Option<u8>,
+    /// 我们要的 QP 或 QP 上限，和 [`Self::qp`] 对照看编码器有没有照办。没给过为 `None`。
+    pub asked_qp: Option<u8>,
+    /// QP 是按什么定的：`key`、`previous`、`area`、`history`、`refine`、`sharp`（清晰起步指定）、`override`、
+    /// `short`（大片变化按占线 10 毫秒收紧了）、`hardware`。空表示编码器自己定的。诊断用。
+    pub qp_source: &'static str,
+    /// 补清晰有没有一步到位：`jump`（到了）、`too_big`（一帧补不到）、`sharp`（本来就够清楚）、`busy`（链路没空）、
+    /// `stale`（码率估计过期）、`off`。不是补清晰的帧是空的。诊断用。
+    pub refine: &'static str,
     /// 这一帧里填充数据的字节数（恒定码率的硬件编码器凑码率用的，不带画面信息）。
     pub filler_bytes: u32,
     /// 这一帧的字节预算（没出帧时为 0）。

@@ -2109,6 +2109,7 @@ impl H264Encoder {
         if let Some(e) = self.hw.as_mut() {
             e.set_max_qp(limit);
         }
+        self.timing.asked_qp = limit;
         let Some(floor) = self.hw.as_ref().and_then(|e| e.qp_floor()) else {
             let bps = if kind == qp::Kind::Refine && self.hw_needs_help {
                 self.hw_boost.apply(bps, self.max_bps)
@@ -2190,6 +2191,7 @@ impl H264Encoder {
             self.refine_left = 0;
             return None;
         }
+        (self.timing.asked_qp, self.timing.qp_source) = (Some(qp), "hardware");
         if let Some(enc) = self.hw.as_mut() {
             enc.set_qp(qp);
         }
@@ -2655,6 +2657,7 @@ impl H264Encoder {
                 candidate: q,
                 qp: self.qp.capped(kind, q),
                 step: None,
+                refine: "",
             },
             None if kind == qp::Kind::Key && self.key_qp.is_some() => {
                 let q = self.key_qp.unwrap_or(qp::MAX_QP);
@@ -2664,6 +2667,7 @@ impl H264Encoder {
                     candidate: q,
                     qp: q.clamp(MIN_QP, qp::MAX_QP),
                     step: None,
+                    refine: "",
                 }
             }
             None => self
@@ -2685,6 +2689,13 @@ impl H264Encoder {
                 }
             }
         }
+        self.timing.asked_qp = Some(choice.qp);
+        self.timing.qp_source = choice.source;
+        self.timing.refine = match choice.refine {
+            "busy" if !self.direct_refine => "off",
+            "busy" if self.rate_stale => "stale",
+            other => other,
+        };
         let plan = encode_log::Plan {
             kind,
             fresh,

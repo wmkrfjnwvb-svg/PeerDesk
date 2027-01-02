@@ -88,6 +88,12 @@ impl MediaSender {
                     fates.unsure.lost,
                     fates.unsure.all
                 );
+                let seen = match cause {
+                    Cause::Limiter => &mut self.mechanisms.limiter,
+                    Cause::Random => &mut self.mechanisms.random,
+                    Cause::Unproven => &mut self.mechanisms.unproven,
+                };
+                *seen = seen.saturating_add(1);
                 if self.limiter_proof && cause == Cause::Random {
                     self.network.clear_limits();
                     self.event(format!(

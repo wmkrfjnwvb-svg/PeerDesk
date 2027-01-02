@@ -3,6 +3,7 @@
 mod admission;
 mod backlog;
 mod change_wait;
+mod ledger;
 mod pending;
 mod plan_log;
 mod rehearsal;
@@ -469,6 +470,7 @@ fn send_paced(
             }
             buffer.trains.submitted(&o, submitted, batch.credit);
             buffer.gaps.submitted(&o, submitted, now);
+            buffer.ledger.sent(submitted, &o);
             if last {
                 buffer.after(submitted, link.datagram_queue_bytes());
             }
@@ -478,6 +480,23 @@ fn send_paced(
         buffer.gaps.batch_end(pacer.next_due(now, batch.rate_bps));
         Ok(())
     })
+}
+
+/// 取走码率控制测完的帧，记进会话记录，往下调的写进日志。
+fn keep_measures(
+    media: &mut MediaSender,
+    ledger: &mut ledger::Ledger,
+    journal: Option<&HostJournal>,
+) {
+    let measures = media.take_measures();
+    ledger.measures(&measures);
+    if let Some(j) = journal {
+        j.measures(&measures);
+    }
+}
+
+fn rtt_now_us(link: &Link) -> u64 {
+    u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// 网络控制器的定时任务间隔（WebRTC GoogCC 的 `kUpdateIntervalMs`）。
@@ -1370,7 +1389,27 @@ impl Accepted {
             office: probes,
             ..Default::default()
         };
+        let sid = crate::ledger::sid_of(&link);
         let mut buffer = backlog::Backlog::default();
+        buffer.ledger = ledger::Ledger::new(link.now(), sid.clone());
+        let peer = link.remote_addr();
+        let build = opts.record.as_ref();
+        crate::note!(
+            info,
+            "session v=1 role=host sid={sid} version={} commit={} codec={codec:?} address_family={} rtt_us={} fps_cap={} start_kbps={} max_kbps={} view_only={} caps={} caps_hex={:#x} local_caps_hex={:#x}",
+            crate::ledger::Na(build.and_then(|b| b.program_version.as_deref())),
+            crate::ledger::Na(build.and_then(|b| b.commit.as_deref())),
+            if peer.is_ipv6() { "v6" } else { "v4" },
+            link.rtt().as_micros(),
+            opts.fps,
+            opts.start_bps / 1000,
+            opts.max_bps / 1000,
+            u8::from(opts.view_only),
+            crate::ledger::caps_names(caps),
+            caps.0,
+            opts.session.caps.0
+        );
+        crate::ledger::log_machine();
         let mut last_budget = 0usize;
         let mut picture_scale = None;
         let mut last_quic = link.quic_stats();
@@ -1457,7 +1496,9 @@ impl Accepted {
                                         motion |= input.inject(event, link.now());
                                     }
                                     if !events.is_empty() {
-                                        buffer.gaps.input(link.now().since(inject_start));
+                                        let took = link.now().since(inject_start);
+                                        buffer.gaps.input(took);
+                                        buffer.ledger.injected(took);
                                     }
                                     let discrete = events.iter().any(peerdesk_core::reaction::counts);
                                     let injected = discrete.then(|| link.now());
@@ -1509,8 +1550,11 @@ impl Accepted {
                                         feedback_watch.received(link.now());
                                         if let Some(j) = &journal {
                                             j.feedback(link.now(), &media);
-                                            j.measures(&mut media);
                                         }
+                                        if let Some(seen) = media.last_observation() {
+                                            buffer.ledger.feedback(link.now(), &seen.feedback);
+                                        }
+                                        keep_measures(&mut media, &mut buffer.ledger, journal.as_ref());
                                     }
                                     result.effect.apply(&mut media, &mut pacer);
                                     if network {
@@ -1670,6 +1714,8 @@ impl Accepted {
                     let view = done.job.view;
                     media.set_max_payload(link.max_payload());
                     let output_path = media.output_deadline(link.now());
+                    let seen = ledger::Encoded::of(&done);
+                    buffer.ledger.encoded(link.now(), &seen);
                     let (finished, finish_ns) = send_work.packetize.measure_timed(|| done.finish(&mut media, link.now(), journal.as_ref()));
                     let out = match finished {
                         Ok(out) => out,
@@ -1691,6 +1737,21 @@ impl Accepted {
                     if out.is_empty() {
                         continue;
                     }
+                    let operation = stamp.filter(|s| s.frame_id == frame_id);
+                    if let Some(stamp) = &operation {
+                        buffer.ledger.operation(stamp);
+                    }
+                    buffer.ledger.published(link.now(), frame_id, &seen, &out, operation.is_some(), || {
+                        let quic = link.quic_stats();
+                        ledger::Wire {
+                            pace_bps: media.pacing_bps(pacing),
+                            target_bps: media.rate_bps(),
+                            cwnd: quic.cwnd,
+                            quic_queued: quic.queued_bytes,
+                            pacer_queued: u64::try_from(pacer.queued_bytes()).unwrap_or(u64::MAX),
+                            in_flight: media.in_flight(),
+                        }
+                    });
                     if opts.on_picture.is_some() {
                         // 小窗口本来就看不到的像素不作为低清凭据。
                         let visible = peerdesk_core::scale::fit(screen_size, view);
@@ -1703,7 +1764,7 @@ impl Accepted {
                     buffer.trains.ready(frame_id, || link.now());
                     media.enqueue_frame(link.now(), &mut pacer, out);
                     // 戳会跨帧重发，只给真实出帧记一次账。
-                    if let Some(first) = stamp.filter(|s| s.frame_id == frame_id) {
+                    if let Some(first) = operation {
                         let queue_us = media.send_budget(&pacer).occupancy_us(media.pacing_bps(pacing));
                         planning.output(output_path.queued(&first, queue_us));
                     }
@@ -1727,9 +1788,7 @@ impl Accepted {
                     }
                     // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
                     send_work.tick.measure(|| media.on_tick(link.now()));
-                    if let Some(j) = &journal {
-                        j.measures(&mut media);
-                    }
+                    keep_measures(&mut media, &mut buffer.ledger, journal.as_ref());
                     for cluster in media.take_probes_for(&pacer) {
                         buffer.trains.enqueue(cluster);
                         pacer.push_probe(cluster);
@@ -1753,6 +1812,7 @@ impl Accepted {
                 }
                 _ = stats_tick.tick() => {
                     buffer.flush(link.now(), false);
+                    buffer.ledger.tick(link.now(), &media, media.pacing_bps(pacing), rtt_now_us(&link));
                     let mut work = std::mem::take(&mut send_work);
                     send_work.office=std::mem::take(&mut work.office);
                     crate::note!(info, target: "peerdesk::stats",
@@ -1927,6 +1987,7 @@ impl Accepted {
                     change_wait.pickup(captured_at, generation, changed);
                     pending_change |= changed;
                     if changed {
+                        buffer.ledger.captured(captured_at);
                         motion_change |= input.take_motion(captured_at);
                         media.screen_changed(link.now());
                         frame_log.changed(captured);
@@ -2055,6 +2116,7 @@ impl Accepted {
                     frame_log.encoded(job.frame_id, time.unix_us);
                     let dispatched = link.now();
                     stamper.dispatched(dispatched, job.frame_id);
+                    buffer.ledger.submitted(dispatched, job.frame_id, captured_at, pending_change);
                     change_wait.dispatched(dispatched, job.frame_id);
                     motion_change = false;
                     encoding_changed = std::mem::replace(&mut pending_change, more);
@@ -2091,6 +2153,7 @@ impl Accepted {
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
         buffer.flush(link.now(), true);
+        buffer.ledger.finish(link.now(), &media, rtt_now_us(&link));
         if let Some(line) = planning.take_line() {
             crate::note!(info, target: "peerdesk::stats", "{line}");
         }
@@ -2103,16 +2166,32 @@ impl Accepted {
         } else {
             end
         };
+        let reason = end_reason(
+            failed,
+            link.peer_quit(),
+            feedback_lost || link.lost_reason().is_some(),
+        );
+        let (sent, quic) = (media.stats(), link.quic_stats());
+        crate::note!(
+            info,
+            "session_end v=1 role=host sid={sid} reason={reason:?} why={end:?} duration_us={} frames={} key_frames={} lost_frames={} video_bytes={} wire_bytes={} resent_parts={} rc_dropped={} probe_bytes={} quic_lost_packets={} quic_congestion_events={} input_events={input_events} input_denied={input_denied} bad_datagrams={bad_datagrams}",
+            link.now().micros(),
+            sent.frames,
+            sent.keyframes,
+            sent.lost,
+            sent.video_bytes,
+            sent.wire_bytes,
+            sent.retransmitted,
+            buffer.ledger.dropped(),
+            sent.probes.bytes(),
+            quic.lost_packets,
+            quic.congestion_events,
+        );
         // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）。
         if let Some(j) = journal.take() {
             // 最后不足一秒的测量和决定
-            j.measures(&mut media);
+            j.measures(&media.take_measures());
             j.decisions(&media.take_timed_events());
-            let reason = end_reason(
-                failed,
-                link.peer_quit(),
-                feedback_lost || link.lost_reason().is_some(),
-            );
             drop(j.finish(
                 link.now(),
                 media.stats(),

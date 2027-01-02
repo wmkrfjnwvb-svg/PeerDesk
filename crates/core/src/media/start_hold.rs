@@ -197,6 +197,8 @@ pub(super) struct StartHold {
     /// 因为只差一点延过时限了。
     near: bool,
     notes: Vec<String>,
+    /// 为什么不再等（日志用，见 [`super::StartOutcome::why`]）。
+    why: &'static str,
 }
 
 impl StartHold {
@@ -214,6 +216,7 @@ impl StartHold {
             watch: None,
             near: false,
             notes: Vec::new(),
+            why: "",
         }
     }
 
@@ -281,7 +284,7 @@ impl StartHold {
             until.since(now) / 1000,
             now.since(at) / 1000
         ));
-        self.state = State::Done;
+        self.finish("sharp_late");
     }
 
     /// 一帧收齐了：取下预告。没有预告的第一帧说明发送端没打开，不等。
@@ -320,6 +323,9 @@ impl StartHold {
             },
             Some(_) | None => State::Done,
         };
+        if self.state == State::Done {
+            self.why = "no_offer";
+        }
         self.weigh(now);
     }
 
@@ -359,6 +365,9 @@ impl StartHold {
             wait / 1000,
             if hold { "先不显示" } else { "立刻显示" }
         ));
+        if !hold {
+            self.why = "verdict_show";
+        }
         self.state = if hold {
             State::Holding {
                 frame,
@@ -393,7 +402,7 @@ impl StartHold {
             )),
             State::Weighing { .. } | State::Watching | State::Done => {}
         }
-        self.state = State::Done;
+        self.finish("newer_frame");
         self.kept = None;
         Display::Show
     }
@@ -406,7 +415,7 @@ impl StartHold {
                     "清晰起步：等了 {} ms 清晰帧没到，显示首帧",
                     now.since(at) / 1000
                 ));
-                self.state = State::Done;
+                self.finish("limit");
             }
         }
     }
@@ -434,7 +443,7 @@ impl StartHold {
         let waited = match self.state {
             State::Weighing { at, .. } | State::Holding { at, .. } => now.since(at),
             State::Watching | State::Done => {
-                self.state = State::Done;
+                self.finish("operation");
                 return;
             }
         };
@@ -442,7 +451,23 @@ impl StartHold {
             "清晰起步：用户在操作，等了 {} ms，显示首帧",
             waited / 1000
         ));
+        self.finish("operation");
+    }
+
+    /// 不再等，只记第一个原因。
+    const fn finish(&mut self, why: &'static str) {
+        if self.why.is_empty() {
+            self.why = why;
+        }
         self.state = State::Done;
+    }
+
+    pub fn outcome(&self) -> super::StartOutcome {
+        super::StartOutcome {
+            hold: self.held,
+            bps: self.decision.map_or(0, |d| d.bps),
+            why: self.why,
+        }
     }
 
     /// 写进这份反馈的结论。

@@ -76,6 +76,8 @@ pub mod ice;
 pub mod identity;
 #[cfg(feature = "media")]
 pub mod latency;
+#[cfg(feature = "media")]
+mod ledger;
 pub mod logfile;
 pub mod logstore;
 #[cfg(feature = "media")]

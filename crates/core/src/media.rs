@@ -32,6 +32,8 @@ mod decode_cadence;
 mod feedback_in;
 mod flight;
 mod key_watch;
+mod ledger;
+pub use ledger::{Mechanisms, SharpTimes, StartOutcome};
 mod network;
 mod overlap;
 #[cfg(feature = "h264-recovery-preview")]
@@ -697,6 +699,9 @@ pub struct MediaSender {
     // 同一会话内独立块画面不建立 H.264 参考。切回视频时必须重新起链。
     independent_tile: bool,
     stats: SenderStats,
+    /// 诊断账，不参与决定（见 [`ledger`]）。
+    sharp_times: SharpTimes,
+    mechanisms: Mechanisms,
     submitted: Traffic,
     forecast: forecast::Forecast,
     /// 还没有定论的帧的数据分片，留着重传。
@@ -850,6 +855,8 @@ impl MediaSender {
             pending_probe: None,
             start_probe: None,
             sharp: None,
+            sharp_times: SharpTimes::default(),
+            mechanisms: Mechanisms::default(),
             scale_before_sharp: None,
             sharp_rehearsal: false,
             direct_refine: false,
@@ -1519,6 +1526,22 @@ impl MediaSender {
         self.stats
     }
 
+    /// 清晰起步各步的时刻，诊断用。
+    #[must_use]
+    pub const fn sharp_times(&self) -> SharpTimes {
+        self.sharp_times
+    }
+
+    /// 各项新机制起作用的累计次数，诊断用。
+    #[must_use]
+    pub fn mechanisms(&self) -> Mechanisms {
+        Mechanisms {
+            size_proof: self.network.size_proof_hits(),
+            key_loss_proof: self.scale.key_loss_proofs(),
+            ..self.mechanisms
+        }
+    }
+
     /// 当前帧率（CPU 跟不上或内容装不进预算时会低于设定值）。
     #[must_use]
     pub fn fps(&self) -> u32 {
@@ -2091,6 +2114,7 @@ impl MediaSender {
         let bytes = Traffic::packets(originals).wire_bytes();
         if let Some(sharp) = self.sharp.as_mut().filter(|s| s.granted()) {
             let text = sharp.begin(now, frame, bytes);
+            self.sharp_times.published = Some((now, frame));
             self.event(text);
         }
     }
@@ -2122,6 +2146,7 @@ impl MediaSender {
     /// 执行结论。已经在发的清晰帧撤掉：没发的包随 [`Self::wanted`] 从节奏器里清掉，
     /// 比例、预算间隔回到会话开头，下一帧就是今天的半分辨率关键帧。
     fn rule_sharp_start(&mut self, now: Time, ruling: sharp_start::Ruling) {
+        self.sharp_times.verdict = Some((now, ruling.verdict.key()));
         self.event(ruling.text);
         if !ruling.verdict.gives_up() {
             return;
@@ -2159,6 +2184,7 @@ impl MediaSender {
             return;
         }
         sharp.finish();
+        self.sharp_times.settled = Some((now, event.result == Outcome::Delivered));
         let (bps, took) = (sharp.delivered_bps(), sharp.elapsed_ms(now));
         if event.result == Outcome::Delivered {
             self.event(format!(
@@ -3096,6 +3122,7 @@ impl MediaSender {
             let packets = u32::try_from(out.len()).unwrap_or(u32::MAX);
             if let Some(sharp) = self.sharp.as_mut() {
                 sharp.offer(frame_id, packets, wire, rtt, first);
+                self.sharp_times.offered = Some(now);
             }
         } else if job.key_qp.is_some() && encoded.key {
             // 异步硬编这次带回的可能是更早交的增量帧，清晰关键帧还在后面
@@ -3185,6 +3212,7 @@ impl MediaSender {
             self.forecast.decode(now, q, s);
         }
         if let (None, Some(interval)) = (before, self.decode_cadence.interval(now)) {
+            self.mechanisms.decode_adapt = self.mechanisms.decode_adapt.saturating_add(1);
             self.event(format!(
                 "解码排队限帧 frame={} queue_us={q} decode_us={s} interval_us={interval}",
                 sent.identity.frame
@@ -3334,6 +3362,7 @@ impl MediaSender {
             .as_mut()
             .and_then(|s| s.take_train(now, &update.packets))
         {
+            self.sharp_times.measured = Some((now, bps));
             self.event(text);
             // 收包比发包慢才说明链路只有这么宽；比估计高时和起步探测一样，直接当下界
             if bps > self.rate_bps() {
@@ -3957,6 +3986,12 @@ impl MediaReceiver {
     /// 留着的那一帧现在该显示了（到了时限、结论是不等，或用户在操作）。
     pub fn release_start(&mut self, now: Time) -> Option<u32> {
         self.start_hold.as_mut().and_then(|h| h.release(now))
+    }
+
+    /// 首帧等没等、为什么显示，诊断用。没协商清晰起步是 `None`。
+    #[must_use]
+    pub fn start_outcome(&self) -> Option<StartOutcome> {
+        self.start_hold.as_ref().map(start_hold::StartHold::outcome)
     }
 
     /// 什么时候再来问 [`Self::release_start`]。

@@ -317,6 +317,8 @@ pub(crate) struct Choice {
     pub candidate: u8,
     pub qp: u8,
     pub step: Option<Step>,
+    /// 补清晰有没有一步到位，见 [`peerdesk_core::video::EncodeTiming::refine`]。
+    pub refine: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -841,6 +843,7 @@ impl QpControl {
         let statics = self.map.statics(changed);
         let source;
         let mut step = None;
+        let mut refine = "";
         let candidate = match kind {
             Kind::Key => {
                 source = "key";
@@ -863,10 +866,17 @@ impl QpControl {
                     .refine_step
                     .unwrap_or_else(|| key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES));
                 let allowance = self.refine_allowance(target, queue);
+                let jump = self.direct_budget(cap, pixels, statics.as_ref());
+                let now = self.qp.unwrap_or(BASE_QP);
+                refine = match jump {
+                    Some(_) => "jump",
+                    None if !self.direct => "busy",
+                    None if statics.as_ref().map_or(now, Statics::top) <= DIRECT_QP => "sharp",
+                    None => "too_big",
+                };
                 let floor = self.refine_floor(
                     self.qp.unwrap_or(BASE_QP),
-                    self.direct_budget(cap, pixels, statics.as_ref())
-                        .map_or(allowance, |jump| allowance.max(jump)),
+                    jump.map_or(allowance, |jump| allowance.max(jump)),
                     pixels,
                     Some(cap),
                     statics.as_ref(),
@@ -880,6 +890,7 @@ impl QpControl {
             source,
             candidate,
             step,
+            refine,
             qp: self.capped(kind, qp.clamp(MIN_QP, self.max_qp)),
         }
     }

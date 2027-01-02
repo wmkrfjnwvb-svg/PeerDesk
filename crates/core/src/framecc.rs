@@ -767,6 +767,10 @@ impl RateEstimator for FrameCc {
         self.size_proof.set(on);
     }
 
+    fn size_proof_hits(&self) -> u32 {
+        self.size_proof.hits()
+    }
+
     fn set_profile(&mut self, profile: Profile) {
         self.profile = profile;
     }
@@ -1108,6 +1112,10 @@ impl FrameCc {
                 self.size_proof.measured(rates.received);
             }
             let result = self.classify_frame(&span, rtt_us);
+            // 量得出来却说太小，只有 SizeProof 会这么判
+            if result == Err(UnusedWhy::TooSmall) && Rates::measure(&span).is_some() {
+                self.size_proof.hit();
+            }
             if let Ok(sample) = result {
                 self.apply_frame(closed.at, frame, &span, sample, rtt_us);
             }

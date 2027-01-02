@@ -211,6 +211,10 @@ impl MediaSender {
     }
 
     pub(super) fn observe_tail_loss(&mut self, now: Time, feedback: &Feedback) {
+        let asked = self.tail_loss.asked.filter(|a| !a.judged);
+        if asked.is_some_and(|a| feedback.floor >= a.frame) {
+            self.mechanisms.ack_answered = self.mechanisms.ack_answered.saturating_add(1);
+        }
         match self.tail_loss.observe(now, feedback, self.rtt_us) {
             Some(Verdict::Rescued) => {
                 self.stats.tail_rescues = self.stats.tail_rescues.saturating_add(1);

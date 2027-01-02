@@ -277,6 +277,31 @@ fn oversized_material_is_trimmed_or_skipped() {
             && text_back.contains("omitted_lines=")
     );
     assert!(fit_log("", "abc\n", 1).is_empty());
+    // 中间缺掉的行里，日志约定的行留着
+    let marked = text.replacen("0030 ", "0030 host_10s_send v=1 ", 1);
+    let text_back = gunzip(&fit_log("header\n", &marked, 1500));
+    assert!(
+        text_back.contains("host_10s_send v=1 ") && !text_back.contains("0031 "),
+        "{text_back}"
+    );
+    // 约定的行也装不下：连接状态行最后才丢
+    let crowded: String = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let mark = if i == 30 {
+                "conn v=1 ev=end "
+            } else {
+                "host_large v=1 "
+            };
+            format!("{} {mark}{}\n", &l[..4], &l[5..])
+        })
+        .collect();
+    let text_back = gunzip(&fit_log("header\n", &crowded, 1500));
+    assert!(
+        text_back.contains("0030 conn v=1 ev=end ") && !text_back.contains("0031 "),
+        "{text_back}"
+    );
     assert!(fit_log("", "", 1000).len() > 1, "空文本也是合法的 gzip");
 
     // 会话记录太大：跳过（随机数据压不下去）

@@ -290,6 +290,7 @@ mod tests {
                 accepted_bytes: Some(raw),
                 stop: "first_over_budget",
             }),
+            refine: "",
         }
     }
 

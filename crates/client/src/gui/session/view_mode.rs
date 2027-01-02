@@ -61,18 +61,23 @@ impl ViewMode {
 
     /// 统计周期检查，不在绘制或解码回调里写日志。
     pub(crate) fn report_direct(&self, decoder: &str) {
-        let Some(enabled) = self.trial else { return };
         let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((id, accepted)) = report.established else {
-            return;
-        };
         let state = report.direct.state();
         if report.logged == Some(state) {
             return;
         }
         report.logged = Some(state);
         let direct = report.direct.clone();
+        let established = report.established;
         drop(report);
+        // 没勾“低延迟测试”也要写：直显开没开、为什么停，每一场都要看得到
+        log::info!(
+            "view_display v=1 d3d11={state:?} decoder={decoder:?} reason={:?}",
+            direct.reason().unwrap_or("-")
+        );
+        let (Some(enabled), Some((id, accepted))) = (self.trial, established) else {
+            return;
+        };
         log::info!("latency_ab v=1 role=display id={id:08x} group={} host_ack={} d3d11={state:?} decoder={decoder:?} reason={:?}",
             if enabled {"B"}else{"A"},u8::from(accepted),direct.reason().unwrap_or("-"));
     }

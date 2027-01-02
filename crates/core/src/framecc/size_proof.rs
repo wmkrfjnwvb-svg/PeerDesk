@@ -27,11 +27,21 @@ pub(super) struct SizeProof {
     turned: Option<Time>,
     /// 连着几帧的速率差不多，以及它们的速率（字节每秒）。
     agreed: (u32, u64),
+    /// 挡下过几次（诊断用）。
+    hits: u32,
 }
 
 impl SizeProof {
     pub(super) const fn set(&mut self, on: bool) {
         self.on = on;
+    }
+
+    pub(super) const fn hit(&mut self) {
+        self.hits = self.hits.saturating_add(1);
+    }
+
+    pub(super) const fn hits(&self) -> u32 {
+        self.hits
     }
 
     /// 这一帧能不能当“链路变窄”的证据。

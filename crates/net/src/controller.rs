@@ -371,6 +371,7 @@ struct StatsWindow {
     parity_frames: u32,
 }
 
+mod ledger;
 mod receive;
 mod start_frame;
 mod trial;
@@ -379,8 +380,10 @@ impl StatsWindow {
     fn add_response(
         &mut self,
         history: Option<&receive::History>,
+        ledger: &mut ledger::Ledger,
         r: peerdesk_core::reaction::Reaction,
     ) {
+        ledger.operation(&r);
         if let Some(history) = history {
             self.receive
                 .add(history, self.reaction.totals().len(), r.seq, r.frame_id);
@@ -631,6 +634,21 @@ fn finish_output(
         }
     }
     result
+}
+
+fn totals(media: &MediaReceiver) -> ledger::Totals {
+    let (stats, reassembly) = (media.stats(), media.reassembly());
+    ledger::Totals {
+        expired: reassembly.expired,
+        recovered: reassembly.recovered,
+        skipped: u64::from(stats.skipped),
+        nacks: u64::from(stats.nacks_sent),
+        overflows: 0,
+    }
+}
+
+fn rtt_now_us(link: &Link) -> u64 {
+    u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// 启动解码线程。解码一帧要好几毫秒到几十毫秒，放在会话循环里会让本地的键鼠输入排队等它。
@@ -1046,6 +1064,25 @@ pub async fn run(
         ViewJournal::open(setup, &params, link.now(), last_quic)
     });
     let (mut failed, mut silent) = (false, false);
+    let sid = crate::ledger::sid_of(&link);
+    let mut ledger = ledger::Ledger::new(session_start, sid.clone());
+    let build = opts.record.as_ref().map(|r| &r.setup);
+    crate::note!(
+        info,
+        "session v=1 role=controller sid={sid} version={} commit={} codec={} decoder={:?} host_os={:?} address_family={} rtt_us={} view_only={} caps={} caps_hex={:#x} local_caps_hex={:#x}",
+        crate::ledger::Na(build.and_then(|b| b.program_version.as_deref())),
+        crate::ledger::Na(build.and_then(|b| b.commit.as_deref())),
+        if caps.common(Caps::H264) == Caps::H264 { "H264" } else { "Tile" },
+        decoder_name.current(),
+        caps.os(),
+        if link.remote_addr().is_ipv6() { "v6" } else { "v4" },
+        link.rtt().as_micros(),
+        u8::from(view_only),
+        crate::ledger::caps_names(caps),
+        caps.0,
+        opts.session.caps.0
+    );
+    crate::ledger::log_machine();
 
     let end = loop {
         if time_up && upload_task.is_none() {
@@ -1081,11 +1118,13 @@ pub async fn run(
                         }
                         window.handoff.add(now.since(completed));
                         sink.frame_timing(&frame_timing(FrameResult::Shown, now, (took, first_packet, completed), stage, decode_jobs.waiting()));
+                        ledger.decoded(now, frame_id, &stage, took, completed, true);
                         if frame_log.enabled() {
                             let unix = crate::framelog::unix_us();
                             frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
                         }
                         if start.holds(&mut media, now, frame_id, &picture) {
+                            ledger.held(frame_id);
                             start.keep((frame_id, overlay, ready, Ok(Some(picture)), took, first_packet, stage, completed));
                             continue;
                         }
@@ -1113,6 +1152,7 @@ pub async fn run(
                         first_overlay.get_or_insert(now.since(session_start));
                     }
                     shown_size = picture.size();
+                    ledger.shown(now, frame_id, first_packet, present_us);
                     if first_frame.is_some() && waiting_input.is_some() && now.since(last_shown)>200_000 {
                         window.response_gaps=window.response_gaps.saturating_add(1);
                     }
@@ -1138,13 +1178,14 @@ pub async fn run(
                     }
                     for r in tracker.shown(shown) {
                         sink.reaction(&r);
-                        window.add_response(receive.as_ref(), r);
+                        window.add_response(receive.as_ref(), &mut ledger, r);
                     }
                     last_picture = Some(picture);
                 }
                 Some((frame_id, _, _, Ok(None), took, first_packet, stage, completed)) => {
                     decode_jobs.completed(frame_id);
                     sink.frame_timing(&frame_timing(FrameResult::NoPicture, link.now(), (took, first_packet, completed), stage, decode_jobs.waiting()));
+                    ledger.decoded(link.now(), frame_id, &stage, took, completed, false);
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -1156,6 +1197,7 @@ pub async fn run(
                 Some((frame_id, _, _, Err(_), took, first_packet, stage, completed)) => {
                     decode_jobs.completed(frame_id);
                     sink.frame_timing(&frame_timing(FrameResult::Failed, link.now(), (took, first_packet, completed), stage, decode_jobs.waiting()));
+                    ledger.decoded(link.now(), frame_id, &stage, took, completed, false);
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -1286,6 +1328,7 @@ pub async fn run(
                                 if overflow {
                                     window.decode_overflows = window.decode_overflows.saturating_add(1);
                                 }
+                                ledger.assembled(&jobs, overflow);
                                 let Ok(delivery) = decode_jobs.submit(jobs, overflow) else {
                                     failed = true;
                                     break "解码线程结束".to_owned();
@@ -1315,7 +1358,7 @@ pub async fn run(
                             Ok(stamp) => {
                                 for r in tracker.stamp(stamp) {
                                     sink.reaction(&r);
-                                    window.add_response(receive.as_ref(), r);
+                                    window.add_response(receive.as_ref(), &mut ledger, r);
                                 }
                             }
                             Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
@@ -1503,6 +1546,7 @@ pub async fn run(
                 if let Some(j) = journal.as_mut() {
                     j.second(now, quic, input_sent, reactions);
                 }
+                ledger.tick(now, totals(&media), media.start_outcome(), &decoder_name.current(), rtt_now_us(&link));
                 *window = StatsWindow {
                     office_early:stats.office_early,
                     bytes: stats.video_bytes,
@@ -1631,13 +1675,39 @@ pub async fn run(
         t.abort();
     }
     frame_log.flush();
+    let reason = end_reason(
+        failed,
+        link.peer_quit(),
+        silent || link.lost_reason().is_some(),
+    );
+    ledger.finish(
+        link.now(),
+        totals(&media),
+        media.start_outcome(),
+        &decoder_name.current(),
+        rtt_now_us(&link),
+    );
+    let (got, reassembly) = (media.stats(), media.reassembly());
+    let quic = link.quic_stats();
+    crate::note!(
+        info,
+        "session_end v=1 role=controller sid={sid} reason={reason:?} why={end:?} duration_us={} decoder={:?} frames={} decoded={} expired={} recovered={} skipped={} nack_parts={} video_bytes={} quic_lost_packets={} input_events={input_sent} input_unacked={} bad_datagrams={bad_datagrams} first_shown_us={} longest_gap_us={}",
+        link.now().micros(),
+        decoder_name.current(),
+        got.assembled,
+        got.decoded,
+        reassembly.expired,
+        reassembly.recovered,
+        got.skipped,
+        got.nacks_sent,
+        got.video_bytes,
+        quic.lost_packets,
+        sender.pending(),
+        crate::ledger::Na(first_frame),
+        counters.max_gap_us,
+    );
     // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）
     if let Some(j) = journal.take() {
-        let reason = end_reason(
-            failed,
-            link.peer_quit(),
-            silent || link.lost_reason().is_some(),
-        );
         drop(j.finish(
             link.now(),
             link.quic_stats(),

@@ -259,36 +259,49 @@ fn fit_log(header: &str, text: &str, budget: usize) -> Vec<u8> {
         return packed;
     }
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut keep = lines.len() / 2;
-    loop {
-        let (head, _) = lines.split_at(keep.div_ceil(2));
-        let (_, tail) = lines.split_at(lines.len() - keep / 2);
-        // 中间的连接状态行（断线、认证、重连）很少，又最要紧：照留
-        let middle: Vec<&str> = lines
-            .get(keep.div_ceil(2)..lines.len() - keep / 2)
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .filter(|line| keep > 0 && line.contains(crate::connlog::MARK))
-            .collect();
-        let packed = gzip(
-            format!(
-                "{header}{}[session_diag omitted_lines={}]\n{}{}",
-                head.concat(),
-                lines.len() - keep - middle.len(),
-                middle.concat(),
-                tail.concat()
-            )
-            .as_bytes(),
-        );
-        if packed.len() <= budget {
-            return packed;
+    // 中间缺掉的部分，给程序取数的行（起步、每十秒汇总、大帧、连接状态）先留着；装不下就只留很少又最要紧的
+    // 连接状态行（断线、认证、重连）；连它们也装不下才一起丢
+    let tiers: [fn(&str) -> bool; 3] = [
+        contracted,
+        |line| line.contains(crate::connlog::MARK),
+        |_| false,
+    ];
+    for (tier, wanted) in tiers.into_iter().enumerate() {
+        let mut keep = lines.len() / 2;
+        while keep > 0 || tier + 1 < tiers.len() {
+            let (head, rest) = lines.split_at(keep.div_ceil(2));
+            let (middle, tail) = rest.split_at(rest.len() - keep / 2);
+            let kept: Vec<&str> = middle.iter().copied().filter(|line| wanted(line)).collect();
+            let packed = gzip(
+                format!(
+                    "{header}{}[session_diag omitted_lines={}]\n{}{}",
+                    head.concat(),
+                    middle.len() - kept.len(),
+                    kept.concat(),
+                    tail.concat()
+                )
+                .as_bytes(),
+            );
+            if packed.len() <= budget {
+                return packed;
+            }
+            if keep == 0 {
+                break;
+            }
+            keep /= 2;
         }
-        if keep == 0 {
-            return Vec::new();
-        }
-        keep /= 2;
     }
+    let bare = gzip(format!("{header}[session_diag omitted_lines={}]\n", lines.len()).as_bytes());
+    if bare.len() <= budget {
+        bare
+    } else {
+        Vec::new()
+    }
+}
+
+/// 日志约定（`docs/research/log-contract.md`）里的行：带版本号，每秒一行的 `frame_plan` 除外。
+fn contracted(line: &str) -> bool {
+    line.contains(" v=1 ") && !line.contains("frame_plan ")
 }
 
 /// 要上传的东西（凑好了，还没发）。

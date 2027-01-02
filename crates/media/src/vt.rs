@@ -752,6 +752,7 @@ impl VtEncoder {
             }
             dict(&pairs)
         };
+        let opening = std::time::Instant::now();
         let mut session: CFTypeRef = std::ptr::null();
         // SAFETY: 输出参数指向局部变量；refcon 指向 Box 里的槽，地址在编码器活着时不变。
         let status = unsafe {
@@ -772,6 +773,7 @@ impl VtEncoder {
             status,
             "创建硬件编码会话（这台 Mac 可能没有 H.264 硬件编码器）",
         )?;
+        let created = opening.elapsed();
         let mut enc = Self {
             session,
             slot,
@@ -856,7 +858,15 @@ impl VtEncoder {
             let rate = number_i32(enc.fps);
             let fps_status =
                 VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, rate.0);
+            let configured = opening.elapsed();
             let prepare = VTCompressionSessionPrepareToEncodeFrames(session);
+            log::info!(
+                "encoder_open v=1 backend=videotoolbox size={width}x{height} create_us={} configure_us={} prepare_us={} start_kbps={}",
+                created.as_micros(),
+                configured.saturating_sub(created).as_micros(),
+                opening.elapsed().saturating_sub(configured).as_micros(),
+                bps / 1000,
+            );
             log::info!(
                 "VideoToolbox 编码会话 {}×{} vt_low_latency_requested={} vt_baseline={} vt_realtime_status={realtime} vt_no_reorder_status={no_reorder} vt_max_delay={:?} vt_max_delay_status={delay_status:?} vt_fps_status={fps_status} vt_prepare_status={prepare}",
                 width, height, opts.low_latency, opts.baseline, opts.max_frame_delay,

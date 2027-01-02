@@ -110,11 +110,11 @@ impl HostJournal {
         self.rec.record(self.at(now), Record::Frame(frame));
     }
 
-    /// 取走码率控制测完的帧和探测组，各记一条测量。时间是对账完成的时刻（记在测量自己带的时间上）。
-    pub(crate) fn measures(&self, media: &mut MediaSender) {
-        for m in media.take_measures() {
+    /// 码率控制测完的帧和探测组，各记一条测量。时间是对账完成的时刻（记在测量自己带的时间上）。
+    pub(crate) fn measures(&self, measures: &[FrameMeasure]) {
+        for m in measures {
             self.rec
-                .record(self.at(m.at), Record::Measure(measure_record(&m)));
+                .record(self.at(m.at), Record::Measure(measure_record(m)));
         }
     }
 

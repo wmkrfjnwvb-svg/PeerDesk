@@ -44,6 +44,8 @@ struct Sample {
 
 #[derive(Default)]
 pub(super) struct Backlog {
+    /// 这一场的账。和缓冲占用在同一个地方记：每片交网的那一刻。
+    pub(super) ledger: super::ledger::Ledger,
     pub(super) gaps: gaps::Gaps,
     pub(super) trains: probes::Trains,
     pending: VecDeque<Frame>,

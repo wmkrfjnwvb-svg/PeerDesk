@@ -417,6 +417,41 @@ pub(super) struct Direct {
     program: glow::Program,
     bridge: Option<Bridge>,
     slow_updates: u8,
+    updates: Updates,
+}
+
+/// 直显更新纹理用了多久，每十秒写一行。停用直显的依据就是这几个数。
+#[derive(Debug, Default)]
+struct Updates {
+    since: Option<Instant>,
+    count: u32,
+    sum_us: u64,
+    max_us: u64,
+    slow: u32,
+}
+
+impl Updates {
+    fn add(&mut self, now: Instant, took: std::time::Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.count = self.count.saturating_add(1);
+        self.sum_us = self.sum_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+        self.slow = self.slow.saturating_add(u32::from(us > 16_000));
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= std::time::Duration::from_secs(10) {
+            log::info!(
+                "view_10s_d3d11 v=1 updates={} avg_us={} max_us={} over_16ms={}",
+                self.count,
+                self.sum_us / u64::from(self.count.max(1)),
+                self.max_us,
+                self.slow
+            );
+            *self = Self {
+                since: Some(now),
+                ..Self::default()
+            };
+        }
+    }
 }
 
 impl Direct {
@@ -425,6 +460,7 @@ impl Direct {
             program,
             bridge: None,
             slow_updates: 0,
+            updates: Updates::default(),
         }
     }
 
@@ -451,10 +487,17 @@ impl Direct {
                 let start = Instant::now();
                 bridge.update(image)?;
                 // GL 锁可能要等驱动。只统计稳态，已完成的当前帧正常绘制。
-                if start.elapsed() > std::time::Duration::from_millis(16) {
+                let took = start.elapsed();
+                self.updates.add(start, took);
+                if took > std::time::Duration::from_millis(16) {
                     self.slow_updates = self.slow_updates.saturating_add(1);
                     if self.slow_updates >= 3 {
-                        image.disable("连续三次直显更新超过 16 ms");
+                        image.disable(&format!(
+                            "连续三次直显更新超过 16 ms（这次 {} us，这一段 {} 次里最长 {} us）",
+                            took.as_micros(),
+                            self.updates.count,
+                            self.updates.max_us
+                        ));
                     }
                 } else {
                     self.slow_updates = 0;

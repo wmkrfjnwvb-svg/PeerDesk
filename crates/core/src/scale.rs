@@ -89,6 +89,8 @@ pub struct ScalePolicy {
     key_loss_proof: bool,
     /// 最近一个关键帧的送达时间含补发，只看码率估计。
     resent: bool,
+    /// [`Self::set_key_loss_proof`] 改变过几次判断（诊断用）。
+    key_loss_proofs: u32,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
     last_change: Option<Time>,
@@ -117,6 +119,7 @@ impl ScalePolicy {
             loss_during_key: false,
             key_loss_proof: false,
             resent: false,
+            key_loss_proofs: 0,
             since: None,
             last_change: None,
             held: false,
@@ -147,6 +150,7 @@ impl ScalePolicy {
         *self = Self {
             last_change: self.last_change,
             key_loss_proof: self.key_loss_proof,
+            key_loss_proofs: self.key_loss_proofs,
             ..Self::new()
         };
     }
@@ -181,6 +185,10 @@ impl ScalePolicy {
     ///
     /// 以前 5 KB 的首个关键帧丢一两个包，算出 200–560 kbps，离 720p 要的 599 kbps 差一点；
     /// 之后码率估计涨到 6 Mbps，画面仍然整场停在半分辨率（仿真 ms-09235，8 个种子里 2 个）。
+    pub(crate) const fn key_loss_proofs(&self) -> u32 {
+        self.key_loss_proofs
+    }
+
     pub(crate) const fn set_key_loss_proof(&mut self, on: bool) {
         self.key_loss_proof = on;
     }
@@ -222,13 +230,16 @@ impl ScalePolicy {
             // 限速时还要按节奏发得够久，并且明显慢于节奏才是
             let packets = bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64);
             self.resent = self.key_loss_proof && self.loss_during_key;
-            self.link_limited = !self.resent
-                && packets >= KEY_MEASURE_MIN_PACKETS
+            let limited = packets >= KEY_MEASURE_MIN_PACKETS
                 && self.key_paced_bps.is_none_or(|paced| {
                     bytes.saturating_mul(8_000_000) / paced.max(1) >= KEY_MEASURE_MIN_US
                         && delivered.saturating_mul(1000)
                             < paced.saturating_mul(PACED_SHARE_PERMILLE)
                 });
+            self.link_limited = limited && !self.resent;
+            self.key_loss_proofs = self
+                .key_loss_proofs
+                .saturating_add(u32::from(limited && self.resent));
         }
     }
 
