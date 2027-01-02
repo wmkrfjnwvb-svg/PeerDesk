@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """从微软 Azure 公开存储里按需取挑战赛的两份大数据集（不下载整包）。
 
-!!! 许可：这两份数据（仿真集 emulated_dataset，约 8 GB；测试床集 testbed_dataset，约 35 GB）的许可
-!!! 只写了免责声明（“AS IS”，见挑战赛仓库 README 的 “Dataset licenses” 一节），没写授权。
-!!! 所以只在本地用：不能把数据、也不能把从中摘出来的任何片段提交进仓库（设计文档 1.10 节）。
-!!! 默认缓存目录 ~/.cache/peerdesk/ms-azure/ 在仓库之外；不要把缓存目录设到仓库里。
+许可：挑战赛作者 Sami Khairy（Microsoft）2026-12-01 回信确认，MMSys 2024 带宽估计挑战赛的数据集（问的是仿真集
+emulated_dataset 约 8 GB 和测试床集 testbed_dataset 约 35 GB 两份）按 CC BY 4.0 授权。挑战赛仓库 README 的
+“Dataset licenses” 一节本身只有免责声明，所以以这封回信为准，记录见 THIRD_PARTY_NOTICES.md。
+可以用来测试商业产品，也可以把摘出来的派生数据（容量和丢包轨迹）提交进仓库，要署名并引用 Khairy 等 arXiv:2403.06324，
+并写明做过的修改。原始 ZIP 太大，不提交：默认缓存目录 ~/.cache/peerdesk/ms-azure/ 在仓库之外。
 
 地址来自挑战赛仓库的 download-emulated-dataset.sh 和 download-testbed-dataset.sh：
   https://dnschallengepublic.blob.core.windows.net/bwechallenge-2023/{emulated,testbed}_dataset/<数据集>_chunk_<N>.zip
