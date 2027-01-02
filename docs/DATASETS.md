@@ -24,6 +24,8 @@
 | UCC 4G | 爱尔兰两家运营商，2017–2018，静止、步行、开车、公交、火车 | 下行、上行吞吐，每秒 | 135 / 135 | CC BY 4.0 | 26 条接入，109 条未接线 |
 | Lumos5G | 美国明尼阿波利斯毫米波 5G，步行、开车 | 下行吞吐，每秒 | 118 / 118 次 | CC BY 4.0 | 8 条接入，110 条未接线 |
 | 5Gophers | 美国首批商用 5G，2019 | 下行吞吐、往返延迟 | 335 条轨迹 | CC BY 4.0 | 17 条接入，318 条未接线 |
+| Sunway 吞吐（马来西亚） | 三家运营商 4G/5G NSA，2026-01～02，步行廊道、接驳车、BRT | 上行吞吐，每秒 | 13 条上行（3,696 秒） | CC BY 4.0 | 已转换，未接线、未划分 |
+| Sunway QoE（马来西亚） | 三家运营商，2024-12～2025-04，步行、接驳车、BRT | 信号、瞬时码率 | 只存原样压缩包 | CC BY 4.0 | 只作校准参考 |
 | Starlink LEONET'25 | 瑞典卡尔斯塔德，2025-04 | 上下行单向延迟 | 3 / 1,437 次 | CC BY 4.0 | 在用，扩充暂缓 |
 | TARGET-X | 德国私有 5G NSA | 上下行吞吐，100 ms | 10 + 10 组 | CC BY 4.0 | 已收录，无转换器 |
 | 6GSMART-EZ | 5G 与 Wi-Fi 6 实验 | 吞吐、丢包，每秒 | 580 次测试 | CC BY 4.0 | 已收录，无转换器 |
@@ -120,11 +122,38 @@
 测试用例参数来自 RFC 8867、RFC 8868。仓库里没有这些来源的数据文件或原文，只有参数值。
 **这些出处的使用条款没有逐个核对（unverified）**；要引入它们的数据文件，先按第 6 节登记。
 
+### 3.8 Sunway 多运营商吞吐数据（马来西亚）
+
+- **官网和下载**：<https://data.mendeley.com/datasets/8vvn3k3hmz/1>（doi:10.17632/8vvn3k3hmz.1，2026-07-15 发布，项目负责人 2027-01-02 下载）。
+- **许可和证据**：CC BY 4.0。页面和官方公开接口的 `data_licence` 字段都这么写；压缩包里只有一个 CSV，**没有许可文件**。包内 CSV 的 SHA-256 与官方接口一致。
+- **署名**：Kabeer、Nuriftitah、Nordin（2026），Mendeley Data V1，CC BY 4.0，已修改。
+- **内容**：Samsung S24 + Keysight Nemo Handy，Sunway City；48,618 行，约 0.5 秒一行，7 天，三家匿名运营商。NR 行是 NSA 的辅小区（SCG PSCell）。
+- **取了什么**：只转上传段里不少于 30 秒的 13 段，在 `crates/e2e/traces/sunway/`，清单和分组（测量日 + 运营商，共 5 组）在 [`NEW-2027-01-02-sunway.csv`](../crates/e2e/traces/NEW-2027-01-02-sunway.csv)。转换：`scripts/sunway-traces.py`。
+- **没转的**：下载段多数时间停在约 2.5 Mbit/s（整体中位 2.46，公交段 90 分位 2.57），像是服务器或应用限速；个别段到过约 20 Mbit/s。当容量用会模拟出不存在的慢链路。YouTube 段是应用按需取数。原样压缩包留着，以后需要可以再转。
+- **局限**：
+  - 上行只能**假定**是打满链路的传输（数据说明没写上传方式）；三家 90 分位都在 31～34 Mbit/s、99 分位 36～38 Mbit/s，很接近，不能排除有套餐或服务器上限。
+  - 很不均衡：13 条里运营商 B 占 10 条，步行廊道只有 B 在 2026-02-10 一天的 6 条。按组留出时要注意。
+  - 只有吞吐，没有延迟和丢包。NR、LTE 行交替记录同一个总吞吐（两类行分布相同），按时间平均，不相加。
+- **原样压缩包**含经纬度、PCI、波束号（作者公开发布的内容，没有设备或个人标识），CC BY 允许再分发；轨迹里不带。
+
+### 3.9 Sunway 城区 QoE 数据（马来西亚）
+
+- **官网和下载**：<https://data.mendeley.com/datasets/dx5xyyfz2y/2>（doi:10.17632/dx5xyyfz2y.2，V2 2026-05-26 发布）。
+- **许可和证据**：同上，CC BY 4.0，压缩包里没有许可文件；6 个文件的 SHA-256 与官方接口一致。附带的 `preprocessing.py` 没有运行。
+- **署名**：Kabeer、Nordin、Behjati（2026），Mendeley Data V2，CC BY 4.0。
+- **结论：只作校准参考，不转轨迹。** 30,925 行里 `DL_bitrate`、`UL_bitrate` 中位都是 0；`DOWNLOAD`、`UPLOAD` 测试段各 123 段，**最长 11 秒**。
+- **和说明不一致的地方**：
+  - 说明写有 HTTP、FTP、1080p 视频场景，数据里的 `Test_Status` 只有 DOWNLOAD、UPLOAD、PING、NONE。
+  - 标为 5G 的 21,032 行，频点（`ARFCN`）全是 9310、带宽 20 MHz，看着是 LTE 锚点的参数，不是 NR 载波。
+  - `SessionID` 不是一次连续的测量，很多编号跨多天。按运营商、间隔超过 60 秒切开，各约 26 段，中位约 15 分钟，最长约 50 分钟。
+  - 延迟只有 66 行有值，丢包恒为 0。
+  - 自带脚本会用各运营商的中位数、众数补缺失值，哪些值是补的分不出来。
+
 ## 4. 开发集和验证集
 
 划分清单在分支 `data/real-traces` 的 `crates/e2e/traces/SPLIT.md` 和 `SPLIT.csv`（合并后在同一路径）。
 规矩：先分后看，整条轨迹划分，提交后不改；验证集平时不跑、不看逐场结果，只在一批改动定稿后跑一次看总数。
-2027-01-02 新增的 537 条列在 [`NEW-2027-01-02.csv`](../crates/e2e/traces/NEW-2027-01-02.csv)，**还没有划分，划分前不要跑。**
+2027-01-02 新增的 537 条列在 [`NEW-2027-01-02.csv`](../crates/e2e/traces/NEW-2027-01-02.csv)，另有 13 条 Sunway 上行轨迹列在 [`NEW-2027-01-02-sunway.csv`](../crates/e2e/traces/NEW-2027-01-02-sunway.csv)。**都还没有划分，划分前不要跑。**
 
 ## 5. 看过但没用的
 
@@ -132,6 +161,9 @@
 |---|---|---|
 | UCC 4G 辅助轨迹（55 条） | 不用：页面只有引用要求，没有许可文字 | [UCC 页面](https://www.ucc.ie/en/misl/research/datasets/ivid_4g_lte_dataset/)，论文作者 |
 | UCC 5G | 不用：仓库是 GPL-3.0，Zenodo 标 “Other (Open)” | <https://github.com/uccmisl/5Gdataset> |
+| 孟加拉达卡 LTE 切换 | 没收：只有信号和切换，没有吞吐、延迟、丢包（CC BY 4.0） | <https://data.mendeley.com/datasets/n2pvmtyn2j/1> |
+| 台湾 NCC 行动网路量测 | 没收：只有乡镇、路线平均值（CC0） | <https://data.gov.tw/dataset/161791> |
+| 奥地利 RTR-NetTest | **候选，还没取数据**。CC BY 4.0，另有第三方条款：GeoLite2 字段是 CC BY-SA，要丢掉 country/region；逐次曲线每方向约 7 秒（opentests 接口）；批量抓取前先联系 RTR | <https://w02.netztest.at/en/Opendata>、[字段说明](https://w01.netztest.at/en/OpenDataSpecification.html) |
 | Mahimahi 蜂窝轨迹 | 不用：Debian 版权文件标 GPL-3+ | <https://github.com/ravinet/mahimahi> |
 | Starlink INFOCOM 2023 | 暂缓（项目负责人 2027-01-02）。记录许可字段是 `mit-license`，但 LICENSE 原文说的是“软件和文档”，另一条记录标 other-open。恢复时单独放目录，并向作者确认 | <https://zenodo.org/records/7528175>，Sami Ma 等 |
 | Starlink LEONET'25 扩充 | 暂缓（同上），许可没有问题 | 见 3.5 |

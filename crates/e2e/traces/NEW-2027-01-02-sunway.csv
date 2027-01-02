@@ -1,0 +1,14 @@
+dataset,trace,stratum,condition,group,kind,operator,direction,nr_share,seconds,filled_seconds
+sunway-throughput,sunway-up-brt-a-20260113-1,brt,上行 运营商A NR样本69%,2026-01-13-A,uplink-throughput,A,up,0.686,39,5
+sunway-throughput,sunway-up-brt-a-20260113-2,brt,上行 运营商A NR样本70%,2026-01-13-A,uplink-throughput,A,up,0.700,836,12
+sunway-throughput,sunway-up-brt-b-20260114-1,brt,上行 运营商B NR样本50%,2026-01-14-B,uplink-throughput,B,up,0.495,559,6
+sunway-throughput,sunway-up-brt-b-20260114-2,brt,上行 运营商B NR样本44%,2026-01-14-B,uplink-throughput,B,up,0.439,42,4
+sunway-throughput,sunway-up-brt-b-20260114-3,brt,上行 运营商B NR样本45%,2026-01-14-B,uplink-throughput,B,up,0.451,69,1
+sunway-throughput,sunway-up-shuttle-b-20260206-1,shuttle,上行 运营商B NR样本50%,2026-02-06-B,uplink-throughput,B,up,0.500,589,0
+sunway-throughput,sunway-up-canopy-b-20260210-1,canopy,上行 运营商B NR样本54%,2026-02-10-B,uplink-throughput,B,up,0.541,68,0
+sunway-throughput,sunway-up-canopy-b-20260210-2,canopy,上行 运营商B NR样本49%,2026-02-10-B,uplink-throughput,B,up,0.485,68,0
+sunway-throughput,sunway-up-canopy-b-20260210-3,canopy,上行 运营商B NR样本46%,2026-02-10-B,uplink-throughput,B,up,0.459,61,0
+sunway-throughput,sunway-up-canopy-b-20260210-4,canopy,上行 运营商B NR样本49%,2026-02-10-B,uplink-throughput,B,up,0.493,108,0
+sunway-throughput,sunway-up-canopy-b-20260210-5,canopy,上行 运营商B NR样本51%,2026-02-10-B,uplink-throughput,B,up,0.506,728,1
+sunway-throughput,sunway-up-canopy-b-20260210-6,canopy,上行 运营商B NR样本46%,2026-02-10-B,uplink-throughput,B,up,0.456,126,0
+sunway-throughput,sunway-up-shuttle-c-20260226-1,shuttle,上行 运营商C NR样本59%,2026-02-26-C,uplink-throughput,C,up,0.593,403,4

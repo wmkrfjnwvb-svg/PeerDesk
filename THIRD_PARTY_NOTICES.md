@@ -397,6 +397,13 @@ holdout 是 1,982 通留出通话的同样派生窗口（2027-01-02 用 `scripts
   只留每秒吞吐或每个探测的往返；遮挡两条另留在不在 5G、切换、遮挡物。
 - 官方压缩包链接（项目负责人提供，https://networking.umn.edu/5gophers 页面上的下载链接，2027-01-02 取用核对）：https://drive.google.com/file/d/1lmyDBMJEK9aCGcbd9CxHyDu4hxvyLyif/view
 
+## Sunway 大学马来西亚蜂窝数据（两份）
+
+`crates/e2e/traces/sunway/`：上行吞吐轨迹由第一份转换（已修改：按秒平均、去掉位置和小区信息），`upstream/` 是两份数据的原样压缩包。两份均为 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
+
+- Kabeer, Nuriftitah, Nordin (2026), “Multi-Operator Dataset for Throughput Prediction Across Diverse Mobility Modes”, Mendeley Data, V1, doi:10.17632/8vvn3k3hmz.1
+- Kabeer, Nordin, Behjati (2026), “An Urban Multi-Operator QoE-Aware Dataset for Cellular Networks in Dense Environments”, Mendeley Data, V2, doi:10.17632/dx5xyyfz2y.2
+
 ## cros-codecs、cros-libva（Linux 硬件编解码、Windows 硬解的解析器，编译进客户端）
 
 来源：https://github.com/chromeos/cros-codecs 、https://github.com/chromeos/cros-libva 。许可证 BSD-3-Clause，原文如下。
