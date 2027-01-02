@@ -45,6 +45,46 @@ pub fn local_screen_in(data_dir: &std::path::Path) -> Result<Box<dyn ScreenSourc
 }
 
 fn open_screen_in(data_dir: &std::path::Path) -> Result<Box<dyn ScreenSource>, PlatformError> {
+    let started = std::time::Instant::now();
+    let opened = try_screen_in(data_dir);
+    log_capture(&opened, started.elapsed());
+    opened
+}
+
+/// 连续失败时每 30 秒会再试一次：第 1、2、4、8……次才写，恢复时写一行。
+fn log_capture(opened: &Result<Box<dyn ScreenSource>, PlatformError>, took: std::time::Duration) {
+    static FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let why = opened.as_ref().err().map(screen_error);
+    let failed = if why.is_some() {
+        FAILED.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        FAILED.swap(0, Ordering::Relaxed)
+    };
+    if why.is_none() || failed.is_power_of_two() {
+        let kind = opened
+            .as_ref()
+            .err()
+            .map(|e| match LocalProblem::of(e, String::new()) {
+                LocalProblem::Denied(_) => "denied",
+                LocalProblem::Failing(_) => "failing",
+            });
+        let perms = peerdesk_platform::check_permissions();
+        peerdesk_net::conn!(
+            "capture",
+            "ok={} kind={} failed_tries={failed} took_ms={} perm_screen={} perm_input={} why={}",
+            u8::from(why.is_none()),
+            kind.unwrap_or("none"),
+            took.as_millis(),
+            u8::from(perms.screen_capture),
+            u8::from(perms.input_injection),
+            why.as_deref()
+                .map_or_else(|| "none".to_owned(), peerdesk_net::connlog::quote)
+        );
+    }
+    peerdesk_net::connlog::set_capture(why.map_or(Ok(()), Err));
+}
+
+fn try_screen_in(data_dir: &std::path::Path) -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(test)]
     {
         if data_dir.join(TEST_LOCK_FILE).exists() {

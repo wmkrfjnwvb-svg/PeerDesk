@@ -6,7 +6,7 @@
 //! 日志里也没有。现在每一步都写日志，不出画面就换 CGDisplayStream，两套都不行时把两个原因一起报出来。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::PlatformError;
 
@@ -33,28 +33,53 @@ fn open_with<G>(
     legacy: impl FnOnce() -> Result<G, PlatformError>,
     first: impl Fn(&mut G, Duration) -> Result<bool, PlatformError>,
 ) -> Result<G, PlatformError> {
-    let ready = |opened: Result<G, PlatformError>| {
-        let mut grabber = opened.map_err(|e| e.to_string())?;
-        match first(&mut grabber, FIRST_SAMPLE) {
-            Ok(true) => Ok(grabber),
-            Ok(false) => Err(format!(
-                "启动成功，但 {} 秒内没有给出画面",
-                FIRST_SAMPLE.as_secs()
-            )),
-            Err(e) => Err(e.to_string()),
-        }
+    // 每试一套写一行：哪套、停在哪一步、系统给的错误、用了多久
+    let ready = |api: &str, open: &mut dyn FnMut() -> Result<G, PlatformError>| {
+        let started = Instant::now();
+        let (step, result) = match open() {
+            Err(e) => ("start", Err(e.to_string())),
+            Ok(mut grabber) => (
+                "first_frame",
+                match first(&mut grabber, FIRST_SAMPLE) {
+                    Ok(true) => Ok(grabber),
+                    Ok(false) => Err(format!(
+                        "启动成功，但 {} 秒内没有给出画面",
+                        FIRST_SAMPLE.as_secs()
+                    )),
+                    Err(e) => Err(e.to_string()),
+                },
+            ),
+        };
+        peerdesk_net::conn!(
+            "capture_try",
+            "api={api} ok={} step={step} took_ms={} why={}",
+            u8::from(result.is_ok()),
+            started.elapsed().as_millis(),
+            result.as_ref().err().map_or_else(
+                || "none".to_owned(),
+                |why| peerdesk_net::connlog::quote(why)
+            )
+        );
+        result
     };
+    let (mut modern, mut legacy) = (Some(modern), Some(legacy));
+    let gone = || Err(PlatformError::Os("已经试过".into()));
     let modern = if use_legacy.load(Ordering::Relaxed) {
         Err("这次运行里已经确认不可用".to_owned())
     } else {
-        ready(modern())
+        ready("screencapturekit", &mut || {
+            modern.take().map_or_else(gone, |open| open())
+        })
     };
     let why = match modern {
         Ok(grabber) => return Ok(grabber),
         Err(why) => why,
     };
     log::warn!("屏幕采集：ScreenCaptureKit 用不了（{why}），改用 CGDisplayStream");
-    match ready(legacy()) {
+    let legacy = ready("cgdisplaystream", &mut || {
+        legacy.take().map_or_else(gone, |open| open())
+    });
+    match legacy {
         Ok(grabber) => {
             use_legacy.store(true, Ordering::Relaxed);
             log::info!("屏幕采集：CGDisplayStream 已出画面");

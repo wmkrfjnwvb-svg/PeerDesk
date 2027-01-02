@@ -248,7 +248,7 @@ pub enum Mark {
     Launched,
     /// 查完服务器地址。
     Resolved,
-    /// 网络连接建好（信令、打洞、中继的细分见 `dial_timing`）。
+    /// 网络连接建好（信令、打洞、中继的细分见 `conn … ev=dial`）。
     Connected,
     /// 两端握手完成。
     Handshake,
@@ -508,8 +508,8 @@ impl PhoneTimer {
         s.inputs.clear();
     }
 
-    /// 断了，要重连。上一次连接的时间线还没写就先写。
-    pub(crate) fn reconnecting(&self, attempt: u32, reason: &str) {
+    /// 断了，要重连。上一次连接的时间线还没写就先写。断线的原因和次数在核心的 `conn … ev=state` 行里。
+    pub(crate) fn reconnecting(&self) {
         let line = {
             let mut s = self.lock();
             s.inputs.clear();
@@ -527,10 +527,6 @@ impl PhoneTimer {
         if let Some(line) = line {
             write(&line);
         }
-        write(&format!(
-            "phone_reconnect v=1 attempt={attempt} reason={}",
-            value(reason)
-        ));
     }
 
     /// 显示画面的区域变了。
@@ -1183,7 +1179,7 @@ mod tests {
         t.input_queued(&InputEvent::ReleaseAll);
         t.input_sent(&InputEvent::ReleaseAll);
         t.input_queued(&a);
-        t.reconnecting(1, "network_lost");
+        t.reconnecting();
         t.input_sent(&a);
         let lines = t.take();
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -1246,9 +1242,9 @@ mod tests {
             assert!(s.startup.second((1, 1)).is_none(), "只写一次");
         }
         // 断线：连着两次重试都从断线那一刻算起；连上之后再连是换线路
-        t.reconnecting(1, "network_lost");
+        t.reconnecting();
         let base = t.lock().startup.base;
-        t.reconnecting(2, "network_lost");
+        t.reconnecting();
         assert!(t.lock().startup.cause == "reconnect" && t.lock().startup.base == base);
         t.connected(Route::Relay, false);
         assert_eq!(t.lock().startup.path, "relay");

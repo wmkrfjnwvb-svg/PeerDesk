@@ -170,6 +170,12 @@ fn valid_code(code: &str) -> bool {
     code.len() == 9 && code.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 用账号服务器应答的时间量本机时钟差（见 [`crate::connlog::server_date`]）。
+pub fn note_date(headers: &header::HeaderMap, took: Duration) {
+    let date = headers.get(header::DATE).and_then(|v| v.to_str().ok());
+    crate::connlog::server_date(date, took);
+}
+
 fn send(route: (Method, Url), bearer: Option<&str>, body: Option<&[u8]>) -> Option<(u16, Vec<u8>)> {
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     send_with(CLIENT.get_or_init(client).as_ref()?, route, bearer, body)
@@ -194,11 +200,13 @@ fn send_with(
             .header(header::CONTENT_TYPE, "application/json")
             .body(data.to_vec());
     }
+    let sent = std::time::Instant::now();
     let response = if login_sms {
         sms::submit(request).ok()?
     } else {
         request.send().ok()?
     };
+    note_date(response.headers(), sent.elapsed());
     let status = response.status().as_u16();
     Some((status, read_account_body(response, target.path()).ok()??))
 }

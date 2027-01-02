@@ -34,6 +34,8 @@ object Native {
     external fun switchRoute(handle: Long, relay: Boolean): Boolean
     /** 交回 `credential_needed` 事件要的同账号新授权；空串表示没取到。 */
     external fun credential(h: Long, ticket: String)
+    /** 界面显示的变了，写一行进核心日志。 */
+    external fun shown(text: String)
     external fun viewOnly(handle: Long, enabled: Boolean): Boolean
     external fun setView(
         h: Long, left: Float, top: Float, width: Float, height: Float,

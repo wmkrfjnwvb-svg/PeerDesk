@@ -208,7 +208,9 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
     };
     assert!(one("phone_last_upload").contains(" result=none "));
     assert!(one("phone_event").contains(" kind=network state=wifi "));
-    assert!(log.contains(" dial_timing v=1 path=Direct "), "{log}");
+    assert!(!log.contains("dial_timing"), "和 ev=dial 是同一件事：{log}");
+    let dial = log.lines().find(|l| l.contains("conn v=1 ev=dial ok=1 "));
+    assert!(dial.unwrap().contains(" path=Direct "), "{log}");
     let start = one("phone_start");
     for key in [
         "launched",

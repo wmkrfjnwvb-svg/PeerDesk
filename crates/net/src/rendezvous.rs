@@ -194,7 +194,27 @@ async fn hear(answer: oneshot::Receiver<RelayAnswer>, wait: Duration) -> Option<
 async fn ask_user(ask: &AskRelay, question: RelayQuestion, wait: Duration) -> Result<(), NetError> {
     let direct = question.direct_error.clone();
     crate::note!(info, "直连不通（{direct}），问用户要不要用中继");
-    match hear((ask.0)(question), wait).await {
+    crate::conn!(
+        "consent",
+        "step=asked relay_rtt_us={} direct_err={}",
+        question
+            .relay_rtt_us
+            .map_or_else(|| "none".to_owned(), |v| v.to_string()),
+        crate::connlog::quote(&direct)
+    );
+    let asked = Instant::now();
+    let answer = hear((ask.0)(question), wait).await;
+    crate::conn!(
+        "consent",
+        "step=answered answer={} waited_ms={}",
+        match answer {
+            Some(RelayAnswer::Use) => "use",
+            Some(RelayAnswer::Decline) => "decline",
+            None => "timeout",
+        },
+        crate::connlog::ms(asked.elapsed())
+    );
+    match answer {
         Some(RelayAnswer::Use) => {
             crate::note!(info, "用户同意用中继");
             Ok(())
@@ -364,12 +384,16 @@ pub struct Registration {
     pub code: u32,
     /// 连接请求从这里来。服务器断开时通道关闭。
     pub incoming: mpsc::Receiver<Incoming>,
-    _link: Arc<Link>,
+    link: Arc<Link>,
+    /// 哪台服务器（写日志用）。
+    server: String,
     task: JoinHandle<()>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        // 服务器那边断的，收消息的任务已经先记过了
+        crate::connlog::unregistered(&self.server, &self.link, "本机放开了登记");
         self.task.abort();
     }
 }
@@ -470,6 +494,20 @@ pub async fn register_with(
     server: &Server,
     extra: Vec<Candidate>,
 ) -> Result<Registration, NetError> {
+    let started = Instant::now();
+    let result = register_on(node, server, extra, started).await;
+    if let Err(e) = &result {
+        crate::connlog::register_failed(&server.addr.to_string(), e, started.elapsed());
+    }
+    result
+}
+
+async fn register_on(
+    node: &Node,
+    server: &Server,
+    extra: Vec<Candidate>,
+    started: Instant,
+) -> Result<Registration, NetError> {
     let link = Arc::new(server.connect(node).await.map_err(unreachable)?);
     let (mut send, mut recv) = link.open_stream().await?;
     write_kind(&mut send, StreamKind::Signal).await?;
@@ -503,11 +541,27 @@ pub async fn register_with(
             |p| format!("向探测地址 {p} 发了 {OBSERVE_COPIES} 个探测包（服务器据此判本机 NAT）"),
         ),
     );
+    let name = server.addr.to_string();
+    crate::connlog::registered(
+        &name,
+        &link,
+        node.local_addr().map_or(0, |a| a.port()),
+        code,
+        started.elapsed(),
+    );
     let (tx, incoming) = mpsc::channel(8);
+    let (seat, on) = (Arc::clone(&link), name.clone());
     let task = tokio::spawn(async move {
         // send 留在这里：流的发送端被丢弃会让服务器认为我们下线了。
         let _keep = send;
-        while let Ok(msg) = read_signal(&mut recv).await {
+        loop {
+            let msg = match read_signal(&mut recv).await {
+                Ok(msg) => msg,
+                Err(e) => {
+                    crate::connlog::unregistered(&on, &seat, &e.to_string());
+                    break;
+                }
+            };
             if let SignalMsg::Incoming {
                 peer,
                 addr,
@@ -533,7 +587,8 @@ pub async fn register_with(
         observed,
         code,
         incoming,
-        _link: link,
+        link,
+        server: name,
         task,
     })
 }
@@ -803,15 +858,78 @@ pub async fn dial_with(
                     account,
                     consent,
                 };
-                return dial_on(node, server, signal, timing, lookup, wants).await;
+                let mut timing = timing;
+                let dialed = dial_on(node, server, signal, &mut timing, lookup, wants).await;
+                log_dial(node, server, policy, &timing, started.elapsed(), &dialed);
+                return dialed;
             }
             Err(e) => {
                 crate::note!(warn, "服务器 {} 连不上，换下一个：{e}", server.addr);
+                crate::conn!(
+                    "dial",
+                    "ok=0 stage=signal server={} total_ms={} why={}",
+                    server.addr,
+                    crate::connlog::ms(started.elapsed()),
+                    crate::connlog::quote(&e.to_string())
+                );
                 last = e;
             }
         }
     }
     Err(unreachable(last))
+}
+
+/// 一次拨号的结果写一行：走了哪条路、地址族和端口、各阶段耗时、没通的原因。
+fn log_dial(
+    node: &Node,
+    server: &Server,
+    policy: PathPolicy,
+    timing: &DialTiming,
+    total: Duration,
+    dialed: &Result<Dialed, NetError>,
+) {
+    use crate::connlog::{family, link_id, ms, quote};
+    let port = node.local_addr().map_or(0, |a| a.port());
+    let times = format!(
+        "signal_ms={} lookup_ms={} punch_ms={} direct_ms={} relay_ms={} total_ms={}",
+        ms(timing.server_connect),
+        ms(timing.lookup),
+        ms(timing.probe),
+        ms(timing.direct),
+        ms(timing.relay),
+        ms(total)
+    );
+    match dialed {
+        Ok(d) => {
+            let to = d.link.remote_addr();
+            crate::conn!(
+                "dial",
+                "ok=1 link={} path={:?} route={} family={} local_port={port} remote_port={} policy={policy:?} punch={:?} rtt_us={} server={} {times} direct_err={}",
+                link_id(&d.link),
+                d.path,
+                d.route.label(),
+                // 走中继时连的是本机转发器，看不出中继那一段用的是哪种地址
+                if d.shim.is_some() {
+                    "relay"
+                } else {
+                    family(&to)
+                },
+                to.port(),
+                d.plan,
+                d.rtt_us.map_or_else(|| "none".to_owned(), |v| v.to_string()),
+                server.addr,
+                d.direct_error
+                    .as_deref()
+                    .map_or_else(|| "none".to_owned(), quote)
+            );
+        }
+        Err(e) => crate::conn!(
+            "dial",
+            "ok=0 stage=peer policy={policy:?} local_port={port} server={} {times} why={}",
+            server.addr,
+            quote(&e.to_string())
+        ),
+    }
 }
 
 /// 问一个服务器集群里有哪些节点（用于故障切换）。节点的指纹来自这个已经核对过身份的服务器。
@@ -870,7 +988,7 @@ async fn dial_on(
     node: &Node,
     server: &Server,
     signal: Link,
-    mut timing: DialTiming,
+    timing: &mut DialTiming,
     lookup: &Lookup,
     wants: Wants<'_>,
 ) -> Result<Dialed, NetError> {
@@ -1075,7 +1193,7 @@ async fn dial_on(
                     relay_note: relay_note.clone(),
                     device,
                     plan,
-                    timing,
+                    timing: *timing,
                     direct_error: None,
                     relay_session: None,
                     shim: None,
@@ -1119,7 +1237,7 @@ async fn dial_on(
                     relay_note: relay_note.clone(),
                     device,
                     plan,
-                    timing,
+                    timing: *timing,
                     direct_error: None,
                     relay_session: None,
                     shim: None,
@@ -1186,7 +1304,7 @@ async fn dial_on(
         relay_note: relay_note.clone(),
         device,
         plan,
-        timing,
+        timing: *timing,
         direct_error: Some(why),
         relay_session: Some(grant.session),
         shim: Some(shim),

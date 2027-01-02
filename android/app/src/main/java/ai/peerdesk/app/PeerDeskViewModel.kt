@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -34,6 +36,30 @@ sealed interface EndNotice {
     data class Ended(val reason: Reason, val details: String) : EndNotice
     data object Background : EndNotice
     data object NoSurface : EndNotice
+}
+
+/** 写进日志的一行：现在是哪个面板、因为什么、有哪些按钮。不含设备码和原文。 */
+internal fun shownLine(ui: UiState): String {
+    val end = when (val n = ui.notice) {
+        null -> "none"
+        is EndNotice.ConnectFailed -> "connect_failed:${n.reason.code}"
+        is EndNotice.Ended -> "ended:${n.reason.code}"
+        EndNotice.Background -> "background"
+        EndNotice.NoSurface -> "no_surface"
+    }
+    val reason = when (val n = ui.notice) {
+        is EndNotice.ConnectFailed -> n.reason
+        is EndNotice.Ended -> n.reason
+        else -> null
+    }
+    val panel = when {
+        ui.phase == Phase.Connect -> "connect"
+        ui.reconnecting != null -> "reconnecting"
+        ui.peer == null -> "connecting"
+        else -> "session"
+    }
+    val buttons = reason?.actions?.joinToString(",") { it.name.lowercase() }.orEmpty().ifEmpty { "none" }
+    return "panel=$panel attempt=${ui.reconnecting?.attempt ?: 0} notice=$end buttons=$buttons route=${ui.route}"
 }
 
 class CompletedTransfer(val name: String, val code: String, val upload: Boolean, val document: Uri? = null) {
@@ -236,6 +262,13 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         ),
     )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
+
+    init {
+        // 单元测试里没有原生库，写不了日志不影响界面
+        viewModelScope.launch(Dispatchers.Default) {
+            ui.map(::shownLine).distinctUntilChanged().collect { runCatching { Native.shown(it) } }
+        }
+    }
 
     /** 手势识别说“长按到点了”：界面收到后震一下。 */
     private val _haptics = MutableSharedFlow<Unit>(extraBufferCapacity = 4)

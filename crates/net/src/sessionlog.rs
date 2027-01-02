@@ -166,7 +166,11 @@ pub fn lines_in_window(text: &str, from_ms: u64, to_ms: u64) -> String {
     out
 }
 
-/// 读本机日志（上一份滚动出去的加当前的），取窗口里的行。
+/// 会话结束后等多久再取日志：界面收到结束、写下自己显示了什么，要一小会儿。
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// 读本机日志（上一份滚动出去的加当前的），取窗口里的行，前面带上窗口以前的连接状态行
+/// （见 [`crate::connlog`]）：断线、重新登记多半发生在两次会话之间。
 #[must_use]
 pub fn read_log(logs: &Path, window: &Window) -> String {
     let mut text = String::new();
@@ -176,7 +180,12 @@ pub fn read_log(logs: &Path, window: &Window) -> String {
         }
     }
     let (from, to) = window.log_range_ms();
-    lines_in_window(&text, from, to)
+    let inside = lines_in_window(&text, from, to);
+    if inside.is_empty() {
+        return inside;
+    }
+    let before = |line: &str| line_time_ms(line).is_some_and(|t| t < from);
+    crate::connlog::earlier_lines(&text, before) + &inside
 }
 
 /// 记录文件名里的开始时间（`20261127T103045Z-…`）→ Unix 秒。
@@ -254,11 +263,20 @@ fn fit_log(header: &str, text: &str, budget: usize) -> Vec<u8> {
     loop {
         let (head, _) = lines.split_at(keep.div_ceil(2));
         let (_, tail) = lines.split_at(lines.len() - keep / 2);
+        // 中间的连接状态行（断线、认证、重连）很少，又最要紧：照留
+        let middle: Vec<&str> = lines
+            .get(keep.div_ceil(2)..lines.len() - keep / 2)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|line| keep > 0 && line.contains(crate::connlog::MARK))
+            .collect();
         let packed = gzip(
             format!(
-                "{header}{}[session_diag omitted_lines={}]\n{}",
+                "{header}{}[session_diag omitted_lines={}]\n{}{}",
                 head.concat(),
-                lines.len() - keep,
+                lines.len() - keep - middle.len(),
+                middle.concat(),
                 tail.concat()
             )
             .as_bytes(),
@@ -551,6 +569,7 @@ pub fn upload_then(
     let _ = std::thread::Builder::new()
         .name("peerdesk-log-upload".into())
         .spawn(move || {
+            std::thread::sleep(SETTLE);
             wait_for_records(&data_dir, &window, std::thread::sleep);
             let outcome = retry_limited(
                 || {

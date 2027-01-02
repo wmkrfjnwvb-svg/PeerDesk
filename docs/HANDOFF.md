@@ -17,7 +17,7 @@
 | 问题 | 行 | 看哪些值 |
 |---|---|---|
 | 从点连接到第一幅画面，慢在哪 | `phone_start`（每次连接一行） | 都从点连接算起：`connected_ms`、`handshake_ms`、`first_packet_ms`、`first_frame_ms`、`decoder_ms`、`decoded_ms`、`rendered_ms`；`scale_pct` 是首帧占采集宽度的百分比，50 就是半尺寸 |
-| 信令、打洞、中继各花多少，走哪条路 | `dial_timing`，以及原有的“服务器”“候选”行 | `server_ms`、`lookup_ms`、`probe_ms`、`direct_ms`、`relay_ms`，`path`、`family` |
+| 信令、打洞、中继各花多少，走哪条路 | `conn v=1 ev=dial`（两端和桌面同一种行，没连上的也有），以及原有的“服务器”“候选”行 | `signal_ms`、`lookup_ms`、`punch_ms`、`direct_ms`、`relay_ms`，`path`、`family`，没连上时的 `why` |
 | 用了哪个解码器 | `phone_decoder` | `name`、`kind`、`configure_ms`、`attempt` |
 | 一帧在手机上花多久 | `phone_frames` | `assembly_us` → `to_decode_us`（含 `queue_us`）→ `decode_us` → `handoff_us`，合计 `total_us`；`bytes`、`keys`、`depth` |
 | 解码器和上屏 | `phone_codec`、`phone_decoder_error` | `codec_us`、`held`、`stuck`、`render_us`（交给系统到上屏）；`released` 比 `rendered` 多出来的是没上屏的；`opens`、`errors` |
@@ -25,7 +25,8 @@
 | 操作到画面 | `phone_react` | `total_us`；减去 `rtt_us` 和被控端自己的 `host_us`，剩下的是解码、显示和传输 |
 | 网络 | `phone_net` | `rtt_us`、`down_loss_permille`、`up_lost`/`up_sent`、`kbps`、`nack_rounds`、`parity_frames`、`expired` |
 | 手机状态变了没有 | `phone_event` | `network`、`thermal`、`power_save`、`doze`、`app`，变了才写 |
-| 断线和结束 | `phone_reconnect`、`phone_end` | `reason`、次数、合计 |
+| 断线和重连 | `conn v=1 ev=state`、`ev=auth`、`ev=end` | `reason`、`why`、`n`；说明见 `docs/research/field-2027-01-01-bugs.md` |
+| 结束和合计 | `phone_end` | `reason`（没开始连接就失败的也有）、`frames`、`shown`、`decoder_errors` |
 | 上一次的日志为什么没到 | `phone_last_upload` | `result`：`sent`、`skipped`、`refused`、`failed`；`unfinished` 是传到一半应用被系统停了 |
 
 **查出来、没改的**

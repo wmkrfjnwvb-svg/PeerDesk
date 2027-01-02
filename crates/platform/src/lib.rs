@@ -228,6 +228,15 @@ pub fn check_permissions() -> PermissionStatus {
     sys::permissions()
 }
 
+/// 系统版本和机型（日志开头用）：macOS 是 `12.7.6 MacBookPro15,1`，其他系统只有名字。
+#[must_use]
+pub fn system_info() -> String {
+    #[cfg(target_os = "macos")]
+    return sys::system_info();
+    #[cfg(not(target_os = "macos"))]
+    format!("{} unknown", std::env::consts::OS)
+}
+
 /// 现在运行的系统（macOS 带版本号，Linux 区分 X11 和 Wayland），给权限向导用。
 #[must_use]
 pub fn current_os() -> guide::Os {

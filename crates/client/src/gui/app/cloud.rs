@@ -434,7 +434,21 @@ impl App {
                 return;
             }
         }
-        self.book.apply_directory(dir, &self.cloud.own_code);
+        let own = &self.cloud.own_code;
+        let listed = |code: &str| !own.is_empty() && code == own;
+        peerdesk_net::conn!(
+            "devices",
+            "peers={} contacts={} self_filtered={} self_id={} by=own_code",
+            dir.peers.len(),
+            dir.contacts.len(),
+            u8::from(
+                dir.peers.iter().any(|p| listed(&p.code))
+                    || dir.contacts.iter().any(|d| listed(&d.code))
+            ),
+            own.parse()
+                .map_or_else(|_| "unknown".to_owned(), peerdesk_net::connlog::code_tail)
+        );
+        self.book.apply_directory(dir, own);
         self.cloud.displayed = Some(dir.clone());
     }
 

@@ -525,11 +525,9 @@ impl ViewEnv for MobileEnv {
                 self.permission.lock().disconnect();
                 self.timer.connected(*route, remote.is_ipv6());
             }
-            viewer::ViewEvent::Reconnecting {
-                attempt, reason, ..
-            } => {
+            viewer::ViewEvent::Reconnecting { .. } => {
                 self.permission.lock().disconnect();
-                self.timer.reconnecting(*attempt, reason.code());
+                self.timer.reconnecting();
             }
             viewer::ViewEvent::Peer(..) => self.permission.lock().established(),
             viewer::ViewEvent::Quality(q) => self.timer.second(q),
@@ -621,6 +619,12 @@ const RECORD_RETENTION: Retention = Retention {
 /// 不记录画面、键盘输入的内容和密码。
 pub fn init_logging(data_dir: &Path) {
     peerdesk_net::logfile::init_with(&data_dir.join("logs"), LOG_MAX_BYTES, false);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // 版本和机型在每次会话的 `phone_session` 里；这一行只说明应用是什么时候重新启动的
+    ONCE.call_once(|| {
+        peerdesk_net::conn!("start", "side=mobile pid={}", std::process::id());
+    });
+    peerdesk_net::connlog::start_status();
 }
 
 /// 日志里怎么写“连谁”：设备码只留最后 3 位，不写密码（密码根本不会传到这里）。

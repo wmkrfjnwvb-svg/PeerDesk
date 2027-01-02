@@ -47,6 +47,9 @@ struct Current {
     failed: Option<String>,
     /// 被拒绝过：不管新旧都要换。
     stale: bool,
+    /// 换过几次，最近一次（成或不成）用了多久。
+    renewals: u32,
+    renew_took: Option<Duration>,
 }
 
 /// 对方拒绝凭证之后怎么办。
@@ -71,7 +74,24 @@ impl CredentialSlot {
             at,
             failed: None,
             stale: false,
+            renewals: 0,
+            renew_took: None,
         }))
+    }
+
+    /// 写日志用：这次用的是哪种凭证，票据多旧、还剩多久，换过几次、最近一次用了多久。
+    pub(super) fn describe(&self) -> String {
+        let now = self.lock();
+        format!(
+            "{} renewals={} renew_ms={} renew_err={}",
+            crate::connlog::credential(&now.auth, now.at.elapsed()),
+            now.renewals,
+            now.renew_took
+                .map_or_else(|| "none".to_owned(), |t| crate::connlog::ms(t).to_string()),
+            now.failed
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), crate::connlog::quote),
+        )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Current> {
@@ -105,12 +125,16 @@ impl CredentialSlot {
         let Some(renewal) = env.renew() else {
             return Ok(());
         };
+        let started = Instant::now();
         let result = tokio::time::timeout(limit, renewal)
             .await
             .unwrap_or_else(|_| Err("账号服务器没有及时回应".to_owned()));
         let mut now = self.lock();
+        let took = started.elapsed();
+        now.renew_took = Some(took);
         match result {
             Ok(new) => {
+                now.renewals = now.renewals.saturating_add(1);
                 now.auth = new.auth;
                 if new.account.is_some() {
                     now.account = new.account;
@@ -118,11 +142,21 @@ impl CredentialSlot {
                 now.at = Instant::now();
                 now.failed = None;
                 now.stale = false;
-                crate::note!(info, "控制：已换新的账号票据");
+                crate::conn!(
+                    "renew",
+                    "ok=1 took_ms={} {}",
+                    crate::connlog::ms(took),
+                    crate::connlog::credential(&now.auth, Duration::ZERO)
+                );
                 Ok(())
             }
             Err(why) => {
-                crate::note!(warn, "控制：没能换新的账号票据：{why}");
+                crate::conn!(
+                    "renew",
+                    "ok=0 took_ms={} why={}",
+                    crate::connlog::ms(took),
+                    crate::connlog::quote(&why)
+                );
                 let text = format!("{ACCOUNT_GRANT}：{why}");
                 now.failed = Some(why);
                 Err(text)

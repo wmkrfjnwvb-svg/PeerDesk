@@ -66,7 +66,9 @@ impl PeerTickets {
             *entry = Some(ticket);
         }
     }
-    pub(crate) fn select(&self, odd: bool) -> Option<&str> {
+    /// 这一轮（`odd` 是 `p1`）现在认的票据。
+    #[must_use]
+    pub fn select(&self, odd: bool) -> Option<&str> {
         let [even_slot, odd_slot] = &self.0;
         if odd { odd_slot } else { even_slot }.as_deref()
     }

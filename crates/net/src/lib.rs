@@ -43,6 +43,7 @@ pub mod bench;
 pub mod browse;
 pub mod candidates;
 pub mod clipsync;
+pub mod connlog;
 #[cfg(all(test, feature = "soft"))]
 #[allow(dead_code)]
 #[path = "../../e2e/src/content.rs"]

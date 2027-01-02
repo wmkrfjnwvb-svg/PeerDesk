@@ -331,6 +331,7 @@ async fn serve(dir: PathBuf, server: Server, controls: Controls) -> Result<(), N
     let mut registration = tokio::time::timeout(Duration::from_secs(30), register(&node, &server))
         .await
         .map_err(|_| NetError::Timeout("手机协助登记"))??;
+    let _hosting = peerdesk_net::connlog::hosting();
     let password = password()?;
     controls
         .events
@@ -353,6 +354,7 @@ async fn serve(dir: PathBuf, server: Server, controls: Controls) -> Result<(), N
                 pending=node.accept()=>{
                     let Some(link)=pending else{return Err(NetError::Closed("已停止等待连接".into()));};
                     let Ok(link)=link else{continue;};
+                    let id=peerdesk_net::connlog::link_id(&link);
                     let mut opts=options(&identity,dir.clone(),&password,controls.input);
                     opts.limiter=limiter.clone();
                     if server.addr == controls.grant_server.addr {
@@ -362,12 +364,12 @@ async fn serve(dir: PathBuf, server: Server, controls: Controls) -> Result<(), N
                         if matches!(purpose,Purpose::PICTURE|Purpose::VIEW_ONLY){Ok(())}
                         else{Err("手机仅允许本次屏幕协助".into())}
                     }).await;
-                    if let Ok(Admission::Accepted(session,()))=result{return Ok(session);}
+                    if let Ok(Admission::Accepted(session,()))=result{return Ok((session,id));}
                 }
             }
         }
     };
-    let session = tokio::time::timeout(WAIT, admission)
+    let (session, link_id) = tokio::time::timeout(WAIT, admission)
         .await
         .map_err(|_| NetError::Timeout("手机协助等待已过期，请重新发起"))??;
     // 不再接受新连接。保持当前连接依赖的中继转发器，直至会话结束。
@@ -377,9 +379,15 @@ async fn serve(dir: PathBuf, server: Server, controls: Controls) -> Result<(), N
         .try_send(r#"{"type":"connected"}"#.into())
         .map_err(|_| NetError::Closed("手机已停止共享".into()))?;
     let source = Source::new(controls.projection.clone());
+    let started = std::time::Instant::now();
     let result = session
         .serve_picture(Box::new(source), Box::new(controls))
         .await;
+    peerdesk_net::connlog::host_end(
+        &link_id,
+        started.elapsed(),
+        result.as_ref().map(|r| r.end.as_str()),
+    );
     node.close();
     result.map(|_| ())
 }

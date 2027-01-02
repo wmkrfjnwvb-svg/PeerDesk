@@ -180,6 +180,40 @@ fn latency_trial_survives_export_with_identifiers_redacted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 实机问题（2027-01-02）：重新登记、采集恢复都发生在两次会话之间，原来的窗口里一行都没有。
+#[test]
+fn connection_lines_before_the_window_are_uploaded_too() {
+    let dir = temp("earlier");
+    let mark = crate::connlog::MARK;
+    let text = log_line(T0 - 3600, &format!("{mark}register ok=0 why=断网"))
+        + &log_line(T0 - 3500, "无关的一行")
+        + &log_line(T0 + 1, "窗口里的一行");
+    std::fs::write(dir.join(crate::logfile::FILE), text).unwrap();
+    let log = read_log(&dir, &window());
+    assert!(
+        log.contains("断网") && log.contains("窗口里的一行"),
+        "{log}"
+    );
+    assert!(!log.contains("无关"), "{log}");
+}
+
+/// 日志太大要掐中间时，连接状态行仍然留着。
+#[test]
+fn connection_lines_survive_trimming() {
+    let mark = crate::connlog::MARK;
+    let mut text = String::new();
+    for i in 0..4000u64 {
+        // 压不动的内容
+        text += &log_line(T0, &format!("{:x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        if i == 2000 {
+            text += &log_line(T0, &format!("{mark}auth side=host ok=0"));
+        }
+    }
+    let log = gunzip(&fit_log("头\n", &text, 8 * 1024));
+    assert!(log.contains("omitted_lines="), "{log}");
+    assert!(log.contains("auth side=host ok=0"), "{log}");
+}
+
 #[test]
 fn prepare_redacts_compresses_and_attaches_records() {
     let dir = temp("prepare");

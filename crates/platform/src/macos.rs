@@ -824,14 +824,23 @@ fn native_even(d: &Display) -> (u16, u16) {
     (one(d.info.width).max(2), one(d.info.height).max(2))
 }
 
-/// 系统版本（例如 `12.7.6`）。采集行为因版本而异，日志里要有。
+/// 系统版本和机型。采集行为因版本、显卡而异，日志里要有。
+pub(crate) fn system_info() -> String {
+    format!("{} {}", system_version(), sysctl(c"hw.model"))
+}
+
+/// 系统版本（例如 `12.7.6`）。
 fn system_version() -> String {
+    sysctl(c"kern.osproductversion")
+}
+
+fn sysctl(name: &std::ffi::CStr) -> String {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
-    // SAFETY: 名字是以 0 结尾的常量；`buf`、`len` 是有效可写的缓冲区和它的长度；不设置新值。
+    // SAFETY: `name` 以 0 结尾；`buf`、`len` 是有效可写的缓冲区和它的长度；不设置新值。
     let err = unsafe {
         libc::sysctlbyname(
-            c"kern.osproductversion".as_ptr(),
+            name.as_ptr(),
             buf.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null_mut(),
@@ -851,7 +860,14 @@ pub(crate) fn open_grabber(
     settings: sck::Settings,
     activity: Arc<crate::capture::Activity>,
 ) -> Result<Box<dyn Grabber>, PlatformError> {
-    require_screen_permission()?;
+    let permission = require_screen_permission();
+    peerdesk_net::conn!(
+        "capture_permission",
+        "screen={} input={}",
+        u8::from(permission.is_ok()),
+        u8::from(input_allowed())
+    );
+    permission?;
     let d = display(opts.display)?;
     log::info!(
         "屏幕采集：macOS {}（{}），显示器 {} {}×{}，屏幕录制权限已通过，屏幕休眠={}",

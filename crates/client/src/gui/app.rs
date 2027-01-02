@@ -151,6 +151,8 @@ pub fn run() -> u8 {
     if let Some(hint) = crate::libcheck::optional_hint() {
         log::warn!("{hint}");
     }
+    crate::startup_log::write();
+    peerdesk_net::connlog::start_status();
     let lang = effective_lang(&default_data_dir());
     peerdesk_net::rendezvous::set_prefer_ipv6(lang.prefers_ipv6());
     let s = strings(lang);
@@ -262,6 +264,10 @@ struct App {
     register_failed: bool,
     /// 有权限但现在采集不到本机屏幕（原因）：已登记、能控制别人，只是不能被控制。
     capture_problem: Option<String>,
+    /// 已经记下“停在登录页”。
+    locked_noted: bool,
+    /// 上一次写进日志的主窗口状态。
+    shown: String,
     net: Option<NetReport>,
     os: Os,
     guide: Guide,
@@ -2286,6 +2292,8 @@ impl App {
                 .and_then(|v| v.trim().parse().ok()),
             register_failed: false,
             capture_problem: None,
+            locked_noted: false,
+            shown: String::new(),
             net: None,
             os,
             guide: guide(os, perms),
@@ -2734,6 +2742,48 @@ impl App {
         }
         // 设备一直在线时每隔一阵把“最后在线”往后推，界面空闲时也要醒来
         ctx.request_repaint_after(Duration::from_secs(60));
+    }
+
+    /// 主窗口上“能不能被控制、连没连服务器”显示的变了就写一行。
+    fn log_shown(&mut self, locked: bool) {
+        // 停在登录页时不登记、也不能被控制：每分钟的状态行要说得出这个原因
+        if locked && self.host.is_none() && !self.locked_noted {
+            self.locked_noted = true;
+            peerdesk_net::connlog::set_hosting(Err("停在登录页，还没登录账号".to_owned()));
+        } else if !locked && self.locked_noted {
+            self.locked_noted = false;
+            if self.host.is_none() {
+                peerdesk_net::connlog::set_hosting(Err("允许被控制没有开".to_owned()));
+            }
+        }
+        let s = self.s;
+        let badge = host_badge(
+            &self.phase,
+            self.server.server(s).is_ok(),
+            self.host_ready(),
+            self.capture_problem.is_some(),
+            s,
+        );
+        let quote = peerdesk_net::connlog::quote;
+        let now = format!(
+            "signin_page={} host={} server={} register_failed={} status={} capture_note={}",
+            u8::from(locked),
+            quote(badge.label),
+            quote(self.connection_badge().0),
+            u8::from(self.register_failed),
+            if self.status.error {
+                quote(&self.status.line(s))
+            } else {
+                "none".to_owned()
+            },
+            self.capture_problem
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), quote),
+        );
+        if self.shown != now {
+            peerdesk_net::conn!("ui", "area=home {now}");
+            self.shown = now;
+        }
     }
 
     fn poll_host(&mut self) {
@@ -4599,6 +4649,7 @@ impl eframe::App for App {
             self.start_hosting();
         }
         self.poll_host();
+        self.log_shown(locked);
         // 截图台：设备码固定显示（被控端启动时会清掉它）
         if let Some(code) = std::env::var(CODE_DEMO_ENV)
             .ok()

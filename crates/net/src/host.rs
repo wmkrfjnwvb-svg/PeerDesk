@@ -1,5 +1,6 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod admission;
 mod backlog;
 mod change_wait;
 mod pending;
@@ -908,9 +909,32 @@ where
 
 async fn admit_inner<T, F>(
     link: impl Into<Arc<Link>>,
+    opts: HostOptions,
+    allow_trial: bool,
+    open: impl FnOnce(Purpose, Option<bool>) -> F,
+) -> Result<Admission<T>, NetError>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let link: Arc<Link> = link.into();
+    let started = std::time::Instant::now();
+    let mut seen = admission::Seen::new(&opts, link.peer_fingerprint());
+    let result = admit_steps(Arc::clone(&link), opts, allow_trial, open, &mut seen).await;
+    let outcome = match &result {
+        Ok(Admission::Accepted(..)) => Ok(()),
+        Ok(Admission::Refused(why)) => Err(why.clone()),
+        Err(e) => Err(e.to_string()),
+    };
+    seen.log(&link, started.elapsed(), &outcome);
+    result
+}
+
+async fn admit_steps<T, F>(
+    link: Arc<Link>,
     mut opts: HostOptions,
     allow_trial: bool,
     open: impl FnOnce(Purpose, Option<bool>) -> F,
+    seen: &mut admission::Seen,
 ) -> Result<Admission<T>, NetError>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -923,7 +947,6 @@ where
     }
     let mut open = Some(open);
     let mut opened = None;
-    let link: Arc<Link> = link.into();
     let trace = TraceId(opts.session.device_id);
     let mut tracer = Tracer::new(4096);
     let mut config = opts.session.clone();
@@ -972,6 +995,7 @@ where
         .unwrap_or_else(PoisonError::into_inner)
         .allowed(link.now_wall());
     if needs_password && locked {
+        seen.reject = Some(RejectReason::Locked);
         // 失败次数过多：不进入密码交换，直接拒绝。
         let reject = Control::Reject {
             reason: RejectReason::Locked,
@@ -996,6 +1020,7 @@ where
             Some(open),
         ) = (&mut msg, open.take())
         {
+            seen.hello = Some((*hello, *purpose));
             // VIEW_ONLY 是被控端的决定，不能由 Hello 指定。拒绝混合用途和独立工具连接，
             // 不让它们占用现有会话的位置，也不打开输入或文件资源。
             if *purpose == Purpose::VIEW_ONLY || (opts.view_only && *purpose != Purpose::PICTURE) {
@@ -1025,6 +1050,7 @@ where
             State::Established { suite, caps, .. } => break (*suite, *caps),
             State::Idle | State::HelloSent | State::AwaitAuth => {}
             State::Rejected(reason) => {
+                seen.reject = Some(*reason);
                 if needs_password && *reason == RejectReason::Unauthorized {
                     let mut limiter = opts.limiter.lock().unwrap_or_else(PoisonError::into_inner);
                     limiter.failure(link.now_wall());
@@ -1049,6 +1075,7 @@ where
     // 只要终端或文件的会话没有视频，不需要码率控制，也就不要求这一项。
     let purpose = session.peer_purpose();
     if purpose.picture() && !caps.has(Caps::TRANSPORT_CC) {
+        seen.reject = Some(RejectReason::Version);
         let reject = Control::Reject {
             reason: RejectReason::Version,
         };

@@ -19,6 +19,7 @@ impl Transport for Https {
         }
         let client = self.0.as_ref().ok_or(Failure::Offline)?;
         let is_sms = url == official_sms::URL;
+        let sent = std::time::Instant::now();
         let res = if is_sms {
             if method != Method::POST || bearer.is_some() {
                 return Err(Failure::Invalid);
@@ -36,6 +37,7 @@ impl Transport for Https {
             }
             req.send().map_err(|_| Failure::Offline)?
         };
+        peerdesk_net::https::note_date(res.headers(), sent.elapsed());
         match res.status().as_u16() {
             200..=299 => {}
             401 | 403 => return Err(Failure::Unauthorized),

@@ -105,6 +105,12 @@ async fn run(
     emit: impl Fn(WatchEvent),
 ) {
     let mut backoff = BACKOFF_START;
+    // 订阅断着从什么时候起、连着几次没连上（写日志用）
+    let down = std::sync::Mutex::new((Instant::now(), 0u32));
+    let emit = |event: WatchEvent| {
+        log_event(&event, &down);
+        emit(event);
+    };
     loop {
         // 没有要关注的设备就不占服务器的连接。
         while ids.borrow_and_update().is_empty() {
@@ -128,6 +134,35 @@ async fn run(
         };
         // 退避期间界面可以换设备列表，但不提前重连（否则服务器连不上时每次改列表都去敲一次）。
         tokio::time::sleep(wait).await;
+    }
+}
+
+/// 订阅通了、断了各写一行；连着连不上时第 1、2、4、8……次才写。
+fn log_event(event: &WatchEvent, down: &std::sync::Mutex<(Instant, u32)>) {
+    let mut down = down
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (since, tries) = *down;
+    let ms = crate::connlog::ms(since.elapsed());
+    match event {
+        WatchEvent::Live => {
+            crate::conn!("watch", "state=live down_ms={ms} failed_tries={tries}");
+            *down = (Instant::now(), 0);
+        }
+        WatchEvent::Lost(why) => {
+            let tries = tries.saturating_add(1);
+            // 第一次断：`ms` 是之前连着多久
+            *down = (if tries == 1 { Instant::now() } else { since }, tries);
+            if tries.is_power_of_two() {
+                crate::conn!(
+                    "watch",
+                    "state=lost failed_tries={tries} since_change_ms={ms} why={}",
+                    crate::connlog::quote(why)
+                );
+            }
+        }
+        WatchEvent::Unsupported => crate::conn!("watch", "state=unsupported"),
+        WatchEvent::Presence(_) => {}
     }
 }
 

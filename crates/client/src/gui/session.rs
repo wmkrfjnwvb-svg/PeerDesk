@@ -509,6 +509,7 @@ async fn host_main(
         Ok(()) => None,
         Err(LocalProblem::Denied(why)) => {
             peerdesk_net::note!(warn, "被控：不能开启：{why}");
+            peerdesk_net::connlog::set_hosting(Err(why.clone()));
             ev.send(HostEvent::Unavailable(why));
             return Ok(());
         }
@@ -523,6 +524,7 @@ async fn host_main(
         port = node.local_addr()?.port();
     }
     ev.send(HostEvent::Listening { port, ipv6 });
+    let _hosting = peerdesk_net::connlog::hosting();
     if let Some(why) = problem {
         peerdesk_net::note!(warn, "被控：照常登记，但现在不能被控制：{why}");
         ev.send(HostEvent::CaptureProblem(Some(why)));
@@ -809,7 +811,12 @@ impl Serving<'_> {
             table: Arc::clone(&self.table),
         };
         let task = self.running.spawn(async move {
+            let (link_id, started) = (peerdesk_net::connlog::link_id(&link), Instant::now());
             let served = serve_one(link, opts, &ctx).await;
+            // 没开成的在认证那一行里已经写了原因
+            if let Served::Done(result) = &served {
+                peerdesk_net::connlog::host_end(&link_id, started.elapsed(), result.as_deref());
+            }
             // 屏幕、键鼠已经随会话放开：替换它的连接可以开新的了
             let _ = done_tx.send(true);
             (ctx.id, served)

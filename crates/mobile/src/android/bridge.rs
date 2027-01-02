@@ -504,6 +504,17 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_switchRoute<'local>(
     u8::from(h.session.switch_route(relay == JNI_TRUE))
 }
 
+/// 界面显示的变了：写进核心日志，和连接状态行放在一起。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_shown<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    text: JString<'local>,
+) {
+    let text = string(&mut env, &text);
+    peerdesk_net::conn!("ui", "area=android {}", text.replace(['\n', '\r'], " "));
+}
+
 /// 交回 `credential_needed` 事件要的新授权；空串表示没取到。
 #[no_mangle]
 pub extern "system" fn Java_ai_peerdesk_app_Native_credential<'local>(

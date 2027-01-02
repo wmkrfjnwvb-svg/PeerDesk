@@ -43,8 +43,10 @@ use crate::stream::FRAME_DEADLINE_US;
 use crate::{Fingerprint, Identity, NetError, Node};
 
 mod credential;
+mod trail;
 use credential::{AfterReject, CredentialSlot};
 pub use credential::{Renewal, Renewed, ACCOUNT_GRANT, PASSWORD_CHANGED};
+use trail::{EndLine, Step, Trail};
 
 /// 网络断开后最多自动重连几次。
 pub const RECONNECT_TRIES: u32 = 3;
@@ -481,6 +483,7 @@ struct VisitState {
     credential: CredentialSlot,
     /// 这次访问已经通过一次认证（之后的断线、切换失败都应当重连，认证失败也不再是“密码填错了”）。
     established: Arc<AtomicBool>,
+    trail: Trail,
 }
 
 /// 一次会话的结果：正常结束（结束原因）、网络断了（可以重连）、服务器通知（例如免费额度用完）。
@@ -670,8 +673,12 @@ pub async fn drive_with(
     let mut attempt = 0u32;
     let mut upgraded: Option<Box<Dialed>> = None;
     // 一次访问（从点连接到最终断开）：升级直连和断线重连换了连接，记录靠它串起来
+    let visit = Visit::new();
+    let trail = Trail::new(visit.id);
+    let _end = EndLine(trail.clone());
     let state = VisitState {
-        visit: Mutex::new(Visit::new()),
+        visit: Mutex::new(visit),
+        trail,
         consent: Mutex::new(options.consent),
         meter: options.meter,
         switch: options.switch,
@@ -686,6 +693,7 @@ pub async fn drive_with(
         let (tx, rx) = mpsc::channel(256);
         *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
         let session_started = Instant::now();
+        state.trail.enter(Step::Dial, "", None);
         let outcome = one_session(
             node,
             identity,
@@ -709,6 +717,9 @@ pub async fn drive_with(
             }
             // 换了路径（升级到直连、用户换路径）：不算重连次数
             Ok(Outcome::Moved(dialed, why)) => {
+                state
+                    .trail
+                    .enter(Step::Move, &format!("{why:?} 到 {:?}", dialed.path), None);
                 let mut visit = state.visit.lock().unwrap_or_else(PoisonError::into_inner);
                 if why == PreviousReason::Switched {
                     visit.note_switch();
@@ -734,6 +745,9 @@ pub async fn drive_with(
                     attempt = 0;
                     lost_at = Instant::now();
                 }
+                state
+                    .trail
+                    .enter(Step::Lost, &why, Some(Reason::NetworkLost));
                 if !may_retry(attempt, lost_at.elapsed(), Reason::NetworkLost) {
                     break Err(NetError::Closed(why));
                 }
@@ -754,6 +768,9 @@ pub async fn drive_with(
             // 对方不认这次的凭证
             Err(e) if Reason::of_error(&e) == Reason::WrongPassword => {
                 let established = state.established.load(Ordering::Relaxed);
+                state
+                    .trail
+                    .enter(Step::Rejected, &e.to_string(), Some(Reason::of_error(&e)));
                 match state.credential.after_reject(&env, established, rejected) {
                     AfterReject::Renew => {
                         rejected = true;
@@ -790,6 +807,9 @@ pub async fn drive_with(
                     lost_at = Instant::now();
                 }
                 attempt += 1;
+                state
+                    .trail
+                    .enter(Step::Lost, &e.to_string(), Some(Reason::of_error(&e)));
                 env.event(ViewEvent::Reconnecting {
                     attempt,
                     why: e.to_string(),
@@ -801,6 +821,15 @@ pub async fn drive_with(
         }
     };
     forwarder.abort();
+    let since_lost = if attempt == 0 {
+        Duration::ZERO
+    } else {
+        lost_at.elapsed()
+    };
+    state.trail.end(
+        result.as_ref().map(|summary| summary.end.as_str()),
+        since_lost,
+    );
     result
 }
 
@@ -850,10 +879,28 @@ async fn one_session(
     // 走中继时的本机转发器要保持到会话结束。
     let (link, shim, route, detail, rtts): (_, Option<Shim>, _, _, _) = match target {
         ViewTarget::Addr { addr, pin } => (
-            state
-                .credential
-                .alongside(env, node.connect(*addr, pin.as_ref()))
-                .await?,
+            {
+                let started = Instant::now();
+                let link = state
+                    .credential
+                    .alongside(env, node.connect(*addr, pin.as_ref()))
+                    .await;
+                crate::conn!(
+                    "dial",
+                    "ok={} {} path=Addr family={} local_port={} remote_port={} total_ms={} why={}",
+                    u8::from(link.is_ok()),
+                    state.trail.tag(),
+                    crate::connlog::family(addr),
+                    node.local_addr().map_or(0, |a| a.port()),
+                    addr.port(),
+                    crate::connlog::ms(started.elapsed()),
+                    link.as_ref().err().map_or_else(
+                        || "none".to_owned(),
+                        |e| crate::connlog::quote(&e.to_string())
+                    )
+                );
+                link?
+            },
             None,
             Route::Direct,
             String::new(),
@@ -902,26 +949,6 @@ async fn one_session(
                 }
             };
             remember_consent(&state.consent, dialed.path);
-            let t = dialed.timing;
-            crate::note!(
-                info,
-                "dial_timing v=1 path={:?} route={:?} family={} plan={:?} server_ms={} lookup_ms={} \
-                 probe_ms={} direct_ms={} relay_ms={}",
-                dialed.path,
-                dialed.route,
-                match (&dialed.shim, dialed.link.remote_addr().is_ipv6()) {
-                    // 走中继时连的是本机转发器，看不出中继那一段用的是哪种地址
-                    (Some(_), _) => "relay",
-                    (None, true) => "v6",
-                    (None, false) => "v4",
-                },
-                dialed.plan,
-                t.server_connect.as_millis(),
-                t.lookup.as_millis(),
-                t.probe.as_millis(),
-                t.direct.as_millis(),
-                t.relay.as_millis()
-            );
             if dialed.shim.is_some()
                 && policy.upgrades()
                 && !relay_chosen
@@ -976,11 +1003,30 @@ async fn one_session(
         .unwrap_or_else(PoisonError::into_inner)
         .begin(link.session_id().ok(), env.record());
     let auth = state.credential.auth();
+    // 认证的结果写一行（对方那边也有一行，用 link 对照）：通过在回调里写，没通过在会话返回后写
+    let credential = format!(
+        "side=controller {} link={} route={route:?} {}",
+        state.trail.tag(),
+        crate::connlog::link_id(&link),
+        state.credential.describe()
+    );
+    let handshake = Instant::now();
+    let accepted = Arc::new(AtomicBool::new(false));
     let established = {
         let env = Arc::clone(env);
         let passed = Arc::clone(&state.established);
+        let (accepted, credential) = (Arc::clone(&accepted), credential.clone());
+        let trail = state.trail.clone();
         controller::EstablishedHook(Arc::new(move |caps: Caps, name: &str| {
             passed.store(true, Ordering::Relaxed);
+            accepted.store(true, Ordering::Relaxed);
+            crate::conn!(
+                "auth",
+                "{credential} ok=1 handshake_ms={} peer_os={:?}",
+                crate::connlog::ms(handshake.elapsed()),
+                caps.os()
+            );
+            trail.enter(Step::Live, "认证通过", None);
             env.event(ViewEvent::Peer(caps.os(), name.to_owned()));
         }))
     };
@@ -1074,6 +1120,15 @@ async fn one_session(
         }),
         text = watch => Ok(Outcome::Notice(text)),
     };
+    if let (Err(e), false) = (&outcome, accepted.load(Ordering::Relaxed)) {
+        crate::conn!(
+            "auth",
+            "{credential} ok=0 handshake_ms={} why={} text={}",
+            crate::connlog::ms(handshake.elapsed()),
+            Reason::of_error(e).code(),
+            crate::connlog::quote(&e.to_string())
+        );
+    }
     // 会话结束（不论原因）：最后量一次，这次会话的数并入整次访问
     state.meter.sample(&tap, route);
     state.meter.end();

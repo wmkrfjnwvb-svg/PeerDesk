@@ -658,6 +658,8 @@ pub fn cmd_agent(args: &[String], _: &mut dyn Write) -> Result<u8, String> {
     #[cfg(windows)]
     peerdesk_platform::winsession::set_follow_input_desktop(true);
     crate::local::set_sas_hook(sas_requester(agent_dir(&base).join(SAS_FILE)));
+    crate::startup_log::write();
+    peerdesk_net::connlog::start_status();
     let stop = AtomicBool::new(false);
     run_agent(&base, &agent_dir(&base), AGENT_PORT, &stop, None).map(|()| crate::EXIT_OK)
 }

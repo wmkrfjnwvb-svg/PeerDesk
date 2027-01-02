@@ -96,6 +96,8 @@ pub struct Viewer {
     show_upgrade: bool,
     /// 剪贴板提示和它出现的时刻（显示几秒后消失）。
     clip_toast: Option<(String, Instant)>,
+    /// 上一次写进日志的显示内容。
+    shown: String,
     paste_window: Option<super::clipboard_window::PasteWindow>,
     viewer_focus: Option<bool>,
     keep_files: bool,
@@ -341,6 +343,7 @@ impl Viewer {
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
+            shown: String::new(),
             paste_window: None,
             viewer_focus: None,
             keep_files: false,
@@ -934,6 +937,7 @@ impl Viewer {
         // （2027-01-02 重连失败）。等对方重启回来时照旧留着画面，那时有自己的提示。
         let ended = self.phase.is_ended() && !self.power.waiting();
         let waiting = ended || (!self.showing_yuv && self.texture.is_none());
+        self.log_shown(s, waiting);
         let live = matches!(self.phase, ViewPhase::Connected { .. });
         self.power_step(ctx, s, live);
         let counts = self.counts();
@@ -1365,6 +1369,41 @@ impl Viewer {
     }
 
     /// Keep the confirm and cancel actions outside the scrolling explanation.
+    /// 窗口里显示的变了就写一行：哪个面板、什么字、有哪些按钮。用户说“卡住了”时要知道当时看到的是什么。
+    fn log_shown(&mut self, s: &Strings, waiting: bool) {
+        let (panel, buttons) = if self.handle.relay_question().is_some() {
+            ("relay_ask", "use_relay,decline")
+        } else {
+            match &self.phase {
+                ViewPhase::Ended { status, .. } => (
+                    if waiting {
+                        "ended"
+                    } else {
+                        "ended_over_picture"
+                    },
+                    match (self.reconnect.is_some(), needs_password(status)) {
+                        (false, _) => "copy_details",
+                        (true, true) => "enter_password,copy_details",
+                        (true, false) => "retry,copy_details",
+                    },
+                ),
+                ViewPhase::Connecting => ("connecting", "none"),
+                ViewPhase::Reconnecting { .. } if waiting => ("reconnecting", "none"),
+                ViewPhase::Reconnecting { .. } => ("reconnecting_over_picture", "none"),
+                ViewPhase::Connected { .. } if waiting => ("connected_no_picture", "none"),
+                ViewPhase::Connected { .. } => ("picture", "none"),
+            }
+        };
+        let now = format!(
+            "panel={panel} buttons={buttons} text={}",
+            peerdesk_net::connlog::quote(&self.phase.headline(s))
+        );
+        if self.shown != now {
+            peerdesk_net::conn!("ui", "area=viewer window={:?} {now}", self.id);
+            self.shown = now;
+        }
+    }
+
     fn relay_dialog(&mut self, ctx: &egui::Context, s: &'static Strings, outcome: &mut Outcome) {
         let asked = match self.demo.and_then(RelayDemo::asked) {
             Some(asked) => Some(asked),

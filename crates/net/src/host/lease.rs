@@ -27,6 +27,24 @@ impl PeerLease {
     pub(super) fn live(&self) -> PeerTickets {
         self.at(self.issued.elapsed().as_secs())
     }
+    /// 写日志用：租约多旧了、这一轮还剩多久、现在认哪几张票据（轮次和短编号）。
+    pub(super) fn describe(&self) -> String {
+        let age = self.issued.elapsed().as_secs();
+        let live = self.live();
+        let tags: Vec<String> = [false, true]
+            .iter()
+            .filter_map(|odd| crate::connlog::ticket_tag(live.select(*odd)?))
+            .collect();
+        format!(
+            "lease_age_s={age} lease_left_s={} live={}",
+            i64::try_from(self.remaining).unwrap_or(0) - i64::try_from(age).unwrap_or(i64::MAX),
+            if tags.is_empty() {
+                "none".to_owned()
+            } else {
+                tags.join(",")
+            }
+        )
+    }
     fn at(&self, elapsed: u64) -> PeerTickets {
         let mut live = PeerTickets::default();
         if elapsed < 105 {

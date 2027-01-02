@@ -28,6 +28,7 @@ mod remote;
 mod screen_check;
 pub mod sessionlog;
 mod source;
+mod startup_log;
 pub mod unattended;
 
 use peerdesk_core::config::ClientConfig;
