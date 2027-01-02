@@ -49,7 +49,7 @@ const HEADROOM_PERMILLE: u64 = 1250;
 /// 收得和发得一样快时，下一段按多少倍试（千分比）。
 const RAISE_PERMILLE: u64 = 1500;
 /// 收包跨度超过发包跨度这么多（千分比）才算链路在限速。
-const LIMITED_PERMILLE: u64 = 1100;
+pub(super) const LIMITED_PERMILLE: u64 = 1100;
 /// 续传阶段的速率按最近这么久的到达算（微秒），至少这么长的跨度才算数。
 const WINDOW_US: u64 = 50_000;
 const WINDOW_MIN_US: u64 = 10_000;
@@ -107,6 +107,31 @@ impl Span {
             span.recv_us = r1.since(r0);
         }
         span
+    }
+
+    /// 到达中间断过一次：最长的一个间隔占了跨度的一半以上，那是链路停了一下，不是它传得慢，去掉再算速率。
+    /// 匀速到达的每个间隔都一样长，不受影响。两边的包各自连续，收发两侧一起去掉这一个间隔。
+    ///
+    /// 2027-01-02 真机 25665523：停了 260 毫秒，前后 8 个包被当成 314 kbps，据此预计还要 7.7 秒，把已经确认的清晰起步否定了。
+    fn without_stall(self, arrivals: impl Iterator<Item = Time>) -> Self {
+        let mut at: Vec<Time> = arrivals.collect();
+        at.sort_unstable();
+        let gap = at
+            .iter()
+            .zip(at.iter().skip(1))
+            .map(|(a, b)| b.since(*a))
+            .max()
+            .unwrap_or(0);
+        if gap.saturating_mul(2) <= self.recv_us {
+            return self;
+        }
+        let each = self.bytes / u64::from(self.packets.saturating_sub(1)).max(1);
+        Self {
+            packets: self.packets,
+            bytes: self.bytes.saturating_sub(each),
+            send_us: self.send_us.saturating_sub(gap),
+            recv_us: self.recv_us.saturating_sub(gap),
+        }
     }
 
     /// 较慢的一侧。发得比收得慢时它只是下界。
@@ -523,6 +548,7 @@ impl SharpStart {
             self.window.pop_front();
         }
         let span = Span::of(self.window.iter());
+        let span = span.without_stall(self.window.iter().map(|p| p.1));
         let mut rate = rate;
         if span.packets >= CONFIRM_PACKETS && span.recv_us >= WINDOW_MIN_US {
             rate = span.bps(1);
@@ -743,6 +769,23 @@ mod tests {
             s.on_tick(Time(1_490_000)).unwrap().verdict,
             Verdict::TimedOut
         );
+    }
+
+    /// 到达中间断了 250 毫秒，前后都很快：不当成链路只有几百 kbps。匀速慢的照旧认得出来。
+    #[test]
+    fn a_pause_in_arrivals_is_not_a_slow_link() {
+        let run = |at: fn(u64) -> u64| {
+            let mut s = streaming();
+            let results: Vec<_> = (0..10u32)
+                .map(|i| PacketResult {
+                    sent: sent(20 + i, 210_000 + u64::from(i) * 1_500),
+                    recv_time: Some(Time(400_000 + at(u64::from(i)))),
+                })
+                .collect();
+            s.on_report(Time(700_000), &results).map(|r| r.verdict)
+        };
+        assert_eq!(run(|i| i * 1_500 + if i >= 5 { 250_000 } else { 0 }), None);
+        assert_eq!(run(|i| i * 28_000), Some(Verdict::Refuted));
     }
 
     #[test]

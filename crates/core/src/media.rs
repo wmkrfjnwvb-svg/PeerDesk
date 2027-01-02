@@ -4281,7 +4281,7 @@ impl MediaReceiver {
                 if let Some(place) =
                     key_watch::Place::of(&packet.header, packet.parity, &packet.data)
                 {
-                    hold.on_key_packet(now, packet.header.frame_id, place);
+                    hold.on_key_packet(now, send_time, packet.header.frame_id, place);
                 }
             }
         }

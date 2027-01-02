@@ -3,6 +3,7 @@
 //! 下结论时只有首帧的几个包，看不出丢包有多重。清晰帧有上百个包，传到一半就看得出来。预计收齐的时刻 =
 //! 剩下的原片按现在的速度传完 + 补丢包的轮数 × 一轮补发的时间。传送途中丢的，一轮之内就补上了，不占额外时间；
 //! 要多等的只有收尾时还缺的那些，每轮剩下丢包率那么多，直到剩不到 [`SPARE_PERMILLE`]。
+use super::sharp_start::LIMITED_PERMILLE;
 use crate::proto::VideoHeader;
 use crate::time::Time;
 
@@ -57,12 +58,17 @@ pub(super) struct Forecast {
     pub loss_permille: u64,
     pub rounds: u64,
     pub repair_us: u64,
+    /// 收得和发得一样快：到得慢是发送端的节奏，链路至少这么快，不能说明它送不完。
+    /// 发送端先按包串量到的下限送，一路往上试（见 [`super::sharp_start`]）。
+    pub paced: bool,
 }
 
 #[derive(Debug)]
 pub(super) struct KeyWatch {
     pub frame: u32,
     first: Time,
+    /// 最早、最晚发出的时刻（发送端的钟，只看差值）。
+    sent: (Time, Time),
     originals: usize,
     parity: usize,
     /// 见过的最靠后的位置加一。
@@ -77,10 +83,11 @@ pub(super) struct KeyWatch {
 }
 
 impl KeyWatch {
-    pub const fn new(now: Time, frame: u32) -> Self {
+    pub const fn new(now: Time, sent: Time, frame: u32) -> Self {
         Self {
             frame,
             first: now,
+            sent: (sent, sent),
             originals: 0,
             parity: 0,
             next: 0,
@@ -91,7 +98,8 @@ impl KeyWatch {
         }
     }
 
-    pub fn on_packet(&mut self, now: Time, place: Place) {
+    pub fn on_packet(&mut self, now: Time, sent: Time, place: Place) {
+        self.sent = (self.sent.0.min(sent), self.sent.1.max(sent));
         self.arrived = self.arrived.saturating_add(1);
         self.parity = self.parity.max(place.parity);
         self.originals = place.originals;
@@ -164,6 +172,12 @@ impl KeyWatch {
             loss_permille,
             rounds,
             repair_us,
+            paced: span.saturating_mul(1000)
+                <= self
+                    .sent
+                    .1
+                    .since(self.sent.0)
+                    .saturating_mul(LIMITED_PERMILLE),
         })
     }
 }
@@ -184,11 +198,12 @@ mod tests {
             events.push((if lost { at + RTT_US } else { at }, i));
         }
         events.sort_unstable();
-        let mut watch = KeyWatch::new(Time(0), 2);
+        let mut watch = KeyWatch::new(Time(0), Time(0), 2);
         let mut out = Vec::new();
         for (at, i) in events {
             watch.on_packet(
                 Time(at),
+                Time(0),
                 Place {
                     index: usize::try_from(i).unwrap_or(0),
                     originals: 136,
@@ -222,11 +237,12 @@ mod tests {
 
     #[test]
     fn a_clean_key_does_not_wait_for_its_parity() {
-        let mut watch = KeyWatch::new(Time(0), 2);
+        let mut watch = KeyWatch::new(Time(0), Time(0), 2);
         for (index, parity) in (0..30).map(|i| (i, 0)).chain([(31, 8)]) {
             let at = Time(u64::try_from(index).unwrap_or(0) * 10_000);
             watch.on_packet(
                 at,
+                Time(0),
                 Place {
                     index,
                     originals: 31,
@@ -241,11 +257,12 @@ mod tests {
 
     #[test]
     fn repeated_packets_do_not_make_the_link_look_slower() {
-        let mut watch = KeyWatch::new(Time(0), 2);
+        let mut watch = KeyWatch::new(Time(0), Time(0), 2);
         // 前 20 个每个到两遍，每 5 ms 到一个包：剩下 10 个不重复的话再要 50 ms
         for i in 0..40usize {
             watch.on_packet(
                 Time(u64::try_from(i).unwrap_or(0) * 5_000),
+                Time(0),
                 Place {
                     index: i / 2,
                     originals: 30,
@@ -259,12 +276,13 @@ mod tests {
 
     #[test]
     fn packets_out_of_order_are_not_losses() {
-        let mut watch = KeyWatch::new(Time(0), 2);
+        let mut watch = KeyWatch::new(Time(0), Time(0), 2);
         for i in (0..40usize).step_by(2) {
             for index in [i + 1, i] {
                 let at = Time(u64::try_from(i).unwrap_or(0) * 1_000 + u64::from(index == i) * 500);
                 watch.on_packet(
                     at,
+                    Time(0),
                     Place {
                         index,
                         originals: 40,

@@ -235,7 +235,7 @@ impl StartHold {
     }
 
     /// 等待期间，下一个关键帧（就是清晰帧）的每个包。推算到时限还收不齐就不再等，接着问 [`Self::release`]。
-    pub fn on_key_packet(&mut self, now: Time, frame: u32, place: Place) {
+    pub fn on_key_packet(&mut self, now: Time, sent: Time, frame: u32, place: Place) {
         let State::Holding {
             frame: first,
             at,
@@ -247,11 +247,13 @@ impl StartHold {
         if frame == first {
             return;
         }
-        let watch = self.watch.get_or_insert_with(|| KeyWatch::new(now, frame));
+        let watch = self
+            .watch
+            .get_or_insert_with(|| KeyWatch::new(now, sent, frame));
         if watch.frame != frame {
             return;
         }
-        watch.on_packet(now, place);
+        watch.on_packet(now, sent, place);
         let Some(f) = watch.forecast(now).filter(|f| f.done > until) else {
             return;
         };
@@ -264,6 +266,10 @@ impl StartHold {
                 at,
                 until: longer.max(until),
             };
+            return;
+        }
+        // 没丢包、收得和发得一样快：慢的是发送端起头的节奏，它还会加快，等到时限再说
+        if f.rounds == 0 && f.paced {
             return;
         }
         self.notes.push(format!(
@@ -590,7 +596,7 @@ mod tests {
                         originals: 190,
                         parity: 0,
                     };
-                    h.on_key_packet(at, 2, place);
+                    h.on_key_packet(at, Time(0), 2, place);
                 }
                 released = released.or_else(|| h.release(at).map(|f| (f, at)));
             }
@@ -617,13 +623,38 @@ mod tests {
                     originals: 100,
                     parity: 0,
                 };
-                h.on_key_packet(at, 2, place);
+                h.on_key_packet(at, Time(0), 2, place);
                 released = released.or_else(|| h.release(at));
             }
             assert_eq!(released.is_none(), held, "{gap} {until:?}");
             if held {
                 assert_eq!(h.next_at(), Some(until.plus(NEAR_US)));
             }
+        }
+    }
+
+    /// 一个不丢、收得和发得一样快：慢的是发送端起头的节奏，不提前放弃（真机 ae74af41：推算还要 254 毫秒，
+    /// 实际 97 毫秒就收齐了）。到时限照旧显示首帧。
+    #[test]
+    fn the_senders_own_pace_is_not_a_slow_link() {
+        for paced in [true, false] {
+            let (mut h, now) = fed(8, 480);
+            assert_eq!(h.display(now, 1), Display::Hold);
+            let (until, start) = (h.next_at().unwrap(), now.plus(200_000));
+            let mut released = None;
+            for i in 0..100u64 {
+                let at = start.plus(i * 4_500);
+                let place = Place {
+                    index: usize::try_from(i).unwrap(),
+                    originals: 100,
+                    parity: 0,
+                };
+                let sent = Time(if paced { i * 4_500 } else { i * 100 });
+                h.on_key_packet(at, sent, 2, place);
+                released = released.or_else(|| h.release(at).map(|_| at));
+            }
+            let at = released.unwrap();
+            assert_eq!(at >= until, paced, "{at:?} {until:?}");
         }
     }
 
