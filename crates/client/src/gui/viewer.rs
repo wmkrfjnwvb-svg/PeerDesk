@@ -56,6 +56,17 @@ pub struct Outcome {
     pub stop_transfers: bool,
     /// 打不通时的弹框里勾了“以后打不通时自动用中继”并选了用中继：主程序把设置改成自动用中继。
     pub relay_auto: bool,
+    /// 密码不对、点了“重新输入密码”：窗口关掉，主窗口填好这台设备、把光标放到密码框。
+    pub enter_password: bool,
+}
+
+/// 结束原因是密码不对（填错了，或者对方中途换了）。
+fn needs_password(status: &super::state::Status) -> bool {
+    use peerdesk_net::reason::Reason;
+    status
+        .failure
+        .as_ref()
+        .is_some_and(|f| matches!(f.reason, Reason::WrongPassword | Reason::PasswordChanged))
 }
 
 /// 一个观看窗口。
@@ -751,6 +762,7 @@ impl Viewer {
             need_files: false,
             stop_transfers: false,
             relay_auto: false,
+            enter_password: false,
         };
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
@@ -918,7 +930,10 @@ impl Viewer {
             self.texture = None;
             self.showing_yuv = false;
         }
-        let waiting = !self.showing_yuv && self.texture.is_none();
+        // 会话结束后不再画最后一帧：原来有过画面的窗口停在那一帧上，没有原因也没有按钮，只能关掉
+        // （2027-01-02 重连失败）。等对方重启回来时照旧留着画面，那时有自己的提示。
+        let ended = self.phase.is_ended() && !self.power.waiting();
+        let waiting = ended || (!self.showing_yuv && self.texture.is_none());
         let live = matches!(self.phase, ViewPhase::Connected { .. });
         self.power_step(ctx, s, live);
         let counts = self.counts();
@@ -978,11 +993,11 @@ impl Viewer {
                 }
                 let painter = ui.painter().clone();
                 let mut retry = false;
-                if self.showing_yuv {
+                if self.showing_yuv && !ended {
                     let rect = fit(avail, self.size, ctx.pixels_per_point(), self.original);
                     self.yuv.paint(&painter, rect);
                     picture = Some(rect);
-                } else if let Some(texture) = &self.texture {
+                } else if let Some(texture) = self.texture.as_ref().filter(|_| !ended) {
                     let rect = fit(avail, self.size, ctx.pixels_per_point(), self.original);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     painter.image(texture.id(), rect, uv, Color32::WHITE);
@@ -995,6 +1010,9 @@ impl Viewer {
                             let details = status.details().to_owned();
                             let (text, fix) = (status.text.clone(), status.fix(s));
                             let can_retry = self.reconnect.is_some();
+                            // 密码不对时拿同一个密码再试没有用：回主窗口重新输入
+                            let ask = needs_password(status);
+                            let primary = if ask { s.enter_password } else { s.retry };
                             let work = status_rect(avail);
                             let width = ENDED_WIDTH.min(work.width() - space::S36);
                             let height = work.height().min(214.);
@@ -1056,17 +1074,22 @@ impl Viewer {
                                         };
                                         let used = extent(s.copy_details, Weight::Regular)
                                             + if can_retry {
-                                                extent(s.retry, Weight::Semibold)
+                                                extent(primary, Weight::Semibold)
                                                     + ui.spacing().item_spacing.x
                                             } else {
                                                 0.
                                             };
                                         ui.add_space(((area.width() - used) / 2.).max(0.));
                                         if can_retry
-                                            && primary_button(ui, &p, s.retry, control, true)
+                                            && primary_button(ui, &p, primary, control, true)
                                                 .clicked()
                                         {
-                                            retry = true;
+                                            if ask {
+                                                outcome.enter_password = true;
+                                                outcome.open = false;
+                                            } else {
+                                                retry = true;
+                                            }
                                         }
                                         if secondary_button(ui, &p, s.copy_details, control, true)
                                             .on_hover_text(&report)
@@ -2015,6 +2038,53 @@ mod control_flow_tests {
                         .as_ref()
                         .is_some_and(|o| o.open && !o.stop_transfers)
             );
+        }
+    }
+
+    /// 实机问题（2027-01-02 05:06）：有过画面的会话重连失败后，窗口停在最后一帧，没有原因也没有按钮。
+    #[test]
+    fn a_session_that_had_a_picture_ends_with_a_reason_and_a_way_forward() {
+        use peerdesk_net::reason::{Failure, Reason};
+        for s in [&EN, &ZH] {
+            for (reason, button) in [
+                (Reason::AccountGrant, s.retry),
+                (Reason::NoRoute, s.retry),
+                (Reason::WrongPassword, s.enter_password),
+                (Reason::PasswordChanged, s.enter_password),
+            ] {
+                let mut screen = Screen::connected(s, PeerOs::Mac);
+                screen.draw(vec![]);
+                assert!(
+                    screen.viewer.showing_yuv || screen.viewer.texture.is_some(),
+                    "先有画面"
+                );
+                let status = crate::gui::state::Status::failed(
+                    Failure {
+                        reason,
+                        details: "原文".into(),
+                    },
+                    s,
+                );
+                let text = status.text.clone();
+                screen.viewer.phase = ViewPhase::Ended {
+                    status,
+                    summary: None,
+                    route: None,
+                    notice: None,
+                };
+                screen
+                    .viewer
+                    .set_reconnect(Box::new(|| Ok(ViewHandle::offline_ui())), None);
+                let labels = screen.labels();
+                assert!(labels.contains(&text), "{reason:?} {labels:?}");
+                screen.click(button);
+                let last = screen.last.as_ref().unwrap();
+                if button == s.retry {
+                    assert!(matches!(screen.viewer.phase, ViewPhase::Connecting));
+                } else {
+                    assert!(last.enter_password && !last.open);
+                }
+            }
         }
     }
 

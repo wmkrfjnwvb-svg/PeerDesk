@@ -367,6 +367,8 @@ pub struct Strings {
     pub cancel: &'static str,
     /// 重试。
     pub retry: &'static str,
+    /// 会话窗口里密码不对时的按钮：回主窗口重新输入。
+    pub enter_password: &'static str,
     /// 设备列表的切换：最近。
     pub tab_recent: &'static str,
     /// 设备列表的切换：收藏。
@@ -1569,6 +1571,7 @@ pub const ZH: Strings = Strings {
     connect_failed: "没连上 {target}：",
     cancel: "取消",
     retry: "重试",
+    enter_password: "重新输入密码",
     tab_recent: "全部设备",
     tab_favorites: "收藏",
     tab_groups: "分组",
@@ -2264,6 +2267,7 @@ pub const EN: Strings = Strings {
     connect_failed: "Could not connect to {target}: ",
     cancel: "Cancel",
     retry: "Try again",
+    enter_password: "Enter password",
     tab_recent: "All devices",
     tab_favorites: "Favorites",
     tab_groups: "Groups",

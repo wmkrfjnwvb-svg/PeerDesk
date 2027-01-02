@@ -3378,6 +3378,23 @@ impl App {
         }
     }
 
+    /// 会话因为密码不对结束了：填好这台设备，等用户重新输入密码。
+    fn ask_password(&mut self, addr: String) {
+        if let Some(id) = self.book.device_at(&addr).map(|d| d.id) {
+            return self.connect_device(id, Intent::Remote);
+        }
+        self.cloud.lookup = None;
+        self.remember_password = false;
+        self.form_password.clear();
+        self.form.addr = addr;
+        self.form.pin.clear();
+        self.form_error = None;
+        self.launch.clear();
+        self.connect_mode = Intent::Remote;
+        self.page = Page::Home;
+        self.focus_password = true;
+    }
+
     /// 从设备列表发起连接：填好表单（有保存的密码就填上）。有密码就直接连，没有就把光标放到密码框。
     fn connect_device(&mut self, id: Id, intent: Intent) {
         let Some(device) = self.book.device(id).cloned() else {
@@ -4701,6 +4718,7 @@ impl App {
         let mut file_requests = Vec::new();
         let mut stopped: Vec<String> = Vec::new();
         let mut relay_auto = false;
+        let mut enter_password = None;
         // 重启对方电脑后在等它回来的窗口：把订阅看到的对方状态交给它
         for (viewer, _) in &mut self.views {
             // 关画面窗口时要问“还有文件在传，继续在后台吗”：告诉它这台设备上还有几个没传完
@@ -4730,6 +4748,12 @@ impl App {
                 stopped.push(viewer.title().to_owned());
             }
             relay_auto |= outcome.relay_auto;
+            if outcome.enter_password {
+                enter_password = Some(viewer.book_addr().map_or_else(
+                    || viewer.title().trim_start_matches(TITLE_PREFIX).to_owned(),
+                    str::to_owned,
+                ));
+            }
             // 认证通过、握手完成（对方的系统和电脑名到了）才记进最近连接：以前链路一通就记，
             // 那时名字还没到，记录里一直没有电脑名；密码输错的连接也被记了进去
             if outcome.established {
@@ -4742,6 +4766,10 @@ impl App {
         super::yuv::collect_on_paint(ctx);
         for title in stopped {
             self.files.stop_device(&title);
+        }
+        if let Some(addr) = enter_password {
+            self.ask_password(addr);
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
         // 弹框里勾了“以后打不通时自动用中继”：设置跟着改（设置页的“打不通时”也变成自动）
         if relay_auto && self.relay_policy != super::settings::RelayPolicy::Auto {
