@@ -1,0 +1,429 @@
+dataset,trace,stratum,condition,group,kind
+5gophers,5gophers-distance-100m-1tcp-run037,static,5g 100m 1tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-1tcp-run038,static,5g 100m 1tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-1tcp-run039,static,5g 100m 1tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-1tcp-run040,static,5g 100m 1tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-1tcp-run041,static,5g 100m 1tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-1tcp-run042,static,5g 100m 1tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-8tcp-run043,static,5g 100m 8tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-8tcp-run044,static,5g 100m 8tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-8tcp-run045,static,5g 100m 8tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-8tcp-run046,static,5g 100m 8tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-8tcp-run047,static,5g 100m 8tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-100m-8tcp-run048,static,5g 100m 8tcp,distance-100m,downlink-throughput
+5gophers,5gophers-distance-160m-1tcp-run049,static,5g 160m 1tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-1tcp-run050,static,5g 160m 1tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-1tcp-run051,static,5g 160m 1tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-1tcp-run052,static,5g 160m 1tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-1tcp-run053,static,5g 160m 1tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-1tcp-run054,static,5g 160m 1tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-8tcp-run055,static,5g 160m 8tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-8tcp-run056,static,5g 160m 8tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-8tcp-run057,static,5g 160m 8tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-8tcp-run058,static,5g 160m 8tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-8tcp-run059,static,5g 160m 8tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-160m-8tcp-run060,static,5g 160m 8tcp,distance-160m,downlink-throughput
+5gophers,5gophers-distance-25m-1tcp-run001,static,5g 25m 1tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-1tcp-run002,static,5g 25m 1tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-1tcp-run003,static,5g 25m 1tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-1tcp-run004,static,5g 25m 1tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-1tcp-run005,static,5g 25m 1tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-1tcp-run006,static,5g 25m 1tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-8tcp-run007,static,5g 25m 8tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-8tcp-run008,static,5g 25m 8tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-8tcp-run009,static,5g 25m 8tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-8tcp-run010,static,5g 25m 8tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-8tcp-run011,static,5g 25m 8tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-25m-8tcp-run012,static,5g 25m 8tcp,distance-25m,downlink-throughput
+5gophers,5gophers-distance-50m-1tcp-run013,static,5g 50m 1tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-1tcp-run014,static,5g 50m 1tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-1tcp-run015,static,5g 50m 1tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-1tcp-run016,static,5g 50m 1tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-1tcp-run017,static,5g 50m 1tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-1tcp-run018,static,5g 50m 1tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-8tcp-run019,static,5g 50m 8tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-8tcp-run020,static,5g 50m 8tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-8tcp-run021,static,5g 50m 8tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-8tcp-run022,static,5g 50m 8tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-8tcp-run023,static,5g 50m 8tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-50m-8tcp-run024,static,5g 50m 8tcp,distance-50m,downlink-throughput
+5gophers,5gophers-distance-75m-1tcp-run025,static,5g 75m 1tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-1tcp-run026,static,5g 75m 1tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-1tcp-run027,static,5g 75m 1tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-1tcp-run028,static,5g 75m 1tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-1tcp-run029,static,5g 75m 1tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-1tcp-run030,static,5g 75m 1tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-8tcp-run031,static,5g 75m 8tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-8tcp-run032,static,5g 75m 8tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-8tcp-run033,static,5g 75m 8tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-8tcp-run034,static,5g 75m 8tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-8tcp-run035,static,5g 75m 8tcp,distance-75m,downlink-throughput
+5gophers,5gophers-distance-75m-8tcp-run036,static,5g 75m 8tcp,distance-75m,downlink-throughput
+5gophers,5gophers-los-4g-a-16tcp-run073,static,4g los 16tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-16tcp-run074,static,4g los 16tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-16tcp-run075,static,4g los 16tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-1tcp-run001,static,4g los 1tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-1tcp-run002,static,4g los 1tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-1tcp-run003,static,4g los 1tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-2tcp-run019,static,4g los 2tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-2tcp-run020,static,4g los 2tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-2tcp-run021,static,4g los 2tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-4tcp-run037,static,4g los 4tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-4tcp-run038,static,4g los 4tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-4tcp-run039,static,4g los 4tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-8tcp-run055,static,4g los 8tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-8tcp-run056,static,4g los 8tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-a-8tcp-run057,static,4g los 8tcp,los-a,downlink-throughput
+5gophers,5gophers-los-4g-b-16tcp-run079,static,4g los 16tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-16tcp-run080,static,4g los 16tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-16tcp-run081,static,4g los 16tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-1tcp-run007,static,4g los 1tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-1tcp-run008,static,4g los 1tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-1tcp-run009,static,4g los 1tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-2tcp-run025,static,4g los 2tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-2tcp-run026,static,4g los 2tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-2tcp-run027,static,4g los 2tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-4tcp-run043,static,4g los 4tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-4tcp-run044,static,4g los 4tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-4tcp-run045,static,4g los 4tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-8tcp-run061,static,4g los 8tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-8tcp-run062,static,4g los 8tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-b-8tcp-run063,static,4g los 8tcp,los-b,downlink-throughput
+5gophers,5gophers-los-4g-c-16tcp-run085,static,4g los 16tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-16tcp-run086,static,4g los 16tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-16tcp-run087,static,4g los 16tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-1tcp-run013,static,4g los 1tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-1tcp-run014,static,4g los 1tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-1tcp-run015,static,4g los 1tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-2tcp-run031,static,4g los 2tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-2tcp-run032,static,4g los 2tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-2tcp-run033,static,4g los 2tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-4tcp-run049,static,4g los 4tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-4tcp-run050,static,4g los 4tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-4tcp-run051,static,4g los 4tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-8tcp-run067,static,4g los 8tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-8tcp-run068,static,4g los 8tcp,los-c,downlink-throughput
+5gophers,5gophers-los-4g-c-8tcp-run069,static,4g los 8tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-a-16tcp-run076,static,5g los 16tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-16tcp-run077,static,5g los 16tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-16tcp-run078,static,5g los 16tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-1tcp-run004,static,5g los 1tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-1tcp-run005,static,5g los 1tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-1tcp-run006,static,5g los 1tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-2tcp-run022,static,5g los 2tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-2tcp-run023,static,5g los 2tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-2tcp-run024,static,5g los 2tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-4tcp-run040,static,5g los 4tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-4tcp-run041,static,5g los 4tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-4tcp-run042,static,5g los 4tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-8tcp-run058,static,5g los 8tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-8tcp-run059,static,5g los 8tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-a-8tcp-run060,static,5g los 8tcp,los-a,downlink-throughput
+5gophers,5gophers-los-5g-b-16tcp-run082,static,5g los 16tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-16tcp-run083,static,5g los 16tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-16tcp-run084,static,5g los 16tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-1tcp-run010,static,5g los 1tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-1tcp-run011,static,5g los 1tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-1tcp-run012,static,5g los 1tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-2tcp-run028,static,5g los 2tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-2tcp-run029,static,5g los 2tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-2tcp-run030,static,5g los 2tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-4tcp-run046,static,5g los 4tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-4tcp-run047,static,5g los 4tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-4tcp-run048,static,5g los 4tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-8tcp-run064,static,5g los 8tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-8tcp-run065,static,5g los 8tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-b-8tcp-run066,static,5g los 8tcp,los-b,downlink-throughput
+5gophers,5gophers-los-5g-c-16tcp-run088,static,5g los 16tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-16tcp-run089,static,5g los 16tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-16tcp-run090,static,5g los 16tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-1tcp-run016,static,5g los 1tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-1tcp-run017,static,5g los 1tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-1tcp-run018,static,5g los 1tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-2tcp-run034,static,5g los 2tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-2tcp-run035,static,5g los 2tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-2tcp-run036,static,5g los 2tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-4tcp-run052,static,5g los 4tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-4tcp-run053,static,5g los 4tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-4tcp-run054,static,5g los 4tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-8tcp-run070,static,5g los 8tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-8tcp-run071,static,5g los 8tcp,los-c,downlink-throughput
+5gophers,5gophers-los-5g-c-8tcp-run072,static,5g los 8tcp,los-c,downlink-throughput
+5gophers-ping,5gophers-los-ping-4g-a-run093,static,4g los icmp,los-a,rtt
+5gophers-ping,5gophers-los-ping-4g-c-run094,static,4g los icmp,los-c,rtt
+5gophers-ping,5gophers-los-ping-5g-a-run091,static,5g los icmp,los-a,rtt
+5gophers-ping,5gophers-los-ping-5g-c-run092,static,5g los icmp,los-c,rtt
+5gophers,5gophers-nlos-a-multipath,static,5g obstructed,nlos-a-multipath,downlink-throughput
+5gophers,5gophers-nlos-c-nomultipath,static,5g obstructed,nlos-c-nomultipath,downlink-throughput
+5gophers,5gophers-orientation-0deg-run001,static,5g 0deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-0deg-run002,static,5g 0deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-0deg-run003,static,5g 0deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-0deg-run004,static,5g 0deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-0deg-run005,static,5g 0deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-0deg-run006,static,5g 0deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-45deg-run007,static,5g 45deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-45deg-run008,static,5g 45deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-45deg-run009,static,5g 45deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-45deg-run010,static,5g 45deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-45deg-run011,static,5g 45deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-45deg-run012,static,5g 45deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-90deg-run013,static,5g 90deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-90deg-run014,static,5g 90deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-90deg-run015,static,5g 90deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-90deg-run016,static,5g 90deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-90deg-run017,static,5g 90deg,orientation,downlink-throughput
+5gophers,5gophers-orientation-90deg-run018,static,5g 90deg,orientation,downlink-throughput
+5gophers-ping,5gophers-ping-4g-east-t02,static,4g east,ping-a,rtt
+5gophers-ping,5gophers-ping-4g-east-t07,static,4g east,ping-b,rtt
+5gophers-ping,5gophers-ping-4g-east-t08,static,4g east,ping-b,rtt
+5gophers-ping,5gophers-ping-4g-firsthop-t01,static,4g firsthop,ping-a,rtt
+5gophers-ping,5gophers-ping-4g-firsthop-t03,static,4g firsthop,ping-a,rtt
+5gophers-ping,5gophers-ping-4g-firsthop-t05,static,4g firsthop,ping-b,rtt
+5gophers-ping,5gophers-ping-4g-firsthop-t06,static,4g firsthop,ping-b,rtt
+5gophers-ping,5gophers-ping-4g-firsthop-t09,static,4g firsthop,ping-b,rtt
+5gophers-ping,5gophers-ping-4g-firsthop-t10,static,4g firsthop,ping-b,rtt
+5gophers-ping,5gophers-ping-4g-west-t04,static,4g west,ping-a,rtt
+5gophers-ping,5gophers-ping-4g-west-t11,static,4g west,ping-b,rtt
+5gophers-ping,5gophers-ping-4g-west-t12,static,4g west,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-east-t14,static,5g east,ping-a,rtt
+5gophers-ping,5gophers-ping-5g-east-t19,static,5g east,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-east-t20,static,5g east,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-east-t25,static,5g east,ping-a,rtt
+5gophers-ping,5gophers-ping-5g-east-t30,static,5g east,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-east-t31,static,5g east,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-west-t16,static,5g west,ping-a,rtt
+5gophers-ping,5gophers-ping-5g-west-t22,static,5g west,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-west-t23,static,5g west,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-west-t27,static,5g west,ping-a,rtt
+5gophers-ping,5gophers-ping-5g-west-t33,static,5g west,ping-b,rtt
+5gophers-ping,5gophers-ping-5g-west-t34,static,5g west,ping-b,rtt
+5gophers,5gophers-thr-sprint-1tcp-east-run001,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run002,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run003,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run004,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run005,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run006,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run007,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run008,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run009,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-east-run010,static,5g sprint 1tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run011,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run012,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run013,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run014,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run015,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run016,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run017,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run018,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run019,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-1tcp-west-run020,static,5g sprint 1tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run021,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run022,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run023,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run024,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run025,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run026,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run027,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run028,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run029,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-east-run030,static,5g sprint 8tcp east,thr-sprint-east,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run031,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run032,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run033,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run034,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run035,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run036,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run037,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run038,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run039,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-sprint-8tcp-west-run040,static,5g sprint 8tcp west,thr-sprint-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run041,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run042,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run043,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run044,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run045,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run046,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run047,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run048,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run049,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-east-run050,static,5g tmobile 1tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run051,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run052,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run053,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run054,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run055,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run056,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run057,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run058,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run059,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-1tcp-west-run060,static,5g tmobile 1tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run061,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run062,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run063,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run064,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run065,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run066,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run067,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run068,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run069,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-east-run070,static,5g tmobile 8tcp east,thr-tmobile-east,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run071,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run072,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run073,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run074,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run075,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run076,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run077,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run078,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run079,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-tmobile-8tcp-west-run080,static,5g tmobile 8tcp west,thr-tmobile-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run081,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run082,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run083,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run084,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run085,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run086,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run087,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run088,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run089,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-east-run090,static,5g verizon 1tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run091,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run092,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run093,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run094,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run095,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run096,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run097,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run098,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run099,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-1tcp-west-run100,static,5g verizon 1tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run101,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run102,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run103,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run104,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run105,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run106,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run107,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run108,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run109,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-east-run110,static,5g verizon 8tcp east,thr-verizon-east,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run111,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run112,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run113,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run114,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run115,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run116,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run117,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run118,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run119,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+5gophers,5gophers-thr-verizon-8tcp-west-run120,static,5g verizon 8tcp west,thr-verizon-west,downlink-throughput
+lumos5g,lumos5g-driving-cw-run001,driving,cw,run001,downlink-throughput
+lumos5g,lumos5g-driving-cw-run002,driving,cw,run002,downlink-throughput
+lumos5g,lumos5g-driving-cw-run003,driving,cw,run003,downlink-throughput
+lumos5g,lumos5g-driving-cw-run005,driving,cw,run005,downlink-throughput
+lumos5g,lumos5g-driving-cw-run006,driving,cw,run006,downlink-throughput
+lumos5g,lumos5g-driving-cw-run014,driving,cw,run014,downlink-throughput
+lumos5g,lumos5g-driving-cw-run021,driving,cw,run021,downlink-throughput
+lumos5g,lumos5g-driving-cw-run022,driving,cw,run022,downlink-throughput
+lumos5g,lumos5g-driving-cw-run023,driving,cw,run023,downlink-throughput
+lumos5g,lumos5g-driving-cw-run035,driving,cw,run035,downlink-throughput
+lumos5g,lumos5g-driving-cw-run036,driving,cw,run036,downlink-throughput
+lumos5g,lumos5g-driving-cw-run037,driving,cw,run037,downlink-throughput
+lumos5g,lumos5g-driving-cw-run055,driving,cw,run055,downlink-throughput
+lumos5g,lumos5g-driving-cw-run056,driving,cw,run056,downlink-throughput
+lumos5g,lumos5g-driving-cw-run063,driving,cw,run063,downlink-throughput
+lumos5g,lumos5g-driving-cw-run064,driving,cw,run064,downlink-throughput
+lumos5g,lumos5g-driving-cw-run065,driving,cw,run065,downlink-throughput
+lumos5g,lumos5g-driving-cw-run066,driving,cw,run066,downlink-throughput
+lumos5g,lumos5g-driving-cw-run067,driving,cw,run067,downlink-throughput
+lumos5g,lumos5g-driving-cw-run068,driving,cw,run068,downlink-throughput
+lumos5g,lumos5g-driving-cw-run069,driving,cw,run069,downlink-throughput
+lumos5g,lumos5g-driving-cw-run070,driving,cw,run070,downlink-throughput
+lumos5g,lumos5g-driving-cw-run073,driving,cw,run073,downlink-throughput
+lumos5g,lumos5g-driving-cw-run074,driving,cw,run074,downlink-throughput
+lumos5g,lumos5g-driving-cw-run075,driving,cw,run075,downlink-throughput
+lumos5g,lumos5g-driving-cw-run076,driving,cw,run076,downlink-throughput
+lumos5g,lumos5g-driving-cw-run077,driving,cw,run077,downlink-throughput
+lumos5g,lumos5g-driving-cw-run078,driving,cw,run078,downlink-throughput
+lumos5g,lumos5g-driving-cw-run082,driving,cw,run082,downlink-throughput
+lumos5g,lumos5g-driving-cw-run085,driving,cw,run085,downlink-throughput
+lumos5g,lumos5g-driving-cw-run086,driving,cw,run086,downlink-throughput
+lumos5g,lumos5g-driving-cw-run090,driving,cw,run090,downlink-throughput
+lumos5g,lumos5g-driving-cw-run091,driving,cw,run091,downlink-throughput
+lumos5g,lumos5g-driving-cw-run094,driving,cw,run094,downlink-throughput
+lumos5g,lumos5g-driving-cw-run095,driving,cw,run095,downlink-throughput
+lumos5g,lumos5g-driving-cw-run100,driving,cw,run100,downlink-throughput
+lumos5g,lumos5g-driving-cw-run101,driving,cw,run101,downlink-throughput
+lumos5g,lumos5g-driving-cw-run102,driving,cw,run102,downlink-throughput
+lumos5g,lumos5g-driving-cw-run106,driving,cw,run106,downlink-throughput
+lumos5g,lumos5g-driving-cw-run107,driving,cw,run107,downlink-throughput
+lumos5g,lumos5g-driving-cw-run115,driving,cw,run115,downlink-throughput
+lumos5g,lumos5g-driving-cw-run116,driving,cw,run116,downlink-throughput
+lumos5g,lumos5g-walking-acw-run004,walking,acw,run004,downlink-throughput
+lumos5g,lumos5g-walking-acw-run010,walking,acw,run010,downlink-throughput
+lumos5g,lumos5g-walking-acw-run016,walking,acw,run016,downlink-throughput
+lumos5g,lumos5g-walking-acw-run018,walking,acw,run018,downlink-throughput
+lumos5g,lumos5g-walking-acw-run020,walking,acw,run020,downlink-throughput
+lumos5g,lumos5g-walking-acw-run025,walking,acw,run025,downlink-throughput
+lumos5g,lumos5g-walking-acw-run027,walking,acw,run027,downlink-throughput
+lumos5g,lumos5g-walking-acw-run028,walking,acw,run028,downlink-throughput
+lumos5g,lumos5g-walking-acw-run029,walking,acw,run029,downlink-throughput
+lumos5g,lumos5g-walking-acw-run031,walking,acw,run031,downlink-throughput
+lumos5g,lumos5g-walking-acw-run032,walking,acw,run032,downlink-throughput
+lumos5g,lumos5g-walking-acw-run039,walking,acw,run039,downlink-throughput
+lumos5g,lumos5g-walking-acw-run043,walking,acw,run043,downlink-throughput
+lumos5g,lumos5g-walking-acw-run045,walking,acw,run045,downlink-throughput
+lumos5g,lumos5g-walking-acw-run047,walking,acw,run047,downlink-throughput
+lumos5g,lumos5g-walking-acw-run049,walking,acw,run049,downlink-throughput
+lumos5g,lumos5g-walking-acw-run052,walking,acw,run052,downlink-throughput
+lumos5g,lumos5g-walking-acw-run054,walking,acw,run054,downlink-throughput
+lumos5g,lumos5g-walking-acw-run058,walking,acw,run058,downlink-throughput
+lumos5g,lumos5g-walking-acw-run060,walking,acw,run060,downlink-throughput
+lumos5g,lumos5g-walking-acw-run061,walking,acw,run061,downlink-throughput
+lumos5g,lumos5g-walking-acw-run072,walking,acw,run072,downlink-throughput
+lumos5g,lumos5g-walking-acw-run080,walking,acw,run080,downlink-throughput
+lumos5g,lumos5g-walking-acw-run083,walking,acw,run083,downlink-throughput
+lumos5g,lumos5g-walking-acw-run087,walking,acw,run087,downlink-throughput
+lumos5g,lumos5g-walking-acw-run089,walking,acw,run089,downlink-throughput
+lumos5g,lumos5g-walking-acw-run097,walking,acw,run097,downlink-throughput
+lumos5g,lumos5g-walking-acw-run099,walking,acw,run099,downlink-throughput
+lumos5g,lumos5g-walking-acw-run104,walking,acw,run104,downlink-throughput
+lumos5g,lumos5g-walking-acw-run110,walking,acw,run110,downlink-throughput
+lumos5g,lumos5g-walking-acw-run112,walking,acw,run112,downlink-throughput
+lumos5g,lumos5g-walking-acw-run114,walking,acw,run114,downlink-throughput
+lumos5g,lumos5g-walking-acw-run117,walking,acw,run117,downlink-throughput
+lumos5g,lumos5g-walking-acw-run118,walking,acw,run118,downlink-throughput
+lumos5g,lumos5g-walking-cw-run008,walking,cw,run008,downlink-throughput
+lumos5g,lumos5g-walking-cw-run009,walking,cw,run009,downlink-throughput
+lumos5g,lumos5g-walking-cw-run011,walking,cw,run011,downlink-throughput
+lumos5g,lumos5g-walking-cw-run015,walking,cw,run015,downlink-throughput
+lumos5g,lumos5g-walking-cw-run017,walking,cw,run017,downlink-throughput
+lumos5g,lumos5g-walking-cw-run019,walking,cw,run019,downlink-throughput
+lumos5g,lumos5g-walking-cw-run024,walking,cw,run024,downlink-throughput
+lumos5g,lumos5g-walking-cw-run030,walking,cw,run030,downlink-throughput
+lumos5g,lumos5g-walking-cw-run033,walking,cw,run033,downlink-throughput
+lumos5g,lumos5g-walking-cw-run034,walking,cw,run034,downlink-throughput
+lumos5g,lumos5g-walking-cw-run038,walking,cw,run038,downlink-throughput
+lumos5g,lumos5g-walking-cw-run042,walking,cw,run042,downlink-throughput
+lumos5g,lumos5g-walking-cw-run044,walking,cw,run044,downlink-throughput
+lumos5g,lumos5g-walking-cw-run046,walking,cw,run046,downlink-throughput
+lumos5g,lumos5g-walking-cw-run048,walking,cw,run048,downlink-throughput
+lumos5g,lumos5g-walking-cw-run050,walking,cw,run050,downlink-throughput
+lumos5g,lumos5g-walking-cw-run051,walking,cw,run051,downlink-throughput
+lumos5g,lumos5g-walking-cw-run053,walking,cw,run053,downlink-throughput
+lumos5g,lumos5g-walking-cw-run057,walking,cw,run057,downlink-throughput
+lumos5g,lumos5g-walking-cw-run059,walking,cw,run059,downlink-throughput
+lumos5g,lumos5g-walking-cw-run062,walking,cw,run062,downlink-throughput
+lumos5g,lumos5g-walking-cw-run071,walking,cw,run071,downlink-throughput
+lumos5g,lumos5g-walking-cw-run079,walking,cw,run079,downlink-throughput
+lumos5g,lumos5g-walking-cw-run081,walking,cw,run081,downlink-throughput
+lumos5g,lumos5g-walking-cw-run084,walking,cw,run084,downlink-throughput
+lumos5g,lumos5g-walking-cw-run088,walking,cw,run088,downlink-throughput
+lumos5g,lumos5g-walking-cw-run096,walking,cw,run096,downlink-throughput
+lumos5g,lumos5g-walking-cw-run098,walking,cw,run098,downlink-throughput
+lumos5g,lumos5g-walking-cw-run103,walking,cw,run103,downlink-throughput
+lumos5g,lumos5g-walking-cw-run105,walking,cw,run105,downlink-throughput
+lumos5g,lumos5g-walking-cw-run108,walking,cw,run108,downlink-throughput
+lumos5g,lumos5g-walking-cw-run109,walking,cw,run109,downlink-throughput
+lumos5g,lumos5g-walking-cw-run111,walking,cw,run111,downlink-throughput
+lumos5g,lumos5g-walking-cw-run113,walking,cw,run113,downlink-throughput
