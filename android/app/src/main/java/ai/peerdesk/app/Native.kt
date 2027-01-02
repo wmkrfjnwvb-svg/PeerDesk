@@ -13,6 +13,9 @@ object Native {
     // Worker only. The first two bytes are the big-endian HTTP status.
     external fun accountRequest(custom: Boolean, method: String, url: String, bearer: String, body: String): ByteArray?
 
+    /** 手机的说明（应用版本、API level、型号、网络类型），在 start 之前给，写进诊断日志的开头。 */
+    external fun describe(app: String, api: String, model: String, network: String)
+
     external fun start(
         dataDir: String, server: String, code: String, password: String, relay: String, pin: String,
         surface: Surface, slopPx: Float, notchPx: Float,

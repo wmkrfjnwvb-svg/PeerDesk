@@ -86,6 +86,7 @@ internal fun PrivacyDetails(onDismiss: () -> Unit, withdraw: (() -> Unit)? = nul
             R.string.privacy_account to R.string.privacy_account_text,
             R.string.privacy_remote to R.string.privacy_remote_text,
             R.string.privacy_files to R.string.privacy_files_text,
+            R.string.privacy_diagnostics to R.string.privacy_diagnostics_text,
             R.string.privacy_choice to R.string.privacy_choice_text,
         )) {
             Text(stringResource(title), fontWeight = FontWeight.SemiBold)

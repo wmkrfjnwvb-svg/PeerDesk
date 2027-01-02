@@ -232,6 +232,15 @@ class ProductUiTest {
         text(R.string.mobile_check).assertIsDisplayed()
         text(R.string.mobile_website).assertIsDisplayed()
         app.saveUiShot("about-dark-en")
+        // Robolectric 可能让 ViewModel 拿着另一个 Application（见 LoginFixture），按它的数据目录找
+        val files = ViewModelProvider(app.activity)[PeerDeskViewModel::class.java].getApplication<android.app.Application>().filesDir
+        val marker = java.io.File(files, "log-upload-off")
+        text(R.string.privacy_diagnostics).performScrollTo().assertIsOn().performClick().assertIsOff()
+        check(marker.exists())
+        text(R.string.privacy_diagnostics).performClick().assertIsOn()
+        check(!marker.exists())
+        text(R.string.privacy_policy).performScrollTo().performClick()
+        text(R.string.privacy_diagnostics_text).performScrollTo().assertIsDisplayed()
     }
 
     @Test

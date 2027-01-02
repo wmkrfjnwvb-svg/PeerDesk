@@ -111,19 +111,7 @@ internal fun SettingsPage(
                                     AppearanceSelector(ui.appearance, vm::theme)
                                     Spacer(Modifier.height(12.dp))
                                     HorizontalDivider(color = colors.outlineVariant)
-                                    Row(Modifier.fillMaxWidth().heightIn(min = 66.dp)
-                                        .toggleable(ui.reduceMotion, role = Role.Switch, onValueChange = vm::setReduceMotion)
-                                        .padding(vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text(stringResource(R.string.cloud_reduce_motion), style = MaterialTheme.typography.titleSmall)
-                                            Hint(stringResource(R.string.cloud_motion_note))
-                                        }
-                                        Switch(ui.reduceMotion, onCheckedChange = null,
-                                            colors = SwitchDefaults.colors(uncheckedBorderColor = Color.Transparent,
-                                                uncheckedTrackColor = colors.onSurfaceVariant.copy(alpha = .38f),
-                                                uncheckedThumbColor = Color.White))
-                                    }
+                                    SwitchRow(R.string.cloud_reduce_motion, R.string.cloud_motion_note, ui.reduceMotion, vm::setReduceMotion)
                                 }
                                 SettingGroup {
                                     val count = vm.savedCount()
@@ -146,12 +134,29 @@ internal fun SettingsPage(
                                     Text(stringResource(R.string.mobile_official_reset))
                                 } else Spacer(Modifier.height(12.dp))
                             }
-                            SettingsTab.About -> AboutApp(vm)
+                            SettingsTab.About -> AboutApp(ui, vm)
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SwitchRow(title: Int, note: Int, on: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 66.dp)
+        .toggleable(on, role = Role.Switch, onValueChange = change)
+        .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
+            Hint(stringResource(note))
+        }
+        Switch(on, onCheckedChange = null,
+            colors = SwitchDefaults.colors(uncheckedBorderColor = Color.Transparent,
+                uncheckedTrackColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .38f),
+                uncheckedThumbColor = Color.White))
     }
 }
 
@@ -300,7 +305,7 @@ private fun SavedPasswords(vm: PeerDeskViewModel) {
 }
 
 @Composable
-private fun AboutApp(vm: PeerDeskViewModel) {
+private fun AboutApp(ui: UiState, vm: PeerDeskViewModel) {
     val ctx = LocalContext.current
     var privacy by remember { mutableStateOf(false) }
     if (privacy) AccountPrivacy { privacy = false }
@@ -324,6 +329,8 @@ private fun AboutApp(vm: PeerDeskViewModel) {
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
             LinkRow(R.drawable.ic_privacy_lock, R.string.privacy_policy) { privacy = true }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
+            SwitchRow(R.string.privacy_diagnostics, R.string.privacy_diagnostics_note, ui.logUpload, vm::setLogUpload)
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
             LinkRow(R.drawable.ic_visit, R.string.mobile_website, PeerDeskSite.WEBSITE_HOST) {
                 open(PeerDeskSite.WEBSITE)

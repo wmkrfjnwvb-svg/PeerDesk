@@ -14,6 +14,9 @@
     <string name="privacy_remote_text">The server uses device IDs and network addresses to connect devices and relay encrypted data when needed. Screens, input and terminal commands travel between devices. Sharing exposes your screen and notifications. Stop it from the notification. Accessibility checks windows locally and applies remote gestures and text only for an authorized session.</string>
     <string name="privacy_files">Files and storage</string>
     <string name="privacy_files_text">Choose files and destinations in the system picker. Downloads use temporary storage. Sharing sends a copy to the app you select. Recent connections, local devices and transfer history stay on this device. Send files only to trusted devices.</string>
+    <string name="privacy_diagnostics">Send diagnostics after sessions</string>
+    <string name="privacy_diagnostics_note">When a session ends, its connection and performance log goes to the server you used, so we can find delays and dropped connections. It has no screen content, typing or passwords.</string>
+    <string name="privacy_diagnostics_text">On by default. After you control a device, the app sends a log to the server used for that session: connection steps, errors, delays, packet loss, app and system version, phone model and Wi-Fi or mobile data. IP addresses and Wi-Fi names are removed first. Screen content, typing, files and passwords are never included. Turn it off under Settings → About.</string>
     <string name="privacy_choice">Your choices</string>
     <string name="privacy_choice_text">Manage notifications and accessibility in system settings. Withdraw consent under Settings → About to stop sharing and exit. This does not delete the account or cloud data. See peerdesk.cn/privacy.</string>
     <string name="privacy_withdraw">Withdraw consent</string>

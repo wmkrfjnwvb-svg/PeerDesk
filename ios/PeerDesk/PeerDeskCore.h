@@ -29,6 +29,14 @@ typedef struct { uint32_t id; float x; float y; } PDFinger;
 typedef bool (*PDPresent)(uintptr_t, const PDPacket *);
 typedef void (*PDRelease)(uintptr_t);
 
+// Header of the diagnostics log. Call before pd_start. Use a model identifier such as "iPhone15,2",
+// never the device name. network is "wifi", "cellular", "other" or "none".
+void pd_describe(const char *app, const char *system, const char *model, const char *network);
+// Diagnostics upload after each remote session, on by default. directory matches pd_start.
+// The setter returns the state actually stored.
+bool pd_log_upload_enabled(const char *directory);
+bool pd_set_log_upload(const char *directory, bool enabled);
+
 // Transfers one renderer reference to Rust even if validation fails.
 PDHandle *pd_start(const char *directory, const char *server, const char *code, const char *password, const char *relay, const char *pin,
                    uintptr_t renderer, PDPresent present, PDRelease release);

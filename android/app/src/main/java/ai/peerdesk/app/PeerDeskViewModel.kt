@@ -45,6 +45,8 @@ data class UiState(
     val profile: String = profileKey(null),
     val appearance: Appearance = Appearance.System,
     val reduceMotion: Boolean = false,
+    /** 会话结束后上传诊断日志。 */
+    val logUpload: Boolean = true,
     val tool: ToolSession? = null,
     val nextTool: DeviceAction? = null,
     val saveFailed: Boolean = false,
@@ -225,6 +227,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         UiState(profile = "",
             appearance = Appearance.entries.find { it.name == prefs.getString(KEY_THEME, null) } ?: Appearance.System,
             reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false),
+            logUpload = LogUpload.enabled(app.filesDir),
             mouseExpanded = prefs.getBoolean(KEY_MOUSE_EXPANDED, false),
             mouseFx = prefs.getFloat(KEY_MOUSE_FX, MOUSE_DEFAULT_FX),
             mouseFy = prefs.getFloat(KEY_MOUSE_FY, MOUSE_DEFAULT_FY),
@@ -279,6 +282,11 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun setReduceMotion(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_REDUCE_MOTION, enabled).apply()
         _ui.update { it.copy(reduceMotion = enabled) }
+    }
+
+    fun setLogUpload(enabled: Boolean) {
+        val now = LogUpload.set(getApplication<Application>().filesDir, enabled)
+        _ui.update { it.copy(logUpload = now) }
     }
 
     fun theme(mode: Appearance) {
@@ -438,6 +446,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         stopRequestedAt = 0L
         backTracker.reset()
         val dataDir = getApplication<Application>().filesDir.absolutePath
+        getApplication<Application>().describePhone()
         val h = Native.start(dataDir, s.server.trim(), s.code, s.connectionSecret, credential(s.server), s.connectionPin, surface, slopPx, notchPx)
         if (h == 0L) {
             _ui.update { it.copy(peerAccess = null, phase = Phase.Connect, notice = EndNotice.NoSurface) }
