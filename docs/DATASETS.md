@@ -165,6 +165,7 @@
 | 台湾 NCC 行动网路量测 | 没收：只有乡镇、路线平均值（CC0） | <https://data.gov.tw/dataset/161791> |
 | 奥地利 RTR-NetTest | **候选，还没取数据**。CC BY 4.0，另有第三方条款：GeoLite2 字段是 CC BY-SA，要丢掉 country/region；逐次曲线每方向约 7 秒（opentests 接口）；批量抓取前先联系 RTR | <https://w02.netztest.at/en/Opendata>、[字段说明](https://w01.netztest.at/en/OpenDataSpecification.html) |
 | Mahimahi 蜂窝轨迹 | 不用：Debian 版权文件标 GPL-3+ | <https://github.com/ravinet/mahimahi> |
+| Lumos 视频播放吞吐（GreenLv，和 Lumos5G 不是同一个项目） | 不用（产品负责人 2027-01-02 定）：页面看着像 MIT，许可文件 2026-12-21 起是 “MIT + NO CLAUDE License (MITNC-1.0)”，排除 Anthropic 及其产品，条件随衍生数据向下传递，和 Apache-2.0 不相容。数据是按视频分片记的速率，服务器限在 5 或 50 Mbps，不是链路能力。只读过许可和说明，没有取数据 | <https://github.com/GreenLv/Lumos> |
 | Starlink INFOCOM 2023 | 暂缓（项目负责人 2027-01-02）。记录许可字段是 `mit-license`，但 LICENSE 原文说的是“软件和文档”，另一条记录标 other-open。恢复时单独放目录，并向作者确认 | <https://zenodo.org/records/7528175>，Sami Ma 等 |
 | Starlink LEONET'25 扩充 | 暂缓（同上），许可没有问题 | 见 3.5 |
 | WetLinks、Starlink-on-the-Road、MONROE-SOMETIME | 暂缓：CC BY-SA | 各自的 GitHub 或 Zenodo 页面 |
