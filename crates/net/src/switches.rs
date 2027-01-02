@@ -79,6 +79,8 @@ pub struct HostSwitches {
     pub short_changes: Switch,
     /// 一帧就能补到清晰时直接补到。
     pub direct_refine: Switch,
+    /// 对端不支持清晰起步时，也拿首帧最前几个包量链路。
+    pub start_train: Switch,
 }
 
 impl HostSwitches {
@@ -109,11 +111,16 @@ impl HostSwitches {
             key_loss_proof: on(env, "PEERDESK_KEY_LOSS_PROOF"),
             short_changes: on(env, "PEERDESK_SHORT_CHANGES"),
             direct_refine: on(env, "PEERDESK_DIRECT_REFINE"),
+            start_train: needs(
+                on(env, "PEERDESK_START_TRAIN"),
+                caps,
+                &[(Caps::TRANSPORT_CC, "对端不回到达报告")],
+            ),
         }
     }
 
     /// 每一项的名字和状态。拆开整个结构体：加了字段不写进来编译不过。
-    pub const fn list(&self) -> [(&'static str, Switch); 13] {
+    pub const fn list(&self) -> [(&'static str, Switch); 14] {
         let Self {
             sharp_start,
             start_probe,
@@ -128,6 +135,7 @@ impl HostSwitches {
             key_loss_proof,
             short_changes,
             direct_refine,
+            start_train,
         } = *self;
         [
             ("sharp_start", sharp_start),
@@ -143,6 +151,7 @@ impl HostSwitches {
             ("key_loss_proof", key_loss_proof),
             ("short_changes", short_changes),
             ("direct_refine", direct_refine),
+            ("start_train", start_train),
         ]
     }
 
@@ -170,6 +179,9 @@ impl HostSwitches {
         media.set_short_changes(self.short_changes.is_ok());
         media.set_direct_refine(self.direct_refine.is_ok());
         media.set_sharp_start(self.sharp_start.is_ok());
+        if self.sharp_start.is_err() {
+            media.set_start_train(self.start_train.is_ok());
+        }
     }
 }
 
@@ -243,9 +255,13 @@ mod tests {
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>()
         };
-        for cap in [Caps::SHARP_START, Caps::TRANSPORT_CC, Caps::H264] {
+        for cap in [Caps::SHARP_START, Caps::H264] {
             assert_eq!(off(Caps::ALL, without(cap)), ["sharp_start"]);
         }
+        assert_eq!(
+            off(Caps::ALL, without(Caps::TRANSPORT_CC)),
+            ["sharp_start", "start_train"]
+        );
         assert_eq!(
             sharp_start(UNSET, without(Caps::SHARP_START), Caps::ALL),
             Err("本机没声明这项能力")

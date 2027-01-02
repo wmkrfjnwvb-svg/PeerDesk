@@ -264,6 +264,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         probe_ids,
         native_start,
         sharp_start,
+        start_train,
         hw_drops,
         hw_key_room,
         switch_input,
@@ -391,6 +392,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     // 清晰起步默认开，只在关掉时写
     if !*sharp_start {
         w.put_bool("sharp_start", false)?;
+    }
+    if !*start_train {
+        w.put_bool("start_train", false)?;
     }
     if *hw_drops {
         w.put_bool("hw_drops", true)?;
@@ -550,6 +554,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let probe_ids = kv.take_bool("probe_ids")?;
     let native_start = kv.has("native_start") && kv.take_bool("native_start")?;
     let sharp_start = !kv.has("sharp_start") || kv.take_bool("sharp_start")?;
+    let start_train = !kv.has("start_train") || kv.take_bool("start_train")?;
     let hw_drops = kv.has("hw_drops") && kv.take_bool("hw_drops")?;
     let hw_key_room = !kv.has("hw_key_room") || kv.take_bool("hw_key_room")?;
     let switch_input = kv.has("switch_input") && kv.take_bool("switch_input")?;
@@ -637,7 +642,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.policy = policy;
     s.probe_ids = probe_ids;
     s.native_start = native_start;
-    s.sharp_start = sharp_start;
+    (s.sharp_start, s.start_train) = (sharp_start, start_train);
     (s.hw_drops, s.hw_key_room) = (hw_drops, hw_key_room);
     s.switch_input = switch_input;
     s.direct_refine = direct_refine;
@@ -1441,11 +1446,12 @@ mod tests {
         assert!(!to_text(&s).unwrap().contains("sharp_start"));
         let plain = to_text(&s).unwrap();
         assert!(!plain.contains("hw_drops") && !plain.contains("hw_key_room"));
-        s.sharp_start = false;
+        (s.sharp_start, s.start_train) = (false, false);
         (s.hw_drops, s.hw_key_room) = (true, false);
         let text = to_text(&s).unwrap();
         let back = from_text(&text).unwrap();
-        assert!(!back.sharp_start && back.hw_drops && !back.hw_key_room);
+        assert!(!back.sharp_start && !back.start_train);
+        assert!(back.hw_drops && !back.hw_key_room);
         assert_eq!(to_text(&back).unwrap(), text);
     }
 

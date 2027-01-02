@@ -635,6 +635,8 @@ impl<'a> Pair<'a> {
                 Encoding::Delayed { hw, .. } => hw.is_none() || s.hw_drops,
             });
             rx.set_sharp_start(true);
+        } else {
+            tx.set_start_train(s.start_train);
         }
         tx.set_direct_refine(s.direct_refine);
         tx.set_light_slots(s.light_slots);

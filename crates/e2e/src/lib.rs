@@ -432,6 +432,8 @@ pub struct Scenario {
     pub native_start: bool,
     /// 清晰起步（见 [`peerdesk_core::media::MediaSender::set_sharp_start`]），和产品一样默认开。
     pub sharp_start: bool,
+    /// 没有清晰起步时也拿首帧最前几个包量链路（见 [`peerdesk_core::media::MediaSender::set_start_train`]），和产品一样默认开。
+    pub start_train: bool,
     /// 编码器换成自己管码控、放不下就丢整帧的硬件模型（见 [`dropping_hw`]），默认关。
     pub hw_drops: bool,
     /// 这个硬件模型认不认每帧最低 QP（macOS 13 起有）：认得时第一个关键帧就按够用的码率交，不认得时照以前按最低码率交。
@@ -564,6 +566,7 @@ impl Scenario {
             probe_ids: true,
             native_start: false,
             sharp_start: true,
+            start_train: true,
             hw_drops: false,
             hw_key_room: true,
             switch_input: false,
@@ -2157,6 +2160,9 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     if !s.sharp_start {
         model.push_str(" no-sharp-start");
+    }
+    if !s.start_train {
+        model.push_str(" no-start-train");
     }
     if s.hw_drops {
         model.push_str(" hw-drops");

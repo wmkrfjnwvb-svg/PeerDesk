@@ -159,9 +159,9 @@ fn mac_start(seeds: u64, change: fn(&mut Scenario)) -> MacStart {
     worst
 }
 
-/// 没有清晰起步（手机控制端就是）。
+/// 没有清晰起步（手机控制端就是），首帧也不量链路，整帧按 1750 kbps 放行。
 fn plain(s: &mut Scenario) {
-    (s.trace, s.sharp_start) = (true, false);
+    (s.trace, s.sharp_start, s.start_train) = (true, false, false);
 }
 
 /// 同上，第一个关键帧照以前按最低码率交。
@@ -204,6 +204,21 @@ fn a_mac_session_without_sharp_start_loses_no_frames_after_the_first_key() {
     for got in [still, moving] {
         assert!((450.0..950.0).contains(&got.first), "{got:?}");
         assert!(got.second - got.first < 60.0, "{got:?}");
+    }
+}
+
+/// 没有清晰起步时也拿首帧最前 8 个包量链路，剩下的按量到的送：首幅从 0.74 秒到 0.1 秒。
+#[test]
+fn a_mac_session_without_sharp_start_measures_the_link_with_its_first_frame() {
+    let still = mac_start(3, |s| (s.trace, s.sharp_start) = (true, false));
+    let moving = mac_start(3, |s| {
+        (s.trace, s.sharp_start) = (true, false);
+        scrolling(s);
+    });
+    for got in [still, moving] {
+        assert!(got.first < 200.0, "{got:?}");
+        assert!(got.second - got.first < 60.0, "{got:?}");
+        assert!(got.clear < 800.0, "{got:?}");
     }
 }
 

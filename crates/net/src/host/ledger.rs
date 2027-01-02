@@ -512,8 +512,9 @@ impl Ledger {
         frame_fields(&mut line, "first", s.first.as_ref());
         let _ = write!(
             line,
-            " offer_us={} train_us={} train_kbps={} verdict={} verdict_us={} sharp_settled_us={} sharp_delivered={} sharp_dropped_before={} dropped={} clear_frame={} clear_us={}",
+            " offer_us={} train={} train_us={} train_kbps={} verdict={} verdict_us={} sharp_settled_us={} sharp_delivered={} sharp_dropped_before={} dropped={} clear_frame={} clear_us={}",
             us(sharp.offered),
+            sharp.train.unwrap_or("NA"),
             us(sharp.measured.map(|m| m.0)),
             Na(sharp.measured.map(|m| kbps(m.1))),
             sharp.verdict.map_or("NA", |v| v.1),

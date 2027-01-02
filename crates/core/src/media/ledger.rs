@@ -12,6 +12,9 @@ pub struct SharpTimes {
     pub offered: Option<Time>,
     /// 首帧的包串量出了链路速率（bit/s）。
     pub measured: Option<(Time, u64)>,
+    /// 首帧的包串量得怎么样：`measured`、`too_small`（首帧包太少，没量）、`unmeasured`（发了，没量出来）。没有这一步是 `None`。
+    /// 只有清晰起步的会话没量出来时也是 `None`，看结论。
+    pub train: Option<&'static str>,
     /// 结论和它的名字：`confirmed`、`refuted`、`timed_out`、`aborted`。确认之后还可能再来一次（撤掉）。
     pub verdict: Option<(Time, &'static str)>,
     /// 清晰关键帧发布：时刻、帧号。

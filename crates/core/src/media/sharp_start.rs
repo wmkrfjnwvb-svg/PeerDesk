@@ -11,6 +11,12 @@
 //! （2027-01-01 真机日志：首帧约 105 KB 按 1750 kbps 匀速，光发就用 450–920 ms，链路其实有 20–30 Mbps）。
 //! 首帧本身已经够清楚时只量速率，不附预告、不等结论。
 //!
+//! 对端不支持清晰起步（手机）但会回到达报告时，只用包串这一半（[`SharpStart::only_train`]）：首帧最前 [`TRAIN`] 个包背靠背发，
+//! 量到速率剩下的就按它送，不附预告、不等结论、不挡下一帧。出口：量到了；首帧不够 [`TRAIN`] 个包，不量；
+//! 首帧确认了或者往返加 [`VERDICT_WAIT_US`] 还没量出来 → 照旧按起步码率送。
+//! 业内做法：QUIC 起步头 10 个包不匀速（quiche `pacing_sender.cc` 的 `kInitialUnpacedBurst`），WebRTC 起步就按
+//! 3 倍、6 倍码率探（`probe_controller.cc`）；这里 8 个包在窄链路上不多占瓶颈的缓冲，见 [`TRAIN`]。
+//!
 //! 状态机，每个状态都有出口和时限，每次试探都写一条结论：
 //! - 等编码（`Armed`）→ 半分辨率首帧发布 → 等结论；
 //! - 等结论（`Offered`）：接收端说“等” → 准备清晰帧；说“先显示” → 走今天的路径，量到的速率交给码率控制；
@@ -77,6 +83,8 @@ pub(super) enum First {
     Native,
     /// 原尺寸、已经够清楚：只量速率。
     Sharp,
+    /// 对端不支持清晰起步：只量速率。
+    Plain,
 }
 
 /// 一段连续原片的收发跨度。第一个包只当起点，不计字节。
@@ -240,6 +248,8 @@ pub(super) struct SharpStart {
     link: Option<(u64, u64)>,
     /// 清晰帧已经用另一个编码器提前在编，等结论再决定发不发。
     rehearsing: bool,
+    /// 对端不支持清晰起步，只拿首帧当包串量速率。
+    only_train: bool,
 }
 
 /// 提前编的清晰帧现在怎么办。
@@ -275,7 +285,20 @@ impl SharpStart {
             train: Vec::new(),
             link: None,
             rehearsing: false,
+            only_train: false,
         }
+    }
+
+    /// 只量速率，见模块说明。
+    pub fn train_only(origin: Time) -> Self {
+        Self {
+            only_train: true,
+            ..Self::new(origin)
+        }
+    }
+
+    pub const fn only_train(&self) -> bool {
+        self.only_train
     }
 
     pub fn armed(&self) -> bool {
@@ -289,7 +312,7 @@ impl SharpStart {
     /// 首帧发过了、清晰帧还没发：这期间的增量帧都是粗的。
     pub const fn before_sharp(&self) -> bool {
         matches!(self.state, State::Offered { .. } | State::Granted { .. })
-            && !matches!(self.first, First::Sharp)
+            && !matches!(self.first, First::Sharp | First::Plain)
     }
 
     pub const fn rehearsing(&self) -> bool {
@@ -321,6 +344,11 @@ impl SharpStart {
             self.rtt_us = rtt_us;
         }
         self.measures = first != First::Half || packets > TRAIN;
+        // 量不出来还占着，只会推迟起步探测
+        if first == First::Plain && packets < TRAIN {
+            self.state = State::Done;
+            return;
+        }
         self.state = State::Offered {
             left: packets.min(TRAIN),
             at: None,
@@ -391,7 +419,8 @@ impl SharpStart {
     /// 结论未到、清晰帧未送完时不启动起步探测：探测的填充包会和清晰帧抢链路。
     pub fn holds_probe(&self) -> bool {
         match self.state {
-            State::Offered { .. } | State::Granted { .. } | State::Stream { .. } => true,
+            State::Offered { acked, .. } => !self.only_train || acked.is_none(),
+            State::Granted { .. } | State::Stream { .. } => true,
             State::Armed | State::Done => false,
         }
     }
@@ -400,7 +429,7 @@ impl SharpStart {
     /// 或者提前编的清晰帧马上要发。
     pub fn blocks_next(&self) -> bool {
         match self.state {
-            State::Offered { acked, .. } => acked.is_some(),
+            State::Offered { acked, .. } => acked.is_some() && !self.only_train,
             State::Granted { .. } => self.rehearsing,
             State::Armed | State::Stream { .. } | State::Done => false,
         }
@@ -490,11 +519,16 @@ impl SharpStart {
         }
         self.train_bps = span.bps(MIN_SPAN_US);
         self.link = Some((self.train_bps, span.send_us.max(span.recv_us)));
-        if self.first == First::Sharp {
+        if matches!(self.first, First::Sharp | First::Plain) {
             self.state = State::Done;
         }
         Some(format!(
-            "清晰起步：首帧最前 {} 个包发 {} µs、收 {} µs，链路约 {} kbps，剩下的按它送，用时 {} ms",
+            "{}：首帧最前 {} 个包发 {} µs、收 {} µs，链路约 {} kbps，剩下的按它送，用时 {} ms",
+            if self.only_train {
+                "起步量链路"
+            } else {
+                "清晰起步"
+            },
             span.packets,
             span.send_us,
             span.recv_us,
@@ -604,14 +638,18 @@ impl SharpStart {
                     .rtt_us
                     .saturating_add(VERDICT_WAIT_US)
                     .saturating_add(transfer);
-                (waited >= limit || acked.is_some_and(|t| now.since(t) >= VERDICT_LAG_US)).then(
-                    || {
-                        Ruling::new(
-                            Verdict::TimedOut,
-                            &format!("等了 {} ms 没有接收端的结论，照旧起步", waited / 1000),
-                        )
-                    },
-                )
+                // 没有结论要等的，首帧确认了就不会再有新的到达时间
+                let lag = if self.only_train { 0 } else { VERDICT_LAG_US };
+                (waited >= limit || acked.is_some_and(|t| now.since(t) >= lag)).then(|| {
+                    Ruling::new(
+                        Verdict::TimedOut,
+                        &if self.only_train {
+                            format!("等了 {} ms 没量出链路速率，照旧按起步码率送", waited / 1000)
+                        } else {
+                            format!("等了 {} ms 没有接收端的结论，照旧起步", waited / 1000)
+                        },
+                    )
+                })
             }
             State::Stream { rate, .. } => {
                 let limit = self.deadline().plus(self.rtt_us.saturating_add(FINISH_US));
@@ -646,6 +684,9 @@ impl SharpStart {
     /// 接收端确认过链路够快、整幅清晰帧也能在 [`BRISK_US`] 内送完时，把量到的速率一起交出去：
     /// 操作这一帧不用从起步码率编起。慢一点的链路不交：交了，这一帧会编得更大、更晚才显示。
     pub fn on_operation(&mut self, now: Time) -> Option<Ruling> {
+        if self.only_train {
+            return None;
+        }
         let unsent = self.total.saturating_sub(self.sent);
         let goes = match self.state {
             State::Armed | State::Done => false,
@@ -726,6 +767,44 @@ mod tests {
         s.begin(Time(210_000), 1, 227_000);
         assert_eq!(s.pace_bps(), Some(6_250_000));
         s
+    }
+
+    #[test]
+    fn a_plain_train_only_measures_and_never_holds_anything_back() {
+        let started = || {
+            let mut s = SharpStart::train_only(Time(0));
+            s.offer(1, 90, 108_000, 40_000, First::Plain);
+            for i in 0..TRAIN {
+                s.on_sent(&sent(i, 0), Some(1));
+            }
+            s
+        };
+        let mut s = started();
+        assert!(s.on_operation(Time(5_000)).is_none(), "没有清晰帧可让");
+        assert!(!s.before_sharp() && s.rehearsal() == Rehearsal::Discard);
+        let arrived: Vec<_> = (0..TRAIN)
+            .map(|i| PacketResult {
+                sent: sent(i, 0),
+                recv_time: Some(Time(20_000 + u64::from(i) * 960)),
+            })
+            .collect();
+        let (bps, _, _) = s.take_train(Time(45_000), &arrived).unwrap();
+        assert_eq!(bps, 10_000_000);
+        assert!(!s.holds_probe() && s.on_tick(Time(9_000_000)).is_none());
+        // 首帧确认了还没量出来：不挡下一帧，到时间就算了
+        let mut s = started();
+        s.on_offer_settled(Time(50_000), 1, true);
+        assert!(!s.blocks_next());
+        assert!(!s.holds_probe(), "不再挡着起步探测");
+        let r = s.on_tick(Time(50_000)).unwrap();
+        assert!(r.verdict == Verdict::TimedOut && r.link.is_none());
+        // 包太少，量不出来：一开始就不占着
+        let mut s = SharpStart::train_only(Time(0));
+        s.offer(1, TRAIN - 1, 8_000, 40_000, First::Plain);
+        assert!(!s.holds_probe() && s.train_left().is_none());
+        // 一个回音都没有：往返加时限
+        assert!(started().on_tick(Time(539_999)).is_none());
+        assert!(started().on_tick(Time(540_000)).is_some());
     }
 
     #[test]

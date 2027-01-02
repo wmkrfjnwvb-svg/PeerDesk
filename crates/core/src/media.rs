@@ -1955,13 +1955,29 @@ impl MediaSender {
         }
     }
 
+    /// 对端不支持清晰起步时，首帧最前一串包也背靠背发，量到链路速率剩下的就按它送（见 [`sharp_start`]）。
+    /// 只要到达报告，接收端不用改。核心库默认关；清晰起步打开时它自己就量，这里不起作用。已经编过帧之后不起作用。
+    ///
+    /// 为什么（2027-01-02 真机，手机控制 Mac）：首个关键帧 105 KB 按 1750 kbps 匀速放行，光发就要 480 毫秒，
+    /// 链路其实有 20–30 Mbps。
+    pub fn set_start_train(&mut self, on: bool) {
+        if self.codec == Codec::H264 && self.last_frame == 0 && self.sharp.is_none() {
+            self.sharp = on.then(|| sharp_start::SharpStart::train_only(self.clock));
+        }
+    }
+
     /// 接收端在等时，下一帧就是清晰关键帧。
     fn arm_sharp_key(&mut self, now: Time) -> Option<u8> {
-        if self.sharp.is_some() && self.last_frame == 0 {
+        if let Some(sharp) = self.sharp.as_ref().filter(|_| self.last_frame == 0) {
             // 时限从会话开始算，和控制端的等待同一个起点
-            self.sharp = self
-                .reports
-                .then(|| sharp_start::SharpStart::new(self.started.unwrap_or(now)));
+            let origin = self.started.unwrap_or(now);
+            self.sharp = self.reports.then(|| {
+                if sharp.only_train() {
+                    sharp_start::SharpStart::train_only(origin)
+                } else {
+                    sharp_start::SharpStart::new(origin)
+                }
+            });
         }
         self.sharp
             .as_ref()
@@ -1996,6 +2012,9 @@ impl MediaSender {
             self.sharp = None;
             return None;
         };
+        if self.sharp.as_ref().is_some_and(|s| s.only_train()) {
+            return Some(First::Plain);
+        }
         let native = job.scale_permille >= crate::scale::FULL_PERMILLE;
         let qp = encoded.qp.or(self.stream_qp);
         if native && qp.is_some_and(|qp| qp <= SHARP_QP) {
@@ -2146,6 +2165,13 @@ impl MediaSender {
     /// 执行结论。已经在发的清晰帧撤掉：没发的包随 [`Self::wanted`] 从节奏器里清掉，
     /// 比例、预算间隔回到会话开头，下一帧就是今天的半分辨率关键帧。
     fn rule_sharp_start(&mut self, now: Time, ruling: sharp_start::Ruling) {
+        if self.sharp.as_ref().is_some_and(|s| s.only_train()) {
+            // 没有清晰起步，不记它的结论
+            self.sharp_times.train = Some("unmeasured");
+            self.sharp = None;
+            self.event(ruling.text);
+            return;
+        }
         self.sharp_times.verdict = Some((now, ruling.verdict.key()));
         self.event(ruling.text);
         if !ruling.verdict.gives_up() {
@@ -2966,7 +2992,7 @@ impl MediaSender {
         }
         let data_count = packets.len();
         // 首帧兼当量链路的包串：原片太少时用校验包补足，丢一两个包也不用重传
-        let ratio = if offered.is_some() {
+        let ratio = if offered.is_some_and(|o| o != sharp_start::First::Plain) {
             let short = start_hold::TRAIN_PACKETS.saturating_sub(data_count);
             let need = short.saturating_mul(1000) / data_count.max(1);
             ratio.max(u16::try_from(need).unwrap_or(u16::MAX))
@@ -3122,7 +3148,15 @@ impl MediaSender {
             let packets = u32::try_from(out.len()).unwrap_or(u32::MAX);
             if let Some(sharp) = self.sharp.as_mut() {
                 sharp.offer(frame_id, packets, wire, rtt, first);
-                self.sharp_times.offered = Some(now);
+                if first != sharp_start::First::Plain {
+                    self.sharp_times.offered = Some(now);
+                } else if packets < sharp_start::TRAIN {
+                    self.sharp_times.train = Some("too_small");
+                    self.sharp = None;
+                    self.event(format!(
+                        "起步量链路：首帧只有 {packets} 个包，量不出来，不量"
+                    ));
+                }
             }
         } else if job.key_qp.is_some() && encoded.key {
             // 异步硬编这次带回的可能是更早交的增量帧，清晰关键帧还在后面
@@ -3363,6 +3397,7 @@ impl MediaSender {
             .and_then(|s| s.take_train(now, &update.packets))
         {
             self.sharp_times.measured = Some((now, bps));
+            self.sharp_times.train = Some("measured");
             self.event(text);
             // 收包比发包慢才说明链路只有这么宽；比估计高时和起步探测一样，直接当下界
             if bps > self.rate_bps() {
