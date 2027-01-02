@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """UCC 4G LTE 数据集（Raca 等，MMSys 2018，Zenodo 10.5281/zenodo.1219679，CC BY 4.0）→ 仓库里的吞吐轨迹子集。
 
-用法：scripts/ucc4g-traces.py <解压后的 Dataset 目录> <输出目录>
+用法：scripts/ucc4g-traces.py <解压后的 Dataset 目录> <输出目录> [--all]
+（--all：除默认那 26 条外，把其余的全部整段转出来，不截 600 秒，文件名是场景加测量开始时刻，
+例如 ucc4g-car-20171204-092233.csv。默认 26 条的名字和内容不变。）
 
 做了什么（改动写进每个文件的头注释，CC BY 4.0 要求注明修改）：
 - 每种移动场景（static、pedestrian、car、bus、train）取两条：先按行数从长到短排，每家运营商（文件名的 A、B）最多取一条，
@@ -75,11 +77,11 @@ def pick_volatile(src, m, taken):
     return [(n, stats[n]) for n in sorted(names, key=lambda n: (score[n], n))[: EXTRA.get(m, 0)]]
 
 
-def write(out, m, i, series, note):
+def write(out, m, i, series, note, title=None):
     with open(out, "w") as f:
         f.write(
-            f"# UCC 4G LTE（Raca 等，MMSys 2018，doi:10.5281/zenodo.1219679，CC BY 4.0），{m} 的第 {i} 条，"
-            f"前 {len(series)} 秒{note}\n"
+            f"# UCC 4G LTE（Raca 等，MMSys 2018，doi:10.5281/zenodo.1219679，CC BY 4.0），"
+            + (title or f"{m} 的第 {i} 条，前 {len(series)} 秒") + f"{note}\n"
             "# 已修改：只留每秒的下行、上行吞吐（kbit/s），去掉位置、小区、运营商、速度和信号各列，去重复秒；软件没在下载（State=I）的秒沿用上一秒；"
             "转换：scripts/ucc4g-traces.py\n"
             "# 秒,下行kbps,上行kbps\n"
@@ -88,7 +90,7 @@ def write(out, m, i, series, note):
             f.write(f"{s},{dl},{ul}\n")
 
 
-def rows(path):
+def rows(path, keep=KEEP_S):
     out = {}
     with open(path, newline="") as f:
         for r in csv.DictReader(f):
@@ -103,7 +105,7 @@ def rows(path):
     start = min(out)
     series, last = [], (0, 0)
     end = int((max(out) - start).total_seconds())
-    for s in range(0, min(end + 1, KEEP_S)):
+    for s in range(0, end + 1 if keep is None else min(end + 1, keep)):
         key = start.fromtimestamp(start.timestamp() + s)
         got = out.get(key)
         last = got if got is not None else last
@@ -112,8 +114,10 @@ def rows(path):
 
 
 def main():
+    everything = "--all" in sys.argv[3:]
     src, dst = sys.argv[1], sys.argv[2]
     os.makedirs(dst, exist_ok=True)
+    done = set()
     for m in MOBILITY:
         files = sorted(
             os.listdir(os.path.join(src, m)),
@@ -136,12 +140,28 @@ def main():
             out = os.path.join(dst, f"ucc4g-{m}-{i}.csv")
             write(out, m, i, series, "")
             print(out, len(series))
-        for i, (n, (cv, outage, ho, d)) in enumerate(pick_volatile(src, m, set(picked)), len(picked) + 1):
+        volatile = pick_volatile(src, m, set(picked))
+        for i, (n, (cv, outage, ho, d)) in enumerate(volatile, len(picked) + 1):
             series = rows(os.path.join(src, m, n))
             out = os.path.join(dst, f"ucc4g-{m}-{i}.csv")
             note = f"；波动大的加选：测量开始 {n[2:-4]}，变异系数 {cv:.2f}、断网 {outage} 秒、切换 {ho} 次（{d} 个下载中的秒）"
             write(out, m, i, series, note)
             print(out, len(series), f"{cv:.2f}", outage, ho, d)
+        if not everything:
+            continue
+        used = set(picked) | {n for n, _ in volatile}
+        for n in sorted(set(files) - used):
+            series = rows(os.path.join(src, m, n), None)
+            if not series:
+                print("空文件，跳过", m, n)
+                continue
+            when = datetime.strptime(n[:-4].split("_", 1)[1], "%Y.%m.%d_%H.%M.%S")
+            out = os.path.join(dst, f"ucc4g-{m}-{when:%Y%m%d-%H%M%S}.csv")
+            if os.path.exists(out) and out in done:
+                out = out[:-4] + "-b.csv"
+            done.add(out)
+            write(out, m, 0, series, "", f"{m}，测量开始 {when:%Y.%m.%d_%H.%M.%S}，整段 {len(series)} 秒")
+            print(out, len(series))
 
 
 if __name__ == "__main__":
