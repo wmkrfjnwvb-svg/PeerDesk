@@ -12,13 +12,19 @@
 
 **最后一帧不再压着**　Android 原来送进一帧后最多等 10 ms，没等到就留到下一帧来了才显示，打字停下后的最后一帧会一直不出来。现在解码器里还有帧、又没有新任务时接着取，一解完就交给屏幕；新帧最多晚 2 ms。250 ms 没有进展就写一行警告，不再专门等。状态机在 [`pump.rs`](../crates/mobile/src/pump.rs)。实机上 `held`、`stuck` 应该一直是 0，不是 0 就说明这个解码器要再来一帧才肯吐上一帧。
 
+**解码的退路**　Android 默认走新的 MediaCodec 封装（能拿到上屏时间），旧的 `ndk` 封装留着。新路径打不开、刚开始就出错或者迟迟没有第一幅画面，就关掉它、换旧的，把从最近关键帧起送过的帧在本机重放一遍接着放，重放不成再等关键帧；一次访问只换一次，断线重连也不换回来。设置→关于→“兼容解码”可以直接用旧的（数据目录里的 `decoder-compat`，下次连接生效）。`compat` 没有上屏时间，`render_us` 是 NA。逻辑在 [`backend.rs`](../crates/mobile/src/backend.rs)，回归测试在 [`decoder_fallback.rs`](../crates/mobile/tests/decoder_fallback.rs)。新路径、一解完就显示、换路径都还没有在实机上跑过。
+
+**已知缺口**　协议里没有单独的“要关键帧”：解码失败后要等下一帧接不上，被控端才补关键帧。桌面完全不动时，解码器中途坏掉（不是刚开始），画面停在原处，到桌面有变化才恢复；重放不成时屏幕是黑的。这段在共用的会话逻辑里，别的端按代码看也一样，没有单独试。
+
 **只看手机日志能答什么**　[`timing.rs`](../crates/mobile/src/timing.rs) 每 10 秒汇总，时间是微秒（名字带 `_ms` 的是毫秒），分布写 `p50/p95/最大`，没有样本写 `NA`。
 
 | 问题 | 行 | 看哪些值 |
 |---|---|---|
 | 从点连接到第一幅画面，慢在哪 | `phone_start`（每次连接一行） | 都从点连接算起：`connected_ms`、`handshake_ms`、`first_packet_ms`、`first_frame_ms`、`decoder_ms`、`decoded_ms`、`rendered_ms`；`scale_pct` 是首帧占采集宽度的百分比，50 就是半尺寸 |
 | 信令、打洞、中继各花多少，走哪条路 | `conn v=1 ev=dial`（两端和桌面同一种行，没连上的也有），以及原有的“服务器”“候选”行 | `signal_ms`、`lookup_ms`、`punch_ms`、`direct_ms`、`relay_ms`，`path`、`family`，没连上时的 `why` |
-| 用了哪个解码器 | `phone_decoder` | `name`、`kind`、`configure_ms`、`attempt` |
+| 用了哪个解码器、哪条解码路径 | `phone_decoder` | `name`、`kind`、`configure_ms`、`attempt`；`backend` 是 `raw`（新，默认）或 `compat`（旧）；`why` 是 `default`、`manual`（设置里开了兼容解码）或 `fallback:原因` |
+| 新解码路径为什么不行 | `phone_decoder_fallback` | 一次访问最多一行。`reason`：`create`、`configure`、`start`（打不开的那一步），`first_frames`（前 30 幅里出错），`no_output`（第一帧 500 ms 没有画面）；`since_open_ms`、`since_first_frame_ms`、`shown`、`detail`（系统的原话） |
+| 换了以后接上没有 | `phone_decoder_replay` | `ok`、`frames`、`shown`、`ms`、`detail` |
 | 一帧在手机上花多久 | `phone_frames` | `assembly_us` → `to_decode_us`（含 `queue_us`）→ `decode_us` → `handoff_us`，合计 `total_us`；`bytes`、`keys`、`depth` |
 | 解码器和上屏 | `phone_codec`、`phone_decoder_error` | `codec_us`、`held`、`stuck`、`render_us`（交给系统到上屏）；`released` 比 `rendered` 多出来的是没上屏的；`opens`、`errors` |
 | 手指动了多久才发出去 | `phone_touch`、`phone_input`（按种类） | `touch_us`（系统收到到进核心）、`batch_us`（系统攒移动攒了多久）、`tap_hold_us`（点按时手指按了多久）、`gesture_us`、`queue_us`、`total_us` |
@@ -26,7 +32,7 @@
 | 网络 | `phone_net` | `rtt_us`、`down_loss_permille`、`up_lost`/`up_sent`、`kbps`、`nack_rounds`、`parity_frames`、`expired` |
 | 手机状态变了没有 | `phone_event` | `network`、`thermal`、`power_save`、`doze`、`app`，变了才写 |
 | 断线和重连 | `conn v=1 ev=state`、`ev=auth`、`ev=end` | `reason`、`why`、`n`；说明见 `docs/research/field-2027-01-01-bugs.md` |
-| 结束和合计 | `phone_end` | `reason`（没开始连接就失败的也有）、`frames`、`shown`、`decoder_errors` |
+| 结束和合计 | `phone_end` | `reason`（没开始连接就失败的也有）、`frames`、`shown`、`decoder_errors`、最后用的解码路径 `backend` |
 | 上一次的日志为什么没到 | `phone_last_upload` | `result`：`sent`、`skipped`、`refused`、`failed`；`unfinished` 是传到一半应用被系统停了 |
 
 **查出来、没改的**
