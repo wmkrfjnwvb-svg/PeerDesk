@@ -531,7 +531,7 @@ mod tests {
             reason: Reason::NetworkLost,
         };
         let line = connect_line(&again, "办公室 PC", s, None).unwrap();
-        assert!(line.text.starts_with("办公室 PC：") && line.text.contains("2/3"));
+        assert!(line.text.starts_with("办公室 PC：") && line.text.contains("（2）"));
         assert!(!line.text.contains("timed out"), "原文只在详情里");
         assert_eq!(line.details, "timed out");
         assert_eq!(

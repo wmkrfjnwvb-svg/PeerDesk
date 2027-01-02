@@ -81,7 +81,7 @@
     <string name="reason_wrong_password_fix">Ask for the current password (an old one stops working once it is changed), enter it and try again.</string>
     <string name="reason_password_changed_cause">The other device changed its password during the session, so it could not reconnect.</string>
     <string name="reason_password_changed_fix">Ask for the new password, enter it and connect again.</string>
-    <string name="reason_account_grant_cause">Could not renew your account’s permission to connect. The password is not the problem.</string>
+    <string name="reason_account_grant_cause">Could not renew the permission your account gives to connect. The password is not the problem.</string>
     <string name="reason_account_grant_fix">Check that you are online and signed in, then try again.</string>
     <string name="reason_locked_cause">Too many wrong passwords, so the other device is not accepting connections for now.</string>
     <string name="reason_locked_fix">Wait a few minutes, check the password and try again.</string>
