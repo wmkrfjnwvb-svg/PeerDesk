@@ -1,5 +1,28 @@
 # PeerDesk 开发交接
 
+## 2027-01-02　手机端日志自动上传和延迟分段（实机未验）
+
+**传什么**　手机看画面的会话结束后（包括没连上、超时、重连失败），后台把这次的诊断包传给会话用的服务器，和被控端的存在同一个日期目录，角色是 `controller`。内容是脱敏后的文字日志和 `.pdsr` 会话记录。逻辑和桌面端共用 [`peerdesk_net::sessionlog`](../crates/net/src/sessionlog.rs)。回环实测 11 秒会话约 11 KB（日志 6.9、记录 4.1，日志里还混着同进程被控端的行）。
+
+**不传的**　直接连地址的会话（没有服务器）、文件和终端会话。应用在会话中被系统杀掉或冻结时传不出去，下次启动也不补传。
+
+**开关**　默认开。数据目录里有 `log-upload-off` 就是关。Android 在设置 → 关于。iOS 只有 C 接口（`pd_log_upload_enabled`、`pd_set_log_upload`），界面和隐私说明还没加，上架前要补。
+
+**手机上占多少**　日志两份各 4 MB，会话记录最多 20 份、48 MB。
+
+**延迟分段**　[`crates/mobile/src/timing.rs`](../crates/mobile/src/timing.rs)，每 10 秒汇总，时间是微秒，分布写 `p50/p95/最大`。
+
+| 行 | 看什么 |
+|---|---|
+| `phone_session`、`phone_caps`、`phone_decoder` | 版本、机型、网络类型、谈定的能力、用了哪个解码器 |
+| `phone_frames` | 收齐到开始解码 `to_decode_us`（含排队 `queue_us`）、解码调用 `decode_us`、交回 `handoff_us`、排队帧数 `depth` |
+| `phone_codec`（Android） | 系统解码器当次交出的帧 `codec_us`；没赶上、等到下一次调用才取出的帧 `held`、`held_us` |
+| `phone_input` | 系统收到触点到进核心 `touch_us`（Android）、排队到发出 `queue_us`、合计 `total_us` |
+
+**要先看的疑点**　Android 送进一帧后最多等 10 ms 取输出，没等到就留到下一帧到达时才显示（`codec.rs` 的 `OUTPUT_WAIT`）。解码慢于 10 ms 的手机上，打字停下后的最后一帧会一直不显示，直到又来一帧。`held` 大于 0 就说明发生了。这次只加了测量，没有改行为。
+
+**量不到**　交给系统合成到真正上屏（`ndk` 0.9 没有包装上屏回调）；iOS 的真实解码用时；实体键和软键盘的系统时间。
+
 ## 2026-12-31　验收标准重定（产品负责人定，直接按最终目标）
 
 替换原“40 ms RTT 回环下 72 笔 P95 ≤60 ms”的单一门禁。顺序：先锁画质压延迟，三档延迟达标后再提画质到 43 dB。
