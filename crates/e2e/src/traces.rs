@@ -377,6 +377,12 @@ pub fn fivegophers_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPl
     )
 }
 
+/// 只有“秒、下行 kbps”两列的 4G 轨迹（5Gophers 的 4G 原地测量）：和 [`ucc_member`] 一样放进世界。
+#[must_use]
+pub fn downlink_only_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
+    downlink_member(&per_second_downlink(csv), seed, duration_us)
+}
+
 /// 两个独立的截断半正态（标准差 1，截在 3）之和的中位，千分之一为单位（数值模拟 40 万次：1.4836）。
 const HALF_NORMAL_PAIR_MEDIAN_MILLI: u64 = 1_484;
 

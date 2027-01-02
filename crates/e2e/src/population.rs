@@ -20,8 +20,8 @@ use peerdesk_core::path::{Capacity, Loss};
 
 use crate::nettype::{sample, Access, AqmMix, End, Home, NetType, Public, WifiLevel};
 use crate::traces::{
-    fivegophers_member, lumos_member, ms_member, starlink_member, ucc_member, FIVEGOPHERS, LUMOS5G,
-    MS_FULL, STARLINK, UCC_4G,
+    downlink_only_member, fivegophers_member, lumos_member, ms_member, starlink_member, ucc_member,
+    FIVEGOPHERS, LUMOS5G, MS_FULL, STARLINK, UCC_4G,
 };
 use crate::{world, Action, CodecKind, NetworkPlan, Phase, Scenario, SegmentedPlan};
 
@@ -348,12 +348,51 @@ fn sampled(cell: &Cell, seed: u64, duration_us: u64) -> SegmentedPlan {
 /// 一格的第 `k` 个世界的场景：名字是 `a3/<格子>/<k>`。`phases` 一般是 [`office_workload`]（冒烟测试用更短的）。
 #[must_use]
 pub fn scenario(cell: &Cell, k: u64, phases: Vec<Phase>) -> Scenario {
+    member_scenario(&cell.name, k, phases, |seed, us| plan(cell, seed, us))
+}
+
+/// 运行时从文件读进来的轨迹怎么放进世界（清单里的成员是编进程序的，几百条新轨迹不编进去）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// UCC 4G（秒、下行、上行三列）。
+    Ucc,
+    /// Lumos5G 毫米波。
+    Lumos5g,
+    /// 5Gophers 5G。
+    FiveGophers,
+    /// 5Gophers 的 4G 原地测量（秒、下行两列）。
+    FiveGophers4g,
+}
+
+/// 文件轨迹的第 `k` 个世界：种子、名字和网络的做法和清单里同名的成员一样。
+#[must_use]
+pub fn file_scenario(
+    name: &str,
+    kind: FileKind,
+    csv: &str,
+    k: u64,
+    phases: Vec<Phase>,
+) -> Scenario {
+    member_scenario(name, k, phases, |seed, us| match kind {
+        FileKind::Ucc => ucc_member(csv, seed, us),
+        FileKind::Lumos5g => lumos_member(csv, seed, us),
+        FileKind::FiveGophers => fivegophers_member(csv, seed, us),
+        FileKind::FiveGophers4g => downlink_only_member(csv, seed, us),
+    })
+}
+
+fn member_scenario(
+    name: &str,
+    k: u64,
+    phases: Vec<Phase>,
+    network: impl FnOnce(u64, u64) -> SegmentedPlan,
+) -> Scenario {
     let frames: u64 = phases.iter().map(|p| u64::from(p.frames)).sum();
-    let mut s = Scenario::fixed(&format!("a3/{}/{k}", cell.name), phases);
+    let mut s = Scenario::fixed(&format!("a3/{name}/{k}"), phases);
     let duration_us = frames * 1_000_000 / u64::from(s.fps.max(1));
     s.codec = CodecKind::H264;
-    s.seed = seed_of(&cell.name, k);
-    s.network = NetworkPlan::Segmented(Box::new(plan(cell, s.seed, duration_us)));
+    s.seed = seed_of(name, k);
+    s.network = NetworkPlan::Segmented(Box::new(network(s.seed, duration_us)));
     s
 }
 
@@ -372,6 +411,30 @@ pub fn with_aqm(mut cells: Vec<Cell>, mix: AqmMix) -> Vec<Cell> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn file_traces_build_the_same_world_as_compiled_members() {
+        let cells = parse(MANIFEST).unwrap();
+        for (name, kind, csv) in [
+            ("ucc4g-car-1", FileKind::Ucc, UCC_4G[4].1),
+            ("lumos5g-walking-1", FileKind::Lumos5g, LUMOS5G[0].1),
+            ("5gophers-walking", FileKind::FiveGophers, FIVEGOPHERS[6].1),
+        ] {
+            let cell = cells.iter().find(|c| c.name == name).unwrap();
+            let a = world::to_text(&scenario(cell, 1, office_workload())).unwrap();
+            let b = world::to_text(&file_scenario(name, kind, csv, 1, office_workload())).unwrap();
+            assert_eq!(a, b, "{name}");
+        }
+        // 两列的 4G：下行轨迹用上了（不是空的）
+        let s = file_scenario(
+            "x",
+            FileKind::FiveGophers4g,
+            "0,1000\n1,2000\n",
+            0,
+            office_workload(),
+        );
+        assert!(world::to_text(&s).unwrap().contains("2000000"));
+    }
 
     #[test]
     fn the_repository_manifest_parses() {
