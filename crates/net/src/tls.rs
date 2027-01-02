@@ -29,7 +29,7 @@ const DATAGRAM_BUFFER: usize = 4 * 1024 * 1024;
 /// 数据报发送缓冲。QUIC 层不限速（见 [`crate::safety`]）时数据报交过去就发出，这里不该积压；
 /// 万一积压（安全网拦住了），最多积这么多，满了丢最旧的（新帧优先），不让本机排出几秒的队。
 /// 以前是 4 MB：1.5 Mbps 下能积 20 秒（K-pipeline.md P1）。
-const DATAGRAM_SEND_BUFFER: usize = 512 * 1024;
+pub(crate) const DATAGRAM_SEND_BUFFER: usize = 512 * 1024;
 
 fn tls_suite(suite: Suite) -> Option<SupportedCipherSuite> {
     match suite {

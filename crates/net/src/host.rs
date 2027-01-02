@@ -1861,6 +1861,9 @@ impl Accepted {
                     let quic = link.quic_stats();
                     crate::note!(info, target: "peerdesk::stats", "{}{ab_label}", crate::diag::quic_line(&last_quic, &quic));
                     last_quic = quic;
+                    if let Some(line) = crate::quicevents::take_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
+                    }
                     if let Some(j) = journal.as_mut() {
                         j.second(link.now(), now, quic, input_events.saturating_add(input_denied));
                     }

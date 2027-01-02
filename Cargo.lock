@@ -3719,6 +3719,7 @@ dependencies = [
  "rustls",
  "socket2",
  "tokio",
+ "tracing-core",
  "trash",
  "webpki-roots",
 ]

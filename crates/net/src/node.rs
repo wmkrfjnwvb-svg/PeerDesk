@@ -15,7 +15,7 @@ use quinn::{RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc;
 
 use crate::identity::{fingerprint_of, to_hex};
-use crate::sidechannel::{canonical, Heard, Listeners, SideChannel};
+use crate::sidechannel::{canonical, Arrivals, Heard, Listeners, SideChannel};
 use crate::{Fingerprint, Identity, NetError};
 
 /// 握手的时间上限。
@@ -48,13 +48,15 @@ fn endpoint_on(
     server: &quinn::ServerConfig,
     client: &quinn::ClientConfig,
     shared: &Shared,
-) -> std::io::Result<quinn::Endpoint> {
+) -> std::io::Result<(quinn::Endpoint, Arc<Arrivals>)> {
+    crate::quicevents::install();
     let runtime =
         quinn::default_runtime().ok_or_else(|| std::io::Error::other("没有可用的异步运行时"))?;
     #[cfg(all(feature = "media", target_os = "linux"))]
     reserve_media_burst(&socket);
     let wrapped = runtime.wrap_udp_socket(socket)?;
     let side = Arc::new(SideChannel::new(wrapped, Arc::clone(&shared.listeners)));
+    let arrivals = side.arrivals();
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(server.clone()),
@@ -65,14 +67,16 @@ fn endpoint_on(
     // 握手放在后台任务里做：调用方随时可以放弃等待，不会打断正在进行的握手。
     let acceptor = endpoint.clone();
     let shared = shared.clone();
+    let accepted_on = Arc::clone(&arrivals);
     tokio::spawn(async move {
         while let Some(incoming) = acceptor.accept().await {
             let shared = shared.clone();
+            let arrivals = Arc::clone(&accepted_on);
             tokio::spawn(async move {
                 let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
                     Err(_) => Err(NetError::Timeout("握手")),
                     Ok(Err(e)) => Err(crate::tls::handshake_error(e)),
-                    Ok(Ok(conn)) => Link::new(conn),
+                    Ok(Ok(conn)) => Link::new(conn, arrivals),
                 };
                 if let Ok(link) = &result {
                     note_accepted(&shared.recent, link.peer);
@@ -81,12 +85,12 @@ fn endpoint_on(
             });
         }
     });
-    Ok(endpoint)
+    Ok((endpoint, arrivals))
 }
 
 /// 从 `endpoint` 连接 `addr`。给了 `pin` 时，对端指纹必须与之相同，否则立刻断开并报错。
 async fn connect_on(
-    endpoint: &quinn::Endpoint,
+    (endpoint, arrivals): (&quinn::Endpoint, &Arc<Arrivals>),
     addr: SocketAddr,
     pin: Option<&Fingerprint>,
 ) -> Result<Link, NetError> {
@@ -97,7 +101,7 @@ async fn connect_on(
         .await
         .map_err(|_| NetError::Timeout("握手"))?
         .map_err(crate::tls::handshake_error)?;
-    let link = Link::new(conn)?;
+    let link = Link::new(conn, Arc::clone(arrivals))?;
     if let Some(expected) = pin {
         if link.peer != *expected {
             link.close("pin mismatch");
@@ -164,6 +168,8 @@ fn open_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
 #[derive(Debug)]
 pub struct Node {
     endpoint: quinn::Endpoint,
+    /// 主端口读到的包数。
+    arrivals: Arc<Arrivals>,
     fingerprint: Fingerprint,
     /// 本端的 TLS 配置，开新端口（打洞用）时沿用。
     server_config: quinn::ServerConfig,
@@ -238,11 +244,13 @@ impl Node {
             listeners: Arc::clone(&listeners),
             recent: Arc::clone(&recent),
         };
-        let endpoint = endpoint_on(socket, &server, &client, &shared).map_err(bind_err)?;
+        let (endpoint, arrivals) =
+            endpoint_on(socket, &server, &client, &shared).map_err(bind_err)?;
         let live = register_live(identity.fingerprint(), &endpoint);
         Ok(Self {
             live: Mutex::new(vec![live]),
             endpoint,
+            arrivals,
             fingerprint: identity.fingerprint(),
             server_config: server,
             client_config: client,
@@ -277,7 +285,7 @@ impl Node {
             listeners: Arc::clone(&self.listeners),
             recent: Arc::clone(&self.recent),
         };
-        let endpoint =
+        let (endpoint, arrivals) =
             endpoint_on(socket, &self.server_config, &self.client_config, &shared).map_err(io)?;
         {
             let mut siblings = self.siblings.lock().unwrap_or_else(PoisonError::into_inner);
@@ -290,7 +298,7 @@ impl Node {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(live);
         }
-        tokio::time::timeout(timeout, connect_on(&endpoint, addr, pin))
+        tokio::time::timeout(timeout, connect_on((&endpoint, &arrivals), addr, pin))
             .await
             .map_err(|_| NetError::Timeout("直连"))?
     }
@@ -386,7 +394,7 @@ impl Node {
         addr: SocketAddr,
         pin: Option<&Fingerprint>,
     ) -> Result<Link, NetError> {
-        connect_on(&self.endpoint, addr, pin).await
+        connect_on((&self.endpoint, &self.arrivals), addr, pin).await
     }
 
     /// 等待并接受一个连接。端点关闭后返回 `None`；握手失败的连接返回 `Some(Err)`。
@@ -482,6 +490,8 @@ impl LinkTap {
 #[derive(Debug)]
 pub struct Link {
     conn: quinn::Connection,
+    /// 这条连接所在端口读到的包数。
+    arrivals: Arc<Arrivals>,
     /// 在这条连接第一次提交应用数据报之前，记录空队列的可用空间。
     #[cfg(feature = "soft")]
     empty_datagram_space: usize,
@@ -509,7 +519,8 @@ pub struct QuicStats {
     pub app_too_large: u64,
     /// 应用读到的数据报数。
     pub app_read: u64,
-    /// QUIC 实际发出的 DATAGRAM 帧数（比 `app_sent` 少：发送缓冲满时最旧的被挤掉）。
+    /// QUIC 实际发出的 DATAGRAM 帧数（比 `app_sent` 少：有的还排在 `queued_bytes` 里，缓冲满了最旧的被挤掉；
+    /// 库不单独报挤掉了几个）。
     pub datagram_frames_sent: u64,
     /// QUIC 收到的 DATAGRAM 帧数（比 `app_read` 多：应用读得慢，接收缓冲满时被丢）。
     pub datagram_frames_received: u64,
@@ -527,10 +538,52 @@ pub struct QuicStats {
     pub cwnd: u64,
     /// 当前路径 MTU。
     pub mtu: u16,
+    /// 本端口从套接字读到的 QUIC 包数（在认连接、解密之前数，含同一端口上别的连接）。
+    pub socket_packets: u64,
+    /// 本端口从套接字读到的字节数。
+    pub socket_bytes: u64,
+    /// 其中来自这条连接对端地址的包数。
+    pub peer_packets: u64,
+    /// 此刻还排在 QUIC 发送缓冲里、没发出去的字节数（含少量元数据）。
+    pub queued_bytes: u64,
+    /// 解开的包里的帧数（各种帧之和）：UDP 收到了包而它不动，就是包解不开。
+    pub frames_received: u64,
+}
+
+/// 各种帧的总数。
+fn frames(f: &quinn::FrameStats) -> u64 {
+    [
+        f.acks,
+        f.ack_frequency,
+        f.crypto,
+        f.connection_close,
+        f.data_blocked,
+        f.datagram,
+        u64::from(f.handshake_done),
+        f.immediate_ack,
+        f.max_data,
+        f.max_stream_data,
+        f.max_streams_bidi,
+        f.max_streams_uni,
+        f.new_connection_id,
+        f.new_token,
+        f.path_challenge,
+        f.path_response,
+        f.ping,
+        f.reset_stream,
+        f.retire_connection_id,
+        f.stream_data_blocked,
+        f.streams_blocked_bidi,
+        f.streams_blocked_uni,
+        f.stop_sending,
+        f.stream,
+    ]
+    .iter()
+    .fold(0, |sum, n| sum.saturating_add(*n))
 }
 
 impl Link {
-    fn new(conn: quinn::Connection) -> Result<Self, NetError> {
+    fn new(conn: quinn::Connection, arrivals: Arc<Arrivals>) -> Result<Self, NetError> {
         let peer = conn
             .peer_identity()
             .and_then(|id| {
@@ -543,6 +596,7 @@ impl Link {
             #[cfg(feature = "soft")]
             empty_datagram_space: conn.datagram_send_buffer_space(),
             conn,
+            arrivals,
             peer,
             seq: Default::default(),
             started: Instant::now(),
@@ -619,6 +673,7 @@ impl Link {
     #[must_use]
     pub fn quic_stats(&self) -> QuicStats {
         let s = self.conn.stats();
+        let (socket_packets, socket_bytes) = self.arrivals.total();
         QuicStats {
             app_sent: self.app_sent.load(Ordering::Relaxed),
             app_too_large: self.app_too_large.load(Ordering::Relaxed),
@@ -632,6 +687,15 @@ impl Link {
             congestion_events: s.path.congestion_events,
             cwnd: s.path.cwnd,
             mtu: s.path.current_mtu,
+            socket_packets,
+            socket_bytes,
+            peer_packets: self.arrivals.from(self.remote_addr()),
+            queued_bytes: u64::try_from(
+                crate::tls::DATAGRAM_SEND_BUFFER
+                    .saturating_sub(self.conn.datagram_send_buffer_space()),
+            )
+            .unwrap_or(0),
+            frames_received: frames(&s.frame_rx),
         }
     }
 

@@ -9,6 +9,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -33,10 +34,55 @@ pub struct Heard {
 /// 按暗号登记的探测任务。
 pub type Listeners = Arc<Mutex<HashMap<[u8; 16], mpsc::UnboundedSender<Heard>>>>;
 
+/// 最多分开数几个来源地址。正常只有对端、信令服务器、中继；陌生来源多了就丢掉数得最少的那个。
+const SOURCES: usize = 64;
+
+/// 从套接字读到的 QUIC 包数，在 QUIC 认连接、解密之前数：和连接自己的计数一比，就知道包是没到本机，
+/// 还是到了却没被认出来。我们自己的探测包不算。
+#[derive(Debug, Default)]
+pub struct Arrivals {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    sources: Mutex<HashMap<SocketAddr, u64>>,
+}
+
+impl Arrivals {
+    fn note(&self, from: SocketAddr, packets: u64, bytes: u64) {
+        self.packets.fetch_add(packets, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        if sources.len() >= SOURCES && !sources.contains_key(&from) {
+            let least = sources.iter().min_by_key(|(_, n)| **n).map(|(a, _)| *a);
+            if let Some(least) = least {
+                sources.remove(&least);
+            }
+        }
+        let count = sources.entry(from).or_default();
+        *count = count.saturating_add(packets);
+    }
+
+    /// 累计读到的包数和字节数（整个端口）。
+    #[must_use]
+    pub fn total(&self) -> (u64, u64) {
+        (
+            self.packets.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 累计从 `addr` 读到的包数。
+    #[must_use]
+    pub fn from(&self, addr: SocketAddr) -> u64 {
+        let sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        sources.get(&addr).copied().unwrap_or(0)
+    }
+}
+
 /// 包了一层的套接字。
 pub struct SideChannel {
     inner: Arc<dyn AsyncUdpSocket>,
     listeners: Listeners,
+    arrivals: Arc<Arrivals>,
 }
 
 impl fmt::Debug for SideChannel {
@@ -48,7 +94,17 @@ impl fmt::Debug for SideChannel {
 impl SideChannel {
     /// 包住 `inner`。
     pub fn new(inner: Arc<dyn AsyncUdpSocket>, listeners: Listeners) -> Self {
-        Self { inner, listeners }
+        Self {
+            inner,
+            listeners,
+            arrivals: Arc::default(),
+        }
+    }
+
+    /// 从这个端口读到多少包。
+    #[must_use]
+    pub fn arrivals(&self) -> Arc<Arrivals> {
+        Arc::clone(&self.arrivals)
     }
 
     /// 处理一个探测包；返回 `true` 表示是我们的包（不交给 QUIC）。
@@ -121,6 +177,15 @@ impl AsyncUdpSocket for SideChannel {
                 other @ (Poll::Ready(Err(_)) | Poll::Pending) => return other,
             };
             let kept = filter(bufs, meta, n, |from, data, dst| self.take(from, data, dst));
+            for m in meta.iter().take(kept) {
+                // 合并接收的一批按每个包的长度拆开数
+                let packets = m.len.div_ceil(m.stride.max(1));
+                self.arrivals.note(
+                    canonical(m.addr),
+                    u64::try_from(packets).unwrap_or(u64::MAX),
+                    u64::try_from(m.len).unwrap_or(u64::MAX),
+                );
+            }
             if kept > 0 {
                 return Poll::Ready(Ok(kept));
             }
@@ -228,6 +293,19 @@ mod tests {
         // 全被认领
         let kept = filter(&mut bufs, &mut metas, 1, |_, _, _| true);
         assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn arrivals_are_counted_by_source_and_stay_bounded() {
+        let counts = Arrivals::default();
+        let peer: SocketAddr = "1.2.3.4:5".parse().unwrap();
+        counts.note(peer, 10, 12_000);
+        for port in 0..200 {
+            counts.note(SocketAddr::new([9, 9, 9, 9].into(), port), 1, 50);
+        }
+        assert_eq!(counts.total(), (210, 22_000));
+        assert_eq!(counts.from(peer), 10, "陌生来源再多也不挤掉对端");
+        assert_eq!(counts.sources.lock().unwrap().len(), SOURCES);
     }
 
     #[test]

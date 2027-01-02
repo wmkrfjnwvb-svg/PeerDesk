@@ -58,6 +58,8 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
 ring = "0.17"
 bytes = "1"
+# 数 QUIC 库里的少见事件（密钥轮换、解不开的包），见 src/quicevents.rs；quinn 本来就带着它
+tracing-core = { version = "0.1", default-features = false, features = ["std"] }
 if-addrs = "0.15"
 socket2 = "0.6"
 # 只有客户端要请路由器映射端口（UPnP 要 HTTP 客户端，依赖较多），服务端不编译它。

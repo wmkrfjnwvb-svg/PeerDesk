@@ -86,6 +86,7 @@ pub mod node;
 pub mod portmap;
 pub mod power;
 pub mod punch;
+pub mod quicevents;
 pub mod reason;
 pub mod recorder;
 #[cfg(feature = "session-upload")]

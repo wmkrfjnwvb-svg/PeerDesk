@@ -1457,6 +1457,9 @@ pub async fn run(
                 };
                 crate::note!(info, target: "peerdesk::stats", "{}{ab_label}", crate::diag::quic_line(&last_quic, &quic));
                 last_quic = quic;
+                if let Some(line) = crate::quicevents::take_line() {
+                    crate::note!(info, target: "peerdesk::stats", "{line}{ab_label}");
+                }
                 if let Some(host) = host_stats.as_ref().filter(|_| std::mem::take(&mut host_fresh)) {
                     crate::note!(info, target: "peerdesk::stats", "{}{ab_label}", host.line());
                 }

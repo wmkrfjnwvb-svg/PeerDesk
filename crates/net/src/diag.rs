@@ -231,20 +231,24 @@ impl EncodeWindow {
     }
 }
 
-/// QUIC 层这一秒的变化：应用交了多少、QUIC 实际发了多少（差的是发送缓冲满被挤掉的）、
+/// QUIC 层这一秒的变化：应用交了多少、QUIC 实际发了多少（差的是还排在发送缓冲里的，加上缓冲满了被挤掉的；
+/// 库不单独报后者，所以另写此刻还排着多少）、
 /// 收到多少、应用读了多少（差的是读得慢被丢的）、QUIC 判定网络丢了多少。
+/// 末尾是套接字读到的包：对端发了而这里是 0，就是包没到本机；读到了却没交给这条连接，是 QUIC 没认出来。
 #[must_use]
 pub fn quic_line(prev: &QuicStats, now: &QuicStats) -> String {
     let d = |a: u64, b: u64| b.saturating_sub(a);
     format!(
-        "QUIC 应用交出 {} 个数据报，实际发出 {}（发送缓冲挤掉约 {}，超 MTU {}）；收到 {}，应用读走 {}；\
-         网络丢包 {} 个（{} KB），拥塞事件 {} 次，拥塞窗口 {} KB，UDP 发 {} 收 {}，MTU {}",
+        "QUIC 应用交出 {} 个数据报，实际发出 {}（没发出约 {}，超 MTU {}，此刻还排着 {} KB）；收到 {}，应用读走 {}；\
+         网络丢包 {} 个（{} KB），拥塞事件 {} 次，拥塞窗口 {} KB，UDP 发 {} 收 {}，MTU {}；\
+         套接字读到 {} 个（{} KB），对端地址来的 {} 个，没认出的约 {} 个，解开 {} 帧",
         d(prev.app_sent, now.app_sent),
         d(prev.datagram_frames_sent, now.datagram_frames_sent),
         d(prev.app_sent, now.app_sent)
             .saturating_sub(d(prev.datagram_frames_sent, now.datagram_frames_sent))
             .saturating_sub(d(prev.app_too_large, now.app_too_large)),
         d(prev.app_too_large, now.app_too_large),
+        now.queued_bytes / 1024,
         d(prev.datagram_frames_received, now.datagram_frames_received),
         d(prev.app_read, now.app_read),
         d(prev.lost_packets, now.lost_packets),
@@ -254,6 +258,12 @@ pub fn quic_line(prev: &QuicStats, now: &QuicStats) -> String {
         d(prev.udp_sent, now.udp_sent),
         d(prev.udp_received, now.udp_received),
         now.mtu,
+        d(prev.socket_packets, now.socket_packets),
+        d(prev.socket_bytes, now.socket_bytes) / 1024,
+        d(prev.peer_packets, now.peer_packets),
+        d(prev.peer_packets, now.peer_packets)
+            .saturating_sub(d(prev.udp_received, now.udp_received)),
+        d(prev.frames_received, now.frames_received),
     )
 }
 
@@ -404,13 +414,18 @@ mod tests {
             udp_sent: 95,
             udp_received: 85,
             mtu: 1200,
+            socket_packets: 100,
+            socket_bytes: 50 * 1024,
+            peer_packets: 92,
+            queued_bytes: 3 * 1024,
+            frames_received: 88,
         };
         let line = quic_line(&prev, &now);
         for part in [
-            "应用交出 100 个数据报，实际发出 90（发送缓冲挤掉约 8，超 MTU 2）",
+            "应用交出 100 个数据报，实际发出 90（没发出约 8，超 MTU 2，此刻还排着 3 KB）",
             "收到 80，应用读走 75",
             "网络丢包 5 个（5 KB），拥塞事件 1 次，拥塞窗口 64 KB",
-            "MTU 1200",
+            "MTU 1200；套接字读到 100 个（50 KB），对端地址来的 92 个，没认出的约 7 个，解开 88 帧",
         ] {
             assert!(line.contains(part), "{part} 不在：{line}");
         }
