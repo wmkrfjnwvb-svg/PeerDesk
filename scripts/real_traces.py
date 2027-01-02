@@ -170,10 +170,11 @@ def load(path, manifest):
 
 
 def verdict(s):
-    """达标 True，不达标 False，缺数 None。"""
-    if s["error"] or s["first"] is None or s["max_wait"] is None or s["p95"] is None:
+    """达标 True，不达标 False，缺数 None。起步负载画面不变（最长等待 0、没有 P95），等待两条不考。"""
+    if s["error"] or s["first"] is None or s["max_wait"] is None or s["p95"] is None and s["max_wait"] > 0:
         return None
-    return s["max_wait"] <= 1000 and s["p95"] < 100 and all(x is not None and x <= 500 for x in s["sharp"])
+    waits = s["p95"] is None or s["max_wait"] <= 1000 and s["p95"] < 100
+    return waits and all(x is not None and x <= 500 for x in s["sharp"])
 
 
 def clear(s):
@@ -279,6 +280,15 @@ def main():
 
     head = "| 场 | 最长等待 | 等待 p95 | 冻结 | 变清晰 | 没变清晰 | 发糊 |\n|---|---|---|---|---|---|---|"
     ran = [k for k in keys if not new[k]["error"] and new[k]["max_wait"] is not None]
+    if ran and not any(new[k]["max_wait"] for k in ran):
+        # 起步负载：没有画面变化，按没变清晰、变清晰用时、首图排
+        order = sorted(ran, key=lambda k: (never(new[k]), clear(new[k]) or 0, new[k]["first"] or 1e9), reverse=True)
+        print("\n改后最差的 10 场（起步负载：按没变清晰、变清晰用时、首图）\n\n| 场 | 首图 | 变清晰 | 没变清晰 | 发糊 |\n|---|---|---|---|---|")
+        for k in order[:10]:
+            s, o = new[k], old.get(k)
+            cells = [(f"{f(get(o))}→" if o else "") + f(get(s)) for get in (lambda x: x["first"], clear, never, lambda x: x["blur"])]
+            print(f"| {s['name'][:10]} | " + " | ".join(cells) + " |")
+        return
     if old:
         diff = [(new[k]["max_wait"] - old[k]["max_wait"], k) for k in ran
                 if k in old and not old[k]["error"] and old[k]["max_wait"] is not None]
