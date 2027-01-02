@@ -73,6 +73,7 @@ data class UiState(
     val reduceMotion: Boolean = false,
     /** 会话结束后上传诊断日志。 */
     val logUpload: Boolean = true,
+    val compatDecoder: Boolean = false,
     val tool: ToolSession? = null,
     val nextTool: DeviceAction? = null,
     val saveFailed: Boolean = false,
@@ -254,6 +255,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             appearance = Appearance.entries.find { it.name == prefs.getString(KEY_THEME, null) } ?: Appearance.System,
             reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false),
             logUpload = LogUpload.enabled(app.filesDir),
+            compatDecoder = CompatDecoder.enabled(app.filesDir),
             mouseExpanded = prefs.getBoolean(KEY_MOUSE_EXPANDED, false),
             mouseFx = prefs.getFloat(KEY_MOUSE_FX, MOUSE_DEFAULT_FX),
             mouseFy = prefs.getFloat(KEY_MOUSE_FY, MOUSE_DEFAULT_FY),
@@ -323,6 +325,12 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun setLogUpload(enabled: Boolean) {
         val now = LogUpload.set(getApplication<Application>().filesDir, enabled)
         _ui.update { it.copy(logUpload = now) }
+    }
+
+    /** 下一次连接起生效。 */
+    fun setCompatDecoder(enabled: Boolean) {
+        val now = CompatDecoder.set(getApplication<Application>().filesDir, enabled)
+        _ui.update { it.copy(compatDecoder = now) }
     }
 
     fun theme(mode: Appearance) {

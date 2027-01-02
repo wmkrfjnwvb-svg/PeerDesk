@@ -239,6 +239,11 @@ class ProductUiTest {
         check(marker.exists())
         text(R.string.privacy_diagnostics).performClick().assertIsOn()
         check(!marker.exists())
+        val compat = java.io.File(files, "decoder-compat")
+        text(R.string.compat_decoder).performScrollTo().assertIsOff().performClick().assertIsOn()
+        check(compat.exists())
+        text(R.string.compat_decoder).performClick().assertIsOff()
+        check(!compat.exists())
         text(R.string.privacy_policy).performScrollTo().performClick()
         text(R.string.privacy_diagnostics_text).performScrollTo().assertIsDisplayed()
     }

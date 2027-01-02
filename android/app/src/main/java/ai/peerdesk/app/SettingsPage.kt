@@ -332,6 +332,8 @@ private fun AboutApp(ui: UiState, vm: PeerDeskViewModel) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
             SwitchRow(R.string.privacy_diagnostics, R.string.privacy_diagnostics_note, ui.logUpload, vm::setLogUpload)
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
+            SwitchRow(R.string.compat_decoder, R.string.compat_decoder_note, ui.compatDecoder, vm::setCompatDecoder)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .18f))
             LinkRow(R.drawable.ic_visit, R.string.mobile_website, PeerDeskSite.WEBSITE_HOST) {
                 open(PeerDeskSite.WEBSITE)
             }
