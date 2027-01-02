@@ -308,7 +308,10 @@ fn the_upload_switch_reports_what_is_really_saved() {
     let text = CString::new(dir.to_str().unwrap()).unwrap();
     // SAFETY: Every string outlives its call.
     unsafe {
-        assert!(pd_log_upload_enabled(text.as_ptr()));
+        assert_eq!(
+            pd_log_upload_enabled(text.as_ptr()),
+            peerdesk_net::sessionlog::DEFAULT_ON
+        );
         assert!(!pd_set_log_upload(text.as_ptr(), false));
         assert!(!pd_log_upload_enabled(text.as_ptr()));
         assert!(dir.join("log-upload-off").exists());

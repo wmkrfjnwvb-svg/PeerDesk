@@ -1,7 +1,7 @@
 //! 会话结束后上传诊断日志（桌面端和手机端共用）：把这次会话时间窗口里的日志行（已脱敏）和会话记录（`.pdsr`）压缩后传给本机登记的服务器，
 //! 用来找出卡顿、连接问题的原因。
 //!
-//! - 开关：默认开；数据目录里有 `log-upload-off` 这个空文件就是关（和 `diag_record` 的开关同一个做法）。
+//! - 开关：默认开（iOS 默认关，见 [`DEFAULT_ON`]）；数据目录里有 `log-upload-off` 这个空文件就是关（和 `diag_record` 的开关同一个做法）。
 //! - 时间窗口：会话开始前 30 秒到结束后 5 秒（前面多带一点，连接阶段的日志在会话“开始”之前）。
 //! - 上传在后台线程里做，有超时，不挡会话收尾和界面；服务端明确限频时才延后重试，同一窗口最多再试两次。
 //!   老服务器不认识这种上传，记一行“服务器不支持上传日志，需要更新服务器”，同一个服务器本次运行不再试。
@@ -29,6 +29,8 @@ pub const RECORDS_DIR: &str = "records";
 pub const RECORDS_OFF_FILE: &str = "records-off";
 /// 关闭上传的标记文件名（在数据目录里）。
 pub const OFF_FILE: &str = "log-upload-off";
+/// 用户明确打开上传的标记文件名。只有默认不传的平台看它。
+pub const ON_FILE: &str = "log-upload-on";
 /// 窗口：会话开始前多带多久的日志。
 pub const BEFORE: Duration = Duration::from_secs(30);
 /// 窗口：会话结束后多带多久的日志。
@@ -36,11 +38,19 @@ pub const AFTER: Duration = Duration::from_secs(5);
 /// 整次上传（连接、传输、等确认）最多花多久。
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 用户没选过时传不传。iOS 应用里还没有说明和开关，先不传，用户打开才传；其他平台有，默认传。
+pub const DEFAULT_ON: bool = !cfg!(target_os = "ios");
+
 /// 上传是不是开着。
 #[must_use]
 pub fn enabled(data_dir: &Path) -> bool {
+    enabled_with(data_dir, DEFAULT_ON)
+}
+
+fn enabled_with(data_dir: &Path, default_on: bool) -> bool {
     // 无法确认用户选择时先不传。
-    matches!(data_dir.join(OFF_FILE).try_exists(), Ok(false))
+    let exists = |name| data_dir.join(name).try_exists();
+    matches!(exists(OFF_FILE), Ok(false)) && (default_on || matches!(exists(ON_FILE), Ok(true)))
 }
 
 /// 打开或关闭普通会话日志。异常摘要使用独立的定长字段，不读取普通日志。
@@ -48,8 +58,16 @@ pub fn enabled(data_dir: &Path) -> bool {
 /// # Errors
 /// 写标记文件失败。
 pub fn set_enabled(data_dir: &Path, on: bool) -> std::io::Result<()> {
+    set_enabled_with(data_dir, on, DEFAULT_ON)
+}
+
+fn set_enabled_with(data_dir: &Path, on: bool, default_on: bool) -> std::io::Result<()> {
     let marker = data_dir.join(OFF_FILE);
     if on {
+        if !default_on {
+            std::fs::create_dir_all(data_dir)?;
+            std::fs::write(data_dir.join(ON_FILE), b"")?;
+        }
         match std::fs::remove_file(&marker) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             Ok(()) | Err(_) => Ok(()),

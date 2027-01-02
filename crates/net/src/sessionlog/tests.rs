@@ -62,6 +62,21 @@ fn the_switch_defaults_to_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// iOS 上默认不传：没有用户的选择就不传，打开才传，关掉以后又不传。
+#[test]
+fn a_platform_without_the_disclosure_uploads_only_after_opting_in() {
+    assert_eq!(DEFAULT_ON, !cfg!(target_os = "ios"));
+    let dir = temp("opt-in").join("fresh");
+    assert!(!enabled_with(&dir, false) && enabled_with(&dir, true));
+    set_enabled_with(&dir, true, false).unwrap();
+    assert!(enabled_with(&dir, false));
+    set_enabled_with(&dir, false, false).unwrap();
+    assert!(!enabled_with(&dir, false) && !enabled_with(&dir, true));
+    set_enabled_with(&dir, true, false).unwrap();
+    assert!(enabled_with(&dir, false));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn window_id_and_range() {
     assert_eq!(window().id(Role::Host), "20261207T083000Z-host");

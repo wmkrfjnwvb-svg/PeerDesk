@@ -1,7 +1,7 @@
 //! 手机端会话结束后上传诊断日志：和桌面端同一套逻辑（`peerdesk_net::sessionlog`：取窗口、脱敏、压缩、限时、限次重试），
 //! 角色是控制端。传给这次会话用的服务器，被控端登记在同一台上，两端的日志按时间和会话号对得上。
 //!
-//! 开关和桌面端同一个标记文件（数据目录里的 `log-upload-off`），默认开；界面经 [`set_enabled`] 改。
+//! 开关和桌面端同一个标记文件（数据目录里的 `log-upload-off`），默认开，iOS 默认关；界面经 [`set_enabled`] 改。
 //! 只有看画面的会话传；文件、终端这类工具会话不写会话记录，也不传。
 
 use std::path::Path;
@@ -24,7 +24,7 @@ pub fn build_info() -> String {
     sessionlog::build_text(env!("CARGO_PKG_VERSION"), COMMIT)
 }
 
-/// 上传是不是开着（默认开；读不出来时当作关）。
+/// 上传是不是开着（默认见 [`sessionlog::DEFAULT_ON`]；读不出来时当作关）。
 #[must_use]
 pub fn enabled(data_dir: &Path) -> bool {
     sessionlog::enabled(data_dir)
@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn the_switch_is_the_desktop_marker_and_failures_are_reported() {
         let dir = temp("switch");
-        assert!(enabled(&dir), "默认开");
+        assert_eq!(enabled(&dir), sessionlog::DEFAULT_ON);
         assert!(set_enabled(&dir, false));
         assert!(!enabled(&dir) && dir.join("log-upload-off").exists());
         assert!(set_enabled(&dir, true) && enabled(&dir));
