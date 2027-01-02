@@ -12,6 +12,11 @@
 //!   上限 [`MAX_WINDOW`]。媒体层按估计节奏发送时在途量约等于一个往返的量，远低于窗口，QUIC 不挡；
 //!   只有媒体层的估计严重出错（发得比网络能送的快好几倍）时才拦住，防止把队列堆满。
 //! - 送达速率取最近 [`RATE_MEMORY`] 里的最大值，网络变好时窗口跟着放大；
+//! - 没东西可发时量到的送达速率只说明链路至少有这么快（BBR 草案的 app-limited 样本）：只能放大窗口，不能收。
+//!   打字时每秒几十 KB，以前十秒后窗口就收到下限，换窗口的大画面先被自己的窗口挡住
+//!   （2027-01-02 实机 05:44:20、05:49:53）。窗口真被顶满时量到的才是链路，照样收；
+//! - 往返取最近 [`RATE_MEMORY`] 到两倍之内的最小值，不含自己排的队。以前用平滑往返：队排得越长窗口越大、
+//!   窗口越大队越长，1.5 Mbps 的链路上按 20 Mbps 硬发，窗口涨到 1.2 MB、排 6 秒的队，等于没拦；
 //! - 单个丢包不收窗口：Wi-Fi 的随机丢包不是拥塞，丢没丢由媒体层判断（重传、纠错、码率控制）；
 //! - 持续拥塞（RFC 9002 的 persistent congestion：好几个往返一个确认都没有）时窗口减半。
 //!
@@ -40,10 +45,14 @@ pub struct SafetyWindow {
     window: u64,
     /// 这一段时间里确认的字节数和起点。
     acked: u64,
+    /// 这一段里有没有哪个确认到的时候没东西可发。
+    idle: bool,
     sample_start: Option<Instant>,
     /// 最近一段时间里最大的送达速率（字节每秒）和测到的时刻。
     best: Option<(u64, Instant)>,
-    srtt: Duration,
+    /// 这一段和上一段 [`RATE_MEMORY`] 里最小的往返，和这一段的起点。
+    rtt: [Duration; 2],
+    rtt_since: Option<Instant>,
 }
 
 impl Default for SafetyWindow {
@@ -59,9 +68,11 @@ impl SafetyWindow {
         Self {
             window: INITIAL_WINDOW,
             acked: 0,
+            idle: false,
             sample_start: None,
             best: None,
-            srtt: MIN_RTT,
+            rtt: [Duration::MAX; 2],
+            rtt_since: None,
         }
     }
 
@@ -71,13 +82,14 @@ impl SafetyWindow {
         self.window
     }
 
-    /// 收到确认：`bytes` 字节送达，当前平滑往返时间 `srtt`。
-    pub fn on_ack(&mut self, now: Instant, bytes: u64, srtt: Duration) {
-        self.srtt = srtt.max(MIN_RTT);
+    /// 收到确认：`bytes` 字节送达，当前平滑往返时间 `srtt`；`app_limited` 是这时没东西可发（不是被窗口挡住）。
+    pub fn on_ack(&mut self, now: Instant, bytes: u64, srtt: Duration, app_limited: bool) {
+        let rtt = self.base_rtt(now, srtt);
         let start = *self.sample_start.get_or_insert(now);
         self.acked = self.acked.saturating_add(bytes);
+        self.idle |= app_limited;
         let span = now.saturating_duration_since(start);
-        if span < MIN_SAMPLE.max(self.srtt) {
+        if span < MIN_SAMPLE.max(rtt) {
             return;
         }
         let rate = u64::try_from(
@@ -86,16 +98,33 @@ impl SafetyWindow {
         .unwrap_or(u64::MAX);
         self.acked = 0;
         self.sample_start = Some(now);
-        let keep = self
-            .best
-            .filter(|(r, at)| *r >= rate && now.saturating_duration_since(*at) < RATE_MEMORY);
+        let idle = std::mem::take(&mut self.idle);
+        let keep = self.best.filter(|(r, at)| {
+            *r >= rate && (idle || now.saturating_duration_since(*at) < RATE_MEMORY)
+        });
         self.best = keep.or(Some((rate, now)));
         let best = self.best.map_or(0, |(r, _)| r);
-        let bdp = u64::try_from(u128::from(best).saturating_mul(self.srtt.as_micros()) / 1_000_000)
+        let bdp = u64::try_from(u128::from(best).saturating_mul(rtt.as_micros()) / 1_000_000)
             .unwrap_or(u64::MAX);
-        self.window = bdp
+        let window = bdp
             .saturating_mul(BDP_MULTIPLE)
             .clamp(MIN_WINDOW, MAX_WINDOW);
+        self.window = if idle {
+            self.window.max(window)
+        } else {
+            window
+        };
+    }
+
+    /// 不含排队的往返。
+    fn base_rtt(&mut self, now: Instant, srtt: Duration) -> Duration {
+        let since = *self.rtt_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= RATE_MEMORY {
+            self.rtt = [Duration::MAX, self.rtt[0]];
+            self.rtt_since = Some(now);
+        }
+        self.rtt[0] = self.rtt[0].min(srtt);
+        self.rtt[0].min(self.rtt[1]).max(MIN_RTT)
     }
 
     /// QUIC 判定了拥塞事件。只有持续拥塞才收窗口（减半），单个丢包不管。
@@ -119,10 +148,10 @@ impl quinn::congestion::Controller for SafetyNet {
         now: Instant,
         _sent: Instant,
         bytes: u64,
-        _app_limited: bool,
+        app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        self.inner.on_ack(now, bytes, rtt.get());
+        self.inner.on_ack(now, bytes, rtt.get(), app_limited);
     }
 
     fn on_congestion_event(
@@ -185,7 +214,7 @@ mod tests {
         let mut now = start;
         for _ in 0..secs * 100 {
             now += 10 * MS;
-            w.on_ack(now, bps / 8 / 100, rtt);
+            w.on_ack(now, bps / 8 / 100, rtt, false);
         }
         now
     }
@@ -212,6 +241,36 @@ mod tests {
         assert!(w.window() > MIN_WINDOW, "还记着之前的速率");
         deliver(&mut w, now, 2_000_000, 40 * MS, 11);
         assert_eq!(w.window(), MIN_WINDOW, "{}", w.window());
+    }
+
+    #[test]
+    fn having_little_to_send_never_shrinks_the_window() {
+        let mut w = SafetyWindow::default();
+        let mut now = Instant::now();
+        // 打字三十秒：每 30 毫秒一个小包
+        for _ in 0..1_000 {
+            now += 30 * MS;
+            w.on_ack(now, 300, 40 * MS, true);
+        }
+        assert_eq!(w.window(), INITIAL_WINDOW);
+        // 没顶满时量到更快的速率，照样放大
+        w.on_ack(now + 60 * MS, 2_000_000, 40 * MS, true);
+        assert!(w.window() > INITIAL_WINDOW);
+        // 之后窗口真被顶满、只送得了 1 Mbps：记着的快速率过期后收到下限
+        deliver(&mut w, now + 60 * MS, 1_000_000, 40 * MS, 12);
+        assert_eq!(w.window(), MIN_WINDOW);
+    }
+
+    #[test]
+    fn the_queue_we_build_does_not_widen_the_window() {
+        let mut w = SafetyWindow::default();
+        let now = deliver(&mut w, Instant::now(), 10_000_000, 40 * MS, 2);
+        let before = w.window();
+        let now = deliver(&mut w, now, 10_000_000, 400 * MS, 8);
+        assert_eq!(w.window(), before, "往返变长是自己排的队");
+        // 换了一条远的路，往返一直是这么长：最多两段之后跟上
+        deliver(&mut w, now, 10_000_000, 120 * MS, 22);
+        assert!(w.window() >= before * 2, "{} {before}", w.window());
     }
 
     #[test]
