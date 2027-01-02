@@ -376,6 +376,8 @@ holdout 是 1,982 通留出通话的同样派生窗口（2027-01-02 用 `scripts
 - **已修改**：
   - 去掉了位置列（latitude、longitude、compassDirection）；
   - 转成仿真轨迹：步行、开车各取最长的 4 次测量（步行前 600 秒），只留每秒的下行吞吐和是否在 5G。
+  - 2027-01-02：其余 110 次测量整段转出，同样三列。
+- 官方压缩包链接（项目负责人提供，https://networking.umn.edu/lumos5g 页面上的下载链接，2027-01-02 取用核对）：https://drive.google.com/file/d/1spFuxOe5VFyWOHdeJsBeHPHbHiGidw22/view
 
 ## 5Gophers 1.0（仓库自带的 5G 吞吐和毫米波延迟）
 
@@ -388,6 +390,9 @@ holdout 是 1,982 通留出通话的同样派生窗口（2027-01-02 用 `scripts
 - 许可：Creative Commons Attribution 4.0 International（CC BY 4.0，https://creativecommons.org/licenses/by/4.0/），原文见那个目录下的 `LICENSE`。
 - **已修改**：转成仿真轨迹：三家运营商开车的两条拆成每家一个文件、只留每秒的下行吞吐；步行的一条只留每秒的下行吞吐、
   是否在 5G、是否切换；毫米波 ping 只取 5G 到第一跳的 10 条，只留每个探测的往返。
+  2027-01-02：其余时间序列也转出（静止吞吐 120 次、ping 24 条、视距 94 次、遮挡 2 次、朝向 18 次、距离 60 次），
+  只留每秒吞吐或每个探测的往返；遮挡两条另留在不在 5G、切换、遮挡物。
+- 官方压缩包链接（项目负责人提供，https://networking.umn.edu/5gophers 页面上的下载链接，2027-01-02 取用核对）：https://drive.google.com/file/d/1lmyDBMJEK9aCGcbd9CxHyDu4hxvyLyif/view
 
 ## cros-codecs、cros-libva（Linux 硬件编解码、Windows 硬解的解析器，编译进客户端）
 

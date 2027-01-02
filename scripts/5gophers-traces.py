@@ -3,6 +3,7 @@
 
 用法：scripts/5gophers-traces.py <解开的 5Gophers-v1.0 目录> <输出目录>
 （解开：tar -xJf docs/research/data/5gophers/5gophers-v1.0.tar.xz -C <空目录>）
+加 --all：默认那些文件之外，再转出其余的时间序列（见 extras()），默认文件的名字和内容不变。
 
 做了什么（改动写进每个文件的头注释，CC BY 4.0 要求注明修改）：
 - All-Carriers/03-User-Mobility/car-driving-trace-1/2：三家运营商同时开车测的每秒下行吞吐（8 条 TCP 的合计），
@@ -27,7 +28,110 @@ def kbps(mbps):
     return round(float(mbps) * 1000)
 
 
+def load(path):
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def groups(rows, *keys):
+    out = {}
+    for r in rows:
+        out.setdefault(tuple(r[k] for k in keys), []).append(r)
+    return out
+
+
+def per_second(rows, value):
+    """按 seq_num 排成每秒一个值：第一个样本记作第 0 秒，缺的秒沿用上一秒。"""
+    by = {}
+    first = min(int(r["seq_num"]) for r in rows)
+    for r in rows:
+        by.setdefault(int(r["seq_num"]) - first, value(r))
+    out, last = [], None
+    for s in range(max(by) + 1):
+        last = by.get(s, last)
+        out.append(last)
+    return out
+
+
+def series_file(dst, name, title, header, lines):
+    with open(os.path.join(dst, name), "w") as f:
+        f.write(f"# {CITE}，{title}\n# 已修改：{header}；转换：scripts/5gophers-traces.py\n")
+        for line in lines:
+            f.write(line + "\n")
+    print(name, len(lines) - 1)
+
+
+def throughput(dst, name, title, rows):
+    values = per_second(rows, lambda r: kbps(r["throughput_mbps"]))
+    series_file(
+        dst, name, f"{title}，{len(values)} 秒",
+        "只留每秒的下行吞吐（kbit/s）；秒从 0 起（按 seq_num），缺的秒沿用上一秒",
+        ["# 秒,下行kbps"] + [f"{s},{v}" for s, v in enumerate(values)],
+    )
+
+
+def ping(dst, name, title, rows, order):
+    rows = sorted(rows, key=lambda r: int(r[order]))
+    series_file(
+        dst, name, f"{title}，{len(rows)} 个",
+        "只留每个探测的往返（微秒）",
+        ["# 第几个,往返微秒"] + [f"{i},{round(float(r['rtt_in_ms']) * 1000)}" for i, r in enumerate(rows)],
+    )
+
+
+def extras(src, dst):
+    """默认子集之外的全部时间序列。不转：02-Round-Trip-Times（没有序号和分组，不是时间序列）、
+    08–10（网页和下载耗时，不是链路序列）。"""
+    rows = load(os.path.join(src, "All-Carriers", "01-Throughput", "data.csv"))
+    for (carrier, n, where, run), g in groups(rows, "carrier", "num_tcp_conn", "server_location", "run_num").items():
+        east_west = where.split("-")[1].lower()
+        throughput(dst, f"5gophers-thr-{carrier.lower()}-{n}tcp-{east_west}-run{int(run):03}.csv",
+                   f"All-Carriers/01-Throughput（{carrier}、{n} 条 TCP、服务器 {where}、测量 {run}）", g)
+    mm = os.path.join(src, "mmWave-only")
+    rows = load(os.path.join(mm, "03-UE-Panel (LoS Tests)", "data.csv"))
+    for (proto, n, where, radio, run), g in groups(rows, "protocol", "num_tcp_conn", "location", "radio_type",
+                                                   "run_num").items():
+        title = f"mmWave-only/03-UE-Panel（视距、地点 {where}、{radio}、测量 {run}"
+        if proto == "ICMP":
+            ping(dst, f"5gophers-los-ping-{radio.lower()}-{where.lower()}-run{int(run):03}.csv",
+                 title + "、ICMP）", g, "seq_num")
+        else:
+            conns = int(float(n))
+            throughput(dst, f"5gophers-los-{radio.lower()}-{where.lower()}-{conns}tcp-run{int(run):03}.csv",
+                       title + f"、{conns} 条 TCP）", g)
+    for name, short in (("data-locationA-(with-multipath).csv", "a-multipath"),
+                        ("data-locationC-(no-multipath).csv", "c-nomultipath")):
+        g = load(os.path.join(mm, "05-UE-Panel (NLoS Tests)", name))
+        values = per_second(g, lambda r: (kbps(r["throughput_mbps"]), 1 if r["radio_type"] == "5G" else 0,
+                                          1 if r["primitive_handoff_type"] else 0, r["obstruction_type"] or "-"))
+        series_file(
+            dst, f"5gophers-nlos-{short}.csv", f"mmWave-only/05-UE-Panel（{name}，遮挡测试），{len(values)} 秒",
+            "只留每秒的下行吞吐（kbit/s）、在不在 5G、这一秒有没有切换、遮挡物（hand 手、human 人、- 没有）",
+            ["# 秒,下行kbps,在5G,切换,遮挡"] + [f"{s},{v[0]},{v[1]},{v[2]},{v[3]}" for s, v in enumerate(values)],
+        )
+    rows = load(os.path.join(mm, "06-UE-Panel (Orientation Tests)", "data.csv"))
+    for (angle, run), g in groups(rows, "orientation_angle_in_degrees", "run_num").items():
+        throughput(dst, f"5gophers-orientation-{angle}deg-run{int(run):03}.csv",
+                   f"mmWave-only/06-UE-Panel（手机朝向偏 {angle} 度、测量 {run}）", g)
+    rows = load(os.path.join(mm, "07-UE-Panel (Distance Tests)", "data.csv"))
+    for (dist, n, run), g in groups(rows, "distance_in_meters", "num_tcp_conn", "run_num").items():
+        metres = int(float(dist))
+        throughput(dst, f"5gophers-distance-{metres}m-{n}tcp-run{int(run):03}.csv",
+                   f"mmWave-only/07-UE-Panel（距离 {metres} 米、{n} 条 TCP、测量 {run}）", g)
+    for p in sorted(glob.glob(os.path.join(mm, "04-Ping-Traces (Latency Tests)", "*.log"))):
+        rows = load(p)
+        head = rows[0]
+        if head["network_type"] == "5G" and head["target_server"] == "First-Hop":
+            continue
+        target = {"First-Hop": "firsthop", "US-East": "east", "US-West": "west"}[head["target_server"]]
+        num = os.path.splitext(os.path.basename(p))[0].rsplit("-", 1)[1]
+        ping(dst, f"5gophers-ping-{head['network_type'].lower()}-{target}-t{num}.csv",
+             f"mmWave-only/04-Ping-Traces/{os.path.basename(p)}（{head['network_type']}、地点 {head['ue_location']}、"
+             f"目标 {head['target_server']}）", rows, "probe_num")
+
+
 def main():
+    everything = "--all" in sys.argv[3:]
     src, dst = sys.argv[1], sys.argv[2]
     os.makedirs(dst, exist_ok=True)
     mob = os.path.join(src, "All-Carriers", "03-User-Mobility")
@@ -97,6 +201,8 @@ def main():
             for i, r in enumerate(rows):
                 f.write(f"{i},{round(float(r['rtt_in_ms']) * 1000)}\n")
         print(out, len(rows))
+    if everything:
+        extras(src, dst)
 
 
 if __name__ == "__main__":
