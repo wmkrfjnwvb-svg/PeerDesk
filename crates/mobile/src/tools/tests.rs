@@ -185,6 +185,7 @@ async fn authentication_and_tool_permissions_are_separate() {
 fn tool_connections_keep_their_route_and_picture_upgrades_as_before() {
     for purpose in [Purpose::FILES, Purpose::TERMINAL] {
         let tools = Env {
+            renewal: None,
             directory: PathBuf::new(),
             link: mpsc::unbounded_channel().0,
             purpose,
@@ -249,6 +250,7 @@ async fn terminal_stream_has_input_resize_ack_and_explicit_close() {
     let (commands, rx) = mpsc::channel(8);
     let (stop, cancel) = watch::channel(false);
     let mut worker = Worker {
+        renewal: None,
         events: Events::default(),
         commands: rx,
         stop: cancel,
@@ -258,6 +260,7 @@ async fn terminal_stream_has_input_resize_ack_and_explicit_close() {
         events: worker.events.clone(),
         stop,
         terminal: true,
+        renewal: None,
     };
     let task = tokio::spawn(async move { terminal::run(&link, &mut worker).await });
     tokio::time::timeout(WAIT, async {
@@ -374,4 +377,67 @@ async fn cancelling_a_transfer_leaves_the_authenticated_browser_available() {
         tokio::time::timeout(WAIT, host).await.unwrap().unwrap(),
         Some(Purpose::FILES)
     );
+}
+
+/// 实机问题（2027-01-02）：同账号画面会话开了几分钟再切到文件、终端，手里的授权已经过期，只会得到“密码错误”。
+/// 被拒绝后向界面要一张新的，在同一次连接里用它接上；要不到时说清楚是授权问题。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_opened_with_an_expired_grant_asks_for_a_new_one() {
+    let ticket = |slot: u8, fill: &str| format!("p{slot}.{}", fill.repeat(64));
+    for terminal in [false, true] {
+        for renewed in [true, false] {
+            let sandbox = Sandbox::create(&format!("grant-{terminal}-{renewed}"));
+            let policy = Policy::recommended();
+            let id = Identity::generate().unwrap();
+            let node = Node::bind(any(), &id, &policy).unwrap();
+            let (addr, pin) = (node.local_addr().unwrap(), Some(id.fingerprint()));
+            let incoming = sandbox.make("incoming");
+            let lease = [ticket(1, "c"), ticket(0, "d")];
+            let host = tokio::spawn(async move {
+                let mut passed = Vec::new();
+                loop {
+                    let link = node.accept().await.unwrap().unwrap();
+                    let session = SessionConfig {
+                        device_id: id.device_id(),
+                        region: String::new(),
+                        caps: Caps::FILE_BROWSE.with(Caps::TRANSPORT_CC),
+                        policy: policy.clone(),
+                        auth: Auth::Password("test-password".to_owned()),
+                        binding: Vec::new(),
+                    };
+                    let mut options = HostOptions::new(session, 30, incoming.clone());
+                    options.peer_lease = host::PeerLease::new(lease.clone(), 60);
+                    options.permissions.files = true;
+                    let admitted =
+                        host::admit(link, options, |_| std::future::ready(Ok::<(), String>(())))
+                            .await;
+                    if let Ok(Admission::Accepted(accepted, ())) = admitted {
+                        passed.push(true);
+                        let _ = accepted.serve_quiet().await;
+                        return passed;
+                    }
+                    passed.push(false);
+                }
+            });
+            let tool = ToolSession::start_with(
+                sandbox.make("identity"),
+                move || Ok(ViewTarget::Addr { addr, pin }),
+                ticket(0, "a"),
+                terminal,
+            );
+            next(&tool, "credential_needed").await;
+            tool.credential(renewed.then(|| ticket(1, "c")));
+            if renewed {
+                next(&tool, "ready").await;
+                drop(tool);
+                let passed = tokio::time::timeout(WAIT, host).await.unwrap().unwrap();
+                assert_eq!(passed, [false, true]);
+            } else {
+                let ended = next(&tool, "ended").await;
+                assert!(ended.contains("同账号连接授权失败"), "{ended}");
+                assert!(!ended.contains("密码错误"), "{ended}");
+                host.abort();
+            }
+        }
+    }
 }

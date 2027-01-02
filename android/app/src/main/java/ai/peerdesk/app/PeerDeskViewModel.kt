@@ -539,12 +539,17 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     /** 网络请求不能占住事件线程。没取到也要回话，核心据此说明原因，不会一直等。 */
     private fun renewGrant() {
         val ns = session ?: return
+        renewGrant { ns.credential(it) }
+    }
+
+    /** 画面、文件、终端共用。[reply] 在后台线程上调，空串表示没取到。 */
+    internal fun renewGrant(reply: (String) -> Unit) {
         val current = _ui.value.peerAccess
         viewModelScope.launch(Dispatchers.IO) {
             val client = AccountService.get(getApplication())
             val fresh = freshGrant(current, client.currentProfile(), client::peerAccess)
             if (fresh != null) _ui.update { if (it.peerAccess === current) it.copy(peerAccess = fresh) else it }
-            ns.credential(fresh?.ticket.orEmpty())
+            reply(fresh?.ticket.orEmpty())
         }
     }
 

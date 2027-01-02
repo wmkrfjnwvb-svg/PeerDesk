@@ -130,6 +130,8 @@ final class ToolSession: ObservableObject {
     private var pendingTrail: [String]?
     private var creatingIn: String?
     private var handle: OpaquePointer?
+    /// Obtains a new same-account ticket, or "" when that is not possible.
+    var renewGrant: (() async -> String)?
     private var timer: Timer?
     private let decoder = JSONDecoder()
     private var lastSize: TerminalGrid?
@@ -277,6 +279,15 @@ final class ToolSession: ObservableObject {
             // while the page is open. Explicit close, lock and background clear it.
             let hasOutput = screen?.text.contains { !$0.isWhitespace } == true
             finish(keepLastFrame: canType && hasOutput)
+        case .credentialNeeded:
+            guard let old = handle else { return }
+            guard let renewGrant else { pd_tool_credential(old, ""); return }
+            Task { [weak self] in
+                let ticket = await renewGrant()
+                // The tool may have closed meanwhile; never touch a released handle.
+                guard let self, self.handle == old else { return }
+                pd_tool_credential(old, ticket)
+            }
         case .unknown: break
         }
     }

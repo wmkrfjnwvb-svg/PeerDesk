@@ -31,6 +31,7 @@ enum SessionEvent: Decodable {
     case reconnecting(Int)
     case viewOnly(Bool)
     case notice(String)
+    case credentialNeeded
     case ended(Bool, String?)
     case unknown
 
@@ -56,6 +57,8 @@ enum SessionEvent: Decodable {
             self = .viewOnly(try fields.decode(Bool.self, forKey: .restricted))
         case "notice":
             self = .notice(try fields.decodeIfPresent(String.self, forKey: .text) ?? "")
+        case "credential_needed":
+            self = .credentialNeeded
         case "ended":
             self = .ended(try fields.decodeIfPresent(Bool.self, forKey: .ok) ?? false,
                           try fields.decodeIfPresent(String.self, forKey: .text))

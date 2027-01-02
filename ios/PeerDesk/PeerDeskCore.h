@@ -42,6 +42,8 @@ bool pd_set_log_upload(const char *directory, bool enabled);
 PDHandle *pd_start(const char *directory, const char *server, const char *code, const char *password, const char *relay, const char *pin,
                    uintptr_t renderer, PDPresent present, PDRelease release);
 char *pd_poll(const PDHandle *);
+// Answers a credential_needed event with a new same-account ticket, or "" if none could be obtained.
+void pd_credential(const PDHandle *, const char *ticket);
 // Accepted requests finish through a connected or switch_failed poll event.
 bool pd_switch_route(PDHandle *, bool relay);
 bool pd_view_only(PDHandle *, bool enabled);
@@ -59,4 +61,5 @@ PDTool *pd_tool_start(const char *directory, const char *server, const char *cod
                       bool terminal);
 bool pd_tool_send(PDTool *, const char *op, const char *a, const char *b, const char *c);
 char *pd_tool_poll(PDTool *);
+void pd_tool_credential(const PDTool *, const char *ticket);
 void pd_tool_stop(PDTool *);

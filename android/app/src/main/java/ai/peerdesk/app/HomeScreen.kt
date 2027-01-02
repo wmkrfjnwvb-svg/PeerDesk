@@ -78,7 +78,8 @@ internal fun HomeScreen(ui: UiState, vm: PeerDeskViewModel, account: AccountMode
         val model = androidx.lifecycle.viewmodel.compose.viewModel<MobileToolModel>()
         DisposableEffect(model, tool) {
             model.onCompleted = { name, upload, uri -> vm.completed(tool, name, upload, uri) }
-            onDispose { model.onCompleted = null }
+            model.onCredential = vm::renewGrant
+            onDispose { model.onCompleted = null; model.onCredential = null }
         }
         MobileToolsScreen(
             ui.server.trim(), ui.code, ui.connectionSecret, tool.action == DeviceAction.Terminal,

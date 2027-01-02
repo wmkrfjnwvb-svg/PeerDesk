@@ -215,6 +215,23 @@ extern "system" fn Java_ai_peerdesk_app_ToolNative_send<'a>(
             .is_some_and(|s| s.send(&op, &a, &b, &c)),
     )
 }
+/// 交回 `credential_needed` 事件要的新授权；空串表示没取到。
+#[no_mangle]
+extern "system" fn Java_ai_peerdesk_app_ToolNative_credential<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: jlong,
+    ticket: JString<'a>,
+) {
+    let ticket = read(&mut env, &ticket).filter(|t| !t.is_empty());
+    if let Some(tool) = TOOLS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+    {
+        tool.credential(ticket);
+    }
+}
 #[no_mangle]
 extern "system" fn Java_ai_peerdesk_app_ToolNative_poll(
     env: JNIEnv<'_>,

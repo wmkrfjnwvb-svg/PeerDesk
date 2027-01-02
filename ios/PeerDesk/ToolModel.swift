@@ -138,7 +138,7 @@ struct RemoteEntry: Decodable, Identifiable {
 enum ToolEvent: Decodable {
     case verified(String), ready, places([RemotePlace]), listing(String, [RemoteEntry], Bool), created(String)
     case progress(UInt64, UInt64), uploaded(String), downloaded(String, String)
-    case screen(TerminalFrame), error(String), ended(String), unknown
+    case screen(TerminalFrame), error(String), ended(String), credentialNeeded, unknown
 
     private enum Key: String, CodingKey {
         case type, path, items, truncated, name, done, total, message, fingerprint
@@ -161,6 +161,7 @@ enum ToolEvent: Decodable {
             self = .downloaded(try c.decode(String.self, forKey: .name), try c.decode(String.self, forKey: .path))
         case "screen": self = .screen(try TerminalFrame(from: decoder))
         case "error": self = .error(try c.decodeIfPresent(String.self, forKey: .message) ?? "")
+        case "credential_needed": self = .credentialNeeded
         case "ended": self = .ended(try c.decodeIfPresent(String.self, forKey: .message) ?? "")
         default: self = .unknown
         }

@@ -373,6 +373,20 @@ final class Session: ObservableObject {
 
     func start() { start(peer: nil) }
 
+    /// Same-account tickets expire within minutes, so every reconnect needs a new one. Only the same
+    /// login and the same device identity may supply it.
+    private var grantRenewal: (() async -> String)?
+
+    private func renewal(of peer: PeerAccess, code: String) -> (() async -> String)? {
+        guard let account, let session = account.profile?.session else { return nil }
+        return { [weak account] in
+            guard let account,
+                  let fresh = try? await account.peerAccess(owner: session, code: code),
+                  fresh.fingerprint == peer.fingerprint else { return "" }
+            return fresh.ticket
+        }
+    }
+
     private func start(peer: PeerAccess?) {
         var connection = self.form
         if let peer {
@@ -404,6 +418,7 @@ final class Session: ObservableObject {
         }
         #endif
         authenticatedPin = ""
+        grantRenewal = peer.flatMap { renewal(of: $0, code: connection.code) }
         let pin = peer?.fingerprint ?? cloud?.fingerprint ?? ""
         let credential: String
         if officialServer(form.endpoint) {
@@ -434,6 +449,7 @@ final class Session: ObservableObject {
                 notice = String(localized: "Check the device code and password.")
                 return
             }
+            client.renewGrant = grantRenewal
             client.onCompleted = { [weak self, weak client] record in
                 guard let self, let client, self.tool === client else { return }
                 self.recordTransfer(record)
@@ -524,6 +540,14 @@ final class Session: ObservableObject {
             case .ended(let ok, let text):
                 stop(ok ? "" : text ?? String(localized: "Session ended"))
                 return
+            case .credentialNeeded:
+                let ask = grantRenewal
+                Task { [weak self] in
+                    let ticket = await ask?() ?? ""
+                    // The session may have ended meanwhile; never touch a released handle.
+                    guard let self, self.handle == handle else { return }
+                    pd_credential(handle, ticket)
+                }
             case .viewOnly, .unknown: break
             }
         }

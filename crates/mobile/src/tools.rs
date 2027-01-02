@@ -131,6 +131,7 @@ pub struct ToolSession {
     events: Events,
     stop: watch::Sender<bool>,
     terminal: bool,
+    renewal: Option<crate::GrantDesk>,
 }
 
 impl std::fmt::Debug for ToolSession {
@@ -170,11 +171,13 @@ impl ToolSession {
         let (commands, rx) = mpsc::channel(64);
         let (stop, cancel) = watch::channel(false);
         let events = Events::default();
+        let renewal = crate::GrantDesk::for_secret(&password);
         let session = Self {
             commands,
             events: events.clone(),
             stop,
             terminal,
+            renewal: renewal.clone(),
         };
         let worker = std::thread::Builder::new()
             .name("peerdesk-tools".into())
@@ -183,6 +186,7 @@ impl ToolSession {
                     events: events.clone(),
                     commands: rx,
                     stop: cancel,
+                    renewal,
                 };
                 let result =
                     resolve().and_then(|target| worker.run(directory, target, password, terminal));
@@ -204,6 +208,13 @@ impl ToolSession {
         Command::parse(self.terminal, op, a, b, c)
             .is_some_and(|cmd| self.commands.try_send(cmd).is_ok())
     }
+    /// 交回 `credential_needed` 事件要的同账号新授权；`None` 表示没取到。从画面会话切到文件、终端时，
+    /// 手里的授权常常已经过期，不换新就只会得到“密码错误”。
+    pub fn credential(&self, ticket: Option<String>) {
+        if let Some(desk) = &self.renewal {
+            desk.answer(ticket);
+        }
+    }
     /// 取一项 JSON 事件，无事件时立即返回 None。
     #[must_use]
     pub fn poll(&self) -> Option<String> {
@@ -221,6 +232,7 @@ struct Worker {
     events: Events,
     commands: mpsc::Receiver<Command>,
     stop: watch::Receiver<bool>,
+    renewal: Option<crate::GrantDesk>,
 }
 
 impl Worker {
@@ -251,6 +263,7 @@ impl Worker {
             let (link, mut available) = mpsc::unbounded_channel();
             let env = Arc::new(Env {
                 link,
+                renewal: self.renewal.clone().map(|desk| (desk, self.events.clone())),
                 directory,
                 purpose: if terminal {
                     Purpose::TERMINAL
@@ -320,6 +333,7 @@ struct Env {
     directory: PathBuf,
     link: mpsc::UnboundedSender<Option<Arc<Link>>>,
     purpose: Purpose,
+    renewal: Option<(crate::GrantDesk, Events)>,
 }
 
 struct NoScreen;
@@ -329,6 +343,10 @@ impl ScreenSink for NoScreen {
 
 impl ViewEnv for Env {
     fn event(&self, _: viewer::ViewEvent) {}
+    fn renew(&self) -> Option<viewer::Renewal> {
+        let (desk, events) = self.renewal.clone()?;
+        Some(desk.ask(move || events.send("credential_needed", String::new())))
+    }
     fn purpose(&self) -> Purpose {
         self.purpose
     }

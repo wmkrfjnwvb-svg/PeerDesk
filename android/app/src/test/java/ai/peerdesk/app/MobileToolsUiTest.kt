@@ -67,6 +67,9 @@ class MobileToolsUiTest {
                 else if (noLocations) """{"type":"places","items":[]}""" else places)
             return 1L
         }
+        val tickets = mutableListOf<String>()
+        fun askCredential() { events.add("""{"type":"credential_needed"}""") }
+        override fun credential(handle: Long, ticket: String) { tickets += ticket }
         override fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean {
             if (op == "input" && rejectNextInput) {
                 rejectNextInput = false
@@ -102,6 +105,23 @@ class MobileToolsUiTest {
     private var switched: DeviceAction? = null
     private lateinit var tools: MobileToolModel
     private val viewport = mutableStateOf<DpSize?>(null)
+
+    /** 会话开久了再切到文件、终端：旧授权被拒绝，核心来要新的，必须回话，不能让它干等。 */
+    @Test fun anExpiredGrantIsRenewedForToolsAndAlwaysAnswered() {
+        for (fresh in listOf("p1." + "c".repeat(64), null)) {
+            val host = Peer()
+            val model = MobileToolModel(RuntimeEnvironment.getApplication(), host)
+            if (fresh != null) model.onCredential = { reply -> reply(fresh) }
+            app.runOnIdle { model.open("server", "123456789", "p0." + "a".repeat(64), false) }
+            host.askCredential()
+            app.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                host.tickets.isNotEmpty()
+            }
+            assertEquals(listOf(fresh.orEmpty()), host.tickets)
+            app.runOnIdle { model.close() }
+        }
+    }
 
     @Test fun fileNoticeOnlyOpensThePickerForTheConfirmedUseAndCurrentPath() {
         val model = MobileToolModel(RuntimeEnvironment.getApplication(), peer)

@@ -129,7 +129,7 @@ unsafe extern "C" fn pd_start(
         )))
     }));
     let sink: SinkFactory = Arc::new(|| Box::new(Direct));
-    let session = Session::start_timed(
+    let session = Session::start_with_account(
         PathBuf::from(dir),
         move || session_target(&server, &code, relay, &pin),
         &password,
@@ -198,6 +198,15 @@ unsafe extern "C" fn pd_poll(h: *const Handle) -> *mut c_char {
         let _ = h.gestures.borrow_mut().reset();
     }
     response(event.map(|event| event.to_json()))
+}
+
+/// 交回 `credential_needed` 事件要的新授权；空串表示没取到。
+#[no_mangle]
+unsafe extern "C" fn pd_credential(h: *const Handle, ticket: *const c_char) {
+    // SAFETY: 句柄在 pd_stop 之前有效，字符串只在本次调用期间借用。
+    if let (Some(h), ticket) = unsafe { (h.as_ref(), copy_string(ticket)) } {
+        h.session.credential(ticket.filter(|t| !t.is_empty()));
+    }
 }
 
 #[no_mangle]
@@ -392,6 +401,14 @@ unsafe extern "C" fn pd_tool_send(
         return false;
     };
     session.send(&op, &a, &b, &c)
+}
+/// 交回 `credential_needed` 事件要的新授权；空串表示没取到。
+#[no_mangle]
+unsafe extern "C" fn pd_tool_credential(h: *const ToolSession, ticket: *const c_char) {
+    // SAFETY: 句柄在 pd_tool_stop 之前有效，字符串只在本次调用期间借用。
+    if let (Some(h), ticket) = unsafe { (h.as_ref(), copy_string(ticket)) } {
+        h.credential(ticket.filter(|t| !t.is_empty()));
+    }
 }
 #[no_mangle]
 unsafe extern "C" fn pd_tool_poll(h: *mut ToolSession) -> *mut c_char {

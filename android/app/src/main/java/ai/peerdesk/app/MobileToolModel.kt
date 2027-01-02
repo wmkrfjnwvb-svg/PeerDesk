@@ -16,6 +16,8 @@ internal interface ToolConnection {
     fun start(directory: String, server: String, code: String, password: String, relay: String, pin: String, terminal: Boolean): Long
     fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
     fun poll(handle: Long): String?
+    /** 交回 `credential_needed` 要的同账号新授权；空串表示没取到。 */
+    fun credential(handle: Long, ticket: String)
     fun stop(handle: Long)
 }
 
@@ -24,6 +26,7 @@ internal object ToolNative : ToolConnection {
     external override fun start(directory: String, server: String, code: String, password: String, relay: String, pin: String, terminal: Boolean): Long
     external override fun send(handle: Long, op: String, a: String, b: String, c: String): Boolean
     external override fun poll(handle: Long): String?
+    external override fun credential(handle: Long, ticket: String)
     external override fun stop(handle: Long)
 }
 
@@ -100,6 +103,8 @@ internal class MobileToolModel(
     var loading by mutableStateOf(false); private set
     var truncated by mutableStateOf(false); private set
     private var uploadSource: Uri? = null
+    /** 再取一张同账号授权，取到（或取不到，给空串）后回话。 */
+    var onCredential: (((String) -> Unit) -> Unit)? = null
     var onCompleted: ((String, Boolean, Uri?) -> Unit)? = null
     var transfer by mutableStateOf<TransferStatus?>(null); private set
     var toSave by mutableStateOf<File?>(null); private set
@@ -140,6 +145,11 @@ internal class MobileToolModel(
             // The link is authenticated before the host starts its shell. Sending
             // resize now would generate a local blank frame in the Rust worker.
             "ready" -> { fingerprint = event.optString("fingerprint"); ready = !terminal; notice = null }
+            "credential_needed" -> {
+                val h = handle
+                val reply = { ticket: String -> if (handle == h && h != 0L) connection.credential(h, ticket) }
+                onCredential?.invoke(reply) ?: reply("")
+            }
             "places" -> {
                 val items = event.getJSONArray("items")
                 places = List(items.length()) {
