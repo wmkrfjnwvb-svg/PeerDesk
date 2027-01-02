@@ -7,7 +7,7 @@
 //!   控制端会请求关键帧，下一个关键帧重新打开。
 #![allow(unsafe_code)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
@@ -20,6 +20,7 @@ use peerdesk_core::screen::Screen;
 use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
 
 use crate::decoder_setup::{self, codec_params, is_software, SOFTWARE_DECODERS, TRIES};
+use crate::timing::PhoneTimer;
 
 const MIME: &str = "video/avc";
 /// 等输入缓冲最多多久：解码器满了说明它跟不上，等太久会拖住整个接收。
@@ -51,6 +52,8 @@ pub struct SurfaceDecoder {
     window: NativeWindow,
     open: Option<Open>,
     pts_us: u64,
+    /// 记每一帧在系统解码器里待了多久。
+    timer: PhoneTimer,
     /// 打开失败的原因（日志和工具条用）。
     last_error: Option<String>,
 }
@@ -66,11 +69,12 @@ impl std::fmt::Debug for SurfaceDecoder {
 impl SurfaceDecoder {
     /// 画到 `window` 上。解码器在第一个关键帧来时才打开。
     #[must_use]
-    pub const fn new(window: NativeWindow) -> Self {
+    pub const fn new(window: NativeWindow, timer: PhoneTimer) -> Self {
         Self {
             window,
             open: None,
             pts_us: 0,
+            timer,
             last_error: None,
         }
     }
@@ -104,6 +108,12 @@ impl SurfaceDecoder {
                 match started {
                     Ok(()) => {
                         log::info!("视频解码：{name}（低延迟设置第 {attempt} 档）");
+                        let kind = if is_software(&name) {
+                            "software"
+                        } else {
+                            "hardware"
+                        };
+                        self.timer.decoder_opened(&name, kind, attempt, size);
                         return Ok(Open { codec, name, size });
                     }
                     Err(e) => why = format!("{name} 第 {attempt} 档打不开：{e:?}"),
@@ -114,12 +124,14 @@ impl SurfaceDecoder {
     }
 
     /// 取出所有已经解完的帧画到屏幕上，返回画了几帧。第一次等一小会儿，之后不等。
-    fn drain(open: &Open) -> Result<u32, String> {
+    fn drain(open: &Open, timer: &PhoneTimer) -> Result<u32, String> {
         let mut shown = 0u32;
         let mut wait = OUTPUT_WAIT;
         loop {
             match open.codec.dequeue_output_buffer(wait) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
+                    let pts = u64::try_from(buffer.info().presentation_time_us()).unwrap_or(0);
+                    timer.codec_output(pts, Instant::now());
                     open.codec
                         .release_output_buffer(buffer, true)
                         .map_err(|e| format!("画到屏幕失败：{e:?}"))?;
@@ -153,6 +165,7 @@ impl SurfaceDecoder {
                 for (d, s) in dst.iter_mut().zip(data) {
                     d.write(*s);
                 }
+                self.timer.codec_submitted(self.pts_us, Instant::now());
                 open.codec
                     .queue_input_buffer(buffer, 0, data.len(), self.pts_us, 0)
                     .map_err(|e| format!("送进解码器失败：{e:?}"))?;
@@ -164,7 +177,9 @@ impl SurfaceDecoder {
             }
             Err(e) => return Err(format!("取输入缓冲失败：{e:?}")),
         }
-        Self::drain(open)
+        let shown = Self::drain(open, &self.timer);
+        self.timer.codec_returned();
+        shown
     }
 }
 

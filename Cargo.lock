@@ -3690,6 +3690,7 @@ dependencies = [
  "peerdesk-core",
  "peerdesk-media",
  "peerdesk-net",
+ "rustix 1.1.6",
  "tokio",
  "vt100",
 ]

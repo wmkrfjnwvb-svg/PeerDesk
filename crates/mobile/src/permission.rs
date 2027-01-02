@@ -1,7 +1,10 @@
 //! 观看者的选择只限本次访问。主机权限来自每一条新连接自己的握手。
 //! 当前状态和入队操作始终由同一把锁串行，避免按键跨过释放事件。
+use super::timing::PhoneTimer;
 use super::{Event, ScreenSink};
 use peerdesk_core::input::InputEvent;
+use peerdesk_core::proto::Caps;
+use peerdesk_net::controller::FrameTiming;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc::Sender;
 
@@ -17,11 +20,13 @@ impl Permission {
         &self,
         inner: Box<dyn ScreenSink>,
         events: mpsc::Sender<Event>,
+        timer: PhoneTimer,
     ) -> Box<dyn ScreenSink> {
         Box::new(RestrictedSink {
             permission: self.clone(),
             inner,
             events,
+            timer,
         })
     }
 }
@@ -30,6 +35,7 @@ struct RestrictedSink {
     permission: Permission,
     inner: Box<dyn ScreenSink>,
     events: mpsc::Sender<Event>,
+    timer: PhoneTimer,
 }
 
 impl ScreenSink for RestrictedSink {
@@ -37,6 +43,21 @@ impl ScreenSink for RestrictedSink {
         self.permission.lock().host(restricted);
         self.inner.host_view_only(restricted);
         let _ = self.events.send(Event::ViewOnly { restricted });
+    }
+
+    fn negotiated(&mut self, caps: Caps) {
+        self.timer.negotiated(caps);
+        self.inner.negotiated(caps);
+    }
+
+    fn frame_timing(&mut self, timing: &FrameTiming) {
+        self.timer.frame(timing);
+        self.inner.frame_timing(timing);
+    }
+
+    fn input_sent(&mut self, event: &InputEvent) {
+        self.timer.input_sent(event);
+        self.inner.input_sent(event);
     }
 
     fn present(&mut self, picture: &peerdesk_core::frame::Picture) {

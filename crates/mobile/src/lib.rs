@@ -23,9 +23,11 @@ pub mod keymap;
 mod permission;
 #[cfg(any(target_os = "android", test))]
 mod share;
+pub mod timing;
 pub mod tools;
 pub mod upload;
 use permission::Permission;
+use timing::PhoneTimer;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -431,10 +433,23 @@ struct MobileEnv {
     decoder: Option<DecoderFactory>,
     view: watch::Receiver<(u16, u16)>,
     data_dir: PathBuf,
+    timer: PhoneTimer,
 }
 
 /// 手机端控制端声明的能力。第一版不带剪贴板、声音、文件管理（界面还没有），其余和桌面端一样。
+///
+/// 分段计时（`STAGE_TIMING`）报的是解码用时：Android 的解码调用会等系统解码器出图，报得出真数；
+/// iOS 只是把码流交给系统显示层，量到的是入队时间，报过去会让被控端的诊断误以为解码几乎不花时间，所以不声明。
 fn caps() -> Caps {
+    let caps = base_caps();
+    if cfg!(target_os = "ios") {
+        caps
+    } else {
+        caps.with(Caps::STAGE_TIMING)
+    }
+}
+
+fn base_caps() -> Caps {
     Caps::H264
         .with(Caps::H264_SAME_SOURCE)
         .with(Caps::OFFICE_REPAIR)
@@ -451,11 +466,12 @@ impl ViewEnv for MobileEnv {
     fn event(&self, event: viewer::ViewEvent) {
         match &event {
             viewer::ViewEvent::Connected { .. } | viewer::ViewEvent::Reconnecting { .. } => {
-                self.permission.lock().disconnect()
+                self.permission.lock().disconnect();
+                self.timer.reconnected();
             }
             viewer::ViewEvent::Peer(..) => self.permission.lock().established(),
-            viewer::ViewEvent::Quality(_)
-            | viewer::ViewEvent::Notice(_)
+            viewer::ViewEvent::Quality(_) => self.timer.tick(),
+            viewer::ViewEvent::Notice(_)
             | viewer::ViewEvent::Clipboard(_)
             | viewer::ViewEvent::SwitchFailed { .. } => {}
         }
@@ -465,7 +481,8 @@ impl ViewEnv for MobileEnv {
     }
 
     fn sink(&self) -> Box<dyn ScreenSink> {
-        self.permission.sink((self.sink)(), self.events.clone())
+        self.permission
+            .sink((self.sink)(), self.events.clone(), self.timer.clone())
     }
 
     fn session(&self, identity: &Identity, policy: &Policy, auth: Auth) -> SessionConfig {
@@ -523,6 +540,7 @@ pub struct Session {
     stop: watch::Sender<bool>,
     view: watch::Sender<(u16, u16)>,
     switch: std::sync::Weak<viewer::PathSwitch>,
+    timer: PhoneTimer,
 }
 
 /// 手机端日志文件的大小上限（轮换一份，最多占两份）。比桌面端小：手机空间紧，导出时也要打进压缩包。
@@ -577,6 +595,20 @@ impl Session {
         sink: SinkFactory,
         decoder: Option<DecoderFactory>,
     ) -> Self {
+        let timer = PhoneTimer::new();
+        Self::start_timed(data_dir, resolve, password, sink, decoder, timer)
+    }
+
+    /// 同 [`Self::start_with`]，延迟账由调用方给：平台层的解码器往同一份账里记（见 [`timing`]）。
+    #[must_use]
+    pub fn start_timed(
+        data_dir: PathBuf,
+        resolve: impl FnOnce() -> Result<ViewTarget, String> + Send + 'static,
+        password: &str,
+        sink: SinkFactory,
+        decoder: Option<DecoderFactory>,
+        timer: PhoneTimer,
+    ) -> Self {
         init_logging(&data_dir);
         let started = SystemTime::now();
         let upload_dir = data_dir.clone();
@@ -597,12 +629,15 @@ impl Session {
             decoder,
             view: view_rx,
             data_dir,
+            timer: timer.clone(),
         };
+        let account = timer.clone();
         let options = viewer::VisitOptions::default();
         let switch = Arc::downgrade(&options.switch);
         let spawned = std::thread::Builder::new()
             .name("peerdesk-session".to_owned())
             .spawn(move || {
+                account.session();
                 let mut server = None;
                 let event = match resolve() {
                     Ok(target) => {
@@ -612,6 +647,7 @@ impl Session {
                     }
                     Err(text) => Event::failed(text),
                 };
+                account.flush();
                 if let Event::Ended { ok, text, reason } = &event {
                     peerdesk_net::note!(
                         info,
@@ -635,6 +671,7 @@ impl Session {
             stop,
             view,
             switch,
+            timer,
         }
     }
 
@@ -655,6 +692,7 @@ impl Session {
             stop,
             view,
             switch: std::sync::Weak::new(),
+            timer: PhoneTimer::new(),
         }
     }
 
@@ -670,7 +708,22 @@ impl Session {
 
     /// 发一个输入事件。队列满或会话已结束时返回 `false`（事件丢弃）。
     pub fn send(&self, event: InputEvent) -> bool {
-        !*self.stop.borrow() && self.permission.lock().send(&self.input, event)
+        if *self.stop.borrow() {
+            return false;
+        }
+        let permission = self.permission.lock();
+        self.timer.input_queued(&event);
+        let sent = permission.send(&self.input, event);
+        if !sent {
+            self.timer.input_refused();
+        }
+        sent
+    }
+
+    /// 这次访问的延迟账（平台层记触点的时间）。
+    #[must_use]
+    pub const fn timer(&self) -> &PhoneTimer {
+        &self.timer
     }
 
     /// 本机暂停输入，不影响显示设置。必须成功排入释放事件才切换。

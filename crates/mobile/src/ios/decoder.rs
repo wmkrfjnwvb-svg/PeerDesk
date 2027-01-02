@@ -6,6 +6,8 @@ use peerdesk_core::screen::Screen;
 use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
 use std::sync::Arc;
 
+use crate::timing::PhoneTimer;
+
 #[repr(C)]
 pub(super) struct Packet {
     pub video: *const u8,
@@ -37,11 +39,19 @@ impl Drop for Output {
 pub(super) struct AppleDecoder {
     output: Arc<Output>,
     size: Option<(u16, u16)>,
+    timer: PhoneTimer,
+    /// 已经写过日志的尺寸。
+    described: Option<(u16, u16)>,
 }
 
 impl AppleDecoder {
-    pub fn new(output: Arc<Output>) -> Self {
-        Self { output, size: None }
+    pub fn new(output: Arc<Output>, timer: PhoneTimer) -> Self {
+        Self {
+            output,
+            size: None,
+            timer,
+            described: None,
+        }
     }
 }
 
@@ -92,6 +102,11 @@ impl VideoDecoder for AppleDecoder {
             return Err(Error::Inconsistent("iOS 渲染队列不可用，需要新的关键帧"));
         }
         self.size = Some(size);
+        if self.described != Some(size) {
+            self.described = Some(size);
+            self.timer
+                .decoder_opened("AVSampleBufferDisplayLayer", "avfoundation", 0, size);
+        }
         Ok(Some(Picture::Presented {
             width: size.0,
             height: size.1,

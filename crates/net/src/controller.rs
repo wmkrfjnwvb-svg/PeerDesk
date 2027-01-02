@@ -69,8 +69,47 @@ const SILENCE_LOST_US: u64 = 3_000_000;
 /// 仅首屏使用，在解码线程检查当前码流。放行后丢弃，后续不再检查。
 pub type StartupProbe = Box<dyn FnMut(&DecodeJob) -> bool + Send>;
 
+/// 一帧解码的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameResult {
+    /// 出了画面。
+    Shown,
+    /// 没有画面可显示（例如解码器还没吐出来）。
+    NoPicture,
+    /// 解码失败。
+    Failed,
+}
+
+/// 一帧在本端各段的耗时（微秒），按先后排。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTiming {
+    /// 解码的结果。
+    pub result: FrameResult,
+    /// 第一个包到收齐。
+    pub assembly_us: u64,
+    /// 收齐（最后一个包到）到开始解码，包含下面的排队。
+    pub to_decode_us: u64,
+    /// 其中在解码队列里等的时间。
+    pub queue_us: u64,
+    /// 解码调用用了多久。
+    pub decode_us: u64,
+    /// 解完到会话线程拿到结果。
+    pub handoff_us: u64,
+    /// 拿到结果时还有几帧在排队等解码。
+    pub depth: u64,
+}
+
 /// 画面去向。窗口显示实现这个接口。
 pub trait ScreenSink: Send {
+    /// 握手谈定的能力。每条新连接通知一次。
+    fn negotiated(&mut self, _caps: Caps) {}
+
+    /// 解码线程交回了一帧，在显示之前通知。默认不要；只做记录，不能在里面等。
+    fn frame_timing(&mut self, _timing: &FrameTiming) {}
+
+    /// 一个输入事件的包已经交给网络。默认不要；只做记录，不能在里面等。
+    fn input_sent(&mut self, _event: &InputEvent) {}
+
     /// 认证后由被控端声明的限制。每条新连接单独通知，独立于本地暂停输入。
     fn host_view_only(&mut self, _restricted: bool) {}
 
@@ -404,6 +443,11 @@ struct DecodeQueue {
 }
 
 impl DecodeQueue {
+    /// 还有几帧在排队（不含正在解的）。
+    fn waiting(&self) -> u64 {
+        u64::try_from(DECODE_QUEUE_CAPACITY - self.jobs.capacity()).unwrap_or(u64::MAX)
+    }
+
     fn completed(&mut self, frame: u32) {
         if self.latest == Some(frame) {
             self.latest = None;
@@ -459,6 +503,36 @@ impl DecodeQueue {
         }
         self.recovering |= overflow;
         Ok(delivery)
+    }
+}
+
+/// 一帧的分段账。各段由解码线程量好，这里只相减。
+fn frame_timing(
+    result: FrameResult,
+    now: peerdesk_core::time::Time,
+    (took, first_packet, completed): (u64, peerdesk_core::time::Time, peerdesk_core::time::Time),
+    stage: peerdesk_core::stage_feedback::Record,
+    depth: u64,
+) -> FrameTiming {
+    use peerdesk_core::stage_feedback::{DurationUs, Record};
+    let us = |d: DurationUs| d.get().map_or(0, u64::from);
+    let (assembly_us, queue_us) = match stage {
+        Record::ReceiveDone {
+            assembly, queue, ..
+        } => (us(assembly), us(queue)),
+        Record::Encoded { .. } => (0, 0),
+    };
+    FrameTiming {
+        result,
+        assembly_us,
+        to_decode_us: completed
+            .since(first_packet)
+            .saturating_sub(assembly_us)
+            .saturating_sub(took),
+        queue_us,
+        decode_us: took,
+        handoff_us: now.since(completed),
+        depth,
     }
 }
 
@@ -842,6 +916,7 @@ pub async fn run(
         #[cfg(feature = "soft")]
         office,
     );
+    sink.negotiated(caps);
     let stage_on = caps.has(Caps::STAGE_TIMING);
     let mut stage_outbox = peerdesk_core::stage_feedback::Outbox::default();
     let mut stage_added_wire_bytes = 0u64;
@@ -923,6 +998,7 @@ pub async fn run(
                             }
                         }
                         window.handoff.add(now.since(completed));
+                        sink.frame_timing(&frame_timing(FrameResult::Shown, now, (took, first_packet, completed), stage, decode_jobs.waiting()));
                         if frame_log.enabled() {
                             let unix = crate::framelog::unix_us();
                             frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
@@ -985,6 +1061,7 @@ pub async fn run(
                 }
                 Some((frame_id, _, _, Ok(None), took, first_packet, stage, completed)) => {
                     decode_jobs.completed(frame_id);
+                    sink.frame_timing(&frame_timing(FrameResult::NoPicture, link.now(), (took, first_packet, completed), stage, decode_jobs.waiting()));
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -995,6 +1072,7 @@ pub async fn run(
                 }
                 Some((frame_id, _, _, Err(_), took, first_packet, stage, completed)) => {
                     decode_jobs.completed(frame_id);
+                    sink.frame_timing(&frame_timing(FrameResult::Failed, link.now(), (took, first_packet, completed), stage, decode_jobs.waiting()));
                     if stage_on {
                         stage_outbox.offer(stage, completed);
                     }
@@ -1192,7 +1270,7 @@ pub async fn run(
                         waiting_input = at;
                     }
                     // 新算法：每次按键、点击、打的字都记序号，等第一幅带上它的画面
-                    sender.push(event);
+                    sender.push(event.clone());
                     if let Some(at) = at.filter(|_| stamped) {
                         tracker.sent(at, sender.next_seq().wrapping_sub(1));
                     }
@@ -1212,6 +1290,7 @@ pub async fn run(
                         result.err()
                     });
                     if let Some(e) = failed { break e.to_string(); }
+                    sink.input_sent(&event);
                 }
                 None => input_open = false,
             },

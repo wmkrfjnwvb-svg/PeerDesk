@@ -19,10 +19,40 @@ use peerdesk_net::NetError;
 
 use super::codec::SurfaceDecoder;
 use crate::gesture::{Gestures, Phase, Touch, View, RIGHT};
+use crate::timing::{self, Phone, PhoneTimer};
 use crate::{
     addr_from_handle, apply, handle_from_addr, keymap, session_target, DecoderFactory, ScreenSink,
     Session, SinkFactory,
 };
+
+/// 系统收到这个事件到现在过了多久。`t_ms` 是 `MotionEvent.eventTime`，和 `SystemClock.uptimeMillis` 一样是
+/// `CLOCK_MONOTONIC` 的毫秒，所以精度是 1 毫秒。
+fn since_event(t_ms: jlong) -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let now = Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or(0),
+        u32::try_from(now.tv_nsec).unwrap_or(0),
+    );
+    now.saturating_sub(Duration::from_millis(u64::try_from(t_ms).unwrap_or(0)))
+}
+
+/// 手机的说明，写进诊断日志的开头。在 `start` 之前调。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_describe<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    app: JString<'local>,
+    api: JString<'local>,
+    model: JString<'local>,
+    network: JString<'local>,
+) {
+    timing::describe(Phone {
+        app: string(&mut env, &app),
+        api: string(&mut env, &api),
+        model: string(&mut env, &model),
+        network: string(&mut env, &network),
+    });
+}
 
 /// 一次访问在 Kotlin 那边的句柄背后的东西。
 struct Handle {
@@ -87,19 +117,25 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     else {
         return 0;
     };
+    let timer = PhoneTimer::new();
+    let decoding = timer.clone();
     let decoder = DecoderFactory(Arc::new(
         move || -> Result<Box<dyn VideoDecoder>, NetError> {
-            Ok(Box::new(SurfaceDecoder::new(window.clone())))
+            Ok(Box::new(SurfaceDecoder::new(
+                window.clone(),
+                decoding.clone(),
+            )))
         },
     ));
     let sink: SinkFactory = Arc::new(|| -> Box<dyn ScreenSink> { Box::new(NoSink) });
     // 查服务器的 DNS 在会话线程里做（start_with）：这个函数在界面线程上调，要马上返回
-    let session = Session::start_with(
+    let session = Session::start_timed(
         PathBuf::from(data_dir),
         move || session_target(&server, &code, relay, &pin),
         &password,
         sink,
         Some(decoder),
+        timer,
     );
     let view = View {
         left: 0.0,
@@ -166,11 +202,14 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_touch<'local>(
             y,
             t_ms: u64::try_from(t_ms).unwrap_or(0),
         };
+        h.session.timer().touched(since_event(t_ms));
         let mut gestures = h.gestures.lock().unwrap_or_else(PoisonError::into_inner);
         let mut actions = if first { gestures.reset() } else { Vec::new() };
         actions.extend(gestures.touch(&touch));
         drop(gestures);
-        apply(&h.session, actions)
+        let out = apply(&h.session, actions);
+        h.session.timer().touch_done();
+        out
     });
     new_string(&mut env, out)
 }
@@ -189,12 +228,15 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_moves<'local>(
 ) -> jstring {
     let touches = read_moves(&mut env, &ids, &xs, &ys, u64::try_from(t_ms).unwrap_or(0));
     let out = handle(h).and_then(|h| {
+        h.session.timer().touched(since_event(t_ms));
         let actions = h
             .gestures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .moves(&touches);
-        apply(&h.session, actions)
+        let out = apply(&h.session, actions);
+        h.session.timer().touch_done();
+        out
     });
     new_string(&mut env, out)
 }

@@ -19,6 +19,7 @@ use peerdesk_core::record::{Record, Recording};
 use peerdesk_core::screen::Workload;
 use peerdesk_core::session::SessionConfig;
 use peerdesk_core::sessionlog::Role;
+use peerdesk_mobile::timing::{self, Phone};
 use peerdesk_mobile::{upload, ScreenSink, Session, SinkFactory};
 use peerdesk_net::demo::DemoDesktop;
 use peerdesk_net::host::{self, HostOptions, InputSink};
@@ -93,6 +94,12 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
     let count = Arc::clone(&frames);
     let sink: SinkFactory =
         Arc::new(move || -> Box<dyn ScreenSink> { Box::new(Counter(Arc::clone(&count))) });
+    timing::describe(Phone {
+        app: "0.1.0".into(),
+        api: "34".into(),
+        model: "Google Pixel 8".into(),
+        network: "cellular".into(),
+    });
     let view = Session::start(
         phone.clone(),
         ViewTarget::Device {
@@ -107,10 +114,16 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
     );
     view.set_view(1080, 608);
     // 跑满几秒，量一份有代表性的大小
-    let until = Instant::now() + Duration::from_secs(6);
+    let until = Instant::now() + Duration::from_secs(11);
+    let mut x = 0u16;
     while Instant::now() < until || frames.load(Ordering::Relaxed) < 10 {
         assert!(Instant::now() < deadline + support::WAIT, "没有画面");
         let _ = view.next_event(Duration::from_millis(50));
+        // 界面的一次触摸：系统 3 毫秒前收到，识别成移动后发出去
+        x = x.wrapping_add(7);
+        view.timer().touched(Duration::from_millis(3));
+        let _ = view.send(InputEvent::MouseMove { x, y: 9 });
+        view.timer().touch_done();
     }
     view.stop();
     let stopped = Instant::now();
@@ -140,7 +153,7 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
         .ends_with("-controller.pdsr.gz"));
     let log = String::from_utf8(log.clone()).unwrap();
     println!("{log}");
-    println!("手机上传：日志 {log_size} 字节，记录 {record_size} 字节，会话 6 秒");
+    println!("手机上传：日志 {log_size} 字节，记录 {record_size} 字节，会话 11 秒");
     assert!(log.starts_with(&format!(
         "[session_diag v=1] {} role=controller",
         upload::build_info()
@@ -148,6 +161,38 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
     assert!(log.contains("attached=1 skipped=0 unreadable=0 pending=0"));
     assert!(log.contains("手机端会话开始：") && log.contains("手机端会话结束：成功=true"));
     assert!(!log.contains(SECRET));
+    // 手机这一段的账：满 10 秒写一次，结束时把剩下的也写出来
+    let lines = |name: &str| -> Vec<&str> {
+        log.lines()
+            .filter_map(|l| {
+                l.split_once(&format!("stats: {name} v=1 "))
+                    .map(|(_, rest)| rest)
+            })
+            .collect()
+    };
+    let session = lines("phone_session");
+    assert!(
+        session.len() == 1 && session[0].ends_with("api=34 model=Google_Pixel_8 net=cellular"),
+        "{session:?}"
+    );
+    let caps = lines("phone_caps");
+    assert!(
+        caps.len() == 1 && caps[0].contains("STAGE_TIMING"),
+        "{caps:?}"
+    );
+    assert!(!caps[0].contains("SHARP_START"), "{caps:?}");
+    let sum = |name: &str, key: &str| -> u64 {
+        lines(name)
+            .iter()
+            .filter_map(|l| l.split(' ').find_map(|p| p.strip_prefix(key)))
+            .map(|v| v.parse::<u64>().unwrap())
+            .sum()
+    };
+    assert_eq!(lines("phone_frames").len(), 2);
+    let shown = u64::try_from(frames.load(Ordering::Relaxed)).unwrap();
+    assert_eq!(sum("phone_frames", "shown="), shown);
+    let (touches, sent) = (sum("phone_input", "touches="), sum("phone_input", "sent="));
+    assert!(sent > 50 && sent <= touches, "触摸 {touches}，发出 {sent}");
     let record = Recording::parse(record).unwrap();
     assert_eq!(record.meta.role.name(), "controller");
     assert!(record

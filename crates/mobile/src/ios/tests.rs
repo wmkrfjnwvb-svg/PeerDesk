@@ -33,7 +33,7 @@ fn decoder_waits_for_a_keyframe_and_owns_the_renderer_until_the_last_user_leaves
         show,
         release,
     });
-    let mut decoder = AppleDecoder::new(Arc::clone(&output));
+    let mut decoder = AppleDecoder::new(Arc::clone(&output), PhoneTimer::new());
     drop(output);
     assert_eq!(RELEASED.load(Ordering::Relaxed), 0);
     let mut header = FrameHeader {
@@ -298,4 +298,25 @@ fn https_rejects_missing_input_or_insufficient_output_before_network() {
         );
     }
     assert!(buffer.into_iter().all(|b| b == 7));
+}
+
+#[test]
+fn the_upload_switch_reports_what_is_really_saved() {
+    let dir = std::env::temp_dir().join(format!("peerdesk-ios-upload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = CString::new(dir.to_str().unwrap()).unwrap();
+    // SAFETY: Every string outlives its call.
+    unsafe {
+        assert!(pd_log_upload_enabled(text.as_ptr()));
+        assert!(!pd_set_log_upload(text.as_ptr(), false));
+        assert!(!pd_log_upload_enabled(text.as_ptr()));
+        assert!(dir.join("log-upload-off").exists());
+        assert!(pd_set_log_upload(text.as_ptr(), true));
+        assert!(!pd_log_upload_enabled(ptr::null()));
+        assert!(!pd_set_log_upload(ptr::null(), true));
+        // 缺了说明也不影响开始访问
+        pd_describe(ptr::null(), ptr::null(), ptr::null(), ptr::null());
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

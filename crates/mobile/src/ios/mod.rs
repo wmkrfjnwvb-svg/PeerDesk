@@ -7,6 +7,7 @@ mod decoder;
 mod tests;
 
 use crate::gesture::{Gestures, Phase, Touch, View};
+use crate::timing::PhoneTimer;
 use crate::{apply, session_target, DecoderFactory, ScreenSink, Session, SinkFactory};
 #[cfg(test)]
 use decoder::Packet;
@@ -119,16 +120,22 @@ unsafe extern "C" fn pd_start(
     if dir.is_empty() || password.is_empty() || peerdesk_core::signal::parse_code(&code).is_none() {
         return ptr::null_mut();
     }
+    let timer = PhoneTimer::new();
+    let decoding = timer.clone();
     let decoder = DecoderFactory(Arc::new(move || {
-        Ok(Box::new(AppleDecoder::new(Arc::clone(&output))))
+        Ok(Box::new(AppleDecoder::new(
+            Arc::clone(&output),
+            decoding.clone(),
+        )))
     }));
     let sink: SinkFactory = Arc::new(|| Box::new(Direct));
-    let session = Session::start_with(
+    let session = Session::start_timed(
         PathBuf::from(dir),
         move || session_target(&server, &code, relay, &pin),
         &password,
         sink,
         Some(decoder),
+        timer,
     );
     let view = View {
         left: 0.,
@@ -140,6 +147,44 @@ unsafe extern "C" fn pd_start(
         session,
         gestures: RefCell::new(Gestures::new(view, 8., 36.)),
     }))
+}
+
+/// 手机的说明（应用版本、系统版本、机型类别、网络类型），写进诊断日志的开头。在 pd_start 之前调。
+#[no_mangle]
+unsafe extern "C" fn pd_describe(
+    app: *const c_char,
+    system: *const c_char,
+    model: *const c_char,
+    network: *const c_char,
+) {
+    // SAFETY: The caller holds all four strings for this call.
+    let [app, api, model, network] =
+        [app, system, model, network].map(|text| unsafe { copy_string(text) }.unwrap_or_default());
+    crate::timing::describe(crate::timing::Phone {
+        app,
+        api,
+        model,
+        network,
+    });
+}
+
+/// 会话结束后上传诊断日志是不是开着。`directory` 和 pd_start 的一样。
+#[no_mangle]
+unsafe extern "C" fn pd_log_upload_enabled(directory: *const c_char) -> bool {
+    // SAFETY: The caller holds the string for this call.
+    unsafe { copy_string(directory) }
+        .is_some_and(|dir| crate::upload::enabled(PathBuf::from(dir).as_path()))
+}
+
+/// 打开或关掉上传。返回改完之后真实的状态，界面按它显示。
+#[no_mangle]
+unsafe extern "C" fn pd_set_log_upload(directory: *const c_char, enabled: bool) -> bool {
+    // SAFETY: The caller holds the string for this call.
+    let Some(dir) = (unsafe { copy_string(directory) }).map(PathBuf::from) else {
+        return false;
+    };
+    let _ = crate::upload::set_enabled(&dir, enabled);
+    crate::upload::enabled(&dir)
 }
 
 #[no_mangle]

@@ -457,6 +457,50 @@ impl Caps {
     pub const fn has(self, other: Caps) -> bool {
         self.0 & other.0 == other.0
     }
+
+    /// 每个能力位的名字，按位从低到高。新增能力位时必须加进来（有测试核对没有漏、没有重叠）。
+    pub const NAMED: [(&'static str, Caps); 29] = [
+        ("H264", Caps::H264),
+        ("H265", Caps::H265),
+        ("AV1", Caps::AV1),
+        ("YUV444", Caps::YUV444),
+        ("OFFICE_RGB", Caps::OFFICE_RGB),
+        ("OFFICE_REPAIR", Caps::OFFICE_REPAIR),
+        ("H264_SAME_SOURCE", Caps::H264_SAME_SOURCE),
+        ("SECURITY_PASSWORD", Caps::SECURITY_PASSWORD),
+        ("CLIPBOARD_PULL", Caps::CLIPBOARD_PULL),
+        ("STAGE_TIMING", Caps::STAGE_TIMING),
+        ("FILE_DIRS", Caps::FILE_DIRS),
+        ("FILE_OPS", Caps::FILE_OPS),
+        ("POWER", Caps::POWER),
+        ("TERMINAL", Caps::TERMINAL),
+        ("FILE_CONFLICT", Caps::FILE_CONFLICT),
+        ("INPUT_STAMP", Caps::INPUT_STAMP),
+        ("CLIPBOARD", Caps::CLIPBOARD),
+        ("AUDIO", Caps::AUDIO),
+        ("CLIPBOARD_FILES", Caps::CLIPBOARD_FILES),
+        ("FEC_RS", Caps::FEC_RS),
+        ("HOST_STATS", Caps::HOST_STATS),
+        ("FILE_BROWSE", Caps::FILE_BROWSE),
+        ("VIEW_SIZE", Caps::VIEW_SIZE),
+        ("TRANSPORT_CC", Caps::TRANSPORT_CC),
+        ("PROBE_TRAIN", Caps::PROBE_TRAIN),
+        ("ACCOUNT_TICKET", Caps::ACCOUNT_TICKET),
+        ("LATENCY_TRIAL", Caps::LATENCY_TRIAL),
+        ("SHARP_START", Caps::SHARP_START),
+        ("PROBE_ID", Caps::PROBE_ID),
+    ];
+
+    /// 谈定的能力写成名字，给日志看。第 24–26 位谈定之后是被控端的系统，不是能力（`PROBE_TRAIN` 撞在
+    /// 第 24 位上，所以从谈定的结果里读不出它），不列。
+    #[must_use]
+    pub fn names(self) -> Vec<&'static str> {
+        Self::NAMED
+            .iter()
+            .filter(|(_, cap)| cap.0 & Self::OS_MASK == 0 && self.has(*cap))
+            .map(|(name, _)| *name)
+            .collect()
+    }
 }
 
 /// 本机的系统（编译时确定）。
@@ -968,37 +1012,8 @@ mod tests {
     #[test]
     fn every_capability_bit_is_distinct() {
         // 新增能力位时必须加进这个列表：两个分支各自选了同一位（第 14 位）的事故不能再发生。
-        let all = [
-            ("H264", Caps::H264),
-            ("H264_SAME_SOURCE", Caps::H264_SAME_SOURCE),
-            ("OFFICE_RGB", Caps::OFFICE_RGB),
-            ("OFFICE_REPAIR", Caps::OFFICE_REPAIR),
-            ("H265", Caps::H265),
-            ("AV1", Caps::AV1),
-            ("YUV444", Caps::YUV444),
-            ("STAGE_TIMING", Caps::STAGE_TIMING),
-            ("TERMINAL", Caps::TERMINAL),
-            ("POWER", Caps::POWER),
-            ("FILE_CONFLICT", Caps::FILE_CONFLICT),
-            ("FILE_OPS", Caps::FILE_OPS),
-            ("FILE_DIRS", Caps::FILE_DIRS),
-            ("INPUT_STAMP", Caps::INPUT_STAMP),
-            ("CLIPBOARD", Caps::CLIPBOARD),
-            ("AUDIO", Caps::AUDIO),
-            ("CLIPBOARD_FILES", Caps::CLIPBOARD_FILES),
-            ("CLIPBOARD_PULL", Caps::CLIPBOARD_PULL),
-            ("SECURITY_PASSWORD", Caps::SECURITY_PASSWORD),
-            ("FEC_RS", Caps::FEC_RS),
-            ("HOST_STATS", Caps::HOST_STATS),
-            ("FILE_BROWSE", Caps::FILE_BROWSE),
-            ("VIEW_SIZE", Caps::VIEW_SIZE),
-            ("TRANSPORT_CC", Caps::TRANSPORT_CC),
-            ("PROBE_TRAIN", Caps::PROBE_TRAIN),
-            ("PROBE_ID", Caps::PROBE_ID),
-            ("SHARP_START", Caps::SHARP_START),
-        ];
         let mut seen = 0u32;
-        for (name, c) in all {
+        for (name, c) in Caps::NAMED {
             assert_eq!(c.0.count_ones(), 1, "{name} 必须正好一位");
             assert_eq!(seen & c.0, 0, "{name} 和前面的能力位重叠");
             seen |= c.0;
@@ -1010,9 +1025,25 @@ mod tests {
         // ALL 里的每一位都在上面的列表里，不多不少。
         assert_eq!(Caps::ALL.0 & !seen, 0, "ALL 里有没登记的位");
         assert_eq!(
-            seen & !Caps::ALL.0 & !(Caps::H265.0 | Caps::AV1.0 | Caps::YUV444.0),
+            seen & !Caps::ALL.0
+                & !(Caps::H265.0
+                    | Caps::AV1.0
+                    | Caps::YUV444.0
+                    | Caps::ACCOUNT_TICKET.0
+                    | Caps::LATENCY_TRIAL.0),
             0,
             "列表里有不在 ALL 的位"
+        );
+    }
+
+    #[test]
+    fn names_follow_the_bits_and_skip_the_peer_system() {
+        assert!(Caps(0).names().is_empty());
+        let agreed = Caps::FEC_RS.with(Caps::H264).with(Caps::PROBE_ID);
+        // 谈定之后第 24–26 位写的是系统，不能读成 PROBE_TRAIN
+        assert_eq!(
+            agreed.with_os(PeerOs::Windows).names(),
+            ["H264", "FEC_RS", "PROBE_ID"]
         );
     }
 
