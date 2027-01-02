@@ -384,7 +384,7 @@ async fn host_ending_first_is_reported_to_controller() {
 async fn hidden_previews_do_not_claim_a_first_frame() {
     struct Waiting;
     impl controller::ScreenSink for Waiting {
-        fn startup_probe(&self) -> Option<controller::StartupProbe> {
+        fn startup_probe(&self, _: bool) -> Option<controller::StartupProbe> {
             Some(Box::new(|_| false))
         }
         fn preview(&mut self, _: &peerdesk_core::frame::Picture) {}
@@ -428,6 +428,63 @@ async fn hidden_previews_do_not_claim_a_first_frame() {
     assert_eq!(report.first_frame, None);
     assert_eq!(report.max_gap, Duration::ZERO);
     assert!(report.screen.is_none());
+}
+
+/// 窗口自己的首屏门槛要知道清晰起步谈没谈成：两端都声明才算。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_is_told_whether_sharp_start_decides_the_first_picture() {
+    struct Window(mpsc::UnboundedSender<bool>);
+    impl controller::ScreenSink for Window {
+        fn startup_probe(&self, sharp_start: bool) -> Option<controller::StartupProbe> {
+            self.0.send(sharp_start).unwrap();
+            None
+        }
+        fn present(&mut self, _: &peerdesk_core::frame::Picture) {}
+    }
+    for both in [true, false] {
+        let policy = Policy::recommended();
+        let p = pair(&policy, &policy);
+        let (host_link, ctrl_link) = links(&p).await;
+        let caps = |id, on| {
+            let base = session_h264(id, &policy);
+            let extra = if on { Caps::SHARP_START } else { Caps(0) };
+            SessionConfig {
+                caps: base.caps.with(extra),
+                ..base
+            }
+        };
+        let host_task = tokio::spawn(host::serve(
+            host_link,
+            HostOptions::new(caps(&p.host_id, both), 30, temp_dir("window")),
+            Box::new(DemoDesktop::new(320, 240, 1)),
+            Box::new(Recorder::default()),
+        ));
+        let (_tx, rx) = mpsc::channel(1);
+        let (told, mut asked) = mpsc::unbounded_channel();
+        controller::run(
+            ctrl_link,
+            ControllerOptions {
+                session: caps(&p.ctrl_id, true),
+                deadline_us: host::FRAME_DEADLINE_US,
+                duration: Some(Duration::from_millis(300)),
+                decoder: None,
+                record: None,
+                clipboard: None,
+                on_established: None,
+                on_link: None,
+                view: None,
+                on_quality: None,
+                audio: None,
+            },
+            Box::new(Window(told)),
+            rx,
+            None,
+        )
+        .await
+        .unwrap();
+        host_task.await.unwrap().unwrap();
+        assert_eq!(asked.recv().await, Some(both));
+    }
 }
 
 /// 打开发送节奏（实验开关）：会话照常建立、画面送达。

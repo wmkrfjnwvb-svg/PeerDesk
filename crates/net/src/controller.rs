@@ -123,7 +123,9 @@ pub trait ScreenSink: Send {
     fn latency_trial(&mut self, _id: u32, _host_accepted: bool) {}
 
     /// 默认直接呈现。需要等待的窗口只缓存最新候选，不阻塞解码和反馈。
-    fn startup_probe(&self) -> Option<StartupProbe> {
+    /// `sharp_start`：这一场谈成了清晰起步。首幅画面什么时候显示由它定，窗口不能再加一道门槛
+    /// （2027-01-02 真机：它 777 毫秒放行的首帧，又被窗口自己的 QP 门槛留到 1405 毫秒）。
+    fn startup_probe(&self, _sharp_start: bool) -> Option<StartupProbe> {
         None
     }
 
@@ -991,7 +993,7 @@ pub async fn run(
         decoder,
         decoder_name.clone(),
         Arc::clone(&link),
-        sink.startup_probe(),
+        sink.startup_probe(sharp.is_ok()),
         foreground,
         #[cfg(feature = "soft")]
         office,

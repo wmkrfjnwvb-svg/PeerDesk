@@ -1136,10 +1136,14 @@ impl ScreenSink for GuiSink {
         (self.repaint)();
     }
 
-    fn startup_probe(&self) -> Option<controller::StartupProbe> {
+    fn startup_probe(&self, sharp_start: bool) -> Option<controller::StartupProbe> {
         let deadline = self.deadline;
         self.slot.flush_pulls();
         if !self.slot.begin_stream() || Instant::now() >= deadline {
+            return None;
+        }
+        if sharp_start {
+            log::info!("startup_probe=0（清晰起步决定首幅什么时候显示）");
             return None;
         }
         let mut reader = peerdesk_media::slice_qp::SliceQp::new();

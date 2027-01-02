@@ -2296,3 +2296,45 @@ fn replacing_a_preview_releases_the_old_surface_outside_the_slot_lock() {
     assert!(released.upgrade().is_none());
     assert_eq!(slot.frames(), 1);
 }
+
+/// 首幅画面什么时候显示只由一处决定：谈成了清晰起步，它放行的就是放行，粗的首帧也马上交给窗口；
+/// 没谈成，窗口照旧按 QP 留着粗的首帧。
+#[test]
+fn the_sharp_start_release_is_not_gated_again_by_the_window() {
+    let sink = || GuiSink {
+        deadline: Instant::now() + startup::LIMIT,
+        mode: ViewMode::default(),
+        slot: Arc::new(FrameSlot::default()),
+        repaint: Arc::new(|| {}),
+        sound: watch::channel(false).1,
+        view: watch::channel((0, 0)).1,
+        files: FilesLink::default(),
+    };
+    // 码流里读不出够细的 QP
+    let coarse = peerdesk_core::media::DecodeJob {
+        hint: None,
+        ref_frame: 1,
+        assembled_at: peerdesk_core::time::Time::ZERO,
+        frame_id: 1,
+        header: peerdesk_core::video::FrameHeader {
+            codec: peerdesk_core::video::Codec::H264,
+            key: true,
+            width: 64,
+            height: 64,
+        },
+        data: Vec::new(),
+        first_seen: peerdesk_core::time::Time::ZERO,
+    };
+    let picture = Picture::Rgb(Arc::new(Screen::new(64, 64, 0)));
+    for (sharp_start, shown) in [(true, true), (false, false)] {
+        let mut sink = sink();
+        // 和解码线程的用法一样：没有检查就是放行
+        let ready = sink
+            .startup_probe(sharp_start)
+            .is_none_or(|mut probe| probe(&coarse));
+        sink.deliver(1, ready, &picture);
+        let now = sink.slot.display(Instant::now());
+        assert_eq!(matches!(now, Ok(Some(_))), shown, "{sharp_start}");
+        assert_eq!(sink.slot.frames(), u64::from(shown));
+    }
+}
