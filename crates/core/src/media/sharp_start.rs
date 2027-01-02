@@ -117,28 +117,26 @@ impl Span {
         span
     }
 
-    /// 到达中间断过一次：最长的一个间隔占了跨度的一半以上，那是链路停了一下，不是它传得慢，去掉再算速率。
-    /// 匀速到达的每个间隔都一样长，不受影响。两边的包各自连续，收发两侧一起去掉这一个间隔。
+    /// 到达中间停过一次：两个挨着的包，到达的间隔比发送的间隔多出来的部分占了跨度的一半以上，
+    /// 那是链路停了一下，不是它传得慢，去掉多出来的这一段再算速率。匀速慢的链路每个间隔都多一点，不受影响。
     ///
     /// 2027-01-02 真机 25665523：停了 260 毫秒，前后 8 个包被当成 314 kbps，据此预计还要 7.7 秒，把已经确认的清晰起步否定了。
-    fn without_stall(self, arrivals: impl Iterator<Item = Time>) -> Self {
-        let mut at: Vec<Time> = arrivals.collect();
+    /// 只看到达的间隔不行：中间丢了一段包，收发两侧都空着，那不是停（ms-09235/0：3.2 Mbps 算成 5.5 Mbps，发得太快，清晰晚 139 毫秒）。
+    fn without_stall<'a>(self, packets: impl Iterator<Item = &'a (Time, Time, u32)>) -> Self {
+        let mut at: Vec<(Time, Time)> = packets.map(|p| (p.1, p.0)).collect();
         at.sort_unstable();
-        let gap = at
+        let stalled = at
             .iter()
             .zip(at.iter().skip(1))
-            .map(|(a, b)| b.since(*a))
+            .map(|(a, b)| b.0.since(a.0).saturating_sub(b.1.since(a.1)))
             .max()
             .unwrap_or(0);
-        if gap.saturating_mul(2) <= self.recv_us {
+        if stalled.saturating_mul(2) <= self.recv_us {
             return self;
         }
-        let each = self.bytes / u64::from(self.packets.saturating_sub(1)).max(1);
         Self {
-            packets: self.packets,
-            bytes: self.bytes.saturating_sub(each),
-            send_us: self.send_us.saturating_sub(gap),
-            recv_us: self.recv_us.saturating_sub(gap),
+            recv_us: self.recv_us.saturating_sub(stalled),
+            ..self
         }
     }
 
@@ -582,7 +580,7 @@ impl SharpStart {
             self.window.pop_front();
         }
         let span = Span::of(self.window.iter());
-        let span = span.without_stall(self.window.iter().map(|p| p.1));
+        let span = span.without_stall(self.window.iter());
         let mut rate = rate;
         if span.packets >= CONFIRM_PACKETS && span.recv_us >= WINDOW_MIN_US {
             rate = span.bps(1);
@@ -861,10 +859,32 @@ mod tests {
                     recv_time: Some(Time(400_000 + at(u64::from(i)))),
                 })
                 .collect();
-            s.on_report(Time(700_000), &results).map(|r| r.verdict)
+            let verdict = s.on_report(Time(700_000), &results).map(|r| r.verdict);
+            (verdict, s.pace_bps())
         };
-        assert_eq!(run(|i| i * 1_500 + if i >= 5 { 250_000 } else { 0 }), None);
-        assert_eq!(run(|i| i * 28_000), Some(Verdict::Refuted));
+        // 收发一样快，节奏照样往上加，和没停过一样
+        let steady = run(|i| i * 1_500);
+        assert!(
+            steady.0.is_none() && steady.1 > Some(6_250_000),
+            "{steady:?}"
+        );
+        let paused = run(|i| i * 1_500 + if i >= 5 { 250_000 } else { 0 });
+        assert!(paused.0.is_none() && paused.1 >= steady.1, "{paused:?}");
+        assert_eq!(run(|i| i * 28_000).0, Some(Verdict::Refuted));
+    }
+
+    /// 中间丢了一段包，收发两侧都空着：那一段算在内，不当成停了一下。
+    #[test]
+    fn a_hole_left_by_lost_packets_is_not_a_pause() {
+        let packets: Vec<_> = (0..8u64)
+            .map(|i| {
+                let hole = if i >= 4 { 10_000 } else { 0 };
+                let at = i * 1_500 + hole;
+                (Time(at), Time(30_000 + at + hole / 4), SIZE)
+            })
+            .collect();
+        let span = Span::of(packets.iter());
+        assert_eq!(span.without_stall(packets.iter()).recv_us, span.recv_us);
     }
 
     #[test]
