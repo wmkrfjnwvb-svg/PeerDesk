@@ -2,6 +2,25 @@
 
 2026-12-16 · [当前分支与用途](../BRANCHES.md) · [按功能查实验与工作记录](README.md) · [接手说明](../HANDOFF.md)
 
+## 阶段一、二实机问题修复和手机端日志 · 2027-01-02
+
+基于 `0c10a8e2`，40 个提交，一次交付、一轮真机测试。[测试时看哪一行日志](../research/log-contract.md)，[手机端日志表](../HANDOFF.md)，[实机问题逐条](../research/field-2027-01-01-bugs.md)，[断线的证据和暂停的恢复方案](../research/disconnects-2027-01-02.md)，[仿真数据盘点和留出验证集的规矩](../research/sim-data-inventory.md)。
+
+- **实机问题**：重连提示“密码错误”（同账号票据约 2 分钟过期，现在每条新连接前续）、重连失败的窗口停在最后一帧、老 Mac 采集不到屏幕时不登记上线、缺 VCRUNTIME140.dll、设备列表里有本机、断线后只重试几秒。
+- **手机端**：会话结束后自动上传诊断日志（Android 默认开、设置里可关，iOS 默认关），每 10 秒写各环节耗时；系统解码器解好的帧马上取出显示，不再等下一帧；新解码路径不行时自动换回旧的，设置里有“兼容解码”开关。
+- **起步**：桌面客户端协商到清晰起步时首幅只由它放行；Mac 被控端第一个关键帧按足够的码率交，清晰帧另开硬件会话提前编；没有清晰起步时首帧最前 8 个包也量链路（`PEERDESK_START_TRAIN=0` 关）；链路停一下、发送端自己的限速、丢包留下的空当都不再当成链路变窄。
+- **日志**：两端在会话开头写出每个默认打开的开关实际开没开；连接、认证、重连、登记、采集、界面各一行 `conn v=1`；套接字层每秒读到多少包、没认出多少；上传带上会话之前的连接记录。`crates/net/tests/log_contract.rs` 拿真实回环会话核对日志约定。
+- **没做**：断线后不重连的快速恢复（产品负责人先自己查断线，方案在上面的文档里）；Windows 打开硬件编码器 620–760 ms 慢在哪一步（这次只加了分步日志）；协议里没有“请求关键帧”，解码器中途出错且桌面静止时画面会停住。
+
+检查（Linux，合并后的头）：
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 干净；Android arm64 的 `peerdesk-mobile` clippy 干净。
+- `cargo test --workspace --exclude peerdesk-e2e --no-fail-fast`：3322 过，1 失败，是 `ice::tests::early_failure_keeps_the_ipv6_window`（这台机器没有 IPv6）。
+- `cargo test --release -p peerdesk-e2e --no-fail-fast`：215 过，0 失败。指纹重录，299 行到 314 行。
+- Android `:app:testDebugUnitTest` 328 项：第一次整套运行 `PrivacyUiTest.withdrawalRequiresConfirmationFromAbout` 找不到“Server address”输入框，单独重跑 3 次和整套再跑一次都通过，是偶发，原因没查。
+- 媒体和平台模块对 Windows、媒体模块对 macOS 做了类型检查。平台模块对 macOS 查不了（缺苹果的头文件），iOS 的 Swift 和 Rust 都没编译。
+
+真机要确认的：Windows 和 Mac 硬件编码的改动、Android 新解码路径、重连、老 Mac 采集、Windows 静态运行库。Mac 第一个关键帧按高码率交就不丢帧，是从后面的关键帧推出来的，看日志 `hw_start` 的 `dropped`。
+
 ## 官方与自建登录切换 · 2026-12-30
 
 全新安装默认官方。用户点击自建时就保存选择，地址还没填、登录失败或退出账号都留在自建页。自建只接受服务器地址、HTTPS 账号服务地址和账号密码。用户显式切回官方后才恢复短信登录。桌面 `server.txt` 缺失表示官方，空地址表示待填写自建，移动端 `login-server` 区分未设置和空值。登录页选择不取自最近连接、旧会员令牌或历史服务器别名。切换清理会话和验证码，旧自建服务不可达也不阻止切回官方。

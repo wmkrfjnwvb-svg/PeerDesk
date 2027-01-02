@@ -95,12 +95,27 @@ field-0101-lost-receipts 960x600 fps60 h264 frame-v1 seed8 max30000000 start7000
 field-0101-lost-receipts 960x600 fps60 h264 frame-v1 seed8 max30000000 start700000 pace0 probe11 layout2 enc-field-hw no-sharp-start arrival-jitter no-ack-probe dec-direct Rs 94e071a1c65f1535
 field-0101-lost-receipts 960x600 fps60 h264 frame-v1 seed9 max30000000 start700000 pace0 probe11 layout2 enc-field-hw no-sharp-start arrival-jitter dec-direct Rs e56adfd1f0e9b83f
 field-0101-lost-receipts 960x600 fps60 h264 frame-v1 seed9 max30000000 start700000 pace0 probe11 layout2 enc-field-hw no-sharp-start arrival-jitter no-ack-probe dec-direct Rs 51bdc3cda10aa633
-field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start hw-drops arrival-jitter dec-direct Rs 29bdb413bdd8b767
-field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs 728c9b14ea8fadbe
-field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start hw-drops arrival-jitter dec-direct Rs d34af1abd90b526d
-field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs d06bb341fd7f6272
-field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start hw-drops arrival-jitter dec-direct Rs cf1a6aede8467699
-field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs c971a5b52bef7107
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start hw-drops arrival-jitter dec-direct Rs 0210ba70804a8cad
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs 857dc9b864d117e7
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs 8bcd6f607678d1dc
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops arrival-jitter dec-direct Rs 6b8af7e3cde92673
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops arrival-jitter dec-direct Rs 728c9b14ea8fadbe
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops no-key-room arrival-jitter dec-direct Rs bf93a980bf8e9fd1
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed1 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops no-key-room arrival-jitter dec-direct Rs dadcfb44780e81a2
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start hw-drops arrival-jitter dec-direct Rs 15bd5cb88ec7567e
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs b8b17a4e8a65e743
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs f63e14059972ede9
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops arrival-jitter dec-direct Rs d06bb341fd7f6272
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops arrival-jitter dec-direct Rs e0f430b6dbae9745
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops no-key-room arrival-jitter dec-direct Rs def10dc14818ff68
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed2 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops no-key-room arrival-jitter dec-direct Rs eca3d00c4c266bdd
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start hw-drops arrival-jitter dec-direct Rs 9317b8d2a16d2940
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs 47058fa9acc83440
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start hw-drops arrival-jitter dec-direct Rs e98608119d651e2a
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops arrival-jitter dec-direct Rs 53db484685f0736e
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops arrival-jitter dec-direct Rs c971a5b52bef7107
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops no-key-room arrival-jitter dec-direct Rs c8896e789b94a199
+field-0101-mac-start 1440x900 fps60 h264 frame-v1 seed3 max30000000 start700000 pace0 probe11 enc-mac-gap out-vt-poll native-start no-sharp-start no-start-train hw-drops no-key-room arrival-jitter dec-direct Rs e9a62dffa5e3953b
 first 1280x720 fps30 tile frame-v1 seed3 max30000000 start1000000 pace0 probe11 Rs a5f7d3cb50ab4523
 fp 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 65e25b4e2a682fb5
 fp 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 65e25b4e2a682fb5
@@ -285,7 +300,7 @@ terminal-ready 320x240 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 
 tiny 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 29c1a9d7002a411e
 ucc4g-car-1 1280x720 fps30 tile frame-v1 seed1 max30000000 start1000000 pace0 probe11 layout2-segments Rs f724e3a049cde44e
 ucc4g-train-2 1280x720 fps30 tile frame-v1 seed1 max30000000 start1000000 pace0 probe11 layout2-segments Rs c3fe0dc60b8b4d4f
-varying-cellular 1280x720 fps30 h264 frame-v1 seed1 max30000000 start2000000 pace0 probe11 Rs 9142c628444c2f49
+varying-cellular 1280x720 fps30 h264 frame-v1 seed1 max30000000 start2000000 pace0 probe11 Rs 7ed7713fa10a1a61
 very-narrow 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs cbd2c5169a105fc9
 viewer 320x240 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-field-hw out-vt-async no-sharp-start Rs 649d26a05d9130f2
 viewer 320x240 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-field-hw out-vt-async no-sharp-start dec-direct Rs 42d3dda29a1e0ff1
