@@ -39,6 +39,8 @@ python3 -I scripts/mmsys_suite.py target/ms24-after --metrics target/release/exa
 
 ## 扩展开发集
 
+[holdout](holdout/) 是 1,982 通留出通话（2027-01-02 打包），**只当验证集**，规则见 [划分说明](../SPLIT.md)。
+
 默认 `cases.csv` 和 `links.csv` 含 75 个代表窗口。[dev](dev/) 另含全部 6,716 通开发样本各一个 40.02 秒名义窗口，包括这 75 个窗口。两个压缩表合计约 3.54 MiB。可以直接读取，无需解压或安装 NumPy。按 `cases.csv.gz` 的 `case`、`kind` 和 `band` 选择小批次，生成器保留规模保护。相同网络形状可能对应多通样本，不能把 6,716 当作独立链路数。
 
 ```sh
@@ -96,7 +98,8 @@ python3 -I scripts/test_mmsys_catalog.py
 ```
 
 输出目录必须不存在。可传 `--ids 00098,02523` 取指定分区的其他窗口。
-算法冻结后再用 `--split holdout` 生成独立验收窗口。原包、私有索引和留出集不随代码分发。
+算法冻结后再用 `--split holdout` 生成独立验收窗口（整个留出分区已打包在 [holdout](holdout/)，用
+`scripts/pack_mmsys_holdout.py` 生成）。原包和私有索引不随代码分发。
 
 ## 可选启动集 start400
 
