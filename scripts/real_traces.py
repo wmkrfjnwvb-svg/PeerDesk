@@ -57,7 +57,7 @@ def sample(split, n):
 def ms_class(name):
     """微软轨迹按前 33 秒（总体和 144 场实际回放的长度）的时间加权值分类。"""
     path = TRACES / f"ms-full/{name}.csv"
-    rows = [tuple(map(int, l.split(","))) for l in path.read_text().split() if l[:1].isdigit()]
+    rows = [tuple(map(int, l.split(","))) for l in path.read_text().splitlines() if l[:1].isdigit()]
     rows = [r for r in rows if r[0] < 33000] or rows[:1]
     ends = [r[0] for r in rows[1:]] + [33000]
     dur = [e - r[0] for r, e in zip(rows, ends)]
