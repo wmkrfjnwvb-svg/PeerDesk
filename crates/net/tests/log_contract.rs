@@ -126,7 +126,7 @@ async fn a_session_writes_every_line_the_contract_promises() {
         .map(|((name, keys), line)| (name, (keys, line)))
         .collect();
     let mut stale = Vec::new();
-    for name in [
+    let checked = [
         "session host",
         "session controller",
         "low_latency host",
@@ -142,7 +142,25 @@ async fn a_session_writes_every_line_the_contract_promises() {
         "view_10s_input",
         "session_end host",
         "session_end controller",
-    ] {
+    ];
+    // 文档说了哪些例子核对过：分在两段里，和这里的名单一致
+    let (_, examples) = doc.split_once("**测试核对过的**").unwrap();
+    let (verified, by_hand) = examples.split_once("**手写的，没有测试核对**").unwrap();
+    let names = |part: &str| -> Vec<String> {
+        part.lines()
+            .filter_map(shape)
+            .map(|(name, _)| name)
+            .collect()
+    };
+    assert_eq!(
+        names(verified),
+        checked,
+        "文档里“核对过的”和这里的名单不一样"
+    );
+    assert!(names(by_hand)
+        .iter()
+        .all(|n| !checked.contains(&n.as_str())));
+    for name in checked {
         let Some((keys, line)) = written.get(name) else {
             panic!("没有写 {name}：{lines:#?}");
         };

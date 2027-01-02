@@ -1,7 +1,7 @@
 # 实机日志的约定：每个问题看哪一行
 
 为什么有这份：实机测一轮要很久，一轮的日志要能回答下面的全部问题，不能看完再回来加日志。
-改字段要升 `v=`，同时改这里的例子；`crates/net/tests/log_contract.rs` 跑一场真实会话，逐个字段和例子比对，对不上就失败。
+改字段要升 `v=`，同时改这里的例子；`crates/net/tests/log_contract.rs` 跑一场真实会话，逐个字段和例子比对，对不上就失败（哪些行核对了、哪些是手写的，见“例子”）。
 
 ## 怎么读
 
@@ -97,7 +97,7 @@
 
 ## 例子
 
-取自一场本机回环会话（少见的行是按格式写的样子）。
+**测试核对过的**：取自一场本机回环会话，`log_contract.rs` 每次都拿真实会话写出的行逐个字段比。数值只是那一场的，字段名和先后是准的。
 
 ```text
 session v=1 role=host sid=5f0c11aa version=NA commit=NA codec=H264 address_family=v4 rtt_us=370 fps_cap=30 start_kbps=1000 max_kbps=30000 view_only=0 caps=h264,input_stamp,stage_timing,fec_rs,transport_cc,sharp_start caps_hex=0x20888201 local_caps_hex=0x20888201
@@ -115,6 +115,12 @@ view_10s v=1 sid=5f0c11aa at_us=2511918 span_us=2499332 rtt_us=133 assembly_us=0
 view_10s_input v=1 sid=5f0c11aa at_us=2511918 span_us=2499332 rtt_us=133 operation_to_shown_us=NA/NA/NA/0 change_to_shown_plus_rtt_us=NA/NA/NA/0 operation_to_first_packet_us=NA/NA/NA/0 first_packet_to_decoded_us=NA/NA/NA/0 decoded_to_shown_us=NA/NA/NA/0
 session_end v=1 role=host sid=5f0c11aa reason=Normal why="对端结束会话" duration_us=2512071 frames=75 key_frames=2 lost_frames=0 video_bytes=27037 wire_bytes=28872 resent_parts=0 rc_dropped=0 probe_bytes=0 quic_lost_packets=0 quic_congestion_events=0 input_events=0 input_denied=0 bad_datagrams=0
 session_end v=1 role=controller sid=5f0c11aa reason=Normal why="到达时长上限" duration_us=2512025 decoder="" frames=75 decoded=75 expired=0 recovered=0 skipped=0 nack_parts=0 video_bytes=27037 quic_lost_packets=0 input_events=0 input_unacked=0 bad_datagrams=0 first_shown_us=13904 longest_gap_us=44672
+```
+
+**手写的，没有测试核对**：按代码里的格式写的样子，数值是编的。回环会话走不到这些地方（大帧、降码率、Mac 和 Windows 的硬件），
+字段和实机日志对不上时以代码为准。
+
+```text
 host_large v=1 sid=5f0c11aa frame=812 trigger=change key=0 size=1920x1080 bytes=143210 qp=30 asked_qp=30 qp_source=hardware packets=122 captured_us=41250310 capture_to_encoded_us=14210 encode_took_us=9800 capture_to_first_sent_us=14300 capture_to_last_sent_us=61800 capture_to_confirmed_us=104200 capture_to_clear_us=212000 clear_frame=815 pace_kbps=23800 target_kbps=18200 cwnd=524288 quic_queued=32 pacer_queued=0 in_flight=0 resent=4 repair_rounds=1
 view_large v=1 sid=5f0c11aa frame=812 key=0 size=1920x1080 bytes=143201 first_packet_us=41282110 assembly_us=52100 decode_queue_us=40 decode_us=6900 first_packet_to_decoded_us=59300 held=0 first_packet_to_shown_us=59500 shown_us=41341610
 rate_cut v=1 role=host sid=5f0c11aa at_us=52100400 frame=903 probe=0 before_kbps=30000 after_kbps=24100 sample_kbps=18200 bytes=61200 airtime_us=16320 sent=52 arrived=52 lost=0 send_us=15800 recv_us=26400 stretch_us=10600 jitter_us=1900 dispatch_kbps=31500
