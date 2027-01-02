@@ -17,7 +17,8 @@ use peerdesk_core::input::InputEvent;
 use peerdesk_core::video::VideoDecoder;
 use peerdesk_net::NetError;
 
-use super::codec::SurfaceDecoder;
+use super::codec::MediaCodecs;
+use crate::backend::{compat_requested, Selection, SystemDecoder};
 use crate::gesture::{Gestures, Phase, Touch, View, RIGHT};
 use crate::timing::{self, Phone, PhoneTimer};
 use crate::{
@@ -141,10 +142,14 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     };
     let timer = PhoneTimer::since(since_event(tapped_ms));
     let decoding = timer.clone();
+    let data_dir = PathBuf::from(data_dir);
+    // 整次访问共用一份：断线重连新建的解码器不会又去试已经不行的那条路径
+    let selection = Selection::new(compat_requested(&data_dir));
     let decoder = DecoderFactory(Arc::new(
         move || -> Result<Box<dyn VideoDecoder>, NetError> {
-            Ok(Box::new(SurfaceDecoder::new(
-                window.clone(),
+            Ok(Box::new(SystemDecoder::new(
+                MediaCodecs::new(window.clone(), decoding.clone()),
+                selection.clone(),
                 decoding.clone(),
             )))
         },
@@ -152,7 +157,7 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     let sink: SinkFactory = Arc::new(|| -> Box<dyn ScreenSink> { Box::new(NoSink) });
     // 查服务器的 DNS 在会话线程里做（start_with_account）：这个函数在界面线程上调，要马上返回
     let session = Session::start_with_account(
-        PathBuf::from(data_dir),
+        data_dir,
         move || session_target(&server, &code, relay, &pin),
         &password,
         sink,

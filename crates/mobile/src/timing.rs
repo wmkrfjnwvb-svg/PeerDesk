@@ -424,6 +424,45 @@ struct State {
     view: (u16, u16),
     path: &'static str,
     totals: Totals,
+    backend: &'static str,
+}
+
+/// 打开了一个什么样的解码器。
+#[derive(Debug, Clone, Copy)]
+pub struct DecoderInfo<'a> {
+    /// 系统给的名字。
+    pub name: &'a str,
+    /// `hardware`、`software` 或 `avfoundation`。
+    pub kind: &'a str,
+    /// 低延迟设置的第几档。
+    pub attempt: u32,
+    /// 画面尺寸。
+    pub size: (u16, u16),
+    /// 创建、配置、启动一共用了多久，平台量不到就不给。
+    pub configure: Option<Duration>,
+    /// 走哪条路径（见 [`crate::backend`]）。
+    pub backend: &'a str,
+    /// 为什么走这条：`default`、`manual`、`fallback:原因`。
+    pub why: &'a str,
+}
+
+/// 换了解码路径：为什么，到换的时候各过了多久。
+#[derive(Debug, Clone, Copy)]
+pub struct Fallback<'a> {
+    /// 从哪条。
+    pub from: &'a str,
+    /// 到哪条。
+    pub to: &'a str,
+    /// 原因代号。
+    pub reason: &'a str,
+    /// 从开始打开算起。
+    pub open_ms: u128,
+    /// 从送进第一帧算起，没送过就没有。
+    pub fed_ms: Option<u128>,
+    /// 出过几幅画面。
+    pub shown: u32,
+    /// 系统给的原因。
+    pub detail: &'a str,
 }
 
 /// 一次访问的延迟账。解码线程、会话线程、界面线程都往里记，各记一笔就走，不在锁里写日志。
@@ -469,6 +508,7 @@ impl PhoneTimer {
             view: (0, 0),
             path: "NA",
             totals: Totals::default(),
+            backend: "NA",
             window: Window::default(),
             in_codec: VecDeque::new(),
             inputs: VecDeque::new(),
@@ -618,7 +658,7 @@ impl PhoneTimer {
             let t = &s.totals;
             let end = format!(
                 "phone_end v=1 ok={ok} reason={} span_ms={} connects={} reconnects={} frames={} shown={} \
-                 failed={} inputs={} decoder_opens={} decoder_errors={} video_kb={}",
+                 failed={} inputs={} decoder_opens={} decoder_errors={} video_kb={} backend={}",
                 value(reason),
                 s.begun.elapsed().as_millis(),
                 t.connects,
@@ -630,6 +670,7 @@ impl PhoneTimer {
                 t.opens,
                 t.errors,
                 t.video_bytes / 1024,
+                s.backend,
             );
             (s.startup.line(view), end)
         };
@@ -646,17 +687,9 @@ impl PhoneTimer {
         write(&caps_line(caps));
     }
 
-    /// 打开了一个解码器。旧解码器里的帧不会再出来了。`kind` 是 `hardware`、`software` 或 `avfoundation`。
-    /// `configure` 是创建、配置、启动一共用了多久，平台量不到就不给。
-    pub fn decoder_opened(
-        &self,
-        name: &str,
-        kind: &str,
-        attempt: u32,
-        size: (u16, u16),
-        configure: Option<Duration>,
-    ) {
-        let configure = configure.map(|d| d.as_millis());
+    /// 打开了一个解码器。旧解码器里的帧不会再出来了。
+    pub fn decoder_opened(&self, info: &DecoderInfo<'_>) {
+        let configure = info.configure.map(|d| d.as_millis());
         {
             let mut s = self.lock();
             s.in_codec.clear();
@@ -668,7 +701,33 @@ impl PhoneTimer {
                 s.startup.configure_ms = configure;
             }
         }
-        write(&decoder_line(name, kind, attempt, size, configure));
+        write(&decoder_line(info));
+    }
+
+    /// 现在走哪条解码路径（写在结束那一行）。
+    pub(crate) fn backend(&self, name: &'static str) {
+        self.lock().backend = name;
+    }
+
+    /// 换了解码路径。一次访问最多一次。
+    pub(crate) fn decoder_fallback(&self, f: &Fallback<'_>) {
+        write(&fallback_line(f));
+    }
+
+    /// 换了路径以后把送过的帧重放了一遍：几帧、出了几幅、用了多久、为什么不行。
+    pub(crate) fn decoder_replayed(
+        &self,
+        frames: usize,
+        shown: u32,
+        took: Duration,
+        why: Option<&str>,
+    ) {
+        write(&format!(
+            "phone_decoder_replay v=1 ok={} frames={frames} shown={shown} ms={} detail={}",
+            why.is_none(),
+            took.as_millis(),
+            why.unwrap_or("NA").replace(['\r', '\n'], " "),
+        ));
     }
 
     /// 解码器出错、关掉了。`why` 是系统给的原因。一次访问里只详细写前几次，次数都记。
@@ -1038,20 +1097,31 @@ fn value_list(names: &[&str]) -> String {
     }
 }
 
-fn decoder_line(
-    name: &str,
-    kind: &str,
-    attempt: u32,
-    size: (u16, u16),
-    configure_ms: Option<u128>,
-) -> String {
+fn decoder_line(info: &DecoderInfo<'_>) -> String {
     format!(
-        "phone_decoder v=1 name={} kind={} surface=direct attempt={attempt} size={}x{} configure_ms={}",
-        value(name),
-        value(kind),
-        size.0,
-        size.1,
-        na(configure_ms)
+        "phone_decoder v=1 name={} kind={} surface=direct attempt={} size={} configure_ms={} \
+         backend={} why={}",
+        value(info.name),
+        value(info.kind),
+        info.attempt,
+        size_text(info.size),
+        na(info.configure.map(|d| d.as_millis())),
+        info.backend,
+        info.why,
+    )
+}
+
+fn fallback_line(f: &Fallback<'_>) -> String {
+    format!(
+        "phone_decoder_fallback v=1 from={} to={} reason={} since_open_ms={} \
+         since_first_frame_ms={} shown={} detail={}",
+        f.from,
+        f.to,
+        f.reason,
+        f.open_ms,
+        na(f.fed_ms),
+        f.shown,
+        f.detail.replace(['\r', '\n'], " "),
     )
 }
 
@@ -1064,6 +1134,36 @@ mod tests {
         line.split(' ')
             .find_map(|p| p.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
             .unwrap_or_else(|| std::panic::panic_any(format!("{key} 不在 {line}")))
+    }
+
+    fn info(name: &str, size: (u16, u16), configure: Option<Duration>) -> DecoderInfo<'_> {
+        DecoderInfo {
+            name,
+            kind: "hardware",
+            attempt: 0,
+            size,
+            configure,
+            backend: "raw",
+            why: "default",
+        }
+    }
+
+    #[test]
+    fn a_fallback_is_one_line() {
+        let line = fallback_line(&Fallback {
+            from: "raw",
+            to: "compat",
+            reason: "no_output",
+            open_ms: 530,
+            fed_ms: None,
+            shown: 0,
+            detail: "坏了\n第二行",
+        });
+        assert_eq!(
+            line,
+            "phone_decoder_fallback v=1 from=raw to=compat reason=no_output since_open_ms=530 \
+             since_first_frame_ms=NA shown=0 detail=坏了 第二行"
+        );
     }
 
     fn timing(result: FrameResult, us: u64) -> FrameTiming {
@@ -1153,7 +1253,7 @@ mod tests {
             assert_eq!(field(line, key), want, "{key}");
         }
         // 重开解码器：旧的那些不会再出来
-        t.decoder_opened("c2.test", "hardware", 0, (1, 1), None);
+        t.decoder_opened(&info("c2.test", (1, 1), None));
         assert!(t.take()[0].contains(" stuck=0 released=0 "));
     }
 
@@ -1206,13 +1306,11 @@ mod tests {
         t.viewport((1080, 608));
         t.mark(Mark::Launched);
         t.connected(Route::Direct, true);
-        t.decoder_opened(
+        t.decoder_opened(&info(
             "c2.test",
-            "hardware",
-            0,
             (640, 360),
             Some(Duration::from_millis(31)),
-        );
+        ));
         let now = Instant::now();
         t.codec_output(0, now);
         t.codec_rendered(0, now + Duration::from_millis(20));
@@ -1346,16 +1444,14 @@ mod tests {
             "{line}"
         );
         assert_eq!(field(&session_line(&Phone::default()), "model"), "NA");
-        let decoder = decoder_line(
+        let decoder = decoder_line(&info(
             "c2.qti.avc.decoder.low_latency",
-            "hardware",
-            0,
             (1080, 608),
-            Some(31),
-        );
+            Some(Duration::from_millis(31)),
+        ));
         assert_eq!(
             decoder,
-            "phone_decoder v=1 name=c2.qti.avc.decoder.low_latency kind=hardware surface=direct attempt=0 size=1080x608 configure_ms=31"
+            "phone_decoder v=1 name=c2.qti.avc.decoder.low_latency kind=hardware surface=direct attempt=0 size=1080x608 configure_ms=31 backend=raw why=default"
         );
         let caps = caps_line(Caps::H264.with(Caps::FEC_RS));
         assert_eq!(caps, "phone_caps v=1 caps=H264,FEC_RS");

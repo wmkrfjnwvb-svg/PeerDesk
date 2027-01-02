@@ -76,7 +76,11 @@ impl Pump {
     ///
     /// # Errors
     /// 解码器出错，或者一直没有空的输入缓冲（这一帧送不进去，后面的也就接不上，要重新要关键帧）。
-    pub fn feed(&mut self, codec: &mut impl SystemCodec, data: &[u8]) -> Result<u32, String> {
+    pub fn feed(
+        &mut self,
+        codec: &mut (impl SystemCodec + ?Sized),
+        data: &[u8],
+    ) -> Result<u32, String> {
         let started = Instant::now();
         let mut shown = 0u32;
         while !codec.submit(data, self.pts_us, INPUT_SLICE)? {
@@ -103,7 +107,11 @@ impl Pump {
     ///
     /// # Errors
     /// 解码器出错。
-    pub fn wait(&mut self, codec: &mut impl SystemCodec, wait: Duration) -> Result<u32, String> {
+    pub fn wait(
+        &mut self,
+        codec: &mut (impl SystemCodec + ?Sized),
+        wait: Duration,
+    ) -> Result<u32, String> {
         let shown = self.drain(codec, wait)?;
         if self.awaiting() && self.progress.elapsed() >= GIVE_UP {
             self.gave_up = true;
@@ -127,7 +135,11 @@ impl Pump {
     }
 
     /// 取出所有已经解完的。第一幅最多等 `wait`，之后不等。
-    fn drain(&mut self, codec: &mut impl SystemCodec, wait: Duration) -> Result<u32, String> {
+    fn drain(
+        &mut self,
+        codec: &mut (impl SystemCodec + ?Sized),
+        wait: Duration,
+    ) -> Result<u32, String> {
         let mut shown = 0u32;
         let mut wait = wait;
         while let Some(pts) = codec.show_next(wait)? {

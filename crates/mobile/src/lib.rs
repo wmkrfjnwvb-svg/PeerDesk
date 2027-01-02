@@ -15,6 +15,7 @@ mod android;
 #[cfg(any(test, target_os = "android"))]
 #[path = "android/assistance.rs"]
 mod assistance;
+pub mod backend;
 pub mod decoder_setup;
 pub mod gesture;
 #[cfg(any(test, target_os = "ios"))]

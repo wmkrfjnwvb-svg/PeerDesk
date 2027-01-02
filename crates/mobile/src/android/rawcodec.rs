@@ -15,6 +15,7 @@ use ndk::media::media_format::MediaFormat;
 use ndk::native_window::NativeWindow;
 use ndk_sys as ffi;
 
+use crate::backend::OpenError;
 use crate::pump::SystemCodec;
 use crate::timing::PhoneTimer;
 
@@ -71,12 +72,14 @@ impl RawCodec {
         format: &MediaFormat,
         window: &NativeWindow,
         timer: &PhoneTimer,
-    ) -> Result<Self, String> {
-        let c_name = CString::new(name).map_err(|_| "解码器名字里有空字符".to_owned())?;
+    ) -> Result<Self, OpenError> {
+        let error = |stage| move |detail| OpenError { stage, detail };
+        let c_name =
+            CString::new(name).map_err(|_| error("create")("名字里有空字符".to_owned()))?;
         // SAFETY: `c_name` 是以空字符结尾的字符串，调用期间有效；返回的指针归我们，`drop` 里删。
         let ptr = unsafe { ffi::AMediaCodec_createCodecByName(c_name.as_ptr()) };
         let mut codec = Self {
-            ptr: NonNull::new(ptr).ok_or_else(|| "打不开".to_owned())?,
+            ptr: NonNull::new(ptr).ok_or_else(|| error("create")("系统没有给".to_owned()))?,
             rendered: ptr::null_mut(),
         };
         // SAFETY: 三个指针在调用期间都有效；系统自己增加 window 的引用计数；没有加密，传空；0 表示解码。
@@ -89,13 +92,14 @@ impl RawCodec {
                 0,
             )
         };
-        check(status, "configure")?;
+        check(status, "configure").map_err(error("configure"))?;
         codec.watch_rendered(timer);
         // SAFETY: 指针有效，已经配置好。
         check(
             unsafe { ffi::AMediaCodec_start(codec.ptr.as_ptr()) },
             "start",
-        )?;
+        )
+        .map_err(error("start"))?;
         Ok(codec)
     }
 

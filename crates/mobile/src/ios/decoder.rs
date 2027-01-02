@@ -6,7 +6,7 @@ use peerdesk_core::screen::Screen;
 use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
 use std::sync::Arc;
 
-use crate::timing::PhoneTimer;
+use crate::timing::{DecoderInfo, PhoneTimer};
 
 #[repr(C)]
 pub(super) struct Packet {
@@ -104,8 +104,15 @@ impl VideoDecoder for AppleDecoder {
         self.size = Some(size);
         if self.described != Some(size) {
             self.described = Some(size);
-            self.timer
-                .decoder_opened("AVSampleBufferDisplayLayer", "avfoundation", 0, size, None);
+            self.timer.decoder_opened(&DecoderInfo {
+                name: "AVSampleBufferDisplayLayer",
+                kind: "avfoundation",
+                attempt: 0,
+                size,
+                configure: None,
+                backend: "system",
+                why: "default",
+            });
         }
         Ok(Some(Picture::Presented {
             width: size.0,
