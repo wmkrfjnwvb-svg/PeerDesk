@@ -1,7 +1,7 @@
 //! 手机这一段的延迟账：画面从最后一个包到上屏、触点从系统收到到包发出，每 [`WINDOW`] 汇总成几行。
 //!
 //! 为什么单独一份：会话循环每秒一行的“接收端”是平均和最大值，量不到手机特有的两段：
-//! - 系统解码器里真正用了多久，是不是压到下一帧才取出来（`phone_codec` 的 `held`）；
+//! - 系统解码器里真正用了多久，有没有等不来的帧（`phone_codec` 的 `held`、`stuck`）；
 //! - 手指动了之后多久进到我们的代码、多久发出去。
 //!
 //! 交给系统合成之后多久上屏量不到：要 `AMediaCodec_setOnFrameRenderedCallback`（API 33），`ndk` 0.9 没有包装，
@@ -141,7 +141,7 @@ struct Window {
 struct InCodec {
     pts: u64,
     at: Instant,
-    /// 送进去的那次调用没等到它出来。
+    /// 等了太久没出来，已经不再专门等它。
     held: bool,
 }
 
@@ -260,8 +260,8 @@ impl PhoneTimer {
         }
     }
 
-    /// 这次解码调用要返回了：还在解码器里的帧，得等下一次调用（也就是下一帧到了）才取得出来。
-    pub fn codec_returned(&self) {
+    /// 里面的帧等不来，不再专门等：它们要到下一帧送进去时才取得出来。
+    pub(crate) fn codec_gave_up(&self) {
         for f in &mut self.lock().in_codec {
             f.held = true;
         }
@@ -338,12 +338,13 @@ impl PhoneTimer {
     }
 
     /// 取走这个窗口的账。没有样本的行不写。
-    fn take(&self) -> Vec<String> {
-        let (w, span, in_codec) = {
+    pub(crate) fn take(&self) -> Vec<String> {
+        let (w, span, stuck) = {
             let mut s = self.lock();
             let span = s.started.elapsed().as_millis();
             s.started = Instant::now();
-            (std::mem::take(&mut s.window), span, s.in_codec.len())
+            let stuck = s.in_codec.iter().filter(|f| f.held).count();
+            (std::mem::take(&mut s.window), span, stuck)
         };
         let mut out = Vec::new();
         if w.decode.count > 0 {
@@ -362,10 +363,10 @@ impl PhoneTimer {
                 w.depth.text(),
             ));
         }
-        if w.codec.count > 0 || w.held.count > 0 || in_codec > 0 {
+        if w.codec.count > 0 || w.held.count > 0 || stuck > 0 {
             out.push(format!(
                 "phone_codec v=1 span_ms={span} on_time={} codec_us={} held={} held_us={} \
-                 stuck={in_codec}",
+                 stuck={stuck}",
                 w.codec.count,
                 w.codec.text(),
                 w.held.count,
@@ -494,20 +495,19 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_that_misses_its_own_call_is_counted_as_held() {
+    fn a_frame_nobody_waited_for_is_counted_as_held() {
         let t = PhoneTimer::new();
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        // 第一帧 6 毫秒出来，当次取走
+        // 第一帧 6 毫秒出来
         t.codec_submitted(0, at(0));
         t.codec_output(0, at(6));
-        t.codec_returned();
-        // 第二帧当次没出来，一秒后来了第三帧才取到它；第三帧还在里面
+        // 第二帧等不来，一秒后来了第三帧才取到它；第三帧也等不来
         t.codec_submitted(1, at(20));
-        t.codec_returned();
+        t.codec_gave_up();
         t.codec_submitted(2, at(1_020));
         t.codec_output(1, at(1_021));
-        t.codec_returned();
+        t.codec_gave_up();
         let lines = t.take();
         let line = &lines[0];
         for (key, want) in [

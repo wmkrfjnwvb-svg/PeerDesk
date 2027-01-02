@@ -21,6 +21,7 @@ pub mod gesture;
 mod ios;
 pub mod keymap;
 mod permission;
+pub mod pump;
 #[cfg(any(target_os = "android", test))]
 mod share;
 pub mod timing;

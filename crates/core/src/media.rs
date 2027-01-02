@@ -3825,6 +3825,22 @@ impl DecodeWorker {
         self.display = crate::temporal::Presentation::default();
         result
     }
+
+    /// 解码器里还有值得等的帧（见 [`VideoDecoder::awaiting_output`]）。
+    #[must_use]
+    pub fn awaiting_output(&self) -> bool {
+        !self.broken && self.decoder.awaiting_output()
+    }
+
+    /// 等解码器的输出最多 `wait`。出错和解码失败一样：之后要等关键帧。
+    ///
+    /// # Errors
+    /// 解码器出错。
+    pub fn wait_output(&mut self, wait: std::time::Duration) -> Result<Option<Picture>, Error> {
+        let result = self.decoder.wait_output(wait);
+        self.broken = result.is_err();
+        result
+    }
 }
 
 /// 画面接收端。

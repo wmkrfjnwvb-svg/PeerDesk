@@ -3,11 +3,11 @@
 //! - 打开：先试系统默认的 H.264 解码器（一般是硬件的），打不开再试系统自带的软件解码器（厂商付过专利许可）。
 //!   每个解码器按 [`decoder_setup::options`] 从最激进的低延迟设置试起，`configure` 失败就退一档。
 //! - 关键帧带着 SPS、PPS：用它打开解码器（`csd-0`、`csd-1`）；画面尺寸变了就重开。没打开前的增量帧不解（等关键帧）。
-//! - 解一帧：送进输入缓冲，然后等一小会儿取输出、立刻画到屏幕上（`render = true`）。出错时关掉解码器、报错，
+//! - 解一帧：送进输入缓冲，解完立刻取出来画到屏幕上（`render = true`），不等下一帧（见 [`crate::pump`]）。出错时关掉解码器、报错，
 //!   控制端会请求关键帧，下一个关键帧重新打开。
 #![allow(unsafe_code)]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
@@ -20,21 +20,16 @@ use peerdesk_core::screen::Screen;
 use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
 
 use crate::decoder_setup::{self, codec_params, is_software, SOFTWARE_DECODERS, TRIES};
+use crate::pump::{Pump, SystemCodec};
 use crate::timing::PhoneTimer;
 
 const MIME: &str = "video/avc";
-/// 等输入缓冲最多多久：解码器满了说明它跟不上，等太久会拖住整个接收。
-const INPUT_WAIT: Duration = Duration::from_millis(20);
-/// 送进一帧后等它出来最多多久（硬件解码一帧一般几毫秒）；没等到就下一帧再取，不丢。
-const OUTPUT_WAIT: Duration = Duration::from_millis(10);
-/// 时间戳每帧加多少（微秒）：解码器只要求单调递增。
-const FRAME_US: u64 = 16_667;
-
 /// 打开了的解码器。
 struct Open {
     codec: MediaCodec,
     name: String,
     size: (u16, u16),
+    pump: Pump,
 }
 
 // SAFETY: `AMediaCodec` 没有线程亲和性要求；它整个归这个解码器所有、只在解码线程上用（DecodeWorker 独占），
@@ -51,7 +46,6 @@ impl Drop for Open {
 pub struct SurfaceDecoder {
     window: NativeWindow,
     open: Option<Open>,
-    pts_us: u64,
     /// 记每一帧在系统解码器里待了多久。
     timer: PhoneTimer,
     /// 打开失败的原因（日志和工具条用）。
@@ -73,7 +67,6 @@ impl SurfaceDecoder {
         Self {
             window,
             open: None,
-            pts_us: 0,
             timer,
             last_error: None,
         }
@@ -114,7 +107,12 @@ impl SurfaceDecoder {
                             "hardware"
                         };
                         self.timer.decoder_opened(&name, kind, attempt, size);
-                        return Ok(Open { codec, name, size });
+                        return Ok(Open {
+                            codec,
+                            name,
+                            size,
+                            pump: Pump::new(self.timer.clone()),
+                        });
                     }
                     Err(e) => why = format!("{name} 第 {attempt} 档打不开：{e:?}"),
                 }
@@ -123,36 +121,31 @@ impl SurfaceDecoder {
         Err(why)
     }
 
-    /// 取出所有已经解完的帧画到屏幕上，返回画了几帧。第一次等一小会儿，之后不等。
-    fn drain(open: &Open, timer: &PhoneTimer) -> Result<u32, String> {
-        let mut shown = 0u32;
-        let mut wait = OUTPUT_WAIT;
-        loop {
-            match open.codec.dequeue_output_buffer(wait) {
-                Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
-                    let pts = u64::try_from(buffer.info().presentation_time_us()).unwrap_or(0);
-                    timer.codec_output(pts, Instant::now());
-                    open.codec
-                        .release_output_buffer(buffer, true)
-                        .map_err(|e| format!("画到屏幕失败：{e:?}"))?;
-                    shown = shown.saturating_add(1);
-                    wait = Duration::ZERO;
-                }
-                Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => return Ok(shown),
-                Ok(
-                    DequeuedOutputBufferInfoResult::OutputFormatChanged
-                    | DequeuedOutputBufferInfoResult::OutputBuffersChanged,
-                ) => {}
-                Err(e) => return Err(format!("取解码结果失败：{e:?}")),
+    /// 一次进出的结果换成画面；出错就关掉解码器，等关键帧重新打开。
+    fn settle(
+        &mut self,
+        size: (u16, u16),
+        shown: Result<u32, String>,
+    ) -> Result<Option<Picture>, Error> {
+        match shown {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(Picture::Presented {
+                width: size.0,
+                height: size.1,
+            })),
+            Err(why) => {
+                log::warn!("视频解码：{why}，关掉解码器，等关键帧重新打开");
+                self.open = None;
+                self.last_error = Some(why);
+                Err(Error::Inconsistent("系统解码器出错"))
             }
         }
     }
+}
 
-    fn feed(&mut self, data: &[u8]) -> Result<u32, String> {
-        let Some(open) = self.open.as_ref() else {
-            return Ok(0);
-        };
-        match open.codec.dequeue_input_buffer(INPUT_WAIT) {
+impl SystemCodec for MediaCodec {
+    fn submit(&mut self, data: &[u8], pts_us: u64, wait: Duration) -> Result<bool, String> {
+        match self.dequeue_input_buffer(wait) {
             Ok(DequeuedInputBufferResult::Buffer(mut buffer)) => {
                 let dst = buffer.buffer_mut();
                 if dst.len() < data.len() {
@@ -165,21 +158,32 @@ impl SurfaceDecoder {
                 for (d, s) in dst.iter_mut().zip(data) {
                     d.write(*s);
                 }
-                self.timer.codec_submitted(self.pts_us, Instant::now());
-                open.codec
-                    .queue_input_buffer(buffer, 0, data.len(), self.pts_us, 0)
+                self.queue_input_buffer(buffer, 0, data.len(), pts_us, 0)
                     .map_err(|e| format!("送进解码器失败：{e:?}"))?;
-                self.pts_us = self.pts_us.saturating_add(FRAME_US);
+                Ok(true)
             }
-            // 解码器满了：这一帧送不进去，后面的帧也就没法接上，报错让控制端要关键帧
-            Ok(DequeuedInputBufferResult::TryAgainLater) => {
-                return Err("解码器忙，送不进去".to_owned());
-            }
-            Err(e) => return Err(format!("取输入缓冲失败：{e:?}")),
+            Ok(DequeuedInputBufferResult::TryAgainLater) => Ok(false),
+            Err(e) => Err(format!("取输入缓冲失败：{e:?}")),
         }
-        let shown = Self::drain(open, &self.timer);
-        self.timer.codec_returned();
-        shown
+    }
+
+    fn show_next(&mut self, wait: Duration) -> Result<Option<u64>, String> {
+        loop {
+            match self.dequeue_output_buffer(wait) {
+                Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
+                    let pts = u64::try_from(buffer.info().presentation_time_us()).unwrap_or(0);
+                    self.release_output_buffer(buffer, true)
+                        .map_err(|e| format!("画到屏幕失败：{e:?}"))?;
+                    return Ok(Some(pts));
+                }
+                Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => return Ok(None),
+                Ok(
+                    DequeuedOutputBufferInfoResult::OutputFormatChanged
+                    | DequeuedOutputBufferInfoResult::OutputBuffersChanged,
+                ) => {}
+                Err(e) => return Err(format!("取解码结果失败：{e:?}")),
+            }
+        }
     }
 }
 
@@ -223,19 +227,24 @@ impl VideoDecoder for SurfaceDecoder {
                 }
             }
         }
-        match self.feed(data) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(Picture::Presented {
-                width: size.0,
-                height: size.1,
-            })),
-            Err(why) => {
-                log::warn!("视频解码：{why}，关掉解码器，等关键帧重新打开");
-                self.open = None;
-                self.last_error = Some(why);
-                Err(Error::Inconsistent("系统解码器出错"))
-            }
-        }
+        let Some(open) = self.open.as_mut() else {
+            return Ok(None);
+        };
+        let shown = open.pump.feed(&mut open.codec, data);
+        self.settle(size, shown)
+    }
+
+    fn awaiting_output(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.pump.awaiting())
+    }
+
+    fn wait_output(&mut self, wait: Duration) -> Result<Option<Picture>, Error> {
+        let Some(open) = self.open.as_mut() else {
+            return Ok(None);
+        };
+        let size = open.size;
+        let shown = open.pump.wait(&mut open.codec, wait);
+        self.settle(size, shown)
     }
 
     fn backend(&self) -> String {

@@ -564,6 +564,25 @@ impl DecoderName {
     }
 }
 
+/// 等异步解码器的输出时每段多久：每段之间看一眼有没有新任务，新帧最多因此晚这么久。
+const OUTPUT_SLICE: Duration = Duration::from_millis(2);
+
+/// 异步的系统解码器：这一帧还没出来、又没有新的帧要解时接着等，一解完就显示，不拖到下一帧。
+/// 有新任务、会话结束、解码器说不用等了（它自己有时限）就停。
+fn finish_output(
+    worker: &mut DecodeWorker,
+    jobs: &mpsc::Receiver<DecodeTask>,
+    mut result: Result<Option<Picture>, peerdesk_core::Error>,
+) -> Result<Option<Picture>, peerdesk_core::Error> {
+    while result.is_ok() && worker.awaiting_output() && jobs.is_empty() && !jobs.is_closed() {
+        match worker.wait_output(OUTPUT_SLICE) {
+            Ok(None) => {}
+            done => result = done,
+        }
+    }
+    result
+}
+
 /// 启动解码线程。解码一帧要好几毫秒到几十毫秒，放在会话循环里会让本地的键鼠输入排队等它。
 /// 任务通道关闭（会话结束）时线程退出。
 fn spawn_decoder(
@@ -609,6 +628,7 @@ fn spawn_decoder(
                 state.before_decode(&job);
             }
             let result = worker.decode(&job);
+            let result = finish_output(&mut worker, &job_rx, result);
             #[cfg(feature = "soft")]
             let result = if let Some(state) = office.as_mut() {
                 state.present(&job, result)
@@ -1726,11 +1746,11 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
 
 #[cfg(test)]
 mod tests {
-    use super::reaction_summary;
+    use super::{reaction_summary, Codec, DecodeJob, DecodeTask};
 
     #[test]
     fn early_delivery_requires_an_idle_chain_and_successful_submission() {
-        use super::{Codec, DecodeJob, DecodeQueue, DECODE_QUEUE_CAPACITY};
+        use super::{DecodeQueue, DECODE_QUEUE_CAPACITY};
         let job = |frame_id, key| DecodeJob {
             frame_id,
             header: peerdesk_core::video::FrameHeader {
@@ -1786,6 +1806,97 @@ mod tests {
         drop(worker);
         assert!(queue.submit(vec![job(9, true)], false).is_err());
         assert!(queue.latest.is_none());
+    }
+
+    /// 异步解码器：第 `after` 次等才有输出，`error` 时等到的是错误。
+    struct Late {
+        after: u32,
+        waits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        error: bool,
+    }
+
+    impl peerdesk_core::video::VideoDecoder for Late {
+        fn decode(
+            &mut self,
+            _: &peerdesk_core::video::FrameHeader,
+            _: &[u8],
+        ) -> Result<Option<&peerdesk_core::screen::Screen>, peerdesk_core::Error> {
+            Ok(None)
+        }
+        fn screen(&self) -> Option<&peerdesk_core::screen::Screen> {
+            None
+        }
+        fn awaiting_output(&self) -> bool {
+            self.after > 0
+        }
+        fn wait_output(
+            &mut self,
+            wait: std::time::Duration,
+        ) -> Result<Option<super::Picture>, peerdesk_core::Error> {
+            std::thread::sleep(wait);
+            self.waits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.after -= 1;
+            match (self.after, self.error) {
+                (0, true) => Err(peerdesk_core::Error::Inconsistent("坏了")),
+                (0, false) => Ok(Some(super::Picture::Presented {
+                    width: 1,
+                    height: 1,
+                })),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_output_is_awaited_only_while_nothing_else_needs_the_decoder() {
+        use super::{finish_output, DecodeWorker, Ordering, Picture};
+        let run = |after, error, queued: bool, open: bool| {
+            let waits = std::sync::Arc::default();
+            let mut worker = DecodeWorker::new(Box::new(Late {
+                after,
+                waits: std::sync::Arc::clone(&waits),
+                error,
+            }));
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            if queued {
+                let job = DecodeJob {
+                    frame_id: 2,
+                    header: peerdesk_core::video::FrameHeader {
+                        codec: Codec::H264,
+                        key: false,
+                        width: 1,
+                        height: 1,
+                    },
+                    hint: None,
+                    ref_frame: 1,
+                    assembled_at: peerdesk_core::Time::ZERO,
+                    first_seen: peerdesk_core::Time::ZERO,
+                    data: vec![1],
+                };
+                let enqueued = std::time::Instant::now();
+                assert!(tx.try_send(DecodeTask { job, enqueued }).is_ok());
+            }
+            let keep = open.then_some(tx);
+            let result = finish_output(&mut worker, &rx, Ok(None));
+            drop(keep);
+            (
+                result,
+                waits.load(Ordering::Relaxed),
+                worker.awaiting_output(),
+            )
+        };
+        // 没有下一帧：一直等到它出来
+        let (result, waits, more) = run(5, false, false, true);
+        assert!(matches!(result, Ok(Some(Picture::Presented { .. }))));
+        assert!(waits == 5 && !more);
+        // 有新任务、会话结束：马上让开
+        assert!(matches!(run(5, false, true, true), (Ok(None), 0, true)));
+        assert!(matches!(run(5, false, false, false), (Ok(None), 0, true)));
+        // 等的时候出错：算这一帧失败
+        assert!(run(2, true, false, true).0.is_err());
+        // 同步的解码器没什么可等
+        assert!(matches!(run(0, false, false, true), (Ok(None), 0, false)));
     }
 
     #[test]

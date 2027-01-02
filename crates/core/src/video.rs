@@ -394,6 +394,19 @@ pub trait VideoDecoder: Send {
             .map(|s| std::sync::Arc::new(s.clone())))
     }
 
+    /// 还有送进去、没取出来的帧，值得专门等。异步的系统解码器才有；要自己保证等不来时最终变成 `false`。
+    fn awaiting_output(&self) -> bool {
+        false
+    }
+
+    /// 等输出最多 `wait`，有就返回画面。只在 [`Self::awaiting_output`] 为真、且没有新的帧要解时调。
+    ///
+    /// # Errors
+    /// 解码器出错。
+    fn wait_output(&mut self, _wait: std::time::Duration) -> Result<Option<Picture>, Error> {
+        Ok(None)
+    }
+
     /// 现在用的解码器（“详情”面板、日志用）。
     fn backend(&self) -> String {
         "软件".to_owned()
