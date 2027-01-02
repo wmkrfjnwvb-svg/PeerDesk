@@ -102,6 +102,8 @@ def net_class(name, lane):
         return prefix + ms_class(name[:8])
     if name.startswith("ucc4g-"):
         return prefix + "4G " + name.split("-")[1]
+    if name.startswith("5gophers-") and "walking" not in name and "driving" not in name:
+        return prefix + ("4G 5Gophers 原地" if "-4g-" in name else "5G 原地毫米波")
     for head, label in (("lumos5g-", "5G Lumos "), ("5gophers-", "5G 5Gophers ")):
         if name.startswith(head):
             return prefix + label + ("walking" if "walking" in name else "driving")
