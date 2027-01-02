@@ -24,13 +24,14 @@ mod permission;
 #[cfg(any(target_os = "android", test))]
 mod share;
 pub mod tools;
+pub mod upload;
 use permission::Permission;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use peerdesk_core::auth::Auth;
 use peerdesk_core::crypto::Policy;
@@ -43,6 +44,7 @@ use peerdesk_net::controller::{LinkHook, LinkQuality};
 use peerdesk_net::reason::{Failure, Reason};
 use peerdesk_net::recorder::{RecordSetup, Retention};
 use peerdesk_net::rendezvous::{Lookup, Path as Route, PathPolicy, Server, OFFICIAL_SERVER};
+use peerdesk_net::sessionlog;
 use peerdesk_net::viewer::{self, ViewEnv, ViewTarget};
 use peerdesk_net::{Identity, NetError, Node};
 use tokio::sync::watch;
@@ -494,11 +496,11 @@ impl ViewEnv for MobileEnv {
     }
 
     fn record(&self) -> Option<RecordSetup> {
-        Some(RecordSetup {
-            dir: self.data_dir.join("records"),
-            retention: Retention::default(),
+        sessionlog::records_enabled(&self.data_dir).then(|| RecordSetup {
+            dir: self.data_dir.join(sessionlog::RECORDS_DIR),
+            retention: RECORD_RETENTION,
             program_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            commit: None,
+            commit: Some(upload::COMMIT.to_owned()),
         })
     }
 
@@ -525,6 +527,12 @@ pub struct Session {
 
 /// 手机端日志文件的大小上限（轮换一份，最多占两份）。比桌面端小：手机空间紧，导出时也要打进压缩包。
 const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// 手机端保留的会话记录：份数和桌面端一样，合计从 200 MB 收到 48 MB。连同日志两份，诊断数据最多约 56 MB
+/// （正在写的那一份不删，可以暂时超出）。
+const RECORD_RETENTION: Retention = Retention {
+    max_files: 20,
+    max_bytes: 48 * 1024 * 1024,
+};
 
 /// 打开文件日志（只在进程里第一次生效）：写到 `<data_dir>/logs/peerdesk.log`，和桌面端同一个日志器、同一种行格式。
 /// 内容是连接各阶段（找服务器、打洞、直连还是中继、各用了多久、失败原因）和会话中每秒一行的统计；
@@ -570,6 +578,8 @@ impl Session {
         decoder: Option<DecoderFactory>,
     ) -> Self {
         init_logging(&data_dir);
+        let started = SystemTime::now();
+        let upload_dir = data_dir.clone();
         let (tx, events) = mpsc::channel();
         let (input, input_rx) = tokio::sync::mpsc::channel(INPUT_QUEUE);
         let (stop, stop_rx) = watch::channel(false);
@@ -593,8 +603,10 @@ impl Session {
         let spawned = std::thread::Builder::new()
             .name("peerdesk-session".to_owned())
             .spawn(move || {
+                let mut server = None;
                 let event = match resolve() {
                     Ok(target) => {
+                        server = upload::server_of(&target);
                         peerdesk_net::note!(info, "手机端会话开始：{}", describe_target(&target));
                         ended(run(target, auth, env, input_rx, stop_rx, options))
                     }
@@ -608,6 +620,9 @@ impl Session {
                     );
                 }
                 let _ = tx.send(event);
+                // 界面已经拿到结束事件。上传在另一个线程里做（见 `upload`），不挡下一次连接。
+                // 没连上、超时、重连失败也走到这里：这些正是最需要日志的时候。
+                upload::after_session(&upload_dir, server, started);
             });
         if let Err(e) = spawned {
             // 线程都起不来：直接告诉界面，不装作在连

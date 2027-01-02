@@ -4,6 +4,8 @@ set -euo pipefail
 cd "${SRCROOT:?}/.."
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 export CARGO_TARGET_DIR="${PROJECT_TEMP_DIR:?}/mobile"
+# Shown in uploaded diagnostics so both ends can be matched to a build.
+export PEERDESK_COMMIT="${PEERDESK_COMMIT:-$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)}"
 profile=debug
 opts=(--locked)
 if [[ "$CONFIGURATION" == Release ]]; then

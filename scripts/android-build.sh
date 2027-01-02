@@ -19,6 +19,8 @@ source "$ROOT/scripts/android-env.sh"
 SO_SRC="$ROOT/target-android/aarch64-linux-android/release/libpeerdesk_mobile.so"
 if [ "$SKIP_RUST" = 0 ]; then
   echo "== 编 Rust 核心 =="
+  # 提交号写进上传的诊断日志，和被控端的对得上版本
+  PEERDESK_COMMIT="${PEERDESK_COMMIT:-$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)}" \
   CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$ROOT/target-android" \
     cargo build -p peerdesk-mobile --target aarch64-linux-android --release \
     || fail "Rust 核心编译失败（见上面的 cargo 输出）。"

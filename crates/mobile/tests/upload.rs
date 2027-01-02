@@ -1,0 +1,206 @@
+//! 手机端一次真实会话之后，诊断日志自动传到这次会话用的服务器，和被控端传的那份放在同一个日期目录里。
+//! 真实的信令服务器、真实的按设备连接、真实的被控端会话；画面是合成的打字画面。
+//!
+//! 全局日志器每个进程只装一次，所以单独一个文件。
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use peerdesk_core::auth::Auth;
+use peerdesk_core::crypto::Policy;
+use peerdesk_core::frame::Picture;
+use peerdesk_core::input::InputEvent;
+use peerdesk_core::proto::Caps;
+use peerdesk_core::record::{Record, Recording};
+use peerdesk_core::screen::Workload;
+use peerdesk_core::session::SessionConfig;
+use peerdesk_core::sessionlog::Role;
+use peerdesk_mobile::{upload, ScreenSink, Session, SinkFactory};
+use peerdesk_net::demo::DemoDesktop;
+use peerdesk_net::host::{self, HostOptions, InputSink};
+use peerdesk_net::rendezvous::{answer, register, Lookup, PathPolicy};
+use peerdesk_net::sessionlog;
+use peerdesk_net::viewer::ViewTarget;
+use peerdesk_net::{Identity, Node};
+
+struct Quiet;
+impl InputSink for Quiet {
+    fn inject(&mut self, _event: &InputEvent) {}
+}
+
+struct Counter(Arc<AtomicUsize>);
+impl ScreenSink for Counter {
+    fn present(&mut self, _picture: &Picture) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+const SECRET: &str = "s3cret-pw-9";
+
+#[test]
+fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
+    let root = support::temp("server");
+    let phone = support::temp("phone");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (server, signal) = support::server(&rt, &root);
+
+    // 被控端：登记到同一台服务器，接一条按设备码来的连接
+    let host_dir = support::temp("host");
+    let id = Identity::load_or_create(&host_dir).unwrap();
+    let node = rt.block_on(async {
+        Arc::new(Node::bind(([127, 0, 0, 1], 0).into(), &id, &Policy::recommended()).unwrap())
+    });
+    let session = SessionConfig {
+        device_id: id.device_id(),
+        region: "test".into(),
+        caps: Caps::ALL,
+        policy: Policy::recommended(),
+        auth: Auth::Password(SECRET.to_owned()),
+        binding: Vec::new(),
+    };
+    let recv = host_dir.join("recv");
+    rt.spawn(async move {
+        let mut registration = register(&node, &server).await.unwrap();
+        let mut shims = Vec::new();
+        loop {
+            tokio::select! {
+                Some(incoming) = registration.incoming.recv() => {
+                    shims.push(answer(&node, &incoming).await.unwrap());
+                }
+                Some(Ok(link)) = node.accept() => {
+                    let desktop = DemoDesktop::new(1280, 720, 1)
+                        .with_script(vec![(Workload::Typing, 100_000)]);
+                    let options = HostOptions::new(session.clone(), 30, recv.clone());
+                    drop(tokio::spawn(async move {
+                        let _ = host::serve(link, options, Box::new(desktop), Box::new(Quiet)).await;
+                    }));
+                }
+            }
+        }
+    });
+    let deadline = Instant::now() + support::WAIT;
+    while signal.online() == 0 {
+        assert!(Instant::now() < deadline, "被控端没有登记上");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started = SystemTime::now();
+    let frames = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&frames);
+    let sink: SinkFactory =
+        Arc::new(move || -> Box<dyn ScreenSink> { Box::new(Counter(Arc::clone(&count))) });
+    let view = Session::start(
+        phone.clone(),
+        ViewTarget::Device {
+            server,
+            device: Lookup::Device(id.fingerprint()),
+            policy: PathPolicy::Auto,
+            account: String::new(),
+        },
+        SECRET,
+        sink,
+        None,
+    );
+    view.set_view(1080, 608);
+    // 跑满几秒，量一份有代表性的大小
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until || frames.load(Ordering::Relaxed) < 10 {
+        assert!(Instant::now() < deadline + support::WAIT, "没有画面");
+        let _ = view.next_event(Duration::from_millis(50));
+    }
+    view.stop();
+    let stopped = Instant::now();
+    let (ok, text) = support::until_ended(&view);
+    assert!(ok, "{text}");
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "上传不能拖住会话结束：{:?}",
+        stopped.elapsed()
+    );
+
+    let files = support::wait_stored(&root, 2);
+    let day = files[0].0.parent().unwrap().to_owned();
+    let device: String = Identity::load_or_create(&phone).unwrap().fingerprint()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (log_path, log_size, log) = &files[0];
+    let (record_path, record_size, record) = &files[1];
+    let name = log_path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with(&device) && name.ends_with("-controller.log.gz"),
+        "{name}"
+    );
+    assert!(record_path
+        .to_string_lossy()
+        .ends_with("-controller.pdsr.gz"));
+    let log = String::from_utf8(log.clone()).unwrap();
+    println!("{log}");
+    println!("手机上传：日志 {log_size} 字节，记录 {record_size} 字节，会话 6 秒");
+    assert!(log.starts_with(&format!(
+        "[session_diag v=1] {} role=controller",
+        upload::build_info()
+    )));
+    assert!(log.contains("attached=1 skipped=0 unreadable=0 pending=0"));
+    assert!(log.contains("手机端会话开始：") && log.contains("手机端会话结束：成功=true"));
+    assert!(!log.contains(SECRET));
+    let record = Recording::parse(record).unwrap();
+    assert_eq!(record.meta.role.name(), "controller");
+    assert!(record
+        .entries
+        .iter()
+        .any(|e| matches!(e.record, Record::ViewFrame(_))));
+
+    // 被控端传自己的那份：同一台服务器、同一个日期目录，互不覆盖
+    let logs = host_dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::copy(
+        phone.join("logs").join("peerdesk.log"),
+        logs.join("peerdesk.log"),
+    )
+    .unwrap();
+    let window = sessionlog::Window {
+        start: started,
+        end: SystemTime::now(),
+    };
+    let outcome = sessionlog::run(&host_dir, &server, "PeerDesk host", Role::Host, &window);
+    assert!(
+        matches!(outcome, sessionlog::Outcome::Uploaded(..)),
+        "{outcome:?}"
+    );
+    let all = support::wait_stored(&root, 3);
+    let roles: Vec<bool> = all
+        .iter()
+        .filter(|(p, ..)| p.parent() == Some(&day) && p.to_string_lossy().ends_with(".log.gz"))
+        .map(|(p, ..)| p.to_string_lossy().contains("-host."))
+        .collect();
+    assert_eq!(roles.len(), 2);
+    assert!(roles.contains(&true) && roles.contains(&false));
+
+    // 关掉之后再连一次：什么都不传
+    assert!(upload::set_enabled(&phone, false));
+    let sink: SinkFactory = Arc::new(|| Box::new(Counter(Arc::default())));
+    let off = Session::start(
+        phone.clone(),
+        ViewTarget::Device {
+            server,
+            device: Lookup::Device([7; 32]),
+            policy: PathPolicy::Auto,
+            account: String::new(),
+        },
+        SECRET,
+        sink,
+        None,
+    );
+    let (ok, _) = support::until_ended(&off);
+    assert!(!ok);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(support::stored(&root).len(), 3);
+    for dir in [root, phone, host_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
