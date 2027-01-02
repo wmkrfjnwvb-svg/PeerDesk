@@ -1,6 +1,6 @@
 # PeerDesk 调研与仿真数据
 
-[开发交接](../HANDOFF.md) · [待办与进度](../roadmap/integration.md) · [当前指标与历史差异](#当前指标与历史差异) · [仿真数据](#仿真数据) · [外部数据集来源和许可](../DATASETS.md)
+[开发交接](../HANDOFF.md) · [待办与进度](../roadmap/integration.md) · [当前指标与历史差异](#当前指标与历史差异) · [仿真数据](#仿真数据) · [外部数据集来源和许可](../DATASETS.md) · [发布门禁](../RELEASE-GATE.md) · [2027-01-02 工作记录和交接](session-2027-01-02.md)
 
 ## 调研报告
 
