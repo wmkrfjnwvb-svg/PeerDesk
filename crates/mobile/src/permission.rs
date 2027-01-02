@@ -55,6 +55,16 @@ impl ScreenSink for RestrictedSink {
         self.inner.frame_timing(timing);
     }
 
+    fn frame_ready(&mut self, job: &peerdesk_core::media::DecodeJob) {
+        self.timer.frame_ready(job);
+        self.inner.frame_ready(job);
+    }
+
+    fn reaction(&mut self, reaction: &peerdesk_core::reaction::Reaction) {
+        self.timer.reaction(reaction);
+        self.inner.reaction(reaction);
+    }
+
     fn input_sent(&mut self, event: &InputEvent) {
         self.timer.input_sent(event);
         self.inner.input_sent(event);

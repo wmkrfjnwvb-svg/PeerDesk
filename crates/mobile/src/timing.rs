@@ -4,8 +4,10 @@
 //! - 系统解码器里真正用了多久，有没有等不来的帧（`phone_codec` 的 `held`、`stuck`）；
 //! - 手指动了之后多久进到我们的代码、多久发出去。
 //!
-//! 交给系统合成之后多久上屏量不到：要 `AMediaCodec_setOnFrameRenderedCallback`（API 33），`ndk` 0.9 没有包装，
-//! 也不给裸指针。从解码器取出来到上屏一般还有一到两个刷新周期，看数据时要加上。
+//! 交给系统合成之后多久上屏（`render_us`）靠系统的上屏回调，Android 13（API 33）起才有；更老的系统写 `NA`，
+//! 看数据时要自己加上一到两个刷新周期。
+//!
+//! 写哪些行、各回答什么问题见 `docs/HANDOFF.md`。每 10 秒最多 11 行，少见的事（断线、换网络、解码器出错）各一行。
 //!
 //! 行格式和桌面端的诊断行一样：`名字 v=1 键=值 …`，时间一律微秒，分布写成 `p50/p95/最大`，没有样本写 `NA`。
 //! 只记耗时、次数和机型类别，不记坐标、按键和文字。
@@ -16,8 +18,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use peerdesk_core::input::InputEvent;
+use peerdesk_core::media::DecodeJob;
 use peerdesk_core::proto::Caps;
-use peerdesk_net::controller::{FrameResult, FrameTiming};
+use peerdesk_core::reaction::Reaction;
+use peerdesk_net::controller::{FrameResult, FrameTiming, LinkQuality};
+use peerdesk_net::rendezvous::Path as Route;
 
 /// 多久汇总一次。
 pub const WINDOW: Duration = Duration::from_secs(10);
@@ -25,6 +30,8 @@ pub const WINDOW: Duration = Duration::from_secs(10);
 const MAX_SAMPLES: usize = 4096;
 /// 在解码器里、还没取出来的帧最多记多少个。
 const MAX_IN_CODEC: usize = 64;
+/// 一次访问里解码器出错最多详细写几次。
+const MAX_ERROR_LINES: u64 = 20;
 /// 排队等发送的输入最多记多少个（和输入队列一样长）。
 const MAX_QUEUED_INPUT: usize = crate::INPUT_QUEUE;
 
@@ -47,6 +54,31 @@ pub struct Phone {
 }
 
 static PHONE: Mutex<Option<Phone>> = Mutex::new(None);
+
+/// 手机上发生、会影响画面的事的种类。只认这几种，界面传不进别的东西。
+const EVENTS: [&str; 5] = ["network", "thermal", "power_save", "doze", "app"];
+
+/// 手机上发生了一件事：换网络、发热档位、省电、打盹、应用前后台。写一行日志；不认识的种类不写。
+pub fn event(kind: &str, state: &str) {
+    if let Some(line) = event_line(kind, state) {
+        if kind == "network" {
+            if let Some(phone) = PHONE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            {
+                state.clone_into(&mut phone.network);
+            }
+        }
+        write(&line);
+    }
+}
+
+fn event_line(kind: &str, state: &str) -> Option<String> {
+    EVENTS
+        .contains(&kind)
+        .then(|| format!("phone_event v=1 kind={kind} state={}", value(state)))
+}
 
 /// 界面告诉我们手机的说明。之后开始的访问都用它。
 pub fn describe(phone: Phone) {
@@ -118,6 +150,67 @@ impl Samples {
     }
 }
 
+/// 输入按种类分开算：点按要等手指抬起才认得出，移动是连续的，打字不经过手势。
+const KINDS: [&str; 6] = ["button", "move", "scroll", "key", "text", "release"];
+
+const fn kind_of(event: &InputEvent) -> usize {
+    match event {
+        InputEvent::MouseButton { .. } => 0,
+        InputEvent::MouseMove { .. } | InputEvent::MouseRelative { .. } => 1,
+        InputEvent::Wheel { .. } => 2,
+        InputEvent::Key { .. } => 3,
+        InputEvent::Text(_) => 4,
+        InputEvent::ReleaseAll => 5,
+    }
+}
+
+/// 一种输入在窗口里的账。
+#[derive(Debug, Default)]
+struct InputKind {
+    /// 系统收到到手势认出来（入队）。
+    gesture: Samples,
+    /// 入队到包发出。
+    queue: Samples,
+    /// 系统收到到包发出。
+    total: Samples,
+}
+
+/// 操作到画面的账，各段见 [`Reaction`]。
+#[derive(Debug, Default)]
+struct React {
+    total: Samples,
+    first_packet: Samples,
+    /// 其中被控端自己报的那一段：注入到发现画面变了、等编码、编码。
+    host: Samples,
+    decoded: Samples,
+    shown: Samples,
+}
+
+/// 每秒的网络账在窗口里的合计。
+#[derive(Debug, Default)]
+struct Net {
+    rtt: Samples,
+    loss: Samples,
+    queue: Samples,
+    kbps: Samples,
+    fps: Samples,
+    unacked: Samples,
+    nack_shards: u64,
+    nack_rounds: u64,
+    recovered: u64,
+    parity_frames: u64,
+    expired: u64,
+    duplicates: u64,
+    stale: u64,
+    skipped: u64,
+    bad: u64,
+    overflows: u64,
+    sent: u64,
+    lost_sent: u64,
+    received: u64,
+    unanswered: u64,
+}
+
 /// 一个窗口的账。
 #[derive(Debug, Default)]
 struct Window {
@@ -129,12 +222,175 @@ struct Window {
     queue: Samples,
     decode: Samples,
     handoff: Samples,
+    total: Samples,
     depth: Samples,
+    received: u64,
+    keys: u64,
+    bytes: Samples,
     codec: Samples,
     held: Samples,
+    render: Samples,
+    released: u64,
+    opens: u64,
+    errors: u64,
     touch: Samples,
-    input_queue: Samples,
-    input_total: Samples,
+    tap_hold: Samples,
+    batch: Samples,
+    inputs: [InputKind; 6],
+    react: React,
+    net: Net,
+}
+
+/// 连上之前到第一幅画面，各个节点。顺序就是日志里的顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// 会话线程开始跑（前面是界面切页面、建显示层）。
+    Launched,
+    /// 查完服务器地址。
+    Resolved,
+    /// 网络连接建好（信令、打洞、中继的细分见 `dial_timing`）。
+    Connected,
+    /// 两端握手完成。
+    Handshake,
+    /// 第一帧的第一个包到了。
+    FirstPacket,
+    /// 第一帧收齐。
+    FirstFrame,
+    /// 解码器打开了。
+    Decoder,
+    /// 第一幅解完，交给系统合成。
+    Decoded,
+    /// 第一幅真的上屏（系统报的时间）。
+    Rendered,
+}
+
+const MARKS: [(Mark, &str); 9] = [
+    (Mark::Launched, "launched_ms"),
+    (Mark::Resolved, "resolved_ms"),
+    (Mark::Connected, "connected_ms"),
+    (Mark::Handshake, "handshake_ms"),
+    (Mark::FirstPacket, "first_packet_ms"),
+    (Mark::FirstFrame, "first_frame_ms"),
+    (Mark::Decoder, "decoder_ms"),
+    (Mark::Decoded, "decoded_ms"),
+    (Mark::Rendered, "rendered_ms"),
+];
+
+/// 一次连接从开始到第一幅画面的时间线。断线重连、换线路各算新的一次。
+#[derive(Debug)]
+struct Startup {
+    /// 从哪一刻算起：用户点连接、断线、换线路。
+    base: Instant,
+    cause: &'static str,
+    marks: Vec<(Mark, Instant)>,
+    path: &'static str,
+    family: &'static str,
+    configure_ms: Option<u128>,
+    first_size: (u16, u16),
+    first_bytes: usize,
+    host_size: Option<(u16, u16)>,
+    /// 出了画面（或连上了但一直没有画面）以后过了几秒。
+    waited: u32,
+    written: bool,
+}
+
+/// 出了画面之后再等几秒才写：被控端报的采集尺寸、上屏回调都晚一点到。
+const AFTER_PICTURE: u32 = 2;
+/// 连上这么多秒还没有画面也写，免得一直黑屏时没有这一行。
+const WITHOUT_PICTURE: u32 = 10;
+
+impl Startup {
+    fn new(base: Instant, cause: &'static str) -> Self {
+        Self {
+            base,
+            cause,
+            marks: Vec::new(),
+            path: "NA",
+            family: "NA",
+            configure_ms: None,
+            first_size: (0, 0),
+            first_bytes: 0,
+            host_size: None,
+            waited: 0,
+            written: false,
+        }
+    }
+
+    fn at(&self, mark: Mark) -> Option<Instant> {
+        self.marks.iter().find(|(m, _)| *m == mark).map(|(_, t)| *t)
+    }
+
+    fn mark(&mut self, mark: Mark, now: Instant) {
+        if self.at(mark).is_none() {
+            self.marks.push((mark, now));
+        }
+    }
+
+    /// 过了一秒。到时候了就交出这一行。
+    fn second(&mut self, view: (u16, u16)) -> Option<String> {
+        self.waited = self.waited.saturating_add(1);
+        let enough = if self.at(Mark::Decoded).is_some() {
+            AFTER_PICTURE
+        } else {
+            WITHOUT_PICTURE
+        };
+        (self.waited >= enough).then(|| self.line(view)).flatten()
+    }
+
+    fn line(&mut self, view: (u16, u16)) -> Option<String> {
+        if std::mem::replace(&mut self.written, true) {
+            return None;
+        }
+        let mut out = format!(
+            "phone_start v=1 cause={} path={} family={}",
+            self.cause, self.path, self.family
+        );
+        for (mark, name) in MARKS {
+            out.push_str(&format!(
+                " {name}={}",
+                na(self
+                    .at(mark)
+                    .map(|t| t.saturating_duration_since(self.base).as_millis()))
+            ));
+        }
+        let scale = self
+            .host_size
+            .map(|(w, _)| u32::from(w))
+            .filter(|w| *w > 0 && self.first_size.0 > 0)
+            .map(|w| u32::from(self.first_size.0) * 100 / w);
+        out.push_str(&format!(
+            " configure_ms={} first_bytes={} first_size={} host_size={} view_size={} scale_pct={}",
+            na(self.configure_ms),
+            self.first_bytes,
+            size_text(self.first_size),
+            size_text(self.host_size.unwrap_or_default()),
+            size_text(view),
+            na(scale),
+        ));
+        Some(out)
+    }
+}
+
+fn na(v: Option<impl fmt::Display>) -> String {
+    v.map_or_else(|| "NA".to_owned(), |v| v.to_string())
+}
+
+fn size_text(size: (u16, u16)) -> String {
+    format!("{}x{}", size.0, size.1)
+}
+
+/// 整次访问的合计，写在结束那一行。
+#[derive(Debug, Default)]
+struct Totals {
+    frames: u64,
+    shown: u64,
+    failed: u64,
+    inputs: u64,
+    opens: u64,
+    errors: u64,
+    connects: u64,
+    reconnects: u64,
+    video_bytes: u64,
 }
 
 /// 一帧在系统解码器里。
@@ -159,6 +415,15 @@ struct State {
     in_codec: VecDeque<InCodec>,
     inputs: VecDeque<Queued>,
     touched: Option<Instant>,
+    /// 第一根手指按下的时间。
+    pressed: Option<Instant>,
+    /// 交给系统合成、还没听到上屏的帧。
+    released: VecDeque<(u64, Instant)>,
+    begun: Instant,
+    startup: Startup,
+    view: (u16, u16),
+    path: &'static str,
+    totals: Totals,
 }
 
 /// 一次访问的延迟账。解码线程、会话线程、界面线程都往里记，各记一笔就走，不在锁里写日志。
@@ -184,11 +449,26 @@ fn write(line: &str) {
 }
 
 impl PhoneTimer {
-    /// 新的一次访问。
+    /// 新的一次访问，从现在算起。
     #[must_use]
     pub fn new() -> Self {
+        Self::since(Duration::ZERO)
+    }
+
+    /// 新的一次访问。用户在 `ago` 之前点的连接。
+    #[must_use]
+    pub fn since(ago: Duration) -> Self {
+        let now = Instant::now();
+        let base = now.checked_sub(ago).unwrap_or(now);
         Self(Arc::new(Mutex::new(State {
-            started: Instant::now(),
+            started: now,
+            pressed: None,
+            released: VecDeque::new(),
+            begun: base,
+            startup: Startup::new(base, "tap"),
+            view: (0, 0),
+            path: "NA",
+            totals: Totals::default(),
             window: Window::default(),
             in_codec: VecDeque::new(),
             inputs: VecDeque::new(),
@@ -205,20 +485,244 @@ impl PhoneTimer {
         write(&session_line(&described()));
     }
 
+    /// 走到了时间线上的一个节点。同一次连接里只记第一次。
+    pub(crate) fn mark(&self, mark: Mark) {
+        self.lock().startup.mark(mark, Instant::now());
+    }
+
+    /// 连上了。已经有画面时再连上，是换了线路。
+    pub(crate) fn connected(&self, route: Route, v6: bool) {
+        let now = Instant::now();
+        let mut s = self.lock();
+        if s.startup.at(Mark::Connected).is_some() {
+            s.startup = Startup::new(now, "switch");
+        }
+        let (path, family) = match route {
+            // 走中继时连的是本机的转发器，看不出中继那一段用的是哪种地址
+            Route::Relay => ("relay", "NA"),
+            Route::Direct => ("direct", if v6 { "v6" } else { "v4" }),
+        };
+        (s.path, s.startup.path, s.startup.family) = (path, path, family);
+        s.startup.mark(Mark::Connected, now);
+        s.totals.connects = s.totals.connects.saturating_add(1);
+        s.inputs.clear();
+    }
+
+    /// 断了，要重连。上一次连接的时间线还没写就先写。
+    pub(crate) fn reconnecting(&self, attempt: u32, reason: &str) {
+        let line = {
+            let mut s = self.lock();
+            s.inputs.clear();
+            s.totals.reconnects = s.totals.reconnects.saturating_add(1);
+            let view = s.view;
+            // 一次断线里连着重试几次，都从断线那一刻算起
+            if s.startup.cause == "reconnect" && s.startup.at(Mark::Connected).is_none() {
+                None
+            } else {
+                let mut old =
+                    std::mem::replace(&mut s.startup, Startup::new(Instant::now(), "reconnect"));
+                old.line(view)
+            }
+        };
+        if let Some(line) = line {
+            write(&line);
+        }
+        write(&format!(
+            "phone_reconnect v=1 attempt={attempt} reason={}",
+            value(reason)
+        ));
+    }
+
+    /// 显示画面的区域变了。
+    pub(crate) fn viewport(&self, size: (u16, u16)) {
+        self.lock().view = size;
+    }
+
+    /// 每秒一次的网络账。满一个窗口就写日志。
+    pub(crate) fn second(&self, q: &LinkQuality) {
+        let line = {
+            let mut s = self.lock();
+            let d = &q.detail;
+            let n = &mut s.window.net;
+            n.rtt.add(d.rtt_us);
+            n.loss.add(u64::from(q.loss_permille));
+            n.queue.add(u64::from(q.queue_ms));
+            n.kbps.add(u64::from(q.recv_kbps));
+            n.fps.add(u64::from(q.fps));
+            n.unacked.add(d.input_unacked);
+            for (sum, v) in [
+                (&mut n.nack_shards, u64::from(d.nack_shards)),
+                (&mut n.nack_rounds, u64::from(d.nack_rounds)),
+                (&mut n.recovered, d.recovered_shards),
+                (&mut n.parity_frames, u64::from(d.parity_frames)),
+                (&mut n.expired, d.expired),
+                (&mut n.duplicates, d.duplicates),
+                (&mut n.stale, d.stale),
+                (&mut n.skipped, u64::from(d.skipped)),
+                (&mut n.bad, u64::from(d.bad)),
+                (&mut n.overflows, u64::from(d.overflows)),
+                (&mut n.sent, d.udp_sent),
+                (&mut n.lost_sent, d.lost_sent),
+                (&mut n.received, d.udp_received),
+                (&mut n.unanswered, u64::from(d.unanswered)),
+            ] {
+                *sum = sum.saturating_add(v);
+            }
+            s.totals.video_bytes = q.video_bytes;
+            if let Some(host) = &q.host {
+                s.startup.host_size = Some((host.width, host.height));
+            }
+            let view = s.view;
+            s.startup.second(view)
+        };
+        if let Some(line) = line {
+            write(&line);
+        }
+        self.tick();
+    }
+
+    /// 收齐了一帧。`age` 是它的第一个包到了多久。
+    pub(crate) fn frame_ready(&self, job: &DecodeJob) {
+        let now = Instant::now();
+        let took = Duration::from_micros(job.assembled_at.since(job.first_seen));
+        let mut s = self.lock();
+        let w = &mut s.window;
+        w.received = w.received.saturating_add(1);
+        w.keys = w.keys.saturating_add(u64::from(job.header.key));
+        w.bytes
+            .add(u64::try_from(job.data.len()).unwrap_or(u64::MAX));
+        if s.startup.at(Mark::FirstFrame).is_none() {
+            s.startup
+                .mark(Mark::FirstPacket, now.checked_sub(took).unwrap_or(now));
+            s.startup.mark(Mark::FirstFrame, now);
+            s.startup.first_size = (job.header.width, job.header.height);
+            s.startup.first_bytes = job.data.len();
+        }
+    }
+
+    /// 一次操作等到了画面。
+    pub(crate) fn reaction(&self, r: &Reaction) {
+        let w = &mut self.lock().window.react;
+        w.total.add(r.total_us);
+        w.first_packet.add(r.to_first_packet_us);
+        w.host.add(
+            u64::from(r.host.inject_to_change_us)
+                .saturating_add(u64::from(r.host.wait_us))
+                .saturating_add(u64::from(r.host.encode_us)),
+        );
+        w.decoded.add(r.to_decoded_us);
+        w.shown.add(r.to_shown_us);
+    }
+
+    /// 访问结束：把没写的都写完，最后一行是原因和合计。
+    pub(crate) fn ended(&self, ok: bool, reason: &str) {
+        let (start, end) = {
+            let mut s = self.lock();
+            let view = s.view;
+            let t = &s.totals;
+            let end = format!(
+                "phone_end v=1 ok={ok} reason={} span_ms={} connects={} reconnects={} frames={} shown={} \
+                 failed={} inputs={} decoder_opens={} decoder_errors={} video_kb={}",
+                value(reason),
+                s.begun.elapsed().as_millis(),
+                t.connects,
+                t.reconnects,
+                t.frames,
+                t.shown,
+                t.failed,
+                t.inputs,
+                t.opens,
+                t.errors,
+                t.video_bytes / 1024,
+            );
+            (s.startup.line(view), end)
+        };
+        if let Some(line) = start {
+            write(&line);
+        }
+        self.flush();
+        write(&end);
+    }
+
     /// 握手谈定了能力。断线重连会再写一行。
     pub(crate) fn negotiated(&self, caps: Caps) {
+        self.mark(Mark::Handshake);
         write(&caps_line(caps));
     }
 
     /// 打开了一个解码器。旧解码器里的帧不会再出来了。`kind` 是 `hardware`、`software` 或 `avfoundation`。
-    pub fn decoder_opened(&self, name: &str, kind: &str, attempt: u32, size: (u16, u16)) {
-        self.lock().in_codec.clear();
-        write(&decoder_line(name, kind, attempt, size));
+    /// `configure` 是创建、配置、启动一共用了多久，平台量不到就不给。
+    pub fn decoder_opened(
+        &self,
+        name: &str,
+        kind: &str,
+        attempt: u32,
+        size: (u16, u16),
+        configure: Option<Duration>,
+    ) {
+        let configure = configure.map(|d| d.as_millis());
+        {
+            let mut s = self.lock();
+            s.in_codec.clear();
+            s.released.clear();
+            s.window.opens = s.window.opens.saturating_add(1);
+            s.totals.opens = s.totals.opens.saturating_add(1);
+            s.startup.mark(Mark::Decoder, Instant::now());
+            if s.startup.configure_ms.is_none() {
+                s.startup.configure_ms = configure;
+            }
+        }
+        write(&decoder_line(name, kind, attempt, size, configure));
+    }
+
+    /// 解码器出错、关掉了。`why` 是系统给的原因。一次访问里只详细写前几次，次数都记。
+    pub fn decoder_failed(&self, why: &str) {
+        let count = {
+            let mut s = self.lock();
+            s.window.errors = s.window.errors.saturating_add(1);
+            s.totals.errors = s.totals.errors.saturating_add(1);
+            s.totals.errors
+        };
+        if count <= MAX_ERROR_LINES {
+            write(&format!(
+                "phone_decoder_error v=1 count={count} why={}",
+                why.replace(['\r', '\n'], " ")
+            ));
+        }
+    }
+
+    /// 系统说这一帧上屏了。`at` 是上屏的时间。
+    pub fn codec_rendered(&self, pts: u64, at: Instant) {
+        let mut s = self.lock();
+        // 比它早还没报的是系统合成时跳过的
+        while let Some((first, released)) = s.released.front().copied() {
+            if first > pts {
+                break;
+            }
+            s.released.pop_front();
+            if first == pts {
+                s.window
+                    .render
+                    .add(micros(at.saturating_duration_since(released)));
+                s.startup.mark(Mark::Rendered, at);
+            }
+        }
     }
 
     /// 会话循环交来一帧的账。
     pub(crate) fn frame(&self, t: &FrameTiming) {
-        let w = &mut self.lock().window;
+        let mut s = self.lock();
+        s.totals.frames = s.totals.frames.saturating_add(1);
+        match t.result {
+            FrameResult::Shown => {
+                s.totals.shown = s.totals.shown.saturating_add(1);
+                // 系统解码器取出时已经记过，这里给没有那一步的解码器
+                s.startup.mark(Mark::Decoded, Instant::now());
+            }
+            FrameResult::NoPicture => {}
+            FrameResult::Failed => s.totals.failed = s.totals.failed.saturating_add(1),
+        }
+        let w = &mut s.window;
         match t.result {
             FrameResult::Shown => w.shown = w.shown.saturating_add(1),
             FrameResult::NoPicture => w.no_picture = w.no_picture.saturating_add(1),
@@ -229,6 +733,12 @@ impl PhoneTimer {
         w.queue.add(t.queue_us);
         w.decode.add(t.decode_us);
         w.handoff.add(t.handoff_us);
+        w.total.add(
+            t.assembly_us
+                .saturating_add(t.to_decode_us)
+                .saturating_add(t.decode_us)
+                .saturating_add(t.handoff_us),
+        );
         w.depth.add(t.depth);
     }
 
@@ -248,6 +758,12 @@ impl PhoneTimer {
     /// 从系统解码器取出一帧、交给系统合成。
     pub fn codec_output(&self, pts: u64, now: Instant) {
         let mut s = self.lock();
+        s.startup.mark(Mark::Decoded, now);
+        s.window.released = s.window.released.saturating_add(1);
+        if s.released.len() >= MAX_IN_CODEC {
+            s.released.pop_front();
+        }
+        s.released.push_back((pts, now));
         if let Some(i) = s.in_codec.iter().position(|f| f.pts == pts) {
             if let Some(f) = s.in_codec.remove(i) {
                 let us = micros(now.saturating_duration_since(f.at));
@@ -274,6 +790,22 @@ impl PhoneTimer {
         s.touched = Instant::now().checked_sub(delay);
     }
 
+    /// 键盘或输入法送来一次输入。系统没给它的时间，从进到核心算起。
+    pub fn typed(&self) {
+        self.lock().touched = Some(Instant::now());
+    }
+
+    /// 第一根手指按下（在 [`Self::touched`] 之后调）：点按要等手指抬起才发得出去，量一量手指按了多久。
+    pub fn pressed(&self) {
+        let mut s = self.lock();
+        s.pressed = s.touched;
+    }
+
+    /// 系统把几次移动攒成一次交给界面：最早的那次等了 `span`。
+    pub fn batched(&self, span: Duration) {
+        self.lock().window.batch.add(micros(span));
+    }
+
     /// 这个界面事件处理完了。
     pub fn touch_done(&self) {
         self.lock().touched = None;
@@ -285,10 +817,22 @@ impl PhoneTimer {
         if s.inputs.len() >= MAX_QUEUED_INPUT {
             s.inputs.pop_front();
         }
-        let touched = s.touched;
+        let (now, touched) = (Instant::now(), s.touched);
+        if let Some(t) = touched {
+            if let Some(k) = s.window.inputs.get_mut(kind_of(event)) {
+                k.gesture.add(micros(now.saturating_duration_since(t)));
+            }
+        }
+        if matches!(event, InputEvent::MouseButton { down: true, .. }) {
+            if let Some(p) = s.pressed.take().filter(|_| touched.is_some()) {
+                s.window
+                    .tap_hold
+                    .add(micros(now.saturating_duration_since(p)));
+            }
+        }
         s.inputs.push_back(Queued {
             event: event.clone(),
-            at: Instant::now(),
+            at: now,
             touched,
         });
     }
@@ -308,23 +852,17 @@ impl PhoneTimer {
         let Some(sent) = s.inputs.drain(..=i).next_back() else {
             return;
         };
-        s.window
-            .input_queue
-            .add(micros(now.saturating_duration_since(sent.at)));
-        if let Some(touched) = sent.touched {
-            s.window
-                .input_total
-                .add(micros(now.saturating_duration_since(touched)));
+        s.totals.inputs = s.totals.inputs.saturating_add(1);
+        if let Some(k) = s.window.inputs.get_mut(kind_of(event)) {
+            k.queue.add(micros(now.saturating_duration_since(sent.at)));
+            if let Some(touched) = sent.touched {
+                k.total.add(micros(now.saturating_duration_since(touched)));
+            }
         }
     }
 
-    /// 连上了新的一条连接或断了：没发出去的输入不会再发。
-    pub(crate) fn reconnected(&self) {
-        self.lock().inputs.clear();
-    }
-
     /// 满一个窗口就写日志。每秒调一次。
-    pub(crate) fn tick(&self) {
+    fn tick(&self) {
         if self.lock().started.elapsed() >= WINDOW {
             self.flush();
         }
@@ -339,51 +877,143 @@ impl PhoneTimer {
 
     /// 取走这个窗口的账。没有样本的行不写。
     pub(crate) fn take(&self) -> Vec<String> {
-        let (w, span, stuck) = {
+        let (w, span, stuck, path) = {
             let mut s = self.lock();
             let span = s.started.elapsed().as_millis();
             s.started = Instant::now();
             let stuck = s.in_codec.iter().filter(|f| f.held).count();
-            (std::mem::take(&mut s.window), span, stuck)
+            (std::mem::take(&mut s.window), span, stuck, s.path)
         };
         let mut out = Vec::new();
-        if w.decode.count > 0 {
-            out.push(format!(
-                "phone_frames v=1 span_ms={span} frames={} shown={} no_picture={} failed={} \
-                 assembly_us={} to_decode_us={} queue_us={} decode_us={} handoff_us={} depth={}",
-                w.decode.count,
-                w.shown,
-                w.no_picture,
-                w.failed,
-                w.assembly.text(),
-                w.to_decode.text(),
-                w.queue.text(),
-                w.decode.text(),
-                w.handoff.text(),
-                w.depth.text(),
-            ));
-        }
-        if w.codec.count > 0 || w.held.count > 0 || stuck > 0 {
-            out.push(format!(
+        out.extend(w.frames_line(span));
+        out.extend(w.codec_line(span, stuck));
+        out.extend(w.input_lines(span));
+        out.extend(w.react_line(span));
+        out.extend(w.net_line(span, path, &described().network));
+        out
+    }
+}
+
+impl Window {
+    fn frames_line(&self, span: u128) -> Option<String> {
+        (self.decode.count > 0 || self.received > 0).then(|| {
+            format!(
+                "phone_frames v=1 span_ms={span} received={} keys={} bytes={} frames={} shown={} \
+                 no_picture={} failed={} assembly_us={} to_decode_us={} queue_us={} decode_us={} \
+                 handoff_us={} total_us={} depth={}",
+                self.received,
+                self.keys,
+                self.bytes.text(),
+                self.decode.count,
+                self.shown,
+                self.no_picture,
+                self.failed,
+                self.assembly.text(),
+                self.to_decode.text(),
+                self.queue.text(),
+                self.decode.text(),
+                self.handoff.text(),
+                self.total.text(),
+                self.depth.text(),
+            )
+        })
+    }
+
+    fn codec_line(&self, span: u128, stuck: usize) -> Option<String> {
+        (self.released > 0 || stuck > 0 || self.opens > 0 || self.errors > 0).then(|| {
+            format!(
                 "phone_codec v=1 span_ms={span} on_time={} codec_us={} held={} held_us={} \
-                 stuck={stuck}",
-                w.codec.count,
-                w.codec.text(),
-                w.held.count,
-                w.held.text(),
+                 stuck={stuck} released={} rendered={} render_us={} opens={} errors={}",
+                self.codec.count,
+                self.codec.text(),
+                self.held.count,
+                self.held.text(),
+                self.released,
+                self.render.count,
+                self.render.text(),
+                self.opens,
+                self.errors,
+            )
+        })
+    }
+
+    fn input_lines(&self, span: u128) -> Vec<String> {
+        let mut out = Vec::new();
+        let sent: u64 = self.inputs.iter().map(|k| k.queue.count).sum();
+        if self.touch.count > 0 || sent > 0 {
+            out.push(format!(
+                "phone_touch v=1 span_ms={span} touches={} touch_us={} tap_hold_us={} batched={} \
+                 batch_us={} sent={sent} sent_per_s={}",
+                self.touch.count,
+                self.touch.text(),
+                self.tap_hold.text(),
+                self.batch.count,
+                self.batch.text(),
+                u128::from(sent) * 1000 / span.max(1),
             ));
         }
-        if w.touch.count > 0 || w.input_queue.count > 0 {
-            out.push(format!(
-                "phone_input v=1 span_ms={span} touches={} touch_us={} sent={} queue_us={} total_us={}",
-                w.touch.count,
-                w.touch.text(),
-                w.input_queue.count,
-                w.input_queue.text(),
-                w.input_total.text(),
-            ));
+        for (name, k) in KINDS.iter().zip(&self.inputs) {
+            if k.queue.count > 0 {
+                out.push(format!(
+                    "phone_input v=1 span_ms={span} kind={name} sent={} gesture_us={} queue_us={} total_us={}",
+                    k.queue.count,
+                    k.gesture.text(),
+                    k.queue.text(),
+                    k.total.text(),
+                ));
+            }
         }
         out
+    }
+
+    fn react_line(&self, span: u128) -> Option<String> {
+        let r = &self.react;
+        (r.total.count > 0 || self.net.unanswered > 0).then(|| {
+            format!(
+                "phone_react v=1 span_ms={span} count={} unanswered={} total_us={} first_packet_us={} \
+                 host_us={} decoded_us={} shown_us={} rtt_us={}",
+                r.total.count,
+                self.net.unanswered,
+                r.total.text(),
+                r.first_packet.text(),
+                r.host.text(),
+                r.decoded.text(),
+                r.shown.text(),
+                self.net.rtt.text(),
+            )
+        })
+    }
+
+    fn net_line(&self, span: u128, path: &str, network: &str) -> Option<String> {
+        let n = &self.net;
+        (n.rtt.count > 0).then(|| {
+            format!(
+                "phone_net v=1 span_ms={span} net={} path={path} rtt_us={} down_loss_permille={} \
+                 down_queue_ms={} up_sent={} up_lost={} received={} kbps={} fps={} nack_rounds={} \
+                 nack_shards={} recovered_shards={} parity_frames={} expired={} duplicates={} stale={} \
+                 skipped={} bad={} overflows={} input_unacked={}",
+                value(network),
+                n.rtt.text(),
+                n.loss.text(),
+                n.queue.text(),
+                n.sent,
+                n.lost_sent,
+                n.received,
+                n.kbps.text(),
+                n.fps.text(),
+                n.nack_rounds,
+                n.nack_shards,
+                n.recovered,
+                n.parity_frames,
+                n.expired,
+                n.duplicates,
+                n.stale,
+                n.skipped,
+                n.bad,
+                n.overflows,
+                n.unacked.text(),
+            )
+        })
     }
 }
 
@@ -412,13 +1042,20 @@ fn value_list(names: &[&str]) -> String {
     }
 }
 
-fn decoder_line(name: &str, kind: &str, attempt: u32, size: (u16, u16)) -> String {
+fn decoder_line(
+    name: &str,
+    kind: &str,
+    attempt: u32,
+    size: (u16, u16),
+    configure_ms: Option<u128>,
+) -> String {
     format!(
-        "phone_decoder v=1 name={} kind={} surface=direct attempt={attempt} size={}x{}",
+        "phone_decoder v=1 name={} kind={} surface=direct attempt={attempt} size={}x{} configure_ms={}",
         value(name),
         value(kind),
         size.0,
-        size.1
+        size.1,
+        na(configure_ms)
     )
 }
 
@@ -520,8 +1157,8 @@ mod tests {
             assert_eq!(field(line, key), want, "{key}");
         }
         // 重开解码器：旧的那些不会再出来
-        t.decoder_opened("c2.test", "hardware", 0, (1, 1));
-        assert!(t.take().is_empty());
+        t.decoder_opened("c2.test", "hardware", 0, (1, 1), None);
+        assert!(t.take()[0].contains(" stuck=0 released=0 "));
     }
 
     #[test]
@@ -546,13 +1183,18 @@ mod tests {
         t.input_queued(&InputEvent::ReleaseAll);
         t.input_sent(&InputEvent::ReleaseAll);
         t.input_queued(&a);
-        t.reconnected();
+        t.reconnecting(1, "network_lost");
         t.input_sent(&a);
-        let line = t.take().pop().unwrap();
-        assert!(line.starts_with("phone_input v=1 "), "{line}");
-        assert_eq!(field(&line, "touches"), "1");
-        assert_eq!(field(&line, "touch_us"), "5000/5000/5000");
-        assert_eq!(field(&line, "sent"), "2");
+        let lines = t.take();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].starts_with("phone_touch v=1 "), "{lines:?}");
+        assert_eq!(field(&lines[0], "touches"), "1");
+        assert_eq!(field(&lines[0], "touch_us"), "5000/5000/5000");
+        assert_eq!(field(&lines[0], "sent"), "2");
+        let line = lines[1].clone();
+        assert_eq!(field(&line, "kind"), "move");
+        assert_eq!(field(&lines[2], "kind"), "release");
+        assert_eq!(field(&lines[2], "total_us"), "NA");
         let total: u64 = field(&line, "total_us")
             .split('/')
             .next()
@@ -560,6 +1202,123 @@ mod tests {
             .parse()
             .unwrap();
         assert!(total >= 5_000, "{line}");
+    }
+
+    #[test]
+    fn the_time_line_is_written_once_per_connection() {
+        let t = PhoneTimer::since(Duration::from_millis(500));
+        t.viewport((1080, 608));
+        t.mark(Mark::Launched);
+        t.connected(Route::Direct, true);
+        t.decoder_opened(
+            "c2.test",
+            "hardware",
+            0,
+            (640, 360),
+            Some(Duration::from_millis(31)),
+        );
+        let now = Instant::now();
+        t.codec_output(0, now);
+        t.codec_rendered(0, now + Duration::from_millis(20));
+        {
+            let mut s = t.lock();
+            s.startup.first_size = (640, 360);
+            s.startup.host_size = Some((1280, 720));
+            assert!(
+                s.startup.second((1080, 608)).is_none(),
+                "等采集尺寸和上屏回调"
+            );
+            let line = s.startup.second((1080, 608)).unwrap();
+            assert!(line.starts_with("phone_start v=1 cause=tap path=direct family=v6 "));
+            for (key, want) in [
+                ("resolved_ms", "NA"),
+                ("configure_ms", "31"),
+                ("first_size", "640x360"),
+                ("host_size", "1280x720"),
+                ("view_size", "1080x608"),
+                ("scale_pct", "50"),
+            ] {
+                assert_eq!(field(&line, key), want, "{key}");
+            }
+            let ms = |key| field(&line, key).parse::<u64>().unwrap();
+            assert!(ms("launched_ms") >= 500, "从点连接算起：{line}");
+            assert!(ms("rendered_ms") >= ms("decoded_ms") + 19, "{line}");
+            assert!(s.startup.second((1, 1)).is_none(), "只写一次");
+        }
+        // 断线：连着两次重试都从断线那一刻算起；连上之后再连是换线路
+        t.reconnecting(1, "network_lost");
+        let base = t.lock().startup.base;
+        t.reconnecting(2, "network_lost");
+        assert!(t.lock().startup.cause == "reconnect" && t.lock().startup.base == base);
+        t.connected(Route::Relay, false);
+        assert_eq!(t.lock().startup.path, "relay");
+        t.connected(Route::Direct, false);
+        let mut s = t.lock();
+        assert_eq!((s.startup.cause, s.totals.reconnects), ("switch", 2));
+        // 一直没有画面也要写
+        let late = (0..WITHOUT_PICTURE)
+            .filter_map(|_| s.startup.second((0, 0)))
+            .count();
+        assert_eq!(late, 1);
+    }
+
+    #[test]
+    fn rendering_is_measured_from_release_and_dropped_frames_are_not_counted() {
+        let t = PhoneTimer::new();
+        let now = Instant::now();
+        for pts in 0..3 {
+            t.codec_output(pts, now);
+        }
+        // 第二帧被系统合成跳过，没有上屏回调
+        t.codec_rendered(0, now + Duration::from_millis(12));
+        t.codec_rendered(2, now + Duration::from_millis(30));
+        t.decoder_failed("坏了\n第二行");
+        let line = t.take().pop().unwrap();
+        for (key, want) in [
+            ("released", "3"),
+            ("rendered", "2"),
+            ("render_us", "12000/30000/30000"),
+            ("errors", "1"),
+        ] {
+            assert_eq!(field(&line, key), want, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_tap_reports_how_long_the_finger_was_down() {
+        let t = PhoneTimer::new();
+        t.touched(Duration::from_millis(80));
+        t.pressed();
+        t.touch_done();
+        t.touched(Duration::ZERO);
+        t.input_queued(&InputEvent::MouseButton {
+            button: 0,
+            down: true,
+        });
+        t.touch_done();
+        t.batched(Duration::from_millis(8));
+        let line = t.take().remove(0);
+        let held: u64 = field(&line, "tap_hold_us")
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(held >= 80_000, "{line}");
+        assert_eq!(field(&line, "batch_us"), "8000/8000/8000");
+    }
+
+    #[test]
+    fn only_known_events_are_written() {
+        assert_eq!(
+            event_line("thermal", "severe").as_deref(),
+            Some("phone_event v=1 kind=thermal state=severe")
+        );
+        assert!(event_line("ssid", "home").is_none());
+        assert_eq!(
+            event_line("network", "a b=c").as_deref(),
+            Some("phone_event v=1 kind=network state=a_b_c")
+        );
     }
 
     #[test]
@@ -591,10 +1350,16 @@ mod tests {
             "{line}"
         );
         assert_eq!(field(&session_line(&Phone::default()), "model"), "NA");
-        let decoder = decoder_line("c2.qti.avc.decoder.low_latency", "hardware", 0, (1080, 608));
+        let decoder = decoder_line(
+            "c2.qti.avc.decoder.low_latency",
+            "hardware",
+            0,
+            (1080, 608),
+            Some(31),
+        );
         assert_eq!(
             decoder,
-            "phone_decoder v=1 name=c2.qti.avc.decoder.low_latency kind=hardware surface=direct attempt=0 size=1080x608"
+            "phone_decoder v=1 name=c2.qti.avc.decoder.low_latency kind=hardware surface=direct attempt=0 size=1080x608 configure_ms=31"
         );
         let caps = caps_line(Caps::H264.with(Caps::FEC_RS));
         assert_eq!(caps, "phone_caps v=1 caps=H264,FEC_RS");

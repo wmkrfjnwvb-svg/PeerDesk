@@ -28,7 +28,7 @@ pub mod timing;
 pub mod tools;
 pub mod upload;
 use permission::Permission;
-use timing::PhoneTimer;
+use timing::{Mark, PhoneTimer};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -466,12 +466,18 @@ fn base_caps() -> Caps {
 impl ViewEnv for MobileEnv {
     fn event(&self, event: viewer::ViewEvent) {
         match &event {
-            viewer::ViewEvent::Connected { .. } | viewer::ViewEvent::Reconnecting { .. } => {
+            viewer::ViewEvent::Connected { route, remote, .. } => {
                 self.permission.lock().disconnect();
-                self.timer.reconnected();
+                self.timer.connected(*route, remote.is_ipv6());
+            }
+            viewer::ViewEvent::Reconnecting {
+                attempt, reason, ..
+            } => {
+                self.permission.lock().disconnect();
+                self.timer.reconnecting(*attempt, reason.code());
             }
             viewer::ViewEvent::Peer(..) => self.permission.lock().established(),
-            viewer::ViewEvent::Quality(_) => self.timer.tick(),
+            viewer::ViewEvent::Quality(q) => self.timer.second(q),
             viewer::ViewEvent::Notice(_)
             | viewer::ViewEvent::Clipboard(_)
             | viewer::ViewEvent::SwitchFailed { .. } => {}
@@ -545,8 +551,9 @@ pub struct Session {
 }
 
 /// 手机端日志文件的大小上限（轮换一份，最多占两份）。比桌面端小：手机空间紧，导出时也要打进压缩包。
-const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// 手机端保留的会话记录：份数和桌面端一样，合计从 200 MB 收到 48 MB。连同日志两份，诊断数据最多约 56 MB
+/// 会话中一分钟约 150 KB，刚轮换完也至少留着最近 6 MB，够 40 分钟的会话，开头的连接过程不会被冲掉。
+pub(crate) const LOG_MAX_BYTES: u64 = 6 * 1024 * 1024;
+/// 手机端保留的会话记录：份数和桌面端一样，合计从 200 MB 收到 48 MB。连同日志两份，诊断数据最多约 60 MB
 /// （正在写的那一份不删，可以暂时超出）。
 const RECORD_RETENTION: Retention = Retention {
     max_files: 20,
@@ -638,18 +645,21 @@ impl Session {
         let spawned = std::thread::Builder::new()
             .name("peerdesk-session".to_owned())
             .spawn(move || {
+                account.mark(Mark::Launched);
                 account.session();
+                upload::log_last(&upload_dir);
                 let mut server = None;
                 let event = match resolve() {
                     Ok(target) => {
+                        account.mark(Mark::Resolved);
                         server = upload::server_of(&target);
                         peerdesk_net::note!(info, "手机端会话开始：{}", describe_target(&target));
                         ended(run(target, auth, env, input_rx, stop_rx, options))
                     }
                     Err(text) => Event::failed(text),
                 };
-                account.flush();
                 if let Event::Ended { ok, text, reason } = &event {
+                    account.ended(*ok, reason.code());
                     peerdesk_net::note!(
                         info,
                         "手机端会话结束：成功={ok}，原因={text}（{}）",
@@ -748,6 +758,7 @@ impl Session {
 
     /// 显示画面的区域变了（像素）：被控端按这个大小编码，手机屏幕小就不用传大画面。0×0 表示不限。
     pub fn set_view(&self, width: u16, height: u16) {
+        self.timer.viewport((width, height));
         let _ = self.view.send_if_modified(|v| {
             let changed = *v != (width, height);
             *v = (width, height);

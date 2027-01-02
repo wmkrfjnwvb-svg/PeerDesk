@@ -793,6 +793,26 @@ async fn one_session(
                 }
             };
             remember_consent(&state.consent, dialed.path);
+            let t = dialed.timing;
+            crate::note!(
+                info,
+                "dial_timing v=1 path={:?} route={:?} family={} plan={:?} server_ms={} lookup_ms={} \
+                 probe_ms={} direct_ms={} relay_ms={}",
+                dialed.path,
+                dialed.route,
+                match (&dialed.shim, dialed.link.remote_addr().is_ipv6()) {
+                    // 走中继时连的是本机转发器，看不出中继那一段用的是哪种地址
+                    (Some(_), _) => "relay",
+                    (None, true) => "v6",
+                    (None, false) => "v4",
+                },
+                dialed.plan,
+                t.server_connect.as_millis(),
+                t.lookup.as_millis(),
+                t.probe.as_millis(),
+                t.direct.as_millis(),
+                t.relay.as_millis()
+            );
             if dialed.shim.is_some()
                 && policy.upgrades()
                 && !relay_chosen

@@ -232,7 +232,7 @@ mod tests {
             line.contains(" on_time=1 ") && line.contains(" held=0 "),
             "{line}"
         );
-        assert!(line.ends_with(" stuck=0"), "{line}");
+        assert!(line.contains(" stuck=0 "), "{line}");
     }
 
     #[test]
@@ -249,13 +249,13 @@ mod tests {
             "{waited:?}"
         );
         assert!(pump.reported);
-        assert!(timer.take().pop().unwrap().ends_with(" stuck=1"));
+        assert!(timer.take().pop().unwrap().contains(" stuck=1 "));
         // 又来一帧：上一帧出来，算压着的；新的一帧重新值得等
         assert_eq!(pump.feed(&mut codec, b"y").unwrap(), 1);
         assert!(pump.awaiting());
         let line = timer.take().pop().unwrap();
         assert!(
-            line.contains(" held=1 ") && line.ends_with(" stuck=0"),
+            line.contains(" held=1 ") && line.contains(" stuck=0 "),
             "{line}"
         );
     }

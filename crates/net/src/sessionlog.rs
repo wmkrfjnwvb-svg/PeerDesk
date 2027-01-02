@@ -519,6 +519,27 @@ pub fn upload_in_background(
     start: SystemTime,
     still_current: impl Fn(&Server) -> bool + Send + 'static,
 ) {
+    upload_then(
+        data_dir,
+        server,
+        build,
+        role,
+        start,
+        still_current,
+        |_, _| {},
+    );
+}
+
+/// 同 [`upload_in_background`]，有了结局（已经写进日志）再告诉 `done`。关着或没有服务器时不起线程，也不调 `done`。
+pub fn upload_then(
+    data_dir: &Path,
+    server: Option<Server>,
+    build: String,
+    role: Role,
+    start: SystemTime,
+    still_current: impl Fn(&Server) -> bool + Send + 'static,
+    done: impl FnOnce(&Outcome, &str) + Send + 'static,
+) {
     let Some(server) = server.filter(|_| enabled(data_dir)) else {
         return;
     };
@@ -541,7 +562,9 @@ pub fn upload_in_background(
                 },
                 std::thread::sleep,
             );
-            report(&outcome, &window.id(role));
+            let id = window.id(role);
+            report(&outcome, &id);
+            done(&outcome, &id);
         });
 }
 

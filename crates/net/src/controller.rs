@@ -107,6 +107,12 @@ pub trait ScreenSink: Send {
     /// 解码线程交回了一帧，在显示之前通知。默认不要；只做记录，不能在里面等。
     fn frame_timing(&mut self, _timing: &FrameTiming) {}
 
+    /// 收齐了一帧，还没交给解码线程。默认不要；只做记录，不能在里面等。
+    fn frame_ready(&mut self, _job: &DecodeJob) {}
+
+    /// 一次操作等到了第一幅带上它的画面（对方带 [`Caps::INPUT_STAMP`] 时才有）。默认不要；只做记录。
+    fn reaction(&mut self, _reaction: &peerdesk_core::reaction::Reaction) {}
+
     /// 一个输入事件的包已经交给网络。默认不要；只做记录，不能在里面等。
     fn input_sent(&mut self, _event: &InputEvent) {}
 
@@ -261,6 +267,45 @@ pub struct LinkQuality {
     pub fec: &'static str,
     /// 被控端最近一次发来的状态（老版本不发）。
     pub host: Option<peerdesk_core::stats::HostStats>,
+    /// 这一秒的收包、补包细账（手机端汇总进诊断日志）。
+    pub detail: Box<LinkDetail>,
+}
+
+/// 这一秒的收包、补包细账。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LinkDetail {
+    /// 平滑后的往返时间（微秒）。
+    pub rtt_us: u64,
+    /// 请求重传了几个分片，分几次请求。
+    pub nack_shards: u32,
+    /// 见上。
+    pub nack_rounds: u32,
+    /// 靠校验分片恢复的分片数，和因此收齐的包到达次数（RS 纠错时就是帧数）。
+    pub recovered_shards: u64,
+    /// 见上。
+    pub parity_frames: u32,
+    /// 没收齐就作废的帧。
+    pub expired: u64,
+    /// 重复的分片。
+    pub duplicates: u64,
+    /// 帧已经交付或作废之后才到的分片。
+    pub stale: u64,
+    /// 缺参考帧、等关键帧而没解的帧。
+    pub skipped: u32,
+    /// 解码失败的帧。
+    pub bad: u32,
+    /// 收齐的帧多过解码队列空位的次数。
+    pub overflows: u32,
+    /// 本机发出的 UDP 包，和其中判定丢了的。
+    pub udp_sent: u64,
+    /// 见上。
+    pub lost_sent: u64,
+    /// 收到的 UDP 包。
+    pub udp_received: u64,
+    /// 还没被确认的输入事件。
+    pub input_unacked: u64,
+    /// 等了太久没等到画面的操作。
+    pub unanswered: u32,
 }
 
 /// 链路质量的回调。
@@ -319,6 +364,9 @@ struct StatsWindow {
     skipped: u32,
     duplicates: u64,
     stale: u64,
+    /// 这一秒发出过几次重传请求、有几次收包靠校验分片补齐。
+    nack_rounds: u32,
+    parity_frames: u32,
 }
 
 mod receive;
@@ -1075,6 +1123,7 @@ pub async fn run(
                         history.shown(frame_id, stage, now.since(completed));
                     }
                     for r in tracker.shown(shown) {
+                        sink.reaction(&r);
                         window.add_response(receive.as_ref(), r);
                     }
                     last_picture = Some(picture);
@@ -1201,11 +1250,18 @@ pub async fn run(
                             }
                         }
                         feedback_schedule.received();
+                        let recovered = media.reassembly().recovered;
                         let (result, elapsed_ns) = receive_work.measure_timed(|| media.on_datagram_deferred_bounded(
                             now, header.send_time, header.seq, header.flags, &payload, decode_jobs.jobs.capacity(),
                         ));
+                        if media.reassembly().recovered != recovered {
+                            window.parity_frames = window.parity_frames.saturating_add(1);
+                        }
                         match result {
                             Ok((jobs, overflow)) => {
+                                for job in &jobs {
+                                    sink.frame_ready(job);
+                                }
                                 // 排除多帧同时放行和因容量截断的批次，不能把整批耗时算到某一帧。
                                 if let ([job], false) = (jobs.as_slice(), overflow) {
                                     single_ready.record_ns(elapsed_ns);
@@ -1244,6 +1300,7 @@ pub async fn run(
                         match FrameStamp::decode(&payload) {
                             Ok(stamp) => {
                                 for r in tracker.stamp(stamp) {
+                                    sink.reaction(&r);
                                     window.add_response(receive.as_ref(), r);
                                 }
                             }
@@ -1380,6 +1437,24 @@ pub async fn run(
                     "接收同步耗时 次数/均值ns/最大ns receive_datagram={} feedback_poll={} quic_rtt_us={} receive_single_ready={} receive_large_ready={}{ab_label}",
                     rx, report, link.rtt().as_micros(), single, large);
                 let quic = link.quic_stats();
+                let detail = LinkDetail {
+                    rtt_us: u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX),
+                    nack_shards: stats.nacks_sent.saturating_sub(window.nacks),
+                    nack_rounds: window.nack_rounds,
+                    recovered_shards: reassembly.recovered.saturating_sub(window.recovered),
+                    parity_frames: window.parity_frames,
+                    expired: reassembly.expired.saturating_sub(window.expired),
+                    duplicates: reassembly.duplicates.saturating_sub(window.duplicates),
+                    stale: reassembly.stale.saturating_sub(window.stale),
+                    skipped: stats.skipped.saturating_sub(window.skipped),
+                    bad: stats.bad.saturating_sub(window.bad),
+                    overflows: window.decode_overflows,
+                    udp_sent: quic.udp_sent.saturating_sub(last_quic.udp_sent),
+                    lost_sent: quic.lost_packets.saturating_sub(last_quic.lost_packets),
+                    udp_received: quic.udp_received.saturating_sub(last_quic.udp_received),
+                    input_unacked: u64::try_from(sender.pending()).unwrap_or(u64::MAX),
+                    unanswered: window.reaction.unanswered(),
+                };
                 crate::note!(info, target: "peerdesk::stats", "{}{ab_label}", crate::diag::quic_line(&last_quic, &quic));
                 last_quic = quic;
                 if let Some(host) = host_stats.as_ref().filter(|_| std::mem::take(&mut host_fresh)) {
@@ -1405,6 +1480,7 @@ pub async fn run(
                         decoder: decoder_name.current(),
                         fec: fec_name,
                         host: host_stats.clone(),
+                        detail: Box::new(detail),
                     });
                 }
                 if let Some(j) = journal.as_mut() {
@@ -1448,7 +1524,11 @@ pub async fn run(
                     break format!("connection lost：{} 秒没有收到对端的数据", SILENCE_LOST_US / 1_000_000);
                 }
                 // 反馈：哪些帧到了、排队延迟、丢包率、接收速率。
+                let asked = media.stats().nacks_sent;
                 let check = report_work.measure(|| feedback_schedule.poll(&mut media, now));
+                if media.stats().nacks_sent != asked {
+                    window.nack_rounds = window.nack_rounds.saturating_add(1);
+                }
                 #[cfg(feature="input-trace")]
                 if check.report.is_some() {
                     input_step!("feedback_ready", media.last_feedback().map_or(0, |f| f.floor), u8::from(periodic));

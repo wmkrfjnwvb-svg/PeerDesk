@@ -124,7 +124,16 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
         view.timer().touched(Duration::from_millis(3));
         let _ = view.send(InputEvent::MouseMove { x, y: 9 });
         view.timer().touch_done();
+        if x.is_multiple_of(70) {
+            view.timer().typed();
+            let _ = view.send(InputEvent::Key {
+                code: 4,
+                down: x.is_multiple_of(140),
+            });
+            view.timer().touch_done();
+        }
     }
+    timing::event("network", "wifi");
     view.stop();
     let stopped = Instant::now();
     let (ok, text) = support::until_ended(&view);
@@ -191,8 +200,59 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
     assert_eq!(lines("phone_frames").len(), 2);
     let shown = u64::try_from(frames.load(Ordering::Relaxed)).unwrap();
     assert_eq!(sum("phone_frames", "shown="), shown);
-    let (touches, sent) = (sum("phone_input", "touches="), sum("phone_input", "sent="));
-    assert!(sent > 50 && sent <= touches, "触摸 {touches}，发出 {sent}");
+    // 断线、换网络、上次上传的结局、时间线、结束合计：远程排查时每个问题都要有一行能答
+    let one = |name: &str| -> String {
+        let found = lines(name);
+        assert_eq!(found.len(), 1, "{name}：{found:?}");
+        format!(" {} ", found[0])
+    };
+    assert!(one("phone_last_upload").contains(" result=none "));
+    assert!(one("phone_event").contains(" kind=network state=wifi "));
+    assert!(log.contains(" dial_timing v=1 path=Direct "), "{log}");
+    let start = one("phone_start");
+    for key in [
+        "launched",
+        "resolved",
+        "connected",
+        "handshake",
+        "first_packet",
+        "first_frame",
+    ] {
+        assert!(!start.contains(&format!(" {key}_ms=NA")), "{key}：{start}");
+    }
+    assert!(
+        start.contains(" cause=tap path=direct family=v4 "),
+        "{start}"
+    );
+    assert!(start.contains(" view_size=1080x608 ") && !start.contains(" scale_pct=NA "));
+    assert_eq!(lines("phone_net").len(), 2);
+    let react = lines("phone_react");
+    assert!(
+        !react.is_empty() && react.iter().all(|l| !l.contains("rtt_us=NA")),
+        "{react:?}"
+    );
+    assert!(sum("phone_react", "count=") > 0, "{react:?}");
+    let end = one("phone_end");
+    assert!(
+        end.contains(&format!(" shown={shown} ")) && end.contains(" reconnects=0 "),
+        "{end}"
+    );
+    let inputs = lines("phone_input");
+    for kind in ["move", "key"] {
+        assert!(inputs.iter().any(|l| l.contains(&format!("kind={kind} "))));
+    }
+    let phone_bytes: usize = log
+        .lines()
+        .filter(|l| l.contains("stats: phone_"))
+        .map(str::len)
+        .sum();
+    println!("手机行 {phone_bytes} 字节，全部日志 {} 字节", log.len());
+    let (touches, sent) = (sum("phone_touch", "touches="), sum("phone_touch", "sent="));
+    assert!(
+        touches > 50 && sent > touches,
+        "触摸 {touches}，发出 {sent}"
+    );
+    assert_eq!(sum("phone_input", "sent="), sent);
     let record = Recording::parse(record).unwrap();
     assert_eq!(record.meta.role.name(), "controller");
     assert!(record
@@ -244,6 +304,12 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
     let (ok, _) = support::until_ended(&off);
     assert!(!ok);
     std::thread::sleep(Duration::from_millis(500));
+    // 上一次传上去了，这一次的日志里写着
+    let log = std::fs::read_to_string(phone.join("logs").join("peerdesk.log")).unwrap();
+    assert!(log.contains("phone_last_upload v=1 id=20"), "{log}");
+    assert!(log.contains(" result=sent bytes="));
+    let last = std::fs::read_to_string(phone.join("log-upload-last")).unwrap();
+    assert!(last.contains(" result=skipped ") && last.ends_with("why=off"));
     assert_eq!(support::stored(&root).len(), 3);
     for dir in [root, phone, host_dir] {
         let _ = std::fs::remove_dir_all(dir);

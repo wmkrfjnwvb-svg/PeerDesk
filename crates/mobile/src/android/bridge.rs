@@ -28,12 +28,33 @@ use crate::{
 /// 系统收到这个事件到现在过了多久。`t_ms` 是 `MotionEvent.eventTime`，和 `SystemClock.uptimeMillis` 一样是
 /// `CLOCK_MONOTONIC` 的毫秒，所以精度是 1 毫秒。
 fn since_event(t_ms: jlong) -> Duration {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let now = Duration::new(
-        u64::try_from(now.tv_sec).unwrap_or(0),
-        u32::try_from(now.tv_nsec).unwrap_or(0),
-    );
-    now.saturating_sub(Duration::from_millis(u64::try_from(t_ms).unwrap_or(0)))
+    super::monotonic().saturating_sub(Duration::from_millis(u64::try_from(t_ms).unwrap_or(0)))
+}
+
+/// 手机上发生了一件会影响画面的事（换网络、发热、省电、打盹、前后台），写一行诊断日志。会话开始之后调。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_phoneEvent<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    kind: JString<'local>,
+    state: JString<'local>,
+) {
+    let (kind, state) = (string(&mut env, &kind), string(&mut env, &state));
+    timing::event(&kind, &state);
+}
+
+/// 系统把几次触摸移动攒成一次交给界面：最早的那次比最新的早 `span_ms`。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_batched<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    span_ms: jlong,
+) {
+    if let Some(h) = handle(h) {
+        let span = u64::try_from(span_ms).unwrap_or(0);
+        h.session.timer().batched(Duration::from_millis(span));
+    }
 }
 
 /// 手机的说明，写进诊断日志的开头。在 `start` 之前调。
@@ -85,7 +106,7 @@ fn handle<'a>(h: jlong) -> Option<&'a Handle> {
 }
 
 /// 开始一次访问：按服务器地址和设备码连接，画面画到 `surface`。`slop` 是防抖距离、`notch` 是滚一格的距离（像素）。
-/// 返回句柄；Surface 不可用时返回 0（界面提示“画面初始化失败”）。服务器、设备码填错时照样返回句柄，
+/// `tapped_ms` 是用户点连接的时间（`uptimeMillis`），诊断日志的时间线从它算起。返回句柄；Surface 不可用时返回 0（界面提示“画面初始化失败”）。服务器、设备码填错时照样返回句柄，
 /// 第一个事件就是带原因的结束。
 #[no_mangle]
 pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
@@ -100,6 +121,7 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     surface: JObject<'local>,
     slop: jfloat,
     notch: jfloat,
+    tapped_ms: jlong,
 ) -> jlong {
     let Ok(pin) = env.get_string(&pin).map(String::from) else {
         return 0;
@@ -117,7 +139,7 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     else {
         return 0;
     };
-    let timer = PhoneTimer::new();
+    let timer = PhoneTimer::since(since_event(tapped_ms));
     let decoding = timer.clone();
     let decoder = DecoderFactory(Arc::new(
         move || -> Result<Box<dyn VideoDecoder>, NetError> {
@@ -203,6 +225,9 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_touch<'local>(
             t_ms: u64::try_from(t_ms).unwrap_or(0),
         };
         h.session.timer().touched(since_event(t_ms));
+        if first {
+            h.session.timer().pressed();
+        }
         let mut gestures = h.gestures.lock().unwrap_or_else(PoisonError::into_inner);
         let mut actions = if first { gestures.reset() } else { Vec::new() };
         actions.extend(gestures.touch(&touch));
@@ -386,10 +411,13 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_key<'local>(
     let sent = handle(h)
         .zip(keymap::hid(keycode))
         .is_some_and(|(h, code)| {
-            h.session.send(InputEvent::Key {
+            h.session.timer().typed();
+            let sent = h.session.send(InputEvent::Key {
                 code,
                 down: down == JNI_TRUE,
-            })
+            });
+            h.session.timer().touch_done();
+            sent
         });
     jboolean::from(sent)
 }
@@ -404,7 +432,9 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_text<'local>(
 ) {
     let text = string(&mut env, &text);
     if let Some(h) = handle(h).filter(|_| !text.is_empty()) {
+        h.session.timer().typed();
         let _ = h.session.send(InputEvent::Text(text));
+        h.session.timer().touch_done();
     }
 }
 

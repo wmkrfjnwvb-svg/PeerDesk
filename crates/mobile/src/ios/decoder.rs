@@ -105,7 +105,7 @@ impl VideoDecoder for AppleDecoder {
         if self.described != Some(size) {
             self.described = Some(size);
             self.timer
-                .decoder_opened("AVSampleBufferDisplayLayer", "avfoundation", 0, size);
+                .decoder_opened("AVSampleBufferDisplayLayer", "avfoundation", 0, size, None);
         }
         Ok(Some(Picture::Presented {
             width: size.0,

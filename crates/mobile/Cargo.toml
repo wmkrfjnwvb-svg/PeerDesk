@@ -26,6 +26,10 @@ peerdesk-media.workspace = true
 jni = "0.21"
 # Android 被控端经系统许可抓取 RGBA，复用现有 H.264 发送器。
 peerdesk-net = { workspace = true, features = ["soft"] }
+# 上屏回调要解码器的原始指针，ndk 不给，解码用的几个函数直接调 ndk-sys（它本来就在 ndk 下面）
+ndk-sys = { version = "0.6", features = ["media"] }
+# 运行时找 API 33 才有的函数（dlsym）
+libc = "0.2"
 # api-level-28：取解码器名字（AMediaCodec_getName）；最低 Android 10（API 29）
 # 单调时钟：触摸事件的时间是 CLOCK_MONOTONIC，标准库的 Instant 换算不出来（已在依赖树里，Apache-2.0 OR MIT）
 rustix = { version = "1", features = ["time"] }
