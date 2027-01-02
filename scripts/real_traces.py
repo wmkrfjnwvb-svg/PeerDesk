@@ -91,6 +91,8 @@ def net_class(name, lane):
         prefix = lane + " · "
     else:
         prefix = ""
+    if name.startswith("a3/"):  # 总体的场景名是 a3/<轨迹>/<第几个>
+        name = name.split("/")[1]
     if "ms24-" in name:
         if not MM:
             MM.update({r["case"]: mm_class(r) for r in catalog_rows()})
