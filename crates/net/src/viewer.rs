@@ -774,9 +774,21 @@ pub async fn drive_with(
             // 用完次数再报错。用户没同意用中继也直接结束：再试只会再问一遍。
             Err(e)
                 if (attempt > 0 || state.established.load(Ordering::Relaxed))
-                    && may_retry(attempt, lost_at.elapsed(), Reason::of_error(&e))
+                    && may_retry(
+                        attempt,
+                        // 换路径后的新会话直接连不上：这一轮断线从现在开始算
+                        if attempt == 0 {
+                            Duration::ZERO
+                        } else {
+                            lost_at.elapsed()
+                        },
+                        Reason::of_error(&e),
+                    )
                     && !matches!(e, NetError::RelayDeclined(_)) =>
             {
+                if attempt == 0 {
+                    lost_at = Instant::now();
+                }
                 attempt += 1;
                 env.event(ViewEvent::Reconnecting {
                     attempt,

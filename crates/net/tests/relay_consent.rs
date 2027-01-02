@@ -3,18 +3,28 @@
 //!
 //! 测试扮演信令服务器（按需要给出对方地址、打洞方式和一张真的中继票据）和被控端（接上中继、回应探测、
 //! 接受连接）。“直连打不通”是让服务器给一个不回应的地址；“中继比直连快”是在直连前面放一个加延迟的转发器。
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use peerdesk_core::auth::Auth;
 use peerdesk_core::billing::PUBLIC_ACCOUNT;
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::paths::PING_LEN;
-use peerdesk_core::proto::Channel;
+use peerdesk_core::proto::{Caps, Channel};
 use peerdesk_core::relay::RELAY_HEADER;
+use peerdesk_core::session::SessionConfig;
 use peerdesk_core::signal::{Nat, PunchInfo, PunchPlan, RelayGrant, SignalMsg};
+use peerdesk_net::controller::ScreenSink;
+use peerdesk_net::host::{self, Admission, HostOptions, PeerLease};
 use peerdesk_net::node::Subscription;
 use peerdesk_net::reason::Reason;
 use peerdesk_net::rendezvous::{
@@ -23,9 +33,10 @@ use peerdesk_net::rendezvous::{
 };
 use peerdesk_net::service::{sign_ticket, RelayService};
 use peerdesk_net::stream::{read_kind, read_signal, write_signal};
+use peerdesk_net::viewer::{self, ViewEnv, ViewTarget, VisitOptions};
 use peerdesk_net::{Fingerprint, Identity, Link, NetError, Node};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 fn any() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
@@ -36,6 +47,15 @@ const NOTE: &str = "免费通道";
 
 /// 一个假信令服务器：对每个请求都回 `reply`。
 fn fake_server(reply: SignalMsg) -> Server {
+    fake_server_with(move || std::future::ready(reply.clone()))
+}
+
+/// 一个假信令服务器：每个请求都用 `reply` 现做一个回答。
+fn fake_server_with<F, R>(reply: F) -> Server
+where
+    F: Fn() -> R + Clone + Send + Sync + 'static,
+    R: std::future::Future<Output = SignalMsg> + Send + 'static,
+{
     let id = Identity::generate().unwrap();
     let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
     let server = Server {
@@ -43,13 +63,21 @@ fn fake_server(reply: SignalMsg) -> Server {
         pin: Some(id.fingerprint()),
     };
     tokio::spawn(async move {
-        while let Some(Ok(link)) = node.accept().await {
+        while let Some(link) = node.accept().await {
+            // 控制端半路取消的握手（会话已结束，不用再刷新节点）不算服务器出错
+            let Ok(link) = link else { continue };
             let reply = reply.clone();
             tokio::spawn(async move {
-                let (mut send, mut recv) = link.accept_stream().await.unwrap();
-                read_kind(&mut recv).await.unwrap();
+                let Ok((mut send, mut recv)) = link.accept_stream().await else {
+                    return;
+                };
+                if read_kind(&mut recv).await.is_err() {
+                    return;
+                }
                 while read_signal(&mut recv).await.is_ok() {
-                    write_signal(&mut send, &reply).await.unwrap();
+                    if write_signal(&mut send, &reply().await).await.is_err() {
+                        return;
+                    }
                 }
             });
         }
@@ -68,6 +96,8 @@ struct Lab {
     grant: RelayGrant,
     ctrl: Node,
     nonce: [u8; 16],
+    host_id: Identity,
+    ctrl_id: Identity,
     _host: Arc<Node>,
     _host_shim: Shim,
     _host_sub: Subscription,
@@ -110,6 +140,8 @@ async fn lab(nonce: [u8; 16]) -> Lab {
         grant: grant(0),
         ctrl,
         nonce,
+        host_id,
+        ctrl_id,
         _host: host,
         _host_shim: host_shim,
         _host_sub: host_sub,
@@ -140,6 +172,48 @@ impl Lab {
     async fn blocked(&self) -> (Server, UdpSocket) {
         let silent = UdpSocket::bind(any()).await.unwrap();
         let server = self.server(silent.local_addr().unwrap(), Nat::Hard);
+        (server, silent)
+    }
+
+    /// 同 [`Self::blocked`]，但和真的服务器一样：每次请求都发一张新的中继票据，被控端跟着接上那一次会话。
+    async fn blocked_renewing(&self) -> (Server, UdpSocket) {
+        let silent = UdpSocket::bind(any()).await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let (relay, device, host_addr, nonce) = (
+            Arc::clone(&self.relay),
+            self.host_fp,
+            self.host_addr,
+            self.nonce,
+        );
+        let caller = self.ctrl_id.fingerprint();
+        let shims = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let server = fake_server_with(move || {
+            let (relay, shims) = (Arc::clone(&relay), Arc::clone(&shims));
+            async move {
+                let (session, ticket) = sign_ticket(relay.key(), &caller, PUBLIC_ACCOUNT, false);
+                let grant = |side| RelayGrant {
+                    addr: relay.addr(),
+                    session,
+                    side,
+                    ticket,
+                };
+                let shim = Shim::start(grant(1), Some(host_addr)).await.unwrap();
+                shims.lock().await.push(shim);
+                SignalMsg::Peer {
+                    device,
+                    addr,
+                    locals: vec![],
+                    you: "127.0.0.2:1".parse().unwrap(),
+                    punch: PunchInfo {
+                        nonce,
+                        me: Nat::Hard,
+                        peer: Nat::Hard,
+                    },
+                    relay: Some(grant(0)),
+                    note: NOTE.into(),
+                }
+            }
+        });
         (server, silent)
     }
 
@@ -285,6 +359,140 @@ async fn reconnecting_does_not_ask_for_an_unreachable_relay() {
             assert_eq!(asked.lock().unwrap().len(), 1);
         }
     }
+}
+
+/// 桌面界面的最小替身：账号服务器随时能给一张新票据，数一数换了几次。
+struct Account {
+    ticket: String,
+    renewals: AtomicU32,
+}
+
+struct NoScreen;
+impl ScreenSink for NoScreen {
+    fn present(&mut self, _: &peerdesk_core::frame::Picture) {}
+}
+
+fn session(id: &Identity, auth: Auth) -> SessionConfig {
+    SessionConfig {
+        device_id: id.device_id(),
+        region: "t".into(),
+        caps: Caps(0).with(Caps::TRANSPORT_CC),
+        policy: Policy::recommended(),
+        auth,
+        binding: Vec::new(),
+    }
+}
+
+struct Desk(Arc<Account>);
+impl ViewEnv for Desk {
+    fn event(&self, _: viewer::ViewEvent) {}
+    fn sink(&self) -> Box<dyn ScreenSink> {
+        Box::new(NoScreen)
+    }
+    fn session(&self, id: &Identity, _: &Policy, auth: Auth) -> SessionConfig {
+        session(id, auth)
+    }
+    fn clipboard(&self) -> Option<peerdesk_net::clipsync::ClipboardHandle> {
+        None
+    }
+    fn audio(&self) -> Option<peerdesk_net::audio::AudioOut> {
+        None
+    }
+    fn view(&self) -> Option<watch::Receiver<(u16, u16)>> {
+        None
+    }
+    fn on_link(&self) -> Option<peerdesk_net::controller::LinkHook> {
+        None
+    }
+    fn record(&self) -> Option<peerdesk_net::recorder::RecordSetup> {
+        None
+    }
+    fn data_dir(&self) -> &std::path::Path {
+        std::path::Path::new("")
+    }
+    fn renew(&self) -> Option<viewer::Renewal> {
+        let account = Arc::clone(&self.0);
+        Some(Box::pin(async move {
+            account.renewals.fetch_add(1, Ordering::Relaxed);
+            Ok(viewer::Renewed {
+                auth: Auth::Password(account.ticket.clone()),
+                account: None,
+            })
+        }))
+    }
+}
+
+/// 实机问题（2027-01-02 05:06）：断线后直连打不通，用户同意用中继，两条中继连接都拿着过期票据被当成
+/// “密码错误”，会话就此没有下文。中继上重连也要换新票据、在同一次访问里接上，而且不再问一遍。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_reconnect_gets_a_fresh_ticket_without_asking_again() {
+    let ticket = |slot: u8, fill: &str| format!("p{slot}.{}", fill.repeat(64));
+    let mut lab = lab([43; 16]).await;
+    let (server, _silent) = lab.blocked_renewing().await;
+    let (consent, asked) = asker(Some(RelayAnswer::Use));
+    let account = Arc::new(Account {
+        ticket: ticket(1, "c"),
+        renewals: AtomicU32::new(0),
+    });
+    let old = [ticket(0, "a"), ticket(1, "b")];
+    let new = [ticket(1, "c"), ticket(0, "d")];
+    let passed = Mutex::new(Vec::new());
+    let host = async {
+        for (i, lease) in [old, new.clone(), new].into_iter().enumerate() {
+            let link = Arc::new(lab.accepted.recv().await.unwrap());
+            let mut opts = HostOptions::new(
+                session(&lab.host_id, Auth::Password("a-host-password".into())),
+                30,
+                std::env::temp_dir(),
+            );
+            opts.peer_lease = PeerLease::new(lease, 60);
+            let admitted = host::admit(Arc::clone(&link), opts, |_| async { Ok(()) }).await;
+            let ok = matches!(admitted, Ok(Admission::Accepted(..)));
+            passed.lock().unwrap().push(ok);
+            if ok {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                link.close(if i == 2 {
+                    peerdesk_net::node::QUIT_REASON
+                } else {
+                    "connection lost: media feedback timeout"
+                });
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    let (_tx, input) = mpsc::channel(1);
+    let options = VisitOptions {
+        consent,
+        ..VisitOptions::default()
+    };
+    let target = ViewTarget::Device {
+        server,
+        device: Lookup::Device(lab.host_fp),
+        policy: PathPolicy::Auto,
+        account: String::new(),
+    };
+    let policy = Policy::recommended();
+    let result = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::select! {
+            () = host => unreachable!(),
+            r = viewer::drive_with(
+                &lab.ctrl,
+                &lab.ctrl_id,
+                &policy,
+                target,
+                Auth::Password(ticket(0, "a")),
+                Arc::new(Desk(Arc::clone(&account))),
+                input,
+                options,
+            ) => r,
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*passed.lock().unwrap(), [true, false, true], "{result:?}");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(account.renewals.load(Ordering::Relaxed), 1);
+    assert_eq!(asked.lock().unwrap().len(), 1, "同意过一次就不再问");
 }
 
 /// 打不通时问用户：同意就走中继。问题里带着设备、直连失败的原因、中继往返和服务器的说明。
