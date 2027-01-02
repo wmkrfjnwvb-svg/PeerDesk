@@ -56,6 +56,80 @@ def small(dataset, names, stratum_of, used):
                     yield dataset, n, "dev", stratum, "没被自动测试用过；固定规则未抽中"
 
 
+# 原 26 条 UCC 的测量日期（MMDD）。仓库文件里大多没记；2027-01-02 用原始 LTE_Dataset.zip（Zenodo 1219679，
+# md5 27da16b90a94ded3511bad9682f2e166）跑 ucc4g-traces.py 的 rows() 逐字节对上原文件名得到。
+UCC_DATE = dict(zip(
+    [f"ucc4g-{m}-{i}" for m, n in (("bus", 6), ("car", 8), ("pedestrian", 2), ("static", 2), ("train", 8))
+     for i in range(1, n + 1)],
+    "0126 0125 1130 0127 0127 0125  0118 0118 0117 0118 1211 0118 1204 0117  1218 1217  1122 0127  "
+    "1125 0205 1124 0205 0202 0205 1218 1218".split()))
+# 加入新轨迹时发现和开发集同一次测量，从验证挪到开发（这些都没回放过；只许往这个方向挪）
+MOVED = {"ucc4g-car-4": "和 car-1、car-2 同一天（01-18）", "ucc4g-car-6": "和 car-1、car-2 同一天（01-18）",
+         "lumos5g-walking-2": "测量 12 和测量 7（walking-1，开发）在同一段连续编号里",
+         "lumos5g-walking-3": "测量 13 和测量 7（walking-1，开发）在同一段连续编号里"}
+OLD_RUNS = {"lumos5g-walking-1": 7, "lumos5g-walking-2": 12, "lumos5g-walking-3": 13, "lumos5g-walking-4": 26,
+            "lumos5g-driving-1": 40, "lumos5g-driving-2": 41, "lumos5g-driving-3": 92, "lumos5g-driving-4": 93}
+
+
+def thirds(keys):
+    """排好序的组里取第 2、5、8……个（和原来的规则相同）。"""
+    order = sorted(keys)
+    return set(order[1::3] if len(order) > 1 else order)
+
+
+def new_rows(old):
+    """2027-01-02 加入的轨迹（NEW-2027-01-02.csv）。old 是旧轨迹的划分结果：id → dev / validation。"""
+    new = list(table(TRACES / "NEW-2027-01-02.csv"))
+    pristine = "新入库、从未回放；按固定规则抽中"
+
+    def emit(rows, key_of, stratum_of, family_of, old_keys):
+        """old_keys：组键 → 旧轨迹在这一组里的划分集合。"""
+        fresh = {}
+        for r in rows:
+            if key_of(r) not in old_keys:
+                fresh.setdefault(family_of(r), set()).add(key_of(r))
+        val = set().union(*(thirds(v) for v in fresh.values())) if fresh else set()
+        for r in rows:
+            k = key_of(r)
+            if k in old_keys:
+                side = "dev" if "dev" in old_keys[k] else "validation"
+                why = "和旧开发轨迹同一次测量" if side == "dev" else "和旧验证轨迹同一次测量"
+            else:
+                side = "validation" if k in val else "dev"
+                why = pristine if side == "validation" else "新入库；固定规则未抽中"
+            yield r["dataset"], r["trace"], side, stratum_of(r), why
+
+    ucc = [r for r in new if r["dataset"] == "ucc-4g"]
+    keys = {}
+    for n, date in UCC_DATE.items():
+        keys.setdefault((n.split("-")[1], date), set()).add(old[n])
+    yield from emit(ucc, lambda r: (r["stratum"], r["trace"].split("-")[2][4:]), lambda r: r["stratum"],
+                    lambda r: r["stratum"], keys)
+
+    # Lumos5G：同一类别里测量编号连续的一段算一次测量活动
+    lumos = [r for r in new if r["dataset"] == "lumos5g"]
+    mode = {int(r["group"][3:]): r["stratum"] for r in lumos}
+    mode.update({n: name.split("-")[1] for name, n in OLD_RUNS.items()})
+    block, start, prev = {}, None, None
+    for n in sorted(mode):
+        if prev is None or n != prev + 1 or mode[n] != mode[prev]:
+            start = n
+        block[n], prev = start, n
+    keys = {}
+    for name, n in OLD_RUNS.items():
+        keys.setdefault(block[n], set()).add(old[name])
+    yield from emit(lumos, lambda r: block[int(r["group"][3:])], lambda r: r["stratum"], lambda r: r["stratum"], keys)
+
+    # 5Gophers：按测试场次分组；朝向测试只有一个场次名，按角度分。族内抽三分之一
+    def group(r):
+        return r["condition"] if r["group"] == "orientation" else r["group"]
+
+    for dataset in ("5gophers", "5gophers-ping"):
+        yield from emit([r for r in new if r["dataset"] == dataset], group,
+                        lambda r: r["condition"][:2] + "-static",
+                        lambda r: r["group"].split("-")[0], {})
+
+
 def table(path):
     with (gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8", newline="") as f:
         yield from csv.DictReader(f)
@@ -66,16 +140,28 @@ def stems(folder, pattern="*.csv"):
 
 
 def rows():
+    old = {}
+    for dataset, n, side, stratum, why in old_rows():
+        if n in MOVED:
+            side, why = "dev", "2027-01-02 更正：" + MOVED[n]
+        old[n] = side
+        yield dataset, n, side, stratum, why
+    yield from new_rows(old)
+
+
+def old_rows():
     # 门禁的 12 条是同名完整通话的 40 秒窗口，同一通话留在开发集
     for i in GATE:
         yield "ms-gate", "ms-" + i, "dev", "gate", "144 场和门禁在用，调过几周"
     used = {"ms-" + i for i in set(GATE) | GATE4}
     yield from small("ms-full", stems("ms-full"), lambda n: "never-gated", used)
-    yield from small("ucc-4g", stems("ucc-4g"), lambda n: n.split("-")[1], E2E_USED)
-    yield from small("lumos5g", stems("lumos5g"), lambda n: n.split("-")[1], E2E_USED)
-    yield from small("5gophers", stems("5gophers", "5gophers-[dw]*.csv"),
+    yield from small("ucc-4g", [f"ucc4g-{m}-{i}" for m, n in (("bus", 6), ("car", 8), ("pedestrian", 2), ("static", 2), ("train", 8))
+                               for i in range(1, n + 1)], lambda n: n.split("-")[1], E2E_USED)
+    yield from small("lumos5g", list(OLD_RUNS), lambda n: n.split("-")[1], E2E_USED)
+    yield from small("5gophers", ["5gophers-walking"] + [f"5gophers-driving-{n}-{c}" for n in (1, 2)
+                                                          for c in ("sprint", "tmobile", "verizon")],
                      lambda n: "walking" if n.endswith("walking") else "driving", E2E_USED)
-    for n in stems("5gophers", "*ping*.csv"):
+    for n in [f"5gophers-ping-5g-{i:02}" for i in range(1, 11)]:
         yield "5gophers-ping", n, "dev", "ping", "延迟样本按种子轮流给所有 5G 成员用，没法分开"
     yield from small("starlink", [n[:-3] for n in stems("starlink", "*-dl.csv")],
                      lambda n: "day", E2E_USED)
