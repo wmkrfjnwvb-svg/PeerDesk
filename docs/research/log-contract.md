@@ -89,19 +89,34 @@
 
 ## 每一场
 
-- 开头：`session v=1`（版本、提交、编码格式、地址族、往返、谈成的能力按名字）、`low_latency v=1`（每项改动开没开、为什么没开）、
+- 开头：`session v=1`（版本、提交、编码格式、往返、谈成的能力按名字）、`low_latency v=1`（每项改动开没开、为什么没开）、
   `machine v=1`（系统、处理器）。显卡：Windows 被控端 `视频编码：硬件编码器所在显卡：…`，控制端 `远程画面在显卡上转颜色（NV12）：…`。
   编码器 `视频编码：硬件 …（宽×高）`，解码器 `视频解码：…`。
-- 走的哪条路：控制端 `visit_path … route=` 和 `控制：已连上 …，路径 …`，被控端 `被控：… 连上来（…，公网直连 / 中继，…）`。
-- 结尾：`session_end v=1`：`reason`（Normal、PeerQuit、LinkLost、Failed）、`why`（原话）、时长和合计。没有这一行就是程序被杀或崩溃。
+- 走的哪条路、地址族、拨号各步多久：控制端 `conn v=1 ev=dial`，被控端 `conn v=1 ev=auth side=host` 的 `route`、`family`。
+- 为什么断、重连到哪一步：`conn v=1 ev=state`；怎么结束的：`conn v=1 ev=end`（两端都有，没连上、认证没过也有）。
+  它们和这里的行用 `link=` 对 `sid=`（都是会话号前 8 位）。`conn v=1` 的全部行见 `docs/research/field-2027-01-01-bugs.md`。
+- 结尾：`session_end v=1` 是这条连接的时长和合计，原因只在 `ev=end`。两行都没有就是程序被杀或崩溃。
+
+## 手机控制端
+
+会话循环是共用的，所以 `session`、`low_latency`、`machine`、`view_start`、`view_large`、`rate_cut`、`session_end` 和 `conn v=1` 手机也写，
+按这份读，按 `sid` 和被控端对。手机自己的 `phone_*` 行（见 `docs/HANDOFF.md` 开头的表）只写别处没有的：
+
+| 要看的 | 桌面 | 手机 |
+| --- | --- | --- |
+| 每十秒的收帧、解码、显示 | `view_10s` | `phone_frames`（多一段上屏的 `phone_codec`），不写 `view_10s` |
+| 每十秒的操作到画面 | `view_10s_input` | `phone_react`，不写 `view_10s_input` |
+| 每十秒的丢包、重传、跳过 | `view_10s` 末尾几项 | `phone_net` |
+| 起步 | `view_start`，从连接建立算 | `view_start` 照样有；`phone_start` 是从点连接到上屏的里程碑，含拨号、打开解码器 |
+| 结束 | `session_end`，一条连接一行 | `session_end` 照样有；`phone_end` 是整次访问的合计，含重连，没连上也有 |
 
 ## 例子
 
 **测试核对过的**：取自一场本机回环会话，`log_contract.rs` 每次都拿真实会话写出的行逐个字段比。数值只是那一场的，字段名和先后是准的。
 
 ```text
-session v=1 role=host sid=5f0c11aa version=NA commit=NA codec=H264 address_family=v4 rtt_us=370 fps_cap=30 start_kbps=1000 max_kbps=30000 view_only=0 caps=h264,input_stamp,stage_timing,fec_rs,transport_cc,sharp_start caps_hex=0x20888201 local_caps_hex=0x20888201
-session v=1 role=controller sid=5f0c11aa version=NA commit=NA codec=H264 decoder="" host_os=Linux address_family=v4 rtt_us=730 view_only=0 caps=h264,input_stamp,stage_timing,fec_rs,transport_cc,sharp_start caps_hex=0x23888201 local_caps_hex=0x20888201
+session v=1 role=host sid=5f0c11aa version=NA commit=NA codec=H264 rtt_us=370 fps_cap=30 start_kbps=1000 max_kbps=30000 view_only=0 caps=h264,input_stamp,stage_timing,fec_rs,transport_cc,sharp_start caps_hex=0x20888201 local_caps_hex=0x20888201
+session v=1 role=controller sid=5f0c11aa version=NA commit=NA codec=H264 decoder="" host_os=Linux rtt_us=730 view_only=0 caps=h264,input_stamp,stage_timing,fec_rs,transport_cc,sharp_start caps_hex=0x23888201 local_caps_hex=0x20888201
 low_latency v=1 role=host codec=H264 enabled=1 foreground=1 vt_requested=0 vt_zero_delay=0 sharp_start=1 start_probe=0（对端测不了探测包串） probe_ids=0（对端测不了探测包串） decode_adapt=1 steady_slots=1 small_copy=1 tail_probe=1 ack_probe=1 limiter_proof=1 size_proof=1 key_loss_proof=1 short_changes=1 direct_refine=1 start_train=1
 low_latency v=1 role=controller enabled=1 foreground=1 sharp_start=1 reports=1 probe_ids=0 stage_timing=1
 machine v=1 os=windows arch=x86_64 cores=4 cpu="Intel64 Family 6 Model 78 Stepping 3, GenuineIntel"
@@ -113,8 +128,8 @@ host_10s_mechanisms v=1 sid=5f0c11aa at_us=2511964 span_us=2504927 small_copy=0 
 host_10s_input v=1 sid=5f0c11aa at_us=2511964 span_us=2504927 rtt_us=119 received_to_injected_us=NA/NA/NA/0 injected_to_change_us=NA/NA/NA/0 change_to_submit_us=NA/NA/NA/0 submit_to_encoded_us=NA/NA/NA/0 encoded_to_sent_us=NA/NA/NA/0 gated=0
 view_10s v=1 sid=5f0c11aa at_us=2511918 span_us=2499332 rtt_us=133 assembly_us=0/0/98/75 decode_queue_us=53/123/129/75 decode_us=5020/5458/8823/75 handoff_us=91/173/459/75 present_us=2/2/2/75 first_packet_to_shown_us=5227/5718/9153/75 shown_gap_us=33252/36444/44672/74 frame_bytes=149/1002/3064/75 large_frames=0 expired=0 recovered=0 skipped=0 no_picture=0 queue_overflows=0 nack_parts=0
 view_10s_input v=1 sid=5f0c11aa at_us=2511918 span_us=2499332 rtt_us=133 operation_to_shown_us=NA/NA/NA/0 change_to_shown_plus_rtt_us=NA/NA/NA/0 operation_to_first_packet_us=NA/NA/NA/0 first_packet_to_decoded_us=NA/NA/NA/0 decoded_to_shown_us=NA/NA/NA/0
-session_end v=1 role=host sid=5f0c11aa reason=Normal why="对端结束会话" duration_us=2512071 frames=75 key_frames=2 lost_frames=0 video_bytes=27037 wire_bytes=28872 resent_parts=0 rc_dropped=0 probe_bytes=0 quic_lost_packets=0 quic_congestion_events=0 input_events=0 input_denied=0 bad_datagrams=0
-session_end v=1 role=controller sid=5f0c11aa reason=Normal why="到达时长上限" duration_us=2512025 decoder="" frames=75 decoded=75 expired=0 recovered=0 skipped=0 nack_parts=0 video_bytes=27037 quic_lost_packets=0 input_events=0 input_unacked=0 bad_datagrams=0 first_shown_us=13904 longest_gap_us=44672
+session_end v=1 role=host sid=5f0c11aa duration_us=2512071 frames=75 key_frames=2 lost_frames=0 video_bytes=27037 wire_bytes=28872 resent_parts=0 rc_dropped=0 probe_bytes=0 quic_lost_packets=0 quic_congestion_events=0 input_events=0 input_denied=0 bad_datagrams=0
+session_end v=1 role=controller sid=5f0c11aa duration_us=2512025 decoder="" frames=75 decoded=75 expired=0 recovered=0 skipped=0 nack_parts=0 video_bytes=27037 quic_lost_packets=0 input_events=0 input_unacked=0 bad_datagrams=0 first_shown_us=13904 longest_gap_us=44672
 ```
 
 **手写的，没有测试核对**：按代码里的格式写的样子，数值是编的。回环会话走不到这些地方（大帧、降码率、Mac 和 Windows 的硬件），

@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use peerdesk_core::input::InputEvent;
 use peerdesk_core::media::DecodeJob;
-use peerdesk_core::proto::Caps;
 use peerdesk_core::reaction::Reaction;
 use peerdesk_net::controller::{FrameResult, FrameTiming, LinkQuality};
 use peerdesk_net::rendezvous::Path as Route;
@@ -223,6 +222,9 @@ struct Window {
     decode: Samples,
     handoff: Samples,
     total: Samples,
+    /// 两次交给系统显示之间隔多久，和桌面端 `view_10s` 的 `shown_gap_us` 一样。
+    gap: Samples,
+    last_shown: Option<Instant>,
     depth: Samples,
     received: u64,
     keys: u64,
@@ -681,10 +683,9 @@ impl PhoneTimer {
         write(&end);
     }
 
-    /// 握手谈定了能力。断线重连会再写一行。
-    pub(crate) fn negotiated(&self, caps: Caps) {
+    /// 握手谈定了能力。谈成了什么看会话循环写的 `session v=1 role=controller`，断线重连会再写一行。
+    pub(crate) fn negotiated(&self) {
         self.mark(Mark::Handshake);
-        write(&caps_line(caps));
     }
 
     /// 打开了一个解码器。旧解码器里的帧不会再出来了。
@@ -779,7 +780,13 @@ impl PhoneTimer {
         }
         let w = &mut s.window;
         match t.result {
-            FrameResult::Shown => w.shown = w.shown.saturating_add(1),
+            FrameResult::Shown => {
+                w.shown = w.shown.saturating_add(1);
+                let now = Instant::now();
+                if let Some(last) = w.last_shown.replace(now) {
+                    w.gap.add(micros(now.saturating_duration_since(last)));
+                }
+            }
             FrameResult::NoPicture => w.no_picture = w.no_picture.saturating_add(1),
             FrameResult::Failed => w.failed = w.failed.saturating_add(1),
         }
@@ -937,7 +944,14 @@ impl PhoneTimer {
             let span = s.started.elapsed().as_millis();
             s.started = Instant::now();
             let stuck = s.in_codec.iter().filter(|f| f.held).count();
-            (std::mem::take(&mut s.window), span, stuck, s.path)
+            {
+                let next = Window {
+                    // 跨过汇总时刻的间隔算在下一段里
+                    last_shown: s.window.last_shown,
+                    ..Window::default()
+                };
+                (std::mem::replace(&mut s.window, next), span, stuck, s.path)
+            }
         };
         let mut out = Vec::new();
         out.extend(w.frames_line(span));
@@ -955,7 +969,7 @@ impl Window {
             format!(
                 "phone_frames v=1 span_ms={span} received={} keys={} bytes={} frames={} shown={} \
                  no_picture={} failed={} assembly_us={} to_decode_us={} queue_us={} decode_us={} \
-                 handoff_us={} total_us={} depth={}",
+                 handoff_us={} total_us={} shown_gap_us={} depth={}",
                 self.received,
                 self.keys,
                 self.bytes.text(),
@@ -969,6 +983,7 @@ impl Window {
                 self.decode.text(),
                 self.handoff.text(),
                 self.total.text(),
+                self.gap.text(),
                 self.depth.text(),
             )
         })
@@ -1083,18 +1098,6 @@ fn session_line(phone: &Phone) -> String {
         value(&phone.model),
         value(&phone.network),
     )
-}
-
-fn caps_line(caps: Caps) -> String {
-    format!("phone_caps v=1 caps={}", value_list(&caps.names()))
-}
-
-fn value_list(names: &[&str]) -> String {
-    if names.is_empty() {
-        "none".to_owned()
-    } else {
-        names.join(",")
-    }
 }
 
 fn decoder_line(info: &DecoderInfo<'_>) -> String {
@@ -1453,11 +1456,9 @@ mod tests {
             decoder,
             "phone_decoder v=1 name=c2.qti.avc.decoder.low_latency kind=hardware surface=direct attempt=0 size=1080x608 configure_ms=31 backend=raw why=default"
         );
-        let caps = caps_line(Caps::H264.with(Caps::FEC_RS));
-        assert_eq!(caps, "phone_caps v=1 caps=H264,FEC_RS");
         // 上传前的脱敏不能把这些行改坏
         let mut redactor = peerdesk_net::redact::Redactor::new();
-        for text in [line, decoder, caps] {
+        for text in [line, decoder] {
             assert_eq!(redactor.line(&text), text);
         }
     }

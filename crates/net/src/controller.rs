@@ -113,6 +113,11 @@ pub trait ScreenSink: Send {
     /// 一次操作等到了第一幅带上它的画面（对方带 [`Caps::INPUT_STAMP`] 时才有）。默认不要；只做记录。
     fn reaction(&mut self, _reaction: &peerdesk_core::reaction::Reaction) {}
 
+    /// 界面自己每十秒汇总收帧、解码、显示和操作到画面，会话循环不再写 `view_10s`、`view_10s_input`：同一件事只写一种行。
+    fn keeps_own_totals(&self) -> bool {
+        false
+    }
+
     /// 一个输入事件的包已经交给网络。默认不要；只做记录，不能在里面等。
     fn input_sent(&mut self, _event: &InputEvent) {}
 
@@ -1066,16 +1071,16 @@ pub async fn run(
     let (mut failed, mut silent) = (false, false);
     let sid = crate::ledger::sid_of(&link);
     let mut ledger = ledger::Ledger::new(session_start, sid.clone());
+    ledger.summed_elsewhere(sink.keeps_own_totals());
     let build = opts.record.as_ref().map(|r| &r.setup);
     crate::note!(
         info,
-        "session v=1 role=controller sid={sid} version={} commit={} codec={} decoder={:?} host_os={:?} address_family={} rtt_us={} view_only={} caps={} caps_hex={:#x} local_caps_hex={:#x}",
+        "session v=1 role=controller sid={sid} version={} commit={} codec={} decoder={:?} host_os={:?} rtt_us={} view_only={} caps={} caps_hex={:#x} local_caps_hex={:#x}",
         crate::ledger::Na(build.and_then(|b| b.program_version.as_deref())),
         crate::ledger::Na(build.and_then(|b| b.commit.as_deref())),
         if caps.common(Caps::H264) == Caps::H264 { "H264" } else { "Tile" },
         decoder_name.current(),
         caps.os(),
-        if link.remote_addr().is_ipv6() { "v6" } else { "v4" },
         link.rtt().as_micros(),
         u8::from(view_only),
         crate::ledger::caps_names(caps),
@@ -1691,7 +1696,7 @@ pub async fn run(
     let quic = link.quic_stats();
     crate::note!(
         info,
-        "session_end v=1 role=controller sid={sid} reason={reason:?} why={end:?} duration_us={} decoder={:?} frames={} decoded={} expired={} recovered={} skipped={} nack_parts={} video_bytes={} quic_lost_packets={} input_events={input_sent} input_unacked={} bad_datagrams={bad_datagrams} first_shown_us={} longest_gap_us={}",
+        "session_end v=1 role=controller sid={sid} duration_us={} decoder={:?} frames={} decoded={} expired={} recovered={} skipped={} nack_parts={} video_bytes={} quic_lost_packets={} input_events={input_sent} input_unacked={} bad_datagrams={bad_datagrams} first_shown_us={} longest_gap_us={}",
         link.now().micros(),
         decoder_name.current(),
         got.assembled,

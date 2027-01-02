@@ -1000,14 +1000,18 @@ mod tests {
         assert!(caps().h264_proof().is_some());
     }
 
-    /// 手机连桌面时，被控端默认打开的改动里有两项协商不到：手机没声明清晰起步，也不报解码耗时。
+    /// 手机连桌面时，被控端默认打开的改动里只有清晰起步协商不到。iOS 另外不报解码耗时（见 [`caps`]）。
     /// 列在这里，是为了少一项或多一项都看得见；真机验过再补声明。
     #[test]
-    fn the_host_switches_a_phone_cannot_reach_are_these_two() {
+    fn only_sharp_start_is_out_of_reach_for_a_phone() {
         let caps = caps().common(Caps::ALL);
         let host = peerdesk_net::switches::HostSwitches::new(&|_| None, Caps::ALL, caps);
         let off: Vec<_> = host.off().map(|(name, _)| name).collect();
-        assert_eq!(off, ["sharp_start", "decode_adapt"]);
+        if cfg!(target_os = "ios") {
+            assert_eq!(off, ["sharp_start", "decode_adapt"]);
+        } else {
+            assert_eq!(off, ["sharp_start"]);
+        }
     }
 
     #[test]

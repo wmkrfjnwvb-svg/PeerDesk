@@ -81,6 +81,8 @@ pub(super) struct Ledger {
     last_shown: Option<Time>,
     last: Totals,
     overflows: u64,
+    /// 界面自己汇总，见 [`super::ScreenSink::keeps_own_totals`]。
+    no_summary: bool,
 }
 
 impl Ledger {
@@ -98,7 +100,12 @@ impl Ledger {
             last_shown: None,
             last: Totals::default(),
             overflows: 0,
+            no_summary: false,
         }
+    }
+
+    pub(super) const fn summed_elsewhere(&mut self, yes: bool) {
+        self.no_summary = yes;
     }
 
     /// 收齐了几帧，正要交给解码线程。
@@ -230,7 +237,8 @@ impl Ledger {
     }
 
     fn summary(&mut self, now: Time, totals: Totals, rtt_us: u64) {
-        for line in self.summary_lines(now, totals, rtt_us) {
+        let lines = self.summary_lines(now, totals, rtt_us);
+        for line in lines.iter().filter(|_| !self.no_summary) {
             crate::note!(info, "{line}");
         }
     }

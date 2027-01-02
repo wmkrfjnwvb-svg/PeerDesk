@@ -18,6 +18,8 @@
 
 **只看手机日志能答什么**　[`timing.rs`](../crates/mobile/src/timing.rs) 每 10 秒汇总，时间是微秒（名字带 `_ms` 的是毫秒），分布写 `p50/p95/最大`，没有样本写 `NA`。
 
+会话循环写的 `view_start`、`session_end` 等行手机日志里也有，和桌面端一样读，哪些行手机不写见[日志的约定](research/log-contract.md#手机控制端)。谈成的能力看 `session v=1 role=controller` 的 `caps`。
+
 | 问题 | 行 | 看哪些值 |
 |---|---|---|
 | 从点连接到第一幅画面，慢在哪 | `phone_start`（每次连接一行） | 都从点连接算起：`connected_ms`、`handshake_ms`、`first_packet_ms`、`first_frame_ms`、`decoder_ms`、`decoded_ms`、`rendered_ms`；`scale_pct` 是首帧占采集宽度的百分比，50 就是半尺寸 |
@@ -25,7 +27,7 @@
 | 用了哪个解码器、哪条解码路径 | `phone_decoder` | `name`、`kind`、`configure_ms`、`attempt`；`backend` 是 `raw`（新，默认）或 `compat`（旧）；`why` 是 `default`、`manual`（设置里开了兼容解码）或 `fallback:原因` |
 | 新解码路径为什么不行 | `phone_decoder_fallback` | 一次访问最多一行。`reason`：`create`、`configure`、`start`（打不开的那一步），`first_frames`（前 30 幅里出错），`no_output`（第一帧 500 ms 没有画面）；`since_open_ms`、`since_first_frame_ms`、`shown`、`detail`（系统的原话） |
 | 换了以后接上没有 | `phone_decoder_replay` | `ok`、`frames`、`shown`、`ms`、`detail` |
-| 一帧在手机上花多久 | `phone_frames` | `assembly_us` → `to_decode_us`（含 `queue_us`）→ `decode_us` → `handoff_us`，合计 `total_us`；`bytes`、`keys`、`depth` |
+| 一帧在手机上花多久 | `phone_frames` | `assembly_us` → `to_decode_us`（含 `queue_us`）→ `decode_us` → `handoff_us`，合计 `total_us`；`bytes`、`keys`、`depth`；`shown_gap_us` 是两次显示之间隔多久 |
 | 解码器和上屏 | `phone_codec`、`phone_decoder_error` | `codec_us`、`held`、`stuck`、`render_us`（交给系统到上屏）；`released` 比 `rendered` 多出来的是没上屏的；`opens`、`errors` |
 | 手指动了多久才发出去 | `phone_touch`、`phone_input`（按种类） | `touch_us`（系统收到到进核心）、`batch_us`（系统攒移动攒了多久）、`tap_hold_us`（点按时手指按了多久）、`gesture_us`、`queue_us`、`total_us` |
 | 操作到画面 | `phone_react` | `total_us`；减去 `rtt_us` 和被控端自己的 `host_us`，剩下的是解码、显示和传输 |

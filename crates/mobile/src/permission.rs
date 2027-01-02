@@ -46,8 +46,13 @@ impl ScreenSink for RestrictedSink {
     }
 
     fn negotiated(&mut self, caps: Caps) {
-        self.timer.negotiated(caps);
+        self.timer.negotiated();
         self.inner.negotiated(caps);
+    }
+
+    /// `phone_frames`、`phone_react`、`phone_net` 已经汇总了。
+    fn keeps_own_totals(&self) -> bool {
+        true
     }
 
     fn frame_timing(&mut self, timing: &FrameTiming) {

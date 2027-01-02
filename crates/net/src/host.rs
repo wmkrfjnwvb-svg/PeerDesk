@@ -1392,14 +1392,12 @@ impl Accepted {
         let sid = crate::ledger::sid_of(&link);
         let mut buffer = backlog::Backlog::default();
         buffer.ledger = ledger::Ledger::new(link.now(), sid.clone());
-        let peer = link.remote_addr();
         let build = opts.record.as_ref();
         crate::note!(
             info,
-            "session v=1 role=host sid={sid} version={} commit={} codec={codec:?} address_family={} rtt_us={} fps_cap={} start_kbps={} max_kbps={} view_only={} caps={} caps_hex={:#x} local_caps_hex={:#x}",
+            "session v=1 role=host sid={sid} version={} commit={} codec={codec:?} rtt_us={} fps_cap={} start_kbps={} max_kbps={} view_only={} caps={} caps_hex={:#x} local_caps_hex={:#x}",
             crate::ledger::Na(build.and_then(|b| b.program_version.as_deref())),
             crate::ledger::Na(build.and_then(|b| b.commit.as_deref())),
-            if peer.is_ipv6() { "v6" } else { "v4" },
             link.rtt().as_micros(),
             opts.fps,
             opts.start_bps / 1000,
@@ -2174,7 +2172,7 @@ impl Accepted {
         let (sent, quic) = (media.stats(), link.quic_stats());
         crate::note!(
             info,
-            "session_end v=1 role=host sid={sid} reason={reason:?} why={end:?} duration_us={} frames={} key_frames={} lost_frames={} video_bytes={} wire_bytes={} resent_parts={} rc_dropped={} probe_bytes={} quic_lost_packets={} quic_congestion_events={} input_events={input_events} input_denied={input_denied} bad_datagrams={bad_datagrams}",
+            "session_end v=1 role=host sid={sid} duration_us={} frames={} key_frames={} lost_frames={} video_bytes={} wire_bytes={} resent_parts={} rc_dropped={} probe_bytes={} quic_lost_packets={} quic_congestion_events={} input_events={input_events} input_denied={input_denied} bad_datagrams={bad_datagrams}",
             link.now().micros(),
             sent.frames,
             sent.keyframes,

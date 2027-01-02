@@ -184,12 +184,16 @@ fn a_phone_session_uploads_its_bundle_next_to_the_hosts() {
         session.len() == 1 && session[0].ends_with("api=34 model=Google_Pixel_8 net=cellular"),
         "{session:?}"
     );
-    let caps = lines("phone_caps");
+    // 谈成的能力只写在两端都有的那一行里；手机自己汇总的，会话循环不再写一遍
+    let caps: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("session v=1 role=controller "))
+        .collect();
     assert!(
-        caps.len() == 1 && caps[0].contains("STAGE_TIMING"),
+        caps.len() == 1 && caps[0].contains("stage_timing") && !caps[0].contains("sharp_start"),
         "{caps:?}"
     );
-    assert!(!caps[0].contains("SHARP_START"), "{caps:?}");
+    assert!(!log.contains("view_10s") && log.contains("view_start v=1 "));
     let sum = |name: &str, key: &str| -> u64 {
         lines(name)
             .iter()
